@@ -1153,6 +1153,12 @@ fn launch_one_inner(
             &quality_prompt_revision,
             resolution_diff.as_deref(),
         );
+        if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
+            let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
+            thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)
+        }) {
+            prompt.push_str(&section);
+        }
         if config.deployment == crate::config::DeploymentKind::Container
             && stage.persona == thala_domain::persona::Persona::Builder
         {
@@ -1857,6 +1863,48 @@ fn build_prompt(
     prompt.push_str("`。\n");
     m5_prompt_section_hook();
     prompt
+}
+
+/// GS1（編排者 10-29）：selector／comparison job 以 `StageInput::Spec` 派出，候選 candidate 只在 seed_inputs
+/// （BuildId）裡。本段把候選的 candidate id 與 commit 交給 job，並指明 payload 的推薦欄位；harvest 依該欄位組
+/// evidence，不合者判 OutputInvalid。其他 job 回 None。
+fn selection_prompt_section(
+    facts: &ClaimFacts,
+    job: &Job,
+    commit_of: impl Fn(&thala_domain::candidate::Candidate) -> Option<thala_domain::ids::CommitId>,
+) -> Option<String> {
+    let commit_text = |candidate: &thala_domain::candidate::Candidate| match commit_of(candidate) {
+        Some(commit) => format!("commit `{commit}`"),
+        None => "commit 不明".to_owned(),
+    };
+    let mut section = String::from("\n# Candidates\n");
+    let field = if crate::harvest::selector_selection(facts, job).is_some() {
+        section.push_str("請審查以下候選 candidate，推薦一個最符合驗收標準者：\n");
+        for id in job.input.seed_inputs.keys() {
+            let commit = crate::harvest::selector_seed_candidate(facts, job, id)
+                .map_or_else(|| "seed 對不到 candidate".to_owned(), &commit_text);
+            section.push_str(&format!("- candidate `{id}`：{commit}\n"));
+        }
+        "recommended"
+    } else {
+        let [left, right] = crate::harvest::comparison_seed_pair(facts, job)?;
+        section.push_str("請比較以下兩個 candidate，選出較符合驗收標準者：\n");
+        for (side, candidate) in [("left", left), ("right", right)] {
+            match candidate {
+                Some(candidate) => section.push_str(&format!(
+                    "- {side}：candidate `{}`，{}\n",
+                    candidate.id,
+                    commit_text(candidate)
+                )),
+                None => section.push_str(&format!("- {side}：seed 對不到 candidate\n")),
+            }
+        }
+        "preferred"
+    };
+    section.push_str(&format!(
+        "請在輸出檔頂層加入 `\"{field}\": \"<candidate id>\"`，值必須是上列 candidate id 之一，否則輸出無效。\n"
+    ));
+    Some(section)
 }
 
 /// §10.4 第 1 點：Reviewer 的「Quality（選填）」指示段落。version 是此指示的版本號，
@@ -3000,6 +3048,165 @@ mod prompt_contract_tests {
         // (2) 呼叫 build_prompt 前後，stage.contract_digest() 與 d1 相等。
         // 若 build_prompt 在內部改動 Stage，斷言即失效，故本測試可區分。
         assert_eq!(stage.contract_digest(), d1);
+    }
+}
+
+#[cfg(test)]
+mod selection_prompt_tests {
+    use super::selection_prompt_section;
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::candidate::Candidate;
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::{BuildId, CommitId, JobId, ReservationId, StageId};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::persona::Persona;
+    use thala_domain::workflow::{ComparisonSchedule, KindParams, SelectionContract, WorkflowKind};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    /// GS1：selector／comparison job 情境（同 harvest 的 selection_scenario）：三個已採信 candidate，job 走
+    /// `review` stage、以 `StageInput::Spec` 派出；seed_inputs 依 M2 §6.4 第 2／3 點。
+    fn scenario(kind: WorkflowKind) -> (ClaimFacts, Vec<Candidate>, Job) {
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-gs1-a", "T0")
+            .accepted_candidate("tree-gs1-b", "T0")
+            .accepted_candidate("tree-gs1-c", "T0")
+            .build();
+        facts.workflow.kind = kind;
+        facts.workflow.params = match kind {
+            WorkflowKind::GenerateSelect => KindParams::GenerateSelect {
+                generators: 3,
+                selection: SelectionContract {
+                    selector: "review".into(),
+                    criteria: Vec::new(),
+                },
+            },
+            WorkflowKind::CompareTournament => KindParams::CompareTournament {
+                comparisons: ComparisonSchedule::RoundRobin,
+            },
+            other => panic!("selection scenario does not cover {other:?}"),
+        };
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by(|left, right| left.id.cmp(&right.id));
+        let build = |candidate: &Candidate| BuildId::of_candidate(&candidate.identity).0;
+        let seed_inputs = if kind == WorkflowKind::GenerateSelect {
+            candidates
+                .iter()
+                .map(|candidate| (candidate.id.0.clone(), build(candidate)))
+                .collect()
+        } else {
+            BTreeMap::from([
+                ("left".to_owned(), build(&candidates[0])),
+                ("right".to_owned(), build(&candidates[1])),
+            ])
+        };
+        let plan = facts.plan.as_ref().expect("fixture plan");
+        let stage = plan
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .expect("development fixture has a review stage");
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from("job-gs1-selection"),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Reviewer,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "m-r".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: plan.skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs,
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation-gs1-selection"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        (facts, candidates, job)
+    }
+
+    fn commit_of(candidate: &Candidate) -> Option<CommitId> {
+        Some(CommitId::from(format!("commit-of-{}", candidate.id)))
+    }
+
+    #[test]
+    fn gs1_selector_prompt_lists_seed_candidates_with_commits_and_recommended_field() {
+        let (facts, candidates, job) = scenario(WorkflowKind::GenerateSelect);
+        let section = selection_prompt_section(&facts, &job, commit_of)
+            .expect("selector job 的 prompt 必須列出 seed_inputs 的候選 candidate");
+        for candidate in &candidates {
+            assert!(
+                section.contains(&format!("`{}`", candidate.id)),
+                "candidate id {} missing: {section}",
+                candidate.id
+            );
+            assert!(
+                section.contains(&format!("`commit-of-{}`", candidate.id)),
+                "commit of {} missing: {section}",
+                candidate.id
+            );
+        }
+        assert!(section.contains("\"recommended\""), "{section}");
+        assert!(!section.contains("\"preferred\""), "{section}");
+
+        let unresolved = selection_prompt_section(&facts, &job, |_| None)
+            .expect("an unresolved commit still lists the candidate");
+        for candidate in &candidates {
+            assert!(unresolved.contains(&format!("`{}`", candidate.id)));
+        }
+    }
+
+    #[test]
+    fn gs1_comparison_prompt_lists_left_and_right_with_commits_and_preferred_field() {
+        let (facts, candidates, job) = scenario(WorkflowKind::CompareTournament);
+        let section = selection_prompt_section(&facts, &job, commit_of)
+            .expect("comparison job 的 prompt 必須列出 left／right candidate");
+        for (side, candidate) in [("left", &candidates[0]), ("right", &candidates[1])] {
+            let line = section
+                .lines()
+                .find(|line| line.contains(side))
+                .unwrap_or_else(|| panic!("{side} line missing: {section}"));
+            assert!(line.contains(&format!("`{}`", candidate.id)), "{line}");
+            assert!(
+                line.contains(&format!("`commit-of-{}`", candidate.id)),
+                "{line}"
+            );
+        }
+        assert!(
+            !section.contains(candidates[2].id.as_ref()),
+            "only the scheduled pair is handed to the job: {section}"
+        );
+        assert!(section.contains("\"preferred\""), "{section}");
+        assert!(!section.contains("\"recommended\""), "{section}");
+    }
+
+    #[test]
+    fn gs1_candidate_review_prompt_has_no_selection_section() {
+        for kind in [
+            WorkflowKind::GenerateSelect,
+            WorkflowKind::CompareTournament,
+        ] {
+            let (facts, candidates, mut job) = scenario(kind);
+            job.input.candidate_input = Some(candidates[0].id.clone());
+            job.input.seed_inputs.clear();
+            assert_eq!(selection_prompt_section(&facts, &job, commit_of), None);
+        }
+        let (mut facts, _, job) = scenario(WorkflowKind::GenerateSelect);
+        facts.workflow = thala_testkit::builders::satisfy_until_done_workflow();
+        assert_eq!(selection_prompt_section(&facts, &job, commit_of), None);
     }
 }
 

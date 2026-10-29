@@ -11,10 +11,10 @@ use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{
     LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord, UsageSourceKind,
 };
-use thala_domain::candidate::SubjectSurfaces;
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
 };
+use thala_domain::candidate::{SubjectSurfaces, Surface};
 use thala_domain::decision::DecisionOrigin;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
@@ -22,7 +22,7 @@ use thala_domain::evidence::{
     parse_quality_block, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding,
     Provenance, ReviewQualityRecord,
 };
-use thala_domain::ids::{DecisionId, EvidenceId, LedgerEntryId, Seq};
+use thala_domain::ids::{BuildId, DecisionId, EvidenceId, LedgerEntryId, Seq};
 use thala_domain::job::{
     CancelIntent, CancelReason, FailureClass, Job, JobOutcome, JobResult, JobResultBinding,
     JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord, TerminalRecord,
@@ -34,6 +34,7 @@ use thala_domain::resource::{
 };
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
+use thala_domain::workflow::{KindParams, SelectionContract, WorkflowKind};
 use thala_store::connection::Connection;
 use thala_store::write::{evidence_representable, HarvestRecord};
 
@@ -328,6 +329,7 @@ fn harvest_job_with_throttle_fence(
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
     }
 
+    invalidate_selection_output(&facts, job, &launch, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
         && matches!(
@@ -1082,6 +1084,25 @@ fn prepare_harvest_evidence(
     (result, evidence)
 }
 
+/// GS1（編排者 10-29）：selector／comparison job 的 reviewer payload 不合輸出契約（缺推薦欄位，或推薦的
+/// candidate 不在 seed_inputs、不是 pair 的一端）時判 OutputInvalid；build_evidence 因此不組 evidence。
+fn invalidate_selection_output(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &mut JobResult,
+) {
+    let JobOutcome::Completed { payload } = &result.outcome else {
+        return;
+    };
+    if matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+        && job.persona == thala_domain::persona::Persona::Reviewer
+        && matches!(selection_evidence_source(facts, job, payload), Some(None))
+    {
+        result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+    }
+}
+
 fn invalid_output_result(
     launch: &thala_domain::job::LaunchRecord,
     runtime: &RuntimeRecord,
@@ -1368,15 +1389,22 @@ fn build_evidence(
                 JobOutcome::Completed { payload } => payload,
                 JobOutcome::Failed(_) => return None,
             };
-            let findings: Vec<Finding> =
-                serde_json::from_value(payload.get("findings")?.clone()).ok()?;
-            let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
-            let required_surfaces = surfaces.surfaces.clone();
-            let verdict = if findings.is_empty() {
-                EvidenceVerdict::Pass
-            } else {
-                EvidenceVerdict::Fail { findings }
-            };
+            let (subject, candidate_origin, required_surfaces, verdict) =
+                if let Some(selection) = selection_evidence_source(facts, job, payload) {
+                    let (subject, required_surfaces, candidate_origin, verdict) = selection?;
+                    (subject, candidate_origin, required_surfaces, verdict)
+                } else {
+                    let findings: Vec<Finding> =
+                        serde_json::from_value(payload.get("findings")?.clone()).ok()?;
+                    let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
+                    let required_surfaces = surfaces.surfaces.clone();
+                    let verdict = if findings.is_empty() {
+                        EvidenceVerdict::Pass
+                    } else {
+                        EvidenceVerdict::Fail { findings }
+                    };
+                    (subject, candidate_origin, required_surfaces, verdict)
+                };
             (
                 subject,
                 candidate_origin,
@@ -1389,8 +1417,22 @@ fn build_evidence(
         }
         _ => return None,
     };
-    let criteria = match &producer {
-        EvidenceProducer::Gate { identity } => facts
+    let criteria = match (&producer, selector_selection(facts, job)) {
+        // M2 §6.4 第 2 點：selector evidence 的 criteria 為 SelectionContract.criteria 中對得到 spec 驗收標準者；
+        // 對不到者略過（推導另記 SelectionCriterionUnmapped）。
+        (EvidenceProducer::Reviewer { .. }, Some(selection)) => selection
+            .criteria
+            .iter()
+            .filter(|criterion| {
+                facts
+                    .spec
+                    .acceptance_criteria
+                    .iter()
+                    .any(|spec_criterion| &spec_criterion.id == *criterion)
+            })
+            .cloned()
+            .collect(),
+        (EvidenceProducer::Gate { identity }, _) => facts
             .gates
             .iter()
             .find(|gate| gate.identity() == *identity)
@@ -1405,7 +1447,7 @@ fn build_evidence(
                     .map(|criterion| criterion.id.clone())
                     .collect()
             })?,
-        EvidenceProducer::Reviewer { .. } => {
+        (EvidenceProducer::Reviewer { .. }, None) => {
             let plan = facts.plan.as_ref()?;
             let stage = plan.stages.iter().find(|stage| {
                 stage.id == job.stage
@@ -1538,6 +1580,149 @@ fn evidence_source(
         ));
     }
     None
+}
+
+/// GS1（編排者 10-29）：selector／comparison job 以 `StageInput::Spec` 派出，候選 candidate 只經 seed_inputs
+/// 交給它（M2 §6.4 第 2、3 點），沒有 candidate／ship candidate 輸入。
+fn spec_input_job(job: &Job) -> bool {
+    job.input.candidate_input.is_none() && job.input.ship_candidate_input.is_none()
+}
+
+/// GS1：GenerateSelect 的 selector job（`SelectionContract.selector` stage）所屬的 selection 契約；其他 job 回 None。
+pub(crate) fn selector_selection<'a>(
+    facts: &'a thala_domain::facts::ClaimFacts,
+    job: &Job,
+) -> Option<&'a SelectionContract> {
+    match (&facts.workflow.kind, &facts.workflow.params) {
+        (WorkflowKind::GenerateSelect, KindParams::GenerateSelect { selection, .. })
+            if job.stage.0 == selection.selector && spec_input_job(job) =>
+        {
+            Some(selection)
+        }
+        _ => None,
+    }
+}
+
+/// GS1：selector job 的 seed（candidate id → BuildId）所指的 candidate；id 不在 seed_inputs 或 BuildId 不符回 None
+/// （與 `evidence_admissible` 的 selector 路徑同一比對）。
+pub(crate) fn selector_seed_candidate<'a>(
+    facts: &'a thala_domain::facts::ClaimFacts,
+    job: &Job,
+    id: &str,
+) -> Option<&'a Candidate> {
+    let build = job.input.seed_inputs.get(id)?;
+    facts.candidates.iter().find(|candidate| {
+        candidate.id.as_ref() == id && BuildId::of_candidate(&candidate.identity).0 == *build
+    })
+}
+
+/// GS1：CompareTournament 的 comparison job（plan 第一個輸出 Review 的 reviewer stage）seed 的 `left`／`right`
+/// 兩端 candidate；其他 job 回 None。seed 的 BuildId 對不到唯一 candidate（本 claim、現行 spec、已採信）的一端為 None。
+pub(crate) fn comparison_seed_pair<'a>(
+    facts: &'a thala_domain::facts::ClaimFacts,
+    job: &Job,
+) -> Option<[Option<&'a Candidate>; 2]> {
+    let stage = facts.plan.as_ref()?.stages.iter().find(|stage| {
+        stage.persona == thala_domain::persona::Persona::Reviewer
+            && stage.outputs.contains(&StageOutput::Review)
+    })?;
+    if !matches!(
+        (&facts.workflow.kind, &facts.workflow.params),
+        (
+            WorkflowKind::CompareTournament,
+            KindParams::CompareTournament { .. }
+        )
+    ) || job.stage != stage.id
+        || !spec_input_job(job)
+    {
+        return None;
+    }
+    let side = |key: &str| {
+        let build = job.input.seed_inputs.get(key)?;
+        let mut matches = facts.candidates.iter().filter(|candidate| {
+            candidate.claim == facts.claim.id
+                && candidate.spec_version == facts.spec.version
+                && candidate.accepted.is_some()
+                && BuildId::of_candidate(&candidate.identity).0 == *build
+        });
+        let candidate = matches.next()?;
+        matches.next().is_none().then_some(candidate)
+    };
+    Some([side("left"), side("right")])
+}
+
+/// GS1（編排者 10-29 輸出契約）：selector／comparison job 的 evidence 來源。selector 的 payload 帶
+/// `recommended: <CandidateId>` 且須在 seed_inputs 之內 → subject 為被推薦 candidate、verdict Pass；comparison 的
+/// payload 帶 `preferred: <CandidateId>` 且須是 seed 的 left／right 之一 → subject 為 CandidatePair、verdict
+/// Preferred。不是這兩種 job 回 None；payload 不合契約回 Some(None)，harvest 判 OutputInvalid。
+#[allow(clippy::type_complexity)]
+fn selection_evidence_source(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    payload: &serde_json::Value,
+) -> Option<
+    Option<(
+        EvidenceSubject,
+        BTreeMap<Surface, Digest>,
+        Option<CandidateOrigin>,
+        EvidenceVerdict,
+    )>,
+> {
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    if selector_selection(facts, job).is_some() {
+        let recommended = payload
+            .get("recommended")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| selector_seed_candidate(facts, job, id));
+        return Some(recommended.map(|candidate| {
+            (
+                EvidenceSubject::Candidate(candidate.id.clone()),
+                candidate.surfaces(spec_digest).surfaces,
+                Some(candidate.lineage.origin.clone()),
+                EvidenceVerdict::Pass,
+            )
+        }));
+    }
+    let [left, right] = comparison_seed_pair(facts, job)?;
+    let preferred = payload.get("preferred").and_then(serde_json::Value::as_str);
+    Some(left.zip(right).and_then(|(left, right)| {
+        let winner = [left, right]
+            .into_iter()
+            .find(|candidate| Some(candidate.id.as_ref()) == preferred)?;
+        let subject = EvidenceSubject::candidate_pair(left.id.clone(), right.id.clone()).ok()?;
+        let (first, second) = if left.id < right.id {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        // 與 next_step 的 pair surfaces 同形：Spec，加上兩端皆為 Git 時依 pair 順序的 WorkDiff。
+        let mut surfaces = BTreeMap::from([(Surface::Spec, spec_digest)]);
+        if let (
+            CandidateIdentity::Git {
+                work_diff: first_diff,
+                ..
+            },
+            CandidateIdentity::Git {
+                work_diff: second_diff,
+                ..
+            },
+        ) = (&first.identity, &second.identity)
+        {
+            surfaces.insert(Surface::WorkDiff, Digest::of(&(first_diff, second_diff)));
+        }
+        Some((
+            subject,
+            surfaces,
+            None,
+            EvidenceVerdict::Preferred {
+                winner: winner.id.clone(),
+            },
+        ))
+    }))
 }
 
 fn select_surfaces(
@@ -4996,6 +5181,362 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// GS1（編排者 10-29）：selector／comparison job 情境。development_m3 加三個已採信 candidate，workflow 改為
+    /// `kind`；job 走 `review` stage、以 `StageInput::Spec` 派出（無 candidate 輸入），seed_inputs 依 M2 §6.4：
+    /// selector 為全部 candidate 的 id → BuildId，comparison 為 id 排序最前兩個的 `left`／`right` → BuildId。
+    fn selection_scenario(
+        kind: WorkflowKind,
+        payload: serde_json::Value,
+    ) -> (
+        thala_domain::facts::ClaimFacts,
+        Vec<Candidate>,
+        Job,
+        LaunchRecord,
+        JobResult,
+    ) {
+        use thala_domain::ids::{AcceptanceCriterionId, BuildId};
+        use thala_domain::workflow::{ComparisonSchedule, KindParams, SelectionContract};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-gs1-a", "T0")
+            .accepted_candidate("tree-gs1-b", "T0")
+            .accepted_candidate("tree-gs1-c", "T0")
+            .build();
+        facts.workflow.kind = kind;
+        facts.workflow.params = match kind {
+            WorkflowKind::GenerateSelect => KindParams::GenerateSelect {
+                generators: 3,
+                selection: SelectionContract {
+                    selector: "review".into(),
+                    criteria: vec![
+                        AcceptanceCriterionId::from("AC-2"),
+                        AcceptanceCriterionId::from("AC-unmapped"),
+                    ],
+                },
+            },
+            WorkflowKind::CompareTournament => KindParams::CompareTournament {
+                comparisons: ComparisonSchedule::RoundRobin,
+            },
+            other => panic!("selection scenario does not cover {other:?}"),
+        };
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by(|left, right| left.id.cmp(&right.id));
+        let build = |candidate: &Candidate| BuildId::of_candidate(&candidate.identity).0;
+        let seed_inputs = if kind == WorkflowKind::GenerateSelect {
+            candidates
+                .iter()
+                .map(|candidate| (candidate.id.0.clone(), build(candidate)))
+                .collect()
+        } else {
+            BTreeMap::from([
+                ("left".to_owned(), build(&candidates[0])),
+                ("right".to_owned(), build(&candidates[1])),
+            ])
+        };
+        let stage = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.stages
+                    .iter()
+                    .find(|stage| stage.id == StageId::from("review"))
+            })
+            .expect("development fixture has a review stage")
+            .clone();
+        let (mut job, mut launch, result) = reviewer_scenario("claim-gs1", payload);
+        job.claim = facts.claim.id.clone();
+        job.stage = stage.id.clone();
+        job.stage_contract_digest = stage.contract_digest();
+        job.input.candidate_input = None;
+        job.input.seed_inputs = seed_inputs;
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.stage_contract_digest = job.stage_contract_digest;
+        launch.input_manifest_digest = job.input.digest();
+        launch.seed_digests = job.input.seed_inputs.clone();
+        launch.build_input = Some(BuildInputKind::NoCandidate);
+        facts.jobs.push(job.clone());
+        (facts, candidates, job, launch, result)
+    }
+
+    /// production 收取順序：先依輸出契約判 OutputInvalid，再組 evidence。
+    fn harvest_selection(
+        facts: &thala_domain::facts::ClaimFacts,
+        job: &Job,
+        launch: &LaunchRecord,
+        mut result: JobResult,
+    ) -> (JobResult, Option<Evidence>) {
+        invalidate_selection_output(facts, job, launch, &mut result);
+        let evidence = build_evidence(facts, job, launch, &result);
+        (result, evidence)
+    }
+
+    fn spec_digest(facts: &thala_domain::facts::ClaimFacts) -> Digest {
+        facts
+            .latest_spec
+            .as_ref()
+            .unwrap_or(&facts.spec)
+            .content_digest()
+    }
+
+    #[test]
+    fn gs1_selector_recommendation_in_seed_inputs_builds_admissible_selection_evidence() {
+        use thala_domain::evidence::{evidence_admissible, evidence_applicability, Applicability};
+        use thala_domain::ids::AcceptanceCriterionId;
+        use thala_domain::job::ResultAcceptance;
+
+        let (facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::GenerateSelect, serde_json::Value::Null);
+        let recommended = &candidates[1];
+        let mut result = result;
+        result.outcome = JobOutcome::Completed {
+            payload: serde_json::json!({"findings": [], "recommended": recommended.id}),
+        };
+
+        let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+        assert!(
+            matches!(result.outcome, JobOutcome::Completed { .. }),
+            "a recommendation inside seed_inputs keeps the result completed: {:?}",
+            result.outcome
+        );
+        let evidence = evidence.expect(
+            "selector job（StageInput::Spec、seed_inputs 列出候選）的推薦必須組出 selection evidence",
+        );
+        let subject = EvidenceSubject::Candidate(recommended.id.clone());
+        assert_eq!(evidence.subject, subject);
+        assert_eq!(evidence.verdict, EvidenceVerdict::Pass);
+        assert_eq!(
+            evidence.producer,
+            EvidenceProducer::Reviewer {
+                round: job.r#ref.attempt
+            }
+        );
+        assert_eq!(
+            evidence.criteria,
+            BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
+            "criteria 為 SelectionContract.criteria 中對得到 spec 驗收標準者（AC-unmapped 略過）"
+        );
+        assert_eq!(
+            evidence.provenance.candidate_origin,
+            Some(recommended.lineage.origin.clone())
+        );
+        assert!(evidence.accepted);
+        assert_eq!(
+            evidence_admissible(
+                &evidence,
+                &job,
+                &[(result.clone(), ResultAcceptance::Applied)],
+                &facts.gates,
+                &facts.candidates,
+            ),
+            Ok(()),
+            "store 收取時的 admission 必須接受 selector evidence"
+        );
+        assert_eq!(
+            evidence_applicability(
+                &evidence,
+                &subject,
+                &recommended.surfaces(spec_digest(&facts)),
+                &[],
+            ),
+            Applicability::Applicable,
+            "Core 的 selector evidence 判定以被推薦 candidate 的現行 surfaces 檢查"
+        );
+    }
+
+    #[test]
+    fn gs1_selector_recommendation_outside_seed_inputs_or_missing_is_output_invalid() {
+        let (facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::GenerateSelect, serde_json::Value::Null);
+        let mut narrowed_job = job.clone();
+        narrowed_job
+            .input
+            .seed_inputs
+            .remove(candidates[2].id.as_ref());
+        let cases = [
+            (
+                "recommended candidate not listed in seed_inputs",
+                &narrowed_job,
+                serde_json::json!({"findings": [], "recommended": candidates[2].id}),
+            ),
+            (
+                "recommended id is not a candidate",
+                &job,
+                serde_json::json!({"findings": [], "recommended": "candidate-unknown"}),
+            ),
+            (
+                "recommended field missing",
+                &job,
+                serde_json::json!({"findings": []}),
+            ),
+            (
+                "recommended is not a candidate id string",
+                &job,
+                serde_json::json!({"findings": [], "recommended": 7}),
+            ),
+            ("payload is not an object", &job, serde_json::Value::Null),
+        ];
+        for (name, job, payload) in cases {
+            let mut result = result.clone();
+            result.outcome = JobOutcome::Completed { payload };
+            let (result, evidence) = harvest_selection(&facts, job, &launch, result);
+            assert_eq!(
+                result.outcome,
+                JobOutcome::Failed(FailureClass::OutputInvalid),
+                "{name}: selector 輸出不合契約必須判 OutputInvalid"
+            );
+            assert!(evidence.is_none(), "{name}: OutputInvalid 不留 evidence");
+        }
+    }
+
+    #[test]
+    fn gs1_comparison_preferred_in_pair_builds_preferred_evidence_counted_by_domain() {
+        use thala_domain::evidence::evidence_admissible;
+        use thala_domain::job::ResultAcceptance;
+        use thala_domain::projection::{workflow_progress, WorkflowProgress};
+
+        let (mut facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::CompareTournament, serde_json::Value::Null);
+        let (left, right) = (&candidates[0], &candidates[1]);
+        let mut result = result;
+        result.outcome = JobOutcome::Completed {
+            payload: serde_json::json!({"findings": [], "preferred": right.id}),
+        };
+
+        let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+        assert!(
+            matches!(result.outcome, JobOutcome::Completed { .. }),
+            "a winner inside the pair keeps the result completed: {:?}",
+            result.outcome
+        );
+        let evidence = evidence.expect(
+            "comparison job（seed_inputs 為 left／right）的 preferred 必須組出 Preferred evidence",
+        );
+        assert_eq!(
+            evidence.subject,
+            EvidenceSubject::CandidatePair {
+                left: left.id.clone(),
+                right: right.id.clone(),
+            }
+        );
+        assert_eq!(
+            evidence.verdict,
+            EvidenceVerdict::Preferred {
+                winner: right.id.clone()
+            }
+        );
+        assert!(matches!(
+            evidence.producer,
+            EvidenceProducer::Reviewer { .. }
+        ));
+        assert!(evidence_representable(&evidence));
+        assert_eq!(
+            evidence_admissible(
+                &evidence,
+                &job,
+                &[(result.clone(), ResultAcceptance::Applied)],
+                &facts.gates,
+                &facts.candidates,
+            ),
+            Ok(()),
+            "store 收取時的 admission 必須接受 comparison evidence"
+        );
+
+        let done = |facts: &thala_domain::facts::ClaimFacts| match workflow_progress(
+            &facts.workflow,
+            facts,
+        ) {
+            WorkflowProgress::Comparisons { done, .. } => done,
+            other => panic!("compare tournament progress expected, got {other:?}"),
+        };
+        assert_eq!(done(&facts), 0);
+        facts.evidence.push(evidence);
+        assert_eq!(
+            done(&facts),
+            1,
+            "domain 的 preferred_winner 必須把 harvest 的 Preferred evidence 視為 applicable"
+        );
+    }
+
+    #[test]
+    fn gs1_comparison_preferred_outside_pair_or_missing_is_output_invalid() {
+        let (facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::CompareTournament, serde_json::Value::Null);
+        let mut one_sided_job = job.clone();
+        one_sided_job.input.seed_inputs.remove("right");
+        let cases = [
+            (
+                "preferred candidate outside the pair",
+                &job,
+                serde_json::json!({"findings": [], "preferred": candidates[2].id}),
+            ),
+            (
+                "preferred field missing",
+                &job,
+                serde_json::json!({"findings": []}),
+            ),
+            (
+                "preferred is not a candidate id string",
+                &job,
+                serde_json::json!({"findings": [], "preferred": ["left"]}),
+            ),
+            (
+                "seed_inputs lack the right side of the pair",
+                &one_sided_job,
+                serde_json::json!({"findings": [], "preferred": candidates[0].id}),
+            ),
+        ];
+        for (name, job, payload) in cases {
+            let mut result = result.clone();
+            result.outcome = JobOutcome::Completed { payload };
+            let (result, evidence) = harvest_selection(&facts, job, &launch, result);
+            assert_eq!(
+                result.outcome,
+                JobOutcome::Failed(FailureClass::OutputInvalid),
+                "{name}: comparison 輸出不合契約必須判 OutputInvalid"
+            );
+            assert!(evidence.is_none(), "{name}: OutputInvalid 不留 evidence");
+        }
+    }
+
+    #[test]
+    fn gs1_candidate_review_jobs_keep_the_findings_contract() {
+        // 帶 candidate 輸入的 review job 不是 selector／comparison：沒有推薦欄位也不判 OutputInvalid。
+        for kind in [
+            WorkflowKind::GenerateSelect,
+            WorkflowKind::CompareTournament,
+        ] {
+            let (facts, candidates, mut job, mut launch, result) =
+                selection_scenario(kind, serde_json::json!({"findings": []}));
+            job.input.candidate_input = Some(candidates[0].id.clone());
+            job.input.seed_inputs.clear();
+            launch.input_manifest_digest = job.input.digest();
+            launch.seed_digests.clear();
+            let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{kind:?}: candidate review job stays completed: {:?}",
+                result.outcome
+            );
+            let evidence = evidence.expect("candidate review job keeps its reviewer evidence");
+            assert_eq!(
+                evidence.subject,
+                EvidenceSubject::Candidate(candidates[0].id.clone())
+            );
+            assert_eq!(evidence.verdict, EvidenceVerdict::Pass);
+        }
+        let (mut job, mut launch, result) =
+            reviewer_scenario("claim-gs1-plain", serde_json::json!({"findings": []}));
+        let facts = reviewer_facts(&mut job, &mut launch);
+        let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+        assert!(matches!(result.outcome, JobOutcome::Completed { .. }));
+        assert_eq!(
+            evidence.expect("plain review evidence").verdict,
+            EvidenceVerdict::Pass
+        );
     }
 }
 

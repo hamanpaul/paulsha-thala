@@ -175,10 +175,30 @@ impl TestEnv {
         stdin_data: Option<&[u8]>,
         extra_env: &[(&str, &str)],
     ) -> (i32, String, String) {
+        self.run_ctl_with_env_timeout(args, stdin_data, extra_env, None)
+    }
+
+    fn run_ctl_with_timeout(&self, args: &[&str], timeout_secs: u64) -> (i32, String, String) {
+        self.run_ctl_with_env_timeout(args, None, &[], Some(timeout_secs))
+    }
+
+    fn run_ctl_with_env_timeout(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        extra_env: &[(&str, &str)],
+        timeout_secs: Option<u64>,
+    ) -> (i32, String, String) {
         use std::io::Write;
         use std::process::Stdio;
 
-        let mut cmd = Command::new("bash");
+        let mut cmd = if let Some(timeout_secs) = timeout_secs {
+            let mut cmd = Command::new("timeout");
+            cmd.args(["--signal=TERM", &timeout_secs.to_string(), "bash"]);
+            cmd
+        } else {
+            Command::new("bash")
+        };
         cmd.arg("-c")
             .arg(
                 r#"thala_disk_free_bytes() { printf '%s\n' "100000000000"; }
@@ -188,8 +208,10 @@ exec "$THALA_TEST_CTL" "$@"
             )
             .arg("thala-ctl")
             .args(args)
+            .current_dir(self._dir.path())
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin_dir.display()))
+            .env("HOME", self._dir.path())
             .env("THALA_TEST_CTL", &self.ctl_path)
             .env("THALA_HOST_ROOT", &self.host_root)
             .env("THALA_IMAGE", "thala-test:local")
@@ -198,6 +220,7 @@ exec "$THALA_TEST_CTL" "$@"
             .env("THALA_HOST_DISK_PATHS", "/var/lib/docker")
             .env("THALA_HOST_DISK_CRITICAL_GIB", "100")
             .env("THALA_HOST_DISK_HYSTERESIS_GIB", "20")
+            .env("THALA_TEST_FREE_BYTES", "200000000000")
             .env("DOCKER_LOG", &self.docker_log)
             .env("DOCKER_EXEC_RC_FILE", &self.docker_exec_rc);
 
@@ -537,7 +560,6 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
             "status",
         ],
         &["exec", "trial", "preflight"],
-        &["m5", "watch"],
         &["m5", "preflight"],
         &["m5", "egress-capture", "status"],
     ];
@@ -552,6 +574,30 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
             ro_args
         );
     }
+}
+
+#[test]
+fn m5_aud5_watch_is_bounded_readonly_and_keeps_output_in_tempdir() {
+    let env = TestEnv::new();
+    let (code, stdout, stderr) = env.run_ctl_with_timeout(&["m5", "watch"], 3);
+    assert!(
+        code == 0 || code == 124 || code == 130 || code == 143,
+        "watch exit {code} stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(
+        env.read_ops_records().len(),
+        0,
+        "read-only m5 watch must not append to ops.jsonl"
+    );
+    assert!(
+        env._dir.path().join("docs/m5-exit/watch.jsonl").is_file(),
+        "m5 watch evidence must stay in the fixture tempdir"
+    );
+    let crate_evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/m5-exit");
+    assert!(
+        !crate_evidence.exists(),
+        "m5 watch must not create docs/m5-exit under the test crate"
+    );
 }
 
 #[test]

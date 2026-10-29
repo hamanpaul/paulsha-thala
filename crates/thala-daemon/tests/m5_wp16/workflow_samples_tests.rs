@@ -1,0 +1,975 @@
+//! WP16-12：F-WF6 generate/select 的 daemon 端到端（§11.2 第 9 點 (b)；m5-owner-16：與 F-WF9 各自獨立必備）。
+//!
+//! 以 production `run_tick`（含主迴圈頂端的 hold 檢查點）推進真 Git repo 與 in-memory store。fake harness
+//! 只扮演 agent 與 runtime：builder 在 target tip 上提交 Git candidate；gate／reviewer 的 evidence 依
+//! production `harvest::build_evidence`（含 `evidence_source`、`select_surfaces`）同形組出；兩者都經 store
+//! 的 harvest 交易收取（同 `m5_wp7_tests`）。主 agent 的回答經 `request_answer`（同 `thala decide`）
+//! 交 Core 套用。workflow 用出貨的 `generate_select.json`（不改；identity 須等於 `cli.rs` 鎖定的內建 workflow）。
+
+use super::tests::m4_fixture_config;
+use super::{run_tick, TargetTipWatch};
+use crate::config::DaemonConfig;
+use std::collections::BTreeSet;
+use std::time::Duration;
+use thala_domain::authorization::IndependenceRequirement;
+use thala_domain::budget::{
+    Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
+};
+use thala_domain::candidate::{
+    candidate_ref_required, AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity,
+    CandidateOrigin, Lineage, Surface,
+};
+use thala_domain::closure::Closure;
+use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionKind, DecisionOrigin};
+use thala_domain::digest::Digest;
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, Provenance,
+};
+use thala_domain::facts::ClaimFacts;
+use thala_domain::git_operation::{GitOperationKind, GitOperationResult};
+use thala_domain::ids::{
+    AcceptanceCriterionId, BudgetId, BuildId, CandidateId, ClaimId, EvidenceId, GateId,
+    LedgerEntryId, Seq, StageId,
+};
+use thala_domain::job::{
+    Job, JobIsolation, JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+};
+use thala_domain::measurement::{
+    freeze_digest, LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
+    SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
+};
+use thala_domain::next_step::Question;
+use thala_domain::persona::Persona;
+use thala_domain::plan::{AcceptanceProducer, StageInput, StageOutput};
+use thala_domain::snapshot::{Snapshot, SnapshotBody};
+use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
+use thala_domain::trial::TrialEnvelopeRecord;
+use thala_domain::workflow::{KindParams, Workflow};
+use thala_git::fixture::RepoFixture;
+use thala_store::connection::{open_in_memory, Connection};
+use thala_store::{facts, write};
+use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+const CLAIM: &str = "GS";
+/// 三個 generator candidate、一次 selector、unit gate、ship、integration gate、final approval、merge
+/// 各只需一兩個 tick；上限留餘裕但不允許無界重試（不用牆鐘）。
+const TICK_LIMIT: usize = 30;
+
+/// 出貨的 `generate_select.json`（不改）：generators=3、selector=`select`、selection criteria=[AC-1]。
+fn shipped_generate_select() -> Workflow {
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../../thala-domain/tests/fixtures/workflow/generate_select.json"
+    ))
+    .unwrap();
+    workflow.validate().unwrap();
+    let identity = serde_json::to_value(workflow.identity()).unwrap();
+    assert!(
+        crate::cli::built_in_workflow_identities()
+            .iter()
+            .any(|known| identity.as_str() == Some(known.as_str())),
+        "generate_select.json 必須是 CLI 鎖定 digest 的出貨版本"
+    );
+    workflow
+}
+
+/// coverage lane 的 generate/select 根 claim：spec 的 AC-1 是 selection 準則（Review，對到 selector
+/// stage），AC-2 是 unit gate，AC-3 是 ship 上的 integration gate。回傳 (facts, lane id)。
+fn seed(fixture: &RepoFixture, connection: &Connection) -> (ClaimFacts, String) {
+    let tip = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    let mut claim = ClaimFactsBuilder::new(CLAIM).build();
+    // ship gate 的 evidence 必須綁 integration tree 與 base（`integration_evidence_applicability`）；
+    // production `build_evidence` 只記 gate 宣告的面，所以 integration gate 宣告兩者。
+    for gate in &mut claim.gates {
+        if gate.evidence_surfaces.contains(&Surface::IntegrationTree) {
+            gate.evidence_surfaces.insert(Surface::Base);
+        }
+    }
+    claim.gate_sources = claim
+        .gates
+        .iter()
+        .map(|gate| (gate.identity(), tip.clone()))
+        .collect();
+    // 剛提交的 claim 尚無 candidate，不先佔 merge queue（builder 預設在 queue 首位）。
+    claim.merge_queue.position = None;
+    claim.merge_queue.is_head = false;
+    claim.merge_queue.current_tip = tip.clone();
+    for snapshot in claim.snapshots.values_mut() {
+        if let SnapshotBody::GitTargetTip(target) = &snapshot.body {
+            let mut target = target.clone();
+            target.commit = tip.clone();
+            *snapshot = Snapshot::new(
+                snapshot.kind,
+                snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(target),
+            )
+            .unwrap();
+        }
+    }
+    let workflow = shipped_generate_select();
+    let KindParams::GenerateSelect { selection, .. } = &workflow.params else {
+        panic!("generate_select.json 必須是 GenerateSelect");
+    };
+    assert_eq!(selection.criteria, [AcceptanceCriterionId::from("AC-1")]);
+    let criterion = |id: &str, statement: &str, verification| AcceptanceCriterion {
+        id: AcceptanceCriterionId::from(id),
+        statement: statement.into(),
+        verification,
+        gherkin: Vec::new(),
+    };
+    claim.spec.acceptance_criteria = vec![
+        criterion(
+            "AC-1",
+            "selector 推薦的 candidate 是三個替代方案中最合適者",
+            VerificationKind::Review {
+                independence: IndependenceRequirement::DifferentAgentModel,
+            },
+        ),
+        criterion(
+            "AC-2",
+            "unit gate passes",
+            VerificationKind::MachineGate {
+                gate: GateId::from("unit"),
+            },
+        ),
+        criterion(
+            "AC-3",
+            "integration gate passes",
+            VerificationKind::MachineGate {
+                gate: GateId::from("integration"),
+            },
+        ),
+    ];
+    claim.claim.workflow = workflow.identity();
+    let plan = claim.plan.as_mut().unwrap();
+    plan.workflow = workflow.identity();
+    let stage = |id: &str| {
+        plan.stages
+            .iter()
+            .find(|stage| stage.id == StageId::from(id))
+            .unwrap()
+            .clone()
+    };
+    // stage 名稱對到 workflow 的 producer：gen（builder）與 select（selector reviewer，輸入只有 spec）。
+    let mut generate = stage("build");
+    generate.id = StageId::from("gen");
+    let mut select = stage("review");
+    select.id = StageId::from("select");
+    select.inputs = vec![StageInput::Spec];
+    plan.stages = vec![
+        generate,
+        select,
+        stage("unit-gate"),
+        stage("integration-gate"),
+    ];
+    plan.acceptance_mapping = [
+        ("AC-1", "select"),
+        ("AC-2", "unit-gate"),
+        ("AC-3", "integration-gate"),
+    ]
+    .into_iter()
+    .map(|(criterion, stage)| {
+        (
+            AcceptanceCriterionId::from(criterion),
+            AcceptanceProducer::Stage(StageId::from(stage)),
+        )
+    })
+    .collect();
+    // 每個已接受 candidate 都以 candidate ref 保留（candidate_ref_required），結案前必須齊全。
+    plan.required_closing_operations = BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+    claim.workflow = workflow;
+    claim
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    claim.budgets.push(
+        Budget::new(
+            BudgetId::from("GS-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(claim.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    write_claim_facts_fixture(connection, &claim).unwrap();
+    install_freeze(connection, &claim);
+    let lane = write::open_measurement_lane(
+        connection,
+        LaneKind::Coverage,
+        "F-WF6 generate/select sample",
+        None,
+        "fixture-owner-signoff",
+        600,
+    )
+    .unwrap();
+    // fixture writer 不寫 claim_clock；比照提交交易，先接 lane 再寫 claim_clock（保留 SQL 守衛）。
+    connection
+        .execute(
+            "INSERT INTO claim_lanes(claim_id, lane_id) VALUES (?1, ?2)",
+            [CLAIM, lane.lane_id.as_str()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO claim_clock(claim_id, submitted_unix) VALUES (?1, 1000)",
+            [CLAIM],
+        )
+        .unwrap();
+    (
+        facts::load_claim_facts(connection, &claim.claim.id).unwrap(),
+        lane.lane_id,
+    )
+}
+
+/// coverage lane 需要 active 凍結（`open_measurement_lane`）；數值沿用 WP16 其他 fixture。
+/// generate/select 沒有子 claim，凍結不帶 child allowance cap。
+fn install_freeze(connection: &Connection, claim: &ClaimFacts) {
+    let mut freeze = MeasurementFreezeRecord {
+        freeze_digest: Digest([0; 32]),
+        schema_version: 1,
+        source_repo: "owner/repo".into(),
+        rc_build_id: BuildId(Digest([9; 32])),
+        target_repo: claim.claim.repo.to_string(),
+        trial_branch: claim.claim.target_branch.to_string(),
+        inject_branch: "m5-inject".into(),
+        evidence_branch: "m5-evidence".into(),
+        base_commit: "a".repeat(40),
+        issue_registry_digest: Digest([1; 32]),
+        taxonomy_revision: TAXONOMY_REVISION.into(),
+        counted_kinds: thala_domain::intervention::counted_intervention_kinds(),
+        min_cohort_items: 8,
+        wall_limit_secs: 172_800,
+        wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+        suspension_clock: SuspensionClockKind::ExcludeSuspended,
+        approval_wait_cap_secs: 43_200,
+        deduction_total_cap_secs: 86_400,
+        mean_intervention_max_milli: 1_000,
+        zero_intervention_min_milli: 750,
+        cost_ratio_max_milli: 1_500,
+        statistic: StatDefinitionKind::NearestRank,
+        regression_window_secs: 604_800,
+        parallel_window_secs: 1_800,
+        parallel_min_active_claims: 3,
+        parallel_gap_tolerance_secs: 300,
+        price_table_digest: Digest([2; 32]),
+        control_group_schema_revision: "m5-control-1".into(),
+        size_rule_revision: "m5-size-1".into(),
+        route_version: RouteVersionKind::Full,
+        tier_set_revision: "tier-1".into(),
+        tier_set_digest: Digest([3; 32]),
+        command_map: Vec::new(),
+        envelope: TrialEnvelopeRecord {
+            per_harness: Vec::new(),
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        },
+        lane_caps: [(LaneKind::Coverage, 6)].into_iter().collect(),
+        skip_cap: 1,
+        break_glass_readiness_threshold: 2,
+        rc_subset_fixtures: vec!["F-WF6".into()],
+        follow_up_issue_authors: ["owner".into()].into_iter().collect(),
+        follow_up_check_max_age_secs: 86_400,
+        break_glass_event_gap_secs: 1_800,
+        child_allowance_cap: None,
+        judgment_outbound_revision: "m5-outbound-1".into(),
+    };
+    freeze.freeze_digest = freeze_digest(&freeze);
+    write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+}
+
+fn tick(
+    connection: &Connection,
+    config: &DaemonConfig,
+    fixture: &mut RepoFixture,
+    tips: &mut TargetTipWatch,
+) {
+    super::m5_hold_checkpoint(connection, super::unix_now()).unwrap();
+    run_tick(
+        connection,
+        config,
+        "runtime",
+        JobIsolation::UidSeparated,
+        &mut fixture.cli,
+        tips,
+    )
+    .unwrap();
+}
+
+fn load(connection: &Connection) -> ClaimFacts {
+    facts::load_claim_facts(connection, &ClaimId::from(CLAIM)).unwrap()
+}
+
+fn rendered(connection: &Connection) -> Vec<String> {
+    facts::load_derived_view(connection, &ClaimId::from(CLAIM))
+        .unwrap()
+        .map(|view| view.rendered.actions)
+        .unwrap_or_default()
+}
+
+fn questions(connection: &Connection) -> Vec<Question> {
+    facts::load_derived_view(connection, &ClaimId::from(CLAIM))
+        .unwrap()
+        .map(|view| view.questions)
+        .unwrap_or_default()
+}
+
+/// 每個 tick 的進展指紋：job（含狀態）、candidate、evidence、decision、git 操作結果、ship、candidate ref、
+/// 回答要求、queue 位置與結案。derived view 重寫不算進展。
+fn progress(connection: &Connection) -> Digest {
+    let facts = load(connection);
+    let answers: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM answer_requests WHERE claim_id = ?1",
+            [CLAIM],
+            |row| row.get(0),
+        )
+        .unwrap();
+    Digest::of(&(
+        facts
+            .jobs
+            .iter()
+            .map(|job| format!("{}@{}:{:?}", job.r#ref.job, job.r#ref.attempt, job.state))
+            .collect::<Vec<_>>(),
+        facts
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.id.clone(), candidate.accepted.is_some()))
+            .collect::<Vec<_>>(),
+        facts
+            .evidence
+            .iter()
+            .map(|evidence| evidence.id.clone())
+            .collect::<Vec<_>>(),
+        facts
+            .decisions
+            .iter()
+            .map(|decision| decision.id.clone())
+            .collect::<Vec<_>>(),
+        facts
+            .git_operations
+            .iter()
+            .map(|operation| (operation.id.clone(), operation.result.is_some()))
+            .collect::<Vec<_>>(),
+        facts
+            .ship_candidates
+            .iter()
+            .map(|ship| ship.id.clone())
+            .collect::<Vec<_>>(),
+        facts
+            .candidate_refs
+            .iter()
+            .map(|reference| reference.ref_name.clone())
+            .collect::<Vec<_>>(),
+        answers,
+        (facts.merge_queue.position, facts.merge_queue.is_head),
+        facts.claim.closure.is_some(),
+    ))
+}
+
+fn ready_jobs(facts: &ClaimFacts) -> Vec<Job> {
+    facts
+        .jobs
+        .iter()
+        .filter(|job| job.current && matches!(job.state, JobState::Ready))
+        .cloned()
+        .collect()
+}
+
+/// 模擬 runtime 與 fake harness：啟動 Core 派出的 Ready job，以給定輸出走 production 的 harvest 交易。
+fn harvest(
+    connection: &Connection,
+    job: &Job,
+    payload: serde_json::Value,
+    candidate: Option<Candidate>,
+    evidence: Option<Evidence>,
+) {
+    assert!(write::begin_launch(connection, &job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "runtime".into(),
+        pid: 801,
+        process_start_time: 802,
+        process_group_id: 803,
+        nonce: format!("nonce-{}-{}", job.r#ref.job, job.r#ref.attempt),
+    };
+    write::launch_job(connection, &job.r#ref, &envelope, 12).unwrap();
+    let reserve = facts::load_ledger(connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.reservation == job.reservation && entry.kind == LedgerKind::Reserve)
+        .expect("job reservation");
+    let spent = Units(1).min(reserve.amount);
+    let record = write::HarvestRecord {
+        quality: None,
+        job: job.r#ref.clone(),
+        result: JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id.clone(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            outcome: JobOutcome::Completed { payload },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(0),
+        },
+        isolation: JobIsolation::UidSeparated,
+        candidate,
+        evidence,
+        settle: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("{}-{}-settle", job.r#ref.job, job.r#ref.attempt)),
+            budget: reserve.budget.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Settle,
+            amount: spent,
+            job: Some(job.r#ref.clone()),
+            settlement_key: Some(SettlementKey::new(format!(
+                "{}:{}:terminal",
+                job.r#ref.job, job.r#ref.attempt
+            ))),
+            seq: Seq(0),
+        }),
+        release: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("{}-{}-release", job.r#ref.job, job.r#ref.attempt)),
+            budget: reserve.budget.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Release,
+            amount: Units(reserve.amount.0 - spent.0),
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        }),
+        quota: None,
+    };
+    let outcome = write::harvest_job_result_with_usage(connection, &record, None, 13).unwrap();
+    assert!(
+        matches!(outcome, write::HarvestOutcome::Collected(_)),
+        "{outcome:?}"
+    );
+}
+
+/// fake harness 的 builder 產出：在 target tip 上提交一個檔案（Git candidate）。
+fn git_candidate(fixture: &RepoFixture, facts: &ClaimFacts, job: &Job, file: &str) -> Candidate {
+    let base = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    fixture
+        .cli
+        .run_with_timeout(
+            ["checkout", "--detach", "-f", base.as_ref()],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    let head = fixture.commit_file(file, file.as_bytes(), file);
+    fixture.branch(&format!("thala/{}", job.r#ref.job), &head);
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&job.claim, &head, &base)
+        .unwrap();
+    let accepted = AcceptanceRecord::new(
+        Some(job.r#ref.clone()),
+        None,
+        Seq(0),
+        CandidateChecks {
+            commit_exists: true,
+            lineage_ok: true,
+            within_allowed_scope: true,
+            branch_rules_ok: true,
+            terminal_collected: true,
+        },
+    )
+    .unwrap();
+    Candidate::new(
+        job.claim.clone(),
+        identity,
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
+        },
+        Some(accepted),
+    )
+}
+
+/// production `harvest::build_evidence` 的同形（不呼叫私有函式，逐項重現）：subject 只取自 job 的
+/// ship candidate／candidate 輸入（`evidence_source`），兩者皆無 → 沒有 evidence；gate stage 的
+/// required surfaces 只取 gate 宣告的面（`select_surfaces`），reviewer 取 subject 的全部面；reviewer
+/// 的 criteria＝對到本 stage 的 Review 驗收標準；payload 的 `findings` 為空 → Pass。
+fn production_evidence(
+    facts: &ClaimFacts,
+    job: &Job,
+    payload: &serde_json::Value,
+) -> Option<Evidence> {
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    let (subject, surfaces, candidate_origin) = if let Some(id) = &job.input.ship_candidate_input {
+        let ship = facts.ship_candidates.iter().find(|ship| &ship.id == id)?;
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == ship.source)?;
+        (
+            EvidenceSubject::ShipCandidate(id.clone()),
+            ship.surfaces(candidate, spec_digest).surfaces,
+            candidate.lineage.origin.clone(),
+        )
+    } else if let Some(id) = &job.input.candidate_input {
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == id)?;
+        (
+            EvidenceSubject::Candidate(id.clone()),
+            candidate.surfaces(spec_digest).surfaces,
+            candidate.lineage.origin.clone(),
+        )
+    } else {
+        return None;
+    };
+    let plan = facts.plan.as_ref()?;
+    let stage = plan.stages.iter().find(|stage| stage.id == job.stage)?;
+    let gate = stage.outputs.iter().find_map(|output| match output {
+        StageOutput::Evidence { gate } => facts.gates.iter().find(|definition| {
+            &definition.id == gate
+                && plan
+                    .gate_pins
+                    .iter()
+                    .any(|pin| pin.gate == definition.id && pin.revision == definition.revision)
+        }),
+        _ => None,
+    });
+    let (producer, required_surfaces, criteria, verdict) = match gate {
+        Some(gate) => (
+            EvidenceProducer::Gate {
+                identity: gate.identity(),
+            },
+            gate.evidence_surfaces
+                .iter()
+                .map(|surface| surfaces.get(surface).map(|digest| (*surface, *digest)))
+                .collect::<Option<_>>()?,
+            facts
+                .spec
+                .acceptance_criteria
+                .iter()
+                .filter(|criterion| {
+                    matches!(&criterion.verification, VerificationKind::MachineGate { gate: id } if id == &gate.id)
+                })
+                .map(|criterion| criterion.id.clone())
+                .collect(),
+            thala_domain::agent::gate_verdict_from_exit(Some(0), Vec::new()),
+        ),
+        None if job.persona == Persona::Reviewer
+            && stage.outputs.contains(&StageOutput::Review) =>
+        {
+            let findings: Vec<Finding> =
+                serde_json::from_value(payload.get("findings")?.clone()).ok()?;
+            (
+                EvidenceProducer::Reviewer {
+                    round: job.r#ref.attempt,
+                },
+                surfaces,
+                facts
+                    .spec
+                    .acceptance_criteria
+                    .iter()
+                    .filter(|criterion| {
+                        matches!(criterion.verification, VerificationKind::Review { .. })
+                            && plan.acceptance_mapping.get(&criterion.id)
+                                == Some(&AcceptanceProducer::Stage(stage.id.clone()))
+                    })
+                    .map(|criterion| criterion.id.clone())
+                    .collect(),
+                if findings.is_empty() {
+                    EvidenceVerdict::Pass
+                } else {
+                    EvidenceVerdict::Fail { findings }
+                },
+            )
+        }
+        None => return None,
+    };
+    Evidence::new(
+        Evidence {
+            id: EvidenceId::from(format!(
+                "e-{}",
+                &Digest::of(&(&job.r#ref, &subject, &producer, Some(0))).to_string()[..16]
+            )),
+            claim: job.claim.clone(),
+            subject,
+            producer,
+            criteria,
+            required_surfaces,
+            verdict,
+            origin: job.r#ref.clone(),
+            provenance: Provenance {
+                agent_model: job.agent_model.clone(),
+                persona: job.persona,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: Some(candidate_origin),
+            },
+            freshness: None,
+            accepted: true,
+        },
+        job.persona,
+    )
+    .ok()
+}
+
+/// selector reviewer 的 evidence：accepted、出自 `select` stage 的 job、subject 為 candidate、涵蓋 AC-1。
+fn selection_evidence(facts: &ClaimFacts) -> Vec<Evidence> {
+    facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.accepted
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(evidence.subject, EvidenceSubject::Candidate(_))
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+                && facts
+                    .jobs
+                    .iter()
+                    .any(|job| job.r#ref == evidence.origin && job.stage == StageId::from("select"))
+        })
+        .cloned()
+        .collect()
+}
+
+fn selection_edges(connection: &Connection) -> Vec<(String, String)> {
+    connection
+        .prepare(
+            "SELECT parent_candidate_id, child_candidate_id FROM candidate_edges
+              WHERE kind = 'selection' ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn answer(connection: &Connection, question: Question, answer: AnswerRecord) {
+    write::request_answer(
+        connection,
+        &AnswerRequest {
+            claim: ClaimId::from(CLAIM),
+            question,
+            answer,
+            origin: DecisionOrigin::MainAgentCli,
+        },
+    )
+    .unwrap();
+}
+
+/// F-WF6（§11.2 第 9 點 (b)）：coverage lane 的 GenerateSelect 根 claim，3 個 generator candidate →
+/// selector 產生 selection evidence → 主 agent 的 CandidateSelected decision → 被選中者走 ship 路徑到
+/// done；未選中的 candidate ref 依引用規則保留。退化會紅：selection evidence 缺、未選中但被引用的 ref
+/// 被回收、任一 tick 沒有進展或在 tick 上限內未到達結案。
+#[test]
+fn s9_generate_select_daemon_e2e() {
+    let mut fixture = RepoFixture::init(false);
+    let connection = open_in_memory().unwrap();
+    let (claim, lane) = seed(&fixture, &connection);
+    let config = m4_fixture_config(&fixture, &claim);
+    std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+    std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+    let mut tips = TargetTipWatch::default();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT lane_id FROM claim_lanes WHERE claim_id = ?1",
+                [CLAIM],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        lane
+    );
+
+    let mut log: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut generated = 0_usize;
+    let mut recommended: Option<CandidateId> = None;
+    let mut closed_at = None;
+    for round in 1..=TICK_LIMIT {
+        let before = progress(&connection);
+        tick(&connection, &config, &mut fixture, &mut tips);
+        let facts = load(&connection);
+        log.push((round, rendered(&connection)));
+        if facts.claim.closure.is_some() {
+            closed_at = Some(round);
+            break;
+        }
+        for job in ready_jobs(&facts) {
+            let facts = load(&connection);
+            match (job.persona, job.stage.as_ref()) {
+                (Persona::Builder, "gen") => {
+                    generated += 1;
+                    let candidate = git_candidate(
+                        &fixture,
+                        &facts,
+                        &job,
+                        &format!("alternative-{generated}.md"),
+                    );
+                    harvest(
+                        &connection,
+                        &job,
+                        serde_json::json!({"status": "ok"}),
+                        Some(candidate),
+                        None,
+                    );
+                }
+                (Persona::Reviewer, "select") => {
+                    // selector 只看 seed inputs（三個 candidate 的 BuildId），推薦其中一個。
+                    let considered = facts
+                        .candidates
+                        .iter()
+                        .filter(|candidate| candidate.accepted.is_some())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        considered.len(),
+                        3,
+                        "selector 必須在 3 個 candidate 齊全後才派出"
+                    );
+                    for candidate in &considered {
+                        assert_eq!(
+                            job.input.seed_inputs.get(candidate.id.as_ref()),
+                            Some(&BuildId::of_candidate(&candidate.identity).0),
+                            "selector 的 seed inputs 必須列出每個 candidate"
+                        );
+                    }
+                    let pick = considered[1].id.clone();
+                    let payload = serde_json::json!({"findings": [], "recommended": pick});
+                    let evidence = production_evidence(&facts, &job, &payload);
+                    harvest(&connection, &job, payload, None, evidence);
+                    let selected = selection_evidence(&load(&connection));
+                    assert!(
+                        selected
+                            .iter()
+                            .any(|evidence| evidence.subject == EvidenceSubject::Candidate(pick.clone())),
+                        "selection evidence 缺：selector job {}@{}（candidate_input={:?}、seed_inputs={} 個）\
+                         收取後沒有以被推薦 candidate 為 subject、涵蓋 AC-1 的 accepted reviewer evidence；\
+                         production `harvest::evidence_source` 只取 candidate／ship candidate 輸入，\
+                         selector 兩者皆無 → `build_evidence` 回 None：{selected:?}",
+                        job.r#ref.job,
+                        job.r#ref.attempt,
+                        job.input.candidate_input,
+                        job.input.seed_inputs.len()
+                    );
+                    recommended = Some(pick);
+                }
+                _ => {
+                    let payload = serde_json::json!({"status": "ok", "findings": []});
+                    let evidence = production_evidence(&facts, &job, &payload);
+                    assert!(
+                        evidence.is_some(),
+                        "{}（{}）的 evidence 組不出來：{:?}",
+                        job.r#ref.job,
+                        job.stage,
+                        job.input
+                    );
+                    harvest(&connection, &job, payload, None, evidence);
+                }
+            }
+        }
+        for question in questions(&connection) {
+            match &question {
+                Question::SelectCandidate { .. } => {
+                    let pick = recommended
+                        .clone()
+                        .expect("SelectCandidate 出現在 selector 之後");
+                    answer(
+                        &connection,
+                        question,
+                        AnswerRecord::Select { candidate: pick },
+                    );
+                }
+                Question::FinalApproval(_) => answer(&connection, question, AnswerRecord::Approve),
+                _ => {}
+            }
+        }
+        assert_ne!(
+            before,
+            progress(&connection),
+            "第 {round} 個 tick 沒有任何進展（流程卡住）：{:?}",
+            log.last()
+        );
+    }
+    let closed_at =
+        closed_at.unwrap_or_else(|| panic!("在 {TICK_LIMIT} 個 tick 內未到達結案：{log:#?}"));
+
+    let facts = load(&connection);
+    let selected = recommended.expect("selector 必須推薦一個 candidate");
+    // 三個 generator candidate，皆出自 gen stage 的 job、皆已接受。
+    let generator_candidates = facts
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            matches!(&candidate.lineage.origin, CandidateOrigin::JobOutput(origin)
+                if facts.jobs.iter().any(|job| &job.r#ref == origin && job.stage == StageId::from("gen")))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        generator_candidates.len(),
+        3,
+        "{closed_at}: {:?}",
+        facts.candidates
+    );
+    assert!(generator_candidates
+        .iter()
+        .all(|candidate| candidate.accepted.is_some()));
+    let all: BTreeSet<CandidateId> = generator_candidates
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .collect();
+
+    // selection evidence 與主 agent 的 decision（considered＝三個 candidate）；store 寫 selection edge。
+    let evidence = selection_evidence(&facts);
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    assert_eq!(
+        evidence[0].subject,
+        EvidenceSubject::Candidate(selected.clone())
+    );
+    let decision = facts
+        .decisions
+        .iter()
+        .find_map(|decision| match &decision.kind {
+            DecisionKind::CandidateSelected {
+                selected: chosen,
+                considered,
+                spec_version,
+                ..
+            } => Some((
+                decision.id.clone(),
+                chosen.clone(),
+                considered.clone(),
+                *spec_version,
+            )),
+            _ => None,
+        })
+        .expect("CandidateSelected decision");
+    assert_eq!(decision.1, selected);
+    assert_eq!(decision.2, all);
+    assert_eq!(decision.3, facts.spec.version);
+    let origin: String = connection
+        .query_row(
+            "SELECT origin FROM decisions WHERE decision_id = ?1",
+            [decision.0.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(origin, "main_agent_cli");
+    let unselected: Vec<&CandidateId> = all.iter().filter(|id| **id != selected).collect();
+    assert_eq!(
+        selection_edges(&connection),
+        unselected
+            .iter()
+            .map(|id| (id.to_string(), selected.to_string()))
+            .collect::<Vec<_>>()
+    );
+
+    // 被選中者走 ship 路徑：done 綁的 ship 以 selected 為 source，FormShipCandidate／Merge 成功，
+    // target 只含被選中 candidate 的變更。
+    let Some(Closure::Done(done)) = &facts.claim.closure else {
+        panic!("claim 必須以 done 結案：{:?}", facts.claim.closure);
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| ship.id == done.ship_candidate)
+        .unwrap();
+    assert_eq!(ship.source, selected);
+    for kind in [GitOperationKind::FormShipCandidate, GitOperationKind::Merge] {
+        assert!(
+            facts
+                .git_operations
+                .iter()
+                .any(|operation| operation.kind == kind
+                    && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))),
+            "{kind:?} 必須成功"
+        );
+    }
+    let tip = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    assert_eq!(tip, done.merge_commit);
+    let tracked = String::from_utf8(
+        fixture
+            .cli
+            .run_with_timeout(
+                ["ls-tree", "-r", "--name-only", tip.as_ref()],
+                Duration::from_secs(10),
+            )
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let files = generator_candidates
+        .iter()
+        .map(|candidate| {
+            let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
+                unreachable!()
+            };
+            let index = facts
+                .jobs
+                .iter()
+                .filter(|job| job.stage == StageId::from("gen"))
+                .position(|job| &job.r#ref == origin)
+                .unwrap();
+            (
+                candidate.id.clone(),
+                format!("alternative-{}.md", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (candidate, file) in &files {
+        assert_eq!(
+            tracked.lines().any(|line| line == file),
+            *candidate == selected,
+            "{file}：只有被選中 candidate 的變更進 target"
+        );
+    }
+
+    // 未選中的 candidate ref 依引用規則保留（candidate_ref_required：已接受或被 evidence 引用者）：
+    // 結案後三個 ref 都仍登記、未回收，且 Git ref 仍指向各自的 commit。
+    for candidate in &generator_candidates {
+        assert!(candidate_ref_required(
+            candidate,
+            &facts.evidence,
+            &facts.children
+        ));
+        let reference = facts
+            .candidate_refs
+            .iter()
+            .find(|reference| reference.candidate == candidate.id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} 沒有 candidate ref：{:?}",
+                    candidate.id, facts.candidate_refs
+                )
+            });
+        assert!(
+            reference.recycled_by.is_none(),
+            "{} 的 ref 被回收：{reference:?}",
+            candidate.id
+        );
+        let CandidateIdentity::Git { .. } = &candidate.identity else {
+            panic!("generate/select 樣本是 Git candidate");
+        };
+        let created = facts
+            .git_operations
+            .iter()
+            .find(|operation| operation.id == reference.created_by)
+            .unwrap();
+        assert_eq!(created.kind, GitOperationKind::CreateCandidateRef);
+        assert_eq!(
+            fixture.cli.resolve_ref(&reference.ref_name).unwrap(),
+            created.expected_source,
+            "{} 的 Git ref 必須保留在 candidate 的 commit",
+            reference.ref_name
+        );
+    }
+}

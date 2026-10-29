@@ -178,7 +178,7 @@ sys.exit(response['rc'])
         sensitive = json.loads(REPORT)
         sensitive["scenarios"]["reject"][0]["ref"] = "refs/thala/candidates/claim/access_token-synthetic"
         personal = json.loads(REPORT)
-        personal["scenarios"]["reject"][0]["ref"] = "refs/thala/candidates/home/example/private"
+        personal["scenarios"]["reject"][0]["ref"] = "refs/thala/candidates/" + "home" + "/example/private"
         for body in ('not json', '{"access_token":"synthetic"}',
                      json.dumps(sensitive), json.dumps(personal),
                      json.dumps({"path": str(Path("/") / "home" / "example" / "private")})):

@@ -206,6 +206,27 @@ pub fn sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u6
     }
 }
 
+/// local gate job 的空白名單解析紀錄（rv5 #3）：同 job attempt 已有紀錄 → 冪等。
+pub fn record_empty_allowlist(
+    connection: &Connection,
+    job: &JobRef,
+    now_unix: u64,
+) -> io::Result<()> {
+    let record = EgressResolutionRecord {
+        job: job.clone(),
+        // 契約凍結：`HarnessKind` 沒有 local 變體；gate 以空 hosts／ips 辨識，harness 欄僅為佔位。
+        harness: HarnessKind::Codex,
+        hosts: BTreeSet::new(),
+        ips: BTreeSet::new(),
+        unresolved: Vec::new(),
+        recorded_unix: now_unix,
+        recorded_seq: Seq(0),
+    };
+    thala_store::write::record_egress_resolution(connection, &record)
+        .map(|_| ())
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 /// launch 時把 `egress_allowlist[harness]` 的主機名解析成 IP 集合並寫入 store 的 `egress_resolutions`（§9.3 第 2 點）。
 ///
 /// 容器 UidSeparated 下 Core 非 root，解析紀錄由 root daemon 寫入 store、Core 只讀（WP8 第四次審查裁決）。
@@ -330,6 +351,44 @@ pub fn job_egress_verdict(
         proxy_events,
         provider_hosts,
     ))
+}
+
+/// local gate job 沒有 harness 白名單（WP8 rv5 #3 裁決）：launch 以空 hosts／ips 的解析紀錄表示「白名單為空」。
+/// 時窗內有歸因到該 job 的 host 外連 → `Violation`；沒有 → `Clean`。缺解析紀錄由呼叫端判 `NoHostEvidence`。
+pub fn gate_egress_verdict(
+    connection: &Connection,
+    job: &JobRef,
+    window: (u64, u64),
+    host_events: &[EgressHostEventRecord],
+) -> Result<EgressVerdict, StoreError> {
+    let samples = thala_store::facts::load_egress_samples(connection)?;
+    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    let joined = join_connection_names(host_events);
+    let mut remote_addrs = Vec::new();
+    let mut hosts = Vec::new();
+    for event in joined
+        .iter()
+        .filter(|event| !daemon_dns_event(event, &resolutions))
+        .filter(|event| host_event_belongs_to(job, window, event, &samples))
+    {
+        if !remote_addrs.contains(&event.remote_addr) {
+            remote_addrs.push(event.remote_addr.clone());
+        }
+        if let Some(host) = event.sni.as_ref().or(event.dns_qname.as_ref()) {
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
+            }
+        }
+    }
+    Ok(if remote_addrs.is_empty() {
+        EgressVerdict::Clean
+    } else {
+        EgressVerdict::Violation {
+            job: Some(job.clone()),
+            remote_addrs,
+            hosts,
+        }
+    })
 }
 
 /// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`domain_container_egress_verdict`]。

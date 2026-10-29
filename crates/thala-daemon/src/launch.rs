@@ -2330,8 +2330,8 @@ fn resolve_configured_program(
     ))
 }
 
-/// 依 job 的 agent model 把白名單解析寫入 store：有 harness 者解析其白名單，gate／Local job 無 harness
-/// （`egress_resolutions.harness` 為必填）不寫紀錄，其餘無法辨識的 harness 回 `Err`（呼叫端 fail-closed 拒絕 launch）。
+/// 依 job 的 agent model 把白名單解析寫入 store：有 harness 者解析其白名單，local gate job 寫一筆空白名單
+/// 紀錄（rv5 #3：以空 hosts／ips 表示「白名單為空」，不得略過），其餘無法辨識的 harness 回 `Err`（呼叫端 fail-closed 拒絕 launch）。
 fn record_launch_allowlist(
     connection: &rusqlite::Connection,
     config: &crate::config::DaemonConfig,
@@ -2347,7 +2347,9 @@ fn record_launch_allowlist(
             unix_now(),
         )
         .map(|_| ()),
-        None if *agent_model == thala_domain::authorization::AgentModel::local_gate() => Ok(()),
+        None if *agent_model == thala_domain::authorization::AgentModel::local_gate() => {
+            crate::trial_sampler::record_empty_allowlist(connection, job, unix_now())
+        }
         None => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unknown harness for egress allowlist record",

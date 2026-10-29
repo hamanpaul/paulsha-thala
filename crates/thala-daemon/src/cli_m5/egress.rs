@@ -160,6 +160,27 @@ pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliE
                 continue;
             }
         }
+        // local gate job 沒有 harness：launch 寫空白名單紀錄（rv5 #3），判定走 gate 路徑。
+        let is_gate = harness == "local";
+        let gate_resolved = is_gate
+            && trusted_window.is_some()
+            && resolutions
+                .iter()
+                .any(|r| r.job == job && r.hosts.is_empty() && r.ips.is_empty());
+        if gate_resolved {
+            let (start, end) = trusted_window.expect("gate_resolved 蘊含可信時窗");
+            let verdict =
+                trial_sampler::gate_egress_verdict(&tx, &job, (start, end), &input.events)
+                    .map_err(|_| CliError::Store)?;
+            let suspect = suspicious(&verdict) || was_suspect(&job);
+            windows.push((job.clone(), start, end));
+            report.jobs.push(JobVerdict {
+                job,
+                egress_suspect: suspect,
+                verdict,
+            });
+            continue;
+        }
         let resolved = trusted_window.and_then(|_| {
             let expected: HarnessKind =
                 serde_json::from_value(serde_json::Value::String(harness)).ok()?;

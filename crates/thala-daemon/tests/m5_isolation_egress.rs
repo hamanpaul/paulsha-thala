@@ -2683,7 +2683,7 @@ fn m5_egr2_empty_allowlist_still_recorded_in_store() {
     );
 }
 
-// 審查 #3a：每個有 harness 的 launch job 都有白名單解析紀錄（含 copilot）；gate（Local）job 無 harness 不寫；
+// 審查 #3a：每個有 harness 的 launch job 都有白名單解析紀錄（含 copilot）；gate（Local）job 寫空白名單紀錄；
 // 未知 harness 回 Err（launch 端 fail-closed 拒絕）。
 #[test]
 fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
@@ -2711,12 +2711,9 @@ fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
 
     let gate_job = egr_job_two();
     record(&connection, &config, &gate_job, &AgentModel::local_gate()).expect("gate job 不失敗");
-    assert!(
-        load_egress_resolutions(&connection, Some(&gate_job))
-            .unwrap()
-            .is_empty(),
-        "gate job 無 harness，不寫 store 紀錄"
-    );
+    let gate_rows = load_egress_resolutions(&connection, Some(&gate_job)).unwrap();
+    assert_eq!(gate_rows.len(), 1, "gate job 須寫空白名單紀錄（rv5 #3）");
+    assert!(gate_rows[0].hosts.is_empty() && gate_rows[0].ips.is_empty());
 
     let unknown = AgentModel {
         harness: "mystery".into(),
@@ -2726,9 +2723,13 @@ fn m5_egr2_launch_records_allowlist_for_copilot_and_gate_jobs() {
         record(&connection, &config, &gate_job, &unknown).is_err(),
         "未知 harness 須 fail-closed"
     );
-    assert!(load_egress_resolutions(&connection, Some(&gate_job))
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        load_egress_resolutions(&connection, Some(&gate_job))
+            .unwrap()
+            .len(),
+        1,
+        "未知 harness 不得追加紀錄"
+    );
 }
 
 // F-EGR2（real-launch 接線，審查 #14 / finding #14）：`launch_ready_jobs` 必須把白名單解析寫入

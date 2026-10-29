@@ -16,6 +16,7 @@ use thala_domain::claim::Claim;
 use thala_domain::closure::Closure;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{ModelEvidenceView, QualityCaptureKind, ReviewQualityRecord};
+use thala_domain::facts::IsolationIncidentRecord;
 use thala_domain::ids::{
     BudgetId, ChildName, ClaimId, DecisionId, EvidenceId, JobId, LedgerEntryId, NonEmptyString,
     ReservationId, Seq, ShipCandidateId, StageId,
@@ -1076,27 +1077,49 @@ type IsolationIncidentRow = (String, JobRef, ClaimId, String, String, String, u6
 pub fn load_isolation_incidents(
     connection: &Connection,
 ) -> Result<Vec<IsolationIncidentRow>, StoreError> {
-    load_isolation_incidents_by_status(connection, false, false)
+    load_isolation_incidents_by_status(connection, false, false, None)
 }
 
 /// ISO-1 尚無 resolution 的事故；列形狀與 [`load_isolation_incidents`] 相同。
 pub fn load_unresolved_isolation_incidents(
     connection: &Connection,
 ) -> Result<Vec<IsolationIncidentRow>, StoreError> {
-    load_isolation_incidents_by_status(connection, true, false)
+    load_isolation_incidents_by_status(connection, true, false, None)
 }
 
 /// ISO-1 尚無 cleanup 的事故；無論是否已裁決。列形狀與 [`load_isolation_incidents`] 相同。
 pub fn load_isolation_incidents_pending_cleanup(
     connection: &Connection,
 ) -> Result<Vec<IsolationIncidentRow>, StoreError> {
-    load_isolation_incidents_by_status(connection, false, true)
+    load_isolation_incidents_by_status(connection, false, true, None)
+}
+
+/// ISO-3：`ClaimFacts.unresolved_isolation_incidents`——本 claim 尚無 resolution 的事故（清理與否不論），
+/// 依 detected_seq、incident_id 排序。
+pub(crate) fn load_claim_unresolved_isolation_incidents(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<IsolationIncidentRecord>, StoreError> {
+    Ok(
+        load_isolation_incidents_by_status(connection, true, false, Some(claim))?
+            .into_iter()
+            .map(
+                |(incident_id, job, _, _, kind, ..)| IsolationIncidentRecord {
+                    incident_id,
+                    job: job.job,
+                    attempt: job.attempt,
+                    kind,
+                },
+            )
+            .collect(),
+    )
 }
 
 fn load_isolation_incidents_by_status(
     connection: &Connection,
     unresolved_only: bool,
     pending_cleanup_only: bool,
+    claim: Option<&ClaimId>,
 ) -> Result<Vec<IsolationIncidentRow>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT i.incident_id, i.job_id, i.attempt, i.claim_id, i.phase, i.kind, i.reason,
@@ -1105,23 +1128,28 @@ fn load_isolation_incidents_by_status(
                                      WHERE r.incident_id = i.incident_id))
            AND (?2 = 0 OR NOT EXISTS (SELECT 1 FROM isolation_incident_cleanups c
                                      WHERE c.incident_id = i.incident_id))
+           AND (?3 IS NULL OR i.claim_id = ?3)
          ORDER BY i.detected_seq, i.incident_id",
     )?;
-    let rows = statement.query_map(params![unresolved_only, pending_cleanup_only], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            JobRef {
-                job: JobId::from(row.get::<_, String>(1)?),
-                attempt: row.get(2)?,
-            },
-            ClaimId::from(row.get::<_, String>(3)?),
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, i64>(7)?,
-            row.get::<_, i64>(8)?,
-        ))
-    })?;
+    let claim = claim.map(|claim| claim.as_ref());
+    let rows = statement.query_map(
+        params![unresolved_only, pending_cleanup_only, claim],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                JobRef {
+                    job: JobId::from(row.get::<_, String>(1)?),
+                    attempt: row.get(2)?,
+                },
+                ClaimId::from(row.get::<_, String>(3)?),
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        },
+    )?;
     rows.map(|row| {
         let (id, job, claim, phase, kind, reason, unix, seq) = row?;
         Ok((

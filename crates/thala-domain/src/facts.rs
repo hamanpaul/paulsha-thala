@@ -7,7 +7,7 @@ use crate::decision::Decision;
 use crate::evidence::Evidence;
 use crate::gate::{Gate, GateIdentity};
 use crate::git_operation::GitOperation;
-use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, Seq};
+use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, JobId, Seq};
 use crate::job::{Job, JobResult};
 use crate::judgment::Judgment;
 use crate::merge_queue::MergeQueueView;
@@ -79,6 +79,21 @@ pub struct ClaimFacts {
     /// M5 additive（§4.3a）：store 由 child_claim_spawns 讀出。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_spawns: Vec<crate::child_claim::ChildClaimSpawnRecord>,
+    /// ISO-3 additive：store 由 isolation_incidents 讀出本 claim 尚無 resolution 的事故（依 detected_seq）。
+    /// 非空時 Core 推導整張開放 claim 受阻；已裁決的歷史事故不在此列。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_isolation_incidents: Vec<IsolationIncidentRecord>,
+}
+
+/// ISO-3：未裁決隔離事故的推導所需欄位（phase、reason、時間留在 store）。
+/// `kind` 為 isolation_incidents.kind 的字串（leak、residue、missing、diverged…）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationIncidentRecord {
+    pub incident_id: String,
+    pub job: JobId,
+    pub attempt: u32,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +311,7 @@ pub(crate) mod tests {
             launch_pending_jobs: BTreeSet::new(),
             adopted_skill_list: None,
             child_spawns: Vec::new(),
+            unresolved_isolation_incidents: Vec::new(),
         }
     }
 

@@ -116,6 +116,7 @@ mod linux_monitor {
                 results: vec![fixture.job_result.clone()],
                 usage: None,
                 trace: None,
+                isolation_suspect: false,
             })
         );
         assert!(matches!(
@@ -309,6 +310,7 @@ mod windows_monitor {
                 results: vec![fixture.job_result.clone()],
                 usage: None,
                 trace: None,
+                isolation_suspect: false,
             })
         );
         for target in [
@@ -520,6 +522,7 @@ fn s15_3_inspect_allows_a_job_without_result_or_runtime() {
             results: Vec::new(),
             usage: None,
             trace: None,
+            isolation_suspect: false,
         })
     );
 }

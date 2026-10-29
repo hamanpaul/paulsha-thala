@@ -1791,6 +1791,11 @@ pub enum BlockedReason {
         name: ChildName,
         reason: crate::child_claim::ChildClaimRefusalReason,
     },
+    // ISO-3 additive（比照 ChildClaim）：claim 有未裁決的隔離事故；kind 為 isolation_incidents.kind 字串。
+    IsolationIncident {
+        job: JobRef,
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2121,6 +2126,9 @@ pub fn derive_next_step(
             definitions.low_confidence.clone(),
         ));
     }
+    if !facts.unresolved_isolation_incidents.is_empty() {
+        return isolation_incident_blocked(facts, reconciled, definitions, criteria, diagnostics);
+    }
     let mut effective_facts = current_facts.clone();
     if facts.authorization_latest_version > facts.claim.authorization_version {
         if let Some(latest) = facts
@@ -2222,6 +2230,47 @@ pub fn derive_next_step(
         step.selection_traces = selection_traces;
     }
     derivation
+}
+
+// ISO-3：未裁決的隔離事故是 stop-the-line。開放 claim 整張受阻，不跑 producer、授權、排程與 close
+// 推導（不派任何 stage 的 ReadyJob、不發 judgment）；trace 只留 reconcile 與 criteria。只有 owner 裁決
+// 能解除，ResolveBlocked 的回答清不掉事故，所以截止後也不轉成提問。同 job＋kind 只留一個，依偵測序。
+fn isolation_incident_blocked(
+    facts: &ClaimFacts,
+    reconciled: Reconciled,
+    definitions: DefinitionStatus,
+    criteria: Vec<AcceptanceCriterionEvaluation>,
+    diagnostics: Vec<Diagnostic>,
+) -> Derivation {
+    let mut actions = Vec::new();
+    for incident in &facts.unresolved_isolation_incidents {
+        let action = NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident {
+                job: JobRef {
+                    job: incident.job.clone(),
+                    attempt: incident.attempt,
+                },
+                kind: incident.kind.clone(),
+            },
+        };
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    let trace = DerivationTrace {
+        reconciled,
+        definitions,
+        criteria,
+        producers: Vec::new(),
+        authorized: Vec::new(),
+        removed: Vec::new(),
+        scheduled: Vec::new(),
+        judgments: Vec::new(),
+        queue_event: None,
+        derived_approval: None,
+    };
+    let first = actions.remove(0);
+    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
 }
 
 // Project the authorization and scheduling decisions already made in this derivation.
@@ -7553,6 +7602,7 @@ mod wp7_tests {
                 BlockedReason::RequiredSkillMissing { .. } => "required_skill_missing",
                 BlockedReason::NoLegalPath { .. } => "no_legal_path",
                 BlockedReason::ChildClaim { .. } => "child_claim",
+                BlockedReason::IsolationIncident { .. } => "isolation_incident",
             }
         }
 

@@ -3757,3 +3757,143 @@ fn m5_iso5_resolve_retry_withdraw_and_cleanup_commit_in_single_transaction() {
     assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
     assert!(facts::witness_check(&conn).unwrap().is_empty());
 }
+
+// ISO-3：ClaimFacts 共同載入器只帶本 claim 尚未裁決的事故；清理證據不等於裁決，裁決後歷史仍保留。
+fn iso5_other_claim_job(conn: &Connection, claim: &ClaimId) -> (ClaimId, JobRef) {
+    let loaded = facts::load_claim_facts(conn, claim).unwrap();
+    let mut other = loaded.claim.clone();
+    other.id = ClaimId::from("claim-iso5-other");
+    other.root = other.id.clone();
+    write::insert_claim(conn, &other).unwrap();
+    write::insert_authorization_version(
+        conn,
+        &other.id,
+        other.authorization_version,
+        &loaded.authorization,
+    )
+    .unwrap();
+    let mut job = loaded.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from("iso5-other-job"),
+        attempt: 1,
+    };
+    job.claim = other.id.clone();
+    job.reservation = ReservationId::from("reservation-iso5-other");
+    job.current = false;
+    write::insert_job(conn, &job).unwrap();
+    (other.id, job.r#ref)
+}
+
+fn iso5_facts_incident(
+    id: &str,
+    job: &JobRef,
+    kind: &str,
+) -> thala_domain::facts::IsolationIncidentRecord {
+    thala_domain::facts::IsolationIncidentRecord {
+        incident_id: id.to_owned(),
+        job: job.job.clone(),
+        attempt: job.attempt,
+        kind: kind.to_owned(),
+    }
+}
+
+#[test]
+fn m5_iso5_facts_loader_lists_only_unresolved_incidents_of_this_claim() {
+    let (conn, claim, job) = iso5_job();
+    assert!(facts::load_claim_facts(&conn, &claim)
+        .unwrap()
+        .unresolved_isolation_incidents
+        .is_empty());
+    let (other_claim, other_job) = iso5_other_claim_job(&conn, &claim);
+    let resolved = iso5_incident(&conn, &claim, &job, "before_agent");
+    let other = write::record_isolation_incident(
+        &conn,
+        &other_job,
+        &other_claim,
+        "before_agent",
+        "residue",
+        "foreign residue",
+        21,
+    )
+    .unwrap();
+    let cleaned = write::record_isolation_incident(
+        &conn,
+        &job,
+        &claim,
+        "agent_exited",
+        "diverged",
+        "peer mode changed",
+        22,
+    )
+    .unwrap();
+    let pending = write::record_isolation_incident(
+        &conn,
+        &job,
+        &claim,
+        "before_harvest",
+        "missing",
+        "no before_harvest digest",
+        23,
+    )
+    .unwrap();
+    iso5_resolution(&conn, &resolved, "retry");
+    iso5_cleanup(&conn, &cleaned); // 清理證據不等於 owner 已裁決。
+
+    let loaded = facts::load_claim_facts(&conn, &claim).unwrap();
+    assert_eq!(
+        loaded.unresolved_isolation_incidents,
+        vec![
+            iso5_facts_incident(&cleaned, &job, "diverged"),
+            iso5_facts_incident(&pending, &job, "missing"),
+        ],
+        "本 claim 未裁決者依 detected_seq；已裁決與他 claim 的事故不在其中"
+    );
+    assert_eq!(
+        facts::load_claim_facts(&conn, &other_claim)
+            .unwrap()
+            .unresolved_isolation_incidents,
+        vec![iso5_facts_incident(&other, &other_job, "residue")]
+    );
+    // 歷史（suspect 的來源）不因裁決或清理而隱藏。
+    assert_eq!(facts::load_isolation_incidents(&conn).unwrap().len(), 4);
+}
+
+#[test]
+fn m5_iso5_facts_loaded_incident_blocks_claim_until_owner_resolution() {
+    use thala_domain::next_step::{derive_next_step, BlockedReason, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+
+    let derive = |loaded: &ClaimFacts| {
+        let git = facts_git_for_test(loaded);
+        match derive_next_step(loaded, &git, &DeterministicFallback) {
+            Derivation::Continue(step) => step.actions().to_vec(),
+            Derivation::Close(closure) => panic!("open claim closed: {closure:?}"),
+        }
+    };
+    let (conn, claim, job) = iso5_job();
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let blocked = derive(&facts::load_claim_facts(&conn, &claim).unwrap());
+    assert_eq!(
+        blocked,
+        vec![NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident {
+                job: job.clone(),
+                kind: "leak".into(),
+            },
+        }]
+    );
+
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+    let loaded = facts::load_claim_facts(&conn, &claim).unwrap();
+    assert!(loaded.unresolved_isolation_incidents.is_empty());
+    assert!(!derive(&loaded).iter().any(|action| matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident { .. }
+        }
+    )));
+    let history = facts::load_isolation_incidents(&conn).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!((&history[0].0, &history[0].1), (&incident, &job));
+}

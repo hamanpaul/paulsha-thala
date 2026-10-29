@@ -1510,3 +1510,205 @@ fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {
     assert_eq!(unattested_rows(&report), 1, "{:?}", report.witness);
     assert!(blocks_on_witness(&fixture, &report));
 }
+
+#[cfg(test)]
+mod x7_report_fixture_tests {
+    use super::*;
+    use thala_daemon::cli_m5::report::x7::{x7_summary, X7DirectionKind};
+    use thala_domain::measurement::{CohortItemView, ControlSampleRecord, NormalizedCostRecord};
+
+    #[allow(clippy::too_many_arguments)]
+    fn x7_item(
+        issue: &str,
+        outcome: &str,
+        raw_wall_secs: u64,
+        first_review_pass: bool,
+        rework_attempts: u32,
+        counted_interventions: u32,
+        cost_micros: u64,
+        unpriced_jobs: u32,
+    ) -> CohortItemView {
+        serde_json::from_value(serde_json::json!({
+            "item": {"repo": "owner/repo", "issue": issue},
+            "claims": [],
+            "child_claims": [],
+            "outcome": outcome,
+            "first_claim_outcome": outcome,
+            "reopen_count": 0,
+            "clocks": [],
+            "raw_wall_secs": raw_wall_secs,
+            "adjusted_wall_secs": raw_wall_secs,
+            "interventions": [],
+            "counted_interventions": counted_interventions,
+            "distinct_counted_kinds": 0,
+            "first_review_pass": first_review_pass,
+            "review_rounds": 0,
+            "rework_attempts": rework_attempts,
+            "cost": {"micros": cost_micros, "estimated_jobs": 0, "unpriced_jobs": unpriced_jobs},
+            "regression_found": null
+        }))
+        .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn x7_control(
+        issue: &str,
+        started_unix: u64,
+        finished_unix: u64,
+        scratch_merged: bool,
+        first_review_passed: bool,
+        rework_rounds: u32,
+        interventions: u32,
+        cost_micros: u64,
+    ) -> (ControlSampleRecord, NormalizedCostRecord) {
+        (
+            serde_json::from_value(serde_json::json!({
+                "pair": {"repo": "owner/repo", "issue": issue},
+                "control_issue": 10,
+                "arm": "direct_subagent",
+                "agent_model": {"harness": "claude", "model": "haiku"},
+                "reviewer": {"harness": "claude", "model": "haiku"},
+                "usage_source": "harness_events",
+                "raw_usage_digest": "abc",
+                "size_bucket": "small",
+                "harness_version": "v1",
+                "image_id": "img",
+                "base_commit": "a".repeat(40),
+                "started_unix": started_unix,
+                "finished_unix": finished_unix,
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "requests": 1,
+                "first_review_passed": first_review_passed,
+                "mergeable": true,
+                "integration_gate_passed": true,
+                "scratch_merged": scratch_merged,
+                "regression_found": null,
+                "rework_rounds": rework_rounds,
+                "interventions": interventions,
+                "load_avg_start_milli": 0,
+                "notes": ""
+            }))
+            .unwrap(),
+            NormalizedCostRecord {
+                micros: cost_micros,
+                estimated_jobs: 0,
+                unpriced_jobs: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn x7_cost_ratio_threshold_and_m6_strict_flag() {
+        let freeze = sample_freeze("owner/repo");
+        let summary = x7_summary(
+            &[x7_item("9", "merged", 120, true, 1, 2, 1_400, 0)],
+            &[x7_control("9", 100, 200, true, true, 2, 1, 1_000)],
+            &freeze,
+            0,
+        );
+        assert_eq!(summary.cost_ratio_milli, Some(1_400));
+        assert!(summary.cost_side_passed);
+        assert!(!summary.m6_target_met);
+        assert!(summary.text.contains("未達 M6 <1.0"), "{}", summary.text);
+
+        let summary = x7_summary(
+            &[x7_item("9", "merged", 120, true, 1, 2, 1_600, 0)],
+            &[x7_control("9", 100, 200, true, true, 2, 1, 1_000)],
+            &freeze,
+            0,
+        );
+        assert_eq!(summary.cost_ratio_milli, Some(1_600));
+        assert!(!summary.cost_side_passed);
+    }
+
+    #[test]
+    fn x7_unpriced_model_blocks_cost_side() {
+        let freeze = sample_freeze("owner/repo");
+        let summary = x7_summary(
+            &[x7_item("9", "merged", 120, true, 1, 2, 2_000, 1)],
+            &[x7_control("9", 100, 200, true, true, 2, 1, 1_000)],
+            &freeze,
+            0,
+        );
+        assert_eq!(summary.cost_ratio_milli, None);
+        assert!(summary.text.contains("成本面不可判"), "{}", summary.text);
+    }
+
+    #[test]
+    fn m5_jpv11_provider_cost_recorded_and_caps_enforced() {
+        let freeze = sample_freeze("owner/repo");
+        let summary = x7_summary(
+            &[x7_item("9", "merged", 120, true, 1, 2, 1_400, 0)],
+            &[x7_control("9", 100, 200, true, true, 2, 1, 1_000)],
+            &freeze,
+            250,
+        );
+        assert_eq!(summary.judgment_provider_cost_micros, 250);
+        assert_eq!(summary.cost_ratio_milli, Some(1_400));
+        assert_eq!(summary.cost_ratio_with_judgment_milli, Some(1_650));
+    }
+
+    #[test]
+    fn x7_withdrawn_counts_as_merge_failure() {
+        let freeze = sample_freeze("owner/repo");
+        let summary = x7_summary(
+            &[x7_item("9", "withdrawn", 120, false, 3, 2, 1_000, 0)],
+            &[x7_control("9", 100, 200, true, true, 2, 1, 1_000)],
+            &freeze,
+            0,
+        );
+        assert_eq!(summary.completion, X7DirectionKind::Worse);
+    }
+
+    #[test]
+    fn x7_quality_dimensions_reported_separately_without_total() {
+        let freeze = sample_freeze("owner/repo");
+        let summary = x7_summary(
+            &[x7_item("9", "merged", 120, false, 3, 2, 1_500, 0)],
+            &[x7_control("9", 100, 200, true, true, 2, 1, 1_000)],
+            &freeze,
+            0,
+        );
+        assert_eq!(summary.quality_dimensions.len(), 3);
+        assert!(summary
+            .quality_dimensions
+            .iter()
+            .any(|dimension| dimension.name == "first_review_passed"));
+        assert!(summary
+            .quality_dimensions
+            .iter()
+            .any(|dimension| dimension.name == "regression_found"));
+        assert!(summary
+            .quality_dimensions
+            .iter()
+            .any(|dimension| dimension.name == "rework_rounds"));
+    }
+
+    #[test]
+    fn x7_pairs_below_min_marks_missing_evidence() {
+        let mut freeze = sample_freeze("owner/repo");
+        freeze.min_cohort_items = 5;
+        let items = [
+            x7_item("9", "merged", 120, true, 1, 2, 1_200, 0),
+            x7_item("10", "merged", 110, true, 1, 1, 1_100, 0),
+            x7_item("11", "merged", 130, false, 2, 3, 1_300, 0),
+            x7_item("12", "merged", 140, false, 2, 4, 1_400, 0),
+        ];
+        let control = [
+            x7_control("9", 100, 200, true, true, 2, 1, 1_000),
+            x7_control("10", 100, 200, true, true, 2, 1, 1_000),
+            x7_control("11", 100, 200, true, true, 2, 1, 1_000),
+            x7_control("12", 100, 200, true, true, 2, 1, 1_000),
+        ];
+        let summary = x7_summary(&items, &control, &freeze, 0);
+        assert!(summary.missing_evidence);
+        assert!(
+            summary.text.contains("實作完成、缺實證"),
+            "{}",
+            summary.text
+        );
+    }
+}

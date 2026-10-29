@@ -4,6 +4,7 @@ mod assemble;
 mod audit;
 mod follow_up;
 mod interventions;
+pub mod x7;
 
 // WP6-2 provides this parser before the later report assembly connects it.
 #[allow(dead_code)]

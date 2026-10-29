@@ -1174,6 +1174,170 @@ mod dispatch_tests {
                 .unwrap();
             std::process::abort();
         }
+
+        #[test]
+        fn s17f_7_child_candidate_ref_retained_until_parent_closed() {
+            // F-GC1：Core 建立的子 claim，其 candidate ref 在父結案前不回收，父結案後才可回收。
+            // daemon 的回收入口 recycle_candidate_ref 使用與主 agent 子 claim 相同的 domain 規則
+            //（candidate_ref_recyclable，ParentClaimOpen）；本 fixture 驗這條路徑對「Core 建立」
+            //的子 claim 同样成立——父 open 時 recycled_by 保持 NULL、refs/thala ref 仍在。
+            let dir = tempfile::tempdir().unwrap();
+            let connection = open_path(&dir.path().join("state.sqlite3")).unwrap();
+
+            seed_parent_with(&connection, "P", true, |_| {});
+            let (facts, step) = derive(&connection, "P");
+            let intent = intent(&step);
+            let child_id = intent.child.clone();
+            super::super::super::m5_child_claim_dispatch(&connection, &facts, intent).unwrap();
+            let parent_id = facts.claim.id.clone();
+
+            // 先建立子 claim 的 Git candidate 與 CreateCandidateRef git operation；
+            // record_git_operation_result 會為該操作建出 canonical candidate ref。
+            let closure = thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
+                ship_candidate: thala_domain::ids::ShipCandidateId::from("ship-child"),
+                merge_operation: thala_domain::ids::OperationId::from("merge-child"),
+                merge_commit: thala_domain::ids::CommitId::from("commit-child"),
+                closing_operations: Vec::new(),
+            });
+
+            let child_facts = thala_store::facts::load_claim_facts(&connection, &child_id).unwrap();
+            let candidate = thala_domain::candidate::Candidate::new(
+                child_id.clone(),
+                thala_domain::candidate::CandidateIdentity::Git {
+                    tree: thala_domain::ids::TreeId::from("child-tree"),
+                    base: thala_domain::ids::CommitId::from("child-base"),
+                    work_diff: thala_domain::ids::WorkDiffId::from("child-wd"),
+                },
+                child_facts.spec.version,
+                thala_domain::candidate::Lineage {
+                    parent: None,
+                    origin: thala_domain::candidate::CandidateOrigin::Imported,
+                },
+                None,
+            );
+            thala_store::write::insert_candidate(&connection, &candidate).unwrap();
+
+            let operation_id = thala_domain::ids::OperationId::from("op-child-ref");
+            let operation = thala_domain::git_operation::GitOperation {
+                id: operation_id.clone(),
+                claim: child_id.clone(),
+                kind: thala_domain::git_operation::GitOperationKind::CreateCandidateRef,
+                expected_source: Some(thala_domain::ids::CommitId::from("child-base")),
+                expected_target: None,
+                strategy: None,
+                expected_result: Some(thala_domain::git_operation::ExpectedResult::ResultTree(
+                    thala_domain::ids::TreeId::from("child-tree"),
+                )),
+                ship_candidate: None,
+                candidate: Some(candidate.id.clone()),
+                child_candidate: None,
+                requested_seq: thala_domain::ids::Seq(2_000),
+                result: None,
+            };
+            thala_store::write::insert_git_operation(&connection, &operation).unwrap();
+            thala_store::write::record_git_operation_result(
+                &connection,
+                &operation_id,
+                &thala_domain::git_operation::GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: thala_domain::ids::Seq(2_001),
+                },
+            )
+            .unwrap();
+
+            let ref_name = format!("refs/thala/candidates/{}/{}", child_id, candidate.id);
+            // 結案子 claim：close_claim 為既有的 candidate ref 設定 retention 截止（已過期）。
+            thala_store::write::close_claim(&connection, &child_id, &closure, 1_000, 60).unwrap();
+
+            // 父仍 open：recycle_candidate_ref 需先有成功的 RecycleCandidateRef git operation。
+            let recycle_op = thala_domain::ids::OperationId::from("op-recycle-open");
+            let recycle_op_row = thala_domain::git_operation::GitOperation {
+                id: recycle_op.clone(),
+                claim: child_id.clone(),
+                kind: thala_domain::git_operation::GitOperationKind::RecycleCandidateRef,
+                expected_source: Some(thala_domain::ids::CommitId::from("child-base")),
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: Some(candidate.id.clone()),
+                child_candidate: None,
+                requested_seq: thala_domain::ids::Seq(3_000),
+                result: Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: thala_domain::ids::Seq(3_001),
+                }),
+            };
+            thala_store::write::insert_git_operation(&connection, &recycle_op_row).unwrap();
+
+            let recycle_before = thala_store::write::recycle_candidate_ref(
+                &connection,
+                &ref_name,
+                &recycle_op,
+                5_000,
+            );
+            assert!(
+                recycle_before.is_err(),
+                "父 open 時子 ref 不得回收：{recycle_before:?}"
+            );
+            // 父 open 時阻擋應來自 ParentClaimOpen（child ref 由 parent 未結案保留）。
+            match recycle_before {
+                Err(thala_store::connection::StoreError::InvalidData(msg)) => assert!(
+                    msg.contains("ParentClaimOpen") || msg.contains("尚不可回收"),
+                    "父 open 時回收阻擋原因非 ParentClaimOpen：{msg}"
+                ),
+                other => panic!("父 open 時回收應失敗：{other:?}"),
+            }
+            let recycled_by: Option<String> = connection
+                .query_row(
+                    "SELECT recycled_by FROM candidate_refs WHERE ref_name = ?1",
+                    [ref_name.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(recycled_by, None, "父 open 時 recycled_by 仍為 NULL");
+            let refs_exist: u64 = connection
+                .query_row(
+                    "SELECT count(*) FROM candidate_refs WHERE ref_name = ?1 AND recycled_by IS NULL",
+                    [ref_name.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(refs_exist, 1, "父 open 時 refs/thala ref 仍在");
+
+            // 父結案後：子 ref 才可回收（ParentClaimOpen 解除）。
+            let parent_closure =
+                thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
+                    ship_candidate: thala_domain::ids::ShipCandidateId::from("ship-parent"),
+                    merge_operation: thala_domain::ids::OperationId::from("merge-parent"),
+                    merge_commit: thala_domain::ids::CommitId::from("commit-parent"),
+                    closing_operations: Vec::new(),
+                });
+            thala_store::write::close_claim(&connection, &parent_id, &parent_closure, 1_000, 60)
+                .unwrap();
+            thala_store::write::recycle_candidate_ref(&connection, &ref_name, &recycle_op, 5_000)
+                .unwrap();
+            let recycled_by: Option<String> = connection
+                .query_row(
+                    "SELECT recycled_by FROM candidate_refs WHERE ref_name = ?1",
+                    [ref_name.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                recycled_by,
+                Some("op-recycle-open".to_owned()),
+                "父結案後子 ref 應被回收"
+            );
+        }
     }
 }
 

@@ -615,7 +615,12 @@ fn calculate_rows(
             continue;
         }
         let records = usage_records_for(&usage, row, &freeze.envelope.per_harness)?;
-        let (thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        let (mut thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        // §9.6：Requests 以凍結後的試跑 job 數計，每 job 以預留上限（1 request）計，
+        // 與 preflight 估算同口徑；已派出但未收取、沒有 usage 列的 job 也要計入。
+        if matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
+            thala_used = frozen_job_requests(conn, &freeze.freeze_digest, row.harness)?;
+        }
         let extra = match row.limit {
             EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
                 extra_usage_kilo_tokens
@@ -966,6 +971,27 @@ fn usage_records_for<'a>(
             Some(model) => record.agent_model.model == model,
         })
         .collect())
+}
+
+/// 凍結安裝後建立的該 harness job 數（含未收取者）；每 job 以預留上限 1 request 計。
+fn frozen_job_requests(
+    conn: &Connection,
+    freeze: &thala_domain::digest::Digest,
+    harness: HarnessKind,
+) -> Result<u64, StoreError> {
+    let installed_seq: i64 = conn
+        .query_row(
+            "SELECT installed_seq FROM measurement_freezes WHERE freeze_digest = ?1",
+            [freeze.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)?;
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE created_seq > ?1 AND agent_harness = ?2",
+        rusqlite::params![installed_seq, harness_tag(harness)?],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
 }
 
 /// 試跑自身用量與上限（token 計量列先回千 token；Claude 的週額度換算在兩臂合計後執行）。

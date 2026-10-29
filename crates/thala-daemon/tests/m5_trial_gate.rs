@@ -3658,6 +3658,10 @@ fn trial_job_with_usage_source(
         )
         .expect("插入 API 預留");
     }
+    // source 為 "none" 表示尚未 harvest：不寫 job_usage。
+    if source == "none" {
+        return;
+    }
     conn.execute(
         "INSERT INTO job_usage(job_id, attempt, agent_harness, agent_model, source, input_tokens,
            output_tokens, cache_read_tokens, cache_write_tokens, settled_units, cost_micros, recorded_seq)
@@ -4183,6 +4187,58 @@ fn m5_env7_copilot_quota_exhausted_keeps_dispatch_and_resume_open() {
     assert!(out.status.success(), "{out:?}");
     assert!(!intake_closed(&conn));
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// 審查 #11（§9.6）：copilot `Requests` 以凍結後的 copilot job 數計（每 job 1 request），
+/// 已派出但尚未收取、沒有 `job_usage` 的 job 也要計入，與 preflight 估算同口徑。
+#[test]
+fn m5_env_copilot_requests_count_frozen_jobs_including_unharvested() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.target_repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    freeze.envelope.per_harness = account_envelope_rows();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "Copilot request count",
+        None,
+        "so-1",
+        unix_now(),
+    )
+    .unwrap();
+    let claim = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 1).unwrap();
+    let route = ("copilot", "mai-code-1.1-flash", None);
+    trial_job(&conn, &claim, "copilot-harvested", route, 0, "terminal");
+    trial_job_with_usage_source(
+        &conn,
+        &claim,
+        "copilot-inflight",
+        route,
+        0,
+        "launched",
+        "none",
+    );
+    seed_control_report(&site, unix_now());
+    let views =
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, unix_now())
+            .unwrap();
+    let copilot = views
+        .iter()
+        .find(|view| view.harness == HarnessKind::Copilot)
+        .expect("copilot 包絡列");
+    // 2 個 job ÷ 上限 100 requests = 200 basis points（舊行為只數 harvested 的 1 筆＝100）。
+    assert_eq!(copilot.trial_used_basis_points, 200, "{views:?}");
 }
 
 /// NoCopilot 的 Copilot 帳號仍可用，也不能掩蓋路由 builder 全數耗盡。

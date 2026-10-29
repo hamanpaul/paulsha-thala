@@ -78,6 +78,11 @@ pub fn run_core(
     )
     .map_err(store_error)?;
     fallback::ensure_configured_api_budgets(&connection, &config)?;
+    if let Some(entry) =
+        crate::tier_set::record_configured_tier_set(&connection, &config, unix_now())?
+    {
+        eprintln!("{}", entry.detail);
+    }
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -352,6 +357,9 @@ fn run_tick(
     target_tips: &mut TargetTipWatch,
 ) -> io::Result<()> {
     let now = unix_now();
+    // Elapsed cooling can cross the trial threshold without a new terminal.
+    // Reconcile persisted history before processing any claim this tick.
+    crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
@@ -662,8 +670,7 @@ fn process_claim(
         };
     }
     admit_merged_queue(connection, &facts, git)?;
-    let mut derivation =
-        derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
+    let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -704,12 +711,7 @@ fn process_claim(
                             return Ok(());
                         }
                     };
-                    derivation = derive_core_step_with_gate(
-                        Some(connection),
-                        &facts,
-                        git,
-                        &config.harness_tables,
-                    );
+                    derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
                     let Derivation::Continue(updated) = derivation else {
                         return Ok(());
                     };
@@ -731,7 +733,7 @@ fn process_claim(
         .any(|job| job.current && matches!(job.state, JobState::Ready))
     {
         let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-        match derive_core_step_with_gate(Some(connection), &neutral, git, &config.harness_tables) {
+        match derive_core_step_for_tick(connection, &neutral, git, config, now)? {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
             Derivation::Close(_) => actions.clone(),
         }
@@ -967,6 +969,171 @@ fn m5_child_claim_dispatch(
 
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
 fn m5_shadow_after_dispatch() {}
+
+// WP9 owner ruling (2026-10-26, amended 2026-10-28): Authorization is never
+// rewritten for non-pi models, so a child claim inherits the full grant. A
+// cooling non-pi model is overlaid on the resource section instead (subscription
+// rows, synthesized when absent), in two stages:
+//   1. mark it temporarily unavailable (`five_hour_exhausted`), so the domain's
+//      real eligibility rules (OwnerDisabled, subscription state) pick any
+//      alternative model;
+//   2. only if that derivation is Blocked(NoEligibleAgentModel) or asks the main
+//      agent, mark the same models `rate_limited_retry_after_secs` instead, so
+//      the claim waits (F-THR1, §9.7) rather than Blocking or Asking.
+// pi-harness models are the exception: the domain schedules them via the pi
+// capacity branch before subscription matching, so a subscription row has no
+// effect and throttled ones stay narrowed out of the candidate set. Nothing here
+// is persisted; it is only this derivation's copy.
+fn derive_core_step_for_tick(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<Derivation> {
+    let deadlines = crate::harvest::provider_throttle_deadlines(connection, config, now)
+        .map_err(store_error)?;
+    let mut available_facts = facts.clone();
+    let mut excluded = BTreeMap::new();
+    let mut overlays: Vec<(thala_domain::authorization::AgentModel, u64, String)> = Vec::new();
+    {
+        let authorizations = std::iter::once(&mut available_facts.authorization)
+            .chain(available_facts.latest_authorization.as_mut());
+        for authorization in authorizations {
+            authorization.allowed_agent_models.retain(|model| {
+                let Some((provider, until)) = crate::harvest::classified_provider(model, config)
+                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
+                else {
+                    return true;
+                };
+                excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
+                if model.harness == "pi" {
+                    return false;
+                }
+                let name = serde_json::to_value(provider)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{provider:?}").to_lowercase());
+                overlays.push((model.clone(), until, format!("provider-throttle:{name}")));
+                true
+            });
+        }
+    }
+    let derive = |facts: &ClaimFacts, git: &mut GitCli| {
+        derive_core_step_with_gate(Some(connection), facts, git, &config.harness_tables)
+    };
+    let mut derivation = if overlays.is_empty() {
+        derive(&available_facts, git)
+    } else {
+        let overlaid = |retry_after_wait: bool| {
+            let mut overlaid = available_facts.clone();
+            // The domain treats an allowed model without a subscription row as
+            // available when it is the first candidate, but only picks a row
+            // that says so as the alternative for an unavailable one. Mirror
+            // the first rule so a cooling model can fall back to it.
+            let mut unobserved = Vec::new();
+            for authorization in std::iter::once(&overlaid.authorization)
+                .chain(overlaid.latest_authorization.as_ref())
+            {
+                for model in &authorization.allowed_agent_models {
+                    let known = overlays.iter().any(|(m, _, _)| m == model)
+                        || overlaid
+                            .resources
+                            .subscriptions
+                            .iter()
+                            .any(|row| &row.agent_model == model)
+                        || unobserved.contains(model);
+                    if !known && model.harness != "pi" {
+                        unobserved.push(model.clone());
+                    }
+                }
+            }
+            for model in unobserved {
+                overlaid.resources.subscriptions.push(
+                    thala_domain::resource::SubscriptionAvailability {
+                        subscription: format!("unobserved:{}", model.harness),
+                        agent_model: model,
+                        weekly_remaining_pct: None,
+                        five_hour_exhausted: false,
+                        rate_limited_retry_after_secs: None,
+                        credential_ok: true,
+                        cli_present: true,
+                        weekly_reset_unix: None,
+                        five_hour_reset_unix: None,
+                        observed_unix: None,
+                        valid_until_unix: None,
+                        weekly_observed_unix: None,
+                        five_hour_observed_unix: None,
+                    },
+                );
+            }
+            for (model, until, subscription) in &overlays {
+                let retry_after = until.saturating_sub(now).max(1);
+                let subscriptions = &mut overlaid.resources.subscriptions;
+                let row = match subscriptions
+                    .iter()
+                    .position(|row| &row.agent_model == model)
+                {
+                    Some(index) => &mut subscriptions[index],
+                    None => {
+                        subscriptions.push(thala_domain::resource::SubscriptionAvailability {
+                            subscription: subscription.clone(),
+                            agent_model: model.clone(),
+                            weekly_remaining_pct: None,
+                            five_hour_exhausted: false,
+                            rate_limited_retry_after_secs: None,
+                            credential_ok: true,
+                            cli_present: true,
+                            weekly_reset_unix: None,
+                            five_hour_reset_unix: None,
+                            observed_unix: None,
+                            valid_until_unix: None,
+                            weekly_observed_unix: None,
+                            five_hour_observed_unix: None,
+                        });
+                        subscriptions.last_mut().expect("row just pushed")
+                    }
+                };
+                if retry_after_wait {
+                    row.rate_limited_retry_after_secs = Some(
+                        row.rate_limited_retry_after_secs
+                            .map_or(retry_after, |v| v.max(retry_after)),
+                    );
+                } else {
+                    // A harvested Retry-After would make the domain answer
+                    // WaitingOnly before it ever tries an alternative model.
+                    row.rate_limited_retry_after_secs = None;
+                    row.five_hour_exhausted = true;
+                    row.five_hour_reset_unix =
+                        Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
+                }
+            }
+            overlaid
+        };
+        let first = derive(&overlaid(false), git);
+        let needs_wait = matches!(&first, Derivation::Continue(step)
+        if step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked { reason: BlockedReason::NoEligibleAgentModel }
+                | NextAction::AskMainAgent(_)
+        )));
+        if needs_wait {
+            derive(&overlaid(true), git)
+        } else {
+            first
+        }
+    };
+    if let Derivation::Continue(step) = &mut derivation {
+        for trace in step.selection_traces.values_mut() {
+            trace.excluded.extend(
+                excluded
+                    .iter()
+                    .map(|(model, reason)| (model.clone(), reason.clone())),
+            );
+        }
+    }
+    Ok(derivation)
+}
 
 #[cfg(test)]
 fn derive_core_step(
@@ -1433,6 +1600,7 @@ fn load_claim_facts_for_tick(
     };
     fallback::apply_api_budget_config(connection, &mut facts, config)?;
     m5_concurrency::apply(connection, &mut facts, config)?;
+    crate::tier_set::apply_tier_facts(connection, &mut facts, config)?;
     Ok(facts)
 }
 
@@ -1634,13 +1802,11 @@ fn dispatch_ready_with_trace(
         estimate: make_entry("estimate", LedgerKind::Estimate),
         reserve: make_entry("reserve", LedgerKind::Reserve),
     };
-    let api_profile = config.api_profiles.iter().find(|profile| {
-        ready.agent_model.harness == "pi"
-            && profile
-                .models
-                .iter()
-                .any(|model| model == &ready.agent_model.model)
-    });
+    let api_profile = if ready.agent_model.harness == "pi" {
+        thala_domain::agent::api_profile_for_model(&config.api_profiles, &ready.agent_model.model)
+    } else {
+        None
+    };
     let outcome = thala_store::write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
         &record,
@@ -3029,6 +3195,8 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    include!("../tests/fixtures/m5_throttle_dispatch.rs");
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
     use thala_domain::authorization::AgentModel;
@@ -4967,6 +5135,334 @@ mod tests {
                 .unwrap(),
             (0, 0),
             "the authoritative dispatch transaction must reject insufficient budget"
+        );
+    }
+
+    #[test]
+    fn s17_1_pi_reserve_lands_on_selected_profile_budget() {
+        use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+        use thala_domain::budget::{api_budget_provider, Units};
+        use thala_domain::snapshot::SnapshotBody;
+
+        let (connection, persisted, mut config, ready) =
+            core_api_fixture("core-pi-dual-profile", 10, 100);
+
+        let anthropic_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "anthropic",
+                "endpoint": "anthropic",
+                "base_url": "https://api.anthropic.com",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 10,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        let vertex_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 20,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "gemini-4-argon".into(),
+                    },
+                ],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["claude-haiku-5-5".into(), "gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 2,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            2,
+        )
+        .unwrap();
+
+        let facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+
+        let remaining_initial =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(remaining_initial.get("anthropic"), Some(&Units(100)));
+        assert_eq!(remaining_initial.get("google-vertex"), Some(&Units(200)));
+
+        // 1. 派 gemini-4-argon：預留落在 google-vertex profile，anthropic profile 的 remaining 不變
+        let mut ready_argon = ready.clone();
+        ready_argon.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(&connection, &config, &facts, &ready_argon, 10).unwrap();
+
+        let (argon_provider, argon_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'build'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(argon_profile, "google-vertex");
+        assert_eq!(argon_provider, api_budget_provider("google-vertex"));
+
+        let remaining_after_argon =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_argon.get("anthropic"),
+            Some(&Units(100)),
+            "派 gemini-4-argon 後，anthropic profile 的 remaining 不變"
+        );
+        assert_eq!(
+            remaining_after_argon.get("google-vertex"),
+            Some(&Units(180)),
+            "派 gemini-4-argon 後，google-vertex profile 扣減 20 單位"
+        );
+
+        // 2. 派 claude-haiku-5-5：預留落在 anthropic profile，google-vertex profile 的 remaining 不變
+        // 將前一個 job 轉為 terminal 釋放 subscription 并行 slot，但保留其 reservation 與 ledger 記錄
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'launched' WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'terminal', is_current = 0 WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .unwrap();
+        let mut ready_haiku = ready.clone();
+        ready_haiku.stage = review_stage.id.clone();
+        ready_haiku.persona = review_stage.persona;
+        ready_haiku.stage_contract_digest = review_stage.contract_digest();
+        ready_haiku.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+
+        dispatch_ready(&connection, &config, &facts, &ready_haiku, 11).unwrap();
+
+        let (haiku_provider, haiku_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'review'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(haiku_profile, "anthropic");
+        assert_eq!(haiku_provider, api_budget_provider("anthropic"));
+
+        let remaining_after_haiku =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_haiku.get("anthropic"),
+            Some(&Units(90)),
+            "派 claude-haiku-5-5 後，anthropic profile 扣減 10 單位"
+        );
+        assert_eq!(
+            remaining_after_haiku.get("google-vertex"),
+            Some(&Units(180)),
+            "派 claude-haiku-5-5 後，google-vertex profile 的 remaining 不變（反例：扣錯 profile）"
+        );
+
+        // 3. 反例與邊界：重複 model 時，api_profile_for_model 回傳 None，dispatch 拒絕
+        let (ambiguous_conn, ambiguous_persisted, mut ambiguous_config, ambiguous_ready) =
+            core_api_fixture("core-pi-ambiguous", 10, 100);
+        ambiguous_config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        ambiguous_config.api_profiles[0].models = vec!["shared-model".into()];
+        ambiguous_config.api_profiles[1].models = vec!["shared-model".into()];
+        ambiguous_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        ambiguous_config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &ambiguous_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "shared-model".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["shared-model".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 3,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            3,
+        )
+        .unwrap();
+
+        let ambiguous_facts = load_claim_facts_for_tick(
+            &ambiguous_conn,
+            &ambiguous_persisted.claim.id,
+            "core-pi-runtime-ambiguous",
+            10,
+            &ambiguous_config,
+        )
+        .unwrap();
+
+        let mut ready_ambiguous = ambiguous_ready;
+        ready_ambiguous.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "shared-model".into(),
+        };
+        dispatch_ready(
+            &ambiguous_conn,
+            &ambiguous_config,
+            &ambiguous_facts,
+            &ready_ambiguous,
+            10,
+        )
+        .unwrap();
+        let ambiguous_dispatched: i64 = ambiguous_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-ambiguous'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ambiguous_dispatched, 0,
+            "重複 model 的 profile 無法唯一決定，dispatch 必須 fail-closed 拒絕派工"
+        );
+
+        // 4. 邊界：vertex 的 api_budget_limits 缺 limit 時，fail-closed 為不可派
+        let (no_limit_conn, no_limit_persisted, mut no_limit_config, no_limit_ready) =
+            core_api_fixture("core-pi-no-limit", 20, 100);
+        no_limit_config.api_profiles = vec![anthropic_profile, vertex_profile];
+        no_limit_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        no_limit_config.api_budget_limits.remove("google-vertex");
+
+        thala_store::write::persist_discovery_batch(
+            &no_limit_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 4,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            4,
+        )
+        .unwrap();
+
+        let no_limit_facts = load_claim_facts_for_tick(
+            &no_limit_conn,
+            &no_limit_persisted.claim.id,
+            "core-pi-runtime-no-limit",
+            10,
+            &no_limit_config,
+        )
+        .unwrap();
+
+        let mut ready_vertex_no_limit = no_limit_ready;
+        ready_vertex_no_limit.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(
+            &no_limit_conn,
+            &no_limit_config,
+            &no_limit_facts,
+            &ready_vertex_no_limit,
+            10,
+        )
+        .unwrap();
+        let no_limit_dispatched: i64 = no_limit_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-no-limit'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            no_limit_dispatched, 0,
+            "vertex profile 缺 api_budget_limits 時必須 fail-closed 不得派工"
         );
     }
 
@@ -8261,6 +8757,54 @@ mod tests {
             .unwrap();
         assert_eq!(q_rows, 1);
     }
+
+    #[test]
+    fn m5_tier_facts_loaded_for_tick_from_config() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::capability::{
+            CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord,
+            ModelCapabilityRecord, ReviewerTierRuleKind,
+        };
+
+        let (connection, persisted, mut config, _) = core_api_fixture("core-tier-facts", 50, 100);
+        let claim = &persisted.claim.id;
+
+        // 設定無表：與 M4 相同（None＋Disabled）。
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 10, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, None);
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::Disabled
+        );
+
+        // 設定帶表並依啟動流程載入 → facts 帶同一份表與規則。
+        let table = CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![ModelCapabilityRecord {
+                agent_model: AgentModel {
+                    harness: "claude".into(),
+                    model: "claude-haiku-5-5".into(),
+                },
+                tier: CapabilityTierKind::Tier1,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "m5-owner-63".into(),
+            }],
+        };
+        config.capability_tiers = Some(table.clone());
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert_eq!(
+            crate::tier_set::record_configured_tier_set(&connection, &config, 11).unwrap(),
+            None
+        );
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 12, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, Some(table));
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
+    }
 }
 
 mod cleanup {
@@ -8954,12 +9498,9 @@ mod fallback {
         model: &thala_domain::authorization::AgentModel,
     ) -> Units {
         if model.harness == "pi" {
-            if let Some(profile) = config.api_profiles.iter().find(|profile| {
-                profile
-                    .models
-                    .iter()
-                    .any(|candidate| candidate == &model.model)
-            }) {
+            if let Some(profile) =
+                thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model)
+            {
                 return profile.reserve_units_per_job;
             }
         }

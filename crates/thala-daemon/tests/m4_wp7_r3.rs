@@ -12,7 +12,7 @@ use thala_domain::projection::{
 fn api_config(runtime: &common::TestRuntime, limit: u64) -> thala_daemon::config::DaemonConfig {
     let mut config = common::daemon_config(runtime).unwrap();
     config.api_profiles = vec![serde_json::from_value(serde_json::json!({
-        "profile":"p", "endpoint":"azure_open_ai", "base_url":"https://example.invalid",
+        "profile":"p", "endpoint":"anthropic", "base_url":"https://example.invalid",
         "models":["model"], "key_file":runtime.root.path().join("missing-key"),
         "unit_kind":"kilo_tokens", "reserve_units_per_job":100, "budget_version":1
     }))

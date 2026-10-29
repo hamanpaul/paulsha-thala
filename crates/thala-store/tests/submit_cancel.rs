@@ -376,3 +376,42 @@ fn request_job_cancel_keeps_first_reason_but_applies_later_invalidation() {
         assert_eq!(row, (0, expected_reason.to_owned(), 1));
     }
 }
+
+fn launch_pending_rows(connection: &rusqlite::Connection) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE launch_pending_seq IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn begin_launch_commits_on_its_own() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let record = dispatch_record(&facts, &budget, "begin-launch-own", 1);
+    thala_store::write::dispatch_job(&connection, &record, 8, 10).unwrap();
+    assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    assert!(connection.is_autocommit());
+    assert_eq!(launch_pending_rows(&connection), 1);
+}
+
+#[test]
+fn begin_launch_in_leaves_no_row_when_caller_rolls_back() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let record = dispatch_record(&facts, &budget, "begin-launch-in", 1);
+    thala_store::write::dispatch_job(&connection, &record, 8, 10).unwrap();
+    let tx =
+        rusqlite::Transaction::new_unchecked(&connection, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+    assert!(thala_store::write::begin_launch_in(
+        &tx,
+        &record.job.r#ref,
+        JobIsolation::UidSeparated
+    )
+    .unwrap());
+    assert_eq!(launch_pending_rows(&tx), 1);
+    drop(tx);
+    assert_eq!(launch_pending_rows(&connection), 0);
+}

@@ -618,11 +618,14 @@ fn vendor_default_config_ships_pi_profile_with_monthly_api_budget() {
 
     assert_eq!(
         config.api_profiles.len(),
-        1,
-        "M4 allows a single pi profile"
+        2,
+        "M5 ships the existing Anthropic profile followed by Google Vertex"
     );
+    config.validate().expect("default config validates");
     let profile = &config.api_profiles[0];
+    assert_eq!(profile.profile, "anthropic");
     assert_eq!(profile.endpoint, ApiEndpointKind::Anthropic);
+    assert_eq!(profile.base_url, "https://api.anthropic.com");
     assert_eq!(profile.models, ["claude-haiku-5-5"]);
     assert_eq!(profile.key_file, "pi/key");
     assert_eq!(
@@ -638,6 +641,30 @@ fn vendor_default_config_ships_pi_profile_with_monthly_api_budget() {
     assert!(profile.reserve_units_per_job.0 > 0 && profile.reserve_units_per_job.0 < 72_000);
     assert_eq!(
         thala_domain::agent::api_profile_login_state(profile, false),
+        thala_domain::agent::LoginState::LoggedOut
+    );
+    assert!(profile.provider_env.is_empty());
+
+    let vertex = &config.api_profiles[1];
+    assert_eq!(vertex.profile, "google-vertex");
+    assert_eq!(vertex.endpoint, ApiEndpointKind::GoogleVertex);
+    assert!(!vertex.base_url.is_empty());
+    assert_eq!(vertex.models, ["gemini-4-argon"]);
+    assert_eq!(vertex.key_file, "pi/vertex-key");
+    assert_eq!(
+        vertex.unit_kind,
+        thala_domain::budget::BudgetUnitKind::KiloTokens
+    );
+    // Q-A12: use the existing per-job reserve until the owner sets Vertex's budget.
+    assert_eq!(
+        vertex.reserve_units_per_job,
+        thala_domain::budget::Units(200)
+    );
+    assert_eq!(vertex.budget_version, 1);
+    assert!(vertex.provider_env.is_empty());
+    assert_eq!(config.api_budget_limits.get(&vertex.profile), None);
+    assert_eq!(
+        thala_domain::agent::api_profile_login_state(vertex, false),
         thala_domain::agent::LoginState::LoggedOut
     );
 }

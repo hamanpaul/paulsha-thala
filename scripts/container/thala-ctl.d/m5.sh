@@ -823,8 +823,8 @@ PY
 }
 
 thala_ctl_m5_watch() {
-  local interval=300
-  # 規格 §9.8 寫每 10 分鐘；本子任務指定預設 300 秒。Ctrl-C／TERM 結束迴圈。
+  local interval=600
+  # 規格 §9.8 寫每 10 分鐘，預設 600 秒。Ctrl-C／TERM 結束迴圈。
   trap 'trap - INT TERM; exit 0' INT TERM
   while true; do
     # 低磁碟路徑以 exit 結束；這裡不再吞非零，避免閘門沒開還繼續巡檢。

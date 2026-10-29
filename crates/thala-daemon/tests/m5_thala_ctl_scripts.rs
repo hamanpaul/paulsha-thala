@@ -434,6 +434,53 @@ fn m5_ctl_watch_appends_jsonl_without_credentials() {
 }
 
 #[test]
+fn m5_ctl_watch_uses_600_second_default_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_exe(&bin.join("docker"), DOCKER_STUB);
+    write_exe(&bin.join("gh"), GH_STUB);
+    write_exe(&bin.join("crontab"), CRONTAB_STUB);
+    write_exe(
+        &bin.join("sleep"),
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$1\" > \"$HOME/sleep-interval\"\nkill -TERM \"$PPID\"\n",
+    );
+    fs::create_dir_all(dir.path().join("docs/m5-exit")).unwrap();
+    fs::create_dir_all(dir.path().join("host")).unwrap();
+    let mut command = Command::new(ctl_path());
+    command
+        .args(["m5", "watch"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
+        .env("THALA_HOST_ROOT", dir.path().join("host"))
+        .env("THALA_IMAGE", "thala-test:local")
+        .env("THALA_CONTAINER", "thala-runtime")
+        .env("THALA_HOST_DISK_PATHS", "/var/lib/docker")
+        .env("THALA_TEST_FREE_BYTES", "200000000000")
+        .env("GH_TOKEN", SECRET_GHP)
+        .env("GITHUB_TOKEN", SECRET_PAT)
+        .env("DOCKER_LOG", dir.path().join("docker-watch.log"))
+        .env("DOCKER_STDIN", dir.path().join("docker-watch.stdin"))
+        .env("GH_LOG", dir.path().join("gh-watch.log"));
+    let output = command.output().unwrap();
+    let code = output.status.code().unwrap_or(99);
+    assert!(
+        code == 0 || code == 124 || code == 143,
+        "watch exit {code} stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let interval = fs::read_to_string(dir.path().join("sleep-interval")).unwrap_or_default();
+    assert_eq!(
+        interval.trim(),
+        "600",
+        "watch default interval must match spec §9.8: {interval}"
+    );
+}
+
+#[test]
 fn m5_pre_collector_detects_flaky_and_judgment_sources() {
     // 成功路徑：git 含 WP-F commit，且 host 有合法形狀的 JEV 金鑰
     let dir = tempfile::tempdir().unwrap();

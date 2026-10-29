@@ -8,10 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -22,8 +25,11 @@ FAULT_GATE = Path(__file__).with_name("m5_fault_gate.py")
 M5_SH = Path(__file__).with_name("m5.sh")
 IMAGE_ID = "sha256:" + "a" * 64
 INJ13 = "F-INJ-13 m5_inj13_status_doctor_degrade_read_only_when_core_absent"
+
 # Fake docker: state lives in a directory baked in at generation time, because
 # the host passes docker only a filtered environment (wp14.py convention).
+# Responses come from spec.json by verb or by fixture mode (the argument after
+# `-c <source>`); a list answers successive calls and repeats its last entry.
 FAKE_DOCKER = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 STATE = pathlib.Path(@STATE@)
@@ -31,10 +37,29 @@ args = sys.argv[1:]
 with (STATE / "calls.jsonl").open("a") as log:
     log.write(json.dumps({"argv": args, "home": os.environ.get("HOME")}) + "\n")
 spec = json.loads((STATE / "spec.json").read_text())
-live_path = STATE / "containers.json"
-live = json.loads(live_path.read_text()) if live_path.exists() else []
-def save():
-    live_path.write_text(json.dumps(live))
+def load(name, default):
+    path = STATE / name
+    return json.loads(path.read_text()) if path.exists() else default
+def save(name, value):
+    (STATE / name).write_text(json.dumps(value))
+live = load("containers.json", {})
+volumes = load("volumes.json", [])
+def respond(key):
+    entry = spec.get(key, {"rc": 0})
+    if isinstance(entry, list):
+        counts = load("counts.json", {})
+        index = counts.get(key, 0)
+        counts[key] = index + 1
+        save("counts.json", counts)
+        entry = entry[min(index, len(entry) - 1)]
+    return entry
+def finish(entry):
+    time.sleep(entry.get("sleep", 0))
+    sys.stdout.write(entry.get("stdout", ""))
+    sys.stderr.write(entry.get("stderr", ""))
+    sys.exit(entry.get("rc", 0))
+def mode():
+    return args[args.index("-c") + 2]
 if args[:2] == ["image", "inspect"]:
     image = spec["image"]
     if image.get("rc"):
@@ -51,36 +76,78 @@ if args[:2] == ["image", "inspect"]:
     else:
         print(json.dumps([{"Id": image["id"], "Config": {"Labels": {"thala.flavor": image["flavor"]}}}]))
     sys.exit(0)
+if args[:2] == ["volume", "create"] and len(args) == 3:
+    entry = respond("volume_create")
+    if entry.get("rc"):
+        finish(entry)
+    volumes.append(args[2])
+    save("volumes.json", volumes)
+    finish({"stdout": args[2] + "\n"})
+if args[:2] == ["volume", "rm"] and len(args) == 3:
+    entry = respond("volume_rm")
+    if entry.get("rc"):
+        finish(entry)
+    if args[2] not in volumes:
+        finish({"rc": 1, "stderr": "Error response from daemon: get " + args[2] + ": no such volume\n"})
+    volumes.remove(args[2])
+    save("volumes.json", volumes)
+    finish({"stdout": args[2] + "\n"})
 if args[:1] == ["run"]:
-    run = spec["run"]
     name = args[args.index("--name") + 1]
-    live.append(name)
-    save()
-    time.sleep(run.get("sleep", 0))
-    sys.stdout.write(run.get("stdout", ""))
-    sys.stderr.write(run.get("stderr", ""))
-    if "--rm" in args and not run.get("leak"):
-        live.remove(name)
-        save()
-    sys.exit(run["rc"])
+    if "-d" in args:
+        entry = respond("boot")
+        if not entry.get("rc") or entry.get("leak"):
+            live[name] = "running"
+            save("containers.json", live)
+        finish(entry if entry.get("rc") else dict(entry, stdout="f" * 64 + "\n"))
+    entry = respond(mode())
+    live[name] = "running"
+    save("containers.json", live)
+    time.sleep(entry.get("sleep", 0))
+    sys.stdout.write(entry.get("stdout", ""))
+    sys.stderr.write(entry.get("stderr", ""))
+    if "--rm" in args and not entry.get("leak"):
+        live.pop(name)
+        save("containers.json", live)
+    sys.exit(entry.get("rc", 0))
+if args[:3] == ["exec", "--user", "0"]:
+    if live.get(args[3]) != "running":
+        finish({"rc": 1, "stderr": "Error response from daemon: container " + args[3] + " is not running\n"})
+    finish(respond(mode()))
+if args[:3] == ["stop", "-t", "55"] and len(args) == 4:
+    entry = respond("stop")
+    if not entry.get("rc") and args[3] in live:
+        live[args[3]] = "stopped"
+        save("containers.json", live)
+    finish(entry)
+if args[:1] == ["rm"] and len(args) == 2:
+    entry = respond("rm")
+    if entry.get("rc"):
+        finish(entry)
+    if args[1] not in live:
+        finish({"rc": 1, "stderr": "Error response from daemon: No such container: " + args[1] + "\n"})
+    live.pop(args[1])
+    save("containers.json", live)
+    finish({"stdout": args[1] + "\n"})
 if args[:2] == ["rm", "-f"] and len(args) == 3:
-    remove = spec.get("rm", {})
-    if remove.get("rc"):
-        sys.stderr.write(remove.get("stderr", "rm failed\n"))
-        sys.exit(remove["rc"])
-    if args[2] in live:
-        live.remove(args[2])
-        save()
-        print(args[2])
-        sys.exit(0)
-    sys.stderr.write("Error response from daemon: No such container: " + args[2] + "\n")
-    sys.exit(1)
+    entry = respond("rm_f")
+    if entry.get("rc"):
+        finish(entry)
+    if args[2] not in live:
+        finish({"rc": 1, "stderr": "Error response from daemon: No such container: " + args[2] + "\n"})
+    live.pop(args[2])
+    save("containers.json", live)
+    finish({"stdout": args[2] + "\n"})
+if args[:3] == ["logs", "--tail", "120"]:
+    finish({"stdout": "fake container log\n"})
 sys.exit(97)
 '''
+INSIDE_OK = ("F-INJ-13 status_degraded=true doctor_marker=absent state_db=unchanged\n"
+             "OK F-INJ-13 inside\n")
 
 
 class FakeDocker:
-    """Temporary PATH-prepended docker; records argv and simulated live containers."""
+    """Temporary PATH-prepended docker; records argv, live containers and volumes."""
 
     def __init__(self, root: Path):
         self.bin = root / "bin"
@@ -91,13 +158,17 @@ class FakeDocker:
         docker.write_text(FAKE_DOCKER.replace("@STATE@", repr(str(self.state))), encoding="utf-8")
         docker.chmod(0o700)
         self.spec = {"image": {"id": IMAGE_ID, "flavor": "ci-release"},
-                     "run": {"rc": 0, "stdout": "OK F-INJ-13 inside\n"}}
+                     "init-ready": {"stdout": "OK F-INJ-13 init-ready\n"},
+                     "prepare": {"stdout": "OK F-INJ-13 prepare\n"},
+                     "core-ready": {"stdout": "OK F-INJ-13 core-ready\n"},
+                     "pause": {"stdout": "OK F-INJ-13 pause\n"},
+                     "inside": {"stdout": INSIDE_OK}}
 
     def write_spec(self):
         (self.state / "spec.json").write_text(json.dumps(self.spec), encoding="utf-8")
 
     def reset(self):
-        for name in ("calls.jsonl", "containers.json"):
+        for name in ("calls.jsonl", "containers.json", "volumes.json", "counts.json"):
             (self.state / name).unlink(missing_ok=True)
 
     def calls(self):
@@ -111,7 +182,27 @@ class FakeDocker:
 
     def live(self):
         path = self.state / "containers.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def volumes(self):
+        path = self.state / "volumes.json"
         return json.loads(path.read_text()) if path.exists() else []
+
+    def steps(self):
+        """Each docker call as a short step name; fixture modes by their mode argument."""
+        names = []
+        for argv in self.argv():
+            if argv[:1] == ["exec"] or (argv[:1] == ["run"] and "-c" in argv):
+                names.append(argv[argv.index("-c") + 2])
+            elif argv[:2] == ["run", "-d"]:
+                names.append("boot")
+            elif argv[:2] in (["rm", "-f"], ["image", "inspect"], ["volume", "create"], ["volume", "rm"]):
+                names.append(" ".join(argv[:2]))
+            else:
+                names.append(argv[0])
+        return names
+
+
 STATUS = ["exec", "status", "--json"]
 RECORD_KEYS = {"run_id", "scenario", "lane_id", "claim", "injected_unix", "precondition_met",
                "converged_unix", "exit_gate", "lost_jobs", "witness_consistent", "operator_audit_clean"}
@@ -459,8 +550,20 @@ sys.exit(response['rc'])
                 self.assertFalse(self.out.exists())
 
 
+VOLUME_KINDS = ("state", "git", "claim", "releases")
+FLOW = (["image inspect"] + ["volume create"] * 4
+        + ["boot", "init-ready", "stop", "rm", "prepare", "boot", "core-ready", "pause", "inside"]
+        + ["rm -f"] * 2 + ["volume rm"] * 4)
+RUNTIME_FLAGS = (["--network", "none"], ["--read-only"], ["--cap-drop=ALL"],
+                 ["--security-opt=no-new-privileges"], ["--cap-add=KILL"])
+
+
+def has_flag(argv, flag):
+    return any(argv[i:i + len(flag)] == flag for i in range(len(argv)))
+
+
 class FaultGateHostTests(unittest.TestCase):
-    """F-INJ-13 host side: PASS only after the container really ran `inside`."""
+    """F-INJ-13 host side: PASS only after the real-entrypoint flow ran `inside`."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -473,8 +576,10 @@ class FaultGateHostTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("m5_fault_gate", FAULT_GATE)
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
+        self.module.READY_POLL_S = 0
 
     def run_host(self, env=None):
+        self.docker.reset()
         self.docker.write_spec()
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.ExitStack() as stack:
@@ -485,37 +590,57 @@ class FaultGateHostTests(unittest.TestCase):
             rc = self.module.host("release:tag", "test:tag", "F-INJ-13")
         return rc, stdout.getvalue(), stderr.getvalue()
 
-    def run_argv(self):
-        (run,) = [argv for argv in self.docker.argv() if argv[:1] == ["run"]]
-        return run
+    def calls_for(self, step):
+        return [argv for name, argv in zip(self.docker.steps(), self.docker.argv()) if name == step]
 
     def assert_failed(self, rc, stdout):
         self.assertNotEqual(rc, 0)
         self.assertIn("FAIL " + INJ13, stdout)
         self.assertNotIn("PASS", stdout)
 
-    def test_host_inside_success_passes_after_container_run(self):
+    def assert_clean(self):
+        self.assertEqual(self.docker.live(), {})
+        self.assertEqual(self.docker.volumes(), [])
+
+    def test_host_full_flow_passes_only_after_inside_success(self):
         rc, stdout, _ = self.run_host()
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 0, stdout)
         self.assertIn("PASS " + INJ13, stdout)
-        self.assertEqual([argv[:2] for argv in self.docker.argv()],
-                         [["image", "inspect"], ["run", "--rm"], ["rm", "-f"]])
+        self.assertIn("doctor_marker=absent", stdout)
+        self.assertEqual(self.docker.steps(), FLOW)
         self.assertEqual(self.docker.argv()[0][-1], "release:tag")
-        run = self.run_argv()
-        # Core is absent: the image entrypoint (tini → thala-init → Core) never runs.
-        entrypoint = run.index("--entrypoint")
-        self.assertEqual(run[entrypoint + 1], "python3")
-        self.assertNotIn("thala-init", " ".join(run[:entrypoint + 2]))
-        # The pinned image id runs, never the mutable tag.
-        self.assertEqual(run[entrypoint + 2], IMAGE_ID)
-        self.assertNotIn("release:tag", run)
-        for flag in (["--network", "none"], ["--read-only"], ["--user", "thala-core"]):
-            self.assertTrue(any(run[i:i + len(flag)] == flag for i in range(len(run))), flag)
-        self.assertEqual(run[entrypoint + 3:entrypoint + 5], ["-I", "-c"])
-        self.assertEqual(run[entrypoint + 5], FAULT_GATE.read_text(encoding="utf-8"))
-        self.assertEqual(run[entrypoint + 6:], ["inside", "--case", "F-INJ-13"])
-        self.assertEqual(self.docker.argv()[2], ["rm", "-f", run[run.index("--name") + 1]])
-        self.assertEqual(self.docker.live(), [])
+        source = FAULT_GATE.read_text(encoding="utf-8")
+        boots = self.calls_for("boot")
+        name = boots[0][boots[0].index("--name") + 1]
+        volumes = [argv[2] for argv in self.calls_for("volume create")]
+        self.assertEqual(len(set(volumes)), 4)
+        mounts = [f"type=volume,src={volume},dst=/{kind}" for volume, kind in zip(volumes, VOLUME_KINDS)]
+        for boot in boots:
+            # Production entrypoint (tini -> thala-init -> daemon -> Core) on the
+            # pinned image id with the image-owned default config.
+            self.assertNotIn("--entrypoint", boot)
+            self.assertNotIn("--user", boot)
+            self.assertEqual(boot[-1], IMAGE_ID)
+            self.assertEqual(boot[boot.index("--name") + 1], name)
+            for flag in RUNTIME_FLAGS + (["--env", "THALA_CONFIG=/etc/thala/daemon.json"],):
+                self.assertTrue(has_flag(boot, flag), flag)
+            self.assertEqual([boot[i + 1] for i, arg in enumerate(boot) if arg == "--mount"], mounts)
+        (prepare,) = self.calls_for("prepare")
+        entrypoint = prepare.index("--entrypoint")
+        self.assertEqual(prepare[:2], ["run", "--rm"])
+        self.assertEqual(prepare[entrypoint:entrypoint + 3], ["--entrypoint", "python3", IMAGE_ID])
+        self.assertEqual(prepare[entrypoint + 3:], ["-I", "-c", source, "prepare", "--case", "F-INJ-13"])
+        self.assertTrue(has_flag(prepare, ["--user", "0"]))
+        self.assertEqual([prepare[i + 1] for i, arg in enumerate(prepare) if arg == "--mount"], mounts)
+        for mode in ("init-ready", "core-ready", "pause", "inside"):
+            (call,) = self.calls_for(mode)
+            self.assertEqual(call, ["exec", "--user", "0", name, "python3", "-I", "-c", source,
+                                    mode, "--case", "F-INJ-13"])
+        self.assertNotIn("release:tag", sum(self.docker.argv()[1:], []))
+        prepare_name = prepare[prepare.index("--name") + 1]
+        self.assertEqual(self.calls_for("rm -f"), [["rm", "-f", name], ["rm", "-f", prepare_name]])
+        self.assertEqual([argv[2] for argv in self.calls_for("volume rm")], volumes)
+        self.assert_clean()
         # docker gets an isolated, removed HOME instead of the caller's HOME.
         homes = {call["home"] for call in self.docker.calls()}
         self.assertEqual(len(homes), 1)
@@ -523,20 +648,66 @@ class FaultGateHostTests(unittest.TestCase):
         self.assertNotEqual(home, str(self.home))
         self.assertFalse(Path(home).exists())
 
-    def test_host_inside_failure_fails_nonzero(self):
-        self.docker.spec["run"] = {"rc": 4, "stdout": "FAILED F-INJ-13 not_implemented mode=inside\n"}
+    def test_host_polls_core_ready_until_core_is_live(self):
+        self.docker.spec["core-ready"] = [{"rc": 3, "stdout": "WAIT F-INJ-13 core-ready Core 尚未啟動\n"},
+                                          {"rc": 3}, {"stdout": "OK F-INJ-13 core-ready\n"}]
+        rc, stdout, _ = self.run_host()
+        self.assertEqual(rc, 0, stdout)
+        self.assertEqual(len(self.calls_for("core-ready")), 3)
+        self.assertEqual(self.docker.steps()[-7:-6], ["inside"])
+        self.assert_clean()
+
+    def test_host_ready_timeout_fails_before_injection_and_cleans_up(self):
+        self.module.READY_TIMEOUT_S = 0.2
+        self.module.READY_POLL_S = 0.05
+        self.docker.spec["core-ready"] = {"rc": 3, "stdout": "WAIT F-INJ-13 core-ready Core 尚未啟動\n"}
         rc, stdout, stderr = self.run_host()
         self.assert_failed(rc, stdout)
-        self.assertIn("not_implemented", stderr)
-        self.assertEqual(self.docker.live(), [])
+        self.assertIn("core-ready", stdout)
+        self.assertNotIn("pause", self.docker.steps())
+        self.assertNotIn("inside", self.docker.steps())
+        self.assertIn("logs", self.docker.steps())
+        self.assertIn("fake container log", stderr)
+        self.assert_clean()
 
-    def test_host_inside_exit_zero_without_success_line_fails(self):
-        for output in ("", "PASS F-INJ-13\n", "OK F-INJ-13 inside\nOK F-INJ-13 inside\n"):
-            with self.subTest(output=output):
-                self.docker.reset()
-                self.docker.spec["run"] = {"rc": 0, "stdout": output}
+    def test_host_probe_or_step_failure_stops_the_flow(self):
+        # Each failing step: the later steps never run, and everything is removed.
+        cases = (("init-ready", {"rc": 1, "stderr": "Traceback\n"}, "stop"),
+                 ("init-ready", {"rc": 0, "stdout": ""}, "stop"),
+                 ("stop", {"rc": 1, "stderr": "stop failed\n"}, "prepare"),
+                 ("rm", {"rc": 1, "stderr": "rm failed\n"}, "prepare"),
+                 ("prepare", {"rc": 1, "stdout": "FAILED F-INJ-13 prepare: volume 初始化未完成\n"}, "core-ready"),
+                 ("prepare", {"rc": 0, "stdout": "OK F-INJ-13 inside\n"}, "core-ready"),
+                 ("core-ready", {"rc": 2}, "pause"),
+                 ("pause", {"rc": 1, "stdout": "FAILED F-INJ-13 pause: 無法取得 state.db 寫入鎖\n"}, "inside"),
+                 ("pause", {"rc": 0, "stdout": "paused\n"}, "inside"))
+        default = json.dumps(self.docker.spec)
+        for step, response, never in cases:
+            with self.subTest(step=step, response=response):
+                self.docker.spec = json.loads(default)
+                self.docker.spec[step] = response
                 rc, stdout, _ = self.run_host()
                 self.assert_failed(rc, stdout)
+                self.assertNotIn(never, self.docker.steps())
+                self.assertNotIn("inside", self.docker.steps())
+                self.assert_clean()
+
+    def test_host_inside_failure_fails_nonzero(self):
+        self.docker.spec["inside"] = {"rc": 1, "stdout": "FAILED F-INJ-13 inside: status 未標示 degraded=true\n"}
+        rc, stdout, stderr = self.run_host()
+        self.assert_failed(rc, stdout)
+        self.assertIn("degraded=true", stderr)
+        self.assert_clean()
+
+    def test_host_inside_exit_zero_without_exact_success_fails(self):
+        for output in ("", "PASS F-INJ-13\n", "OK F-INJ-13 inside\n",
+                       INSIDE_OK + "OK F-INJ-13 inside\n",
+                       "doctor_marker=absent doctor_marker=present\nOK F-INJ-13 inside\n"):
+            with self.subTest(output=output):
+                self.docker.spec["inside"] = {"rc": 0, "stdout": output}
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+                self.assert_clean()
 
     def test_host_without_docker_fails_nonzero(self):
         empty = self.root / "empty"
@@ -545,48 +716,53 @@ class FaultGateHostTests(unittest.TestCase):
         self.assert_failed(rc, stdout)
         self.assertEqual(self.docker.calls(), [])
 
-    def test_host_start_failure_fails_and_leaves_no_container(self):
-        self.docker.spec["run"] = {"rc": 125, "leak": True,
-                                   "stderr": "docker: Error response from daemon: failed to start\n"}
+    def test_host_boot_failure_fails_and_leaves_nothing(self):
+        self.docker.spec["boot"] = {"rc": 125, "leak": True,
+                                    "stderr": "docker: Error response from daemon: failed to start\n"}
         rc, stdout, _ = self.run_host()
         self.assert_failed(rc, stdout)
-        name = self.run_argv()[self.run_argv().index("--name") + 1]
-        self.assertEqual(self.docker.argv()[-1], ["rm", "-f", name])
-        self.assertEqual(self.docker.live(), [])
+        self.assertNotIn("init-ready", self.docker.steps())
+        self.assertIn("rm -f", self.docker.steps())
+        self.assert_clean()
+
+    def test_host_volume_create_failure_never_starts_container(self):
+        self.docker.spec["volume_create"] = [{"rc": 0}, {"rc": 1, "stderr": "volume create failed\n"}]
+        rc, stdout, _ = self.run_host()
+        self.assert_failed(rc, stdout)
+        self.assertNotIn("boot", self.docker.steps())
+        self.assert_clean()
 
     def test_host_timeout_fails_and_removes_container(self):
         self.module.CONTAINER_TIMEOUT_S = 0.5
-        self.docker.spec["run"] = {"rc": 0, "sleep": 30, "stdout": "OK F-INJ-13 inside\n"}
+        self.docker.spec["inside"] = {"rc": 0, "sleep": 30, "stdout": INSIDE_OK}
         rc, stdout, _ = self.run_host()
         self.assert_failed(rc, stdout)
-        self.assertEqual(self.docker.argv()[-1][:2], ["rm", "-f"])
-        self.assertEqual(self.docker.live(), [])
+        self.assertIn("逾時", stdout)
+        self.assertEqual(self.docker.steps()[-6:], ["rm -f"] * 2 + ["volume rm"] * 4)
+        self.assert_clean()
 
     def test_host_image_pin_failure_never_starts_container(self):
-        for image in ({"rc": 1}, {"id": IMAGE_ID, "flavor": ""}, {"id": "--privileged", "flavor": "ci-release"}):
+        for image in ({"rc": 1}, {"id": IMAGE_ID, "flavor": ""}, {"id": IMAGE_ID, "flavor": "prod"},
+                      {"id": "--privileged", "flavor": "ci-release"}):
             with self.subTest(image=image):
-                self.docker.reset()
                 self.docker.spec["image"] = image
                 rc, stdout, _ = self.run_host()
                 self.assert_failed(rc, stdout)
-                self.assertEqual([argv[:2] for argv in self.docker.argv()], [["image", "inspect"]])
+                self.assertEqual(self.docker.steps(), ["image inspect"])
 
     def test_host_cleanup_failure_fails_even_after_inside_success(self):
-        self.docker.spec["run"] = {"rc": 0, "leak": True, "stdout": "OK F-INJ-13 inside\n"}
-        self.docker.spec["rm"] = {"rc": 1, "stderr": "Error response from daemon: removal failed\n"}
-        rc, stdout, _ = self.run_host()
-        self.assert_failed(rc, stdout)
+        for key in ("rm_f", "volume_rm"):
+            with self.subTest(key=key):
+                self.docker.spec[key] = {"rc": 1, "stderr": "Error response from daemon: removal failed\n"}
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+                self.assertIn("清理失敗", stdout)
+                self.docker.spec.pop(key)
 
-    def test_inside_and_simulated_cli_modes_fail_not_implemented(self):
-        # Even with a readable state db, no mode may report success without the
-        # real product status/doctor check.
-        state_db = self.root / "state.db"
-        with contextlib.closing(sqlite3.connect(state_db)) as connection:
-            connection.execute("CREATE TABLE claims (id TEXT)")
-            connection.commit()
-        for args in (["inside", "--case", "F-INJ-13", "--state-db", str(state_db)],
-                     ["status", "--json", "--state-db", str(state_db)],
-                     ["doctor", "--json", "--state-db", str(state_db)]):
+    def test_simulated_cli_modes_fail_not_implemented(self):
+        # Former simulated status/doctor modes never report success: only the
+        # product CLI inside the container may answer for F-INJ-13.
+        for args in (["status", "--json"], ["doctor", "--json"]):
             with self.subTest(args=args):
                 result = subprocess.run([sys.executable, "-I", str(FAULT_GATE), *args],
                                         env=self.env, capture_output=True, text=True, check=False)
@@ -595,6 +771,292 @@ class FaultGateHostTests(unittest.TestCase):
                 self.assertNotIn("PASS", result.stdout + result.stderr)
                 self.assertNotIn("OK ", result.stdout + result.stderr)
                 self.assertNotIn("degraded", result.stdout)
+
+
+# Fake product CLI for the container side: records argv and answers status,
+# doctor and health from a spec; it can also write to or touch state.db, or
+# resume a stopped process, to exercise each red branch of `inside`.
+FAKE_THALA = r'''#!@PYTHON@
+import json, os, pathlib, signal, sqlite3, sys
+STATE = pathlib.Path(@STATE@)
+args = sys.argv[1:]
+with (STATE / "thala-calls.jsonl").open("a") as log:
+    log.write(json.dumps({"argv": args, "config": os.environ.get("THALA_CONFIG"),
+                          "home": os.environ.get("HOME")}) + "\n")
+spec = json.loads((STATE / "thala-spec.json").read_text())
+if args[:2] != ["--config", os.environ.get("THALA_CONFIG")]:
+    sys.exit(96)
+entry = spec[args[2]]
+if entry.get("write"):
+    with sqlite3.connect(entry["write"]) as db:
+        db.execute("INSERT INTO facts VALUES (1)")
+if entry.get("touch"):
+    info = os.stat(entry["touch"])
+    os.utime(entry["touch"], ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+if entry.get("resume"):
+    os.kill(entry["resume"], signal.SIGCONT)
+sys.stdout.write(entry.get("stdout", ""))
+sys.exit(entry.get("rc", 0))
+'''
+STATUS_DEGRADED = json.dumps({"claims": [], "runtime": {}, "degraded": True})
+DOCTOR_VIEW = json.dumps({"orphan_worktrees": 0, "residual_local_branches": 0, "temporary_refs": 0,
+                          "candidate_refs": 0, "entries": []})
+
+
+def process_state(pid):
+    match = re.search(r"^State:\s+(\S)", Path(f"/proc/{pid}/status").read_text(), re.MULTILINE)
+    return match[1]
+
+
+class FaultGateContainerTests(unittest.TestCase):
+    """Container-side modes against temporary paths, fake processes and a fake `thala`."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        spec = importlib.util.spec_from_file_location("m5_fault_gate", FAULT_GATE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.db = self.state / "state.db"
+        # WAL like the product's state.db; an open connection (as daemon and Core
+        # keep) holds the WAL, so a commit moves data_version but not the mtime.
+        keeper = sqlite3.connect(self.db)
+        self.addCleanup(keeper.close)
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("CREATE TABLE facts (value INTEGER)")
+        keeper.commit()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        self.thala = bin_dir / "thala"
+        self.thala.write_text(FAKE_THALA.replace("@PYTHON@", sys.executable)
+                              .replace("@STATE@", repr(str(self.root))), encoding="utf-8")
+        self.thala.chmod(0o700)
+        self.release_core = self.root / "releases/current/thala-core"
+        self.release_core.parent.mkdir(parents=True)
+        self.release_core.write_text("#!/bin/sh\n")
+        self.release_core.chmod(0o755)
+        harness = self.root / "harness/thala-fake-harness"
+        harness.parent.mkdir()
+        harness.write_text("fake\n")
+        home = self.root / "home"
+        home.mkdir()
+        self.thala_spec = {"status": {"stdout": STATUS_DEGRADED}, "doctor": {"stdout": DOCTOR_VIEW},
+                           "health": {"rc": 0}}
+        self.processes = {}
+        for name in ("thala-core", "thala-daemon"):
+            # argv[0] names the product process, as Command::new(path) does.
+            link = bin_dir / name
+            link.symlink_to(sys.executable)
+            process = subprocess.Popen([str(link), "-I", "-c", "import time; time.sleep(600)"],
+                                       stdin=subprocess.DEVNULL)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            self.processes[name] = process.pid
+        self.write_json(self.state / "core-runtime.json",
+                        {"pid": self.processes["thala-core"], "process_start_time": 1, "nonce": "n"})
+        self.write_json(self.state / "daemon-ready.json",
+                        {"daemon_pid": self.processes["thala-daemon"], "runtime_instance_id": "r"})
+        (self.state / "core-tick.json").write_text("{}")
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.multiple(
+            self.module, STATE_DIR=self.state, THALA=str(self.thala), CONFIG=str(self.root / "daemon.json"),
+            RELEASE_CORE=self.release_core, FAKE_HARNESS=harness, VOLUME_ROOT=self.root,
+            REPO=self.root / "git/repo", GIT=shutil.which("git"), CLI_USER=None, CLI_HOME=str(home),
+            PAUSE_TIMEOUT_S=2))
+
+    @staticmethod
+    def write_json(path, value):
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    def run_mode(self, function):
+        (self.root / "thala-spec.json").write_text(json.dumps(self.thala_spec), encoding="utf-8")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = function("F-INJ-13")
+        return rc, stdout.getvalue()
+
+    def thala_calls(self):
+        path = self.root / "thala-calls.jsonl"
+        return [json.loads(line)["argv"][2:] for line in path.read_text().splitlines()] if path.exists() else []
+
+    def wait_state(self, pid, expected):
+        deadline = time.monotonic() + 10
+        while process_state(pid) != expected:
+            self.assertLess(time.monotonic(), deadline, (pid, expected))
+            time.sleep(0.01)
+
+    def stop_runtime(self):
+        for pid in self.processes.values():
+            os.kill(pid, signal.SIGSTOP)
+            self.wait_state(pid, "T")
+
+    def data_version(self, connection):
+        return connection.execute("PRAGMA data_version").fetchone()[0]
+
+    def test_pause_stops_core_and_daemon_without_writing(self):
+        with contextlib.closing(sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)) as observer:
+            before = self.data_version(observer), self.db.stat().st_mtime_ns
+            rc, output = self.run_mode(self.module.pause)
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(output.splitlines().count("OK F-INJ-13 pause"), 1)
+            self.assertEqual((self.data_version(observer), self.db.stat().st_mtime_ns), before)
+        for pid in self.processes.values():
+            self.assertEqual(process_state(pid), "T")
+        self.assertEqual(self.thala_calls(), [])
+
+    def test_pause_refuses_unidentified_or_already_stopped_runtime(self):
+        self.write_json(self.state / "core-runtime.json", {"pid": os.getpid()})
+        rc, output = self.run_mode(self.module.pause)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED F-INJ-13 pause", output)
+        self.assertNotIn("OK ", output)
+        for pid in self.processes.values():
+            self.assertNotEqual(process_state(pid), "T")
+        self.write_json(self.state / "core-runtime.json", {"pid": self.processes["thala-core"]})
+        os.kill(self.processes["thala-core"], signal.SIGSTOP)
+        self.wait_state(self.processes["thala-core"], "T")
+        rc, output = self.run_mode(self.module.pause)
+        self.assertEqual(rc, 1, output)
+        self.assertNotEqual(process_state(self.processes["thala-daemon"]), "T")
+
+    def test_pause_without_write_lock_never_stops_runtime(self):
+        self.module.PAUSE_TIMEOUT_S = 0.3
+        with contextlib.closing(sqlite3.connect(self.db, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            rc, output = self.run_mode(self.module.pause)
+            writer.execute("ROLLBACK")
+        self.assertEqual(rc, 1, output)
+        self.assertIn("寫入鎖", output)
+        for pid in self.processes.values():
+            self.assertNotEqual(process_state(pid), "T")
+
+    def test_inside_degraded_read_only_status_and_doctor_pass(self):
+        self.stop_runtime()
+        rc, output = self.run_mode(self.module.inside)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(output.splitlines().count("OK F-INJ-13 inside"), 1)
+        self.assertIn("status_degraded=true", output)
+        self.assertIn("doctor_marker=absent", output)
+        self.assertEqual(self.thala_calls(), [["status", "--json"], ["doctor", "--json"]])
+
+    def test_inside_doctor_marker_when_present_must_be_true(self):
+        self.stop_runtime()
+        doctor = json.loads(DOCTOR_VIEW)
+        self.thala_spec["doctor"] = {"stdout": json.dumps(dict(doctor, degraded=True))}
+        rc, output = self.run_mode(self.module.inside)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("doctor_marker=present", output)
+        self.thala_spec["doctor"] = {"stdout": json.dumps(dict(doctor, degraded=False))}
+        rc, output = self.run_mode(self.module.inside)
+        self.assertEqual(rc, 1, output)
+        self.assertNotIn("OK ", output)
+
+    def test_inside_red_branches(self):
+        self.stop_runtime()
+        not_degraded = json.dumps({"claims": [], "runtime": {}, "degraded": False})
+        cases = {
+            "status degraded=false": {"status": {"stdout": not_degraded}},
+            "status degraded string": {"status": {"stdout": json.dumps({"degraded": "true"})}},
+            "status exit nonzero": {"status": {"rc": 4, "stdout": STATUS_DEGRADED}},
+            "status not json": {"status": {"stdout": "monitor 暫不可用"}},
+            "doctor exit nonzero": {"doctor": {"rc": 1, "stdout": DOCTOR_VIEW}},
+            "doctor not a DoctorView": {"doctor": {"stdout": json.dumps({"verdict": "pass"})}},
+            "status writes": {"status": {"stdout": STATUS_DEGRADED, "write": str(self.db)}},
+            "doctor writes": {"doctor": {"stdout": DOCTOR_VIEW, "write": str(self.db)}},
+            "doctor touches state.db": {"doctor": {"stdout": DOCTOR_VIEW, "touch": str(self.db)}},
+            "Core resumes": {"doctor": {"stdout": DOCTOR_VIEW, "resume": self.processes["thala-core"]}},
+        }
+        default = json.dumps(self.thala_spec)
+        for label, change in cases.items():
+            with self.subTest(label):
+                self.stop_runtime()
+                self.thala_spec = dict(json.loads(default), **change)
+                rc, output = self.run_mode(self.module.inside)
+                self.assertEqual(rc, 1, output)
+                self.assertIn("FAILED F-INJ-13 inside", output)
+                self.assertNotIn("OK ", output)
+
+    def test_inside_requires_stopped_runtime_and_fake_harness_before_any_cli(self):
+        rc, output = self.run_mode(self.module.inside)
+        self.assertEqual(rc, 1, output)
+        self.assertNotIn("OK ", output)
+        self.stop_runtime()
+        self.write_json(self.state / "daemon-ready.json", {"daemon_pid": os.getpid()})
+        rc, output = self.run_mode(self.module.inside)
+        self.assertEqual(rc, 1, output)
+        self.write_json(self.state / "daemon-ready.json", {"daemon_pid": self.processes["thala-daemon"]})
+        self.module.FAKE_HARNESS = self.root / "missing"
+        rc, output = self.run_mode(self.module.inside)
+        self.assertEqual(rc, 1, output)
+        self.assertEqual(self.thala_calls(), [])
+
+    def test_ready_probes(self):
+        rc, output = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(output.splitlines().count("OK F-INJ-13 core-ready"), 1)
+        self.assertEqual(self.thala_calls(), [["health", "--quiet"]])
+        rc, output = self.run_mode(self.module.init_ready)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("OK F-INJ-13 init-ready", output)
+        not_ready = (
+            ("health degraded", lambda: self.thala_spec.update(health={"rc": 2})),
+            ("no daemon-ready", lambda: (self.state / "daemon-ready.json").write_text("")),
+            ("release not seeded", lambda: self.release_core.unlink()),
+        )
+        for label, change in not_ready:
+            with self.subTest(label):
+                change()
+                for probe in (self.module.init_ready, self.module.core_ready):
+                    rc, output = self.run_mode(probe)
+                    self.assertEqual(rc, 3, output)
+                    self.assertNotIn("OK ", output)
+
+    def test_core_ready_requires_live_core_and_a_later_tick(self):
+        tick = self.state / "core-tick.json"
+        runtime = self.state / "core-runtime.json"
+        os.utime(tick, ns=(1, runtime.stat().st_mtime_ns - 1_000_000_000))
+        rc, output = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 3, output)
+        tick.unlink()
+        rc, _ = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 3)
+        tick.write_text("{}")
+        os.kill(self.processes["thala-core"], signal.SIGSTOP)
+        self.wait_state(self.processes["thala-core"], "T")
+        rc, _ = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 3)
+        self.write_json(runtime, {"pid": os.getpid()})
+        rc, _ = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 3)
+
+    def test_prepare_seeds_managed_repo_only_after_complete_volume_init(self):
+        def markers(state):
+            for name in ("state", "git", "claim", "releases"):
+                (self.root / name).mkdir(exist_ok=True)
+                self.write_json(self.root / name / "volume-set.json",
+                                {"key": "k", "state": state, "format_version": 1, "created_unix": 1})
+        repo = self.root / "git/repo"
+        markers("initializing")
+        rc, output = self.run_mode(self.module.prepare)
+        self.assertEqual(rc, 1, output)
+        self.assertFalse(repo.exists())
+        markers("complete")
+        rc, output = self.run_mode(self.module.prepare)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(output.splitlines().count("OK F-INJ-13 prepare"), 1)
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "main"],
+                              capture_output=True, text=True, check=False,
+                              env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+        self.assertEqual(head.returncode, 0, head.stderr)
+        for name in ("worktrees", "logs"):
+            self.assertTrue((repo / ".git" / name).is_dir())
+        rc, output = self.run_mode(self.module.prepare)
+        self.assertEqual(rc, 1, output)
+        self.assertNotIn("OK ", output)
 
 
 class M5ShDispatchTests(unittest.TestCase):
@@ -620,14 +1082,15 @@ class M5ShDispatchTests(unittest.TestCase):
         result = self.run_m5("--case", "F-INJ-13")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS " + INJ13, result.stdout)
-        self.assertIn(["run", "--rm"], [argv[:2] for argv in self.docker.argv()])
-        self.assertEqual(self.docker.live(), [])
-        self.docker.spec["run"] = {"rc": 4, "stdout": "FAILED F-INJ-13 not_implemented mode=inside\n"}
+        # m5.sh pins both images first; then the host runs the whole flow.
+        self.assertEqual(self.docker.steps(), ["image inspect"] * 4 + FLOW)
+        self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+        self.docker.spec["inside"] = {"rc": 1, "stdout": "FAILED F-INJ-13 inside: status 未標示 degraded=true\n"}
         result = self.run_m5("--case", "F-INJ-13")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("PASS", result.stdout)
         self.assertIn("FAIL " + INJ13, result.stdout)
-        self.assertEqual(self.docker.live(), [])
+        self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)

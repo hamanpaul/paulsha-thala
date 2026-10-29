@@ -3,7 +3,8 @@
 
 只經 thala-ctl 操作。rehearsal／trial 只觀測不提交 claim；fault 依情境表等 precondition、
 注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
-情境本體（precondition／inject／facts）由後續子任務補；未補的情境 fail-closed（不注入）。
+情境本體（precondition／inject／facts）由後續子任務補；未補的情境與 `--fake` 離線模式
+尚未實作，一律 FAILED（退出 4），不呼叫 thala-ctl、不寫 evidence、不當 PASS 或 NOT_COUNTED。
 """
 
 import argparse
@@ -137,6 +138,9 @@ def _wait_precondition(ctl: str, scenario: Scenario) -> bool:
 
 def _run_fault(args, ctl: str) -> int:
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
+    if scenario.inject is _not_implemented:
+        print(f"FAILED {args.scenario} 情境尚未實作", file=sys.stderr)
+        return 4
     no_facts = {"lost_jobs": 0, "witness_consistent": False, "operator_audit_clean": False}
     if not _wait_precondition(ctl, scenario):
         # injected_unix 型別為必填 u64，未注入填 0；precondition_met=false 即不計入。
@@ -180,6 +184,9 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if (args.mode == "fault") != (args.scenario is not None):
         parser.error("--scenario 只能且必須用於 --mode fault")
+    if args.fake:
+        print("FAILED --fake 離線模式尚未實作", file=sys.stderr)
+        return 4
     try:
         if args.mode == "fault":
             return _run_fault(args, args.thala_ctl)

@@ -1,6 +1,7 @@
 //! M5 試跑報表與定稿的 CLI（規格 §4.14、§7）。
 
 mod assemble;
+mod follow_up;
 
 // WP6-2 provides this parser before the later report assembly connects it.
 #[allow(dead_code)]
@@ -12,7 +13,7 @@ mod usage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::intervention::OperatorAuditVerdict;
 use thala_domain::measurement::{CohortReportView, PriceTableRecord, StatSummaryView};
@@ -80,6 +81,21 @@ pub(crate) fn run(
     }
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
+    // Refuse a missing freeze before the sole write exception (follow-up refresh requests).
+    if load_active_measurement_freeze(&connection)
+        .map_err(|_| CliError::Store)?
+        .is_none()
+    {
+        return Err(CliError::Input("REFUSED：缺少 active 量測凍結"));
+    }
+    let started = Instant::now();
+    follow_up::refresh(
+        &connection,
+        Path::new(&config.paths.state_db),
+        args.forge_wait_secs,
+        || started.elapsed(),
+        std::thread::sleep,
+    )?;
     let transaction = connection
         .unchecked_transaction()
         .map_err(|_| CliError::Store)?;
@@ -113,7 +129,7 @@ pub(crate) fn run(
         &items,
     )
     .map_err(|_| CliError::Store)?;
-    let report = CohortReportView {
+    let mut report = CohortReportView {
         freeze: freeze.freeze_digest,
         superseded_freezes: groups.superseded_freezes,
         superseded_cohorts: groups.superseded_cohorts,
@@ -157,6 +173,13 @@ pub(crate) fn run(
         finalizable: false,
         blockers: vec!["報表稽核與定稿尚未實作".into()],
     };
+    follow_up::populate(
+        &transaction,
+        &freeze,
+        config.forge.as_ref(),
+        now,
+        &mut report,
+    )?;
     transaction.commit().map_err(|_| CliError::Store)?;
     if args.format == "json" {
         // Serialize the struct directly to retain CohortReportView's declared field order.
@@ -176,6 +199,11 @@ fn format_text(report: &CohortReportView) -> Result<String, CliError> {
     );
     for item in &report.items {
         text.push_str(&serde_json::to_string(item).map_err(|_| CliError::Store)?);
+        text.push('\n');
+    }
+    for row in &report.follow_up_issues {
+        text.push_str("follow-up issue：");
+        text.push_str(&serde_json::to_string(row).map_err(|_| CliError::Store)?);
         text.push('\n');
     }
     for (label, stats) in [
@@ -320,5 +348,16 @@ mod tests {
             .lines()
             .any(|line| line.trim_start().starts_with("report ")));
         assert!(!help.contains("試跑報表與定稿（尚未實作）"));
+    }
+
+    #[test]
+    fn m5_report_follow_up_has_no_credential_or_process_access() {
+        let source = include_str!("report/follow_up.rs");
+        for forbidden in ["read_token", "GhCli", "Command::new"] {
+            assert!(
+                !source.contains(forbidden),
+                "follow-up module contains {forbidden}"
+            );
+        }
     }
 }

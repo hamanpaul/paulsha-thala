@@ -9,11 +9,13 @@ use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::child_claim::{child_spawn_evaluation, ChildClaimAllowanceRecord};
 use thala_domain::closure::Closure;
 use thala_domain::digest::Digest;
+use thala_domain::forge::{ForgeObjectKey, ForgeRefreshVerdict, ForgeResponseKind};
 use thala_domain::ids::{
     BudgetId, BuildId, ChildName, ClaimId, DecisionId, NonEmptyString, Seq, SpecId,
 };
 use thala_domain::intervention::{
-    counted_intervention_kinds, InterventionKind, InterventionRecord, InterventionSourceKind,
+    counted_intervention_kinds, follow_up_issue_marker, FollowUpIssueVerdict, ForgeIssueRecord,
+    InterventionActionKind, InterventionKind, InterventionRecord, InterventionSourceKind,
 };
 use thala_domain::measurement::{
     freeze_digest, CohortItemKey, CohortReportView, LaneKind, MeasurementFreezeRecord,
@@ -292,6 +294,315 @@ impl Fixture {
 
     fn report(&self) -> CohortReportView {
         serde_json::from_str(&self.output("json", true)).unwrap()
+    }
+
+    fn break_glass(
+        &self,
+        claim: Option<&str>,
+        source: InterventionSourceKind,
+        occurred: u64,
+    ) -> InterventionRecord {
+        write::record_intervention(
+            &self.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: claim.map(ClaimId::from),
+                freeze: Some(self.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source,
+                actions: BTreeSet::from([InterventionActionKind::CliOnly]),
+                detail: NonEmptyString::new("follow-up fixture").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: (source == InterventionSourceKind::DetectedByWitness)
+                    .then(|| format!("triggers:fixture:{occurred}")),
+                occurred_unix: occurred,
+                recorded_unix: occurred,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    fn follow_up(&self, intervention: &InterventionRecord, number: &str) -> CohortItemKey {
+        let issue = CohortItemKey {
+            repo: self.freeze.source_repo.clone(),
+            issue: number.into(),
+        };
+        write::record_intervention_follow_up(&self.store, &intervention.id, &issue, now()).unwrap();
+        issue
+    }
+
+    fn forge_response(
+        &self,
+        issue: &CohortItemKey,
+        response: ForgeResponseKind,
+        detail: Option<&ForgeIssueRecord>,
+        checked: u64,
+    ) {
+        let key = ForgeObjectKey(format!("issue:{}#{}", issue.repo, issue.issue));
+        let request = facts::load_forge_refresh_requests(&self.store, true)
+            .unwrap()
+            .into_iter()
+            .find(|request| request.key == key)
+            .unwrap();
+        assert_eq!(
+            write::reserve_forge_api_request(&self.store, checked, 100, 3_600).unwrap(),
+            ForgeRefreshVerdict::Allowed
+        );
+        write::record_forge_issue_response(
+            &self.store,
+            &key,
+            request.requested_seq,
+            checked / 3_600 * 3_600,
+            checked,
+            100,
+            3_600,
+            &response,
+            None,
+            detail,
+        )
+        .unwrap();
+    }
+
+    fn follow_up_output(&self, format: &str) -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path());
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        let output = command
+            .current_dir(self.root.path())
+            .arg("--config")
+            .arg(self.root.path().join("config.json"))
+            .args([
+                "report",
+                "--cohort",
+                "--forge-wait-secs",
+                "0",
+                "--format",
+                format,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn follow_up_report(&self) -> CohortReportView {
+        serde_json::from_str(&self.follow_up_output("json")).unwrap()
+    }
+}
+
+fn verified_issue(intervention: &InterventionRecord, number: u64) -> ForgeIssueRecord {
+    ForgeIssueRecord {
+        http_status: 200,
+        repository_url: Some("https://api.github.com/repos/owner/repo".into()),
+        number: Some(number),
+        is_pull_request: Some(false),
+        created_unix: Some(intervention.occurred_unix),
+        author_login: Some("owner".into()),
+        state: Some("open".into()),
+        markers: BTreeSet::from([follow_up_issue_marker(&intervention.id)]),
+        body_digest: Some(Digest([4; 32])),
+    }
+}
+
+/// F-INT7 報表半邊：missing 阻擋、Verified 放行，只有已沖銷的自動列免 follow-up。
+#[test]
+fn s17d_6_break_glass_without_verified_follow_up_issue_blocks_finalize() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    fixture.submit(&fixture.submission("follow-up", "12", &workflow), &workflow);
+    let bound = fixture.break_glass(
+        Some("follow-up"),
+        InterventionSourceKind::MainAgentDeclared,
+        now(),
+    );
+    let unbound = fixture.break_glass(None, InterventionSourceKind::MainAgentDeclared, now());
+    let witness = fixture.break_glass(None, InterventionSourceKind::DetectedByWitness, now());
+    let mut ids = vec![bound.id.clone(), unbound.id.clone(), witness.id.clone()];
+    ids.sort();
+    let report = fixture.follow_up_report();
+    assert_eq!(report.break_glass_without_follow_up, ids);
+    assert_eq!(report.follow_up_issues.len(), 3);
+    assert!(
+        report
+            .follow_up_issues
+            .iter()
+            .all(|(_, issue, verdict, _)| issue.is_none()
+                && *verdict == FollowUpIssueVerdict::Missing)
+    );
+
+    let issue = fixture.follow_up(&bound, "42");
+    fixture.forge_response(
+        &issue,
+        ForgeResponseKind::Fresh,
+        Some(&verified_issue(&bound, 42)),
+        now(),
+    );
+    write::retract_intervention(
+        &fixture.store,
+        &witness.id,
+        "owner-signoff",
+        "false positive",
+        now(),
+    )
+    .unwrap();
+    let report = fixture.follow_up_report();
+    assert_eq!(report.break_glass_without_follow_up, [unbound.id]);
+    let row = report
+        .follow_up_issues
+        .iter()
+        .find(|row| row.0 == bound.id)
+        .unwrap();
+    assert_eq!(row.1.as_ref(), Some(&issue));
+    assert_eq!(row.2, FollowUpIssueVerdict::Verified);
+    let check = facts::load_follow_up_issue_checks(&fixture.store)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(row.3.as_ref().unwrap().contains(&check.check_id));
+    assert!(!report.finalizable, "本子任務尚未交付完整定稿鎖");
+}
+
+#[test]
+fn m5_report_follow_up_writes_only_refresh_request() {
+    let fixture = Fixture::new();
+    let intervention = fixture.break_glass(None, InterventionSourceKind::MainAgentDeclared, now());
+    let issue = fixture.follow_up(&intervention, "42");
+    // Registration already queues a request. Serve it before asking report for a fresh read.
+    fixture.forge_response(&issue, ForgeResponseKind::NotFound, None, now());
+    let requests_before = facts::load_forge_refresh_requests(&fixture.store, false).unwrap();
+    let checks_before = facts::load_follow_up_issue_checks(&fixture.store).unwrap();
+    let report = fixture.follow_up_report();
+    let requests_after = facts::load_forge_refresh_requests(&fixture.store, false).unwrap();
+    assert_eq!(requests_after.len(), requests_before.len() + 1);
+    let pending = facts::load_forge_refresh_requests(&fixture.store, true).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].key.0, "issue:owner/repo#42");
+    assert_eq!(
+        pending[0].reason,
+        thala_domain::forge::ForgeRefreshReason::Manual
+    );
+    assert_eq!(
+        facts::load_follow_up_issue_checks(&fixture.store).unwrap(),
+        checks_before
+    );
+    assert!(report.follow_up_issues[0]
+        .3
+        .as_ref()
+        .unwrap()
+        .contains("pending"));
+    // An existing pending request is reused, and text output also exposes pending status.
+    assert!(fixture.follow_up_output("text").contains("pending"));
+    assert_eq!(
+        facts::load_forge_refresh_requests(&fixture.store, false)
+            .unwrap()
+            .len(),
+        requests_after.len()
+    );
+    assert_eq!(
+        facts::load_follow_up_issue_checks(&fixture.store).unwrap(),
+        checks_before
+    );
+}
+
+/// F-INT12 報表半邊：暫時故障不能覆蓋仍新鮮的 HTTP 回應。
+#[test]
+fn m5_report_follow_up_uses_latest_http_response() {
+    let fixture = Fixture::new();
+    let intervention = fixture.break_glass(
+        None,
+        InterventionSourceKind::MainAgentDeclared,
+        now() - 7_201,
+    );
+    let issue = fixture.follow_up(&intervention, "42");
+    fixture.forge_response(
+        &issue,
+        ForgeResponseKind::Fresh,
+        Some(&verified_issue(&intervention, 42)),
+        now() - 7_200,
+    );
+    let verified_check = facts::load_follow_up_issue_checks(&fixture.store)
+        .unwrap()
+        .pop()
+        .unwrap();
+    write::request_follow_up_issue_refresh(&fixture.store, &issue).unwrap();
+    fixture.forge_response(&issue, ForgeResponseKind::Transport, None, now());
+    let report = fixture.follow_up_report();
+    assert_eq!(report.follow_up_issues[0].2, FollowUpIssueVerdict::Verified);
+    assert!(report.follow_up_issues[0]
+        .3
+        .as_ref()
+        .unwrap()
+        .contains(&verified_check.check_id));
+    assert!(report.break_glass_without_follow_up.is_empty());
+}
+
+#[test]
+fn m5_report_follow_up_pending_shows_store_doctor_without_credentials() {
+    for (limit, expected) in [(1, "ForgeBudgetExhausted"), (100, "ForgeDegraded")] {
+        let fixture = Fixture::new();
+        let intervention =
+            fixture.break_glass(None, InterventionSourceKind::MainAgentDeclared, now());
+        let issue = fixture.follow_up(&intervention, "42");
+        if limit == 1 {
+            assert_eq!(
+                write::reserve_forge_api_request(&fixture.store, now(), 1, 3_600).unwrap(),
+                ForgeRefreshVerdict::Allowed
+            );
+        } else {
+            fixture.forge_response(
+                &issue,
+                ForgeResponseKind::TooManyRequests {
+                    retry_after_secs: Some(600),
+                    reset_unix: None,
+                },
+                None,
+                now(),
+            );
+        }
+        let config_path = fixture.root.path().join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["forge"] = serde_json::json!({
+            "repo_slug": "owner/repo", "token_file": "missing/token",
+            "hourly_request_limit": limit, "periodic_secs": 600,
+        });
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let checks = facts::load_follow_up_issue_checks(&fixture.store).unwrap();
+        let report = fixture.follow_up_report();
+        let row = &report.follow_up_issues[0];
+        assert_eq!(row.2, FollowUpIssueVerdict::Unverifiable);
+        assert_eq!(report.break_glass_without_follow_up, [intervention.id]);
+        let note = row.3.as_ref().unwrap();
+        assert!(note.contains("pending"), "{note}");
+        assert!(note.contains(expected), "{note}");
+        assert!(
+            note.contains("憑證狀態未由 report 檢查（report 不持有 token）"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("credential unavailable"),
+            "report must not infer credential health: {note}"
+        );
+        assert_eq!(
+            facts::load_follow_up_issue_checks(&fixture.store).unwrap(),
+            checks
+        );
+        assert!(!fixture.root.path().join("missing/token").exists());
     }
 }
 

@@ -92,3 +92,74 @@ fn m5_aud11_gc_readback_fixed_argv_refuses_extra_params() {
         &["m5", "gc-readback"]
     );
 }
+
+// m5.sh (WP17-9) container entry skeleton. Docker is a PATH stub answering
+// only `image inspect`; nothing starts a real container.
+const FAKE_DOCKER_M5: &str = r#"#!/usr/bin/env bash
+# fake docker: answers only `docker image inspect --format ... <image>`
+sub="${1:-}"
+if [[ "$sub" == image ]]; then
+  fmt=""; have_fmt=0
+  for a in "$@"; do
+    if [[ "$have_fmt" == 1 ]]; then fmt="$a"; break; fi
+    [[ "$a" == --format ]] && have_fmt=1
+  done
+  case "$fmt" in
+    *thala.flavor*) printf '%s\n' "ci-test" ;;
+    *.Id*)          printf '%s\n' "sha256:deadbeefcafe0000000000000000000000000000000000000000000000000001" ;;
+    *)              printf '%s\n' "" ;;
+  esac
+  exit 0
+fi
+printf 'fake docker: unexpected args: %s\n' "$*" >&2
+exit 1
+"#;
+
+fn run_m5(extra_args: &[&str]) -> (i32, String, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).expect("create bin dir");
+    let docker = bin.join("docker");
+    fs::write(&docker, FAKE_DOCKER_M5).expect("write fake docker");
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("chmod fake docker");
+
+    let m5 = repo_root().join("docker/tests/m5.sh");
+    let output = Command::new("bash")
+        .arg(&m5)
+        .args(extra_args)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
+        .output()
+        .expect("run m5.sh");
+
+    (
+        output.status.code().unwrap_or(99),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn m5_sh_usage_and_unknown_case_exit_2() {
+    // no args, one image, unknown --case F-XXX all exit 2.
+    for args in [
+        &[][..],
+        &["ci-release-image"],
+        &["ci-release-image", "ci-test-image", "--case", "F-XXX"],
+    ] {
+        let (code, stdout, stderr) = run_m5(args);
+        assert_eq!(
+            code, 2,
+            "args={args:?} code={code} stdout={stdout} stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn m5_sh_unimplemented_case_never_passes() {
+    let (code, stdout, _stderr) =
+        run_m5(&["ci-release-image", "ci-test-image", "--case", "F-INJ-01"]);
+    assert_eq!(code, 4, "code={code} stdout={stdout}");
+    assert!(!stdout.contains("PASS"), "code={code} stdout={stdout}");
+}

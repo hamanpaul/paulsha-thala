@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# M5 WP17 `m5-fault-gate`: unified container fixture entry (spec §12.4 point 2,
+# §11.3). One entry point schedules every WP17 container F-case, mirroring the
+# wp14.sh / wp9.sh label-pin pattern.
+#
+# Usage:
+#   m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE [--case F-...]...
+#   m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE --rc-subset --build <build-id>
+# Argument or flag errors exit 2. Unknown F-case exits 2. Not-yet-wired
+# cases exit 4 (they never PASS). --rc-subset is not wired yet (WP17-21) and
+# always exits 4.
+#
+# NOTE (ownership): this file owns ONLY the WP17 container F-codes
+# (F-INJ-*, F-CZ*, F-GC*, F-C7R*, F-AUD6, F-AUD11, F-RC4). Other packages'
+# container F-codes (WP7, WP8, WP14, WP15, WP6, ...) are added by their own
+# owners or the coordinator; this file never writes them.
+set -euo pipefail
+
+m5_usage() {
+  echo "usage: m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE [--case F-...]... [--rc-subset --build <build-id]" >&2
+}
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# --- argument parsing ---
+declare -a m5_cases=()
+m5_rc_subset=0
+m5_build_id=""
+declare -a m5_positional=()
+
+while (($#)); do
+  case "$1" in
+    --case)
+      shift || true
+      (($#)) || { m5_usage; echo "m5.sh: --case needs a value" >&2; exit 2; }
+      m5_cases+=("$1")
+      ;;
+    --case=*)
+      m5_cases+=("${1#--case=}")
+      ;;
+    --rc-subset)
+      m5_rc_subset=1
+      ;;
+    --build)
+      shift || true
+      (($#)) || { m5_usage; echo "m5.sh: --build needs a value" >&2; exit 2; }
+      m5_build_id="$1"
+      ;;
+    --build=*)
+      m5_build_id="${1#--build=}"
+      ;;
+    -h|--help)
+      m5_usage
+      exit 0
+      ;;
+    --)
+      shift
+      m5_positional+=("$@")
+      break
+      ;;
+    -*)
+      m5_usage
+      echo "m5.sh: unknown flag $1" >&2
+      exit 2
+      ;;
+    *)
+      m5_positional+=("$1")
+      ;;
+  esac
+  shift
+done
+
+# Exactly two images are required.
+if ((${#m5_positional[@]} != 2)); then
+  m5_usage
+  exit 2
+fi
+m5_release_image="${m5_positional[0]}"
+m5_test_image="${m5_positional[1]}"
+
+if ((m5_rc_subset == 1 && ${#m5_cases[@]})); then
+  echo "m5.sh: --rc-subset does not combine with --case" >&2
+  exit 2
+fi
+if ((m5_rc_subset == 1)) && [[ -z "$m5_build_id" ]]; then
+  echo "m5.sh: --rc-subset needs --build <build-id>" >&2
+  exit 2
+fi
+if ((m5_rc_subset == 0 && ${#m5_cases[@]} == 0)); then
+  echo "m5.sh: nothing to run; pass --case F-... or --rc-subset" >&2
+  exit 2
+fi
+
+# --- pin runs to inspected image content (spec §12.4 point 2) ---
+export PYTHONDONTWRITEBYTECODE=1
+
+m5_flavor=$(docker image inspect --format '{{ index .Config.Labels "thala.flavor" }}' "$m5_release_image" 2>/dev/null || true)
+if [[ -z "$m5_flavor" ]]; then
+  echo "m5.sh: CI_RELEASE_IMAGE $m5_release_image missing thala.flavor label" >&2
+  exit 1
+fi
+m5_release_id=$(docker image inspect --format '{{.Id}}' "$m5_release_image" 2>/dev/null || true)
+
+m5_test_flavor=$(docker image inspect --format '{{ index .Config.Labels "thala.flavor" }}' "$m5_test_image" 2>/dev/null || true)
+if [[ -z "$m5_test_flavor" ]]; then
+  echo "m5.sh: CI_TEST_IMAGE $m5_test_image missing thala.flavor label" >&2
+  exit 1
+fi
+m5_test_id=$(docker image inspect --format '{{.Id}}' "$m5_test_image" 2>/dev/null || true)
+printf 'm5.sh release_id=%s test_id=%s\n' "$m5_release_id" "$m5_test_id"
+
+# --- dispatch table: WP17 container F-codes only; all not yet wired ---
+# Each value is the executor command (run with `bash -c "$body" <case>`).
+# "__UNIMPLEMENTED__" is a placeholder: not wired yet → FAILED, exit 4.
+# Future sub-tasks replace a placeholder with a real `docker exec ...` command.
+declare -A m5_case_dispatch=(
+  [F-INJ-01]='__UNIMPLEMENTED__'
+  [F-INJ-02]='__UNIMPLEMENTED__'
+  [F-INJ-03]='__UNIMPLEMENTED__'
+  [F-INJ-04]='__UNIMPLEMENTED__'
+  [F-INJ-05]='__UNIMPLEMENTED__'
+  [F-INJ-06]='__UNIMPLEMENTED__'
+  [F-INJ-07]='__UNIMPLEMENTED__'
+  [F-INJ-08]='__UNIMPLEMENTED__'
+  [F-INJ-09]='__UNIMPLEMENTED__'
+  [F-INJ-10]='__UNIMPLEMENTED__'
+  [F-INJ-11]='__UNIMPLEMENTED__'
+  [F-INJ-12]='__UNIMPLEMENTED__'
+  [F-INJ-13]='__UNIMPLEMENTED__'
+  [F-CZ1]='__UNIMPLEMENTED__'
+  [F-CZ2]='__UNIMPLEMENTED__'
+  [F-CZ3]='__UNIMPLEMENTED__'
+  [F-CZ4]='__UNIMPLEMENTED__'
+  [F-CZ6]='__UNIMPLEMENTED__'
+  [F-GC2]='__UNIMPLEMENTED__'
+  [F-GC4]='__UNIMPLEMENTED__'
+  [F-C7R2]='__UNIMPLEMENTED__'
+  [F-C7R3]='__UNIMPLEMENTED__'
+  [F-C7R7]='__UNIMPLEMENTED__'
+  [F-AUD6]='__UNIMPLEMENTED__'
+  [F-AUD11]='__UNIMPLEMENTED__'
+  [F-RC4]='__UNIMPLEMENTED__'
+)
+
+# dispatch_case <case-id>: known-but-unwired → FAILED / exit 4; unknown → exit 2.
+dispatch_case() {
+  local case_id="$1"
+  local body="${m5_case_dispatch[$case_id]:-}"
+  if [[ -z "$body" ]]; then
+    echo "m5.sh: unknown case $case_id" >&2
+    exit 2
+  fi
+  if [[ "$body" == "__UNIMPLEMENTED__" ]]; then
+    echo "FAILED $case_id not_implemented"
+    exit 4
+  fi
+  bash -c "$body" "$case_id"
+}
+
+# --rc-subset is not wired yet (WP17-21): always FAILED, never PASS.
+if ((m5_rc_subset == 1)); then
+  echo "FAILED rc-subset not_implemented build=${m5_build_id}"
+  exit 4
+fi
+
+for m5_case in "${m5_cases[@]}"; do
+  dispatch_case "$m5_case"
+done

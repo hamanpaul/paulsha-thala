@@ -359,10 +359,17 @@ PY
 
 thala_ctl_m5_check_flaky() {
   local merged="false"
-  if git log -n 500 --grep="WP-F" --grep="m5-flaky-carryover" --oneline 2>/dev/null | grep -E "WP-F|m5-flaky-carryover" >/dev/null; then
+  local subject_pattern='m5-flaky-carryover.*WP-F|WP-F.*m5-flaky-carryover'
+  local history=""
+
+  history="$(git log -n 500 --format='%s' 2>/dev/null || true)"
+  if printf '%s\n' "$history" | grep -Eq "$subject_pattern"; then
     merged="true"
-  elif docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git log -n 500 --grep="WP-F" --grep="m5-flaky-carryover" --oneline 2>/dev/null | grep -E "WP-F|m5-flaky-carryover" >/dev/null; then
-    merged="true"
+  else
+    history="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c "git -C /git log -n 500 --format='%s' 2>/dev/null || true" 2>/dev/null || true)"
+    if printf '%s\n' "$history" | grep -Eq "$subject_pattern"; then
+      merged="true"
+    fi
   fi
   printf '%s' "$merged"
 }

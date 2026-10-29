@@ -481,6 +481,64 @@ fn m5_ctl_watch_uses_600_second_default_interval() {
 }
 
 #[test]
+fn m5_pre_collector_rejects_random_wp_f_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    Command::new("git")
+        .args(["init"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "test"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args([
+            "commit",
+            "--allow-empty",
+            "-m",
+            "docs: WP-F cleanup note without the flaky carryover merge",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let script = format!(
+        r#"source "{}/thala-ctl.d/common.sh" 2>/dev/null || true
+source "{}/thala-ctl.d/m5.sh"
+thala_ctl_m5_check_flaky"#,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/container")
+            .display(),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/container")
+            .display(),
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "false",
+        "WP-F 字樣需要與 m5-flaky-carryover 合併提交建立關聯才可判為 true"
+    );
+}
+
+#[test]
 fn m5_pre_collector_detects_flaky_and_judgment_sources() {
     // 成功路徑：git 含 WP-F commit，且 host 有合法形狀的 JEV 金鑰
     let dir = tempfile::tempdir().unwrap();

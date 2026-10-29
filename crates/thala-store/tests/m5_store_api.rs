@@ -2329,6 +2329,116 @@ fn m5_chd14_parent_authorization_change_narrows_open_children() {
     );
 }
 
+/// D7（§11.2 第 5a 點、I-CH7）：有 spawn 列的子 claim，直接寫入（CLI 修訂授權走同一 store 入口）的新授權版本
+/// 不得比 `rederive_child_authorization(父最新, 子最新)` 寬；收窄照常成功；沒有 spawn 列的子 claim 行為不變。
+#[test]
+fn m5_wp16_child_authorization_widening_is_refused() {
+    let mut parent = parent(
+        "d7",
+        Some(allowance(&["research", "other"], 40, 100, 3)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    let child = ClaimId::from("d7~research");
+    let rows = |conn: &Connection| {
+        count(
+            conn,
+            "SELECT count(*) FROM authorization WHERE claim_id = 'd7~research'",
+        )
+    };
+    let (version, current) = latest_authorization(&parent.conn, &child);
+    assert_eq!(version, 1);
+    // 直接放寬子授權 → 明確拒絕、不寫入
+    let widenings: [fn(&mut Authorization); 5] = [
+        |authorization| authorization.retry_limit += 1,
+        |authorization| authorization.max_concurrent_jobs_global += 1,
+        |authorization| {
+            authorization
+                .allowed_git_operations
+                .insert(GitOperationKind::Merge);
+        },
+        |authorization| {
+            authorization
+                .allowed_git_operations
+                .insert(GitOperationKind::DeleteBranch);
+        },
+        |authorization| {
+            authorization.child_claim_allowance = Some(allowance(&["nested"], 1, 1, 1));
+        },
+    ];
+    for widen in widenings {
+        let mut wider = current.clone();
+        wider.version = 2;
+        widen(&mut wider);
+        assert!(is_refused(write::insert_authorization_version(
+            &parent.conn,
+            &child,
+            2,
+            &wider
+        )));
+        assert_eq!(rows(&parent.conn), 1, "放寬被拒時不得寫入任何授權列");
+    }
+    // 父放寬後子授權落後：直接把子拉到父的新值仍是放寬（上界是 rederive 的結果，不是父授權本身）
+    let mut parent_wider = parent.facts.authorization.clone();
+    parent_wider.version = 2;
+    parent_wider.max_concurrent_jobs_global = current.max_concurrent_jobs_global + 5;
+    write::insert_authorization_version(&parent.conn, &parent.facts.claim.id, 2, &parent_wider)
+        .unwrap();
+    assert_eq!(rows(&parent.conn), 1);
+    let mut lagging = current.clone();
+    lagging.version = 2;
+    lagging.max_concurrent_jobs_global = parent_wider.max_concurrent_jobs_global;
+    assert!(is_refused(write::insert_authorization_version(
+        &parent.conn,
+        &child,
+        2,
+        &lagging
+    )));
+    assert_eq!(rows(&parent.conn), 1);
+    // 直接收窄子授權仍成功
+    let mut narrower = current.clone();
+    narrower.version = 2;
+    assert!(narrower
+        .allowed_git_operations
+        .remove(&GitOperationKind::Resync));
+    write::insert_authorization_version(&parent.conn, &child, 2, &narrower).unwrap();
+    assert_eq!(
+        latest_authorization(&parent.conn, &child),
+        (2, narrower.clone())
+    );
+    // 父授權收緊的 narrow 路徑（同交易寫子授權新版本）仍通過
+    let mut parent_tighter = parent_wider.clone();
+    parent_tighter.version = 3;
+    parent_tighter.retry_limit = narrower.retry_limit.saturating_sub(1);
+    parent_tighter.max_concurrent_jobs_global = 1;
+    write::insert_authorization_version(&parent.conn, &parent.facts.claim.id, 3, &parent_tighter)
+        .unwrap();
+    let (narrowed_version, narrowed) = latest_authorization(&parent.conn, &child);
+    assert_eq!(narrowed_version, 3);
+    assert_eq!(narrowed.max_concurrent_jobs_global, 1);
+    assert!(thala_domain::child_claim::authorization_within(
+        &narrowed,
+        &parent_tighter
+    ));
+    // 沒有 spawn 列的子 claim（M1～M4 形式）不受影響：放寬照舊寫入
+    let mut legacy = parent.facts.claim.clone();
+    legacy.id = ClaimId::from("d7-legacy-child");
+    legacy.parent = Some(parent.facts.claim.id.clone());
+    write::insert_claim(&parent.conn, &legacy).unwrap();
+    write::insert_authorization(&parent.conn, &legacy.id, &current).unwrap();
+    let mut legacy_wider = current.clone();
+    legacy_wider.version = 2;
+    legacy_wider.retry_limit += 1;
+    legacy_wider
+        .allowed_git_operations
+        .insert(GitOperationKind::Merge);
+    write::insert_authorization_version(&parent.conn, &legacy.id, 2, &legacy_wider).unwrap();
+    assert_eq!(
+        latest_authorization(&parent.conn, &legacy.id),
+        (2, legacy_wider)
+    );
+}
+
 #[test]
 fn m5_chd15_spawn_transaction_idempotent_store_unit() {
     for table in [

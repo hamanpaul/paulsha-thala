@@ -1634,6 +1634,46 @@ pub(super) fn narrow_open_children_tx(
     Ok(())
 }
 
+/// §11.2 第 5a 點、I-CH7（D7）：有 spawn 列的子 claim，任何新授權版本都必須
+/// `authorization_within(新, rederive_child_authorization(父最新, 子最新))`，否則拒絕、不寫入。
+/// spawn 交易的子授權 v1 寫在 spawn 列之前，天然略過；父授權收緊的收窄版本即 rederive 結果，必通過。
+pub(super) fn require_spawned_child_authorization_within_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    authorization: &Authorization,
+) -> Result<(), StoreError> {
+    if !super::state_witness_exists(tx)? {
+        return Ok(());
+    }
+    let parent: Option<String> = tx
+        .query_row(
+            "SELECT parent_claim_id FROM child_claim_spawns WHERE child_claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent.map(ClaimId::from) else {
+        return Ok(());
+    };
+    let (Some((_, parent_latest)), Some((_, child_latest))) = (
+        m5_facts::latest_authorization(tx, &parent)?,
+        m5_facts::latest_authorization(tx, claim)?,
+    ) else {
+        return Err(refused(format!(
+            "子 claim {claim} 的授權無法核對：父或子沒有授權"
+        )));
+    };
+    let bound =
+        thala_domain::child_claim::rederive_child_authorization(&parent_latest, &child_latest);
+    if authorization_within(authorization, &bound) {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "子 claim {claim} 的授權不得比父授權重推結果寬（§11.2 第 5a 點）"
+        )))
+    }
+}
+
 /// §11.2 第 2 點（m5-owner-26）：`ApproveChildClaim` 的 approve 答覆交易同時補父授權 allowance，寫父授權新版本
 /// 與 `AuthorizationChanged{version}`（origin 同答覆）。cap 取父授權綁定凍結的 `child_allowance_cap`，無凍結時取
 /// 呼叫端提供的設定值；cap 為 None → 不補。

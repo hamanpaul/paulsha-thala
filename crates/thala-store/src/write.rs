@@ -2045,6 +2045,8 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    // §11.2 第 5a 點（D7）：有 spawn 列的子 claim 新版本不得比父授權重推結果寬。
+    m5::require_spawned_child_authorization_within_tx(tx, claim, authorization)?;
     let seq = allocate_seq(tx)?;
     witness_bump(tx, "authorization", tx.execute(
         "INSERT INTO authorization(claim_id, version, content_json, content_digest, decision_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",

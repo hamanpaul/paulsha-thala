@@ -13,7 +13,7 @@ pub enum X7DirectionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct X7QualityDimension {
+pub struct X7QualityDimensionView {
     pub name: &'static str,
     pub thala: Option<String>,
     pub control: Option<String>,
@@ -21,14 +21,14 @@ pub struct X7QualityDimension {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct X7Summary {
+pub struct X7SummaryView {
     pub pair_count: u32,
     pub pairs_used: u32,
     pub missing_evidence: bool,
     pub speed: X7DirectionKind,
     pub completion: X7DirectionKind,
-    pub quality: Vec<X7QualityDimension>,
-    pub quality_dimensions: Vec<X7QualityDimension>,
+    pub quality: Vec<X7QualityDimensionView>,
+    pub quality_dimensions: Vec<X7QualityDimensionView>,
     pub interventions: X7DirectionKind,
     pub cost: X7DirectionKind,
     pub cost_ratio_milli: Option<u32>,
@@ -46,7 +46,7 @@ pub fn x7_summary(
     control: &[(ControlSampleRecord, NormalizedCostRecord)],
     freeze: &MeasurementFreezeRecord,
     judgment_cost_micros: u64,
-) -> X7Summary {
+) -> X7SummaryView {
     let pairs = paired_items(items, control);
     let pair_count = u32::try_from(pairs.len()).unwrap_or(u32::MAX);
     let missing_evidence = pair_count < freeze.min_cohort_items;
@@ -151,7 +151,7 @@ pub fn x7_summary(
 
     let quality = quality_dimensions.clone();
     let directions = direction.clone();
-    X7Summary {
+    X7SummaryView {
         pair_count,
         pairs_used: pair_count,
         missing_evidence,
@@ -235,11 +235,11 @@ fn build_quality_dimension(
     prefer_higher: bool,
     thala_value: fn(&CohortItemView) -> Option<String>,
     control_value: fn(&ControlSampleRecord) -> Option<String>,
-) -> X7QualityDimension {
+) -> X7QualityDimensionView {
     let _ = (thala_value, control_value);
     let values: Vec<_> = values.collect();
     let direction = aggregate_signed_direction(values.iter().copied(), !prefer_higher);
-    X7QualityDimension {
+    X7QualityDimensionView {
         name,
         thala: None,
         control: None,
@@ -327,7 +327,7 @@ fn render_text(
     completion: X7DirectionKind,
     interventions: X7DirectionKind,
     cost_direction: X7DirectionKind,
-    quality_dimensions: &[X7QualityDimension],
+    quality_dimensions: &[X7QualityDimensionView],
     cost_ratio_milli: Option<u32>,
     cost_ratio_with_judgment_milli: Option<u32>,
     judgment_cost_micros: u64,

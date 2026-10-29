@@ -791,6 +791,30 @@ fn s18_1_freeze_install_checks_digest_taxonomy_price_issues_rc_route() {
 }
 
 #[test]
+fn s18_1_full_route_uses_latest_copilot_discovery_record() {
+    // 曾成功（RealJobResult）但最新一筆為 OwnerDisabled：與 preflight 第 4 項一致，不得安裝。
+    let site = Site::new(true);
+    let connection = thala_store::connection::open_path(Path::new(&site.config.paths.state_db))
+        .expect("open test store");
+    let mut disabled = copilot_discovery();
+    disabled.signals = BTreeSet::new();
+    disabled.unavailable_reason = Some(thala_domain::agent::UnavailableReasonKind::OwnerDisabled);
+    thala_store::write::persist_discovery_batch(
+        &connection,
+        &SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: vec![disabled],
+        },
+        None,
+        2,
+    )
+    .expect("persist later owner-disabled copilot discovery");
+    drop(connection);
+    let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_refused_without_row(&output, rows, "Full 但 copilot 最新紀錄為 OwnerDisabled");
+}
+
+#[test]
 fn s18_1_counted_kinds_must_equal_domain_list() {
     let site = Site::new(true);
     let (output, rows) = attempt(&site, &FreezeBundle::valid(&site));

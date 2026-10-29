@@ -336,12 +336,14 @@ fn check_route(
 
 /// copilot 可用的證據：最新非隔離 discovery 紀錄為已安裝、已登入，且有一次真實 job 完成（RealJobResult）。
 fn copilot_ready(observations: &[DiscoveryRecord]) -> bool {
-    observations.iter().any(|record| {
-        record.harness == HarnessKind::Copilot
-            && record.cli_present
-            && record.login == LoginState::LoggedIn
-            && record.signals.contains(&DiscoverySignalKind::RealJobResult)
-    })
+    observations
+        .iter()
+        .rfind(|record| record.harness == HarnessKind::Copilot)
+        .is_some_and(|record| {
+            record.cli_present
+                && record.login == LoginState::LoggedIn
+                && record.signals.contains(&DiscoverySignalKind::RealJobResult)
+        })
 }
 
 /// (i) base_commit 必須是完整 commit id，且其 tree 等於 RC image 的 source tree；受管 repo 的

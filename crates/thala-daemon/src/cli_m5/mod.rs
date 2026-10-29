@@ -1,7 +1,6 @@
 //! M5 CLI 子命令預切檔（規格 §4.14）。各包只改自己的子檔；`cli.rs` 只保留分派行。
 //!
-//! WP0：所有子命令皆為 clap stub（`#[command(hide = true)]`），執行時回「尚未實作」並以退出碼 2 結束。
-//! WP5 骨架：`intervene`、`ops` 已改為參數樹（取消隱藏），handler 仍回「尚未實作」。
+//! WP0 仍保留 `report`、`shadow`、`m5` 等 stub；`intervene`、`ops` 與 `trial` 已帶入正式參數樹。
 //! 各包實作時取消隱藏並在本模組新增子檔（`trial.rs`、`intervene.rs`、`report.rs`、`shadow.rs`、
 //! `exit_gate.rs`、`ops.rs`、`m5_root.rs`）。
 
@@ -9,6 +8,13 @@ use std::collections::BTreeMap;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+
+mod trial;
+mod trial_freeze;
+mod trial_issue;
+mod trial_lane;
+mod trial_preflight;
+mod trial_report_views;
 
 /// WP5-12：mutation audit 壓縮（doctor compact-audit；整合測試需從 crate 外呼叫）。
 pub mod doctor_compact;
@@ -18,6 +24,8 @@ pub mod ops;
 pub mod report;
 /// WP12：tier 選模判定的 `inspect`/`status` 顯示（規格 §10.2 第 3 點、F-TIER5）。
 pub(crate) mod tier;
+/// WP4-10：試跑額度包絡觀測 tick（integration test 直接呼叫，故為 pub）。
+pub mod trial_envelope;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
 
@@ -35,10 +43,9 @@ pub(crate) struct StubArgs {
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M5Command {
     #[command(
-        about = "試跑 preflight、freeze、lane、issue、envelope（尚未實作）",
-        hide = true
+        about = "試跑 preflight、freeze、lane、issue、envelope、throttle、parallel-window、reservation"
     )]
-    Trial(StubArgs),
+    Trial(trial::TrialArgs),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
     Intervene(intervene::InterveneArgs),
     #[command(about = "試跑 cohort 報表、成本對照與定稿")]
@@ -67,10 +74,11 @@ impl M5Command {
         environment: &BTreeMap<String, String>,
     ) -> Result<String, CliError> {
         match self {
+            Self::Trial(args) => trial::run(args, config, environment),
             Self::Intervene(args) => intervene::run(args, config, environment),
             Self::Ops(args) => ops::run(args, config, environment),
             Self::Report(args) => report::run(args, config, environment),
-            Self::Trial(_) | Self::Shadow(_) | Self::M5(_) => {
+            Self::Shadow(_) | Self::M5(_) => {
                 let _ = (config, environment);
                 Err(CliError::Input(NOT_IMPLEMENTED))
             }

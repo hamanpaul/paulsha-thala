@@ -1287,6 +1287,7 @@ pub(crate) mod tests {
             tier_set_digest: Digest([3; 32]),
             command_map: Vec::new(),
             envelope: TrialEnvelopeRecord {
+                claude_kilo_tokens_per_basis_point: Default::default(),
                 per_harness: vec![HarnessEnvelopeRecord {
                     harness: crate::agent::HarnessKind::Pi,
                     model: Some("gemini-4-argon".into()),

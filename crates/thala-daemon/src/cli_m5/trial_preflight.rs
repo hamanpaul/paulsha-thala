@@ -27,7 +27,7 @@ use thala_domain::trial::{
 };
 
 use super::trial::open_read;
-use super::trial_freeze::follow_up_policy_violations;
+use super::trial_freeze::{follow_up_policy_violations, issue_registry_minimum};
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
@@ -46,6 +46,9 @@ pub(crate) struct HostFacts {
     flaky_prerequisite_merged: Option<bool>,
     open_cohort_issues: Option<Vec<CohortItemKey>>,
     issue_registry: Option<Vec<RegisteredIssueRecord>>,
+    /// §1.7 第 10 項：標籤 m5-control 的 issue（含已關閉；host 以唯讀 token 採集）；登記中不得出現
+    /// （實作期修訂，m5-owner-43 連帶，WP4 review7）。`None`＝host 未取得清單，fail-closed。
+    control_issues: Option<Vec<CohortItemKey>>,
     clock_skew_secs: Option<f64>,
     /// 僅供第 15 項（憑證）判 JEV 金鑰存在；第 17 項不讀它。
     judgment: Option<bool>,
@@ -234,35 +237,7 @@ fn readiness_with_egress(
         ),
         _ => (Fail, "缺少 loadavg／other_long_running_containers".into()),
     };
-    let issues = match (&host.open_cohort_issues, &host.issue_registry) {
-        (Some(open), Some(registry)) => {
-            let open_set: BTreeSet<_> = open.iter().collect();
-            let registered: BTreeSet<_> = registry.iter().map(|row| &row.issue).collect();
-            let valid = open.iter().all(|key| {
-                key.repo == "hamanpaul/paulsha-thala"
-                    && thala_domain::measurement::cohort_item_key(&key.repo, &key.issue).as_ref()
-                        == Some(key)
-            });
-            (
-                if valid
-                    && open_set.len() >= 12
-                    && open.len() == open_set.len()
-                    && registered.len() == registry.len()
-                    && open_set == registered
-                {
-                    Pass
-                } else {
-                    Fail
-                },
-                format!(
-                    "open m5-cohort={}、issues.json={}（需 ≥12 且登記一致）",
-                    open_set.len(),
-                    registered.len()
-                ),
-            )
-        }
-        _ => (Fail, "缺少 open_cohort_issues／issue_registry".into()),
-    };
+    let issues = issue_supply_readiness(host, planned);
     let clock = match host.clock_skew_secs {
         Some(skew) if skew.is_finite() => (
             if skew.abs() <= 2.0 { Pass } else { Fail },
@@ -357,6 +332,64 @@ fn readiness_with_egress(
             .map(|(kind, (outcome, detail))| (kind, outcome, detail))
             .collect(),
     )
+}
+
+/// §1.7 第 10 項（實作期修訂，m5-owner-43 連帶，WP4 review7）：m5-cohort 的 open issue 集合須與 issues.json
+/// 登記集合相同（以正規化的 issue 鍵比對）、數量 ≥ 凍結（或草稿）的 `min_cohort_items`＋`skip_cap`，
+/// 且登記中沒有帶 m5-control 標籤的 issue（對照臂永不以 cohort 提交）。
+fn issue_supply_readiness(
+    host: &HostFacts,
+    planned: Option<&MeasurementFreezeRecord>,
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Pass};
+    let (Some(open), Some(registry), Some(control)) = (
+        &host.open_cohort_issues,
+        &host.issue_registry,
+        &host.control_issues,
+    ) else {
+        return (
+            Fail,
+            "缺少 open_cohort_issues／issue_registry／control_issues".into(),
+        );
+    };
+    let Some(freeze) = planned else {
+        return (
+            Fail,
+            "缺少凍結（或草稿），無法判定登記下限 min_cohort_items＋skip_cap".into(),
+        );
+    };
+    let minimum = issue_registry_minimum(freeze);
+    let open_set: BTreeSet<_> = open.iter().collect();
+    let registered: BTreeSet<_> = registry.iter().map(|row| &row.issue).collect();
+    let control_set: BTreeSet<_> = control.iter().collect();
+    let registered_control = registered.intersection(&control_set).count();
+    let valid = open.iter().chain(control).all(is_source_issue_key);
+    let outcome = if valid
+        && u64::try_from(open_set.len()).unwrap_or(u64::MAX) >= minimum
+        && open.len() == open_set.len()
+        && registered.len() == registry.len()
+        && open_set == registered
+        && registered_control == 0
+    {
+        Pass
+    } else {
+        Fail
+    };
+    (
+        outcome,
+        format!(
+            "open m5-cohort={}、issues.json={}、登記帶 m5-control={registered_control}\
+             （需 ≥{minimum}＝min_cohort_items＋skip_cap、集合一致且不含 m5-control）",
+            open_set.len(),
+            registered.len()
+        ),
+    )
+}
+
+/// host 給的 issue 鍵須屬受管 repo 且已正規化（`cohort_item_key` 的不動點）。
+fn is_source_issue_key(key: &CohortItemKey) -> bool {
+    key.repo == "hamanpaul/paulsha-thala"
+        && thala_domain::measurement::cohort_item_key(&key.repo, &key.issue).as_ref() == Some(key)
 }
 
 /// §1.7 第 17 項：host 給五個原始事實，DB 部分由 store facts 判定；任一缺值或讀取失敗即 Fail。
@@ -1217,6 +1250,7 @@ mod tests {
                     | ReadinessCheckKind::HarnessDiscovery
                     | ReadinessCheckKind::CredentialScope
                     | ReadinessCheckKind::JudgmentProvider
+                    | ReadinessCheckKind::IssueSupply
             ) {
                 *outcome = ReadinessOutcomeKind::Pass;
             }

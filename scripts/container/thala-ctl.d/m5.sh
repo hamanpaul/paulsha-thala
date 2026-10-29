@@ -172,30 +172,41 @@ if freeze_path.is_file() and not freeze_path.is_symlink():
     if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", candidate):
         source_repo = candidate
 
-raw_issues = read("gh_issues")
-if source_repo and raw_issues and not tainted(raw_issues):
+def issue_keys(name):
+    """gh issue list 的輸出轉成 issue 鍵；讀不到或不是 JSON 陣列 → None（不送該事實）。"""
+    raw = read(name)
+    if not source_repo or not raw or tainted(raw):
+        return None
     try:
-        rows = json.loads(raw_issues)
+        rows = json.loads(raw)
     except json.JSONDecodeError:
-        rows = None
+        return None
+    if not isinstance(rows, list):
+        return None
     keys, seen = [], set()
-    if isinstance(rows, list):
-        for row in rows:
-            number = row.get("number") if isinstance(row, dict) else None
-            if isinstance(number, bool):
-                continue
-            if isinstance(number, int) and number > 0:
-                issue = str(number)
-            elif isinstance(number, str) and number.isdigit() and int(number) > 0:
-                issue = str(int(number))
-            else:
-                continue
-            if issue in seen:
-                continue
-            seen.add(issue)
-            keys.append({"repo": source_repo, "issue": issue})
-    if keys:
-        facts["open_cohort_issues"] = keys
+    for row in rows:
+        number = row.get("number") if isinstance(row, dict) else None
+        if isinstance(number, bool):
+            continue
+        if isinstance(number, int) and number > 0:
+            issue = str(number)
+        elif isinstance(number, str) and number.isdigit() and int(number) > 0:
+            issue = str(int(number))
+        else:
+            continue
+        if issue in seen:
+            continue
+        seen.add(issue)
+        keys.append({"repo": source_repo, "issue": issue})
+    return keys
+
+keys = issue_keys("gh_issues")
+if keys:
+    facts["open_cohort_issues"] = keys
+# §1.7 第 10 項（m5-owner-43 連帶，WP4 review7）：m5-control 清單可為空陣列；gh 失敗則不送，preflight fail-closed。
+keys = issue_keys("gh_control_issues")
+if keys is not None:
+    facts["control_issues"] = keys
 
 registry_path = exit_dir / "issues.json"
 if registry_path.is_file():
@@ -332,7 +343,7 @@ remedies = {
     "disk": "handoff：D 槽須 ≥120 GiB，且 thala-ctl disk-guard 已排程",
     "load": "負載只記，不操作",
     "flaky_prerequisite": "先合併 WP-F（D-44／D-46）",
-    "issue_supply": "以唯讀 token 對齊 m5-cohort open issue 與 docs/m5-exit/issues.json",
+    "issue_supply": "以唯讀 token 對齊 m5-cohort open issue 與 docs/m5-exit/issues.json（≥ min_cohort_items＋skip_cap，登記不得含 m5-control issue）",
     "clock_skew": "對齊 host 與容器時鐘（差須 ≤2 秒）",
     "egress_sampler": "確認容器內 egress 取樣器最近 60 秒有樣本",
     "trial_branch": "對齊凍結的 trial_branch／inject_branch tip 與 base commit，並補 BranchProtection 簽註",
@@ -588,6 +599,8 @@ PY
   fi
   if [[ -n "$repo" ]]; then
     gh issue list --repo "$repo" --label m5-cohort --state open --limit 100 --json number > "$work/in/gh_issues" 2>/dev/null || true
+    # 對照臂（m5-owner-43）含已關閉者；只取編號。
+    gh issue list --repo "$repo" --label m5-control --state all --limit 100 --json number > "$work/in/gh_control_issues" 2>/dev/null || true
   fi
   number="$(python3 -c '
 import json, sys

@@ -36,8 +36,6 @@ const CURRENT_RELEASE_LINK: &str = "current";
 const IMAGE_SOURCE_TREE_ENV: &str = "THALA_BUILD_SOURCE_TREE";
 /// §5.1 第 3 點 (i)：受管 repo 的 git 指令逾時。
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-/// §5.1 第 3 點 (e)：登記清單至少 12 筆（含 50% 備援）。
-const ISSUE_REGISTRY_MIN: usize = 12;
 /// §5.1 第 3 點 (l)：skip 上限。
 const SKIP_CAP_MAX: u32 = 1;
 /// §5.1 第 3 點 (m)、§1.7 第 18 項：follow-up 讀回新鮮度（秒）。
@@ -214,14 +212,23 @@ fn check_price_table(
     Ok(())
 }
 
-/// (e) 登記清單至少 12 筆；digest 等於凍結；每筆 base_commit 等於凍結的 base_commit。
+/// 登記清單的下限＝凍結的 `min_cohort_items`＋`skip_cap`（§5.1 第 3 點 (e)；實作期修訂，m5-owner-43 連帶，
+/// WP4 review7）；與 preflight 第 10 項共用。
+pub(crate) fn issue_registry_minimum(freeze: &MeasurementFreezeRecord) -> u64 {
+    u64::from(freeze.min_cohort_items) + u64::from(freeze.skip_cap)
+}
+
+/// (e) 登記筆數 ≥ [`issue_registry_minimum`]；digest 等於凍結；每筆 base_commit 等於凍結的 base_commit。
 /// reproduction 非空由 `NonEmptyString` 的反序列化保證。
 fn check_issue_registry(
     freeze: &MeasurementFreezeRecord,
     issues: &[RegisteredIssueRecord],
 ) -> Result<(), CliError> {
-    if issues.len() < ISSUE_REGISTRY_MIN {
-        return Err(refuse("issues 登記少於 12 筆"));
+    let minimum = issue_registry_minimum(freeze);
+    if u64::try_from(issues.len()).unwrap_or(u64::MAX) < minimum {
+        return Err(refuse(&format!(
+            "issues 登記少於 min_cohort_items＋skip_cap（{minimum} 筆）"
+        )));
     }
     if Digest::of(issues) != freeze.issue_registry_digest {
         return Err(refuse("issues.json 的 digest 與凍結不符"));

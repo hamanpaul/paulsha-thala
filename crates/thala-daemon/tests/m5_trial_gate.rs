@@ -887,13 +887,106 @@ fn m5_iss5_registry_entry_requires_base_commit_and_reproduction() {
     let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "reproduction 缺漏");
 
-    // 登記不足 12 筆（§5.1 第 3 點 (e)）。
+    // 登記下限讀凍結值 min_cohort_items＋skip_cap（§5.1 第 3 點 (e)；實作期修訂，m5-owner-43 連帶，WP4 review7）：
+    // 本夾具凍結 8＋1，9 筆可裝、8 筆 REFUSED。
     let site = Site::new(true);
     let mut bundle = FreezeBundle::valid(&site);
+    bundle
+        .issues
+        .as_array_mut()
+        .expect("issues 陣列")
+        .truncate(9);
+    bundle.reseal_issues();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_installed(&output, rows, "登記恰為 min_cohort_items＋skip_cap 筆");
+
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle
+        .issues
+        .as_array_mut()
+        .expect("issues 陣列")
+        .truncate(8);
+    bundle.reseal_issues();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "登記少於 min_cohort_items＋skip_cap 筆");
+    assert_registry_minimum_refusal(&output, 9);
+
+    // 下限不是常數：凍結把 min_cohort_items 提高到 12 時，12 筆也不足（需 13）。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.min_cohort_items = 12;
+    bundle.reseal();
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "登記少於凍結值提高後的下限");
+    assert_registry_minimum_refusal(&output, 13);
+}
+
+/// 登記下限的 REFUSED 說明須點名凍結欄位與算出的下限（確認是 (e) 擋下，而非其他檢查）。
+fn assert_registry_minimum_refusal(output: &Output, minimum: u64) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("min_cohort_items＋skip_cap") && stderr.contains(&format!("{minimum} 筆")),
+        "應由登記下限擋下（下限 {minimum}）：{stderr}"
+    );
+}
+
+/// m5-owner-43：cohort 只用這 6 個 issue（標籤 m5-cohort；登記順序即此順序）。
+const OWNER43_COHORT: [u32; 6] = [7, 8, 9, 13, 14, 18];
+/// m5-owner-43：對照臂 6 個 issue（標籤改 m5-control，由 pair-run 做，永不以 cohort 提交）。
+const OWNER43_CONTROL: [u32; 6] = [10, 11, 12, 15, 16, 17];
+
+impl FreezeBundle {
+    /// m5-owner-43 的試跑凍結包：只登記 6 個 cohort issue，min_cohort_items 試跑值 5、skip_cap 1。
+    fn owner43(site: &Site) -> Self {
+        let mut bundle = Self::valid(site);
+        bundle.freeze.min_cohort_items = 5;
+        bundle.freeze.skip_cap = 1;
+        bundle.issues =
+            serde_json::to_value(registry_of(&site.base, &OWNER43_COHORT)).expect("issues JSON");
+        bundle.reseal_issues();
+        bundle
+    }
+}
+
+#[test]
+fn m5_iss5_owner43_six_issue_registry_installs_and_lower_bound_reads_freeze() {
+    // 正例：6 筆登記（5＋1）可安裝。
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::owner43(&site));
+    assert_installed(&output, rows, "m5-owner-43 的 6 筆登記");
+
+    // 反例：只剩 5 筆（少了 #18）→ REFUSED，不寫列。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::owner43(&site);
     bundle.issues.as_array_mut().expect("issues 陣列").pop();
     bundle.reseal_issues();
     let (output, rows) = attempt(&site, &bundle);
-    assert_refused_without_row(&output, rows, "登記少於 12 筆");
+    assert_refused_without_row(&output, rows, "m5-owner-43 只登記 5 筆");
+    assert_registry_minimum_refusal(&output, 6);
+}
+
+#[test]
+fn m5_iss1_owner43_registry_submits_in_order_without_skip() {
+    let site = Site::new(true);
+    let (output, rows) = attempt(&site, &FreezeBundle::owner43(&site));
+    assert_installed(&output, rows, "安裝 m5-owner-43 凍結");
+    let registry = registry_of(&site.base, &OWNER43_COHORT);
+
+    // 依登記順序提交 6 張：#13 前的 #10～#12 不在登記清單，不需 skip。
+    for number in OWNER43_COHORT {
+        submit_cohort(&site, number, &registry)
+            .unwrap_or_else(|error| panic!("登記 issue #{number} 依序提交應接受：{error:?}"));
+    }
+    assert_eq!(issue_event_rows(&site), 0, "依序提交不應需要任何 skip 事件");
+
+    // 對照臂 issue 不在登記清單、也無 rc_defect 事件 → 不得以 cohort 提交。
+    for number in OWNER43_CONTROL {
+        assert!(
+            is_store_refused(submit_cohort(&site, number, &registry)),
+            "對照臂 #{number} 以 cohort 提交應 REFUSED"
+        );
+    }
 }
 
 #[test]
@@ -2116,6 +2209,7 @@ fn preflight_host_facts(site: &Site) -> Value {
         "flaky_prerequisite_merged": true,
         "open_cohort_issues": (1..=12).map(|n| json!({"repo": "hamanpaul/paulsha-thala", "issue": n.to_string()})).collect::<Vec<_>>(),
         "issue_registry": registry_of(&site.base, &(1..=12).collect::<Vec<_>>()),
+        "control_issues": [],
         "clock_skew_secs": -2.0,
         "judgment": true,
         "judgment_endpoint_strict": true,
@@ -2269,6 +2363,7 @@ gh() {
   printf 'gh|%s\n' "$*" >> "$THALA_TEST_CALL_LOG"
   case "$*" in
     "issue list --repo $THALA_TEST_SOURCE_REPO --label m5-cohort --state open --limit 100 --json number") printf '[{"number":42}]\n' ;;
+    "issue list --repo $THALA_TEST_SOURCE_REPO --label m5-control --state all --limit 100 --json number") printf '[{"number":43},{"number":"44"},{"number":0}]\n' ;;
     "api -i repos/$THALA_TEST_SOURCE_REPO/issues/42") printf 'HTTP/2 200 OK\n' ;;
     "api repos/$THALA_TEST_SOURCE_REPO/commits/$THALA_TEST_TRIAL_BRANCH --jq .sha") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
     *) return 1 ;;
@@ -2315,11 +2410,22 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         facts["open_cohort_issues"],
         json!([{"repo": source_repo, "issue": "42"}])
     );
+    // §1.7 第 10 項：m5-control（含已關閉）只收合法 issue 號，以凍結 source_repo 正規化。
+    assert_eq!(
+        facts["control_issues"],
+        json!([
+            {"repo": source_repo, "issue": "43"},
+            {"repo": source_repo, "issue": "44"}
+        ])
+    );
     assert_eq!(facts["vertex_key_shape_ok"], json!(true), "{facts}");
     assert!(facts.get("vertex_api_key").is_none(), "{facts}");
     let calls = fs::read_to_string(&call_log).unwrap();
     assert!(calls.contains(&format!(
         "gh|issue list --repo {source_repo} --label m5-cohort --state open --limit 100 --json number"
+    )));
+    assert!(calls.contains(&format!(
+        "gh|issue list --repo {source_repo} --label m5-control --state all --limit 100 --json number"
     )));
     assert!(calls.contains(&format!(
         "gh|api repos/{source_repo}/commits/{trial_branch} --jq .sha"
@@ -3004,6 +3110,105 @@ fn m5_pre1_host_failures_and_frozen_rc_are_checked() {
         let view: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(preflight_check(&view, kind).0, "fail", "{field}: {view}");
     }
+}
+
+/// HostFacts 的 issue 鍵（repo＝凍結 target）。
+fn issue_keys(numbers: &[u32]) -> Value {
+    json!(numbers
+        .iter()
+        .map(|number| json!({"repo": TARGET_REPO, "issue": number.to_string()}))
+        .collect::<Vec<_>>())
+}
+
+/// §1.7 第 10 項（實作期修訂，m5-owner-43 連帶，WP4 review7）：m5-cohort open 集合＝issues.json 登記集合、
+/// 數量 ≥ 凍結 min_cohort_items＋skip_cap、登記中不得有 m5-control issue。
+#[test]
+fn m5_pre1_issue_supply_owner43_registry_matches_cohort_and_excludes_control() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::owner43(&site));
+    assert_installed(&installed, rows, "安裝 m5-owner-43 凍結");
+    record_egress_sample(&site, unix_ms());
+    let mut host = preflight_host(&site);
+    host["open_cohort_issues"] = issue_keys(&OWNER43_COHORT);
+    host["issue_registry"] = json!(registry_of(&site.base, &OWNER43_COHORT));
+    host["control_issues"] = issue_keys(&OWNER43_CONTROL);
+
+    // 正例：6 筆登記、6 個 m5-cohort open、對照臂 6 個只帶 m5-control → 第 10 項 PASS，整體可開跑。
+    let output = run_preflight(&site, &host.to_string(), true);
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preflight_check(&view, "issue_supply").0, "pass", "{view}");
+    assert_eq!(output.status.code(), Some(0), "{view}");
+    assert_eq!(view["ready"], true, "{view}");
+
+    let five = &OWNER43_COHORT[..5];
+    let mut with_control: Vec<u32> = OWNER43_COHORT.to_vec();
+    with_control.push(10);
+    let cases = [
+        (
+            "5 筆登記（低於 5＋1）",
+            issue_keys(five),
+            json!(registry_of(&site.base, five)),
+            Some(issue_keys(&OWNER43_CONTROL)),
+        ),
+        (
+            "登記含 m5-control issue（#10 同時帶兩個標籤）",
+            issue_keys(&with_control),
+            json!(registry_of(&site.base, &with_control)),
+            Some(issue_keys(&OWNER43_CONTROL)),
+        ),
+        (
+            "m5-cohort open 集合與登記不同",
+            issue_keys(&[7, 8, 9, 13, 14, 21]),
+            json!(registry_of(&site.base, &OWNER43_COHORT)),
+            Some(issue_keys(&OWNER43_CONTROL)),
+        ),
+        (
+            "缺少 m5-control 清單（fail-closed）",
+            issue_keys(&OWNER43_COHORT),
+            json!(registry_of(&site.base, &OWNER43_COHORT)),
+            None,
+        ),
+        (
+            "m5-control 清單含他 repo 的鍵",
+            issue_keys(&OWNER43_COHORT),
+            json!(registry_of(&site.base, &OWNER43_COHORT)),
+            Some(json!([{"repo": "fixture-org/other", "issue": "10"}])),
+        ),
+    ];
+    for (case, open, registry, control) in cases {
+        let mut invalid = host.clone();
+        invalid["open_cohort_issues"] = open;
+        invalid["issue_registry"] = registry;
+        match control {
+            Some(control) => invalid["control_issues"] = control,
+            None => {
+                invalid
+                    .as_object_mut()
+                    .expect("HostFacts 物件")
+                    .remove("control_issues");
+            }
+        }
+        let output = run_preflight(&site, &invalid.to_string(), true);
+        assert_eq!(output.status.code(), Some(3), "{case}");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            preflight_check(&view, "issue_supply").0,
+            "fail",
+            "{case}: {view}"
+        );
+    }
+
+    // 尚無 active 凍結也無草稿時無從判定登記下限 → fail-closed。
+    let site = Site::new(true);
+    let mut host = preflight_host(&site);
+    host["open_cohort_issues"] = issue_keys(&OWNER43_COHORT);
+    host["issue_registry"] = json!(registry_of(&site.base, &OWNER43_COHORT));
+    host["control_issues"] = issue_keys(&OWNER43_CONTROL);
+    let output = run_preflight(&site, &host.to_string(), true);
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (outcome, detail) = preflight_check(&view, "issue_supply");
+    assert_eq!(outcome, "fail", "{view}");
+    assert!(detail.contains("缺少"), "{detail}");
 }
 
 /// F-PRE1 判斷提供者檢查的 DB 情境（finding #1：以正式 0001～0006 migration 建庫，欄位與 trigger 與 daemon 寫入相同）。

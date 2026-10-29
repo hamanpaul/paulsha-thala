@@ -319,6 +319,10 @@ fn m5_pre4_host_script_output_has_no_credential_stub() {
     assert!(facts.get("disk_available_bytes").is_some(), "{facts}");
     assert!(facts.get("loadavg").is_some(), "{facts}");
     assert!(facts.get("open_cohort_issues").is_some(), "{facts}");
+    assert!(
+        facts.get("control_issues").is_none(),
+        "gh 未回 m5-control 清單時不得送出（第 10 項 fail-closed）: {facts}"
+    );
     assert_eq!(
         facts.get("flaky_prerequisite_merged"),
         Some(&serde_json::json!(false)),

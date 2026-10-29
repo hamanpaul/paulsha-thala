@@ -1059,6 +1059,60 @@ pub fn record_ops_chain_receipt(
     })
 }
 
+/// ISO-1：記錄隔離事故；同 (job, attempt, phase) 保留首次偵測並回傳既有 incident_id。
+/// 裁決與清理各有獨立旁表；本 API 不改 job 狀態、不釋放 UID。
+pub fn record_isolation_incident(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    claim: &ClaimId,
+    phase: &str,
+    kind: &str,
+    reason: &str,
+    detected_unix: u64,
+) -> Result<String, StoreError> {
+    immediate(connection, |tx| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT incident_id FROM isolation_incidents
+             WHERE job_id = ?1 AND attempt = ?2 AND phase = ?3",
+                params![job.job.as_ref(), job.attempt, phase],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(incident) = existing {
+            return Ok(incident);
+        }
+        let belongs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND claim_id = ?3)",
+            params![job.job.as_ref(), job.attempt, claim.as_ref()],
+            |row| row.get(0),
+        )?;
+        if !belongs {
+            return Err(refused("隔離事故的 job／attempt 不存在或不屬於該 claim"));
+        }
+        let detected_unix = unix(detected_unix, "detected_unix")?;
+        let seq = allocate_seq(tx)?;
+        let incident = format!("isolation-{seq}");
+        let inserted = tx.execute(
+            "INSERT INTO isolation_incidents(incident_id, job_id, attempt, claim_id, phase, kind,
+               reason, detected_unix, detected_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                incident,
+                job.job.as_ref(),
+                job.attempt,
+                claim.as_ref(),
+                phase,
+                kind,
+                reason,
+                detected_unix,
+                seq
+            ],
+        )?;
+        witness_bump(tx, "isolation_incidents", inserted)?;
+        Ok(incident)
+    })
+}
+
 /// §9.1：隔離探針結果（只經 pipe 交 daemon 後寫入）。
 pub fn record_isolation_probe(
     connection: &rusqlite::Connection,

@@ -1068,6 +1068,76 @@ pub fn load_ops_chain_receipts(
     .collect()
 }
 
+// ISO-1 尚未授權新的公開 record 型別；以既有型別組成列，欄序見公開 API 說明。
+type IsolationIncidentRow = (String, JobRef, ClaimId, String, String, String, u64, Seq);
+
+/// ISO-1 全部事故歷史，依 detected_seq、incident_id 排序，不因裁決或清理而隱藏。
+/// 列為 (incident_id, job, claim, phase, kind, reason, detected_unix, detected_seq)。
+pub fn load_isolation_incidents(
+    connection: &Connection,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    load_isolation_incidents_by_status(connection, false, false)
+}
+
+/// ISO-1 尚無 resolution 的事故；列形狀與 [`load_isolation_incidents`] 相同。
+pub fn load_unresolved_isolation_incidents(
+    connection: &Connection,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    load_isolation_incidents_by_status(connection, true, false)
+}
+
+/// ISO-1 尚無 cleanup 的事故；無論是否已裁決。列形狀與 [`load_isolation_incidents`] 相同。
+pub fn load_isolation_incidents_pending_cleanup(
+    connection: &Connection,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    load_isolation_incidents_by_status(connection, false, true)
+}
+
+fn load_isolation_incidents_by_status(
+    connection: &Connection,
+    unresolved_only: bool,
+    pending_cleanup_only: bool,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT i.incident_id, i.job_id, i.attempt, i.claim_id, i.phase, i.kind, i.reason,
+                i.detected_unix, i.detected_seq FROM isolation_incidents i
+         WHERE (?1 = 0 OR NOT EXISTS (SELECT 1 FROM isolation_incident_resolutions r
+                                     WHERE r.incident_id = i.incident_id))
+           AND (?2 = 0 OR NOT EXISTS (SELECT 1 FROM isolation_incident_cleanups c
+                                     WHERE c.incident_id = i.incident_id))
+         ORDER BY i.detected_seq, i.incident_id",
+    )?;
+    let rows = statement.query_map(params![unresolved_only, pending_cleanup_only], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            JobRef {
+                job: JobId::from(row.get::<_, String>(1)?),
+                attempt: row.get(2)?,
+            },
+            ClaimId::from(row.get::<_, String>(3)?),
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, job, claim, phase, kind, reason, unix, seq) = row?;
+        Ok((
+            id,
+            job,
+            claim,
+            phase,
+            kind,
+            reason,
+            unsigned(unix, "detected_unix")?,
+            seq_of(seq)?,
+        ))
+    })
+    .collect()
+}
+
 /// 全部隔離探針結果。
 pub fn load_isolation_probes(
     connection: &Connection,

@@ -1,4 +1,5 @@
 -- 0006_m5.sql：M5。只 CREATE TABLE／CREATE TRIGGER／CREATE INDEX／INSERT INTO schema_compat／INSERT INTO state_witness（基線）；不 ALTER、不 DROP、不重建。
+-- ISO-1：0006 尚未發布；只支援新建與 v5→v6，不支援已是 v6 的開發 DB 原地升級。
 -- r3：全檔不使用 SQL 牆鐘（無 strftime／datetime／julianday）；時間欄一律由 store 經 clock port 傳入（finding 5）。
 -- r4：intervention_follow_ups 改綁 issue（m5-owner-8）；新增 child_claim_spawns（m5-owner-13）與 judgment_provider_calls（m5-owner-14）；
 --     shadow 兩表改名 judgment_shadow_*（r3 稿名 jev_shadow_* 從未進 repo，不涉相容）。仍只 additive。
@@ -814,6 +815,46 @@ CREATE TRIGGER review_quality_immutable BEFORE UPDATE ON review_quality
 CREATE TRIGGER review_quality_no_delete BEFORE DELETE ON review_quality
   BEGIN SELECT RAISE(ABORT, 'M5: quality 紀錄 append-only'); END;
 
+-- ISO-1：隔離事故、owner 裁決與清理證據分離；裁決本身不代表已完成清理。
+CREATE TABLE isolation_incidents (
+  incident_id TEXT PRIMARY KEY NOT NULL,
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+  phase TEXT NOT NULL CHECK (phase IN ('before_agent','agent_exited','before_harvest','launch_prepare')),
+  kind TEXT NOT NULL CHECK (kind IN ('leak','residue','missing','diverged','probe_error','probe_rejected','lease_unsafe','credential_failed')),
+  reason TEXT NOT NULL CHECK (length(reason) > 0),
+  detected_unix INTEGER NOT NULL,
+  detected_seq INTEGER NOT NULL,
+  UNIQUE (job_id, attempt, phase),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);
+CREATE TABLE isolation_incident_resolutions (
+  incident_id TEXT PRIMARY KEY NOT NULL REFERENCES isolation_incidents(incident_id),
+  resolution TEXT NOT NULL CHECK (resolution IN ('retry','withdraw')),
+  note TEXT NOT NULL CHECK (length(note) > 0),
+  resolved_unix INTEGER NOT NULL,
+  resolved_seq INTEGER NOT NULL
+);
+CREATE TABLE isolation_incident_cleanups (
+  incident_id TEXT PRIMARY KEY NOT NULL REFERENCES isolation_incidents(incident_id),
+  cleaned_unix INTEGER NOT NULL,
+  cleaned_seq INTEGER NOT NULL,
+  detail TEXT NOT NULL
+);
+CREATE TRIGGER isolation_incidents_no_update BEFORE UPDATE ON isolation_incidents
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incidents_no_delete BEFORE DELETE ON isolation_incidents
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_resolutions_no_update BEFORE UPDATE ON isolation_incident_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_resolutions_no_delete BEFORE DELETE ON isolation_incident_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_cleanups_no_update BEFORE UPDATE ON isolation_incident_cleanups
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_cleanups_no_delete BEFORE DELETE ON isolation_incident_cleanups
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+
 -- 9. witness 基線（r3：必須在第 10 節稽核觸發器之前執行，否則基線 INSERT 本身會在 state_witness 留下未成對的 observed 列）。
 -- WP2 依 immutability.rs:8 IMMUTABLE_TRIGGERS 涵蓋的表＋本 migration 的 append-only 新表（不含 mutation_audit：其列由觸發器寫入，改以成對規則與觸發器集合比對守護）機械產生；
 -- rowid_gap 只對有無條件 BEFORE DELETE 守衛且非 INTEGER PRIMARY KEY 的表計算，其餘寫 NULL。
@@ -896,7 +937,11 @@ INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'worktree
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'worktree_events', count(*), coalesce(max(rowid), 0) - count(*) FROM worktree_events;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'worktrees', count(*), coalesce(max(rowid), 0) - count(*) FROM worktrees;
 
--- 10. 可變表變更稽核觸發器（§4b；84 個＝28 張表 × INSERT／UPDATE／DELETE：既有可變表 24＋本 migration 的可變表 4）。
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'isolation_incidents', count(*), coalesce(max(rowid), 0) - count(*) FROM isolation_incidents;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'isolation_incident_resolutions', count(*), coalesce(max(rowid), 0) - count(*) FROM isolation_incident_resolutions;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'isolation_incident_cleanups', count(*), coalesce(max(rowid), 0) - count(*) FROM isolation_incident_cleanups;
+
+-- 10. 可變表變更稽核觸發器（§4b；93 個＝31 張表 × INSERT／UPDATE／DELETE：既有可變表 24＋本 migration 的可變表 4＋隔離事故表 3）。
 -- 不涵蓋：sequence、derived_views、forge_etags、notifications、refresh_freshness、scan_freshness、schema_compat（序號、快取與投遞簿記，可重算；理由見 §6.6）。
 -- 既有全表 BEFORE UPDATE 觸發器的表（23 張）本來就拒絕 UPDATE；其 INSERT 路徑由 witness 筆數與 rowid_gap 守。
 -- 觸發器只 INSERT mutation_audit、不讀寫被稽核表、不 RAISE；被既有 BEFORE 觸發器 ABORT 的語句整句回滾，不留稽核列（r3 實測）。
@@ -1070,3 +1115,21 @@ CREATE TRIGGER state_witness_mutation_audit_update AFTER UPDATE ON state_witness
   BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('state_witness', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
 CREATE TRIGGER state_witness_mutation_audit_delete AFTER DELETE ON state_witness
   BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('state_witness', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incidents_mutation_audit_insert AFTER INSERT ON isolation_incidents
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incidents', NEW.rowid, 'insert', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incidents_mutation_audit_update AFTER UPDATE ON isolation_incidents
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incidents', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incidents_mutation_audit_delete AFTER DELETE ON isolation_incidents
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incidents', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_resolutions_mutation_audit_insert AFTER INSERT ON isolation_incident_resolutions
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_resolutions', NEW.rowid, 'insert', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_resolutions_mutation_audit_update AFTER UPDATE ON isolation_incident_resolutions
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_resolutions', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_resolutions_mutation_audit_delete AFTER DELETE ON isolation_incident_resolutions
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_resolutions', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_cleanups_mutation_audit_insert AFTER INSERT ON isolation_incident_cleanups
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_cleanups', NEW.rowid, 'insert', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_cleanups_mutation_audit_update AFTER UPDATE ON isolation_incident_cleanups
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_cleanups', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_cleanups_mutation_audit_delete AFTER DELETE ON isolation_incident_cleanups
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_cleanups', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;

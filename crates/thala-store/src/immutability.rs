@@ -167,6 +167,12 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "child_claim_spawns_no_delete",
     "review_quality_immutable",
     "review_quality_no_delete",
+    "isolation_incidents_no_update",
+    "isolation_incidents_no_delete",
+    "isolation_incident_resolutions_no_update",
+    "isolation_incident_resolutions_no_delete",
+    "isolation_incident_cleanups_no_update",
+    "isolation_incident_cleanups_no_delete",
 ];
 
 /// BEFORE INSERT 守護 trigger。
@@ -210,7 +216,7 @@ pub const INSERT_GUARD_TRIGGERS: &[&str] = &[
     "review_quality_reviewer_evidence_only",
 ];
 
-/// 0006 變更稽核觸發器：`<t>_mutation_audit_{insert,update,delete}`，共 28 張表 x 3 = 84 個（規格 §4.13）。
+/// 0006 變更稽核觸發器：`<t>_mutation_audit_{insert,update,delete}`，共 31 張表 x 3 = 93 個（規格 §4.13）。
 pub const MUTATION_AUDIT_TRIGGERS: &[&str] = &[
     "answer_requests_mutation_audit_insert",
     "answer_requests_mutation_audit_update",
@@ -296,9 +302,18 @@ pub const MUTATION_AUDIT_TRIGGERS: &[&str] = &[
     "state_witness_mutation_audit_insert",
     "state_witness_mutation_audit_update",
     "state_witness_mutation_audit_delete",
+    "isolation_incidents_mutation_audit_insert",
+    "isolation_incidents_mutation_audit_update",
+    "isolation_incidents_mutation_audit_delete",
+    "isolation_incident_resolutions_mutation_audit_insert",
+    "isolation_incident_resolutions_mutation_audit_update",
+    "isolation_incident_resolutions_mutation_audit_delete",
+    "isolation_incident_cleanups_mutation_audit_insert",
+    "isolation_incident_cleanups_mutation_audit_update",
+    "isolation_incident_cleanups_mutation_audit_delete",
 ];
 
-/// 受變更稽核的表（供 TEMP 稽核觸發器 helper 逐表建立；規格 §4.13）。共 28 張。
+/// 受變更稽核的表（供 TEMP 稽核觸發器 helper 逐表建立；規格 §4.13）。共 31 張。
 pub const MUTATION_ATTEST_TABLES: &[&str] = &[
     "answer_requests",
     "budgets",
@@ -328,4 +343,7 @@ pub const MUTATION_ATTEST_TABLES: &[&str] = &[
     "measurement_lanes",
     "suspension_spans",
     "state_witness",
+    "isolation_incidents",
+    "isolation_incident_resolutions",
+    "isolation_incident_cleanups",
 ];

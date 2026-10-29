@@ -54,6 +54,20 @@ fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
+#[test]
+fn m5_iso5_incident_schema_is_available_on_fresh_database() {
+    // 0006 尚未發布：只支援新建與 v5→v6；不升級已是 v6 的開發 DB。
+    let conn = open_in_memory().unwrap();
+    for table in [
+        "isolation_incidents",
+        "isolation_incident_resolutions",
+        "isolation_incident_cleanups",
+    ] {
+        assert_eq!(count(&conn, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
 fn is_refused<T: std::fmt::Debug>(result: Result<T, StoreError>) -> bool {
     matches!(result, Err(StoreError::InvalidData(ref message)) if message.starts_with("REFUSED"))
 }
@@ -2869,4 +2883,343 @@ fn rv5_2_harvest_digest_request_answer_consume_state_machine() {
     assert!(connection
         .execute("DELETE FROM harvest_digest_events", [])
         .is_err());
+}
+
+// ISO-1：僅 store 測試，不啟動程序、不需 root；資料全在記憶體或暫存 DB。
+fn iso5_job() -> (Connection, ClaimId, JobRef) {
+    let (conn, claim_facts, budget) = seeded_m3(4);
+    let dispatch = dispatch_record(&claim_facts, &budget, "iso5-job", 1);
+    write::dispatch_job(&conn, &dispatch, 8, 10).unwrap();
+    (conn, claim_facts.claim.id, dispatch.job.r#ref)
+}
+
+fn iso5_incident(conn: &Connection, claim: &ClaimId, job: &JobRef, phase: &str) -> String {
+    write::record_isolation_incident(conn, job, claim, phase, "leak", "peer readable", 20).unwrap()
+}
+
+// 後續裁決／清理 API 由編排者另派；本輪以既有 transaction 與 witness 寫入 API 建立旁表前置。
+fn iso5_resolution(conn: &Connection, incident: &str, resolution: &str) {
+    let tx = conn.unchecked_transaction().unwrap();
+    let n = tx
+        .execute(
+            "INSERT INTO isolation_incident_resolutions VALUES (?1, ?2, 'owner decision', 30, 300)",
+            params![incident, resolution],
+        )
+        .unwrap();
+    write::witness_bump(&tx, "isolation_incident_resolutions", n).unwrap();
+    tx.commit().unwrap();
+}
+
+fn iso5_cleanup(conn: &Connection, incident: &str) {
+    let tx = conn.unchecked_transaction().unwrap();
+    let n = tx
+        .execute(
+            "INSERT INTO isolation_incident_cleanups VALUES (?1, 40, 400, 'attempt removed')",
+            [incident],
+        )
+        .unwrap();
+    write::witness_bump(&tx, "isolation_incident_cleanups", n).unwrap();
+    tx.commit().unwrap();
+}
+
+fn iso5_lease_held(conn: &Connection) -> bool {
+    count(
+        conn,
+        "SELECT count(*) FROM uid_leases WHERE released_seq IS NULL",
+    ) == 1
+}
+
+#[test]
+fn m5_iso5_incident_retry_is_idempotent_and_preserves_first_detection() {
+    let (conn, claim, job) = iso5_job();
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let original = facts::load_isolation_incidents(&conn).unwrap();
+    let audit_before = count(&conn, "SELECT count(*) FROM mutation_audit");
+    assert_eq!(
+        write::record_isolation_incident(
+            &conn,
+            &job,
+            &claim,
+            "before_agent",
+            "residue",
+            "later observation",
+            99
+        )
+        .unwrap(),
+        incident
+    );
+    assert_eq!(facts::load_isolation_incidents(&conn).unwrap(), original);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM mutation_audit"),
+        audit_before
+    );
+    assert_eq!(original.len(), 1);
+    let row = &original[0];
+    assert_eq!((&row.0, &row.1, &row.2), (&incident, &job, &claim));
+    assert_eq!(
+        (&*row.3, &*row.4, &*row.5, row.6),
+        ("before_agent", "leak", "peer readable", 20)
+    );
+    assert!(row.7 .0 > 0);
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_incident_phases_and_history_are_independent_of_resolution_and_cleanup() {
+    let (conn, claim, job) = iso5_job();
+    let phases = [
+        "before_agent",
+        "agent_exited",
+        "before_harvest",
+        "launch_prepare",
+    ];
+    let incidents: Vec<_> = phases
+        .iter()
+        .map(|phase| iso5_incident(&conn, &claim, &job, phase))
+        .collect();
+    assert_eq!(incidents.iter().collect::<BTreeSet<_>>().len(), 4);
+    iso5_resolution(&conn, &incidents[0], "retry");
+    iso5_resolution(&conn, &incidents[1], "withdraw");
+    iso5_cleanup(&conn, &incidents[1]);
+    iso5_cleanup(&conn, &incidents[2]); // 清理證據不等於 owner 已裁決。
+    let all = facts::load_isolation_incidents(&conn).unwrap();
+    assert_eq!(all.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), phases);
+    assert!(all.windows(2).all(|r| r[0].7 < r[1].7));
+    assert_eq!(
+        facts::load_unresolved_isolation_incidents(&conn).unwrap(),
+        all[2..]
+    );
+    assert_eq!(
+        facts::load_isolation_incidents_pending_cleanup(&conn).unwrap(),
+        vec![all[0].clone(), all[3].clone()]
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    // 同 key 在裁決／清理後重送仍是同一筆事故。
+    assert_eq!(iso5_incident(&conn, &claim, &job, phases[1]), incidents[1]);
+    assert_eq!(facts::load_isolation_incidents(&conn).unwrap().len(), 4);
+}
+
+#[test]
+fn m5_iso5_incident_fk_checks_and_invalid_inputs_leave_no_partial_writes() {
+    let (conn, claim, job) = iso5_job();
+    let missing = JobRef {
+        job: JobId::from("missing-job"),
+        attempt: 1,
+    };
+    let wrong_attempt = JobRef {
+        attempt: 2,
+        ..job.clone()
+    };
+    for absent in [&missing, &wrong_attempt] {
+        assert!(write::record_isolation_incident(
+            &conn,
+            absent,
+            &claim,
+            "before_agent",
+            "leak",
+            "failure",
+            20
+        )
+        .is_err());
+        let error = conn.execute(
+            "INSERT INTO isolation_incidents VALUES ('invalid', ?1, ?2, ?3, 'before_agent', 'leak', 'failure', 20, 200)",
+            params![absent.job.as_ref(), absent.attempt, claim.as_ref()],
+        ).unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    }
+    for (phase, kind, reason) in [
+        ("unknown", "leak", "failure"),
+        ("before_agent", "unknown", "failure"),
+        ("before_agent", "leak", ""),
+    ] {
+        assert!(
+            write::record_isolation_incident(&conn, &job, &claim, phase, kind, reason, 20).is_err()
+        );
+    }
+    assert!(write::record_isolation_incident(
+        &conn,
+        &job,
+        &claim,
+        "before_agent",
+        "leak",
+        "failure",
+        u64::MAX
+    )
+    .is_err());
+    assert!(write::record_isolation_incident(
+        &conn,
+        &job,
+        &ClaimId::from("other-claim"),
+        "before_agent",
+        "leak",
+        "failure",
+        20
+    )
+    .is_err());
+    for table in [
+        "isolation_incident_resolutions",
+        "isolation_incident_cleanups",
+    ] {
+        let values = if table.ends_with("resolutions") {
+            "'missing', 'retry', 'note', 30, 300"
+        } else {
+            "'missing', 40, 400, 'cleaned'"
+        };
+        let error = conn
+            .execute(&format!("INSERT INTO {table} VALUES ({values})"), [])
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    }
+    assert!(facts::load_isolation_incidents(&conn).unwrap().is_empty());
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_incident_all_kinds_are_recordable() {
+    for kind in [
+        "leak",
+        "residue",
+        "missing",
+        "diverged",
+        "probe_error",
+        "probe_rejected",
+        "lease_unsafe",
+        "credential_failed",
+    ] {
+        let (conn, claim, job) = iso5_job();
+        write::record_isolation_incident(
+            &conn,
+            &job,
+            &claim,
+            "launch_prepare",
+            kind,
+            "failure",
+            20,
+        )
+        .unwrap();
+        assert_eq!(facts::load_isolation_incidents(&conn).unwrap()[0].4, kind);
+        assert!(facts::witness_check(&conn).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn m5_iso5_incident_tables_are_append_only_and_audit_pairs_match() {
+    let (conn, claim, job) = iso5_job();
+    let incident = iso5_incident(&conn, &claim, &job, "launch_prepare");
+    for (resolution, note) in [("unknown", "note"), ("retry", "")] {
+        assert!(conn
+            .execute(
+                "INSERT INTO isolation_incident_resolutions VALUES (?1, ?2, ?3, 30, 300)",
+                params![incident, resolution, note]
+            )
+            .is_err());
+    }
+    iso5_resolution(&conn, &incident, "retry");
+    iso5_cleanup(&conn, &incident);
+    for table in [
+        "isolation_incidents",
+        "isolation_incident_resolutions",
+        "isolation_incident_cleanups",
+    ] {
+        let before = count(&conn, "SELECT count(*) FROM mutation_audit");
+        for sql in [
+            format!("UPDATE {table} SET incident_id = incident_id"),
+            format!("DELETE FROM {table}"),
+            format!("INSERT OR REPLACE INTO {table} SELECT * FROM {table}"),
+        ] {
+            assert!(conn.execute(&sql, []).is_err(), "{sql}");
+        }
+        assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), before);
+        assert_eq!(count(&conn, &format!("SELECT count(*) FROM {table}")), 1);
+        let paired: (i64, i64) = conn.query_row(
+            "SELECT sum(kind='observed'), sum(kind='attested') FROM mutation_audit WHERE table_name=?1 AND op='insert'",
+            [table], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(paired, (1, 1), "{table}");
+    }
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_incident_uncleaned_holds_uid_through_supersede_cancel_and_clear_pending() {
+    for action in ["supersede", "cancel", "clear_pending"] {
+        for resolution in [None, Some("retry"), Some("withdraw")] {
+            let (conn, claim, job) = iso5_job();
+            assert!(write::begin_launch_with_uid_pool(
+                &conn,
+                &job,
+                JobIsolation::UidSeparated,
+                &[(23001, 23001)]
+            )
+            .unwrap());
+            let first = iso5_incident(&conn, &claim, &job, "before_agent");
+            let second = iso5_incident(&conn, &claim, &job, "launch_prepare");
+            iso5_cleanup(&conn, &first); // 有一筆清理仍不夠；另一 phase 必須繼續持有。
+            if let Some(resolution) = resolution {
+                iso5_resolution(&conn, &second, resolution);
+            }
+            if action != "clear_pending" {
+                write::clear_launch_pending(&conn, &job).unwrap();
+            }
+            if action == "supersede" {
+                write::supersede_ready_job(&conn, &job, 50).unwrap();
+            } else {
+                write::cancel_claim(&conn, &claim, "operator withdraw", 50, 60).unwrap();
+            }
+            if action == "clear_pending" {
+                write::clear_launch_pending(&conn, &job).unwrap();
+            }
+            assert!(
+                iso5_lease_held(&conn),
+                "{action} / {resolution:?}: uncleaned incident must hold UID"
+            );
+            let current: bool = conn
+                .query_row(
+                    "SELECT is_current FROM jobs WHERE job_id=?1 AND attempt=?2",
+                    params![job.job.as_ref(), job.attempt],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!current, "supersede/cancel must still commit");
+            if action != "supersede" {
+                assert!(facts::load_claim_facts(&conn, &claim)
+                    .unwrap()
+                    .claim
+                    .closure
+                    .is_some());
+            }
+            assert!(facts::witness_check(&conn).unwrap().is_empty());
+            // 全部清理後，既有釋放入口可重試；不依賴是否已裁決。
+            iso5_cleanup(&conn, &second);
+            write::supersede_ready_job(&conn, &job, 60).unwrap();
+            assert!(!iso5_lease_held(&conn));
+        }
+    }
+}
+
+#[test]
+fn m5_iso5_incident_absent_keeps_existing_unlaunched_release_behavior() {
+    for action in ["supersede", "cancel", "clear_pending"] {
+        let (conn, claim, job) = iso5_job();
+        assert!(write::begin_launch_with_uid_pool(
+            &conn,
+            &job,
+            JobIsolation::UidSeparated,
+            &[(23001, 23001)]
+        )
+        .unwrap());
+        if action != "clear_pending" {
+            write::clear_launch_pending(&conn, &job).unwrap();
+        }
+        if action == "supersede" {
+            write::supersede_ready_job(&conn, &job, 50).unwrap();
+        } else {
+            write::cancel_claim(&conn, &claim, "operator withdraw", 50, 60).unwrap();
+        }
+        if action == "clear_pending" {
+            write::clear_launch_pending(&conn, &job).unwrap();
+        }
+        assert!(!iso5_lease_held(&conn), "{action}");
+        assert!(facts::witness_check(&conn).unwrap().is_empty());
+    }
 }

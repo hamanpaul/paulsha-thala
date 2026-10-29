@@ -4,6 +4,7 @@ mod assemble;
 mod audit;
 mod follow_up;
 mod interventions;
+mod x3;
 pub mod x7;
 
 // WP6-2 provides this parser before the later report assembly connects it.
@@ -184,6 +185,7 @@ pub(crate) fn run(
         &mut report,
     )?;
     interventions::populate(&transaction, &freeze, &mut report)?;
+    x3::populate(&transaction, &freeze, &mut report)?;
     transaction.commit().map_err(|_| CliError::Store)?;
     // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
     let retracted_lines = audit::populate(&connection, &mut report)?;
@@ -242,6 +244,11 @@ fn format_text(
         text.push_str(&line);
         text.push('\n');
     }
+    text.push_str(&x3::text_line(
+        report.target_identity_mismatches,
+        report.restart_lost_jobs,
+    ));
+    text.push('\n');
     text.push_str(&report.blockers.join("；"));
     Ok(text)
 }

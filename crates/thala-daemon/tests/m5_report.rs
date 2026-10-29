@@ -1511,6 +1511,122 @@ fn m5_mut6_retraction_clears_residual_unretracted_still_blocks() {
     assert!(blocks_on_witness(&fixture, &report));
 }
 
+/// F-X3-2：C8 runtime instance 變更前 launched 的 job 無後續 → 計 1；confirmed absent 後有新
+/// attempt → 0（反例）。
+#[cfg(unix)]
+#[test]
+fn x3_restart_lost_job_count_from_c8_events() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::{JobId, ReservationId, StageId};
+    use thala_domain::job::{
+        InputManifest, Job, JobRef, JobState, RuntimeEnvelope, RuntimeInstanceSource, Shell,
+    };
+    use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let record = fixture.submission("x3-restart", "12", &workflow);
+    fixture.submit(&record, &workflow);
+    let skills = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x3-restart".into(),
+            description: "restart fixture".into(),
+            digest: Digest::of("skill:x3-restart"),
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+        source: None,
+    };
+    let snapshot = Snapshot::new(
+        SnapshotKind::SkillList,
+        Seq(1),
+        SnapshotBody::SkillList(skills.clone()),
+    )
+    .unwrap();
+    write::insert_snapshot(&fixture.store, &snapshot).unwrap();
+    let before = write::record_runtime_instance(
+        &fixture.store,
+        RuntimeInstanceSource::Injected,
+        "x3-epoch-before",
+        now(),
+    )
+    .unwrap();
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: before.runtime_instance_id.clone(),
+        pid: 51,
+        process_start_time: 52,
+        process_group_id: 51,
+        nonce: "x3-restart-nonce".into(),
+    };
+    let job = |attempt, generation, state, last_runtime_envelope| Job {
+        r#ref: JobRef {
+            job: JobId::from("x3-restart-builder"),
+            attempt,
+        },
+        claim: record.claim.clone(),
+        stage: StageId::from("build"),
+        persona: thala_domain::persona::Persona::Builder,
+        agent_model: AgentModel {
+            harness: "claude".into(),
+            model: "haiku".into(),
+        },
+        shell: Shell::Bash,
+        stage_contract_digest: Digest([6; 32]),
+        input: InputManifest {
+            skill_list_digest: skills.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from(format!("x3-restart-{attempt}")),
+        generation,
+        state,
+        last_runtime_envelope,
+        current: true,
+    };
+    let launched = job(
+        1,
+        0,
+        JobState::Launched(envelope.clone()),
+        Some(envelope.clone()),
+    );
+    write::insert_job(&fixture.store, &launched).unwrap();
+    assert_eq!(fixture.report().restart_lost_jobs, 0, "尚未重啟");
+
+    // C8：daemon 先確認舊 instance 的 process tree 不在，再記錄新的 runtime instance。
+    write::record_process_tree_exit(
+        &fixture.store,
+        &launched.r#ref,
+        &before.runtime_instance_id,
+        "runtime_instance_changed",
+    )
+    .unwrap();
+    let after = write::record_runtime_instance(
+        &fixture.store,
+        RuntimeInstanceSource::Injected,
+        "x3-epoch-after",
+        now(),
+    )
+    .unwrap();
+    assert_ne!(after.runtime_instance_id, before.runtime_instance_id);
+    assert_eq!(fixture.report().restart_lost_jobs, 1);
+    let text = fixture.output("text", true);
+    assert!(
+        text.contains("restart 丟 job：1") && text.contains("未交付"),
+        "{text}"
+    );
+
+    // 反例：confirmed absent 後的新 attempt（generation +1）→ 0。
+    write::insert_job(&fixture.store, &job(2, 1, JobState::Ready, None)).unwrap();
+    let report = fixture.report();
+    assert_eq!(report.restart_lost_jobs, 0);
+    assert_eq!(report.target_identity_mismatches, 0);
+}
+
 #[cfg(test)]
 mod x7_report_fixture_tests {
     use super::*;

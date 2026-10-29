@@ -1034,6 +1034,53 @@ pub fn load_job_results(
     .collect()
 }
 
+/// One stored job result classification: (job, result_seq, acceptance is `applied`, raw `mismatch_json`).
+type StoredResultAcceptance = (JobRef, Seq, bool, Option<String>);
+
+/// Stored result classifications for a claim, in result order. The raw text is returned
+/// undecoded so a #1302 audit (M5 §7.5) can still count a row whose mismatch text does not decode.
+pub fn load_job_result_acceptances(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<StoredResultAcceptance>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.result_seq, r.acceptance, r.mismatch_json
+         FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
+         WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, result_seq, acceptance, mismatch) = row?;
+        let applied = match acceptance.as_str() {
+            "applied" => true,
+            "history_only" => false,
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result acceptance：{value}"
+                )))
+            }
+        };
+        Ok((
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            seq(result_seq)?,
+            applied,
+            mismatch,
+        ))
+    })
+    .collect()
+}
+
 pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units FROM budgets WHERE claim_id = ?1 OR scope = 'api' ORDER BY budget_id",
@@ -1682,6 +1729,41 @@ pub fn load_runtime_instance(
         })
     })
     .transpose()
+}
+
+/// Every recorded runtime instance with its creation sequence, oldest first. Each row after the
+/// first marks a C8 runtime instance change; Core or daemon restarts that keep the instance add
+/// no row.
+pub fn load_runtime_instances(
+    connection: &Connection,
+) -> Result<Vec<(RuntimeInstanceRecord, Seq)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT runtime_instance_id, source, epoch, created_unix, created_seq
+         FROM runtime_instances ORDER BY created_seq, runtime_instance_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (runtime_instance_id, source, epoch, created_unix, created_seq) = row?;
+        Ok((
+            RuntimeInstanceRecord {
+                runtime_instance_id,
+                source: decode(&format!("\"{source}\""))?,
+                epoch,
+                created_unix: u64::try_from(created_unix)
+                    .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
+            },
+            seq(created_seq)?,
+        ))
+    })
+    .collect()
 }
 
 /// Load Core's persisted monitor projection for one claim.

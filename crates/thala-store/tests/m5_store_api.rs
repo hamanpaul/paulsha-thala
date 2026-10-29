@@ -2979,4 +2979,105 @@ mod m5_report_facts {
             Err(StoreError::InvalidData(_))
         ));
     }
+
+    // WP6-11：X3 #1302 與 restart 稽核的唯讀查詢（缺口 6 裁決）。
+    #[test]
+    fn job_result_acceptances_keep_stored_tag_and_raw_mismatch() {
+        use thala_domain::job::{Job, JobState};
+
+        let (conn, facts, budget) = seeded_m3(2);
+        let launched = |name: &str, expected_build| {
+            let mut job = dispatch_record(&facts, &budget, name, 1).job;
+            job.input.expected_build = expected_build;
+            let envelope = RuntimeEnvelope {
+                runtime_instance_id: "runtime-x3".into(),
+                pid: 401,
+                process_start_time: 402,
+                process_group_id: 401,
+                nonce: format!("nonce-{name}"),
+            };
+            job.state = JobState::Launched(envelope.clone());
+            job.last_runtime_envelope = Some(envelope);
+            write::insert_job(&conn, &job).unwrap();
+            job
+        };
+        let result = |job: &Job, actual_build, result_seq| JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "runtime-x3".into(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"status": "ok"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(result_seq),
+            terminal_exit: Some(0),
+        };
+        let mismatched = launched("x3-history", Some(BuildId(Digest([4; 32]))));
+        let matching = launched("x3-applied", None);
+        let wrong_build = result(&mismatched, Some(BuildId(Digest([5; 32]))), 900);
+        write::accept_job_result(&conn, &mismatched, &wrong_build).unwrap();
+        write::accept_job_result(&conn, &matching, &result(&matching, None, 901)).unwrap();
+        assert_eq!(
+            facts::load_job_result_acceptances(&conn, &facts.claim.id).unwrap(),
+            vec![
+                (
+                    mismatched.r#ref.clone(),
+                    Seq(900),
+                    false,
+                    Some(r#"["build_id"]"#.to_owned())
+                ),
+                (matching.r#ref.clone(), Seq(901), true, None),
+            ]
+        );
+        assert!(
+            facts::load_job_result_acceptances(&conn, &ClaimId::from("x3-other"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn runtime_instances_list_every_instance_change_in_creation_order() {
+        use thala_domain::job::RuntimeInstanceSource;
+
+        let conn = open_in_memory().unwrap();
+        assert!(facts::load_runtime_instances(&conn).unwrap().is_empty());
+        let first = write::record_runtime_instance(
+            &conn,
+            RuntimeInstanceSource::Injected,
+            "x3-epoch-a",
+            100,
+        )
+        .unwrap();
+        // 同一 epoch＝instance 未變的重啟，不新增列。
+        write::record_runtime_instance(&conn, RuntimeInstanceSource::Injected, "x3-epoch-a", 150)
+            .unwrap();
+        let second = write::record_runtime_instance(
+            &conn,
+            RuntimeInstanceSource::Injected,
+            "x3-epoch-b",
+            200,
+        )
+        .unwrap();
+        let rows = facts::load_runtime_instances(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, first);
+        assert_eq!(rows[1].0, second);
+        assert!(rows[0].1 < rows[1].1);
+        for (record, seq) in rows {
+            let stored: u64 = conn
+                .query_row(
+                    "SELECT created_seq FROM runtime_instances WHERE runtime_instance_id = ?1",
+                    [&record.runtime_instance_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(seq, Seq(stored));
+        }
+    }
 }

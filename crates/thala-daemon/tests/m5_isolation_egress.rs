@@ -819,13 +819,17 @@ fn run_iso5_harvest_scenario(
     let result = fixture.result();
     let evidence = fixture.evidence();
 
-    let doctor_path = Path::new(&fixture.config.paths.state_dir).join("daemon-doctor.json");
-    let doctor_entries = fs::read(&doctor_path)
-        .ok()
-        .and_then(|bytes| {
-            serde_json::from_slice::<Vec<thala_domain::projection::DoctorEntry>>(&bytes).ok()
-        })
-        .unwrap_or_default();
+    // rv5 #5：Core 不讀改寫共用 daemon-doctor.json；doctor 由 daemon 每輪以 store_derived_doctor_entries
+    // 從持久事實重建，這裡以新連線回讀同一批事實。
+    assert!(
+        !Path::new(&fixture.config.paths.state_dir)
+            .join("daemon-doctor.json")
+            .exists(),
+        "[{scenario}] harvest must not touch the shared daemon-doctor.json"
+    );
+    let reopened =
+        thala_store::connection::open_read_only(Path::new(&fixture.config.paths.state_db)).unwrap();
+    let doctor_entries = thala_daemon::isolation_run::store_derived_doctor_entries(&reopened);
 
     let facts =
         thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim).unwrap();
@@ -843,7 +847,7 @@ fn run_iso5_harvest_scenario(
 // 驗證四種失敗狀態（Leak、Residue、Missing、Diverged）走實際收取流程：
 // 1. outcome 標為 Failed(Sandbox)
 // 2. 禁止違規成果繼續成為有效成果（evidence 不被採納）
-// 3. daemon-doctor.json 產生 IsolationLeak doctor
+// 3. daemon 由 store 推導的 doctor 產生 IsolationLeak（Core 不寫 daemon-doctor.json；終態缺列亦然）
 // 4. claim 進入 blocked 狀態（JobRecoveryBlocked(Sandbox)）
 // 5. Clean 正面對照正常通過
 #[test]
@@ -870,7 +874,7 @@ fn m5_iso5_leak_marks_job_suspect_and_claim_blocked() {
 
         assert!(
             doctors.iter().any(|d| d.kind == DoctorKind::IsolationLeak),
-            "[{scenario}] 隔離失敗必須在 daemon-doctor.json 產生 IsolationLeak"
+            "[{scenario}] 隔離失敗必須在 store 推導的 doctor 產生 IsolationLeak：{doctors:?}"
         );
 
         let Derivation::Continue(step) = derivation else {
@@ -915,6 +919,96 @@ fn m5_iso5_leak_marks_job_suspect_and_claim_blocked() {
             )),
             "Clean 探針不得被 Sandbox 阻塞"
         );
+    }
+}
+
+// rv5 #5（F-ISO4 的 AgentExited 半邊，真 daemon＋monitor Unix socket）：root daemon 於 tree-exit 寫入的
+// `agent_exited`／`probe_rejected` 隔離事故是持久事實。真 daemon 由 store 重建 `ProbeResultRejected`
+// （detail＝事故 reason）與事故的 `IsolationLeak`；daemon-doctor.json 被整檔覆寫後週期 doctor 重新發布，
+// daemon 重啟後仍在。變異：拒收只寫共用 doctor 檔（下一輪即被覆寫）或 builder 不自 store 推導即紅。
+#[test]
+fn m5_iso4_agent_exited_rejection_survives_doctor_rewrite_and_daemon_restart() {
+    use std::time::Duration;
+    use thala_domain::projection::{
+        DoctorEntry, DoctorKind, MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
+    };
+
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // 不讓 daemon 啟動這個 attempt；事故沿用 root daemon tree-exit 的 phase／kind／reason 形狀。
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, now).unwrap();
+    let reason = "agent-exited 探針失敗：探針輸出被拒收：unknown field `extra`";
+    let incident = thala_store::write::record_isolation_incident(
+        &connection,
+        &job.r#ref,
+        &job.claim,
+        "agent_exited",
+        "probe_rejected",
+        reason,
+        now,
+    )
+    .unwrap();
+    let doctor_file = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let complete = |entries: &[DoctorEntry]| {
+        let ours = |kind: DoctorKind, detail: &dyn Fn(&str) -> bool| {
+            entries.iter().any(|entry| {
+                entry.kind == kind
+                    && entry.job.as_ref() == Some(&job.r#ref)
+                    && entry.claim.as_ref() == Some(&job.claim)
+                    && detail(&entry.detail)
+            })
+        };
+        ours(DoctorKind::ProbeResultRejected, &|detail| detail == reason)
+            && ours(DoctorKind::IsolationLeak, &|detail| {
+                detail.contains(incident.as_str())
+            })
+    };
+    let file_complete = || {
+        fs::read(&doctor_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+            .is_some_and(|entries| complete(&entries))
+    };
+    let monitor_complete = || {
+        matches!(
+            thala_daemon::monitor::client::request(
+                &config.paths.monitor_endpoint,
+                &MonitorRequest {
+                    protocol: MonitorProtocolVersion(2),
+                    query: MonitorQuery::Doctor,
+                },
+            ),
+            Ok(MonitorReply::Doctor(view)) if complete(&view.entries)
+        )
+    };
+
+    for round in ["first start", "restart"] {
+        fs::write(&doctor_file, b"[]").unwrap();
+        let mut daemon =
+            common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+        assert!(
+            common::poll_until(Duration::from_secs(30), || {
+                assert!(
+                    daemon.try_wait().unwrap().is_none(),
+                    "{round}: daemon exited"
+                );
+                file_complete() && monitor_complete()
+            }),
+            "{round}: daemon must rebuild the rejection from the store: {:?}",
+            fs::read_to_string(&doctor_file)
+        );
+        // 整檔覆寫（其他寫入者或舊內容）：週期 doctor 自 store 重新發布同一組條目。
+        fs::write(&doctor_file, b"[]").unwrap();
+        assert!(
+            common::poll_until(Duration::from_secs(30), &file_complete),
+            "{round}: periodic doctor must republish after a whole-file overwrite: {:?}",
+            fs::read_to_string(&doctor_file)
+        );
+        assert!(monitor_complete(), "{round}");
+        drop(daemon);
     }
 }
 
@@ -1295,11 +1389,10 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
         result.outcome
     );
     assert!(fixture.evidence().is_some_and(|e| e.accepted), "{stderr}");
-    let doctor_path = Path::new(&fixture.config.paths.state_dir).join("daemon-doctor.json");
-    let doctors: Vec<thala_domain::projection::DoctorEntry> = fs::read(&doctor_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    // rv5 #5：doctor 由 store 推導（Core 不寫 daemon-doctor.json）；兩列一致且已終態不得判缺列。
+    let reopened =
+        thala_store::connection::open_read_only(Path::new(&fixture.config.paths.state_db)).unwrap();
+    let doctors = thala_daemon::isolation_run::store_derived_doctor_entries(&reopened);
     assert!(
         !doctors.iter().any(|d| d.kind == DoctorKind::IsolationLeak),
         "{doctors:?}"

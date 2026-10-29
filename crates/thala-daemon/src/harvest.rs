@@ -440,9 +440,8 @@ fn harvest_job_with_throttle_fence(
     let mut isolation_blocked = false;
     #[cfg(unix)]
     if config.deployment == crate::config::DeploymentKind::Container {
-        let verdict = crate::harvest::m5_probe_harvest::run_agent_exited_isolation(
-            connection, config, &job.r#ref,
-        );
+        let verdict =
+            crate::harvest::m5_probe_harvest::run_agent_exited_isolation(connection, &job.r#ref);
         if !matches!(verdict, thala_domain::trial::IsolationVerdict::Clean) {
             result.outcome =
                 thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Sandbox);
@@ -5270,12 +5269,12 @@ mod m5_worktree_harvest {
 /// 探針接沿用 `isolation_run`（unix-only 的 fork＋setuid＋pipe 模型），故整個子模組為 `#[cfg(unix)]`。
 #[cfg(unix)]
 pub(crate) mod m5_probe_harvest {
+    #[cfg(any(test, feature = "test-support"))]
     use std::io;
+    #[cfg(any(test, feature = "test-support"))]
     use std::path::Path;
     #[cfg(test)]
     use std::path::PathBuf;
-
-    use rusqlite::{params, OptionalExtension};
 
     #[cfg(any(test, feature = "test-support"))]
     use thala_domain::intervention::JobCheckpointKind;
@@ -5284,6 +5283,7 @@ pub(crate) mod m5_probe_harvest {
     use thala_domain::trial::IsolationProbeRecord;
     use thala_domain::trial::IsolationVerdict;
 
+    #[cfg(any(test, feature = "test-support"))]
     use crate::config::DaemonConfig;
     #[cfg(any(test, feature = "test-support"))]
     use crate::isolation_run::{self, record_probe, ProbeError, ProbeSpec};
@@ -5291,11 +5291,11 @@ pub(crate) mod m5_probe_harvest {
     /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
     ///
     /// 只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；Core 非 root，不執行探針、
-    /// 不遍歷 job HOME，缺列→`Missing`），呼叫 [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 時記錄 verdict
-    /// 並產生 `IsolationLeak` doctor 寫入 `daemon-doctor.json`（§9.1 第 6 點、F-ISO5）。
+    /// 不遍歷 job HOME，缺列→`Missing`），呼叫 [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 只記
+    /// stderr。rv5 #5：Core 不讀改寫共用 `daemon-doctor.json`；`IsolationLeak` 由 daemon 每輪以
+    /// `isolation_run::store_derived_doctor_entries` 從同一批 store 事實重建（§9.1 第 6 點、F-ISO5）。
     pub(crate) fn run_agent_exited_isolation(
         connection: &rusqlite::Connection,
-        config: &DaemonConfig,
         job: &JobRef,
     ) -> IsolationVerdict {
         let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
@@ -5304,55 +5304,8 @@ pub(crate) mod m5_probe_harvest {
                 "[thala] agent-exited isolation verdict for {}@{}: {verdict:?}",
                 job.job, job.attempt
             );
-            let claim = claim_of(connection, job).ok();
-            record_isolation_doctor(config, claim.as_deref(), job, &verdict);
         }
         verdict
-    }
-
-    fn record_isolation_doctor(
-        config: &DaemonConfig,
-        claim: Option<&str>,
-        job: &JobRef,
-        verdict: &IsolationVerdict,
-    ) {
-        use thala_domain::ids::ClaimId;
-        use thala_domain::projection::{DoctorEntry, DoctorKind};
-
-        let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut entries = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
-            .unwrap_or_default();
-        let detail = match verdict {
-            IsolationVerdict::Leak { paths, .. } => {
-                format!("隔離探針發現洩漏：{}", paths.join(", "))
-            }
-            IsolationVerdict::Residue { count, .. } => {
-                format!("隔離探針發現殘留檔案：{count} 筆")
-            }
-            IsolationVerdict::Missing { .. } => "缺少隔離探針檢查點紀錄".to_string(),
-            IsolationVerdict::Diverged { .. } => {
-                "BeforeAgent 與 AgentExited 探針結果不一致（權限在執行期間遭變更）".to_string()
-            }
-            IsolationVerdict::Clean => return,
-        };
-        let entry = DoctorEntry {
-            kind: DoctorKind::IsolationLeak,
-            claim: claim.map(ClaimId::from),
-            job: Some(job.clone()),
-            detail,
-        };
-        if !entries.contains(&entry) {
-            entries.push(entry);
-            let _ = crate::envelope_io::write_doctor_entries(
-                Path::new(&config.paths.state_dir),
-                &entries,
-            );
-        }
     }
 
     /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（共用可信 manifest，並以 BeforeAgent 列歸因新成果）。
@@ -5364,23 +5317,6 @@ pub(crate) mod m5_probe_harvest {
         job: &JobRef,
     ) -> Result<ProbeSpec, ProbeError> {
         isolation_run::checkpoint_spec(connection, config, job, JobCheckpointKind::AgentExited)
-    }
-
-    fn claim_of(connection: &rusqlite::Connection, job: &JobRef) -> io::Result<String> {
-        connection
-            .query_row(
-                "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                params![job.job.as_ref(), job.attempt],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .ok_or_else(|| {
-                io::Error::other(format!(
-                    "租約對應的 jobs 列不存在：{}@{}",
-                    job.job, job.attempt
-                ))
-            })
     }
 
     /// 測試用接線（WP8-3c F-ISO10 端到端 fixture）：與 [`record_agent_exited_probe`] 同路徑，但可注入
@@ -5680,8 +5616,11 @@ pub(crate) mod m5_probe_harvest {
         }
 
         /// Core 只讀 store：沒有 root daemon 寫的 AgentExited 列時判 Missing，且不自行執行探針補列。
+        /// rv5 #5：Core 不建立或改寫共用 `daemon-doctor.json`；同一個 Missing 由 store 推導的 doctor 呈現
+        /// （租約已寫 processes_cleared）。
         #[test]
         fn m5_iso10_core_harvest_reads_rows_only_missing_without_agent_exited() {
+            use thala_domain::projection::DoctorKind;
             let root = tempfile::tempdir().expect("tempdir");
             let config = peer_config(root.path());
             let connection = seeded_connection();
@@ -5691,7 +5630,7 @@ pub(crate) mod m5_probe_harvest {
                 JobCheckpointKind::BeforeAgent,
                 2,
             );
-            let verdict = super::run_agent_exited_isolation(&connection, &config, &job_of("job-1"));
+            let verdict = super::run_agent_exited_isolation(&connection, &job_of("job-1"));
             assert!(
                 matches!(verdict, IsolationVerdict::Missing { .. }),
                 "{verdict:?}"
@@ -5704,6 +5643,21 @@ pub(crate) mod m5_probe_harvest {
                 )
                 .expect("count");
             assert_eq!(rows, 0);
+            assert!(
+                !Path::new(&config.paths.state_dir)
+                    .join("daemon-doctor.json")
+                    .exists(),
+                "Core 不得讀改寫共用 daemon-doctor.json"
+            );
+            let doctor = crate::isolation_run::store_derived_doctor_entries(&connection);
+            assert!(
+                doctor
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::IsolationLeak
+                        && entry.job.as_ref() == Some(&job_of("job-1"))
+                        && entry.detail.contains("缺少隔離探針檢查點紀錄")),
+                "{doctor:?}"
+            );
         }
 
         /// F-ISO10（daemon 層，WP8-3c 的 harvest 前置接線）：agent 結束後經 harvest 接線 `run_agent_exited_probe_for_test`

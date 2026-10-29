@@ -9,7 +9,8 @@
 //! - stdin 餵 [`ProbeInput`]，stdout 是唯一結果通道（pipe）；讀取上限 64 KiB、整體逾時 2 秒，
 //!   逾時殺掉探針程序（探針為單一程序、不 fork；見 `kill_probe`）。
 //! - 輸出以 `probe_wire::parse_output`（`deny_unknown_fields`）嚴格解析；不合者回
-//!   [`ProbeError::Rejected`]，**不寫** `isolation_probes`，由呼叫者記 doctor `ProbeResultRejected`。
+//!   [`ProbeError::Rejected`]，**不寫** `isolation_probes`，由呼叫者記隔離事故（`probe_rejected`）；
+//!   doctor `ProbeResultRejected` 每輪由 [`store_derived_doctor_entries`] 自 store 重建。
 //! - [`before_agent_allows_spawn`] 在失敗、逾時、拒收、洩漏或殘留時拒絕 spawn（§9.1(6)）。
 //! - 探針結果只取自 pipe，不採用 job 可寫目錄內的結果檔（F-ISO9）。
 
@@ -774,10 +775,10 @@ pub fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> Isolation
 
 /// 外層 doctor 每輪重建 `daemon-doctor.json`，一次性寫入的條目會在下一輪消失。本函式只讀 store 事實
 /// （`isolation_probes`、`isolation_incidents`、`worktree_digests`、`interventions`、`egress_verdicts`；
-/// 皆由 root daemon 寫入），每輪重新推導 `IsolationLeak`、`WorktreeChangedBeforeHarvest`、`UnexpectedEgress`；
-/// 探針逾時／schema 拒收不寫列（`ProbeResultRejected` 只在當輪由 `before_agent_allows_spawn` 回報），
-/// 此處以持久 store 事實表達的是探針缺列（`Missing`）與未裁決的隔離事故（ISO-5）。
-/// 只有 BeforeAgent 列、尚無 AgentExited 的 job 仍在執行：僅依該列的洩漏／殘留判定，不當作缺列。
+/// 皆由 root daemon 寫入），每輪重新推導 `IsolationLeak`、`ProbeResultRejected`、`WorktreeChangedBeforeHarvest`、
+/// `UnexpectedEgress`。探針逾時／schema 拒收不寫 probe 列，改由未裁決的隔離事故（ISO-5；rv5 #5 含
+/// `agent_exited` 的拒收與失敗）表達；探針缺列以 [`agent_ended`] 判 `Missing`。
+/// 只有 BeforeAgent 列、尚無 AgentExited 的 job：程序樹已結束或已終態 → `Missing`；仍在執行才只依該列的洩漏／殘留判定。
 pub fn store_derived_doctor_entries(
     connection: &Connection,
 ) -> Vec<thala_domain::projection::DoctorEntry> {
@@ -834,6 +835,9 @@ pub fn store_derived_doctor_entries(
                         job: job.clone(),
                         count: p.residue_found,
                     },
+                    _ if agent_ended(connection, job) => {
+                        IsolationVerdict::Missing { job: job.clone() }
+                    }
                     _ => IsolationVerdict::Clean,
                 }
             };
@@ -863,6 +867,15 @@ pub fn store_derived_doctor_entries(
     // 每輪自 `isolation_incidents` 重建；owner 裁決後不再列出。
     if let Ok(incidents) = thala_store::facts::load_unresolved_isolation_incidents(connection) {
         for (incident, job, claim, phase, kind, reason, ..) in incidents {
+            // §9.1(2)、F-ISO4：schema 拒收另記 `ProbeResultRejected`；detail 即事故 reason（與 launch 當輪回報相同，併入時去重）。
+            if kind == "probe_rejected" {
+                push(DoctorEntry {
+                    kind: DoctorKind::ProbeResultRejected,
+                    claim: Some(claim.clone()),
+                    job: Some(job.clone()),
+                    detail: reason.clone(),
+                });
+            }
             push(DoctorEntry {
                 kind: DoctorKind::IsolationLeak,
                 claim: Some(claim),
@@ -941,6 +954,25 @@ pub fn store_derived_doctor_entries(
         }
     }
     entries
+}
+
+/// rv5 #5：job 的程序樹已結束（租約已寫 `processes_cleared_seq`，含之後已釋放者）或 job 已終態。
+/// 此時仍無 `AgentExited` 列即為缺列；只有讀到「仍在執行」才回 false，讀取失敗視為已結束（fail-closed）。
+/// 從未 spawn 的 attempt（launch 前被拒、supersede）兩者皆無，不判缺列。
+fn agent_ended(connection: &Connection, job: &JobRef) -> bool {
+    !matches!(
+        connection
+            .query_row(
+                "SELECT j.state = 'terminal' OR EXISTS(SELECT 1 FROM uid_leases l
+                   WHERE l.job_id = j.job_id AND l.attempt = j.attempt
+                     AND l.processes_cleared_seq IS NOT NULL)
+                 FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional(),
+        Ok(Some(false))
+    )
 }
 
 fn store_error(error: thala_store::connection::StoreError) -> io::Error {
@@ -2086,6 +2118,86 @@ pub(crate) mod tests {
         assert_eq!(entries[0].job, Some(job2));
     }
 
+    /// rv5 #5（終態缺列）：只有乾淨 BeforeAgent、沒有 AgentExited 的 job，仍在執行（launched、未清除）或從未
+    /// spawn（Ready）時不列；job 已終態、程序樹已結束（processes_cleared）或租約已清除並釋放 → `Missing`。
+    /// 每輪（重複呼叫）都在；doctor 檔被整檔覆寫、重開連線（daemon 重啟）後重建結果相同。
+    /// 變異：退回「無 AgentExited 一律 Clean」即紅。
+    #[test]
+    fn m5_wp8_store_derived_doctor_reports_missing_once_agent_ended() {
+        use thala_domain::projection::DoctorKind;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing-doctor.sqlite");
+        let connection = thala_store::connection::open_path(&path).expect("store");
+        seed_job_rows(&connection);
+        let job_of = |id: &str| JobRef {
+            job: JobId::from(id),
+            attempt: 1,
+        };
+        for id in ["job-2", "job-3", "job-4"] {
+            seed_job(&connection, id, 1);
+        }
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-5', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-job-5-1', 0, 'ready', 0,
+                           0, 105)",
+                [],
+            )
+            .unwrap();
+        seed_lease(&connection, "job-2:1", "job-2", 39_992, false);
+        seed_lease(&connection, "job-5:1", "job-5", 39_995, false);
+        for id in ["job-1", "job-2", "job-3", "job-4", "job-5"] {
+            thala_store::write::record_isolation_probe(
+                &connection,
+                &derive_probe(job_of(id), JobCheckpointKind::BeforeAgent, vec![], 0),
+            )
+            .unwrap();
+        }
+        assert!(
+            store_derived_doctor_entries(&connection).is_empty(),
+            "仍在執行或從未 spawn 不判缺列"
+        );
+
+        // job-1 已終態；job-2 程序樹已結束；job-3 租約已清除並釋放；job-4 仍在執行；job-5 未 spawn。
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'terminal' WHERE job_id = 'job-1'",
+                [],
+            )
+            .unwrap();
+        thala_store::write::mark_uid_processes_cleared(&connection, &job_of("job-2")).unwrap();
+        seed_lease(&connection, "job-3:1", "job-3", 39_993, true);
+        let missing = |connection: &rusqlite::Connection| -> BTreeSet<JobRef> {
+            store_derived_doctor_entries(connection)
+                .into_iter()
+                .filter(|entry| {
+                    entry.kind == DoctorKind::IsolationLeak
+                        && entry.detail == "缺少隔離探針檢查點紀錄"
+                        && entry.claim.as_ref().map(|c| c.as_ref()) == Some("claim-1")
+                })
+                .filter_map(|entry| entry.job)
+                .collect()
+        };
+        let expected: BTreeSet<JobRef> = ["job-1", "job-2", "job-3"].map(job_of).into();
+        for tick in 0..3 {
+            assert_eq!(missing(&connection), expected, "tick {tick}");
+        }
+
+        let derived = store_derived_doctor_entries(&connection);
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).expect("state dir");
+        crate::envelope_io::write_doctor_entries(&state, &derived).expect("write doctor");
+        crate::envelope_io::write_doctor_entries(&state, &[]).expect("overwrite doctor");
+        drop(connection);
+        let connection = thala_store::connection::open_path(&path).expect("reopen store");
+        assert_eq!(store_derived_doctor_entries(&connection), derived);
+        assert_eq!(missing(&connection), expected);
+    }
+
     /// ISO-5：未裁決事故每輪由 store 重建成 `IsolationLeak`——零 probe 列的探針錯誤、schema 拒收、
     /// launch_prepare 類都在；重開連線（daemon 重啟）且 doctor 檔被整檔覆寫後重建結果相同；裁決後該事故不再列出。
     #[test]
@@ -2138,6 +2250,15 @@ pub(crate) mod tests {
                 "{incident} 應列為 IsolationLeak：{derived:?}"
             );
         }
+        // F-ISO4（rv5 #5）：schema 拒收另以事故 reason 重建 ProbeResultRejected，只此一筆。
+        let rejected: Vec<&DoctorEntry> = derived
+            .iter()
+            .filter(|entry| entry.kind == DoctorKind::ProbeResultRejected)
+            .collect();
+        assert_eq!(rejected.len(), 1, "{derived:?}");
+        assert_eq!(rejected[0].job.as_ref(), Some(&incidents[1].1));
+        assert_eq!(rejected[0].claim.as_ref(), Some(&claim));
+        assert_eq!(rejected[0].detail, "探針未產生結果");
         assert_eq!(store_derived_doctor_entries(&connection), derived);
 
         // daemon 重啟：doctor 檔被整檔覆寫、連線重開後，自 store 重建的結果相同。

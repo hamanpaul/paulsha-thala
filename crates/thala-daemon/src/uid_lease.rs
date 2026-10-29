@@ -161,7 +161,7 @@ fn recover_one(
         }
     }
     if tree_exit && pids.is_empty() && lease.processes_cleared_seq.is_none() {
-        record_agent_exited_at_tree_exit(connection, config, job);
+        record_agent_exited_at_tree_exit(connection, config, job)?;
         record_agent_exited_digest_at_tree_exit(connection, config, job);
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
@@ -575,46 +575,48 @@ fn unix_now() -> u64 {
 }
 
 /// M5 WP8 第四次審查 #1a：程序樹結束點（root daemon，清除標記之前）以租約 UID 跑 `AgentExited` 探針。
-/// 探針失敗只記 stderr、不寫列、不阻止清除標記；缺列由 harvest 判 `Missing`（fail-closed）。
+/// rv5 #5：探針失敗不寫 probe 列，改把拒收（`probe_rejected`）或其他失敗（`probe_error`）寫成 `agent_exited`
+/// 隔離事故（store 事實，doctor 每輪由 `isolation_run::store_derived_doctor_entries` 重建，不碰共用
+/// `daemon-doctor.json`）。事故寫入失敗回 `Err`，呼叫者不寫清除標記、下個 tick 重試，以免失敗事實遺失；
+/// 缺列另由 harvest 與 doctor 判 `Missing`（fail-closed）。
 #[cfg(unix)]
-fn record_agent_exited_at_tree_exit(connection: &Connection, config: &DaemonConfig, job: &JobRef) {
-    if let Err(error) = crate::isolation_run::record_agent_exited_once(connection, config, job) {
-        eprintln!(
-            "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
-            job.job, job.attempt
-        );
-        // §9.1(2)：schema 外輸出另記 doctor `ProbeResultRejected`（與 BeforeAgent 同語意）。
-        if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
-            record_probe_rejected(connection, config, job, &error.to_string());
-        }
-    }
-}
-
-/// 把 `AgentExited` 探針的 schema 拒收併入 `daemon-doctor.json`（與 [`record_lease_held`] 同路徑、去重）。
-#[cfg(unix)]
-fn record_probe_rejected(
+fn record_agent_exited_at_tree_exit(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
-    detail: &str,
-) {
+) -> io::Result<()> {
+    let Err(error) = crate::isolation_run::record_agent_exited_once(connection, config, job) else {
+        return Ok(());
+    };
+    eprintln!(
+        "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
+        job.job, job.attempt
+    );
+    // §9.1(2)：schema 外輸出為 `ProbeResultRejected`（與 BeforeAgent 同語意）；其餘失敗為探針缺列。
+    let kind = if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
+        "probe_rejected"
+    } else {
+        "probe_error"
+    };
     let claim = connection
         .query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-            rusqlite::params![job.job.as_ref(), job.attempt],
+            params![job.job.as_ref(), job.attempt],
             |row| row.get::<_, String>(0),
         )
-        .ok()
-        .map(ClaimId::from);
-    append_doctor_entry(
-        config,
-        DoctorEntry {
-            kind: DoctorKind::ProbeResultRejected,
-            claim,
-            job: Some(job.clone()),
-            detail: format!("agent-exited 探針失敗：{detail}"),
-        },
-    );
+        .map(ClaimId::from)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    thala_store::write::record_isolation_incident(
+        connection,
+        job,
+        &claim,
+        "agent_exited",
+        kind,
+        &format!("agent-exited 探針失敗：{error}"),
+        unix_now(),
+    )
+    .map(|_| ())
+    .map_err(|error| io::Error::other(error.to_string()))
 }
 
 #[cfg(not(unix))]
@@ -622,7 +624,8 @@ fn record_agent_exited_at_tree_exit(
     _connection: &Connection,
     _config: &DaemonConfig,
     _job: &JobRef,
-) {
+) -> io::Result<()> {
+    Ok(())
 }
 
 /// M5 WP8 第四次審查 #2a：程序樹結束點（root daemon，清除標記之前）以 root 視角計算 `AgentExited`
@@ -1823,31 +1826,6 @@ mod tests {
         test_set_live_pids(None);
     }
 
-    /// 審查 #6：`AgentExited` 探針 schema 拒收時，tree-exit 路徑把 `ProbeResultRejected` 併入 doctor
-    /// （重複拒收去重）；非 Rejected 的失敗（逾時等）不記此類。
-    #[cfg(unix)]
-    #[test]
-    fn m5_iso4_agent_exited_probe_rejection_records_doctor() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
-        let job = seed(&connection, 0);
-        let read = || -> Vec<DoctorEntry> {
-            fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default()
-        };
-        assert!(read().is_empty());
-        record_probe_rejected(&connection, &config, &job, "extra field");
-        record_probe_rejected(&connection, &config, &job, "extra field");
-        let entries = read();
-        assert_eq!(entries.len(), 1, "重複拒收應去重：{entries:?}");
-        assert_eq!(entries[0].kind, DoctorKind::ProbeResultRejected);
-        assert_eq!(entries[0].job.as_ref(), Some(&job));
-        assert!(entries[0].claim.is_some(), "應帶 jobs 對應的 claim");
-    }
-
     #[test]
     fn s11_6_live_uid_at_launch_is_held_without_materialization() {
         let directory = tempfile::tempdir().unwrap();
@@ -2173,6 +2151,171 @@ mod tests {
                 IsolationVerdict::Missing { job: job.clone() },
                 "缺 AgentExited 列由 harvest 判 Missing（fail-closed）"
             );
+            // rv5 #5：非 schema 拒收的失敗也是 store 事實（agent_exited／probe_error），不只 stderr。
+            let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+            assert_eq!(incidents.len(), 1, "{incidents:?}");
+            assert_eq!(incidents[0].1, job);
+            assert_eq!(
+                (incidents[0].3.as_str(), incidents[0].4.as_str()),
+                ("agent_exited", "probe_error")
+            );
+            assert!(
+                incidents[0].5.contains("agent-exited 探針失敗"),
+                "{incidents:?}"
+            );
+        }
+
+        /// 同 [`tree_exited`]，但 store 落在檔案上，可重開連線模擬 daemon 重啟。
+        fn tree_exited_on_disk(
+            root: &Path,
+        ) -> (
+            DaemonConfig,
+            thala_store::connection::StoreConnectionReceipt,
+            JobRef,
+            std::path::PathBuf,
+        ) {
+            let config = config_at(root);
+            let database = root.join("iso4-agent-exited.sqlite");
+            let connection = thala_store::connection::open_path(&database).unwrap();
+            let job = seed(&connection, 0);
+            record_exit(&connection);
+            write_probe_launch(&config, &job);
+            isolation_run::before_agent_spec(&connection, &config, &job).unwrap();
+            // launch 前置已寫乾淨的 BeforeAgent 列（spawn 的前提）。
+            thala_store::write::record_isolation_probe(
+                &connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint: JobCheckpointKind::BeforeAgent,
+                    uid: 39999,
+                    attempts: 0,
+                    denied: 0,
+                    leaked: Vec::new(),
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+            test_set_live_pids(Some(vec![]));
+            (config, connection, job, database)
+        }
+
+        /// 審查 #6、rv5 #5（F-ISO4 的 AgentExited 半邊）：tree-exit 的 schema 拒收寫成 `agent_exited`／
+        /// `probe_rejected` 隔離事故後才寫清除標記，不讀改寫共用 `daemon-doctor.json`（預放的內容逐位元組不變）。
+        /// doctor 由 store 重建 `ProbeResultRejected`、事故 `IsolationLeak` 與缺列 `Missing`；跨 tick 不重複、
+        /// doctor 檔被整檔覆寫、重開連線（daemon 重啟）後重建結果相同。變異：拒收只寫 doctor 檔或只記 stderr 即紅。
+        #[test]
+        fn m5_iso4_agent_exited_probe_rejection_records_doctor() {
+            use thala_domain::projection::DoctorKind;
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(
+                root.path(),
+                &format!(
+                    "cat >/dev/null; echo '{}'",
+                    GOOD.replace('}', r#","extra":1}"#)
+                ),
+            );
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job, database) = tree_exited_on_disk(root.path());
+            let state = Path::new(&config.paths.state_dir);
+            fs::create_dir_all(state).unwrap();
+            let sentinel = br#"[{"kind":"core_restarts_exhausted","claim":null,"job":null,"detail":"sentinel"}]"#;
+            fs::write(state.join("daemon-doctor.json"), sentinel).unwrap();
+
+            tick(&connection, &config).unwrap();
+
+            assert!(processes_cleared(&connection, &job).unwrap());
+            assert!(agent_exited_rows(&connection).is_empty(), "拒收不得寫列");
+            let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+            assert_eq!(incidents.len(), 1, "{incidents:?}");
+            let (incident, incident_job, claim, phase, kind, reason, ..) = incidents[0].clone();
+            assert_eq!(incident_job, job);
+            assert_eq!(claim.as_ref(), "claim-1", "claim 由 jobs 列推導");
+            assert_eq!(
+                (phase.as_str(), kind.as_str()),
+                ("agent_exited", "probe_rejected")
+            );
+            assert!(reason.starts_with("agent-exited 探針失敗："), "{reason}");
+            assert_eq!(
+                fs::read(state.join("daemon-doctor.json")).unwrap(),
+                sentinel,
+                "tree-exit 路徑不得讀改寫共用 daemon-doctor.json"
+            );
+
+            let derived = isolation_run::store_derived_doctor_entries(&connection);
+            let has = |kind: DoctorKind, detail: &str| {
+                derived.iter().any(|entry| {
+                    entry.kind == kind
+                        && entry.job.as_ref() == Some(&job)
+                        && entry.claim.as_ref() == Some(&claim)
+                        && entry.detail.contains(detail)
+                })
+            };
+            assert!(has(DoctorKind::ProbeResultRejected, &reason), "{derived:?}");
+            assert!(has(DoctorKind::IsolationLeak, &incident), "{derived:?}");
+            assert!(
+                has(DoctorKind::IsolationLeak, "缺少隔離探針檢查點紀錄"),
+                "{derived:?}"
+            );
+
+            // 下一個 tick：清除標記已寫，不重跑探針、不重複記事故；重建結果不變。
+            tick(&connection, &config).unwrap();
+            assert_eq!(
+                thala_store::facts::load_isolation_incidents(&connection)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                isolation_run::store_derived_doctor_entries(&connection),
+                derived
+            );
+
+            // daemon 重啟：doctor 檔被整檔覆寫、連線重開後，自 store 重建的結果相同。
+            crate::envelope_io::write_doctor_entries(state, &[]).unwrap();
+            drop(connection);
+            let reopened = thala_store::connection::open_path(&database).unwrap();
+            assert_eq!(
+                isolation_run::store_derived_doctor_entries(&reopened),
+                derived
+            );
+            test_set_live_pids(None);
+        }
+
+        /// rv5 #5：事故寫不進 store 時不得寫清除標記（否則失敗事實遺失、harvest 照常放行）；
+        /// 下個 tick 重跑探針並寫入事故後才清除。
+        #[test]
+        fn m5_iso4_agent_exited_failure_not_cleared_until_incident_is_stored() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(root.path(), "cat >/dev/null; echo not-json");
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER iso4_incident_write_fails BEFORE INSERT ON isolation_incidents
+                     BEGIN SELECT RAISE(ABORT, 'fixture: incident write fails'); END;",
+                )
+                .unwrap();
+
+            assert!(tick(&connection, &config).is_err(), "事故寫入失敗須回報");
+            assert!(
+                !processes_cleared(&connection, &job).unwrap(),
+                "事故未落地前不得寫清除標記"
+            );
+
+            connection
+                .execute_batch("DROP TRIGGER temp.iso4_incident_write_fails;")
+                .unwrap();
+            tick(&connection, &config).unwrap();
+            assert!(processes_cleared(&connection, &job).unwrap());
+            let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+            assert_eq!(incidents.len(), 1, "{incidents:?}");
+            assert_eq!(
+                (incidents[0].3.as_str(), incidents[0].4.as_str()),
+                ("agent_exited", "probe_rejected")
+            );
+            test_set_live_pids(None);
         }
     }
 

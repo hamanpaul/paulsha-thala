@@ -301,6 +301,15 @@ mod dispatch_tests {
     use thala_testkit::builders::facts_git_for_test;
 
     fn seed_parent(connection: &Connection, id: &str, with_budget: bool) {
+        seed_parent_with(connection, id, with_budget, |_| {});
+    }
+
+    fn seed_parent_with(
+        connection: &Connection,
+        id: &str,
+        with_budget: bool,
+        configure: impl FnOnce(&mut ClaimFacts),
+    ) {
         let mut parent = ClaimFactsBuilder::new(id).build();
         // 同一資料庫以新觀測序號記錄相同 target／skill 內容，避免重複 snapshot id。
         let snapshot_seq: u64 = connection
@@ -374,6 +383,7 @@ mod dispatch_tests {
                 .unwrap(),
             );
         }
+        configure(&mut parent);
         write_claim_facts_fixture(connection, &parent).unwrap();
     }
 
@@ -559,6 +569,277 @@ mod dispatch_tests {
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         assert!(error.to_string().contains("intent digest"));
         assert_eq!(total_changes(&connection), changes);
+    }
+
+    mod answer_tests {
+        use super::super::super::{process_claim, tests::m4_fixture_config};
+        use super::*;
+        use thala_domain::child_claim::ChildAuthorizationSourceKind;
+        use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
+        use thala_domain::digest::Digest;
+        use thala_domain::ids::BuildId;
+        use thala_domain::job::JobIsolation;
+        use thala_domain::measurement::{
+            freeze_digest, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
+            SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
+        };
+        use thala_domain::next_step::Question;
+        use thala_domain::ship_candidate::TargetTip;
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        use thala_domain::trial::TrialEnvelopeRecord;
+        use thala_git::fixture::RepoFixture;
+
+        fn allowance(units: u64) -> ChildClaimAllowanceRecord {
+            ChildClaimAllowanceRecord {
+                allowed_children: [ChildName::from("research")].into_iter().collect(),
+                budget_units_per_child: Units(units),
+                total_budget_units: Units(units),
+                max_children: 1,
+            }
+        }
+
+        fn install_freeze(connection: &Connection, parent: &ClaimFacts, units: u64) -> Digest {
+            let mut freeze = MeasurementFreezeRecord {
+                freeze_digest: Digest([0; 32]),
+                schema_version: 1,
+                source_repo: "owner/repo".into(),
+                rc_build_id: BuildId(Digest([9; 32])),
+                target_repo: parent.claim.repo.to_string(),
+                trial_branch: parent.claim.target_branch.to_string(),
+                inject_branch: "m5-inject".into(),
+                evidence_branch: "m5-evidence".into(),
+                base_commit: "a".repeat(40),
+                issue_registry_digest: Digest([1; 32]),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                counted_kinds: thala_domain::intervention::counted_intervention_kinds(),
+                min_cohort_items: 8,
+                wall_limit_secs: 172_800,
+                wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+                suspension_clock: SuspensionClockKind::ExcludeSuspended,
+                approval_wait_cap_secs: 43_200,
+                deduction_total_cap_secs: 86_400,
+                mean_intervention_max_milli: 1_000,
+                zero_intervention_min_milli: 750,
+                cost_ratio_max_milli: 1_500,
+                statistic: StatDefinitionKind::NearestRank,
+                regression_window_secs: 0,
+                parallel_window_secs: 1_800,
+                parallel_min_active_claims: 3,
+                parallel_gap_tolerance_secs: 300,
+                price_table_digest: Digest([2; 32]),
+                control_group_schema_revision: "m5-control-1".into(),
+                size_rule_revision: "m5-size-1".into(),
+                route_version: RouteVersionKind::Full,
+                tier_set_revision: "tier-1".into(),
+                tier_set_digest: Digest([3; 32]),
+                command_map: Vec::new(),
+                envelope: TrialEnvelopeRecord {
+                    per_harness: Vec::new(),
+                    per_claim_job_max: 24,
+                    warn_basis_points: 8_000,
+                    suspend_basis_points: 10_000,
+                    max_consecutive_429: 6,
+                    cooldown_secs: 300,
+                    throttle_suspend_secs: 7_200,
+                },
+                lane_caps: Default::default(),
+                skip_cap: 1,
+                break_glass_readiness_threshold: 2,
+                rc_subset_fixtures: vec!["F-CHD17".into()],
+                follow_up_issue_authors: ["owner".into()].into_iter().collect(),
+                follow_up_check_max_age_secs: 86_400,
+                break_glass_event_gap_secs: 1_800,
+                child_allowance_cap: Some(allowance(units)),
+                judgment_outbound_revision: "m5-outbound-1".into(),
+            };
+            freeze.freeze_digest = freeze_digest(&freeze);
+            write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+            freeze.freeze_digest
+        }
+
+        fn approve_and_tick(config_units: Option<u64>, frozen_units: Option<u64>) {
+            let connection = open_in_memory().unwrap();
+            let mut fixture = RepoFixture::init(false);
+            let tip = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+            seed_parent_with(&connection, "P1", true, |parent| {
+                parent.authorization.child_claim_allowance = None;
+                parent.authorization.measurement_freeze =
+                    frozen_units.map(|units| install_freeze(&connection, parent, units));
+                parent
+                    .gate_sources
+                    .values_mut()
+                    .for_each(|source| *source = tip.clone());
+                parent.merge_queue.current_tip = tip.clone();
+                parent.snapshots.insert(
+                    SnapshotKind::GitTargetTip,
+                    Snapshot::new(
+                        SnapshotKind::GitTargetTip,
+                        Seq(100),
+                        SnapshotBody::GitTargetTip(TargetTip {
+                            repo: parent.claim.repo.clone(),
+                            branch: parent.claim.target_branch.clone(),
+                            commit: tip,
+                        }),
+                    )
+                    .unwrap(),
+                );
+            });
+            let (before, step) = derive(&connection, "P1");
+            let question = Question::ApproveChildClaim(ChildName::from("research"));
+            assert_eq!(
+                step.actions(),
+                &[NextAction::AskMainAgent(question.clone())]
+            );
+            let mut config = serde_json::to_value(m4_fixture_config(&fixture, &before)).unwrap();
+            // 舊設定不含此欄，Local 預設必須為 None；有值則走正式 serde 載入路徑。
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("child_allowance_cap");
+            if let Some(units) = config_units {
+                config["child_allowance_cap"] = serde_json::to_value(allowance(units)).unwrap();
+            }
+            let config = serde_json::from_value(config).unwrap();
+            assert_eq!(
+                serde_json::to_value(&config)
+                    .unwrap()
+                    .get("child_allowance_cap"),
+                Some(&serde_json::to_value(config_units.map(allowance)).unwrap())
+            );
+            let request_id = write::request_answer(
+                &connection,
+                &AnswerRequest {
+                    claim: before.claim.id.clone(),
+                    question,
+                    answer: AnswerRecord::Approve,
+                    origin: DecisionOrigin::MainAgentCli,
+                },
+            )
+            .unwrap();
+            process_claim(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &before.claim.id,
+                1_000,
+            )
+            .unwrap();
+            let outcome: String = connection
+                .query_row(
+                    "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+                    [&request_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                outcome,
+                "applied",
+                "必須由 Core 套用待答覆列：{:?}",
+                facts::load_derived_view(&connection, &before.claim.id).unwrap()
+            );
+            let (after, next) = derive(&connection, "P1");
+            assert!(
+                after.children.is_empty(),
+                "套用答覆的 tick 尚未建立子 claim"
+            );
+            let expected_units = frozen_units.or(config_units);
+            let authorization = after
+                .latest_authorization
+                .as_ref()
+                .unwrap_or(&after.authorization);
+            assert_eq!(
+                authorization.child_claim_allowance,
+                expected_units.map(allowance)
+            );
+            let changes: Vec<_> = after
+                .decisions
+                .iter()
+                .filter_map(|decision| match decision.kind {
+                    DecisionKind::AuthorizationChanged { version } => Some(version),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                after
+                    .decisions
+                    .iter()
+                    .filter(|decision| matches!(
+                        &decision.kind, DecisionKind::ChildClaimAuthorized { name, .. }
+                        if name.as_ref() == "research"
+                    ))
+                    .count(),
+                1
+            );
+            if let Some(units) = expected_units {
+                assert_eq!(authorization.version, before.authorization.version + 1);
+                assert_eq!(changes, vec![authorization.version]);
+                let origin: String = connection.query_row(
+                    "SELECT origin FROM decisions WHERE claim_id = 'P1' AND kind = 'authorization_changed'",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(origin, "main_agent_cli");
+                assert_eq!(
+                    intent(&next).source,
+                    ChildAuthorizationSourceKind::MainAgentDecision
+                );
+                assert_eq!(intent(&next).budget_units, Units(units));
+                process_claim(
+                    &connection,
+                    &config,
+                    "runtime",
+                    JobIsolation::UidSeparated,
+                    &mut fixture.cli,
+                    &before.claim.id,
+                    1_001,
+                )
+                .unwrap();
+                assert_one_spawn(&connection, "P1", "P1~research");
+                assert_eq!(
+                    facts::load_child_spawns(&connection, &before.claim.id).unwrap()[0].source,
+                    ChildAuthorizationSourceKind::MainAgentDecision
+                );
+            } else {
+                assert_eq!(authorization, &before.authorization);
+                assert!(changes.is_empty());
+                assert!(next.actions().contains(&NextAction::Blocked {
+                    reason: BlockedReason::ChildClaim {
+                        name: ChildName::from("research"),
+                        reason: ChildClaimRefusalReason::AuthorizationNotDerivable,
+                    },
+                }));
+                assert!(!next
+                    .actions()
+                    .iter()
+                    .any(|action| matches!(action, NextAction::CreateChildClaim(_))));
+                assert_eq!(
+                    doctor_entries(&connection, 1_001).unwrap(),
+                    vec![DoctorEntry {
+                        kind: DoctorKind::ChildClaimRefused,
+                        claim: Some(before.claim.id),
+                        job: None,
+                        detail: "research: \"authorization_not_derivable\"".into(),
+                    }]
+                );
+                assert!(after.child_spawns.is_empty());
+            }
+        }
+
+        #[test]
+        fn m5_chd17_approve_without_allowance_supplements_parent_authorization() {
+            approve_and_tick(Some(30), None);
+        }
+
+        #[test]
+        fn m5_chd17_no_config_cap_stays_blocked_and_doctor_reports_refusal() {
+            approve_and_tick(None, None);
+        }
+
+        #[test]
+        fn m5_chd17_frozen_cap_takes_precedence_over_daemon_config() {
+            approve_and_tick(Some(30), Some(20));
+        }
     }
 
     #[cfg(target_os = "linux")]

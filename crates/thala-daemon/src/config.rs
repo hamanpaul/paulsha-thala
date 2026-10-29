@@ -196,6 +196,9 @@ pub struct DaemonConfig {
     pub capability_tiers: Option<CapabilityTierSetRecord>,
     #[serde(default)]
     pub reviewer_tier_rule: ReviewerTierRuleKind,
+    // §11.2：無量測凍結時，approve 子 claim 補 allowance 的上限；Local 預設不補。
+    #[serde(default)]
+    pub child_allowance_cap: Option<thala_domain::child_claim::ChildClaimAllowanceRecord>,
 }
 
 /// §10.1 第 3 點：tier 表的結構驗證。revision 與每列 evidence_revision 去空白後非空、

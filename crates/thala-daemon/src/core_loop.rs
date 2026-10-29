@@ -872,8 +872,13 @@ fn process_claim(
     for (request_id, _) in
         thala_store::facts::load_pending_answer_requests(connection, claim).map_err(store_error)?
     {
-        thala_store::write::apply_answer_request(connection, &request_id, &effective_step)
-            .map_err(store_error)?;
+        thala_store::write::apply_answer_request_with_child_allowance_cap(
+            connection,
+            &request_id,
+            &effective_step,
+            config.child_allowance_cap.as_ref(),
+        )
+        .map_err(store_error)?;
     }
     Ok(())
 }

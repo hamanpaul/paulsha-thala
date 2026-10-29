@@ -7051,33 +7051,80 @@ fn m5_wp4_throttle_success_breaks_consecutive_429() {
     }
     assert_eq!(
         throttle_line(&site, "anthropic"),
-        "provider=anthropic condition=open consecutive_429=1 cooling_secs_total=0"
+        "provider=anthropic condition=open consecutive_429=1 cooling_until_unix=0 cooling_secs_total=0"
     );
 }
 
+fn throttle_cooling_total(line: &str) -> u64 {
+    line.split("cooling_secs_total=")
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// review7 #2：status 與 Core（`harvest/throttle.rs::derive_throttle_state`，派工過濾與暫停共用）
+/// 同一推導。冷卻到期不歸零連續數；達門檻後每次 429 續開冷卻窗；成功只中斷序列、不提前結束已開的冷卻。
 #[test]
-fn m5_wp4_throttle_expired_cooling_resets_streak_and_keeps_total() {
+fn m5_wp4_throttle_status_matches_core_derivation_after_expired_cooling() {
     let now = unix_now();
-    let (site, conn, _) = throttle_site(now - 2_000);
+    // 審查情境以 base 為 t=0：t=0～5 共 6 次 429、t=400 再 1 次、now=401。
+    let base = now - 401;
+    let (site, conn, claim) = throttle_site(base - 1_000);
     for i in 0..6 {
         throttle_event(
             &conn,
             thala_domain::trial::ProviderKind::Anthropic,
-            now - 1_000 + i,
+            base + i,
         );
     }
+    // 冷卻窗 [5, 305) 已到期，Core 不再過濾；連續數仍為 6、累計 300。
     assert_eq!(
         throttle_line(&site, "anthropic"),
-        "provider=anthropic condition=open consecutive_429=0 cooling_secs_total=300"
+        format!(
+            "provider=anthropic condition=open consecutive_429=6 cooling_until_unix={} cooling_secs_total=300",
+            base + 305
+        )
     );
     throttle_event(
         &conn,
         thala_domain::trial::ProviderKind::Anthropic,
-        now - 10,
+        base + 400,
     );
-    assert_eq!(
-        throttle_line(&site, "anthropic"),
-        "provider=anthropic condition=open consecutive_429=1 cooling_secs_total=300"
+    // 第 7 次 429 續開 [400, 700)：Core 得 consecutive=7、cooling=301、cooling_until=700，派工過濾到 700。
+    let line = throttle_line(&site, "anthropic");
+    assert!(
+        line.starts_with(&format!(
+            "provider=anthropic condition=cooling consecutive_429=7 cooling_until_unix={} cooling_secs_total=",
+            base + 700
+        )),
+        "{line}"
+    );
+    // 測試執行期間時鐘可能前進數秒，累計只會隨 now 增加。
+    assert!(
+        (301..=330).contains(&throttle_cooling_total(&line)),
+        "{line}"
+    );
+    // 成功中斷序列，但 Core 仍以 cooling_until 過濾派工，status 不得提前回到 open。
+    throttle_success(
+        &conn,
+        &claim,
+        "success-after-cooling",
+        ("claude", "claude-haiku-5-5", None),
+        base + 401,
+        "applied",
+    );
+    let line = throttle_line(&site, "anthropic");
+    assert!(
+        line.starts_with(&format!(
+            "provider=anthropic condition=cooling consecutive_429=0 cooling_until_unix={} cooling_secs_total=",
+            base + 700
+        )),
+        "{line}"
+    );
+    assert!(
+        (301..=330).contains(&throttle_cooling_total(&line)),
+        "{line}"
     );
 }
 
@@ -7104,7 +7151,7 @@ fn m5_wp4_throttle_ignores_events_outside_active_freeze() {
     );
     assert_eq!(
         throttle_line(&site, "anthropic"),
-        "provider=anthropic condition=open consecutive_429=1 cooling_secs_total=0"
+        "provider=anthropic condition=open consecutive_429=1 cooling_until_unix=0 cooling_secs_total=0"
     );
 }
 
@@ -7156,8 +7203,10 @@ fn m5_wp4_throttle_only_applied_success_resets_its_provider() {
     }
 }
 
+/// review7 #2：成功與否沿用 Core 的 `provider_successes`（`provider_of` 解析 pi profile）；
+/// forge 回應不是 job 結果，Core 不以它中斷 Github 序列，status 亦同。
 #[test]
-fn m5_wp4_throttle_success_uses_bound_pi_profile_and_forge_response() {
+fn m5_wp4_throttle_success_follows_core_for_pi_profile_and_forge_response() {
     let now = unix_now();
     let (mut site, conn, claim) = throttle_site(now - 1_000);
     site.config
@@ -7195,12 +7244,19 @@ fn m5_wp4_throttle_success_uses_bound_pi_profile_and_forge_response() {
         [now - 55],
     )
     .unwrap();
-    for provider in ["google_vertex", "github"] {
-        assert_eq!(
-            throttle_line(&site, provider),
-            format!("provider={provider} condition=open consecutive_429=3 cooling_secs_total=0")
-        );
-    }
+    assert_eq!(
+        throttle_line(&site, "google_vertex"),
+        "provider=google_vertex condition=open consecutive_429=3 cooling_until_unix=0 cooling_secs_total=0"
+    );
+    let line = throttle_line(&site, "github");
+    assert!(
+        line.starts_with(&format!(
+            "provider=github condition=cooling consecutive_429=6 cooling_until_unix={} cooling_secs_total=",
+            now - 30 + 300
+        )),
+        "{line}"
+    );
+    assert!((30..90).contains(&throttle_cooling_total(&line)), "{line}");
 }
 
 /// rv6 #1（編排者 10-29 裁決 (a)）：同一時間至多一筆未結束暫停。owner 手動或帳號耗盡暫停已開時，

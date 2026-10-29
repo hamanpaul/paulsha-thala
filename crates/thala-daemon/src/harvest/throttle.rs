@@ -21,7 +21,7 @@ const THROTTLE_ORIGIN: &str = "core-provider-throttle";
 /// retry-after 的 deadline 上限（24 小時）；超過者夾為此值。
 const RETRY_AFTER_CAP_SECS: u64 = 86_400;
 
-fn derive_throttle_state(
+pub(crate) fn derive_throttle_state(
     events_for_provider: &[ProviderThrottleRecord],
     successes_after: &[u64],
     now: u64,
@@ -158,7 +158,7 @@ fn provider_throttle_deadlines_in(
     Ok(deadlines)
 }
 
-fn provider_successes(
+pub(crate) fn provider_successes(
     connection: &Connection,
     config: &DaemonConfig,
     installed: u64,

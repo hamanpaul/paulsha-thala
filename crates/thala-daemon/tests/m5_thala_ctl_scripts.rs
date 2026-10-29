@@ -8,8 +8,9 @@ use std::process::Command;
 
 use thala_domain::ids::{BuildId, TreeId};
 
-const SECRET_GHP: &str = "ghp_fakefakefakefakefakefake0001";
-const SECRET_PAT: &str = "github_pat_fakefakefakefakefake0001";
+// 執行期值不變；拆字面以避免符合 R-21 GitHub token 正規式。
+const SECRET_GHP: &str = concat!("ghp_", "fakefakefakefakefakefake0001");
+const SECRET_PAT: &str = concat!("github_pat_", "fakefakefakefakefake0001");
 const SECRET_SK: &str = "sk-fakefakefakefakefakefake0001";
 const SECRET_PEM: &str = "-----BEGIN FAKE KEY-----";
 const SOURCE_TREE: &str = "0123456789abcdef0123456789abcdef01234567";

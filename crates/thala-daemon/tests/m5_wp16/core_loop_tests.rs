@@ -281,3 +281,283 @@ fn m5_wp16_child_healthy_or_waiting_approval_has_no_refusal() {
     });
     assert!(doctor_entries(&connection, 3_001).unwrap().is_empty());
 }
+
+mod dispatch_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use thala_domain::authorization::IndependenceRequirement;
+    use thala_domain::child_claim::{ChildClaimIntent, ChildClaimRefusalReason};
+    use thala_domain::ids::StageId;
+    use thala_domain::next_step::{
+        derive_next_step, BlockedReason, Derivation, NextAction, NextStep,
+    };
+    use thala_domain::persona::Persona;
+    use thala_domain::plan::{Stage, StageInput, StageOutput};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_domain::snapshot::Snapshot;
+    use thala_domain::spec::VerificationKind;
+    use thala_domain::workflow::BindingSource;
+    use thala_store::connection::open_path;
+    use thala_testkit::builders::facts_git_for_test;
+
+    fn seed_parent(connection: &Connection, id: &str, with_budget: bool) {
+        let mut parent = ClaimFactsBuilder::new(id).build();
+        // 同一資料庫以新觀測序號記錄相同 target／skill 內容，避免重複 snapshot id。
+        let snapshot_seq: u64 = connection
+            .query_row(
+                "SELECT coalesce(max(observed_seq), 0) FROM snapshots",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for snapshot in parent.snapshots.values_mut() {
+            if snapshot_seq >= snapshot.observed_seq.0 {
+                *snapshot =
+                    Snapshot::new(snapshot.kind, Seq(snapshot_seq + 1), snapshot.body.clone())
+                        .unwrap();
+            }
+        }
+        parent.spec.acceptance_criteria.truncate(1);
+        parent.spec.acceptance_criteria[0].verification = VerificationKind::Review {
+            independence: IndependenceRequirement::DifferentAgentModel,
+        };
+        let research: Workflow = serde_json::from_str(include_str!(
+            "../../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+        ))
+        .unwrap();
+        write::insert_workflow(connection, &research).unwrap();
+        let mut template = serde_json::to_value(&parent.spec).unwrap();
+        template["id"] = "{parent_claim}~{child_name}".into();
+        let mut workflow: Workflow = serde_json::from_str(include_str!(
+            "../../../thala-domain/tests/fixtures/workflow/classify_children.json"
+        ))
+        .unwrap();
+        workflow.children = vec![ChildClaimDeclaration {
+            name: ChildName::from("research"),
+            workflow: research.identity(),
+            spec_template: serde_json::to_string(&template).unwrap(),
+        }];
+        workflow.bindings.truncate(1);
+        workflow.bindings[0].from = BindingSource::Child(ChildName::from("research"));
+        parent.workflow = workflow;
+        parent.claim.workflow = parent.workflow.identity();
+        let plan = parent.plan.as_mut().unwrap();
+        plan.workflow = parent.workflow.identity();
+        plan.stages.push(Stage {
+            id: StageId::from("classifier"),
+            persona: Persona::Planner,
+            inputs: vec![StageInput::Spec],
+            outputs: vec![StageOutput::Plan],
+            required_skill_digests: Default::default(),
+            required_skill_names: Default::default(),
+        });
+        plan.acceptance_mapping = [(
+            AcceptanceCriterionId::from("AC-1"),
+            AcceptanceProducer::ChildClaim(ChildName::from("research")),
+        )]
+        .into_iter()
+        .collect();
+        parent.authorization.child_claim_allowance = Some(ChildClaimAllowanceRecord {
+            allowed_children: [ChildName::from("research")].into_iter().collect(),
+            budget_units_per_child: Units(30),
+            total_budget_units: Units(90),
+            max_children: 4,
+        });
+        if with_budget {
+            parent.budgets.push(
+                Budget::new(
+                    BudgetId::from(format!("{id}-budget")),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(parent.claim.id.clone()),
+                    Units(100),
+                )
+                .unwrap(),
+            );
+        }
+        write_claim_facts_fixture(connection, &parent).unwrap();
+    }
+
+    fn derive(connection: &Connection, id: &str) -> (ClaimFacts, NextStep) {
+        let facts = facts::load_claim_facts(connection, &ClaimId::from(id)).unwrap();
+        let Derivation::Continue(step) =
+            derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
+        else {
+            panic!("父 claim 應保持未結案");
+        };
+        (facts, step)
+    }
+
+    fn intent(step: &NextStep) -> &ChildClaimIntent {
+        let [NextAction::CreateChildClaim(intent)] = step.actions() else {
+            panic!("應只建立一個子 claim：{:?}", step.actions());
+        };
+        intent
+    }
+
+    fn assert_one_spawn(connection: &Connection, parent: &str, child: &str) {
+        let ids: Vec<String> = connection
+            .prepare("SELECT claim_id FROM claims WHERE parent_claim_id = ?1 AND child_name = 'research'")
+            .unwrap()
+            .query_map([parent], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, vec![child]);
+        for (sql, key) in [
+            (
+                "SELECT count(*) FROM budget_holds WHERE reservation_id = ?1",
+                format!("hold:{child}"),
+            ),
+            (
+                "SELECT count(*) FROM child_claim_spawns WHERE parent_claim_id = ?1 AND child_name = 'research'",
+                parent.to_owned(),
+            ),
+            (
+                "SELECT count(*) FROM decisions WHERE claim_id = ?1 AND kind = 'child_claim_authorized'",
+                parent.to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                connection.query_row(sql, [key], |row| row.get::<_, u64>(0)).unwrap(),
+                1,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_chd18_cross_parent_names_concurrent_ticks_and_missing_budget() {
+        // (c) 分派若仍是空掛點，或 id 不含父名稱，便不會有這兩組獨立列。
+        let dir = tempfile::tempdir().unwrap();
+        let connection = open_path(&dir.path().join("state.sqlite3")).unwrap();
+        for (parent, child) in [("P1", "P1~research"), ("P2", "P2~research")] {
+            seed_parent(&connection, parent, true);
+            let (facts, step) = derive(&connection, parent);
+            let intent = intent(&step);
+            assert_eq!(intent.child, ClaimId::from(child));
+            super::super::m5_child_claim_dispatch(&connection, &facts, intent).unwrap();
+            assert_one_spawn(&connection, parent, child);
+        }
+    }
+
+    #[test]
+    fn m5_chd18_concurrent_ticks_spawn_once_and_both_succeed() {
+        // (d) 將冪等成功轉成錯誤，第二個呼叫便會失敗；初始資料必須尚未有子 claim。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let first = open_path(&path).unwrap();
+        seed_parent(&first, "P1", true);
+        let second = open_path(&path).unwrap();
+        let (first_facts, first_step) = derive(&first, "P1");
+        let (second_facts, second_step) = derive(&second, "P1");
+        assert_eq!(intent(&first_step), intent(&second_step));
+        let barrier = Arc::new(Barrier::new(2));
+        let workers = [
+            (first, first_facts, first_step),
+            (second, second_facts, second_step),
+        ]
+        .into_iter()
+        .map(|(connection, facts, step)| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::super::m5_child_claim_dispatch(&connection, &facts, intent(&step))
+            })
+        })
+        .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let connection = open_path(&path).unwrap();
+        assert_one_spawn(&connection, "P1", "P1~research");
+    }
+
+    #[test]
+    fn m5_chd18_missing_budget_blocks_before_dispatch() {
+        // (e) allowance 不能代替父 claim-scope budget；不得產生可分派的 intent。
+        let dir = tempfile::tempdir().unwrap();
+        let connection = open_path(&dir.path().join("state.sqlite3")).unwrap();
+        seed_parent(&connection, "P1", false);
+        let (_, step) = derive(&connection, "P1");
+        assert!(step.actions().contains(&NextAction::Blocked {
+            reason: BlockedReason::ChildClaim {
+                name: ChildName::from("research"),
+                reason: ChildClaimRefusalReason::BudgetInsufficient {
+                    requested: Units(30),
+                    remaining: Units(0),
+                },
+            },
+        }));
+        assert!(!step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, NextAction::CreateChildClaim(_))));
+        let children: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM claims WHERE parent_claim_id = 'P1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(children, 0);
+    }
+
+    #[test]
+    fn m5_chd18_parent_authorization_changed_is_retried_next_tick() {
+        let connection = open_in_memory().unwrap();
+        seed_parent(&connection, "P1", true);
+        let (facts, step) = derive(&connection, "P1");
+        let mut authorization = facts.authorization.clone();
+        authorization.version += 1;
+        write::insert_authorization(&connection, &facts.claim.id, &authorization).unwrap();
+        let changes = total_changes(&connection);
+        super::super::m5_child_claim_dispatch(&connection, &facts, intent(&step)).unwrap();
+        assert_eq!(
+            total_changes(&connection),
+            changes,
+            "舊授權 intent 不得寫入"
+        );
+        let (facts, step) = derive(&connection, "P1");
+        assert_eq!(intent(&step).parent_authorization_version, 2);
+        super::super::m5_child_claim_dispatch(&connection, &facts, intent(&step)).unwrap();
+        assert_one_spawn(&connection, "P1", "P1~research");
+    }
+
+    #[test]
+    fn m5_chd18_spawn_conflict_is_refused_without_writes_or_io_error() {
+        let connection = open_in_memory().unwrap();
+        seed_parent(&connection, "P1", true);
+        let (facts, step) = derive(&connection, "P1");
+        // 模擬同名子 claim 已由其他寫入者建立，store 必須回 SpawnConflict。
+        let mut child = facts.claim.clone();
+        child.id = ClaimId::from("P1~research");
+        child.parent = Some(facts.claim.id.clone());
+        child.workflow = facts.workflow.children[0].workflow.clone();
+        write::insert_claim(&connection, &child).unwrap();
+        let changes = total_changes(&connection);
+        super::super::m5_child_claim_dispatch(&connection, &facts, intent(&step)).unwrap();
+        assert_eq!(
+            total_changes(&connection),
+            changes,
+            "拒絕不得寫 doctor 或 spawn"
+        );
+        assert!(facts::load_child_spawns(&connection, &facts.claim.id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn m5_chd18_store_error_propagates_as_io_error() {
+        let connection = open_in_memory().unwrap();
+        seed_parent(&connection, "P1", true);
+        let (facts, step) = derive(&connection, "P1");
+        let mut intent = intent(&step).clone();
+        intent.budget_units = Units(31); // digest 不再與內容相符，store 回 InvalidData。
+        let changes = total_changes(&connection);
+        let error =
+            super::super::m5_child_claim_dispatch(&connection, &facts, &intent).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.to_string().contains("intent digest"));
+        assert_eq!(total_changes(&connection), changes);
+    }
+}

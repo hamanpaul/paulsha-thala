@@ -960,11 +960,11 @@ fn m5_approval_wait_record(
 
 /// §13.4「CreateChildClaim 分派」：與 GitOperation 同層的 match arm（WP7 預留空函式，WP16 實作）。
 fn m5_child_claim_dispatch(
-    _connection: &Connection,
+    connection: &Connection,
     _facts: &ClaimFacts,
-    _intent: &thala_domain::child_claim::ChildClaimIntent,
+    intent: &thala_domain::child_claim::ChildClaimIntent,
 ) -> io::Result<()> {
-    Ok(())
+    m5_child_claims::dispatch(connection, intent, unix_now())
 }
 
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
@@ -9731,10 +9731,11 @@ mod m5_wp7_tests;
 
 pub mod m5_child_claims {
     use std::collections::BTreeSet;
+    use std::io;
 
     use thala_domain::budget::HOLD_RESERVATION_PREFIX;
     use thala_domain::child_claim::{
-        child_claim_id, child_spawn_evaluation, ChildClaimRefusalReason,
+        child_claim_id, child_spawn_evaluation, ChildClaimIntent, ChildClaimRefusalReason,
     };
     use thala_domain::closure::Closure;
     use thala_domain::decision::DecisionKind;
@@ -9743,6 +9744,23 @@ pub mod m5_child_claims {
     use thala_domain::plan::AcceptanceProducer;
     use thala_domain::projection::{DoctorEntry, DoctorKind};
     use thala_store::connection::{Connection, StoreError};
+
+    /// 建立與冪等重送皆交由 store 交易；授權競態留待下一 tick 重推。
+    pub fn dispatch(
+        connection: &Connection,
+        intent: &ChildClaimIntent,
+        now_unix: u64,
+    ) -> io::Result<()> {
+        match thala_store::write::spawn_child_claim(connection, intent, now_unix)
+            .map_err(super::store_error)?
+        {
+            Ok(_) | Err(ChildClaimRefusalReason::ParentAuthorizationChanged { .. }) => Ok(()),
+            Err(reason) => {
+                eprintln!("Core child claim spawn refused: {reason:?}");
+                Ok(())
+            }
+        }
+    }
 
     /// 每輪由 store 事實重建告警；不寫入 Core 狀態或 doctor 檔案。
     pub fn doctor_entries(

@@ -255,6 +255,18 @@ impl Fixture {
         chmod(Path::new(&config.paths.state_dir), 0o700);
         fs::create_dir_all(&config.paths.isolation_root).unwrap();
         chmod(Path::new(&config.paths.isolation_root), 0o700);
+        // store 拒絕 root 建立不存在的 state DB（維護鎖規則）：root 驗收先把 state 目錄交給
+        // Core，並以 Core UID 子程序初始化 store；root 之後只開既有 DB，再做 setuid／chown。
+        if let Some((core_uid, core_gid)) = config.core_uid {
+            unix::set_owner(Path::new(&config.paths.state_dir), core_uid, core_gid).unwrap();
+            let database = PathBuf::from(&config.paths.state_db);
+            unix::run_as_uid(core_uid, core_gid, move || {
+                thala_store::connection::open_path(&database)
+                    .map(drop)
+                    .map_err(std::io::Error::other)
+            })
+            .unwrap();
+        }
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
         let mut result = Self {
@@ -716,6 +728,14 @@ fn m5_iso3_uid_reuse_after_lease_release_no_residue() {
         "tree_exited",
     )
     .unwrap();
+    // C8：terminal 收取需先有 job 結果；以最小結果列代表 harvest 已收取（同 cred_grant 單元）。
+    f.connection
+        .execute(
+            "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance)
+             VALUES(?1,1,1000,'{}','completed','applied')",
+            [f.jobs[0].job.as_ref()],
+        )
+        .unwrap();
     f.connection
         .execute(
             "UPDATE jobs SET state='terminal',terminal_collected=1 WHERE job_id=?1",

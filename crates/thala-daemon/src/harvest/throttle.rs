@@ -290,12 +290,9 @@ pub(crate) fn suspend_after_throttle(
         // 非試跑期仍記 429 事件，但不判定試跑暫停，也不記錯誤。
         return Ok(());
     };
-    if thala_store::facts::load_suspension_spans(connection, &freeze.freeze_digest)?
-        .iter()
-        .any(|(_, cause, _, ended)| {
-            *cause == SuspensionCauseKind::ProviderThrottle && ended.is_none()
-        })
-    {
+    // rv6 #1 裁決 (a)：同一時間至多一筆未結束暫停。任何 cause 已開都視為已暫停，不另開；
+    // 原暫停結束後若仍在限流，下一 tick 再開 provider_throttle。
+    if has_open_suspension(connection, &freeze)? {
         return Ok(());
     }
     let events: Vec<_> = thala_store::facts::load_provider_throttle_events(connection)?
@@ -346,19 +343,33 @@ pub(crate) fn suspend_after_throttle(
         serde_json::to_string(&provider)?.trim_matches('"'),
         freeze.envelope.throttle_suspend_secs,
     );
-    match thala_store::write::start_suspension(
+    // 「沒有未結束暫停」由 store 在同一交易內判定，避免與手動或包絡暫停同時通過檢查。
+    match thala_store::write::start_suspension_if_none(
         connection,
         SuspensionCauseKind::ProviderThrottle,
         &reason,
         now,
     ) {
         Ok(_) => Ok(()),
-        // 凍結可能在讀取與寫入之間被作廢；同樣視為非試跑期。
-        Err(_) if thala_store::facts::load_active_measurement_freeze(connection)?.is_none() => {
-            Ok(())
-        }
-        Err(error) => Err(error),
+        Err(error) => match thala_store::facts::load_active_measurement_freeze(connection)? {
+            // 凍結可能在讀取與寫入之間被作廢；同樣視為非試跑期。
+            None => Ok(()),
+            // 其他程序在讀取與寫入之間已開暫停（任何 cause）：已暫停，不另開。
+            Some((freeze, _)) if has_open_suspension(connection, &freeze)? => Ok(()),
+            Some(_) => Err(error),
+        },
     }
+}
+
+fn has_open_suspension(
+    connection: &Connection,
+    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
+) -> Result<bool, StoreError> {
+    Ok(
+        thala_store::facts::load_suspension_spans(connection, &freeze.freeze_digest)?
+            .iter()
+            .any(|(_, _, _, ended)| ended.is_none()),
+    )
 }
 
 /// 在 harvest 交易提交前記錄 provider 限流事件（F-THR1）。
@@ -1855,65 +1866,82 @@ pub(super) mod tests {
     #[test]
     #[cfg(unix)]
     fn m5_thr4_cooldown_accumulation_triggers_suspend() {
-        let temp = tempfile::tempdir().unwrap();
-        let (connection, config, launch) = throttle_fixture(temp.path());
-        let freeze = throttle_freeze();
-        thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
-        let markers = BTreeSet::from([FailureMarker::RateLimited]);
-        // Another suspension cause must not prevent provider_throttle being recorded.
-        thala_store::write::start_suspension(
-            &connection,
-            thala_domain::trial::SuspensionCauseKind::ExternalExhaustion,
-            "external quota",
-            1_000,
-        )
-        .unwrap();
-        // Triggers are 300 seconds apart: the first starts at 1006, and the
-        // 25th starts at 8206, after exactly 7200 seconds of cooling have elapsed.
-        for n in 1..=156 {
-            let mut launch = launch.clone();
-            launch.job.job = JobId::from(format!("job-429-{n}"));
-            record_throttle_before_harvest(
-                &connection,
-                &config,
-                &launch,
-                &JobOutcome::Failed(FailureClass::RateLimited),
-                &markers,
-                None,
-                1_001 + (n - 1) / 6 * 300 + (n - 1) % 6,
-            )
-            .unwrap();
-            let spans =
-                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
-                    .unwrap();
-            let throttle_spans: Vec<_> = spans
-                .iter()
-                .filter(|(_, cause, _, _)| {
-                    *cause == thala_domain::trial::SuspensionCauseKind::ProviderThrottle
-                })
-                .collect();
-            if n < 150 {
-                assert!(throttle_spans.is_empty());
-            } else {
-                assert_eq!(
-                    throttle_spans.len(),
-                    1,
-                    "threshold must suspend exactly once"
-                );
-                assert_eq!(throttle_spans[0].2, 8_206);
-                assert_eq!(throttle_spans[0].3, None);
+        // rv6 #1 裁決 (a)：同一時間至多一筆未結束暫停。其他 cause 已開時視為已暫停，
+        // 不另開 provider_throttle；沒有其他暫停時才在門檻處開恰好一筆。
+        for other in [
+            None,
+            Some(SuspensionCauseKind::ExternalExhaustion),
+            Some(SuspensionCauseKind::Manual),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (connection, config, launch) = throttle_fixture(temp.path());
+            let freeze = throttle_freeze();
+            thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+            let markers = BTreeSet::from([FailureMarker::RateLimited]);
+            if let Some(cause) = other {
+                thala_store::write::start_suspension_if_none(
+                    &connection,
+                    cause,
+                    "other cause",
+                    1_000,
+                )
+                .unwrap();
             }
+            // Triggers are 300 seconds apart: the first starts at 1006, and the
+            // 25th starts at 8206, after exactly 7200 seconds of cooling have elapsed.
+            for n in 1..=156 {
+                let mut launch = launch.clone();
+                launch.job.job = JobId::from(format!("job-429-{n}"));
+                record_throttle_before_harvest(
+                    &connection,
+                    &config,
+                    &launch,
+                    &JobOutcome::Failed(FailureClass::RateLimited),
+                    &markers,
+                    None,
+                    1_001 + (n - 1) / 6 * 300 + (n - 1) % 6,
+                )
+                .unwrap();
+                let spans =
+                    thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                        .unwrap();
+                let throttle_spans: Vec<_> = spans
+                    .iter()
+                    .filter(|(_, cause, _, _)| *cause == SuspensionCauseKind::ProviderThrottle)
+                    .collect();
+                if let Some(cause) = other {
+                    assert!(
+                        throttle_spans.is_empty(),
+                        "{cause:?} already suspends the trial: {spans:?}"
+                    );
+                    assert_eq!(spans.len(), 1, "{cause:?}: {spans:?}");
+                    assert_eq!(spans[0].1, cause);
+                    assert_eq!(spans[0].3, None);
+                } else if n < 150 {
+                    assert!(throttle_spans.is_empty());
+                } else {
+                    assert_eq!(
+                        throttle_spans.len(),
+                        1,
+                        "threshold must suspend exactly once"
+                    );
+                    assert_eq!(throttle_spans[0].2, 8_206);
+                    assert_eq!(throttle_spans[0].3, None);
+                }
+            }
+            if other.is_none() {
+                let reason: String = connection
+                    .query_row(
+                        "SELECT start_reason FROM suspension_spans WHERE cause = 'provider_throttle'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(reason.contains("google_vertex"));
+                assert!(reason.contains("7200s"));
+            }
+            assert!(!temp.path().join("core.log").exists());
         }
-        let reason: String = connection
-            .query_row(
-                "SELECT start_reason FROM suspension_spans WHERE cause = 'provider_throttle'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(reason.contains("google_vertex"));
-        assert!(reason.contains("7200s"));
-        assert!(!temp.path().join("core.log").exists());
     }
 
     #[test]

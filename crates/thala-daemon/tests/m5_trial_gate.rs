@@ -7170,6 +7170,120 @@ fn m5_wp4_throttle_success_uses_bound_pi_profile_and_forge_response() {
     }
 }
 
+/// rv6 #1（編排者 10-29 裁決 (a)）：同一時間至多一筆未結束暫停。owner 手動或帳號耗盡暫停已開時，
+/// Vertex 429 冷卻累計達門檻不得再開 provider_throttle span（否則 resume 永遠 REFUSED）；
+/// resume 結束原暫停後若仍在限流，下一個 Core tick 才開新的 provider_throttle span。
+#[cfg(unix)]
+#[test]
+fn m5_env3_open_suspension_absorbs_provider_throttle_until_resume() {
+    for cause in ["manual", "external_exhaustion"] {
+        let mut site = Site::new(true);
+        site.config.core_uid = None;
+        site.config.tick_interval_ms = 20;
+        site.config
+            .api_profiles
+            .push(thala_domain::agent::ApiProfileRecord {
+                profile: "vertex".into(),
+                endpoint: thala_domain::agent::ApiEndpointKind::GoogleVertex,
+                base_url: "https://vertex.invalid".into(),
+                models: vec!["gemini-4-argon".into()],
+                key_file: "pi/vertex-key".into(),
+                unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+                reserve_units_per_job: Units(1),
+                budget_version: 1,
+                provider_env: BTreeMap::new(),
+            });
+        // Core 啟動時依此建立 API budget；剩餘足夠，resume 不會把 Vertex 判為帳號耗盡。
+        site.config
+            .api_budget_limits
+            .insert("vertex".into(), Units(1_000));
+        let now = unix_now();
+        let freeze = pi_only_freeze(&site);
+        let conn = site_connection(&site);
+        thala_store::write::install_measurement_freeze(&conn, &freeze, now - 8_000).unwrap();
+        if cause == "manual" {
+            let out = run_envelope(
+                &site,
+                &["envelope", "suspend", "--reason", "owner 手動暫停"],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{cause}: {}",
+                envelope_stderr(&out)
+            );
+        } else {
+            thala_store::write::start_suspension_if_none(
+                &conn,
+                SuspensionCauseKind::ExternalExhaustion,
+                "帳號層級額度耗盡（試跑自身未達上限），自動暫停",
+                now,
+            )
+            .unwrap();
+        }
+        // Vertex 每 60 秒一次 429：第 6 次起每次各開 300 秒冷卻且首尾相接，累計 7261 秒 ≥ 7200；
+        // 最後一次在 now-1，冷卻延續到 now+299，涵蓋兩次 Core tick 與其間的 resume。
+        for k in 0..=126 {
+            throttle_event(
+                &conn,
+                thala_domain::trial::ProviderKind::GoogleVertex,
+                now - 7_561 + k * 60,
+            );
+        }
+        let core_tick = |instance: &str| {
+            let mut core =
+                common::core_loop::spawn_core(&site.runtime, &site.config, instance).unwrap();
+            core.wait_for_first_tick()
+                .unwrap_or_else(|error| panic!("{cause}: {error}\n{}", core.stderr_diagnostics()));
+            core.request_stop().unwrap();
+            let status = core.wait().unwrap();
+            let stderr = core.stderr_diagnostics();
+            assert!(status.success(), "{cause}: {status}\n{stderr}");
+            assert!(!stderr.contains("Core tick failed"), "{cause}: {stderr}");
+        };
+
+        core_tick("rv6-1-throttle");
+        let spans = suspension_rows(&conn);
+        assert_eq!(
+            spans.len(),
+            1,
+            "{cause}: 已有未結束暫停時不得再開 provider_throttle：{spans:?}"
+        );
+        assert_eq!(spans[0].1, cause, "{spans:?}");
+        assert!(spans[0].3.is_none(), "{cause}: {spans:?}");
+
+        let resumed = run_envelope_report(
+            &site,
+            &["envelope", "resume", "--note", "額度已恢復，限流另計"],
+            &[],
+        );
+        assert_eq!(
+            resumed.status.code(),
+            Some(0),
+            "{cause}: resume 必須成功：{}",
+            envelope_stderr(&resumed)
+        );
+        let spans = suspension_rows(&conn);
+        assert_eq!(spans.len(), 1, "{cause}: {spans:?}");
+        assert!(spans[0].3.is_some(), "{cause}: 原暫停必須結束：{spans:?}");
+
+        core_tick("rv6-1-next-tick");
+        let spans = suspension_rows(&conn);
+        assert_eq!(
+            spans.len(),
+            2,
+            "{cause}: 仍在限流，下一 tick 必須開新 span：{spans:?}"
+        );
+        assert!(
+            spans.iter().any(|row| row.1 == cause && row.3.is_some()),
+            "{cause}: {spans:?}"
+        );
+        let open: Vec<_> = spans.iter().filter(|row| row.3.is_none()).collect();
+        assert_eq!(open.len(), 1, "{cause}: {spans:?}");
+        assert_eq!(open[0].1, "provider_throttle", "{cause}: {spans:?}");
+    }
+}
+
 // 再審 #7：Claude 週額度以 T0 校準的每模型千 token／basis point 換算；未校準不得開跑。
 fn claude_weekly_freeze(
     mut freeze: MeasurementFreezeRecord,

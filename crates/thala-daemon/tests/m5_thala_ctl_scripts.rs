@@ -241,6 +241,18 @@ fn run_m5(dir: &Path, args: &[&str]) -> Run {
 #[test]
 fn m5_pre4_host_script_output_has_no_credential_stub() {
     let dir = tempfile::tempdir().unwrap();
+    let exit_dir = dir.path().join("docs/m5-exit");
+    fs::create_dir_all(&exit_dir).unwrap();
+    fs::write(
+        exit_dir.join("freeze.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "source_repo": "fixture-org/fixture-repo",
+            "trial_branch": "m5-trial",
+            "inject_branch": "m5-inject",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let run = run_m5(dir.path(), &["m5", "preflight"]);
     assert_clean("stdout", &run.stdout);
     assert_clean("stderr", &run.stderr);

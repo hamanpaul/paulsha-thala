@@ -1,5 +1,6 @@
 //! M5 試跑報表與定稿的 CLI（規格 §4.14、§7）。
 
+mod appendix;
 mod assemble;
 mod audit;
 mod bypass;
@@ -221,6 +222,8 @@ pub(crate) fn run(
     )?;
     interventions::populate(&transaction, &freeze, &mut report)?;
     x3::populate(&transaction, &freeze, &mut report)?;
+    let side_metrics =
+        appendix::populate(&transaction, &freeze, installed_unix, now, out, &mut report);
     signoffs::populate(
         &transaction,
         &freeze,
@@ -255,7 +258,10 @@ pub(crate) fn run(
         if !report.finalizable {
             return Err(finalize::refused(&report.blockers));
         }
-        let text = render::render_markdown(&report, &x7, &freeze, &retracted_lines);
+        let text = appendix::append(
+            render::render_markdown(&report, &x7, &freeze, &retracted_lines),
+            &side_metrics,
+        );
         let files = output::write_evidence(out, &report, &follow_up_checks, &text)
             .map_err(|lines| finalize::refused(&lines))?;
         return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
@@ -264,11 +270,9 @@ pub(crate) fn run(
         // Serialize the struct directly to retain CohortReportView's declared field order.
         serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
     } else {
-        Ok(render::render_markdown(
-            &report,
-            &x7,
-            &freeze,
-            &retracted_lines,
+        Ok(appendix::append(
+            render::render_markdown(&report, &x7, &freeze, &retracted_lines),
+            &side_metrics,
         ))
     }
 }

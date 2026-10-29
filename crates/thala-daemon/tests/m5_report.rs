@@ -2188,6 +2188,238 @@ fn x3_restart_lost_job_count_from_c8_events() {
     assert_eq!(report.target_identity_mismatches, 0);
 }
 
+/// 文字報表「量測附帶明細」小節的各列（到下一個標題為止）。
+fn side_metric_rows(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("### 量測附帶明細"))
+        .skip(1)
+        .take_while(|line| !line.starts_with('#'))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// F-RPT10（§7.3 第 5 點）：附錄逐列列出各 provider 的限流次數與 retry_after 累計（含 github）、暫停秒數（依原因）、
+/// 錯誤換訂閱、憑證失效與主機 load；只量測、不判定。`--cohort` 沒有 watch.jsonl 來源，load 寫無資料、不當 0。
+#[test]
+fn m5_rpt10_throttle_suspension_and_side_metrics_in_appendix() {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::{JobId, ReservationId, StageId};
+    use thala_domain::job::{
+        CredentialGrantId, CredentialGrantStateKind, FailureClass, InputManifest, Job, JobOutcome,
+        JobRef, JobResult, JobResultBinding, JobState, Shell,
+    };
+    use thala_domain::resource::{AvailabilityDecision, FallbackSkipRecord, FallbackTrace};
+    use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_domain::trial::{ProviderKind, ProviderThrottleRecord, SuspensionCauseKind};
+
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let record = fixture.submission("rpt10", "12", &workflow);
+    fixture.submit(&record, &workflow);
+
+    // 來源可讀但沒有事件 → 各列為 0；load 沒有來源 → 無資料（反例：漏列或把無資料當 0）。
+    let empty = side_metric_rows(&fixture.output("text", true));
+    for expected in [
+        "- provider 限流：0 次",
+        "- 暫停總秒數：0（0 段，進行中 0 段）",
+        "- 錯誤換訂閱（job_selection_traces 中依 quota 判定的 skip）：0 次",
+        "- 憑證失效：attempt 內憑證更新 0 次；登入失效 0 次",
+        "- 主機 load 取樣：無資料（--cohort 不讀 watch.jsonl）",
+    ] {
+        assert!(
+            empty.iter().any(|row| row == expected),
+            "{expected}: {empty:?}"
+        );
+    }
+
+    let throttle = |provider, observed_unix, retry_after_secs| {
+        write::record_provider_throttle(
+            &fixture.store,
+            &ProviderThrottleRecord {
+                id: String::new(),
+                provider,
+                observed_unix,
+                retry_after_secs,
+                job: None,
+            },
+        )
+        .unwrap();
+    };
+    throttle(ProviderKind::Anthropic, now() - 100, Some(30));
+    throttle(ProviderKind::Github, now() - 90, None);
+    // 反例：凍結安裝（unix 500）之前的限流不屬於 cohort 期間。
+    throttle(ProviderKind::Anthropic, 100, Some(45));
+    let span = write::start_suspension(
+        &fixture.store,
+        SuspensionCauseKind::ProviderThrottle,
+        "限流冷卻累計",
+        1_000,
+    )
+    .unwrap();
+    write::end_suspension(&fixture.store, &span, "冷卻結束", None, 1_600).unwrap();
+
+    let skills = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "rpt10".into(),
+            description: "side metrics fixture".into(),
+            digest: Digest::of("skill:rpt10"),
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+        source: None,
+    };
+    write::insert_snapshot(
+        &fixture.store,
+        &Snapshot::new(
+            SnapshotKind::SkillList,
+            Seq(1),
+            SnapshotBody::SkillList(skills.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let model = AgentModel {
+        harness: "claude".into(),
+        model: "haiku".into(),
+    };
+    let job = |attempt| Job {
+        r#ref: JobRef {
+            job: JobId::from("rpt10-builder"),
+            attempt,
+        },
+        claim: record.claim.clone(),
+        stage: StageId::from("build"),
+        persona: thala_domain::persona::Persona::Builder,
+        agent_model: model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: Digest([6; 32]),
+        input: InputManifest {
+            skill_list_digest: skills.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from(format!("rpt10-{attempt}")),
+        generation: attempt - 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let skip = |subscription: &str, decision| FallbackSkipRecord {
+        agent_model: model.clone(),
+        subscription: subscription.into(),
+        decision,
+        effective_weekly_remaining_pct: Some(5),
+        reset_unix: None,
+    };
+    for (attempt, failure, refreshed) in [
+        (1, FailureClass::Auth, true),
+        // 反例：非 auth 失敗與未更新的授予不算憑證失效。
+        (2, FailureClass::RateLimited, false),
+    ] {
+        let job = job(attempt);
+        write::insert_job(&fixture.store, &job).unwrap();
+        let grant = CredentialGrantId(format!("rpt10-grant-{attempt}"));
+        write::create_credential_grant(
+            &fixture.store,
+            &grant,
+            &job.r#ref,
+            HarnessKind::Claude,
+            &[".claude/fixture.json".to_owned()],
+        )
+        .unwrap();
+        write::transition_credential_grant(
+            &fixture.store,
+            &grant,
+            CredentialGrantStateKind::Revoked,
+            Some(refreshed),
+        )
+        .unwrap();
+        let result_seq: u64 = fixture
+            .store
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        write::accept_job_result(
+            &fixture.store,
+            &job,
+            &JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: Digest([7; 32]),
+                    runtime_instance_id: "rpt10-runtime".into(),
+                    resolved_agent_model: model.clone(),
+                    actual_build: None,
+                },
+                outcome: JobOutcome::Failed(failure),
+                used_skills: Vec::new(),
+                result_seq: Seq(result_seq),
+                terminal_exit: None,
+            },
+        )
+        .unwrap();
+    }
+    // 依 quota 判定的 skip 計 2；waiting 與 doctor 不可用不是換訂閱（反例）。
+    write::record_job_selection_trace(
+        &fixture.store,
+        &job(1).r#ref,
+        &FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: vec![
+                skip("weekly-low", AvailabilityDecision::SkipToNext),
+                skip("five-hour", AvailabilityDecision::TemporarilyUnavailable),
+                skip("logged-out", AvailabilityDecision::UnavailableDoctor),
+                skip(
+                    "rate-limited",
+                    AvailabilityDecision::WaitingOnly {
+                        retry_after_secs: Some(30),
+                    },
+                ),
+            ],
+            selected: None,
+            entered_api: false,
+            api_budget_remaining: None,
+            api_estimate: None,
+            refusal: None,
+            tier: None,
+        },
+    )
+    .unwrap();
+
+    let report = fixture.report();
+    assert_eq!(report.throttle_events, 2, "cohort 期間的兩筆（含 github）");
+    assert_eq!(report.suspended_secs_total, 600);
+    let rows = side_metric_rows(&fixture.output("text", true));
+    for expected in [
+        "- provider 限流：2 次",
+        "  - anthropic：1 次，retry_after 累計 30 秒，未附 retry_after 0 次",
+        "  - github：1 次，retry_after 累計 0 秒，未附 retry_after 1 次",
+        "- 暫停總秒數：600（1 段，進行中 0 段）",
+        "  - provider_throttle：600 秒",
+        "- 錯誤換訂閱（job_selection_traces 中依 quota 判定的 skip）：2 次",
+        "- 憑證失效：attempt 內憑證更新 1 次；登入失效 1 次",
+        "- 主機 load 取樣：無資料（--cohort 不讀 watch.jsonl）",
+    ] {
+        assert!(
+            rows.iter().any(|row| row == expected),
+            "{expected}: {rows:?}"
+        );
+    }
+    assert_eq!(rows.len(), 8, "{rows:?}");
+}
+
 #[cfg(test)]
 mod x7_report_fixture_tests {
     use super::*;

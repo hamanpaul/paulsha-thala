@@ -1,6 +1,7 @@
 # M5 試跑 target 推進骨架（規格 §4.14：thala-ctl advance-target --repo R --branch B --commit C [--introduce-break]）。
-# WP0 只定義函式；實作（CAS 與只接受 inject_branch）由 WP17（m5-fault-gate）交付。
-# 凍結檢查先固定失敗，實作依 fail-closed 原則在主流程中拒絕；CAS 本體可單獨 source 呼叫。
+# 實作（CAS 與只接受 inject_branch）由 WP17（m5-fault-gate）交付。
+# 主流程先讀容器內 active 凍結，--branch 不等於凍結的 inject_branch 即拒絕（fail-closed）；
+# CAS 本體可單獨 source 呼叫。
 if ! declare -F thala_ctl_usage >/dev/null 2>&1; then
   thala_ctl_usage() {
     printf 'FAILED %s\n' "$*" >&2
@@ -18,8 +19,52 @@ thala_ctl_advance_target_help() {
   return 0
 }
 
+# 經 docker exec 讀容器內 `thala trial freeze status`（空白或換行分隔的 key=value），成功時
+# stdout 印出凍結的 inject_branch。命令失敗、無 active 凍結、欄位缺漏或重複不一致、
+# inject_branch 等於 trial_branch 一律回 1（fail-closed）。
 thala_ctl_advance_target_inject_branch() {
-  return 1
+  local container="${THALA_CONTAINER:-thala-runtime}"
+  local output line word value
+  local inject="" trial="" active="" conflict=0
+  local -a words=()
+
+  if ! output="$(docker exec --user thala-core "$container" sh -c '
+    if [ -f /etc/thala/daemon.json ]; then
+      THALA_CONFIG=/etc/thala/daemon.json
+    else
+      THALA_CONFIG=/opt/thala/daemon.default.json
+    fi
+    export THALA_CONFIG
+    exec thala trial freeze status
+  ' 2>/dev/null)"; then
+    return 1
+  fi
+
+  while IFS= read -r line; do
+    read -r -a words <<<"${line//$'\r'/}"
+    for word in "${words[@]}"; do
+      value="${word#*=}"
+      case "$word" in
+        inject_branch=*)
+          [[ -z "$inject" || "$inject" == "$value" ]] || conflict=1
+          inject="$value"
+          ;;
+        trial_branch=*)
+          [[ -z "$trial" || "$trial" == "$value" ]] || conflict=1
+          trial="$value"
+          ;;
+        active=*)
+          [[ -z "$active" || "$active" == "$value" ]] || conflict=1
+          active="$value"
+          ;;
+      esac
+    done
+  done <<<"$output"
+
+  (( conflict == 0 )) || return 1
+  [[ -z "$active" || "$active" == 1 || "$active" == true ]] || return 1
+  [[ -n "$inject" && -n "$trial" && "$inject" != "$trial" ]] || return 1
+  printf '%s\n' "$inject"
 }
 
 thala_ctl_advance_target_validate_branch() {
@@ -170,8 +215,13 @@ thala_ctl_advance_target() {
   if ! thala_ctl_advance_target_parse_args "$@"; then
     return 2
   fi
-  if ! thala_ctl_advance_target_inject_branch; then
-    printf 'REFUSED advance-target 受凍結 inject_branch 制約\n'
+  local inject_branch=""
+  if ! inject_branch="$(thala_ctl_advance_target_inject_branch)"; then
+    printf 'REFUSED advance-target 無 active 凍結或無法讀取凍結的 inject_branch\n'
+    return 3
+  fi
+  if [[ "${THALA_CTL_ADVANCE_TARGET_BRANCH}" != "$inject_branch" ]]; then
+    printf 'REFUSED advance-target branch=%s 不是凍結的 inject_branch=%s\n' "${THALA_CTL_ADVANCE_TARGET_BRANCH}" "$inject_branch"
     return 3
   fi
 

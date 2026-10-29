@@ -183,6 +183,12 @@ while (($# > 0)); do
   shift || true
 done
 case "$cmd" in
+  *"trial freeze status"*)
+    if [[ -n "${FAKE_DOCKER_FREEZE_STATUS:-}" ]]; then
+      printf '%s\n' "$FAKE_DOCKER_FREEZE_STATUS"
+    fi
+    exit "${FAKE_DOCKER_FREEZE_RC:-0}"
+    ;;
   *"cat-file -e"*)
     if [[ "${FAKE_DOCKER_CAT_FILE_RC:-0}" == "1" ]]; then
       printf '%s\n' "fatal: Not a valid object name ${FAKE_DOCKER_BAD_COMMIT:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}" >&2
@@ -369,7 +375,102 @@ fn advance_target_main_fails_closed_without_frozen_inject_branch() {
     assert!(stdout.starts_with("REFUSED"), "stdout={stdout}");
     let log = fs::read_to_string(&docker_log).unwrap_or_default();
     assert!(
-        log.is_empty(),
-        "docker should not run when inject_branch is frozen: {log}"
+        !log.contains("cat-file") && !log.contains("update-ref"),
+        "CAS must not run without a frozen inject_branch: {log}"
     );
+}
+
+const FROZEN_STATUS: &str = "inject_branch=m5-inject trial_branch=m5-trial";
+
+fn run_advance_target_main(branch: &str, extra_env: &[(&str, &str)]) -> (i32, String, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let docker_log = dir.path().join("docker.log");
+    let (code, stdout, stderr) = run_advance_target_script(
+        "main",
+        &[
+            "--repo",
+            "repo",
+            "--branch",
+            branch,
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+        FAKE_DOCKER_ADVANCE_TARGET,
+        &docker_log,
+        extra_env,
+    );
+    let log = fs::read_to_string(&docker_log).unwrap_or_default();
+    (code, stdout, format!("stderr={stderr} log={log}"))
+}
+
+#[test]
+fn advance_target_refuses_trial_and_main_branch_host() {
+    for branch in ["m5-trial", "main"] {
+        let (code, stdout, detail) =
+            run_advance_target_main(branch, &[("FAKE_DOCKER_FREEZE_STATUS", FROZEN_STATUS)]);
+        assert_eq!(code, 3, "branch={branch} stdout={stdout} {detail}");
+        assert!(
+            stdout.starts_with("REFUSED"),
+            "branch={branch} stdout={stdout}"
+        );
+        assert!(
+            detail.contains("trial freeze status"),
+            "branch={branch} {detail}"
+        );
+        assert!(
+            !detail.contains("cat-file") && !detail.contains("update-ref"),
+            "branch={branch} CAS must not run: {detail}"
+        );
+    }
+
+    for status in [
+        FROZEN_STATUS,
+        "OK freeze\ntrial_branch=m5-trial\ninject_branch=m5-inject",
+    ] {
+        let (code, stdout, detail) =
+            run_advance_target_main("m5-inject", &[("FAKE_DOCKER_FREEZE_STATUS", status)]);
+        assert_eq!(code, 0, "status={status:?} stdout={stdout} {detail}");
+        assert!(
+            stdout.starts_with("OK advance-target branch=m5-inject"),
+            "status={status:?} stdout={stdout}"
+        );
+        assert!(
+            detail.contains("update-ref refs/heads/m5-inject"),
+            "status={status:?} {detail}"
+        );
+    }
+
+    // 無 active 凍結、讀取失敗或凍結內容不可信 → REFUSED，不進 CAS。
+    for env in [
+        &[][..],
+        &[
+            ("FAKE_DOCKER_FREEZE_STATUS", "REFUSED 無 active 凍結"),
+            ("FAKE_DOCKER_FREEZE_RC", "3"),
+        ][..],
+        &[
+            ("FAKE_DOCKER_FREEZE_STATUS", FROZEN_STATUS),
+            ("FAKE_DOCKER_FREEZE_RC", "1"),
+        ][..],
+        &[("FAKE_DOCKER_FREEZE_STATUS", "trial_branch=m5-trial")][..],
+        &[(
+            "FAKE_DOCKER_FREEZE_STATUS",
+            "inject_branch=m5-inject trial_branch=m5-inject",
+        )][..],
+        &[(
+            "FAKE_DOCKER_FREEZE_STATUS",
+            "inject_branch=m5-inject trial_branch=m5-trial inject_branch=m5-other",
+        )][..],
+        &[(
+            "FAKE_DOCKER_FREEZE_STATUS",
+            "active=0 inject_branch=m5-inject trial_branch=m5-trial",
+        )][..],
+    ] {
+        let (code, stdout, detail) = run_advance_target_main("m5-inject", env);
+        assert_eq!(code, 3, "env={env:?} stdout={stdout} {detail}");
+        assert!(stdout.starts_with("REFUSED"), "env={env:?} stdout={stdout}");
+        assert!(
+            !detail.contains("cat-file") && !detail.contains("update-ref"),
+            "env={env:?} CAS must not run: {detail}"
+        );
+    }
 }

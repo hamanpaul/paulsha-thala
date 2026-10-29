@@ -62,7 +62,7 @@ pub fn record_exit_from_collection(
     .map_err(|error| io::Error::other(error.to_string()))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 pub(crate) fn record_test_process_tree_exit(
     connection: &rusqlite::Connection,
     job: &JobRef,

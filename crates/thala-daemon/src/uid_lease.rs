@@ -2384,7 +2384,8 @@ mod tests {
                     ],
                 )
                 .unwrap();
-            thala_store::write::record_process_tree_exit(
+            // 結構測試限定 store 的程序樹退出 writer 只經 rediscover.rs 入口呼叫。
+            crate::rediscover::record_test_process_tree_exit(
                 &connection,
                 &job,
                 "runtime",

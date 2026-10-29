@@ -1607,6 +1607,42 @@ const M5_CASES: &[(&str, &str, bool, &str)] = &[
         false,
         "M5: quality 紀錄 append-only",
     ),
+    (
+        "isolation_incidents_immutable",
+        "isolation_incidents",
+        true,
+        "M5: 隔離事故紀錄 append-only",
+    ),
+    (
+        "isolation_incidents_no_delete",
+        "isolation_incidents",
+        false,
+        "M5: 隔離事故紀錄 append-only",
+    ),
+    (
+        "isolation_incident_resolutions_immutable",
+        "isolation_incident_resolutions",
+        true,
+        "M5: 隔離事故紀錄 append-only",
+    ),
+    (
+        "isolation_incident_resolutions_no_delete",
+        "isolation_incident_resolutions",
+        false,
+        "M5: 隔離事故紀錄 append-only",
+    ),
+    (
+        "isolation_incident_cleanups_immutable",
+        "isolation_incident_cleanups",
+        true,
+        "M5: 隔離事故紀錄 append-only",
+    ),
+    (
+        "isolation_incident_cleanups_no_delete",
+        "isolation_incident_cleanups",
+        false,
+        "M5: 隔離事故紀錄 append-only",
+    ),
 ];
 
 /// 對 M5 表插入一列「通用填值」列：關閉 CHECK／FK 只為了能建出一列來測 UPDATE／DELETE 守護；
@@ -1787,7 +1823,7 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .collect();
     let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     assert_eq!(covered, expected);
-    assert_eq!(M5_CASES.len(), 68);
+    assert_eq!(M5_CASES.len(), 74);
 }
 
 #[test]

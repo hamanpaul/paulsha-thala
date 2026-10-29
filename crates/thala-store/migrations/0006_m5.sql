@@ -842,15 +842,15 @@ CREATE TABLE isolation_incident_cleanups (
   cleaned_seq INTEGER NOT NULL,
   detail TEXT NOT NULL
 );
-CREATE TRIGGER isolation_incidents_no_update BEFORE UPDATE ON isolation_incidents
+CREATE TRIGGER isolation_incidents_immutable BEFORE UPDATE ON isolation_incidents
   BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
 CREATE TRIGGER isolation_incidents_no_delete BEFORE DELETE ON isolation_incidents
   BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
-CREATE TRIGGER isolation_incident_resolutions_no_update BEFORE UPDATE ON isolation_incident_resolutions
+CREATE TRIGGER isolation_incident_resolutions_immutable BEFORE UPDATE ON isolation_incident_resolutions
   BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
 CREATE TRIGGER isolation_incident_resolutions_no_delete BEFORE DELETE ON isolation_incident_resolutions
   BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
-CREATE TRIGGER isolation_incident_cleanups_no_update BEFORE UPDATE ON isolation_incident_cleanups
+CREATE TRIGGER isolation_incident_cleanups_immutable BEFORE UPDATE ON isolation_incident_cleanups
   BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
 CREATE TRIGGER isolation_incident_cleanups_no_delete BEFORE DELETE ON isolation_incident_cleanups
   BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;

@@ -1138,7 +1138,7 @@ fn witness_intervention_with_key(conn: &Connection, key: String) -> Intervention
 #[test]
 fn m5_mut8_attest_helper_covers_every_writable_open_path() {
     let expected = thala_store::immutability::MUTATION_ATTEST_TABLES.len() as i64 * 3;
-    assert_eq!(expected, 84);
+    assert_eq!(expected, 93);
     let temp_triggers = |conn: &Connection| {
         count(
             conn,

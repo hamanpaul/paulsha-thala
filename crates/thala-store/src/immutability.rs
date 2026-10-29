@@ -167,11 +167,11 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "child_claim_spawns_no_delete",
     "review_quality_immutable",
     "review_quality_no_delete",
-    "isolation_incidents_no_update",
+    "isolation_incidents_immutable",
     "isolation_incidents_no_delete",
-    "isolation_incident_resolutions_no_update",
+    "isolation_incident_resolutions_immutable",
     "isolation_incident_resolutions_no_delete",
-    "isolation_incident_cleanups_no_update",
+    "isolation_incident_cleanups_immutable",
     "isolation_incident_cleanups_no_delete",
 ];
 

@@ -560,4 +560,333 @@ mod dispatch_tests {
         assert!(error.to_string().contains("intent digest"));
         assert_eq!(total_changes(&connection), changes);
     }
+
+    #[cfg(target_os = "linux")]
+    mod crash_tests {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::os::unix::process::ExitStatusExt;
+        use thala_domain::digest::Digest;
+        use thala_domain::ids::BuildId;
+        use thala_domain::measurement::{
+            freeze_digest, LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
+            SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
+        };
+        use thala_domain::next_step::WaitingCondition;
+        use thala_domain::trial::TrialEnvelopeRecord;
+
+        fn seed_spawn_parent(connection: &Connection) {
+            seed_parent(connection, "P1", true);
+            let (parent, _) = derive(connection, "P1");
+            let mut freeze = MeasurementFreezeRecord {
+                freeze_digest: Digest([0; 32]),
+                schema_version: 1,
+                source_repo: "owner/repo".into(),
+                rc_build_id: BuildId(Digest([9; 32])),
+                target_repo: parent.claim.repo.to_string(),
+                trial_branch: parent.claim.target_branch.to_string(),
+                inject_branch: "m5-inject".into(),
+                evidence_branch: "m5-evidence".into(),
+                base_commit: "a".repeat(40),
+                issue_registry_digest: Digest([1; 32]),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                counted_kinds: thala_domain::intervention::counted_intervention_kinds(),
+                min_cohort_items: 8,
+                wall_limit_secs: 172_800,
+                wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+                suspension_clock: SuspensionClockKind::ExcludeSuspended,
+                approval_wait_cap_secs: 43_200,
+                deduction_total_cap_secs: 86_400,
+                mean_intervention_max_milli: 1_000,
+                zero_intervention_min_milli: 750,
+                cost_ratio_max_milli: 1_500,
+                statistic: StatDefinitionKind::NearestRank,
+                regression_window_secs: 604_800,
+                parallel_window_secs: 1_800,
+                parallel_min_active_claims: 3,
+                parallel_gap_tolerance_secs: 300,
+                price_table_digest: Digest([2; 32]),
+                control_group_schema_revision: "m5-control-1".into(),
+                size_rule_revision: "m5-size-1".into(),
+                route_version: RouteVersionKind::Full,
+                tier_set_revision: "tier-1".into(),
+                tier_set_digest: Digest([3; 32]),
+                command_map: Vec::new(),
+                envelope: TrialEnvelopeRecord {
+                    per_harness: Vec::new(),
+                    per_claim_job_max: 24,
+                    warn_basis_points: 8_000,
+                    suspend_basis_points: 10_000,
+                    max_consecutive_429: 6,
+                    cooldown_secs: 300,
+                    throttle_suspend_secs: 7_200,
+                },
+                lane_caps: [(LaneKind::Coverage, 6)].into_iter().collect(),
+                skip_cap: 1,
+                break_glass_readiness_threshold: 2,
+                rc_subset_fixtures: vec!["F-CHD8".into()],
+                follow_up_issue_authors: ["owner".into()].into_iter().collect(),
+                follow_up_check_max_age_secs: 86_400,
+                break_glass_event_gap_secs: 1_800,
+                child_allowance_cap: parent.authorization.child_claim_allowance.clone(),
+                judgment_outbound_revision: "m5-outbound-1".into(),
+            };
+            freeze.freeze_digest = freeze_digest(&freeze);
+            write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+            let lane = write::open_measurement_lane(
+                connection,
+                LaneKind::Coverage,
+                "F-CHD8 spawn recovery",
+                None,
+                "fixture-owner-signoff",
+                600,
+            )
+            .unwrap();
+            // fixture writer 尚未寫 claim_clock；在提交完成前接 lane，保留所有 SQL 守衛。
+            connection
+                .execute(
+                    "INSERT INTO claim_lanes(claim_id, lane_id) VALUES ('P1', ?1)",
+                    [&lane.lane_id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO claim_clock(claim_id, submitted_unix) VALUES ('P1', 1000)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 除了子 claim、hold、spawn、decision，也比對 clocks、通知、witness、稽核與序號。
+        fn database_rows(
+            connection: &Connection,
+        ) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+            let tables = connection
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            tables
+                .into_iter()
+                .map(|table| {
+                    let mut query = connection
+                        .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                        .unwrap();
+                    let columns = query.column_count();
+                    let rows = query
+                        .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    (table, rows)
+                })
+                .collect()
+        }
+
+        fn assert_spawn_rows(connection: &Connection, expected: u64) {
+            for sql in [
+                "SELECT count(*) FROM claims WHERE parent_claim_id = 'P1'",
+                "SELECT count(*) FROM specs WHERE spec_id = 'P1~research'",
+                "SELECT count(*) FROM authorization WHERE claim_id = 'P1~research'",
+                "SELECT count(*) FROM budgets WHERE claim_id = 'P1~research'",
+                "SELECT count(*) FROM budget_holds WHERE reservation_id = 'hold:P1~research'",
+                "SELECT count(*) FROM claim_lanes WHERE claim_id = 'P1~research'",
+                "SELECT count(*) FROM child_claim_spawns WHERE parent_claim_id = 'P1'",
+                "SELECT count(*) FROM claim_clock WHERE claim_id = 'P1~research'",
+                "SELECT count(*) FROM decisions WHERE claim_id = 'P1' AND kind = 'child_claim_authorized'",
+                "SELECT count(*) FROM decision_clock dc JOIN decisions d USING(decision_id)
+                   WHERE d.claim_id = 'P1' AND d.kind = 'child_claim_authorized'",
+            ] {
+                assert_eq!(
+                    connection.query_row(sql, [], |row| row.get::<_, u64>(0)).unwrap(),
+                    expected,
+                    "{sql}"
+                );
+            }
+        }
+
+        fn assert_waiting_for_child(connection: &Connection) {
+            let (_, step) = derive(connection, "P1");
+            assert_eq!(
+                step.actions(),
+                &[NextAction::Waiting(WaitingCondition::ChildClaims(vec![
+                    ClaimId::from("P1~research",)
+                ]))]
+            );
+        }
+
+        fn assert_replays(connection: &Connection, parent: &ClaimFacts, intent: &ChildClaimIntent) {
+            assert_one_spawn(connection, "P1", "P1~research");
+            assert_spawn_rows(connection, 1);
+            let before = database_rows(connection);
+            let record = facts::load_child_spawns(connection, &intent.parent)
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                write::spawn_child_claim(connection, intent, 2_001).unwrap(),
+                Ok(record)
+            );
+            super::super::super::m5_child_claim_dispatch(connection, parent, intent).unwrap();
+            let mut conflicting = intent.clone();
+            conflicting.budget_units = Units(31);
+            let mut value = serde_json::to_value(&conflicting).unwrap();
+            value.as_object_mut().unwrap().remove("intent_digest");
+            conflicting.intent_digest = Digest::of(&value);
+            assert_eq!(
+                write::spawn_child_claim(connection, &conflicting, 2_002).unwrap(),
+                Err(ChildClaimRefusalReason::SpawnConflict)
+            );
+            super::super::super::m5_child_claim_dispatch(connection, parent, &conflicting).unwrap();
+            assert_eq!(database_rows(connection), before, "重送或內容衝突不得寫入");
+            assert_spawn_rows(connection, 1);
+            assert_waiting_for_child(connection);
+        }
+
+        #[test]
+        fn m5_chd8_core_kill_during_spawn_never_duplicates() {
+            // 分派空轉、吞掉 SQL 錯誤、半套提交或重送另建列，任一退化都應紅。
+            for (table, condition) in [
+                ("decisions", ""),
+                ("decision_clock", ""),
+                ("specs", ""),
+                ("claims", ""),
+                ("authorization", ""),
+                ("budgets", ""),
+                ("budget_holds", ""),
+                ("claim_lanes", ""),
+                ("child_claim_spawns", ""),
+                ("claim_clock", ""),
+                ("notifications", "WHEN NEW.claim_id = 'P1~research'"),
+                ("notifications", "WHEN NEW.claim_id = 'P1'"),
+            ] {
+                let point = format!("{table} {condition}");
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("state.sqlite3");
+                let connection = open_path(&path).unwrap();
+                seed_spawn_parent(&connection);
+                let (parent, step) = derive(&connection, "P1");
+                let original = intent(&step);
+                assert_spawn_rows(&connection, 0);
+                let before = database_rows(&connection);
+                connection
+                    .execute_batch(&format!(
+                        "CREATE TEMP TRIGGER wp16_inject BEFORE INSERT ON main.{table} {condition}
+                           BEGIN SELECT RAISE(ABORT, 'wp16 inject'); END;"
+                    ))
+                    .unwrap();
+                let error =
+                    super::super::super::m5_child_claim_dispatch(&connection, &parent, original)
+                        .unwrap_err();
+                assert!(
+                    error.to_string().contains("wp16 inject"),
+                    "{point}: {error}"
+                );
+                assert!(connection.is_autocommit(), "{point}: 交易必須已回滾");
+                assert_spawn_rows(&connection, 0);
+                assert_eq!(
+                    database_rows(&connection),
+                    before,
+                    "{point}: 不得殘留任何列"
+                );
+                connection
+                    .execute_batch("DROP TRIGGER temp.wp16_inject;")
+                    .unwrap();
+                drop(connection);
+                let connection = open_path(&path).unwrap();
+                assert_eq!(
+                    database_rows(&connection),
+                    before,
+                    "{point}: 重啟後仍無殘留"
+                );
+                let (parent, step) = derive(&connection, "P1");
+                assert_eq!(intent(&step), original, "{point}: 重推必須是同一 intent");
+                super::super::super::m5_child_claim_dispatch(&connection, &parent, intent(&step))
+                    .unwrap();
+                drop(connection);
+                let connection = open_path(&path).unwrap();
+                assert_replays(&connection, &parent, original);
+            }
+
+            // commit 後、Core 收到回報前消失：不保留結果，僅由重新載入的 facts 推導。
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.sqlite3");
+            let connection = open_path(&path).unwrap();
+            seed_spawn_parent(&connection);
+            let (parent, step) = derive(&connection, "P1");
+            let original = intent(&step);
+            write::spawn_child_claim(&connection, original, 2_000)
+                .unwrap()
+                .unwrap();
+            drop(connection);
+            let connection = open_path(&path).unwrap();
+            assert_waiting_for_child(&connection);
+            assert_replays(&connection, &parent, original);
+        }
+
+        #[test]
+        fn m5_chd8_process_abort_before_and_after_dispatch() {
+            for point in ["before", "after"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("state.sqlite3");
+                let connection = open_path(&path).unwrap();
+                seed_spawn_parent(&connection);
+                let (parent, step) = derive(&connection, "P1");
+                let original = intent(&step);
+                let before = database_rows(&connection);
+                drop(connection);
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "core_loop::m5_wp16_tests::dispatch_tests::crash_tests::m5_chd8_crash_subprocess_helper",
+                        "--nocapture",
+                    ])
+                    .env_clear()
+                    .env("THALA_TEST_WP16_SPAWN_DB", &path)
+                    .env("THALA_TEST_WP16_SPAWN_CRASH", point)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.signal(),
+                    Some(libc::SIGABRT),
+                    "{point}: 子行程必須命中 abort；{output:?}"
+                );
+                let connection = open_path(&path).unwrap();
+                if point == "before" {
+                    assert_eq!(database_rows(&connection), before);
+                    assert_spawn_rows(&connection, 0);
+                    let (parent, step) = derive(&connection, "P1");
+                    assert_eq!(intent(&step), original);
+                    super::super::super::m5_child_claim_dispatch(
+                        &connection,
+                        &parent,
+                        intent(&step),
+                    )
+                    .unwrap();
+                } else {
+                    assert_waiting_for_child(&connection);
+                }
+                assert_replays(&connection, &parent, original);
+            }
+        }
+
+        #[test]
+        fn m5_chd8_crash_subprocess_helper() {
+            let Some(path) = std::env::var_os("THALA_TEST_WP16_SPAWN_DB") else {
+                return;
+            };
+            let point = std::env::var("THALA_TEST_WP16_SPAWN_CRASH").unwrap();
+            assert!(matches!(point.as_str(), "before" | "after"));
+            let connection = open_path(std::path::Path::new(&path)).unwrap();
+            let (parent, step) = derive(&connection, "P1");
+            if point == "before" {
+                std::process::abort();
+            }
+            super::super::super::m5_child_claim_dispatch(&connection, &parent, intent(&step))
+                .unwrap();
+            std::process::abort();
+        }
+    }
 }

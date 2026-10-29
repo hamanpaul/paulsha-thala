@@ -1,7 +1,12 @@
-//! F-GC4：GC 讀回的子命令內前置檢查（§11.5）。
+//! §11.5：GC 讀回的子命令內前置檢查與保留中 candidate ref 的遞迴讀回。
 
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::Path;
+use std::process::Output;
+use std::time::Duration;
 
+use serde_json::json;
 use thala_domain::measurement::ExitGateVerdict;
 
 use crate::cli::CliError;
@@ -17,18 +22,51 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
 
     run_with_checks(
         is_root,
+        || runtime_facts(config),
+        || super::exit_gate::exit_gate_view(config).map(|(_, verdict)| verdict),
         || {
             let connection =
                 thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
                     .map_err(|_| CliError::Store)?;
-            let runtime =
-                crate::release::runtime_facts(&connection, config).map_err(|_| CliError::Io)?;
-            Ok((runtime.drain_gate_active, runtime.active_jobs))
+            let git =
+                thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| CliError::IoAt {
+                    stage: "打開 Git 倉庫",
+                    detail: error.to_string(),
+                })?;
+            gc_readback_with_git(
+                &connection,
+                || {
+                    run_with_checks(
+                        is_root,
+                        || runtime_facts(config),
+                        || super::exit_gate::exit_gate_view(config).map(|(_, verdict)| verdict),
+                        || Ok(String::new()),
+                    )
+                    .map(|_| ())
+                },
+                |args| {
+                    git.run_with_timeout_env(
+                        args,
+                        Duration::from_secs(config.gate_timeout_secs),
+                        &[],
+                        false,
+                    )
+                    .map_err(|error| CliError::IoAt {
+                        stage: "執行 GC 讀回 Git 命令",
+                        detail: error.to_string(),
+                    })
+                },
+                &mut io::stdout().lock(),
+            )
         },
-        || super::exit_gate::exit_gate_view(config).map(|(_, verdict)| verdict),
-        // WP17-5 接上受管 repo 的 GC／讀回；此處不執行 git 命令。
-        || Err(CliError::Input(super::NOT_IMPLEMENTED)),
     )
+}
+
+fn runtime_facts(config: &DaemonConfig) -> Result<(bool, u32), CliError> {
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let runtime = crate::release::runtime_facts(&connection, config).map_err(|_| CliError::Io)?;
+    Ok((runtime.drain_gate_active, runtime.active_jobs))
 }
 
 fn gc_readback_precheck(
@@ -74,11 +112,563 @@ fn run_with_checks(
     git_readback()
 }
 
+fn gc_readback_with_git(
+    connection: &rusqlite::Connection,
+    precheck: impl FnOnce() -> Result<(), CliError>,
+    mut git: impl FnMut(&[&str]) -> Result<Output, CliError>,
+    output: &mut impl Write,
+) -> Result<String, CliError> {
+    let mut scenarios = BTreeMap::from([
+        ("reject", Vec::new()),
+        ("squash_merge", Vec::new()),
+        ("child_closed", Vec::new()),
+    ]);
+    let mut trees = Vec::new();
+    for (reference, kinds) in readback_refs(connection)? {
+        let resolved = git(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{tree}}"),
+        ])?;
+        let tree = if resolved.status.success() {
+            Some(
+                String::from_utf8(resolved.stdout)
+                    .map_err(|_| CliError::Io)?
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let row = json!({"ref": reference, "tree": tree});
+        for kind in kinds {
+            scenarios
+                .get_mut(kind)
+                .expect("known readback scenario")
+                .push(row.clone());
+        }
+        trees.push((row, tree));
+    }
+
+    // 清單與 tree 已固定，再查一次 drain／active jobs／exit-gate，通過才可 prune。
+    precheck()?;
+    let gc = git(&["gc", "--prune=now"])?;
+    if !gc.status.success() {
+        return Err(CliError::IoAt {
+            stage: "執行 git gc",
+            detail: String::from_utf8_lossy(&gc.stderr).trim().to_owned(),
+        });
+    }
+    let mut missing = Vec::new();
+    for (row, tree) in trees {
+        let readable = match tree {
+            Some(tree) => tree_readable(&tree, &mut git)?,
+            None => false,
+        };
+        if !readable {
+            missing.push(row);
+        }
+    }
+    let report = serde_json::to_string(&json!({"scenarios": scenarios, "missing": missing}))
+        .map_err(|_| CliError::Store)?;
+    if missing.is_empty() {
+        Ok(report)
+    } else {
+        // 與 doctor --exit-gate 一樣，拒絕時先印完整結果，再由 CLI 回傳退出碼 3。
+        writeln!(output, "{report}").map_err(|error| CliError::IoAt {
+            stage: "輸出 GC 讀回",
+            detail: error.to_string(),
+        })?;
+        Err(CliError::Rejected("GC 讀回缺少物件"))
+    }
+}
+
+fn readback_refs(
+    connection: &rusqlite::Connection,
+) -> Result<BTreeMap<String, Vec<&'static str>>, CliError> {
+    // closure_kind 與 DoneRecord 的 JSON 形狀沿用 facts::load_claim_row；
+    // squash 必須有該 closure 綁定的成功 merge receipt，不能只憑歷史操作判定。
+    let mut statement = connection.prepare(
+        "SELECT r.ref_name, c.closure_kind, c.parent_claim_id IS NOT NULL,
+                coalesce(g.kind = 'merge' AND g.result_kind = 'succeeded'
+                         AND g.receipt_strategy = 'squash', 0)
+         FROM candidate_refs r JOIN claims c ON c.claim_id = r.claim_id
+         LEFT JOIN git_operations g ON g.operation_id = json_extract(c.closure_json, '$.done.merge_operation')
+                                    AND g.claim_id = c.claim_id
+         WHERE r.recycled_by IS NULL AND c.closure_kind IS NOT NULL
+         ORDER BY r.ref_name",
+    ).map_err(|_| CliError::Store)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(|_| CliError::Store)?;
+    let mut references = BTreeMap::new();
+    for row in rows {
+        let (reference, closure, child, squash) = row.map_err(|_| CliError::Store)?;
+        let mut kinds = Vec::new();
+        if closure == "reject" {
+            kinds.push("reject");
+        }
+        if closure == "done" && squash {
+            kinds.push("squash_merge");
+        }
+        if child {
+            kinds.push("child_closed");
+        }
+        if !kinds.is_empty() {
+            references.insert(reference, kinds);
+        }
+    }
+    Ok(references)
+}
+
+fn tree_readable(
+    tree: &str,
+    git: &mut impl FnMut(&[&str]) -> Result<Output, CliError>,
+) -> Result<bool, CliError> {
+    // -t 包含巢狀 tree，-z 讓路徑中的 tab／換行不影響 metadata 的解析。
+    let listing = git(&["ls-tree", "-r", "-t", "-z", tree])?;
+    let mut readable = listing.status.success();
+    if readable {
+        for record in listing
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let metadata = record
+                .split(|byte| *byte == b'\t')
+                .next()
+                .ok_or(CliError::Io)?;
+            let object = std::str::from_utf8(metadata)
+                .map_err(|_| CliError::Io)?
+                .split_ascii_whitespace()
+                .nth(2)
+                .ok_or(CliError::Io)?;
+            if !git(&["cat-file", "-e", object])?.status.success() {
+                readable = false;
+            }
+        }
+    }
+    let root = git(&["cat-file", "-p", tree])?;
+    Ok(readable && root.status.success())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[cfg(unix)]
+    mod readback {
+        use std::collections::BTreeSet;
+        use std::process::Output;
+        use std::time::Duration;
+
+        use serde_json::{json, Value};
+        use thala_domain::candidate::{Candidate, CandidateOrigin, CandidateRefRecord, Lineage};
+        use thala_domain::closure::Closure;
+        use thala_domain::git_operation::{
+            ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+        };
+        use thala_domain::ids::{
+            ClaimId, CommitId, DecisionId, JobId, NonEmptyString, OperationId, Seq,
+        };
+        use thala_domain::job::JobRef;
+        use thala_domain::ports::{GitHistoryPort, GitOperationPort};
+        use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+        use thala_git::fixture::RepoFixture;
+        use thala_store::connection::{open_path, open_read_only, Connection};
+        use thala_store::write;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        use super::*;
+
+        fn git(repo: &RepoFixture, args: &[&str]) -> Result<Output, CliError> {
+            repo.cli
+                .run_with_timeout_env(args, Duration::from_secs(30), &[], false)
+                .map_err(|_| CliError::Io)
+        }
+
+        fn checked_git(repo: &RepoFixture, args: &[&str]) -> Output {
+            let output = git(repo, args).unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        }
+
+        fn insert_claim(connection: &Connection, name: &str, parent: Option<&str>) -> ClaimId {
+            let mut facts = ClaimFactsBuilder::new(name).build();
+            facts.claim.parent = parent.map(ClaimId::from);
+            if let Some(parent) = parent {
+                facts.claim.root = ClaimId::from(parent);
+            }
+            write::insert_spec(connection, &facts.spec).unwrap();
+            write::insert_workflow(connection, &facts.workflow).unwrap();
+            write::insert_claim(connection, &facts.claim).unwrap();
+            write::insert_authorization_version(
+                connection,
+                &facts.claim.id,
+                1,
+                &facts.authorization,
+            )
+            .unwrap();
+            facts.claim.id
+        }
+
+        // 真實 schema／store 寫入路徑與 Git ref；各 candidate 都從 base 分叉。
+        fn retained_ref(
+            connection: &Connection,
+            repo: &RepoFixture,
+            name: &str,
+            parent: Option<&str>,
+            closure: Option<&str>,
+        ) -> Value {
+            let claim = insert_claim(connection, name, parent);
+            let base = CommitId::from(
+                String::from_utf8(checked_git(repo, &["rev-parse", "HEAD"]).stdout)
+                    .unwrap()
+                    .trim(),
+            );
+            let path = format!("{name}/nested/data\tfile.txt");
+            let source = repo.commit_file(&path, name.as_bytes(), name);
+            let tree = repo.cli.tree_of(&source).unwrap();
+            let candidate = Candidate::new(
+                claim.clone(),
+                repo.cli
+                    .candidate_identity_of(&claim, &source, &base)
+                    .unwrap(),
+                1,
+                Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::JobOutput(JobRef {
+                        job: JobId::from(format!("builder-{name}")),
+                        attempt: 1,
+                    }),
+                },
+                None,
+            );
+            write::insert_candidate_with_touched_paths(
+                connection,
+                &candidate,
+                Some(&BTreeSet::from([path])),
+            )
+            .unwrap();
+            let mut operation = GitOperation {
+                id: OperationId::from(format!("ref-{name}")),
+                claim: claim.clone(),
+                kind: GitOperationKind::CreateCandidateRef,
+                expected_source: Some(source.clone()),
+                expected_target: Some(TargetTip {
+                    repo: "repo".into(),
+                    branch: "main".into(),
+                    commit: base.clone(),
+                }),
+                strategy: None,
+                expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+                ship_candidate: None,
+                candidate: Some(candidate.id.clone()),
+                child_candidate: None,
+                requested_seq: Seq(10),
+                result: None,
+            };
+            let result = repo.cli.clone().execute(&operation).unwrap();
+            assert!(matches!(result, GitOperationResult::Succeeded { .. }));
+            operation.result = Some(result);
+            write::insert_git_operation(connection, &operation).unwrap();
+            let reference = format!("refs/thala/candidates/{claim}/{}", candidate.id);
+            write::insert_candidate_ref(
+                connection,
+                &CandidateRefRecord {
+                    claim: claim.clone(),
+                    candidate: candidate.id.clone(),
+                    ref_name: reference.clone(),
+                    created_by: operation.id.clone(),
+                    recycled_by: None,
+                    retain_until_unix: None,
+                },
+            )
+            .unwrap();
+            checked_git(repo, &["reset", "--hard", base.as_ref()]);
+            match closure {
+                Some("reject") => write::close_claim(
+                    connection,
+                    &claim,
+                    &Closure::Reject {
+                        reason: NonEmptyString::new("fixture reject").unwrap(),
+                        decided_by: DecisionId::from("fixture-decision"),
+                    },
+                    1,
+                    0,
+                )
+                .unwrap(),
+                Some(strategy) => {
+                    let strategy = match strategy {
+                        "squash" => MergeStrategy::Squash,
+                        "merge_commit" => MergeStrategy::MergeCommit,
+                        _ => panic!("unknown fixture strategy"),
+                    };
+                    let ship = ShipCandidate::new(
+                        claim.clone(),
+                        candidate.id,
+                        operation.expected_target.clone().unwrap(),
+                        strategy,
+                        tree.clone(),
+                        None,
+                        Seq(20),
+                    );
+                    write::insert_ship_candidate(connection, &ship).unwrap();
+                    operation.id = OperationId::from(format!("merge-{name}"));
+                    operation.kind = GitOperationKind::Merge;
+                    operation.strategy = Some(strategy);
+                    operation.ship_candidate = Some(ship.id.clone());
+                    operation.candidate = None;
+                    operation.result = None;
+                    let mut form = operation.clone();
+                    form.kind = GitOperationKind::FormShipCandidate;
+                    assert!(matches!(
+                        repo.cli.clone().execute(&form).unwrap(),
+                        GitOperationResult::Succeeded { .. }
+                    ));
+                    operation.result = Some(repo.cli.clone().execute(&operation).unwrap());
+                    let Some(GitOperationResult::Succeeded {
+                        receipt: Some(receipt),
+                        ..
+                    }) = &operation.result
+                    else {
+                        panic!("merge failed: {:?}", operation.result)
+                    };
+                    let merge_commit = receipt.commit.clone();
+                    write::insert_git_operation(connection, &operation).unwrap();
+                    write::close_claim(
+                        connection,
+                        &claim,
+                        &Closure::Done(thala_domain::closure::DoneRecord {
+                            ship_candidate: ship.id.clone(),
+                            merge_operation: operation.id,
+                            merge_commit,
+                            closing_operations: Vec::new(),
+                        }),
+                        1,
+                        0,
+                    )
+                    .unwrap();
+                    checked_git(repo, &["reset", "--hard", base.as_ref()]);
+                    checked_git(
+                        repo,
+                        &[
+                            "update-ref",
+                            "-d",
+                            &format!("refs/thala/ship/{claim}/{}", ship.id),
+                        ],
+                    );
+                }
+                None => {}
+            }
+            json!({"ref": reference, "tree": tree})
+        }
+
+        fn expire_reflogs(repo: &RepoFixture) {
+            checked_git(
+                repo,
+                &[
+                    "reflog",
+                    "expire",
+                    "--expire=now",
+                    "--expire-unreachable=now",
+                    "--all",
+                ],
+            );
+        }
+
+        #[test]
+        fn m5_gc_readback_trees_survive_prune_when_ref_retained() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("state.db");
+            let connection = open_path(&db).unwrap();
+            let repo = RepoFixture::init(false);
+            let reject = retained_ref(&connection, &repo, "rejected", None, Some("reject"));
+            let squash = retained_ref(&connection, &repo, "squashed", None, Some("squash"));
+            insert_claim(&connection, "parent", None);
+            let child = retained_ref(&connection, &repo, "child", Some("parent"), Some("reject"));
+            // 不納入未結案 claim 與其他 merge strategy。
+            retained_ref(&connection, &repo, "open", None, None);
+            retained_ref(&connection, &repo, "merged", None, Some("merge_commit"));
+            let recycled = retained_ref(&connection, &repo, "recycled", None, Some("reject"));
+            let reference = recycled["ref"].as_str().unwrap();
+            let candidate: String = connection
+                .query_row(
+                    "SELECT candidate_id FROM candidate_refs WHERE ref_name = ?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let recycle = GitOperation {
+                id: OperationId::from("recycle"),
+                claim: ClaimId::from("recycled"),
+                kind: GitOperationKind::RecycleCandidateRef,
+                expected_source: Some(CommitId::from(
+                    String::from_utf8(checked_git(&repo, &["rev-parse", reference]).stdout)
+                        .unwrap()
+                        .trim(),
+                )),
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: Some(candidate.into()),
+                child_candidate: None,
+                requested_seq: Seq(30),
+                result: None,
+            };
+            let result = repo.cli.clone().execute(&recycle).unwrap();
+            assert!(matches!(result, GitOperationResult::Succeeded { .. }));
+            let recycle = GitOperation {
+                result: Some(result),
+                ..recycle
+            };
+            write::insert_git_operation(&connection, &recycle).unwrap();
+            let facts = ClaimFactsBuilder::new("recycled").build();
+            write::insert_snapshot_without_sequence_advance(
+                &connection,
+                &facts.snapshots[&thala_domain::snapshot::SnapshotKind::GitTargetTip],
+            )
+            .unwrap();
+            write::recycle_candidate_ref(&connection, reference, &recycle.id, 2).unwrap();
+            expire_reflogs(&repo);
+            let refs_before = repo.cli.for_each_ref("refs/").unwrap();
+            let readonly = open_read_only(&db).unwrap();
+            let result = gc_readback_with_git(
+                &readonly,
+                || Ok(()),
+                |args| git(&repo, args),
+                &mut Vec::new(),
+            );
+            let output: Value =
+                serde_json::from_str(&result.expect("GC readback should succeed")).unwrap();
+            assert_eq!(
+                output,
+                json!({"scenarios": {"reject": [child.clone(), reject], "squash_merge": [squash], "child_closed": [child]}, "missing": []})
+            );
+            assert_eq!(repo.cli.for_each_ref("refs/").unwrap(), refs_before);
+        }
+
+        #[test]
+        fn m5_gc_readback_reports_missing_tree_without_ref() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("state.db");
+            let connection = open_path(&db).unwrap();
+            let repo = RepoFixture::init(false);
+            let row = retained_ref(&connection, &repo, "rejected", None, Some("reject"));
+            let readonly = open_read_only(&db).unwrap();
+            let mut stdout = Vec::new();
+            let result = gc_readback_with_git(
+                &readonly,
+                || {
+                    // 清單已記住 tree 後才移除 ref，使真正的 prune 回收它。
+                    checked_git(&repo, &["update-ref", "-d", row["ref"].as_str().unwrap()]);
+                    expire_reflogs(&repo);
+                    Ok(())
+                },
+                |args| git(&repo, args),
+                &mut stdout,
+            );
+            assert!(matches!(result, Err(CliError::Rejected(_))), "{result:?}");
+            let output: Value =
+                serde_json::from_slice(&stdout).expect("rejected readback still prints JSON");
+            assert_eq!(
+                output,
+                json!({"scenarios": {"reject": [row.clone()], "squash_merge": [], "child_closed": []}, "missing": [row.clone()]})
+            );
+            assert!(
+                !git(&repo, &["cat-file", "-e", row["tree"].as_str().unwrap()])
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        #[test]
+        fn m5_gc_readback_detects_missing_nested_blob_with_readable_root() {
+            let repo = RepoFixture::init(false);
+            let commit = repo.commit_file("nested/deeper/file", b"nested blob", "nested candidate");
+            let tree = repo.cli.tree_of(&commit).unwrap();
+            let blob = String::from_utf8(
+                checked_git(&repo, &["rev-parse", "HEAD:nested/deeper/file"]).stdout,
+            )
+            .unwrap();
+            let blob = blob.trim();
+            std::fs::remove_file(
+                repo.dir
+                    .path()
+                    .join(".git/objects")
+                    .join(&blob[..2])
+                    .join(&blob[2..]),
+            )
+            .unwrap();
+            // 頂層 tree 仍存在；只讀頂層、漏掉遞迴 cat-file -e 必須失敗。
+            checked_git(&repo, &["cat-file", "-p", tree.as_ref()]);
+            assert!(!tree_readable(tree.as_ref(), &mut |args| git(&repo, args)).unwrap());
+        }
+
+        #[test]
+        fn m5_gc_readback_empty_scenarios_succeed() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("state.db");
+            let _connection = open_path(&db).unwrap();
+            let repo = RepoFixture::init(false);
+            let output = gc_readback_with_git(
+                &open_read_only(&db).unwrap(),
+                || Ok(()),
+                |args| git(&repo, args),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap(),
+                json!({"scenarios": {"reject": [], "squash_merge": [], "child_closed": []}, "missing": []})
+            );
+        }
+
+        #[test]
+        fn m5_gc_readback_rechecks_after_tree_capture_before_gc() {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("state.db");
+            let connection = open_path(&db).unwrap();
+            let repo = RepoFixture::init(false);
+            retained_ref(&connection, &repo, "rejected", None, Some("reject"));
+            let tree_captured = Cell::new(false);
+            let result = gc_readback_with_git(
+                &open_read_only(&db).unwrap(),
+                || {
+                    assert!(tree_captured.get(), "precheck must follow tree capture");
+                    Err(CliError::Rejected("active_jobs"))
+                },
+                |args| {
+                    assert_ne!(args[0], "gc", "failed recheck must prevent prune");
+                    if args[0] == "rev-parse" {
+                        tree_captured.set(true);
+                    }
+                    git(&repo, args)
+                },
+                &mut Vec::new(),
+            );
+            assert!(
+                matches!(result, Err(CliError::Rejected("active_jobs"))),
+                "{result:?}"
+            );
+        }
+    }
 
     #[test]
     fn m5_gc_readback_precheck_non_root() {

@@ -3,25 +3,55 @@
 //! 型別與純函式由 WP1（`m5-domain-types`）交付；I/O 與接線歸各行為包。
 
 use crate::agent::HarnessKind;
-use crate::ids::ClaimId;
+use crate::authorization::AgentModel;
+use crate::ids::{BuildId, ClaimId};
 use crate::intervention::JobCheckpointKind;
 use crate::job::JobRef;
 use crate::judgment_provider::JudgmentProxyEventRecord;
 use crate::measurement::ExitGateVerdict;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 試跑額度包絡：寫進凍結檔（S-04）。對照臂、cohort、覆蓋樣本、注入 claim 共用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrialEnvelopeRecord {
     pub per_harness: Vec<HarnessEnvelopeRecord>,
+    /// T0 保守校準的每模型千 token／週額度 basis point；隨凍結簽核，不從帳號訊號動態更新。
+    /// AgentModel 為複合鍵，JSON 使用依鍵排序的 [AgentModel, u64] 配對陣列。
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "serialize_claude_basis",
+        deserialize_with = "deserialize_claude_basis"
+    )]
+    pub claude_kilo_tokens_per_basis_point: BTreeMap<AgentModel, u64>,
     pub per_claim_job_max: u32, // 暫定 24（planner＋builder＋reviewer；review 最多 8 輪）
     pub warn_basis_points: u16, // 8000
     pub suspend_basis_points: u16, // 10000
     pub max_consecutive_429: u32, // 暫定 6
     pub cooldown_secs: u64,     // 暫定 300
     pub throttle_suspend_secs: u64, // 暫定 7200
+}
+
+fn serialize_claude_basis<S: serde::Serializer>(
+    rates: &BTreeMap<AgentModel, u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rates.iter())
+}
+
+fn deserialize_claude_basis<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<AgentModel, u64>, D::Error> {
+    let entries = Vec::<(AgentModel, u64)>::deserialize(deserializer)?;
+    let mut rates = BTreeMap::new();
+    for (model, rate) in entries {
+        if rates.insert(model, rate).is_some() {
+            return Err(serde::de::Error::custom("Claude 包絡換算模型重複"));
+        }
+    }
+    Ok(rates)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +85,9 @@ pub enum EnvelopeCondition {
 pub struct EnvelopeUsageView {
     pub harness: HarnessKind,
     pub profile: Option<String>,
+    /// 包絡列指定的 model（審查 #4）：同 harness／profile 的多列以 model 分開累計與寫入高水位。
+    #[serde(default)]
+    pub model: Option<String>,
     pub trial_used_basis_points: u32, // 試跑自身累計 ÷ 包絡上限
     pub account_exhausted: bool,      // 帳號層級 rate_limit_event／額度來源回報耗盡
     pub condition: EnvelopeCondition,
@@ -135,6 +168,10 @@ pub enum ReadinessOutcomeKind {
 pub struct ReadinessView {
     pub checks: Vec<(ReadinessCheckKind, ReadinessOutcomeKind, String)>, // 說明不含憑證
     pub ready: bool,
+    /// preflight 當下 HostFacts 的 build-id；J14 install 要求等於凍結的 `rc_build_id`（§5.2；實作期修訂，
+    /// WP4 review7 #4）。None 時不序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<BuildId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -270,7 +307,11 @@ pub fn evaluate_readiness(
         && checks
             .iter()
             .all(|(_, outcome, _)| *outcome != ReadinessOutcomeKind::Fail);
-    ReadinessView { checks, ready }
+    ReadinessView {
+        checks,
+        ready,
+        build_id: None,
+    }
 }
 
 const ALL_READINESS_CHECKS: [ReadinessCheckKind; 18] = [

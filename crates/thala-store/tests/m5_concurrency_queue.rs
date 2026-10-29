@@ -1343,6 +1343,7 @@ fn freeze() -> MeasurementFreezeRecord {
             max_consecutive_429: 6,
             cooldown_secs: 300,
             throttle_suspend_secs: 7_200,
+            claude_kilo_tokens_per_basis_point: Default::default(),
         },
         lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
         skip_cap: 1,

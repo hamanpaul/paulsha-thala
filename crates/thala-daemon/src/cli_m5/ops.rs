@@ -174,8 +174,9 @@ pub(crate) enum OpsLoadError {
 
 /// 與 ops-log.sh 相同：sha256(prev_hash + "\n" + 排序、無空白、不含 hash 的 JSON)。
 /// Python json.dumps 預設 ensure_ascii=true，DEL 與非 ASCII 字元以小寫 UTF-16 跳脫。
+/// `preflight_digest` 只在有值時入 payload（hook 同樣只在凍結安裝列寫該鍵；WP4 review7 #4），舊列的 hash 不變。
 fn ops_action_hash(action: &OperatorActionRecord) -> Result<String, serde_json::Error> {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "at_unix_ms": action.at_unix_ms,
         "claim": action.claim,
         "command": action.command,
@@ -185,6 +186,9 @@ fn ops_action_hash(action: &OperatorActionRecord) -> Result<String, serde_json::
         "op_id": action.op_id,
         "prev_hash": action.prev_hash,
     });
+    if let (Some(digest), Some(fields)) = (&action.preflight_digest, payload.as_object_mut()) {
+        fields.insert("preflight_digest".to_owned(), digest.as_str().into());
+    }
     let json = serde_json::to_string(&payload)?;
     let mut hash = Sha256::new();
     hash.update(action.prev_hash.as_bytes());
@@ -626,6 +630,7 @@ mod tests {
                 mutating: true,
                 claim: None,
                 declared_purpose: None,
+                preflight_digest: None,
                 prev_hash: "0".repeat(64),
                 hash: first_hash.to_owned(),
             },
@@ -637,6 +642,7 @@ mod tests {
                 mutating: true,
                 claim: None,
                 declared_purpose: None,
+                preflight_digest: None,
                 prev_hash: first_hash.to_owned(),
                 hash: second_hash.to_owned(),
             },

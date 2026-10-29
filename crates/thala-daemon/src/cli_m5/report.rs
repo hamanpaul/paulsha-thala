@@ -3,6 +3,8 @@
 mod assemble;
 mod audit;
 mod bypass;
+/// WP6-14：定稿鎖的報表外事實（整合測試需從 crate 外呼叫）。
+pub mod finalize;
 mod follow_up;
 mod interventions;
 pub mod signoffs;
@@ -13,8 +15,6 @@ pub mod x7;
 #[allow(dead_code)]
 mod inputs;
 
-// WP6-4 verifies the harness event evidence before report assembly consumes it.
-#[allow(dead_code)]
 mod usage;
 
 use std::collections::BTreeMap;
@@ -76,19 +76,16 @@ pub(crate) struct ReportArgs {
     ops_stdin: bool,
 }
 
-/// WP6-5: assemble the complete cohort's item metrics; later tasks add audits and finalization.
+/// 組裝完整 cohort 報表；`--finalize` 每次重新組裝（含 follow-up 讀回等待），再以 §7.2 定稿鎖判定。
 pub(crate) fn run(
     args: &ReportArgs,
     config: &DaemonConfig,
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    if !args.cohort {
-        return Err(CliError::Input(super::NOT_IMPLEMENTED));
-    }
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
-    // Refuse a missing freeze or a non-trial audit target before the sole write exception
-    // (follow-up refresh requests).
+    // Refuse a missing freeze, a non-trial audit target or a trial/inject checkout before the sole
+    // write exception (follow-up refresh requests).
     let Some((active, _)) =
         load_active_measurement_freeze(&connection).map_err(|_| CliError::Store)?
     else {
@@ -96,6 +93,11 @@ pub(crate) fn run(
     };
     if args.bypass_audit {
         bypass::check_target_ref(args.target_ref.as_deref(), &active)?;
+    }
+    // clap requires --out with --finalize.
+    let out = args.out.as_deref().filter(|_| args.finalize);
+    if let Some(out) = out {
+        finalize::refuse_protected_checkout(out, &active)?;
     }
     // owner 身分來源（DaemonConfig.owner_git_identities，編排者已授權）尚未接上：傳 None，每列都
     // author_unverified（fail-closed）。git 讀取在快照交易外完成。
@@ -130,16 +132,20 @@ pub(crate) fn run(
     let (freeze, installed_unix) = load_active_measurement_freeze(&transaction)
         .map_err(|_| CliError::Store)?
         .ok_or(CliError::Input("REFUSED：缺少 active 量測凍結"))?;
-    let price_table = match &args.price_table {
-        Some(path) => inputs::load_price_table(path, &freeze)
+    // No prices means jobs remain unpriced in the store's normalized cost records.
+    let unpriced = || PriceTableRecord {
+        revision: String::new(),
+        effective_date: String::new(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let price_table = match (out, &args.price_table) {
+        // 定稿固定讀 <out>/price-table.json；不符凍結由定稿鎖 (l) 阻擋，報表照常組裝。
+        (Some(out), _) => inputs::load_price_table(&out.join("price-table.json"), &freeze)
+            .unwrap_or_else(|_| unpriced()),
+        (None, Some(path)) => inputs::load_price_table(path, &freeze)
             .map_err(|_| CliError::Input("REFUSED：價格表無法讀取或不符合凍結"))?,
-        // No prices means jobs remain unpriced in the store's normalized cost records.
-        None => PriceTableRecord {
-            revision: String::new(),
-            effective_date: String::new(),
-            currency: "USD".into(),
-            entries: Vec::new(),
-        },
+        (None, None) => unpriced(),
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -226,6 +232,15 @@ pub(crate) fn run(
     transaction.commit().map_err(|_| CliError::Store)?;
     // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
     let retracted_lines = audit::populate(&connection, &mut report)?;
+    if let Some(out) = out {
+        report.blockers = finalize::lock_blockers(out, &freeze, &mut report, now);
+        report.finalizable = report.blockers.is_empty();
+        if !report.finalizable {
+            return Err(finalize::refused(&report.blockers));
+        }
+        // 定稿鎖全數通過：寫出 evidence 目錄由 WP6-15 接上。
+        return Err(CliError::Input(super::NOT_IMPLEMENTED));
+    }
     if args.format == "json" {
         // Serialize the struct directly to retain CohortReportView's declared field order.
         serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)

@@ -92,6 +92,22 @@ fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
     freeze
 }
 
+/// 凍結的 issue 登記（`issues.json` 內容）。
+fn registry(repo: &str) -> Vec<RegisteredIssueRecord> {
+    (12..=16)
+        .map(|issue| RegisteredIssueRecord {
+            issue: CohortItemKey {
+                repo: repo.into(),
+                issue: issue.to_string(),
+            },
+            title: "report fixture".into(),
+            created_date: "2026-10-26".into(),
+            base_commit: "a".repeat(40),
+            reproduction: NonEmptyString::new("reproduce").unwrap(),
+        })
+        .collect()
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,6 +124,13 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self::with_freeze(|_| {})
+    }
+
+    /// 凍結的 issues digest 等於 `registry()`，定稿的 (l) 才可能通過。
+    fn for_finalize() -> Self {
+        Self::with_freeze(|freeze| {
+            freeze.issue_registry_digest = Digest::of(&registry(&freeze.target_repo));
+        })
     }
 
     /// 安裝前先調整凍結內容（bypass audit 需要真實的 `base_commit`）。
@@ -206,30 +229,12 @@ impl Fixture {
     }
 
     fn submit(&self, record: &SubmitRecord, workflow: &Workflow) {
-        let registry = [RegisteredIssueRecord {
-            issue: CohortItemKey {
-                repo: self.freeze.target_repo.clone(),
-                issue: "12".into(),
-            },
-            title: "report fixture".into(),
-            created_date: "2026-10-26".into(),
-            base_commit: "a".repeat(40),
-            reproduction: NonEmptyString::new("reproduce").unwrap(),
-        }];
-        let mut registry = registry.to_vec();
-        registry.push(RegisteredIssueRecord {
-            issue: CohortItemKey {
-                repo: self.freeze.target_repo.clone(),
-                issue: "13".into(),
-            },
-            ..registry[0].clone()
-        });
         write::submit_claim_m5(
             &self.store,
             record,
             workflow,
             &SubmitPlacementRecord::default(),
-            &registry,
+            &registry(&self.freeze.target_repo),
             now() - 10,
         )
         .unwrap();
@@ -1025,7 +1030,8 @@ fn promote_build(fixture: &Fixture, build: BuildId, linked_request: bool) {
     }
 }
 
-/// F-RPT14 grouping half; finalization and the last-build subset lock are added by WP6-14.
+/// F-RPT14：依 build 分組；定稿只看最後一個 build 的 `<out>/rc-subset/<build>.json`——缺檔、只有前一個
+/// build 通過、`build` 欄不符或 `passed=false` → (r)；最後一個 build PASS → 不擋（反例：放行或分組錯）。
 #[test]
 fn m5_rpt14_report_groups_cohort_by_build_and_requires_last_build_subset() {
     let fixture = Fixture::new();
@@ -1059,6 +1065,26 @@ fn m5_rpt14_report_groups_cohort_by_build_and_requires_last_build_subset() {
         assert_eq!(report.build_cohorts[group].promoted_unix, unix);
         assert_eq!(report.build_cohorts[group].rc_subset_passed, None);
     }
+
+    let evidence = Evidence::new(&fixture);
+    let blocks_r = |fixture: &Fixture| {
+        fixture
+            .finalize_refused(&evidence.out)
+            .iter()
+            .any(|blocker| blocker.starts_with("(r)"))
+    };
+    assert!(blocks_r(&fixture), "最後一個 build 缺子集檔");
+    evidence.rc_subset(fixture.freeze.rc_build_id, true);
+    assert!(blocks_r(&fixture), "只有前一個 build 通過");
+    evidence.write(
+        &format!("rc-subset/{}.json", promoted.0),
+        &serde_json::json!({"build": fixture.freeze.rc_build_id.0.to_string(), "passed": true}),
+    );
+    assert!(blocks_r(&fixture), "子集檔的 build 欄不符");
+    evidence.rc_subset(promoted, false);
+    assert!(blocks_r(&fixture), "最後一個 build 子集 FAIL");
+    evidence.rc_subset(promoted, true);
+    assert!(!blocks_r(&fixture), "最後一個 build 子集 PASS 不得阻擋");
 }
 
 #[test]
@@ -1078,16 +1104,168 @@ fn m5_report_unlinked_promotion_still_groups_items_with_unknown_display_time() {
     );
 }
 
-/// F-ISS3 report half; skip-cap finalization refusal is added by WP6-14.
+/// F-ISS3：skip 照列報表、不入分母；cap 1 時 skip 2 次 → `--finalize` 以 (h) 拒（反例：cap 內 1 次出 (h)）。
 #[test]
 fn m5_iss3_skip_cap_blocks_finalize() {
     use thala_domain::measurement::CohortIssueEventKind;
     let fixture = Fixture::new();
+    let evidence = Evidence::new(&fixture);
     let first = issue_event(&fixture, "12", CohortIssueEventKind::Skip);
+    let blockers = fixture.finalize_refused(&evidence.out);
+    assert!(
+        !blockers.iter().any(|blocker| blocker.starts_with("(h)")),
+        "{blockers:?}"
+    );
     let second = issue_event(&fixture, "13", CohortIssueEventKind::Skip);
     let report = fixture.report();
     assert_eq!(report.issue_events, [first, second]);
     assert_eq!(report.denominator, 0);
+    let blockers = fixture.finalize_refused(&evidence.out);
+    assert!(
+        blockers.contains(&"(h) skips=2 > 1".to_owned()),
+        "{blockers:?}"
+    );
+}
+
+/// `--out` 所在的 evidence checkout：`docs/m5-exit` 放凍結檔、價格表與 issues 登記（皆照凍結寫出）。
+/// 測試自己的 git：不讀使用者的全域或系統設定。
+struct Evidence {
+    home: std::path::PathBuf,
+    repo: std::path::PathBuf,
+    out: std::path::PathBuf,
+}
+
+impl Evidence {
+    fn new(fixture: &Fixture) -> Self {
+        let home = fixture.root.path().to_path_buf();
+        let repo = home.join("evidence");
+        let out = repo.join("docs").join("m5-exit");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(home.join("empty-gitconfig"), b"").unwrap();
+        let evidence = Self { home, repo, out };
+        evidence.git(&["-c", "init.defaultBranch=m5-evidence", "init", "-q"]);
+        evidence.git(&["commit", "-q", "--allow-empty", "-m", "evidence"]);
+        evidence.write("freeze.json", &fixture.freeze);
+        fs::copy(
+            fixture.root.path().join("price-table.json"),
+            evidence.out.join("price-table.json"),
+        )
+        .unwrap();
+        evidence.write("issues.json", &registry(&fixture.freeze.target_repo));
+        evidence
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(&self.repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", self.home.join("empty-gitconfig"))
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.home)
+            .env("GIT_AUTHOR_NAME", "Thala Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Thala Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// 切換 checkout 的 HEAD（不存在就從目前 commit 建立）；未追蹤的 evidence 檔留在原處。
+    fn checkout(&self, branch: &str) {
+        self.git(&["checkout", "-q", "-B", branch]);
+    }
+
+    fn write(&self, name: &str, value: &impl serde::Serialize) {
+        self.write_bytes(name, &serde_json::to_vec_pretty(value).unwrap());
+    }
+
+    fn write_bytes(&self, name: &str, bytes: &[u8]) {
+        let path = self.out.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        fs::read(self.out.join(name)).unwrap()
+    }
+
+    /// 編排者裁決（缺口 9）：`<out>/rc-subset/<build>.json` = {"build": String, "passed": bool}。
+    fn rc_subset(&self, build: BuildId, passed: bool) {
+        self.write(
+            &format!("rc-subset/{}.json", build.0),
+            &serde_json::json!({"build": build.0.to_string(), "passed": passed}),
+        );
+    }
+}
+
+impl Fixture {
+    /// `thala report --finalize --out <out>`；定稿自己跑 git，只帶 PATH 與暫存目錄。
+    fn finalize_output(&self, out: &std::path::Path) -> std::process::Output {
+        let temp = self.root.path().join("tmp");
+        fs::create_dir_all(&temp).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path())
+            .env("TMPDIR", &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp);
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        command
+            .current_dir(self.root.path())
+            .arg("--config")
+            .arg(self.root.path().join("config.json"))
+            .args(["report", "--finalize", "--forge-wait-secs", "0", "--out"])
+            .arg(out)
+            .output()
+            .unwrap()
+    }
+
+    /// 定稿鎖必拒：退出 3、首行 `REFUSED`，其後每行一個 blocker；定稿不寫 facts。
+    fn finalize_refused(&self, out: &std::path::Path) -> Vec<String> {
+        let next = |fixture: &Fixture| -> u64 {
+            fixture
+                .store
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let before = next(self);
+        let output = self.finalize_output(out);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        let mut lines = stderr.lines().map(str::to_owned);
+        assert_eq!(lines.next().as_deref(), Some("REFUSED"), "{stderr}");
+        assert_eq!(before, next(self), "finalize must not write facts");
+        lines.collect()
+    }
+}
+
+/// blocker 的 §7.2 字母：`(x) …` 取 x。
+fn blocker_letter(blocker: &str) -> char {
+    blocker
+        .strip_prefix('(')
+        .and_then(|rest| rest.chars().next())
+        .unwrap_or('?')
 }
 
 impl Fixture {
@@ -2842,6 +3020,455 @@ mod signoff_fixture_tests {
         assert_eq!(
             author_gaps(&loose, &records(&[&owner_row]), Some(&owners)),
             ["author_unverified:so-1"]
+        );
+    }
+}
+
+/// WP6-14：定稿鎖的報表外事實 (e)(l)(n)(r)(s)(u) 與 `--out` checkout 檢查（§7.2；F-RPT6、F-FRZ5、F-BYP7）。
+mod finalize_fixture_tests {
+    use super::*;
+    use sha2::{Digest as _, Sha256};
+    use thala_daemon::cli_m5::report::finalize::lock_blockers;
+    use thala_domain::capability::ShadowAuditView;
+    use thala_domain::ids::JobId;
+    use thala_domain::intervention::{
+        JobCheckpointKind, OperatorAuditVerdict, WitnessMismatchKind, WitnessVerdict,
+    };
+    use thala_domain::job::JobRef;
+    use thala_domain::measurement::{
+        CohortIssueEventKind, CohortIssueEventRecord, CohortOutcomeKind, ControlSampleRecord,
+        IssueSkipReason, MeasurementLaneRecord, MergeBypassVerdict, ParallelWindowView,
+    };
+
+    /// 對照臂原始事件檔（claude stream-json 的 result 列），與 `control_sample()` 的用量相符。
+    const RAW: &[u8] = b"{\"type\":\"result\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"cache_read_input_tokens\":1,\"cache_creation_input_tokens\":0},\"num_turns\":1}\n";
+    const RAW_PATH: &str = "control-group/raw/owner#repo#12.direct-subagent.jsonl";
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut text = String::new();
+        for byte in Sha256::digest(bytes) {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text
+    }
+
+    fn control_sample() -> ControlSampleRecord {
+        serde_json::from_value(serde_json::json!({
+            "pair": {"repo": "owner/repo", "issue": "12"},
+            "control_issue": 20,
+            "arm": "direct_subagent",
+            "agent_model": {"harness": "claude", "model": "haiku"},
+            "reviewer": {"harness": "claude", "model": "haiku"},
+            "usage_source": "harness_events",
+            "raw_usage_digest": sha256_hex(RAW),
+            "size_bucket": "small",
+            "harness_version": "v1",
+            "image_id": "img",
+            "base_commit": "a".repeat(40),
+            "started_unix": 100,
+            "finished_unix": 200,
+            "input_tokens": 3,
+            "output_tokens": 2,
+            "cache_read_tokens": 1,
+            "cache_write_tokens": 0,
+            "requests": 1,
+            "first_review_passed": true,
+            "mergeable": true,
+            "integration_gate_passed": true,
+            "scratch_merged": true,
+            "regression_found": false,
+            "rework_rounds": 0,
+            "interventions": 0,
+            "load_avg_start_milli": 0,
+            "notes": ""
+        }))
+        .unwrap()
+    }
+
+    fn shadow_pending() -> ShadowAuditView {
+        serde_json::from_value(serde_json::json!({
+            "point": "claim_or_skip",
+            "decisions_total": 1,
+            "inputs_recorded": 1,
+            "missing_inputs": 0,
+            "results_recorded": 0,
+            "agreements": 0,
+            "disagreements": 0,
+            "unavailable": 0,
+            "missing_results": {},
+            "pending_results": 1,
+            "pending_by_deferral": {},
+            "inputs_dropped": 0,
+            "expired_by_deferral": {},
+            "provider_calls": 0,
+            "provider_cost_micros": 0,
+            "qualification_keys": []
+        }))
+        .unwrap()
+    }
+
+    /// 「全部通過」基準：5 個已結（Rejected）item（store 寫入、真 CLI 組報表）、out 檔照凍結寫出、checkout 在
+    /// m5-evidence、最後一個 build 子集 PASS、一個原始檔 digest 相符的對照樣本。(c)(j)(m)(o) 目前沒有 CLI
+    /// 來源（ops 匯入待 WP6-19、並行視窗尚未接、bypass 需受管 repo、owner 身分未接），只在本測試的組裝輸入
+    /// 直接填入。
+    fn passing_baseline(fixture: &Fixture, evidence: &Evidence) -> CohortReportView {
+        let workflow = workflow();
+        for issue in 12..=16 {
+            let record =
+                fixture.submission(&format!("closed-{issue}"), &issue.to_string(), &workflow);
+            fixture.submit(&record, &workflow);
+            write::close_claim(
+                &fixture.store,
+                &record.claim,
+                &Closure::Reject {
+                    reason: NonEmptyString::new("rejected").unwrap(),
+                    decided_by: DecisionId::from(format!("reject-{issue}")),
+                },
+                (now() - 4) as i64,
+                0,
+            )
+            .unwrap();
+        }
+        let mut report = fixture.report();
+        assert_eq!(report.items.len(), 5);
+        assert!(report
+            .items
+            .iter()
+            .all(|item| item.outcome == CohortOutcomeKind::Rejected));
+        report.operator_audit = OperatorAuditVerdict::Clean;
+        report.parallel_windows = vec![ParallelWindowView {
+            repo: fixture.freeze.target_repo.clone(),
+            start_unix: 100,
+            end_unix: 1_900,
+            claims: report
+                .items
+                .iter()
+                .flat_map(|item| item.claims.clone())
+                .collect(),
+            min_concurrent_claims: 3,
+            gap_tolerance_secs: 300,
+            isolation_violations: 0,
+            certified: true,
+        }];
+        report.bypass = Some(MergeBypassVerdict::Clean { checked_commits: 1 });
+        report.signoff_gaps.clear();
+        report.control = vec![control_sample()];
+        evidence.write_bytes(RAW_PATH, RAW);
+        evidence.rc_subset(report.build_cohorts.last().unwrap().build, true);
+        report
+    }
+
+    fn with(base: &CohortReportView, edit: impl FnOnce(&mut CohortReportView)) -> CohortReportView {
+        let mut report = base.clone();
+        edit(&mut report);
+        report
+    }
+
+    /// F-RPT6：基準放行；(a)～(p)、(r)、(s)、(u)、(v) 逐一製造單一違反 → 皆 REFUSED（blockers 非空），且
+    /// blockers 恰為該字母、依字母排序。(p) 含於 (o)、(s) 含於 (d)（§7.2），這兩案兩字母並列。(q)(t) 由
+    /// WP6-21 補進（反例：任一放行）。
+    #[test]
+    fn m5_rpt6_finalize_lock_each_blocker_refuses() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let lock = |report: &CohortReportView| {
+            let mut report = report.clone();
+            lock_blockers(&evidence.out, &fixture.freeze, &mut report, now())
+        };
+        assert_eq!(lock(&base), Vec::<String>::new(), "全部通過的基準");
+        let refuses = |case: &str, expected: &str, report: &CohortReportView| {
+            let blockers = lock(report);
+            let letters: BTreeSet<char> = blockers.iter().map(|b| blocker_letter(b)).collect();
+            assert_eq!(
+                letters,
+                expected.chars().collect::<BTreeSet<_>>(),
+                "{case}: {blockers:?}"
+            );
+            assert!(
+                blockers
+                    .windows(2)
+                    .all(|pair| blocker_letter(&pair[0]) <= blocker_letter(&pair[1])),
+                "{case}: 依字母排序 {blockers:?}"
+            );
+        };
+
+        refuses(
+            "(a) open item",
+            "a",
+            &with(&base, |report| {
+                let mut open = report.items[0].clone();
+                open.item.issue = "99".into();
+                open.outcome = CohortOutcomeKind::Open;
+                // 只製造 Open；回歸欄另由 (g) 判。
+                open.regression_found = Some(false);
+                report.items.push(open);
+            }),
+        );
+        refuses(
+            "(b) closed items < min_cohort_items",
+            "b",
+            &with(&base, |report| {
+                report.items.pop();
+            }),
+        );
+        refuses(
+            "(c) operator audit",
+            "c",
+            &with(&base, |report| {
+                report.operator_audit = OperatorAuditVerdict::Missing
+            }),
+        );
+        refuses(
+            "(d) witness mismatch",
+            "d",
+            &with(&base, |report| {
+                report.witness = vec![WitnessVerdict::Mismatch {
+                    table: "claims".into(),
+                    kind: WitnessMismatchKind::RowsAdded,
+                    expected: 1,
+                    actual: 2,
+                }]
+            }),
+        );
+        let mut drifted = fixture.freeze.clone();
+        drifted.skip_cap += 1;
+        evidence.write("freeze.json", &drifted);
+        refuses("(e) repo freeze drift", "e", &base);
+        evidence.write("freeze.json", &fixture.freeze);
+        refuses(
+            "(f) unpriced job",
+            "f",
+            &with(&base, |report| report.items[0].cost.unpriced_jobs = 1),
+        );
+        refuses(
+            "(g) regression unobserved",
+            "g",
+            &with(&base, |report| report.items[0].regression_found = None),
+        );
+        let skip = |issue: &str| CohortIssueEventRecord {
+            freeze: fixture.freeze.freeze_digest,
+            issue: CohortItemKey {
+                repo: "owner/repo".into(),
+                issue: issue.into(),
+            },
+            kind: CohortIssueEventKind::Skip,
+            reason: NonEmptyString::new("duplicate").unwrap(),
+            skip_reason: Some(IssueSkipReason::Duplicate),
+            evidence: Some("evidence".into()),
+            signoff: Some(format!("signoff-{issue}")),
+            recorded_unix: 600,
+            recorded_seq: Seq(1),
+        };
+        refuses(
+            "(h) skips over cap",
+            "h",
+            &with(&base, |report| {
+                report.issue_events = vec![skip("17"), skip("18")]
+            }),
+        );
+        refuses(
+            "(i) break-glass without follow-up",
+            "i",
+            &with(&base, |report| {
+                report.break_glass_without_follow_up = vec!["int-1".into()]
+            }),
+        );
+        refuses(
+            "(j) no certified window",
+            "j",
+            &with(&base, |report| report.parallel_windows[0].certified = false),
+        );
+        let lane = MeasurementLaneRecord {
+            lane_id: "lane-1".into(),
+            freeze: fixture.freeze.freeze_digest,
+            kind: LaneKind::Coverage,
+            reason: NonEmptyString::new("coverage").unwrap(),
+            scenario: None,
+            signoff: "so-1".into(),
+            opened_unix: 600,
+            opened_seq: Seq(1),
+            closed_unix: None,
+        };
+        refuses(
+            "(k) lane over cap",
+            "k",
+            &with(&base, |report| report.lanes = vec![(lane, 7)]),
+        );
+        let price = evidence.read("price-table.json");
+        let mut table: PriceTableRecord = serde_json::from_slice(&price).unwrap();
+        table.effective_date = "2026-10-27".into();
+        evidence.write("price-table.json", &table);
+        refuses("(l) price table digest", "l", &base);
+        evidence.write_bytes("price-table.json", &price);
+        let mut issues = registry(&fixture.freeze.target_repo);
+        issues.pop();
+        evidence.write("issues.json", &issues);
+        refuses("(l) issues digest", "l", &base);
+        evidence.write("issues.json", &registry(&fixture.freeze.target_repo));
+        refuses(
+            "(m) bypass audit not run",
+            "m",
+            &with(&base, |report| report.bypass = None),
+        );
+        refuses(
+            "(m) bypassed",
+            "m",
+            &with(&base, |report| {
+                report.bypass = Some(MergeBypassVerdict::Bypassed {
+                    foreign_commits: vec!["f".repeat(40)],
+                })
+            }),
+        );
+        evidence.checkout("scratch");
+        refuses("(n) out checkout not evidence", "n", &base);
+        evidence.checkout("m5-evidence");
+        refuses(
+            "(o) signoff gap",
+            "o",
+            &with(&base, |report| {
+                report.signoff_gaps = vec!["lane_open:lane-1".into()]
+            }),
+        );
+        refuses(
+            "(p) withdrawn without signoff",
+            "op",
+            &with(&base, |report| {
+                report.signoff_gaps = vec!["withdrawal:owner/repo#12".into()]
+            }),
+        );
+        let last = base.build_cohorts.last().unwrap().build;
+        fs::remove_file(evidence.out.join(format!("rc-subset/{}.json", last.0))).unwrap();
+        refuses("(r) last build subset missing", "r", &base);
+        evidence.rc_subset(last, false);
+        refuses("(r) last build subset failed", "r", &base);
+        evidence.rc_subset(last, true);
+        for verdict in [
+            WitnessVerdict::UnattestedMutation {
+                table: "claims".into(),
+                row_id: 1,
+                observed: 2,
+                attested: 1,
+                retracted: 0,
+            },
+            WitnessVerdict::TriggerSetDrift {
+                missing: vec!["claims_mutation_audit".into()],
+                unexpected: Vec::new(),
+            },
+            WitnessVerdict::WorktreeChanged {
+                job: JobRef {
+                    job: JobId::from("job-1"),
+                    attempt: 1,
+                },
+                from: JobCheckpointKind::AgentExited,
+                to: JobCheckpointKind::BeforeHarvest,
+            },
+            WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-1".into(),
+            },
+        ] {
+            let case = format!("(s) {verdict:?}");
+            refuses(
+                &case,
+                "ds",
+                &with(&base, |report| report.witness = vec![verdict]),
+            );
+        }
+        evidence.write_bytes(RAW_PATH, b"tampered\n");
+        refuses("(u) raw usage digest mismatch", "u", &base);
+        evidence.write_bytes(RAW_PATH, RAW);
+        refuses(
+            "(u) raw usage digest missing",
+            "u",
+            &with(&base, |report| report.control[0].raw_usage_digest.clear()),
+        );
+        refuses(
+            "(v) shadow pending",
+            "v",
+            &with(&base, |report| report.shadow = vec![shadow_pending()]),
+        );
+        assert_eq!(lock(&base), Vec::<String>::new(), "每個違反都已還原");
+    }
+
+    /// F-FRZ5：repo 凍結檔被改一欄（含重算 freeze_digest、只改 digest 欄、無法解析）→ (e) FreezeDrift、
+    /// `--finalize` 拒；與凍結一致時不出 (e)（反例：照常定稿）。
+    #[test]
+    fn m5_frz5_repo_freeze_drift_blocks_finalize() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let drift = |fixture: &Fixture| {
+            fixture
+                .finalize_refused(&evidence.out)
+                .iter()
+                .any(|blocker| blocker == "(e) FreezeDrift")
+        };
+        let blockers = fixture.finalize_refused(&evidence.out);
+        assert!(
+            !blockers
+                .iter()
+                .any(|blocker| matches!(blocker_letter(blocker), 'e' | 'l')),
+            "{blockers:?}"
+        );
+        let mut drifted = fixture.freeze.clone();
+        drifted.skip_cap += 1;
+        evidence.write("freeze.json", &drifted);
+        assert!(drift(&fixture), "改一欄");
+        drifted.freeze_digest = freeze_digest(&drifted);
+        evidence.write("freeze.json", &drifted);
+        assert!(drift(&fixture), "重算 digest 也不得蓋過庫內");
+        let mut relabelled = fixture.freeze.clone();
+        relabelled.freeze_digest = Digest([5; 32]);
+        evidence.write("freeze.json", &relabelled);
+        assert!(drift(&fixture), "只改 digest 欄");
+        evidence.write_bytes("freeze.json", b"{");
+        assert!(drift(&fixture), "無法解析");
+        evidence.write("freeze.json", &fixture.freeze);
+        assert!(!drift(&fixture), "還原後不得出 (e)");
+    }
+
+    /// F-BYP7：`--out` 所在 checkout HEAD＝m5-trial／m5-inject → 退出 3、只列 (n)、不組報表；＝m5-evidence →
+    /// 通過此項（其餘鎖照常判）；其他分支或不在 git checkout → 組報表並以 (n) 阻擋（反例：寫進 trial）。
+    #[test]
+    fn m5_byp7_finalize_out_dir_refused_on_trial_or_inject_checkout() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        for branch in ["m5-trial", "m5-inject"] {
+            evidence.checkout(branch);
+            let blockers = fixture.finalize_refused(&evidence.out);
+            assert_eq!(blockers.len(), 1, "{branch}: {blockers:?}");
+            assert!(
+                blockers[0].starts_with("(n)") && blockers[0].contains(branch),
+                "{blockers:?}"
+            );
+        }
+        evidence.checkout("m5-evidence");
+        let blockers = fixture.finalize_refused(&evidence.out);
+        assert!(
+            !blockers.iter().any(|blocker| blocker.starts_with("(n)")),
+            "{blockers:?}"
+        );
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(b)")),
+            "{blockers:?}"
+        );
+        evidence.checkout("scratch");
+        let blockers = fixture.finalize_refused(&evidence.out);
+        assert!(
+            blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("(n)") && blocker.contains("scratch")),
+            "{blockers:?}"
+        );
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(b)")),
+            "{blockers:?}"
+        );
+        let loose = fixture.root.path().join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        let blockers = fixture.finalize_refused(&loose);
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(n)")),
+            "{blockers:?}"
         );
     }
 }

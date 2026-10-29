@@ -476,7 +476,7 @@
 | # | 旅程 | 入口 | 成功訊號 | 出事時回復 | 機制 |
 |---|---|---|---|---|---|
 | J13 | 試跑前就緒檢查 | `thala-ctl m5 preflight`（host 蒐集＋容器內 `thala trial preflight`） | 首行 `OK`；逐項 `PASS`；輸出 `docs/m5-exit/preflight-<ts>.json` | 任一 `FAIL` → 退出 3 並列補救命令 | §5.2 |
-| J14 | 簽署並安裝凍結檔 | `thala-ctl exec trial freeze install --file docs/m5-exit/freeze.json`（檔案在 `m5-evidence` checkout） | `OK freeze=<digest> taxonomy=m5-taxonomy-1 price=<digest> rc=<build-id> route=<full\|no_copilot> trial=m5-trial@<base>` | digest／taxonomy／價格表／build-id／路由／分支／base commit 不符或已有 active → `REFUSED`；不得手改檔後硬裝 | §5.1 |
+| J14 | 簽署並安裝凍結檔 | owner 先把 `m5-evidence` checkout 的 `freeze.json`、`price-table.json`、`issues.json`、`signoffs.json` 放到 `$THALA_HOST_ROOT/config/m5-exit/`（容器內唯讀 bind `/etc/thala/m5-exit/`；J13 的 `preflight-<ts>.json` 已由 `thala-ctl m5 preflight` 另寫一份到同目錄），再執行 `thala-ctl exec trial freeze install --file /etc/thala/m5-exit/freeze.json`；ops hook 在該列記 `preflight_digest`（實作期修訂，WP4 review7 #4） | `OK freeze=<digest> taxonomy=m5-taxonomy-1 price=<digest> rc=<build-id> route=<full\|no_copilot> trial=m5-trial@<base>` | digest／taxonomy／價格表／build-id／路由／分支／base commit 不符或已有 active → `REFUSED`；同目錄最新的 preflight 證據（檔名 `preflight-YYYYMMDDTHHMMSSZ.json` 字典序最大者）不存在、非 `ready` 或 `build_id` ≠ 凍結 `rc_build_id` → `REFUSED`，訊息指向 J13（實作期修訂，WP4 review7 #4）；不得手改檔後硬裝 | §5.1、§5.2 |
 | J15 | 開 lane、提交 claim | `thala-ctl exec trial lane open … --signoff S`；`thala-ctl exec submit --file C [--lane L] [--spec-input B]…`（r4：無 `--parent`；子 claim 由 Core 自動建立，§11.2） | cohort claim 不帶 lane、target＝`m5-trial`；`thala report --cohort` 出現該 work item | issue 未登記、跳號無紀錄、授權 digest 不符、事後掛 lane、target 不在白名單 → `REFUSED`／ABORT | §5.3～§5.4、§5.9 |
 | J16 | 日常巡檢 | `thala-ctl m5 watch` | `envelope=within`、`disk_free`、`load`、並行數；追加 `watch.jsonl` | `warn`／`suspended` → J18 | §9.8 |
 | J17 | 記錄介入、處理未分類動作 | `thala-ctl exec intervene record …`；`thala-ctl exec intervene unclassified`；`… --classify <op-id> [--as <K>] [--signoff S] --reason …`（K 只能取凍結命令映射表的候選；四個不計入類必須帶 owner 簽註）；r4：break-glass 後在 GitHub 開 bug issue，再 `thala-ctl exec intervene follow-up --intervention I --issue N`（§6.5） | 未分類清單為空 | 未分類動作使 `--finalize` REFUSED；候選外的 K 或無簽註的不計入 → `REFUSED` | §6.4 |
@@ -1398,6 +1398,8 @@ pub struct OperatorActionRecord {
     pub mutating: bool,
     pub claim: Option<String>,
     pub declared_purpose: Option<String>, // 例 "gc_readback"、"uid_probe"、"c7_injection"；r2：由 thala-ctl 依命令固定對應產生，不收操作者輸入
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_digest: Option<String>, // （實作期修訂，WP4 review7 #4）只在 `exec trial freeze install --file /etc/thala/…` 列：凍結目錄最新 preflight 證據的 sha256；None 不序列化，hash payload 只在有值時含此鍵，舊列與鏈不變
     pub prev_hash: String,                // hash 鏈（前一行 sha256）
     pub hash: String,
 }
@@ -2060,6 +2062,8 @@ pub enum ReadinessOutcomeKind {
 pub struct ReadinessView {
     pub checks: Vec<(ReadinessCheckKind, ReadinessOutcomeKind, String)>, // 說明不含憑證
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<BuildId>, // （實作期修訂，WP4 review7 #4）preflight 由 HostFacts 的 build_id 填入；J14 install 要求最新證據 ready 且等於凍結 rc_build_id
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

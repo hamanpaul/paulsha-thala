@@ -326,12 +326,16 @@ fn readiness_with_egress(
         credential_scope_readiness(host, planned, &facts.discovery),
     ));
     checks.sort_by_key(|(kind, _)| *kind);
-    evaluate_readiness(
-        checks
-            .into_iter()
-            .map(|(kind, (outcome, detail))| (kind, outcome, detail))
-            .collect(),
-    )
+    ReadinessView {
+        // §5.2、J14（實作期修訂，WP4 review7 #4）：證據帶 HostFacts 的 build-id，供 freeze install 比對 rc_build_id。
+        build_id: host.build_id,
+        ..evaluate_readiness(
+            checks
+                .into_iter()
+                .map(|(kind, (outcome, detail))| (kind, outcome, detail))
+                .collect(),
+        )
+    }
 }
 
 /// §1.7 第 10 項（實作期修訂，m5-owner-43 連帶，WP4 review7）：m5-cohort 的 open issue 集合須與 issues.json
@@ -1153,7 +1157,10 @@ fn sanitized(view: ReadinessView) -> ReadinessView {
             }
         })
         .collect();
-    evaluate_readiness(checks)
+    ReadinessView {
+        build_id: view.build_id,
+        ..evaluate_readiness(checks)
+    }
 }
 
 fn credential_material(text: &str) -> bool {

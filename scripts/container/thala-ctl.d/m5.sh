@@ -645,7 +645,7 @@ for row in rows:
 }
 
 thala_ctl_m5_preflight() {
-  local work="" facts="" view_raw="" ready="" ts="" dest="" status=0
+  local work="" facts="" view_raw="" ready="" ts="" dest="" bind_copy="" status=0
   work="$(thala_ctl_m5_work_dir)"
   trap 'rm -rf "$work"' EXIT
   thala_ctl_m5_collect "$work"
@@ -660,6 +660,15 @@ thala_ctl_m5_preflight() {
     exit 4
   fi
   chmod 0644 "$dest"
+  # §5.2、J14（實作期修訂，WP4 review7 #4）：同一份證據另寫進 config bind（容器內 /etc/thala/m5-exit/），
+  # FAIL 也照寫；freeze install 與 ops hook 都取該目錄檔名最大的 preflight-*.json。正本仍在 docs/m5-exit/。
+  if [[ -n "${THALA_HOST_ROOT:-}" ]]; then
+    bind_copy="${THALA_HOST_ROOT}/config/m5-exit/preflight-${ts}.json"
+    if ! { mkdir -p "${THALA_HOST_ROOT}/config/m5-exit" && cp -- "$dest" "$bind_copy" && chmod 0644 "$bind_copy"; }; then
+      printf 'FAILED preflight 證據無法寫進 config/m5-exit\n'
+      exit 4
+    fi
+  fi
   if [[ "$ready" == "ready" && "$status" -eq 0 ]]; then
     printf 'OK preflight %s\n' "$dest"
     return 0

@@ -4,7 +4,7 @@
 
 use crate::agent::HarnessKind;
 use crate::authorization::AgentModel;
-use crate::ids::ClaimId;
+use crate::ids::{BuildId, ClaimId};
 use crate::intervention::JobCheckpointKind;
 use crate::job::JobRef;
 use crate::judgment_provider::JudgmentProxyEventRecord;
@@ -168,6 +168,10 @@ pub enum ReadinessOutcomeKind {
 pub struct ReadinessView {
     pub checks: Vec<(ReadinessCheckKind, ReadinessOutcomeKind, String)>, // 說明不含憑證
     pub ready: bool,
+    /// preflight 當下 HostFacts 的 build-id；J14 install 要求等於凍結的 `rc_build_id`（§5.2；實作期修訂，
+    /// WP4 review7 #4）。None 時不序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<BuildId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -303,7 +307,11 @@ pub fn evaluate_readiness(
         && checks
             .iter()
             .all(|(_, outcome, _)| *outcome != ReadinessOutcomeKind::Fail);
-    ReadinessView { checks, ready }
+    ReadinessView {
+        checks,
+        ready,
+        build_id: None,
+    }
 }
 
 const ALL_READINESS_CHECKS: [ReadinessCheckKind; 18] = [

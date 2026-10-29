@@ -303,6 +303,19 @@ fn m5_pre4_host_script_output_has_no_credential_stub() {
     assert_clean("preflight-file", &body);
     let view: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(view["ready"], false);
+    // §5.2、J14（實作期修訂，WP4 review7 #4）：同一份證據另寫進 config bind（容器內 /etc/thala/m5-exit/），
+    // FAIL 也照寫，讓最新一次 preflight 的結果約束 freeze install。
+    let copy = dir
+        .path()
+        .join("host/config/m5-exit")
+        .join(file.file_name().unwrap());
+    assert_eq!(
+        fs::read(&copy).expect("config bind 應有同名 preflight 證據"),
+        body.as_bytes(),
+        "config bind 的證據須與 docs/m5-exit 的正本逐位元相同"
+    );
+    let mode = fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "config bind 的 preflight 證據應為 0644");
     assert_clean(
         "docker-log",
         &fs::read_to_string(dir.path().join("docker.log")).unwrap(),

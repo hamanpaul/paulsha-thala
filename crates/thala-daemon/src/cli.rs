@@ -23,7 +23,7 @@ use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
     RuntimeRecord,
 };
-use thala_domain::measurement::{MeasurementFreezeRecord, RegisteredIssueRecord};
+use thala_domain::measurement::RegisteredIssueRecord;
 use thala_domain::projection::{
     DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion, MonitorQuery,
     MonitorReply, MonitorRequest, StatusView, SubmitPlacementRecord, SubmitRecord,
@@ -398,6 +398,7 @@ fn handle_command(
             claim_id,
             submit_placement(lane, spec_input)?,
             output.text,
+            environment,
         ),
         Commands::Status {
             claim,
@@ -671,6 +672,7 @@ fn submit(
     claim_id: Option<String>,
     placement: SubmitPlacementRecord,
     text: bool,
+    environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     if smoke && file.is_none() {
         let Some(claim_id) = claim_id else {
@@ -716,7 +718,7 @@ fn submit(
     } else {
         // §4.13 同步清單 6：placement 與登記清單在同一提交交易內套用 validate_submit_m5。無凍結、無 lane、
         // 無 spec input 時與 M4 相同（`submit_claim` 即以預設 placement 與空清單委派此入口）。
-        let registry = submit_issue_registry(config, &connection, &record, &placement)?;
+        let registry = submit_issue_registry(environment, &connection, &record, &placement)?;
         thala_store::write::submit_claim_m5(
             &connection,
             &record,
@@ -756,15 +758,16 @@ fn submit_placement(
     })
 }
 
-/// 凍結 evidence 分支上的登記清單（§5.3 第 1 點：`m5-evidence` 的 `docs/m5-exit/issues.json`）。
-const EVIDENCE_ISSUE_REGISTRY_PATH: &str = "docs/m5-exit/issues.json";
-const EVIDENCE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// J14 凍結包在容器內的位置：`$THALA_HOST_ROOT/config` 的唯讀 bind（§1.6 J14；實作期修訂，WP4 review7 #4）。
+const FREEZE_BUNDLE_DIR: &str = "/etc/thala/m5-exit";
+const FREEZE_ISSUE_REGISTRY_FILE: &str = "issues.json";
 
 /// 登記順序判定用的登記清單（§5.3 第 2 點）：只在凍結有效、提交不帶 lane 且授權綁該凍結時讀取。
-/// 來源是受管 repo 的 `refs/heads/<evidence_branch>:docs/m5-exit/issues.json`，內容必須等於凍結的
-/// `issue_registry_digest`；讀不到或不符時回空清單——store 只接受已有 `rc_defect_added` 事件的 issue（fail-closed）。
+/// 來源是 J14 凍結包的 `/etc/thala/m5-exit/issues.json`（與 freeze install 同一載體；實作期修訂，WP4 review7 #4），
+/// 內容必須等於凍結的 `issue_registry_digest`；讀不到或不符時回空清單——store 只接受已有 `rc_defect_added`
+/// 事件的 issue（fail-closed）。
 fn submit_issue_registry(
-    config: &DaemonConfig,
+    environment: &BTreeMap<String, String>,
     connection: &Connection,
     record: &SubmitRecord,
     placement: &SubmitPlacementRecord,
@@ -780,30 +783,34 @@ fn submit_issue_registry(
     if record.authorization.measurement_freeze != Some(freeze.freeze_digest) {
         return Ok(Vec::new());
     }
-    Ok(evidence_issue_registry(config, &freeze).unwrap_or_else(|| {
-        eprintln!(
-            "凍結 evidence 分支 {} 沒有與 issue_registry_digest 相符的 {EVIDENCE_ISSUE_REGISTRY_PATH}；只接受 RC 缺陷 issue",
-            freeze.evidence_branch
-        );
-        Vec::new()
-    }))
+    let path = freeze_bundle_dir(environment).join(FREEZE_ISSUE_REGISTRY_FILE);
+    Ok(fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<RegisteredIssueRecord>>(&bytes).ok())
+        .filter(|registry| {
+            thala_domain::digest::Digest::of(registry) == freeze.issue_registry_digest
+        })
+        .unwrap_or_else(|| {
+            eprintln!(
+                "凍結包登記清單 {} 讀不到或與 issue_registry_digest 不符；只接受 RC 缺陷 issue",
+                path.display()
+            );
+            Vec::new()
+        }))
 }
 
-fn evidence_issue_registry(
-    config: &DaemonConfig,
-    freeze: &MeasurementFreezeRecord,
-) -> Option<Vec<RegisteredIssueRecord>> {
-    let git = thala_git::cli::GitCli::open(&config.repo_dir).ok()?;
-    let object = format!(
-        "refs/heads/{}:{EVIDENCE_ISSUE_REGISTRY_PATH}",
-        freeze.evidence_branch
-    );
-    let output = git
-        .run_with_timeout(["cat-file", "blob", object.as_str()], EVIDENCE_GIT_TIMEOUT)
-        .ok()?;
-    let registry: Vec<RegisteredIssueRecord> = serde_json::from_slice(&output.stdout).ok()?;
-    (thala_domain::digest::Digest::of(&registry) == freeze.issue_registry_digest)
-        .then_some(registry)
+/// 凍結包目錄；test-support 可以 `THALA_TEST_M5_EXIT_DIR` 換成暫存目錄，測試不讀真實的 `/etc/thala`。
+fn freeze_bundle_dir(environment: &BTreeMap<String, String>) -> PathBuf {
+    #[cfg(feature = "test-support")]
+    if let Some(dir) = environment
+        .get("THALA_TEST_M5_EXIT_DIR")
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        return PathBuf::from(dir);
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = environment;
+    PathBuf::from(FREEZE_BUNDLE_DIR)
 }
 
 /// 提交的 store 錯誤：M5 提交規則（凍結、lane、登記順序、spec input、smoke）的拒絕為 `REFUSED`（退出 3），

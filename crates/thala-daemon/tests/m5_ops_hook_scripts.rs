@@ -2113,3 +2113,133 @@ fn minimal_config(state_db: &std::path::Path) -> String {
         db = state_db.display()
     )
 }
+
+/// §5.2、J14（實作期修訂，WP4 review7 #4）：`exec trial freeze install --file /etc/thala/…` 那一列帶凍結目錄
+/// （`/etc/thala/` 固定對應 `$THALA_HOST_ROOT/config/`）最新 preflight 證據的 sha256——最新＝檔名
+/// `preflight-YYYYMMDDTHHMMSSZ.json` 字典序最大者，與容器內 install 同一選法。supersede、其他命令、
+/// 無法對應的 `--file` 與沒有證據的目錄都不帶該欄；旗標值不入列；帶欄的列與舊列同鏈，domain 匯入驗證通過。
+#[test]
+fn m5_ops_hook_freeze_install_records_preflight_digest() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_daemon::cli_m5::ops::audit_ops_file;
+
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let exit_dir = env.host_root.join("config").join("m5-exit");
+    fs::create_dir_all(&exit_dir).expect("create config m5-exit");
+    fs::write(exit_dir.join("freeze.json"), b"{}\n").expect("write freeze.json");
+    let older = b"{\"checks\":[],\"ready\":false}\n".as_slice();
+    let latest = b"{\"checks\":[],\"ready\":true}\n".as_slice();
+    fs::write(exit_dir.join("preflight-20261029T000000Z.json"), older).expect("write older");
+    fs::write(exit_dir.join("preflight-20261029T010203Z.json"), latest).expect("write latest");
+    // 名稱不合 preflight-<ts>.json 的檔即使字典序更大也不算證據。
+    fs::write(exit_dir.join("preflight-zzzz.json"), b"ignored\n").expect("write odd name");
+    let empty_dir = env.host_root.join("config").join("no-evidence");
+    fs::create_dir_all(&empty_dir).expect("create empty bundle dir");
+    let expected = format!("{:x}", Sha256::digest(latest));
+
+    let cases: &[(&[&str], Option<&str>)] = &[
+        (
+            &["exec", "submit", "--file", "/etc/thala/m5-exit/claim.json"],
+            None,
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "install",
+                "--file",
+                "/etc/thala/m5-exit/freeze.json",
+            ],
+            Some(expected.as_str()),
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "install",
+                "--file=/etc/thala/m5-exit/freeze.json",
+            ],
+            Some(expected.as_str()),
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "supersede",
+                "--reason",
+                "/etc/thala/m5-exit/freeze.json",
+            ],
+            None,
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "install",
+                "--file",
+                "/etc/thala/no-evidence/freeze.json",
+            ],
+            None,
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "install",
+                "--file",
+                "/tmp/m5-exit/freeze.json",
+            ],
+            None,
+        ),
+        (
+            &[
+                "exec",
+                "trial",
+                "freeze",
+                "install",
+                "--file",
+                "/etc/thala/../config/m5-exit/freeze.json",
+            ],
+            None,
+        ),
+    ];
+    for (args, _) in cases {
+        let (code, stdout, stderr) = env.run_ctl(args, None);
+        assert_eq!(code, 0, "{args:?}: {stdout}{stderr}");
+    }
+
+    let raw = fs::read_to_string(env.ops_log_path()).expect("read ops.jsonl");
+    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
+    assert_eq!(lines.len(), cases.len(), "{raw}");
+    assert!(
+        !raw.contains("/etc/thala") && !raw.contains("/tmp/m5-exit"),
+        "旗標值不得入列：{raw}"
+    );
+    for ((args, digest), line) in cases.iter().zip(&lines) {
+        let row: serde_json::Value = serde_json::from_str(line).expect("ops 列為 JSON");
+        assert_eq!(
+            row.get("preflight_digest")
+                .and_then(serde_json::Value::as_str),
+            *digest,
+            "{args:?}: {line}"
+        );
+        let record: OperatorActionRecord =
+            serde_json::from_str(line).expect("parse OperatorActionRecord");
+        verify_hash(&record, line);
+    }
+    let records = env.read_ops_records();
+    assert_eq!(records[1].command, "exec trial freeze");
+    assert_eq!(records[3].command, "exec trial freeze");
+    let classified: BTreeSet<_> = records.iter().map(|row| row.op_id.clone()).collect();
+    assert_eq!(
+        audit_ops_file(&env.ops_log_path(), &classified, &BTreeMap::new(), &[]),
+        (OperatorAuditVerdict::Clean, BTreeSet::new()),
+        "帶 preflight_digest 的列須通過 domain 匯入的鏈驗證"
+    );
+}

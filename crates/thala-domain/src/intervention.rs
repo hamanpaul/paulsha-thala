@@ -183,7 +183,11 @@ pub struct OperatorActionRecord {
     pub mutating: bool,
     pub claim: Option<String>,
     pub declared_purpose: Option<String>, // r2：由 thala-ctl 依命令固定對應產生，不收操作者輸入
-    pub prev_hash: String,                // hash 鏈（前一行 sha256）
+    /// `exec trial freeze install` 列：凍結目錄最新 preflight 證據的 sha256（§5.2；實作期修訂，WP4 review7 #4）。
+    /// 其餘列為 None 且不序列化，舊列與 hash 鏈不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_digest: Option<String>,
+    pub prev_hash: String, // hash 鏈（前一行 sha256）
     pub hash: String,
 }
 
@@ -1337,6 +1341,7 @@ mod tests {
             mutating,
             claim: None,
             declared_purpose: None,
+            preflight_digest: None,
             prev_hash: prev.into(),
             hash: hash.into(),
         }

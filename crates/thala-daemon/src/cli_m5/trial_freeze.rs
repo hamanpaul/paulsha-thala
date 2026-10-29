@@ -1,6 +1,7 @@
 //! M5 WP4-2：`thala trial freeze install --file F` 的離線檢查與寫入（規格 §5.1 第 3 點、§4.14）。
 //!
-//! 離線檢查（只看凍結檔與同目錄檔案）：(a)(b)(c)(d)(e)(k)(l)(m)。
+//! 離線檢查（只看凍結檔與同目錄檔案）：(a)(b)(c)(d)(e)(k)(l)(m)，以及同目錄最新的 J13 preflight 證據
+//! （§5.2、J14；實作期修訂，WP4 review7 #4）。
 //! 外部事實檢查（WP4-3）：(f) RC build-id＝目前 Core release、(g) 路由、(i) 目標分支與 base commit、
 //! (j) tier 表綁定；這些在寫入前於同一連線上讀取 store 與受管 repo，不呼叫 docker。
 //! 任一不符 → `REFUSED`（退出 3）且不寫任何列。
@@ -20,6 +21,7 @@ use thala_domain::measurement::{
     freeze_digest, MeasurementFreezeRecord, OwnerSignoffRecord, PriceTableRecord,
     RegisteredIssueRecord, RouteVersionKind, SignoffSubjectKind, TAXONOMY_REVISION,
 };
+use thala_domain::trial::{evaluate_readiness, ReadinessView};
 use thala_git::cli::GitCli;
 use thala_store::connection::StoreError;
 
@@ -30,6 +32,11 @@ use crate::config::DaemonConfig;
 const PRICE_TABLE_FILE: &str = "price-table.json";
 const ISSUE_REGISTRY_FILE: &str = "issues.json";
 const SIGNOFF_FILE: &str = "signoffs.json";
+/// J13 證據檔名 `preflight-YYYYMMDDTHHMMSSZ.json`（m5.sh 的 `date -u +%Y%m%dT%H%M%SZ`）的前後綴。
+const PREFLIGHT_PREFIX: &str = "preflight-";
+const PREFLIGHT_SUFFIX: &str = ".json";
+/// preflight 證據不合格時的補救（J13）。
+const PREFLIGHT_REMEDY: &str = "先在 host 執行 J13 `thala-ctl m5 preflight` 至全項 PASS，再安裝";
 /// §5.1 第 3 點 (f)：目前 Core release 的連結（`release_root/current` → `build-<release>`）。
 const CURRENT_RELEASE_LINK: &str = "current";
 /// §5.1 第 3 點 (i)：RC image 的 source tree（Dockerfile 的 `THALA_BUILD_SOURCE_TREE`，與 revision label 同源）。
@@ -97,6 +104,7 @@ pub(crate) fn install(
     if !violations.is_empty() {
         return Err(refuse(&violations.join("；")));
     }
+    check_preflight(&freeze, dir)?;
 
     let connection = open_write(config)?;
     let active = thala_store::facts::load_active_measurement_freeze(&connection)
@@ -171,6 +179,53 @@ fn read_freeze(file: &Path) -> Result<MeasurementFreezeRecord, CliError> {
 fn read_sibling<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T, CliError> {
     let bytes = fs::read(dir.join(name)).map_err(|_| refuse(&format!("{name} 無法讀取")))?;
     serde_json::from_slice(&bytes).map_err(|_| refuse(&format!("{name} 格式錯誤")))
+}
+
+/// §5.2、J14（實作期修訂，WP4 review7 #4）：同目錄最新的 preflight 證據（檔名字典序最大者，與 ops hook 計算
+/// `preflight_digest` 同一選法）必須 ready（且與其 checks 一致），build-id 等於凍結的 `rc_build_id`。
+fn check_preflight(freeze: &MeasurementFreezeRecord, dir: &Path) -> Result<(), CliError> {
+    let latest = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| is_preflight_evidence_name(name))
+        .max()
+        .ok_or_else(|| refuse(&format!("凍結目錄沒有 preflight 證據；{PREFLIGHT_REMEDY}")))?;
+    let view: ReadinessView = fs::read(dir.join(&latest))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| refuse(&format!("{latest} 無法讀取或格式錯誤；{PREFLIGHT_REMEDY}")))?;
+    let build_id = view.build_id;
+    if !view.ready || !evaluate_readiness(view.checks).ready {
+        return Err(refuse(&format!(
+            "最新 preflight 證據 {latest} 未就緒；{PREFLIGHT_REMEDY}"
+        )));
+    }
+    if build_id != Some(freeze.rc_build_id) {
+        return Err(refuse(&format!(
+            "最新 preflight 證據 {latest} 的 build-id 與凍結 rc_build_id 不符；{PREFLIGHT_REMEDY}"
+        )));
+    }
+    Ok(())
+}
+
+/// `preflight-YYYYMMDDTHHMMSSZ.json`：中段恰為 8 位數字、`T`、6 位數字、`Z`。
+fn is_preflight_evidence_name(name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(PREFLIGHT_PREFIX)
+        .and_then(|rest| rest.strip_suffix(PREFLIGHT_SUFFIX))
+    else {
+        return false;
+    };
+    let bytes = stamp.as_bytes();
+    bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes[..8]
+            .iter()
+            .chain(&bytes[9..15])
+            .all(u8::is_ascii_digit)
 }
 
 /// (a) 凍結 digest 必須等於內容重算值。

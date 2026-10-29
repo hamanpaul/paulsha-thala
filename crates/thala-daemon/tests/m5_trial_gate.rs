@@ -343,6 +343,11 @@ impl Site {
         config
             .inherited_env
             .insert("THALA_BUILD_SOURCE_TREE".into(), tree.clone());
+        // 容器內 `/etc/thala/m5-exit/` 的測試替身（test-support）：submit 讀凍結登記清單不碰真實系統路徑。
+        config.inherited_env.insert(
+            M5_EXIT_DIR_ENV.into(),
+            config_bundle_dir(&runtime).to_string_lossy().into_owned(),
+        );
         let releases = runtime.root.path().join("releases");
         config.paths.release_root = releases.to_string_lossy().into_owned();
 
@@ -402,7 +407,8 @@ impl Site {
     }
 }
 
-/// 凍結包：freeze.json、price-table.json、issues.json、（可選）signoffs.json 同目錄（§5.1 第 3 點）。
+/// 凍結包：freeze.json、price-table.json、issues.json、（可選）signoffs.json 同目錄（§5.1 第 3 點），
+/// 以及 J13 的 preflight 證據（§5.2、J14；實作期修訂，WP4 review7 #4）。
 /// price／issues 以 JSON 值保存，讓測試可直接改成「檔案不合格」的形狀（例如缺欄位）。
 #[derive(Clone)]
 struct FreezeBundle {
@@ -410,6 +416,8 @@ struct FreezeBundle {
     price: Value,
     issues: Value,
     signoffs: Option<Value>,
+    /// `None`＝寫一份 build-id＝凍結 `rc_build_id` 的合格證據；`Some(files)`＝只寫這些（檔名, 內容）。
+    preflight: Option<Vec<(String, Value)>>,
 }
 
 impl FreezeBundle {
@@ -442,6 +450,7 @@ impl FreezeBundle {
             price,
             issues,
             signoffs: None,
+            preflight: None,
         }
     }
 
@@ -483,8 +492,76 @@ impl FreezeBundle {
                 let _ = fs::remove_file(dir.join("signoffs.json"));
             }
         }
+        for entry in fs::read_dir(dir).expect("列出凍結目錄") {
+            let path = entry.expect("凍結目錄項").path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("preflight-"))
+            {
+                fs::remove_file(&path).expect("移除舊 preflight 證據");
+            }
+        }
+        let preflight = self.preflight.clone().unwrap_or_else(|| {
+            vec![(
+                PREFLIGHT_EVIDENCE.into(),
+                ready_preflight_evidence(self.freeze.rc_build_id),
+            )]
+        });
+        for (name, view) in preflight {
+            fs::write(
+                dir.join(name),
+                serde_json::to_vec_pretty(&view).expect("preflight JSON"),
+            )
+            .expect("寫入 preflight 證據");
+        }
         dir.join("freeze.json")
     }
+}
+
+/// test-support：submit 讀凍結登記清單的目錄（替代容器內 `/etc/thala/m5-exit/`）。
+const M5_EXIT_DIR_ENV: &str = "THALA_TEST_M5_EXIT_DIR";
+
+/// 站台的 `/etc/thala/m5-exit/` 替身（owner 依 J14 放凍結包的 config bind）。
+fn config_bundle_dir(runtime: &common::TestRuntime) -> PathBuf {
+    runtime.root.path().join("etc-thala").join("m5-exit")
+}
+
+/// 預設的 J13 證據檔名（`thala-ctl m5 preflight` 的 `preflight-<date -u +%Y%m%dT%H%M%SZ>.json`）。
+const PREFLIGHT_EVIDENCE: &str = "preflight-20261029T000000Z.json";
+
+/// §1.7 的 18 項（ReadinessCheckKind 的 snake_case 名）。
+const READINESS_KINDS: [&str; 18] = [
+    "rc_build_id",
+    "schema_version",
+    "credentials",
+    "copilot_state",
+    "harness_discovery",
+    "quota_snapshot",
+    "disk",
+    "load",
+    "flaky_prerequisite",
+    "issue_supply",
+    "clock_skew",
+    "egress_sampler",
+    "trial_branch",
+    "host_egress_capture",
+    "tier_coverage",
+    "credential_scope",
+    "judgment_provider",
+    "follow_up_policy",
+];
+
+/// 合格的 J13 證據（ReadinessView）：18 項皆 pass、ready、build-id＝`build`。
+fn ready_preflight_evidence(build: BuildId) -> Value {
+    json!({
+        "checks": READINESS_KINDS
+            .iter()
+            .map(|kind| json!([kind, "pass", "fixture"]))
+            .collect::<Vec<_>>(),
+        "ready": true,
+        "build_id": build,
+    })
 }
 
 /// 與 domain 測試夾具同型的合法凍結欄位；digest 欄位由 [`FreezeBundle::valid_at`] 重算。
@@ -8038,7 +8115,19 @@ fn git_output_with_stdin(runtime: &common::TestRuntime, args: &[&str], input: &s
         .to_owned()
 }
 
+/// 把登記清單放進站台的 `/etc/thala/m5-exit/issues.json` 替身（J14 的 config bind；實作期修訂，WP4 review7 #4）。
+fn publish_config_registry(site: &Site, issues: &Value) {
+    let dir = config_bundle_dir(&site.runtime);
+    fs::create_dir_all(&dir).expect("建立 config m5-exit");
+    fs::write(
+        dir.join("issues.json"),
+        serde_json::to_vec_pretty(issues).expect("issues JSON"),
+    )
+    .expect("寫入 config issues.json");
+}
+
 /// 以 plumbing 建立（或改寫）受管 repo 的凍結 evidence 分支：tip 只含 `docs/m5-exit/issues.json`（§5.3 第 1 點）。
+/// review7 #4 後 submit 不再讀這裡；只用來證明登記清單的來源已改為 config bind。
 fn publish_evidence_registry(site: &Site, branch: &str, issues: &Value) {
     let runtime = &site.runtime;
     let file = runtime.root.path().join("evidence-issues.json");
@@ -8477,8 +8566,9 @@ fn m5_wp4_l1_smoke_submit_refused_while_freeze_active() {
     assert_eq!(claims, 0, "凍結有效時 smoke 不得寫入任何 claim");
 }
 
-/// WP4-L1：凍結有效且無 lane 時，CLI 從凍結 evidence 分支讀登記清單（digest 須等於凍結）並套登記順序；
-/// 讀不到或內容被改 → 只接受 RC 缺陷 issue（F-ISS1、F-ISS2 的 CLI 半邊）。
+/// WP4-L1：凍結有效且無 lane 時，CLI 從 J14 的 config bind（容器內 `/etc/thala/m5-exit/issues.json`；實作期修訂，
+/// WP4 review7 #4）讀登記清單（digest 須等於凍結）並套登記順序；讀不到或內容被改 → 只接受 RC 缺陷 issue
+/// （F-ISS1、F-ISS2 的 CLI 半邊）。受管 repo 的 evidence 分支上即使有相符的清單也不採用。
 #[test]
 fn m5_wp4_l1_cli_submit_applies_registry_order_under_freeze() {
     let site = Site::new(true);
@@ -8497,8 +8587,16 @@ fn m5_wp4_l1_cli_submit_applies_registry_order_under_freeze() {
         run_submit(&site, &record, &[])
     };
 
-    // evidence 分支尚無登記清單：登記 issue 也被拒，RC 缺陷 issue 仍可提交。
+    // config bind 尚無登記清單：登記 issue 也被拒，RC 缺陷 issue 仍可提交。
     assert_submit_refused(&site, &submit_issue(1), "cli-cohort-1", "無登記清單");
+    // evidence 分支上的相符清單不是來源（review7 #4）。
+    publish_evidence_registry(&site, &freeze.evidence_branch, &bundle.issues);
+    assert_submit_refused(
+        &site,
+        &submit_issue(1),
+        "cli-cohort-1",
+        "只有 evidence 分支的清單",
+    );
     let output = run_issue(
         &site,
         &[
@@ -8512,7 +8610,7 @@ fn m5_wp4_l1_cli_submit_applies_registry_order_under_freeze() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_submitted(&submit_issue(42), "RC 缺陷 issue");
 
-    publish_evidence_registry(&site, &freeze.evidence_branch, &bundle.issues);
+    publish_config_registry(&site, &bundle.issues);
     assert_submit_refused(
         &site,
         &submit_issue(2),
@@ -8523,12 +8621,12 @@ fn m5_wp4_l1_cli_submit_applies_registry_order_under_freeze() {
     assert_submitted(&submit_issue(2), "登記第 2 筆");
     assert_submit_refused(&site, &submit_issue(99), "cli-cohort-99", "登記清單外");
 
-    // evidence 分支的登記清單被改（拿掉 3）：digest 與凍結不符，不得據以放行 4。
+    // config bind 的登記清單被改（拿掉 3）：digest 與凍結不符，不得據以放行 4。
     let mut tampered = bundle.issues.as_array().expect("issues 陣列").clone();
     tampered.retain(|row| row["issue"]["issue"] != json!("3"));
-    publish_evidence_registry(&site, &freeze.evidence_branch, &Value::Array(tampered));
+    publish_config_registry(&site, &Value::Array(tampered));
     assert_submit_refused(&site, &submit_issue(4), "cli-cohort-4", "登記清單遭改");
-    publish_evidence_registry(&site, &freeze.evidence_branch, &bundle.issues);
+    publish_config_registry(&site, &bundle.issues);
     assert_submitted(&submit_issue(3), "還原後的第 3 筆");
     assert_eq!(
         thala_store::facts::load_claim_lane(&site_read(&site), &ClaimId::from("cli-cohort-3"))
@@ -8576,4 +8674,110 @@ fn m5_wp4_l1_submit_without_freeze_matches_m4_and_status_omits_lane() {
     let child = cli_record("cli-plain-child", &workflow, None, None);
     let output = run_submit(&site, &child, &["--parent", "cli-plain"]);
     assert_eq!(output.status.code(), Some(2), "--parent 應為未知參數");
+}
+
+// ---- WP4 review7 #4：J14 install 綁 J13 preflight 證據（§5.2、J14；實作期修訂）----
+
+/// install 拒絕時訊息須指向 J13 的補救命令。
+fn assert_points_to_j13(output: &Output, case: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("thala-ctl m5 preflight"),
+        "{case} 的拒絕訊息應指向 J13 `thala-ctl m5 preflight`：{stderr}"
+    );
+}
+
+/// 凍結目錄最新的 preflight 證據（檔名 `preflight-YYYYMMDDTHHMMSSZ.json` 字典序最大者）必須 ready，且 build-id
+/// 等於凍結的 `rc_build_id`；無證據、ready=false、build-id 不符或缺 → `REFUSED` 且不寫列；真 J13 全 PASS 的輸出 → 安裝。
+#[test]
+fn m5_frz_install_requires_ready_preflight_matching_build() {
+    // 無證據（含只有名稱不合格的檔）→ REFUSED。
+    let site = Site::new(true);
+    let mut bundle = FreezeBundle::valid(&site);
+    for (case, files) in [
+        ("沒有 preflight 證據", Vec::new()),
+        (
+            "檔名不合 preflight-<ts>.json",
+            vec![(
+                "preflight-latest.json".to_owned(),
+                ready_preflight_evidence(site.rc_build),
+            )],
+        ),
+    ] {
+        bundle.preflight = Some(files);
+        let (output, rows) = attempt(&site, &bundle);
+        assert_refused_without_row(&output, rows, case);
+        assert_points_to_j13(&output, case);
+    }
+
+    // build-id 不符、或證據沒有 build-id（凍結前缺 HostFacts build_id）→ REFUSED。
+    let mut flipped = site.rc_build.0 .0;
+    flipped[0] ^= 1;
+    let mut mismatched = ready_preflight_evidence(BuildId(Digest(flipped)));
+    let mut missing = ready_preflight_evidence(site.rc_build);
+    missing
+        .as_object_mut()
+        .expect("ReadinessView 物件")
+        .remove("build_id");
+    // ready=true 但 checks 含 fail（與 checks 不一致的證據）→ REFUSED。
+    let mut inconsistent = ready_preflight_evidence(site.rc_build);
+    inconsistent["checks"][0][1] = json!("fail");
+    for (case, view) in [
+        ("build-id 不符", mismatched.clone()),
+        ("證據缺 build-id", missing),
+        ("ready 與 checks 不一致", inconsistent),
+    ] {
+        bundle.preflight = Some(vec![(PREFLIGHT_EVIDENCE.to_owned(), view)]);
+        let (output, rows) = attempt(&site, &bundle);
+        assert_refused_without_row(&output, rows, case);
+        assert_points_to_j13(&output, case);
+    }
+
+    // 真 J13 的 FAIL 輸出（無草稿、無 active 凍結 → 路由項 Fail）：ready=false → REFUSED。
+    record_egress_sample(&site, unix_ms());
+    let failed = preflight_view(&site, &preflight_host(&site));
+    assert_eq!(failed["ready"], false, "{failed}");
+    assert_eq!(
+        failed["build_id"],
+        json!(site.rc_build),
+        "preflight 證據應帶 HostFacts 的 build-id：{failed}"
+    );
+    bundle.preflight = Some(vec![(PREFLIGHT_EVIDENCE.to_owned(), failed.clone())]);
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "preflight FAIL");
+    assert_points_to_j13(&output, "preflight FAIL");
+
+    // 最新者為準：舊的 ready、新的 FAIL → REFUSED（不得挑舊的通過證據）。
+    bundle.preflight = Some(vec![
+        (
+            "preflight-20261029T000000Z.json".to_owned(),
+            ready_preflight_evidence(site.rc_build),
+        ),
+        ("preflight-20261029T000001Z.json".to_owned(), failed.clone()),
+    ]);
+    let (output, rows) = attempt(&site, &bundle);
+    assert_refused_without_row(&output, rows, "最新證據為 FAIL");
+
+    // HostFacts 沒有 build_id 時證據不帶該鍵（舊格式不變）。
+    let mut host = preflight_host(&site);
+    host.as_object_mut()
+        .expect("HostFacts 物件")
+        .remove("build_id");
+    let without = preflight_view(&site, &host);
+    assert!(without.get("build_id").is_none(), "{without}");
+
+    // 正常：真 J13（草稿通過）全 PASS 的輸出作為最新證據 → 安裝成功；較舊的 FAIL 證據不影響。
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = serde_json::to_value(&bundle.freeze).expect("草稿 JSON");
+    let ready = preflight_view(&site, &host);
+    assert_eq!(ready["ready"], true, "{ready}");
+    assert_eq!(ready["build_id"], json!(site.rc_build), "{ready}");
+    mismatched["ready"] = json!(false);
+    bundle.preflight = Some(vec![
+        ("preflight-20261029T000000Z.json".to_owned(), mismatched),
+        ("preflight-20261029T000001Z.json".to_owned(), failed),
+        ("preflight-20261029T120000Z.json".to_owned(), ready),
+    ]);
+    let (output, rows) = attempt(&site, &bundle);
+    assert_installed(&output, rows, "J13 全 PASS 後安裝");
 }

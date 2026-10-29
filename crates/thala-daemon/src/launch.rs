@@ -151,6 +151,15 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     let Some(isolation) = isolation else {
         return Ok(Vec::new());
     };
+    // ISO-7 全域停派：容器模式下有任何未裁決的隔離事故時，本輪不 launch 任何 job（含 local gate 的
+    // candidate gate）；讀取失敗不當空集合。harvest、cancel 與 UID 清理不經本函式，照常進行。
+    if isolation_halt_applies(config)
+        && !thala_store::facts::load_unresolved_isolation_incidents(connection)
+            .map_err(store_io)?
+            .is_empty()
+    {
+        return Ok(Vec::new());
+    }
     let mut refresh = BTreeSet::new();
     let jobs = thala_store::facts::load_launchable_jobs(connection).map_err(store_io)?;
     for job in jobs {
@@ -230,7 +239,7 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 continue;
             }
         }
-        if let Err(error) = launch_one(
+        match launch_one(
             config,
             connection,
             runtime_instance_id,
@@ -243,13 +252,22 @@ pub fn launch_ready_jobs_with_runtime_timeout(
             process_tree,
             runtime_record_timeout,
         ) {
-            eprintln!(
-                "launch failed for {}@{}: {error}",
-                job.r#ref.job, job.r#ref.attempt
-            );
+            Ok(LaunchStep::Continue) => {}
+            Ok(LaunchStep::HaltRound) => break,
+            Err(error) => {
+                eprintln!(
+                    "launch failed for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+            }
         }
     }
     Ok(refresh.into_iter().collect())
+}
+
+/// ISO-7：全域停派與隔離事故只在容器部署生效；Local 部署維持 M1～M4 行為。
+fn isolation_halt_applies(config: &crate::config::DaemonConfig) -> bool {
+    config.deployment == crate::config::DeploymentKind::Container
 }
 
 fn daemon_shutdown_requested() -> bool {
@@ -607,7 +625,7 @@ fn launch_one(
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
     runtime_record_timeout: Duration,
-) -> io::Result<()> {
+) -> io::Result<LaunchStep> {
     if config.deployment == crate::config::DeploymentKind::Container
         && isolation == JobIsolation::SameUidOptIn
     {
@@ -617,7 +635,7 @@ fn launch_one(
             job: Some(job.r#ref.clone()),
             detail: "容器模式拒絕同 UID 後備".to_owned(),
         });
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     let runtime_dir = runtime_directory(config, job);
     let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
@@ -633,7 +651,7 @@ fn launch_one(
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     if path_exists_without_following(&job_home)? || path_exists_without_following(&skill_mount)? {
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     let result = launch_one_inner(
         config,
@@ -681,6 +699,23 @@ enum LaunchAuthorization {
     Deferred,
     NotStarted,
     UidPoolExhausted(thala_domain::job::UidPoolKind),
+    /// ISO-7：交易內重查到未裁決的隔離事故，或讀不到事故集合：交易已回滾，不寫 launch 中登記。
+    IsolationHalt,
+}
+
+/// ISO-7：一個 job 的 launch 嘗試結束後，本輪是否繼續處理下一個 job。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchStep {
+    Continue,
+    /// 隔離拒絕點已處置（不論事故寫入成功與否），或授權時重查到未裁決事故：本輪不再 launch。
+    HaltRound,
+}
+
+/// ISO-7：authorize 之後、spawn 之前屬於隔離面的拒絕點，對應 `isolation_incidents` 的 phase／kind。
+struct IsolationRefusal {
+    phase: &'static str,
+    kind: &'static str,
+    reason: String,
 }
 
 /// 以唯讀快照判斷該 job 的 provider 是否仍在 deadline 內。
@@ -710,6 +745,23 @@ fn authorize_launch(
     let authorization =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(store_io)?;
+    // ISO-7：與 begin_launch 同一筆交易重查全域停派；讀取失敗即拒絕授權，不當空集合。
+    if isolation_halt_applies(config) {
+        let halted = match thala_store::facts::load_unresolved_isolation_incidents(&authorization) {
+            Ok(incidents) => !incidents.is_empty(),
+            Err(error) => {
+                eprintln!(
+                    "[thala] isolation incident recheck failed for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+                true
+            }
+        };
+        if halted {
+            drop(authorization);
+            return Ok(LaunchAuthorization::IsolationHalt);
+        }
+    }
     let deadlines = match crate::harvest::provider_throttle_deadlines(&authorization, config, now) {
         Ok(deadlines) => deadlines,
         Err(error) => {
@@ -777,11 +829,11 @@ fn launch_one_inner(
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
     runtime_record_timeout: Duration,
-) -> io::Result<()> {
+) -> io::Result<LaunchStep> {
     // 唯讀預檢：provider deadline 未到就不建任何 per-job 目錄或 worktree，
     // 避免每個 tick 重做準備再搬進 isolation_root。交易內重查（authorize_launch）仍是競態防線。
     if provider_deadline_pending(connection, config, job)? {
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     let resolved_stage = thala_domain::next_step::stage_for_ready_job(initial_facts, &job.stage)
         .ok_or_else(|| invalid_data("Ready job has no matching stage"))?;
@@ -808,7 +860,7 @@ fn launch_one_inner(
                 job: Some(job.r#ref.clone()),
                 detail: format!("launch provider classification failed: {error}"),
             });
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         Err(error) => return Err(error),
     };
@@ -850,12 +902,12 @@ fn launch_one_inner(
             job: Some(job.r#ref.clone()),
             detail: format!("config_invalid: {error}（model {}）", job.agent_model.model),
         });
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     if let Err(refusals) = initial_recheck.may_launch() {
         thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
             .map_err(store_io)?;
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     let needs_worktree = stage_needs_worktree(job, stage);
     let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
@@ -880,7 +932,7 @@ fn launch_one_inner(
                     job.agent_model.model
                 ),
             });
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         None => None,
     };
@@ -910,7 +962,7 @@ fn launch_one_inner(
         // the five LaunchRecheck conditions still hold, as for other preparation refusals.
         thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
             .map_err(store_io)?;
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     let mut resolved_checkout = None;
     if needs_worktree {
@@ -932,7 +984,7 @@ fn launch_one_inner(
                 job: Some(job.r#ref.clone()),
                 detail,
             });
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         // m3-wp12b-r6-rulings (a)：checkout 在建立任何 per-job 目錄之前解析。candidate ref 無法解析時與不安全
         // 路徑相同處理：job 維持 Ready、不 spawn、不逐 tick 建立並隔離目錄，只寫 doctor WorktreeAddFailed。
@@ -948,7 +1000,7 @@ fn launch_one_inner(
                 detail: "連續三次 worktree 準備失敗（含 candidate ref 無法解析），停止解析與準備"
                     .to_owned(),
             });
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         match checkout_for_job(config, initial_facts, job) {
             Ok(checkout) => resolved_checkout = Some(checkout),
@@ -962,7 +1014,7 @@ fn launch_one_inner(
                     job: Some(job.r#ref.clone()),
                     detail,
                 });
-                return Ok(());
+                return Ok(LaunchStep::Continue);
             }
         }
     }
@@ -982,7 +1034,7 @@ fn launch_one_inner(
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let owner = if config.deployment == crate::config::DeploymentKind::Container {
         // Preparation remains inaccessible to every pool UID until the durable lease is known.
-        Some((0, 0))
+        Some(container_root_owner(0))
     } else if isolation == JobIsolation::UidSeparated {
         config.persona_uids.get(&job.persona).copied()
     } else {
@@ -1000,7 +1052,7 @@ fn launch_one_inner(
         config.core_uid.map(|(uid, gid)| {
             if config.deployment == crate::config::DeploymentKind::Container {
                 // Baselines and launch inputs remain root-owned and Core-readable.
-                (0, gid)
+                container_root_owner(gid)
             } else {
                 (uid, gid)
             }
@@ -1077,7 +1129,7 @@ fn launch_one_inner(
         if !diagnostics.is_empty() || !doctor.is_empty() {
             doctor_entries.extend(doctor);
             isolate_unlaunched(connection, config, job, &[&runtime_dir, &job_home])?;
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         checkout_baseline_digest = baseline;
         worktree_path = Some(intent.path);
@@ -1107,7 +1159,7 @@ fn launch_one_inner(
                 job,
                 &[&runtime_dir, &job_home, &skill_mount],
             )?;
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
     };
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSkillsMaterialized);
@@ -1328,7 +1380,7 @@ fn launch_one_inner(
             job,
             &[&runtime_dir, &job_home, &skill_mount],
         )?;
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     };
     let refreshed_recheck = thala_domain::agent::launch_recheck_for(
         refreshed_job,
@@ -1350,7 +1402,7 @@ fn launch_one_inner(
             job,
             &[&runtime_dir, &job_home, &skill_mount],
         )?;
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     if config.deployment == crate::config::DeploymentKind::Container {
         if let LaunchKind::Gate {
@@ -1371,7 +1423,7 @@ fn launch_one_inner(
                     job,
                     &[&runtime_dir, &job_home, &skill_mount],
                 )?;
-                return Ok(());
+                return Ok(LaunchStep::Continue);
             }
         }
     }
@@ -1383,7 +1435,7 @@ fn launch_one_inner(
             job,
             &[&runtime_dir, &job_home, &skill_mount],
         )?;
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
     match authorize_launch(connection, config, job, isolation)? {
         LaunchAuthorization::Started => {}
@@ -1394,7 +1446,7 @@ fn launch_one_inner(
                 job,
                 &[&runtime_dir, &job_home, &skill_mount],
             )?;
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         LaunchAuthorization::UidPoolExhausted(pool) => {
             doctor_entries.push(DoctorEntry {
@@ -1409,13 +1461,52 @@ fn launch_one_inner(
                 job,
                 &[&runtime_dir, &job_home, &skill_mount],
             )?;
-            return Ok(());
+            return Ok(LaunchStep::Continue);
+        }
+        LaunchAuthorization::IsolationHalt => {
+            archive_isolation_refusal(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+                false,
+                doctor_entries,
+            );
+            return Ok(LaunchStep::HaltRound);
         }
     }
     // 租約在 begin_launch 的 IMMEDIATE 交易內取得（§13.6 第 31 列，WP3）；此行只把交易內已取得的
-    // 租約結果落到 job 環境（WP8）。
-    crate::uid_lease::lease_apply(connection, config, &job.r#ref)?;
-    crate::cred_grant::materialize(connection, config, &job.r#ref)?;
+    // 租約結果落到 job 環境（WP8）。ISO-7：此後的拒絕點已持有租約，一律先寫隔離事故再封存（見
+    // [`refuse_for_isolation`]）；租約套用的任何失敗都使租約 UID 的 attempt 路徑處於無法確認的狀態，
+    // 與「UID 不安全或已有程序」同記 lease_unsafe。
+    if let Err(error) = crate::uid_lease::lease_apply(connection, config, &job.r#ref) {
+        return Ok(refuse_for_isolation(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+            IsolationRefusal {
+                phase: "launch_prepare",
+                kind: "lease_unsafe",
+                reason: format!("UID 租約套用被拒：{error}"),
+            },
+            doctor_entries,
+        ));
+    }
+    if let Err(error) = crate::cred_grant::materialize(connection, config, &job.r#ref) {
+        return Ok(refuse_for_isolation(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+            IsolationRefusal {
+                phase: "launch_prepare",
+                kind: "credential_failed",
+                reason: format!("憑證授予失敗：{error}"),
+            },
+            doctor_entries,
+        ));
+    }
     m5_config_probe_hook();
     if config.deployment == crate::config::DeploymentKind::Container {
         if let Some((uid, gid)) = crate::uid_lease::active_lease_identity(connection, &job.r#ref)? {
@@ -1434,7 +1525,8 @@ fn launch_one_inner(
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
     // §9.3 第 2 點（WP8-8）：每個有 harness 的 launch job 都把白名單解析寫入 store（gate／Local job 無 harness，不寫）。
-    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。
+    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。ISO-7：容器模式下另記隔離事故
+    // （本 attempt 缺少外連判定所需的白名單證據，kind=missing）。
     let allowlist_record =
         record_launch_allowlist(connection, config, &job.r#ref, &job.agent_model);
     if let Err(error) = allowlist_record {
@@ -1442,6 +1534,20 @@ fn launch_one_inner(
             "[thala] egress allowlist record failed for {}@{}: {error}",
             job.r#ref.job, job.r#ref.attempt
         );
+        if isolation_halt_applies(config) {
+            return Ok(refuse_for_isolation(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+                IsolationRefusal {
+                    phase: "launch_prepare",
+                    kind: "missing",
+                    reason: format!("外連白名單紀錄失敗：{error}"),
+                },
+                doctor_entries,
+            ));
+        }
         isolate_unlaunched(
             connection,
             config,
@@ -1449,30 +1555,24 @@ fn launch_one_inner(
             &[&runtime_dir, &job_home, &skill_mount],
         )?;
         thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
-        return Ok(());
+        return Ok(LaunchStep::Continue);
     }
 
     // §13.4「探針前置」掛點（WP8）：wrapper 啟動前、設定檔寫入之後，以租約 UID 跑 BeforeAgent
     // 隔離探針並寫 isolation_probes（規格 §9.1 第 2 點）。探針失敗、逾時、schema 拒收，或回報洩漏／
-    // 殘留時持久化 doctor 並拒絕 spawn（§9.1(6) stop-the-line）。isolation_run 為 unix-only。
+    // 殘留時記 doctor、寫隔離事故並拒絕 spawn（§9.1(6) stop-the-line；ISO-7）。isolation_run 為 unix-only。
     #[cfg(unix)]
-    if config.deployment == crate::config::DeploymentKind::Container
-        && !crate::isolation_run::before_agent_allows_spawn(
-            connection,
-            config,
-            &job.r#ref,
-            &job.claim,
-            doctor_entries,
-        )
-    {
-        isolate_unlaunched(
-            connection,
-            config,
-            job,
-            &[&runtime_dir, &job_home, &skill_mount],
-        )?;
-        thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
-        return Ok(());
+    if config.deployment == crate::config::DeploymentKind::Container {
+        if let Some(refusal) = before_agent_refusal(connection, config, job, doctor_entries) {
+            return Ok(refuse_for_isolation(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+                refusal,
+                doctor_entries,
+            ));
+        }
     }
 
     // §13.4 worktree 摘要掛點（WP8-4）：BeforeAgent 檢查點，wrapper 啟動之前。摘要失敗只記 stderr；
@@ -1595,7 +1695,7 @@ fn launch_one_inner(
                     });
                 }
             }
-            return Ok(());
+            return Ok(LaunchStep::Continue);
         }
         Err(error) => return Err(error),
     };
@@ -1611,7 +1711,125 @@ fn launch_one_inner(
     )
     .map_err(store_io)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSqliteLaunch);
-    Ok(())
+    Ok(LaunchStep::Continue)
+}
+
+/// §9.1(6)、ISO-7：BeforeAgent 探針的型別化判定。乾淨回 `None`；洩漏、殘留、schema 拒收或探針錯誤回對應的
+/// 事故分類，並把 doctor 併入本輪清單（`ProbeResultRejected` 只在本輪回報；其餘每輪另由 store 重建）。
+#[cfg(unix)]
+fn before_agent_refusal(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+    doctor_entries: &mut Vec<DoctorEntry>,
+) -> Option<IsolationRefusal> {
+    use crate::isolation_run::ProbeError;
+    use thala_domain::projection::DoctorKind;
+
+    let (kind, doctor_kind, reason) =
+        match crate::isolation_run::run_before_agent_probe(connection, config, &job.r#ref) {
+            Ok(record) if record.leaked.is_empty() && record.residue_found == 0 => return None,
+            Ok(record) if !record.leaked.is_empty() => (
+                "leak",
+                DoctorKind::IsolationLeak,
+                format!("隔離探針發現洩漏：{}", record.leaked.join(", ")),
+            ),
+            Ok(record) => (
+                "residue",
+                DoctorKind::IsolationLeak,
+                format!("隔離探針發現殘留檔案：{} 筆", record.residue_found),
+            ),
+            Err(error @ ProbeError::Rejected(_)) => (
+                "probe_rejected",
+                DoctorKind::ProbeResultRejected,
+                format!("before-agent 探針失敗：{error}"),
+            ),
+            Err(error) => (
+                "probe_error",
+                DoctorKind::IsolationLeak,
+                format!("缺少隔離探針檢查點紀錄：{error}"),
+            ),
+        };
+    let entry = DoctorEntry {
+        kind: doctor_kind,
+        claim: Some(job.claim.clone()),
+        job: Some(job.r#ref.clone()),
+        detail: reason.clone(),
+    };
+    if !doctor_entries.contains(&entry) {
+        doctor_entries.push(entry);
+    }
+    Some(IsolationRefusal {
+        phase: "before_agent",
+        kind,
+        reason,
+    })
+}
+
+/// ISO-7：authorize 之後的隔離拒絕點。先寫隔離事故（job 留 Ready、UID lease 依 ISO-1 守衛保持持有），
+/// 再照舊封存未啟動準備並清除 launch 中登記。事故寫入成功與否都回 `HaltRound`：寫入成功時，後續由
+/// 下一輪開頭與 authorize 的重查全域停派；寫入失敗時本輪不得再 launch 其他 job（fail-closed）。
+fn refuse_for_isolation(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+    paths: &[&Path],
+    refusal: IsolationRefusal,
+    doctor_entries: &mut Vec<DoctorEntry>,
+) -> LaunchStep {
+    eprintln!(
+        "[thala] isolation refusal for {}@{} ({}／{}): {}",
+        job.r#ref.job, job.r#ref.attempt, refusal.phase, refusal.kind, refusal.reason
+    );
+    if let Err(error) = thala_store::write::record_isolation_incident(
+        connection,
+        &job.r#ref,
+        &job.claim,
+        refusal.phase,
+        refusal.kind,
+        &refusal.reason,
+        unix_now(),
+    ) {
+        eprintln!(
+            "[thala] isolation incident record failed for {}@{}: {error}; no further launch this round",
+            job.r#ref.job, job.r#ref.attempt
+        );
+    }
+    archive_isolation_refusal(connection, config, job, paths, true, doctor_entries);
+    LaunchStep::HaltRound
+}
+
+/// ISO-7：停派或隔離拒絕後封存未啟動準備；`pending` 為 true 時再清除 launch 中登記。封存失敗只記
+/// doctor 並保留登記，交給下一輪 rediscover 的既有復原路徑，本輪照樣停派。
+fn archive_isolation_refusal(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+    paths: &[&Path],
+    pending: bool,
+    doctor_entries: &mut Vec<DoctorEntry>,
+) {
+    if let Err(error) = isolate_unlaunched(connection, config, job, paths) {
+        doctor_entries.push(DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::JobUndetermined,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: format!("isolation refusal archive failed: {error}"),
+        });
+        eprintln!(
+            "isolation refusal archive failed for {}@{}: {error}",
+            job.r#ref.job, job.r#ref.attempt
+        );
+        return;
+    }
+    if pending {
+        if let Err(error) = thala_store::write::clear_launch_pending(connection, &job.r#ref) {
+            eprintln!(
+                "isolation refusal could not clear launch pending for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
 }
 
 /// m3-wp7-r9-rulings：claim 與 job id 必須是安全的單一路徑元件，只含 ASCII 英數字與 `.`、`_`、`-`，
@@ -2596,6 +2814,37 @@ fn isolate_paths(
         }
     }
     Ok(())
+}
+
+// ISO-7 測試接縫：非 root 測試無法把容器 launch 的準備目錄與 runtime 檔 chown 給 root。覆寫只替換這個
+// root 擁有者；租約、探針、事故與封存流程不變。未設定時正式路徑不變（真 UID 的驗收由 WP18 root 步驟執行）。
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CONTAINER_ROOT_OWNER_OVERRIDE: std::cell::Cell<Option<(u32, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 測試把容器 launch 準備的 root 擁有者換成測試行程自己的 UID／GID（非 root 環境）。
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "擁有者覆寫必須留到測試結束才還原"]
+pub fn override_container_root_owner_for_test(owner: Option<(u32, u32)>) -> impl Drop {
+    struct Guard(Option<(u32, u32)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0;
+            CONTAINER_ROOT_OWNER_OVERRIDE.with(|slot| slot.set(previous));
+        }
+    }
+    Guard(CONTAINER_ROOT_OWNER_OVERRIDE.with(|slot| slot.replace(owner)))
+}
+
+/// 容器模式下準備目錄與 runtime 檔的擁有者：root 與 `gid`。
+fn container_root_owner(gid: u32) -> (u32, u32) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(owner) = CONTAINER_ROOT_OWNER_OVERRIDE.with(std::cell::Cell::get) {
+        return owner;
+    }
+    (0, gid)
 }
 
 fn unix_now() -> u64 {
@@ -4032,7 +4281,8 @@ mod pi_provider_launch_tests {
                 &mut wrappers,
                 &process_tree,
                 Duration::from_millis(1),
-            );
+            )
+            .map(|_| ());
             (result, process_tree.0.get())
         }
 

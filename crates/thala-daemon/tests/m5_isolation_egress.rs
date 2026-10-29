@@ -25,6 +25,8 @@ mod m5_egress_provider;
 
 mod m5_iso4_rediscover;
 
+mod m5_iso7_launch;
+
 // F-AUD11 CLI 邊界：uid-probe 必須有自己的無參數 clap 子命令，不能落回任意尾隨參數 stub。
 #[test]
 fn m5_aud11_exec_root_m5_items_fixed_argv_no_free_params() {
@@ -1040,7 +1042,7 @@ fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
         &connection,
         "ri-iso5-stop",
         Some(JobIsolation::UidSeparated),
-        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
         &mut doctor,
         &mut wrappers,
         &tree,
@@ -1052,17 +1054,56 @@ fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
         "探針洩漏不得呼叫 spawn_wrapper：{doctor:?}"
     );
     assert!(wrappers.is_empty(), "{doctor:?}");
-    let stored: Vec<thala_domain::projection::DoctorEntry> =
-        fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+    // ISO-7：持久狀態是隔離事故列（launch 不寫 daemon-doctor.json）；doctor 每輪由 store 重建。
+    let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
     assert!(
-        stored.iter().any(|entry| {
-            entry.kind == DoctorKind::IsolationLeak && entry.detail.contains("/peer/secret")
-        }),
-        "必須持久化洩漏 doctor：stored={stored:?} doctor={doctor:?}"
+        incidents.len() == 1
+            && incidents[0].1 == job.r#ref
+            && (incidents[0].3.as_str(), incidents[0].4.as_str()) == ("before_agent", "leak"),
+        "探針洩漏必須先寫隔離事故：{incidents:?} {doctor:?}"
     );
+    assert!(
+        thala_daemon::isolation_run::store_derived_doctor_entries(&connection)
+            .iter()
+            .any(|entry| {
+                entry.kind == DoctorKind::IsolationLeak && entry.job.as_ref() == Some(&job.r#ref)
+            }),
+        "doctor 必須由 store 的事故重建 IsolationLeak：{doctor:?}"
+    );
+    let pending: bool = connection
+        .query_row(
+            "SELECT launch_pending_seq IS NOT NULL FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!pending, "launch 中登記必須清除");
+    assert!(
+        thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .iter()
+            .any(|lease| lease.job == job.r#ref && lease.uid == 39_999),
+        "事故清理前 UID lease 保持持有"
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let blocked = match thala_domain::next_step::derive_next_step(
+        &facts,
+        &thala_testkit::builders::facts_git_for_test(&facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => {
+            step.actions().iter().any(|action| {
+                matches!(
+                    action,
+                    thala_domain::next_step::NextAction::Blocked {
+                        reason: thala_domain::next_step::BlockedReason::IsolationIncident { .. },
+                    }
+                )
+            })
+        }
+        thala_domain::next_step::Derivation::Close(_) => false,
+    };
+    assert!(blocked, "claim 必須 Blocked(IsolationIncident)");
     let probes = thala_store::facts::load_isolation_probes(&connection).unwrap();
     assert!(
         probes
@@ -1080,6 +1121,20 @@ fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
         matches!(state, JobState::Ready),
         "拒絕 spawn 後 job 不得進入 launched：{state:?}"
     );
+    // 全域停派：下一輪不 launch 任何 job。
+    let mut doctor = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-iso5-stop",
+        Some(JobIsolation::UidSeparated),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor,
+        &mut wrappers,
+        &tree,
+    )
+    .unwrap();
+    assert_eq!(tree.spawn_count(), 0, "事故未裁決時全域停派：{doctor:?}");
 }
 
 /// 第四次審查 #1c：容器 `UidSeparated` 下 Core 以非 root 執行，讀不到 0700 job HOME 與 0600 worktree 檔。

@@ -9887,3 +9887,7 @@ pub mod m5_child_claims {
 #[cfg(test)]
 #[path = "../tests/m5_wp16/core_loop_tests.rs"]
 mod m5_wp16_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_wp16/workflow_samples_tests.rs"]
+mod m5_wp16_workflow_tests;

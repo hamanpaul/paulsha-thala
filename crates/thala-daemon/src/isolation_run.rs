@@ -773,10 +773,10 @@ pub fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> Isolation
 }
 
 /// 外層 doctor 每輪重建 `daemon-doctor.json`，一次性寫入的條目會在下一輪消失。本函式只讀 store 事實
-/// （`isolation_probes`、`worktree_digests`、`interventions`、`egress_verdicts`；皆由 root daemon 寫入），
-/// 每輪重新推導 `IsolationLeak`、`WorktreeChangedBeforeHarvest`、`UnexpectedEgress`；
+/// （`isolation_probes`、`isolation_incidents`、`worktree_digests`、`interventions`、`egress_verdicts`；
+/// 皆由 root daemon 寫入），每輪重新推導 `IsolationLeak`、`WorktreeChangedBeforeHarvest`、`UnexpectedEgress`；
 /// 探針逾時／schema 拒收不寫列（`ProbeResultRejected` 只在當輪由 `before_agent_allows_spawn` 回報），
-/// 此處以持久 store 事實表達的是探針缺列（`Missing`）。
+/// 此處以持久 store 事實表達的是探針缺列（`Missing`）與未裁決的隔離事故（ISO-5）。
 /// 只有 BeforeAgent 列、尚無 AgentExited 的 job 仍在執行：僅依該列的洩漏／殘留判定，不當作缺列。
 pub fn store_derived_doctor_entries(
     connection: &Connection,
@@ -855,6 +855,19 @@ pub fn store_derived_doctor_entries(
                 claim: claim_of(job),
                 job: Some(job.clone()),
                 detail,
+            });
+        }
+    }
+
+    // ISO-5：未裁決的隔離事故不依賴 probe 列（探針錯誤、schema 拒收、launch_prepare 類皆可能零列），
+    // 每輪自 `isolation_incidents` 重建；owner 裁決後不再列出。
+    if let Ok(incidents) = thala_store::facts::load_unresolved_isolation_incidents(connection) {
+        for (incident, job, claim, phase, kind, reason, ..) in incidents {
+            push(DoctorEntry {
+                kind: DoctorKind::IsolationLeak,
+                claim: Some(claim),
+                job: Some(job),
+                detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
             });
         }
     }
@@ -1009,6 +1022,11 @@ pub(crate) mod tests {
     /// 以 store 的真 schema 建一個 job 列（`isolation_probes` 的外鍵需要）；不碰真實 HOME。
     fn seeded_connection() -> rusqlite::Connection {
         let connection = thala_store::connection::open_in_memory().expect("store");
+        seed_job_rows(&connection);
+        connection
+    }
+
+    fn seed_job_rows(connection: &rusqlite::Connection) {
         connection
             .execute_batch(
                 "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
@@ -1029,7 +1047,6 @@ pub(crate) mod tests {
                            3);",
             )
             .expect("seed job");
-        connection
     }
 
     fn probe_row_count(connection: &rusqlite::Connection) -> i64 {
@@ -2067,5 +2084,93 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].kind, DoctorKind::WorktreeChangedBeforeHarvest);
         assert_eq!(entries[0].job, Some(job2));
+    }
+
+    /// ISO-5：未裁決事故每輪由 store 重建成 `IsolationLeak`——零 probe 列的探針錯誤、schema 拒收、
+    /// launch_prepare 類都在；重開連線（daemon 重啟）且 doctor 檔被整檔覆寫後重建結果相同；裁決後該事故不再列出。
+    #[test]
+    fn m5_iso5_doctor_rebuilds_unresolved_incidents_without_probe_rows() {
+        use thala_domain::ids::ClaimId;
+        use thala_domain::projection::{DoctorEntry, DoctorKind};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("iso5-doctor.sqlite");
+        let connection = thala_store::connection::open_path(&path).expect("store");
+        seed_job_rows(&connection);
+        seed_job(&connection, "job-2", 1);
+        seed_job(&connection, "job-3", 1);
+        let claim = ClaimId::from("claim-1");
+        let mut incidents = Vec::new();
+        for (job_id, phase, kind) in [
+            ("job-1", "before_agent", "probe_error"),
+            ("job-2", "before_agent", "probe_rejected"),
+            ("job-3", "launch_prepare", "lease_unsafe"),
+        ] {
+            let job = JobRef {
+                job: JobId::from(job_id),
+                attempt: 1,
+            };
+            let incident = thala_store::write::record_isolation_incident(
+                &connection,
+                &job,
+                &claim,
+                phase,
+                kind,
+                "探針未產生結果",
+                20,
+            )
+            .expect("record incident");
+            incidents.push((incident, job, kind));
+        }
+        assert_eq!(probe_row_count(&connection), 0, "事故不寫 probe 列");
+
+        let derived = store_derived_doctor_entries(&connection);
+        let leaks: Vec<&DoctorEntry> = derived
+            .iter()
+            .filter(|entry| entry.kind == DoctorKind::IsolationLeak)
+            .collect();
+        assert_eq!(leaks.len(), 3, "{derived:?}");
+        for (incident, job, kind) in &incidents {
+            assert!(
+                leaks.iter().any(|entry| entry.job.as_ref() == Some(job)
+                    && entry.claim.as_ref() == Some(&claim)
+                    && entry.detail.contains(incident.as_str())
+                    && entry.detail.contains(kind)),
+                "{incident} 應列為 IsolationLeak：{derived:?}"
+            );
+        }
+        assert_eq!(store_derived_doctor_entries(&connection), derived);
+
+        // daemon 重啟：doctor 檔被整檔覆寫、連線重開後，自 store 重建的結果相同。
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).expect("state dir");
+        crate::envelope_io::write_doctor_entries(&state, &derived).expect("write doctor");
+        crate::envelope_io::write_doctor_entries(&state, &[]).expect("overwrite doctor");
+        drop(connection);
+        let connection = thala_store::connection::open_path(&path).expect("reopen store");
+        let rebuilt = store_derived_doctor_entries(&connection);
+        assert_eq!(rebuilt, derived, "重啟後重建結果必須相同");
+        crate::envelope_io::write_doctor_entries(&state, &rebuilt).expect("rewrite doctor");
+        let persisted: Vec<DoctorEntry> =
+            serde_json::from_slice(&fs::read(state.join("daemon-doctor.json")).expect("read"))
+                .expect("doctor json");
+        assert_eq!(persisted, derived);
+
+        thala_store::write::resolve_isolation_incident(
+            &connection,
+            &incidents[1].0,
+            "retry",
+            "owner 確認後重試",
+            30,
+            0,
+        )
+        .expect("resolve incident");
+        let after = store_derived_doctor_entries(&connection);
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(
+            after
+                .iter()
+                .all(|entry| !entry.detail.contains(incidents[1].0.as_str())),
+            "已裁決的事故不再列出：{after:?}"
+        );
     }
 }

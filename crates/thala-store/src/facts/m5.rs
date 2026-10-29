@@ -2237,7 +2237,8 @@ fn job_intervals(
 
 /// §8.4：同 repo ≥ `parallel_min_active_claims` 張根 claim 同時有 active job、持續 ≥ `parallel_window_secs`；
 /// 同 claim 相鄰 job 間 ≤ `parallel_gap_tolerance_secs` 且期間未進 awaiting（approval_waits 開啟）的空檔視為 active。
-/// 認證另讀時段內 job 的兩個 checkpoint 探針與 worktree 摘要（§8.4 第 2 點）。
+/// 認證另讀時段內 job 的兩個 checkpoint 探針與 worktree 摘要（§8.4 第 2 點）；ISO-5 另讀全部歷史隔離事故，
+/// 同 repo、落在視窗 seq 範圍內者（不論事故 job 是否 launch、claim 是否在視窗內、owner 是否已裁決）計入違規。
 pub fn load_parallel_windows(
     connection: &Connection,
     freeze: &MeasurementFreezeRecord,
@@ -2260,6 +2261,7 @@ pub fn load_parallel_windows(
     }
     let probes = load_isolation_probes(connection)?;
     let digests = load_worktree_digests(connection, None)?;
+    let incidents = WindowIncidents::load(connection)?;
     let tolerance = freeze.parallel_gap_tolerance_secs;
     let mut windows = Vec::new();
     for (repo, claims) in by_repo {
@@ -2332,6 +2334,7 @@ pub fn load_parallel_windows(
                         &claims,
                         &probes,
                         &digests,
+                        &incidents,
                     ));
                 }
             }
@@ -2347,6 +2350,7 @@ pub fn load_parallel_windows(
                     &claims,
                     &probes,
                     &digests,
+                    &incidents,
                 ));
             }
         }
@@ -2372,6 +2376,89 @@ fn awaiting_between(
     )?)
 }
 
+/// ISO-5：視窗判定用的隔離事故來源。
+struct WindowIncidents {
+    /// 全部歷史事故（owner 裁決與清理都不隱藏）：(repo, 事故 job, detected_seq)，依 detected_seq、incident_id 排序。
+    /// repo 經 job→claim→根 claim 取得，與視窗以根 claim 分組一致。
+    incidents: Vec<(String, JobRef, u64)>,
+    /// launched job → (launch 前 seq 錨點, terminal seq)。錨點取 `launch_pending_seq`（未經 launch 中登記則
+    /// `created_seq`），一定不晚於實際 launch；terminal seq 取最早的 `job_results.result_seq`，
+    /// 沒有終態時鐘（區段算到 now）時為 None。
+    job_seqs: BTreeMap<JobRef, (u64, Option<u64>)>,
+}
+
+impl WindowIncidents {
+    fn load(connection: &Connection) -> Result<Self, StoreError> {
+        let mut statement = connection.prepare(
+            "SELECT r.repo, i.job_id, i.attempt, i.detected_seq FROM isolation_incidents i
+             JOIN jobs j ON j.job_id = i.job_id AND j.attempt = i.attempt
+             JOIN claims c ON c.claim_id = j.claim_id
+             JOIN claims r ON r.claim_id = c.root_claim_id
+             ORDER BY i.detected_seq, i.incident_id",
+        )?;
+        let incidents = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (repo, job, attempt, seq) = row?;
+                Ok((
+                    repo,
+                    JobRef {
+                        job: JobId::from(job),
+                        attempt,
+                    },
+                    unsigned(seq, "detected_seq")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        drop(statement);
+        let mut statement = connection.prepare(
+            "SELECT j.job_id, j.attempt, coalesce(j.launch_pending_seq, j.created_seq),
+                    CASE WHEN k.terminal_unix IS NULL THEN NULL ELSE
+                      (SELECT min(r.result_seq) FROM job_results r
+                       WHERE r.job_id = j.job_id AND r.attempt = j.attempt) END
+             FROM jobs j
+             LEFT JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
+             WHERE j.launched_unix IS NOT NULL",
+        )?;
+        let job_seqs = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (job, attempt, anchor, terminal) = row?;
+                Ok((
+                    JobRef {
+                        job: JobId::from(job),
+                        attempt,
+                    },
+                    (
+                        unsigned(anchor, "launch_pending_seq")?,
+                        terminal
+                            .map(|seq| unsigned(seq, "result_seq"))
+                            .transpose()?,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, StoreError>>()?;
+        Ok(Self {
+            incidents,
+            job_seqs,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn window_view(
     repo: &str,
@@ -2382,12 +2469,30 @@ fn window_view(
     jobs: &BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>,
     probes: &[IsolationProbeRecord],
     digests: &[WorktreeDigestRecord],
+    incidents: &WindowIncidents,
 ) -> ParallelWindowView {
     let mut violations = 0_u32;
+    let mut window_jobs: BTreeSet<&JobRef> = BTreeSet::new();
+    // ISO-5：視窗起訖以 seq 定義（同秒先後亦由 seq 決定），邊界取保守側：起點＝在開窗那一秒 launch 的視窗 job
+    // 之錨點最小者；終點＝在關窗那一秒結束的視窗 job 之 terminal seq 最大者，其中任一沒有 terminal seq 即無上界。
+    let mut start_seq: Option<u64> = None;
+    let mut end_seq: Option<Option<u64>> = None;
     for claim in &claims {
         for (job_start, job_end, job) in jobs.get(claim).into_iter().flatten() {
             if *job_end < start || *job_start > end {
                 continue;
+            }
+            window_jobs.insert(job);
+            let (anchor, terminal) = incidents.job_seqs.get(job).copied().unwrap_or((0, None));
+            if *job_start == start {
+                start_seq = Some(start_seq.map_or(anchor, |seq| seq.min(anchor)));
+            }
+            if *job_end == end {
+                end_seq = Some(match (end_seq, terminal) {
+                    (Some(Some(seq)), Some(terminal)) => Some(seq.max(terminal)),
+                    (None, terminal) => terminal,
+                    _ => None,
+                });
             }
             let probe = |checkpoint| {
                 probes
@@ -2412,6 +2517,21 @@ fn window_view(
             {
                 violations = violations.saturating_add(1);
             }
+        }
+    }
+    // 同 repo 的事故落在 seq 範圍內就計入，不要求事故 job 曾 launch、也不要求事故 claim 在視窗內；
+    // 視窗 job 自身的事故不論偵測先後都計入（與上方探針／摘要的逐 job 判定一致）。每個事故列只走訪一次，
+    // 同時符合兩項條件也只計一次。
+    let start_seq = start_seq.unwrap_or(0);
+    let end_seq = end_seq.flatten();
+    for (incident_repo, job, detected_seq) in &incidents.incidents {
+        if incident_repo != repo {
+            continue;
+        }
+        let in_range =
+            *detected_seq >= start_seq && !matches!(end_seq, Some(seq) if *detected_seq > seq);
+        if in_range || window_jobs.contains(job) {
+            violations = violations.saturating_add(1);
         }
     }
     ParallelWindowView {

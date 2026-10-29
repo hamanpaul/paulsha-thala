@@ -442,6 +442,14 @@ fn run_daemon() -> io::Result<()> {
         &connection,
         &config,
     )?);
+    // ISO-5：重啟後第一次整檔覆寫就帶入 store 推導的隔離條目（含未裁決事故），
+    // 不必等到 git effects 開放的第一輪才重建。
+    #[cfg(unix)]
+    for entry in thala_daemon::isolation_run::store_derived_doctor_entries(&connection) {
+        if !startup_doctor_entries.contains(&entry) {
+            startup_doctor_entries.push(entry);
+        }
+    }
     write_daemon_doctor(
         &config.paths.state_dir,
         &startup_doctor_entries,

@@ -778,6 +778,286 @@ fn m5_report_empty_cohort_has_zero_statistics_and_text_no_data() {
     assert!(json.find("\"denominator\"").unwrap() < json.find("\"interventions\"").unwrap());
 }
 
+impl Fixture {
+    /// `report --cohort` 的原始 stdout（帶價格表、不等 forge worker）。有 follow-up 時 report 會登記讀回請求
+    /// （唯一寫入例外），所以這裡不檢查 facts 序號。
+    fn cohort_bytes(&self, format: &str) -> Vec<u8> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path());
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        let output = command
+            .current_dir(self.root.path())
+            .arg("--config")
+            .arg(self.root.path().join("config.json"))
+            .args(["report", "--cohort", "--forge-wait-secs", "0"])
+            .arg("--price-table")
+            .arg(self.root.path().join("price-table.json"))
+            .args(["--format", format])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn intervene_at(&self, claim: Option<&str>, kind: InterventionKind, unix: u64) {
+        write::record_intervention(
+            &self.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: claim.map(ClaimId::from),
+                freeze: Some(self.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind,
+                source: InterventionSourceKind::MainAgentDeclared,
+                actions: BTreeSet::new(),
+                detail: NonEmptyString::new("determinism intervention").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: None,
+                occurred_unix: unix,
+                recorded_unix: unix,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap();
+    }
+}
+
+/// F-RPT3 的一個 DB。`reversed` 時 claim 提交（含同 item 的兩張根 claim）、lane 成員與結案都以相反順序寫入。
+/// 介入、lane、issue 事件、follow-up 與 check 的 id 由全域 seq 產生，seq 本身是事實：兩庫的這些列落在相同的
+/// seq，不同的是資料表內的列序，以及它們與哪一張 claim 的結案交錯。時間戳全由呼叫端給定，item 全部已結
+/// （Open 的 wall time 依目前時間）。
+fn equivalent_cohort(reversed: bool, base: u64) -> Fixture {
+    use thala_domain::measurement::CohortIssueEventKind;
+    let fixture = Fixture::new();
+    let cohort = workflow();
+    let coverage: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    // RcDefectAdded 讓 cohort claim 不受登記順序限制，才能反序提交。
+    for issue in 20..=25 {
+        issue_event(
+            &fixture,
+            &issue.to_string(),
+            CohortIssueEventKind::RcDefectAdded,
+        );
+    }
+    let lane = write::open_measurement_lane(
+        &fixture.store,
+        LaneKind::Coverage,
+        "coverage reason",
+        None,
+        "so-cov",
+        base,
+    )
+    .unwrap();
+    // (claim, issue, 提交位移, 結案位移, decided_by)；d23 的 raw wall 超過 wall_limit_secs → Timeout。
+    let mut claims = vec![
+        ("d20", "20", 0, 100, "reject-d20"),
+        ("d21a", "21", 10, 200, "reject-d21a"),
+        ("d21b", "21", 300, 500, "cancel-d21b"),
+        ("d22", "22", 20, 140, "reject-d22"),
+        ("d23", "23", 30, 200_030, "reject-d23"),
+        ("d24", "24", 40, 90, "reject-d24"),
+        ("d25", "25", 50, 60, "reject-d25"),
+    ];
+    let mut lane_claims = vec![("lane-a", "coverage-a", 60), ("lane-b", "coverage-b", 70)];
+    if reversed {
+        claims.reverse();
+        lane_claims.reverse();
+    }
+    let submit_lane = |fixture: &Fixture| {
+        for (id, issue, offset) in &lane_claims {
+            write::submit_claim_m5(
+                &fixture.store,
+                &fixture.submission(id, issue, &coverage),
+                &coverage,
+                &SubmitPlacementRecord {
+                    lane: Some(lane.lane_id.clone()),
+                    ..Default::default()
+                },
+                &[],
+                base + offset,
+            )
+            .unwrap();
+        }
+    };
+    if reversed {
+        submit_lane(&fixture);
+    }
+    for (id, issue, offset, _, _) in &claims {
+        write::submit_claim_m5(
+            &fixture.store,
+            &fixture.submission(id, issue, &cohort),
+            &cohort,
+            &SubmitPlacementRecord::default(),
+            &registry(&fixture.freeze.target_repo),
+            base + offset,
+        )
+        .unwrap();
+    }
+    if !reversed {
+        submit_lane(&fixture);
+    }
+    // 每次結案（各占一個 seq）後接一個帶 seq 的寫入；兩庫的第 i 個寫入都落在第 i 次結案之後。
+    let mut follow_up = None;
+    for (step, (id, _, _, closed, decided_by)) in claims.iter().enumerate() {
+        write::close_claim(
+            &fixture.store,
+            &ClaimId::from(*id),
+            &Closure::Reject {
+                reason: NonEmptyString::new("closed").unwrap(),
+                decided_by: DecisionId::from(*decided_by),
+            },
+            (base + closed) as i64,
+            0,
+        )
+        .unwrap();
+        match step {
+            0 => fixture.intervene_at(Some("d20"), InterventionKind::ForcedReconcile, base + 50),
+            1 => fixture.intervene_at(Some("d22"), InterventionKind::ForcedReconcile, base + 60),
+            2 => fixture.intervene_at(Some("d22"), InterventionKind::ForcedReconcile, base + 70),
+            3 => {
+                let intervention = fixture.break_glass(
+                    None,
+                    InterventionSourceKind::MainAgentDeclared,
+                    base + 200_100,
+                );
+                follow_up = Some((fixture.follow_up(&intervention, "40"), intervention));
+            }
+            4 => {
+                let (issue, intervention) = follow_up.as_ref().unwrap();
+                fixture.forge_response(
+                    issue,
+                    ForgeResponseKind::Fresh,
+                    Some(&verified_issue(intervention, 40)),
+                    base + 200_110,
+                );
+            }
+            5 => write::close_measurement_lane(&fixture.store, &lane.lane_id, base + 200_200)
+                .unwrap(),
+            _ => fixture.intervene_at(Some("d21b"), InterventionKind::ForcedReconcile, base + 400),
+        }
+    }
+    fixture
+}
+
+/// F-RPT3：兩個 tempdir DB 以不同插入順序寫入等價資料（claim、介入、lane、check 列），各跑 `--format json`
+/// 與 text（report.md 同一份渲染）→ 兩兩位元一致；同一 DB 重跑也一致（反例：清單沿用列序或含執行期變數）。
+#[test]
+fn x2_report_is_byte_deterministic() {
+    // follow-up 讀回在凍結的 max_age 內：判定 Verified，而非依目前時間變成 Stale。
+    let base = now() - 230_000;
+    let ascending = equivalent_cohort(false, base);
+    let descending = equivalent_cohort(true, base);
+    let mut outputs = BTreeMap::new();
+    for (name, fixture) in [("ascending", &ascending), ("descending", &descending)] {
+        for format in ["json", "text"] {
+            outputs.insert((format, name), fixture.cohort_bytes(format));
+        }
+    }
+    let report: CohortReportView =
+        serde_json::from_slice(&outputs[&("json", "ascending")]).unwrap();
+    assert_eq!(report.denominator, 6);
+    assert_eq!(
+        report.items[1].claims,
+        [ClaimId::from("d21a"), ClaimId::from("d21b")]
+    );
+    assert_eq!(report.lanes.len(), 1);
+    assert_eq!(report.lanes[0].1, 2);
+    assert_eq!(
+        report.follow_up_issues[0].2,
+        FollowUpIssueVerdict::Verified,
+        "{:?}",
+        report.follow_up_issues
+    );
+    for format in ["json", "text"] {
+        let left = String::from_utf8(outputs[&(format, "ascending")].clone()).unwrap();
+        let right = String::from_utf8(outputs[&(format, "descending")].clone()).unwrap();
+        assert_eq!(left, right, "{format}：不同插入順序的輸出不一致");
+        assert_eq!(
+            ascending.cohort_bytes(format),
+            outputs[&(format, "ascending")],
+            "{format}：同一 DB 重跑不一致"
+        );
+    }
+    let text = String::from_utf8(outputs[&("text", "ascending")].clone()).unwrap();
+    for runtime in [
+        ascending.root.path().to_string_lossy().into_owned(),
+        descending.root.path().to_string_lossy().into_owned(),
+    ] {
+        assert!(!text.contains(&runtime), "text 含執行期路徑：{runtime}");
+    }
+}
+
+/// m5-owner-46：每個 item 一列明細，每個指標附平均與最差一筆，不報 p90 與 median（StatSummaryView 的 JSON
+/// 仍保留 p90 欄）。
+#[test]
+fn m5_report_markdown_has_no_p90_and_lists_each_item() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    issue_event(
+        &fixture,
+        "17",
+        thala_domain::measurement::CohortIssueEventKind::RcDefectAdded,
+    );
+    for issue in 12..=17 {
+        let id = format!("item-{issue}");
+        fixture.submit(
+            &fixture.submission(&id, &issue.to_string(), &workflow),
+            &workflow,
+        );
+        if issue == 14 {
+            fixture.intervene(&id);
+            fixture.intervene(&id);
+        }
+    }
+    let report = fixture.report();
+    assert_eq!(report.denominator, 6);
+    assert_eq!(report.interventions.p90, 2, "JSON 仍保留 p90 欄");
+    let text = fixture.output("text", true);
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("| owner/repo#"))
+        .collect();
+    assert_eq!(rows.len(), 6, "{text}");
+    for (row, issue) in rows.iter().zip(12..=17) {
+        assert!(row.starts_with(&format!("| owner/repo#{issue} |")), "{row}");
+    }
+    assert!(
+        text.lines()
+            .any(|line| line.contains("介入：n=6，平均 0.333，最差 2（owner/repo#14）")),
+        "{text}"
+    );
+    for label in [
+        "raw wall（秒）：",
+        "adjusted wall（秒）：",
+        "成本（micros）：",
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| line.contains(label) && line.contains("平均") && line.contains("最差")),
+            "{label}: {text}"
+        );
+    }
+    for forbidden in ["p90", "P90", "median", "中位數"] {
+        assert!(!text.contains(forbidden), "{forbidden}: {text}");
+    }
+}
+
 fn issue_event(
     fixture: &Fixture,
     issue: &str,

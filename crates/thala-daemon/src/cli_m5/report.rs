@@ -9,6 +9,7 @@ mod follow_up;
 mod interventions;
 /// WP6-15：定稿輸出目錄、manifest 與輸出秘密掃描（整合測試需從 crate 外呼叫）。
 pub mod output;
+mod render;
 pub mod signoffs;
 mod x3;
 pub mod x7;
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::intervention::OperatorAuditVerdict;
-use thala_domain::measurement::{CohortReportView, PriceTableRecord, StatSummaryView};
+use thala_domain::measurement::{CohortReportView, PriceTableRecord};
 use thala_store::facts::{
     load_active_measurement_freeze, load_cohort_items, load_follow_up_issue_checks,
 };
@@ -241,18 +242,20 @@ pub(crate) fn run(
     transaction.commit().map_err(|_| CliError::Store)?;
     // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
     let retracted_lines = audit::populate(&connection, &mut report)?;
+    // --control-group 尚未接入（report.control 為空）：X7 以零配對渲染，標「實作完成、缺實證」。
+    let x7 = x7::x7_summary(
+        &report.items,
+        &[],
+        &freeze,
+        report.judgment_provider_cost_micros,
+    );
     if let Some(out) = out {
         report.blockers = finalize::lock_blockers(out, &freeze, &mut report, now);
         report.finalizable = report.blockers.is_empty();
         if !report.finalizable {
             return Err(finalize::refused(&report.blockers));
         }
-        // report.md 先用純文字摘要（WP6-16 替換）。
-        let text = format_text(
-            &report,
-            freeze.break_glass_readiness_threshold,
-            &retracted_lines,
-        )?;
+        let text = render::render_markdown(&report, &x7, &freeze, &retracted_lines);
         let files = output::write_evidence(out, &report, &follow_up_checks, &text)
             .map_err(|lines| finalize::refused(&lines))?;
         return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
@@ -261,85 +264,12 @@ pub(crate) fn run(
         // Serialize the struct directly to retain CohortReportView's declared field order.
         serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
     } else {
-        format_text(
+        Ok(render::render_markdown(
             &report,
-            freeze.break_glass_readiness_threshold,
+            &x7,
+            &freeze,
             &retracted_lines,
-        )
-    }
-}
-
-fn format_text(
-    report: &CohortReportView,
-    readiness_threshold: u32,
-    retracted_lines: &[String],
-) -> Result<String, CliError> {
-    let mut text = format!(
-        "cohort 分母：{}，merged：{}，首張 claim merged：{}，零介入率（千分比）：{}\n",
-        report.denominator,
-        report.merged,
-        report.merged_first_claim,
-        report.zero_intervention_milli
-    );
-    for item in &report.items {
-        text.push_str(&serde_json::to_string(item).map_err(|_| CliError::Store)?);
-        text.push('\n');
-    }
-    if let Some(line) = signoffs::text_line(report) {
-        text.push_str(&line);
-        text.push('\n');
-    }
-    for row in &report.follow_up_issues {
-        text.push_str("follow-up issue：");
-        text.push_str(&serde_json::to_string(row).map_err(|_| CliError::Store)?);
-        text.push('\n');
-    }
-    for (label, stats) in [
-        ("介入", &report.interventions),
-        ("raw wall（秒）", &report.raw_wall_secs),
-        ("adjusted wall（秒）", &report.adjusted_wall_secs),
-        ("成本（micros）", &report.cost_micros),
-    ] {
-        text.push_str(&format_statistic(label, stats));
-        text.push('\n');
-    }
-    for verdict in &report.witness {
-        text.push_str("witness：");
-        text.push_str(&serde_json::to_string(verdict).map_err(|_| CliError::Store)?);
-        text.push('\n');
-    }
-    for line in retracted_lines {
-        text.push_str(line);
-        text.push('\n');
-    }
-    if let Some(line) = interventions::readiness_line(report, readiness_threshold) {
-        text.push_str(&line);
-        text.push('\n');
-    }
-    text.push_str(&x3::text_line(
-        report.target_identity_mismatches,
-        report.restart_lost_jobs,
-    ));
-    text.push('\n');
-    if let Some(verdict) = &report.bypass {
-        text.push_str(&bypass::text_line(verdict));
-        text.push('\n');
-    }
-    text.push_str(&report.blockers.join("；"));
-    Ok(text)
-}
-
-fn format_statistic(label: &str, stats: &StatSummaryView) -> String {
-    if stats.n == 0 {
-        format!("{label}：無資料")
-    } else {
-        format!(
-            "{label}：n={}，平均 {}.{:03}，最差 {}",
-            stats.n,
-            stats.mean_milli / 1000,
-            stats.mean_milli % 1000,
-            stats.max
-        )
+        ))
     }
 }
 

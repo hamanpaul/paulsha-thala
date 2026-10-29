@@ -538,10 +538,10 @@ mod tests {
                 ..recycle
             };
             write::insert_git_operation(&connection, &recycle).unwrap();
-            let facts = ClaimFactsBuilder::new("recycled").build();
-            write::insert_snapshot_without_sequence_advance(
+            let snapshot_facts = ClaimFactsBuilder::new("gc-snapshot-fixture").build();
+            thala_testkit::builders::fixture_writer::write_claim_facts_fixture(
                 &connection,
-                &facts.snapshots[&thala_domain::snapshot::SnapshotKind::GitTargetTip],
+                &snapshot_facts,
             )
             .unwrap();
             write::recycle_candidate_ref(&connection, reference, &recycle.id, 2).unwrap();

@@ -1354,7 +1354,7 @@ fn settlement_entries(
     Ok((Some(settle), Some(release)))
 }
 
-fn build_evidence(
+pub(crate) fn build_evidence(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
     launch: &thala_domain::job::LaunchRecord,
@@ -1368,11 +1368,16 @@ fn build_evidence(
     let (subject, candidate_origin, producer, required_surfaces, verdict) = match &launch.kind {
         thala_domain::job::LaunchKind::Gate { gate, .. } => {
             let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
-            let required = facts
+            let mut required = facts
                 .gates
                 .iter()
                 .find(|definition| definition.identity() == *gate)
                 .map(|definition| definition.evidence_surfaces.clone())?;
+            // GS2（編排者 10-29）：ship candidate 的身分本身綁定 base，其 gate evidence 一律帶 Base 面
+            // （integration 適用性要求 IntegrationTree 與 Base；只記 gate 宣告的面會無界重派 integration gate）。
+            if matches!(subject, EvidenceSubject::ShipCandidate(_)) {
+                required.insert(Surface::Base);
+            }
             let required_surfaces = select_surfaces(&surfaces, &required)?;
             (
                 subject,
@@ -5536,6 +5541,149 @@ mod tests {
         assert_eq!(
             evidence.expect("plain review evidence").verdict,
             EvidenceVerdict::Pass
+        );
+    }
+
+    /// GS2（編排者 10-29）：gate job 情境。development_m3 加一個已採信 candidate，`gate_id` 的 gate 改為只宣告
+    /// `declared`；`ship` 時另建以 merge queue tip 為目標的 ship candidate 並以它為 job 輸入，否則以 candidate
+    /// 為輸入。job 以退出碼 0 完成。
+    fn gate_scenario(
+        stage_id: &str,
+        gate_id: &str,
+        declared: &[Surface],
+        ship: bool,
+    ) -> (
+        thala_domain::facts::ClaimFacts,
+        Job,
+        LaunchRecord,
+        JobResult,
+    ) {
+        use thala_domain::ids::TreeId;
+        use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-gs2", "T0")
+            .build();
+        let gate = facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id.as_ref() == gate_id)
+            .expect("development fixture gate");
+        gate.evidence_surfaces = declared.iter().copied().collect();
+        let gate = gate.clone();
+        let candidate = facts.candidates[0].id.clone();
+        let (mut job, mut launch, result) = reviewer_scenario("claim-gs2", serde_json::Value::Null);
+        job.claim = facts.claim.id.clone();
+        job.stage = StageId::from(stage_id);
+        if ship {
+            let ship = ShipCandidate::new(
+                facts.claim.id.clone(),
+                candidate,
+                TargetTip {
+                    repo: facts.claim.repo.clone(),
+                    branch: facts.claim.target_branch.clone(),
+                    commit: facts.merge_queue.current_tip.clone(),
+                },
+                MergeStrategy::MergeCommit,
+                TreeId::from("integration-gs2"),
+                None,
+                Seq(facts.observed_seq.0 + 1),
+            );
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = Some(ship.id.clone());
+            facts.ship_candidates.push(ship);
+        } else {
+            job.input.candidate_input = Some(candidate);
+        }
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.input_manifest_digest = job.input.digest();
+        launch.kind = LaunchKind::Gate {
+            gate: gate.identity(),
+            command: gate.how_to_execute.clone(),
+            required_environment: gate.required_environment.clone(),
+            runner: None,
+        };
+        (facts, job, launch, result)
+    }
+
+    #[test]
+    fn gs2_ship_gate_declaring_only_integration_tree_evidence_binds_base() {
+        use thala_domain::evidence::evidence_admissible;
+        use thala_domain::job::ResultAcceptance;
+
+        // ship candidate 的身分本身綁定 base：只宣告 IntegrationTree 的 ship gate，evidence 仍帶 Base 面，
+        // 兩面皆為 ship candidate 的現行面（`ship_eligibility` 的 integration 適用性要求兩者，缺 Base 會無界重派）。
+        let (facts, job, launch, result) = gate_scenario(
+            "integration-gate",
+            "integration",
+            &[Surface::IntegrationTree],
+            true,
+        );
+        let ship = &facts.ship_candidates[0];
+        let evidence = build_evidence(&facts, &job, &launch, &result)
+            .expect("completed ship gate result produces evidence");
+        assert_eq!(
+            evidence.subject,
+            EvidenceSubject::ShipCandidate(ship.id.clone())
+        );
+        assert_eq!(evidence.verdict, EvidenceVerdict::Pass);
+        let current = ship
+            .surfaces(&facts.candidates[0], spec_digest(&facts))
+            .surfaces;
+        assert_eq!(
+            evidence.required_surfaces,
+            BTreeMap::from([
+                (Surface::IntegrationTree, Digest::of(&ship.result_tree)),
+                (Surface::Base, Digest::of(&ship.expected_target.commit)),
+            ]),
+            "ship gate evidence 一律帶 Base 面，不依 gate 是否宣告 Base"
+        );
+        for surface in [Surface::IntegrationTree, Surface::Base] {
+            assert_eq!(
+                evidence.required_surfaces.get(&surface),
+                current.get(&surface),
+                "{surface:?} 必須是 ship candidate 的現行面"
+            );
+        }
+        assert_eq!(
+            evidence_admissible(
+                &evidence,
+                &job,
+                &[(result, ResultAcceptance::Applied)],
+                &facts.gates,
+                &facts.candidates,
+            ),
+            Ok(()),
+            "store 收取時的 admission 必須接受多帶 Base 的 ship gate evidence"
+        );
+    }
+
+    #[test]
+    fn gs2_candidate_gate_evidence_keeps_declared_surfaces_without_base() {
+        // 反例：subject 為 candidate 的 gate evidence 不補 Base，只記 gate 宣告的面。
+        let (facts, job, launch, result) = gate_scenario(
+            "unit-gate",
+            "unit",
+            &[Surface::WorkDiff, Surface::Spec],
+            false,
+        );
+        let candidate = &facts.candidates[0];
+        let evidence = build_evidence(&facts, &job, &launch, &result)
+            .expect("completed candidate gate result produces evidence");
+        assert_eq!(
+            evidence.subject,
+            EvidenceSubject::Candidate(candidate.id.clone())
+        );
+        assert_eq!(
+            evidence
+                .required_surfaces
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([Surface::WorkDiff, Surface::Spec]),
+            "candidate gate evidence 只記 gate 宣告的面"
         );
     }
 }

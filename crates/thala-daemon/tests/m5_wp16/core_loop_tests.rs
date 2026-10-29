@@ -1988,3 +1988,108 @@ mod cascade_tests {
         );
     }
 }
+
+/// GS2（編排者 10-29）：只宣告 IntegrationTree 的 ship gate（testkit 的 integration gate），production
+/// `run_tick` 派出一次、經 production `harvest::build_evidence` 收取後即被採信，不再重派而走到 merge。
+mod ship_gate_evidence_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use thala_domain::candidate::Surface;
+    use thala_domain::evidence::EvidenceSubject;
+    use thala_domain::git_operation::GitOperationKind;
+    use thala_domain::job::JobState;
+    use thala_git::fixture::RepoFixture;
+
+    use super::super::m5_wp7_tests::{harvest_ship_gate, queue_claim, tick};
+    use super::super::tests::m4_fixture_config;
+    use super::super::TargetTipWatch;
+
+    fn integration_gate_jobs(connection: &Connection, claim: &ClaimId) -> usize {
+        facts::load_claim_facts(connection, claim)
+            .unwrap()
+            .jobs
+            .iter()
+            .filter(|job| job.stage.as_ref() == "integration-gate")
+            .count()
+    }
+
+    #[test]
+    fn gs2_integration_tree_only_ship_gate_is_accepted_once_without_redispatch() {
+        let mut fixture = RepoFixture::init(false);
+        let connection = open_in_memory().unwrap();
+        let base = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+        let claim = queue_claim(
+            &mut fixture,
+            &connection,
+            "gs2",
+            &base,
+            b"gs2\n",
+            false,
+            true,
+        );
+        let id = claim.claim.id.clone();
+        let gate = claim
+            .gates
+            .iter()
+            .find(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
+            .expect("fixture integration gate");
+        assert_eq!(
+            gate.evidence_surfaces,
+            BTreeSet::from([Surface::IntegrationTree]),
+            "前提：ship gate 只宣告 IntegrationTree、未宣告 Base"
+        );
+        let config = m4_fixture_config(&fixture, &claim);
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        let mut tips = TargetTipWatch::default();
+        for _ in 0..3 {
+            tick(&connection, &config, &mut fixture, &mut tips);
+        }
+        assert_eq!(
+            integration_gate_jobs(&connection, &id),
+            1,
+            "Core 形成 ship candidate 後派出一次 integration gate"
+        );
+
+        let ship = harvest_ship_gate(&connection, &claim, "integration-gate", true);
+        let now = facts::load_claim_facts(&connection, &id).unwrap();
+        let evidence = now
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence.accepted
+                    && evidence.subject == EvidenceSubject::ShipCandidate(ship.id.clone())
+            })
+            .expect("production 收取的 ship gate evidence");
+        assert!(
+            evidence.required_surfaces.contains_key(&Surface::Base),
+            "ship gate evidence 帶 Base 面：{:?}",
+            evidence.required_surfaces
+        );
+
+        for _ in 0..4 {
+            tick(&connection, &config, &mut fixture, &mut tips);
+        }
+        let now = facts::load_claim_facts(&connection, &id).unwrap();
+        assert_eq!(
+            integration_gate_jobs(&connection, &id),
+            1,
+            "已採信的 ship gate evidence 不得讓 Core 重派 integration gate：{:?}",
+            now.jobs
+        );
+        assert!(
+            now.jobs
+                .iter()
+                .all(|job| !(job.stage.as_ref() == "integration-gate"
+                    && matches!(job.state, JobState::Ready))),
+            "integration gate 不得再有 Ready job"
+        );
+        let merge = now
+            .git_operations
+            .iter()
+            .find(|op| op.kind == GitOperationKind::Merge)
+            .expect("ship gate 一次即被採信，Core 走到 merge");
+        assert_eq!(merge.ship_candidate.as_ref(), Some(&ship.id));
+        assert!(merge.result.is_some(), "merge 已執行：{merge:?}");
+    }
+}

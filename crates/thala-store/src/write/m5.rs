@@ -7,6 +7,7 @@
 use super::*;
 use crate::facts::m5 as m5_facts;
 use crate::facts::m5::tag;
+use thala_domain::agent::HarnessKind;
 use thala_domain::budget::{
     hold_reservation_id, hold_settlement_for, hold_settlement_key, HoldSettlementOutcome,
     HoldSettlementRefusalReason, LedgerKind, SettlementKey, Units,
@@ -29,7 +30,7 @@ use thala_domain::intervention::{
 use thala_domain::measurement::{
     cohort_item_key, freeze_digest, validate_submit_m5, CohortIssueEventKind,
     CohortIssueEventRecord, CohortItemKey, LaneKind, MeasurementFreezeRecord,
-    MeasurementLaneRecord, RegisteredIssueRecord,
+    MeasurementLaneRecord, RegisteredIssueRecord, RouteVersionKind,
 };
 use thala_domain::projection::SubmitPlacementRecord;
 use thala_domain::trial::{
@@ -429,16 +430,55 @@ pub fn start_suspension(
         let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
             return Err(refused("沒有 active 凍結"));
         };
-        let seq = allocate_seq(tx)?;
-        let span = format!("span-{seq}");
-        let inserted = tx.execute(
-            "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![span, freeze.freeze_digest.to_string(), tag!(&cause)?, unix(now_unix, "started_unix")?, reason],
-        )?;
-        witness_bump(tx, "suspension_spans", inserted)?;
-        Ok(span)
+        insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
     })
+}
+
+/// 試跑暫停的原子版本（§9.6；第五次審查 #4）：同一 IMMEDIATE 交易內確認沒有未結束的暫停，
+/// 才開新 span；已有未結束者回 REFUSED、不寫入。手動暫停與包絡自動暫停都應走這裡，避免兩個程序同時通過檢查。
+pub fn start_suspension_if_none(
+    connection: &rusqlite::Connection,
+    cause: SuspensionCauseKind,
+    reason: &str,
+    now_unix: u64,
+) -> Result<String, StoreError> {
+    if reason.trim().is_empty() {
+        return Err(StoreError::InvalidData("暫停原因不可為空".into()));
+    }
+    immediate(connection, |tx| {
+        let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
+            return Err(refused("沒有 active 凍結"));
+        };
+        let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
+        if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
+            return Err(refused("已有未結束的暫停"));
+        }
+        insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
+    })
+}
+
+fn insert_suspension_span_tx(
+    tx: &Transaction<'_>,
+    freeze: &MeasurementFreezeRecord,
+    cause: SuspensionCauseKind,
+    reason: &str,
+    now_unix: u64,
+) -> Result<String, StoreError> {
+    let seq = allocate_seq(tx)?;
+    let span = format!("span-{seq}");
+    let inserted = tx.execute(
+        "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            span,
+            freeze.freeze_digest.to_string(),
+            tag!(&cause)?,
+            unix(now_unix, "started_unix")?,
+            reason
+        ],
+    )?;
+    witness_bump(tx, "suspension_spans", inserted)?;
+    Ok(span)
 }
 
 /// 結束暫停（只能一次）。
@@ -460,6 +500,179 @@ pub fn end_suspension(
         )?;
         if changed != 1 {
             return Err(refused("暫停時段不存在或已結束"));
+        }
+        Ok(())
+    })
+}
+
+/// §9.6／I-ENV：恢復只有一個提交點。覆核呼叫端讀到的凍結、span 與 facts 版本，
+/// 持有寫鎖時呼叫唯讀 `measure` 重算完整包絡與帳號訊號，再原子更新觀測、span 與閘門。
+/// 任一步驟失敗（含程序中斷）均保留原暫停；不得在 `measure` 中另開寫入交易。
+pub fn resume_suspension(
+    connection: &rusqlite::Connection,
+    expected: (&Digest, &str, Seq),
+    note: &str,
+    signoff: Option<&str>,
+    now_unix: u64,
+    measure: impl FnOnce(
+        &rusqlite::Connection,
+        &MeasurementFreezeRecord,
+    ) -> Result<Vec<EnvelopeUsageView>, StoreError>,
+) -> Result<(), StoreError> {
+    use thala_domain::trial::{envelope_condition, EnvelopeCondition};
+
+    if note.trim().is_empty() {
+        return Err(refused("恢復註記不可為空"));
+    }
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        if current_facts_seq(tx)? != expected.2 {
+            return Err(refused("試跑狀態版本已改變，請重新讀取後恢復"));
+        }
+        let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
+            return Err(refused("沒有 active 凍結"));
+        };
+        if freeze.freeze_digest != *expected.0 {
+            return Err(refused("試跑凍結已改變"));
+        }
+        let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
+        let open: Vec<_> = spans.iter().filter(|span| span.3.is_none()).collect();
+        let [(span_id, old_cause, started_unix, _)] = open.as_slice() else {
+            return Err(refused("必須恰好有一筆未結束的暫停"));
+        };
+        if span_id != expected.1 || now_unix < *started_unix {
+            return Err(refused("暫停時段已改變或恢復時刻早於暫停"));
+        }
+
+        let views = measure(tx, &freeze)?;
+        // NoCopilot 路由不含 copilot 列（與 daemon calculate_rows 一致），覆核只比對適用列。
+        let applicable: Vec<_> = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .filter(|row| {
+                freeze.route_version != RouteVersionKind::NoCopilot
+                    || row.harness != HarnessKind::Copilot
+            })
+            .collect();
+        if views.len() != applicable.len()
+            || views.iter().zip(&applicable).any(|(view, row)| {
+                view.harness != row.harness
+                    || view.profile != row.profile
+                    || view.model != row.model
+                    || view.observed_unix != now_unix
+                    || view.condition
+                        != if view.account_exhausted {
+                            EnvelopeCondition::Suspended
+                        } else {
+                            envelope_condition(view.trial_used_basis_points, &freeze.envelope)
+                        }
+            })
+        {
+            return Err(refused("恢復觀測未涵蓋完整凍結包絡"));
+        }
+        // 試跑自身累計不可因外部對照臂樣本消失而下降。
+        let trial_over = views.iter().any(|view| {
+            envelope_condition(view.trial_used_basis_points, &freeze.envelope)
+                == EnvelopeCondition::Suspended
+        });
+        let external = views.iter().any(|view| view.account_exhausted);
+        let replacement =
+            if trial_over || (*old_cause == SuspensionCauseKind::EnvelopeTrialUsage && !external) {
+                Some((
+                    SuspensionCauseKind::EnvelopeTrialUsage,
+                    "試跑自身用量達包絡上限，自動暫停",
+                ))
+            } else if external {
+                Some((
+                    SuspensionCauseKind::ExternalExhaustion,
+                    "帳號層級額度耗盡（試跑自身未達上限），自動暫停",
+                ))
+            } else {
+                None
+            };
+        let last: Option<u64> = tx.query_row(
+            "SELECT MAX(observed_unix) FROM envelope_observations WHERE harness <> 'control_group'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut increased = false;
+        for view in &views {
+            let previous: Option<u32> = tx.query_row(
+                "SELECT MAX(trial_used_basis_points) FROM envelope_observations
+                 WHERE harness = ?1 AND profile IS ?2 AND model IS ?3
+                   AND CAST(substr(observation_id, 5) AS INTEGER) >
+                     (SELECT installed_seq FROM measurement_freezes WHERE active = 1)",
+                params![tag!(&view.harness)?, view.profile, view.model],
+                |row| row.get(0),
+            )?;
+            if view.trial_used_basis_points < previous.unwrap_or(0) {
+                return Err(refused("試跑累計用量不得下降"));
+            }
+            increased |= view.trial_used_basis_points > previous.unwrap_or(0);
+        }
+        if last.map_or(true, |last| now_unix.saturating_sub(last) >= 300) || increased {
+            for view in &views {
+                let seq = allocate_seq(tx)?;
+                let inserted = tx.execute(
+                    "INSERT INTO envelope_observations(observation_id, harness, profile, model, trial_used_basis_points,
+                       account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![format!("env-{seq}"), tag!(&view.harness)?, view.profile, view.model,
+                        view.trial_used_basis_points, view.account_exhausted, tag!(&view.condition)?,
+                        unix(now_unix, "observed_unix")?],
+                )?;
+                witness_bump(tx, "envelope_observations", inserted)?;
+            }
+        }
+        let changed = tx.execute(
+            "UPDATE suspension_spans SET ended_unix = ?1, resume_note = ?2, signoff = ?3
+             WHERE span_id = ?4 AND ended_unix IS NULL",
+            params![
+                unix(now_unix, "ended_unix")?,
+                note,
+                signoff.filter(|s| !s.trim().is_empty()),
+                span_id
+            ],
+        )?;
+        if changed != 1 {
+            return Err(refused("暫停時段不存在或已結束"));
+        }
+        const ORIGIN: &str = "trial_envelope";
+        if let Some((cause, reason)) = replacement {
+            set_dispatch_gate_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::IntakeClosed,
+                ORIGIN,
+                reason,
+                true,
+            )?;
+            set_dispatch_gate_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::Drain,
+                ORIGIN,
+                reason,
+                true,
+            )?;
+            let seq = allocate_seq(tx)?;
+            let inserted = tx.execute(
+                "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![format!("span-{seq}"), freeze.freeze_digest.to_string(), tag!(&cause)?,
+                    unix(now_unix, "started_unix")?, reason],
+            )?;
+            witness_bump(tx, "suspension_spans", inserted)?;
+        } else {
+            // 只解除本來源的閘門，其他營運或 release 閘門仍有效。
+            close_dispatch_gate_origin_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::Drain,
+                ORIGIN,
+            )?;
+            close_dispatch_gate_origin_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::IntakeClosed,
+                ORIGIN,
+            )?;
         }
         Ok(())
     })
@@ -1031,6 +1244,34 @@ pub fn record_provider_throttle(
     })
 }
 
+/// 對照組 stdin 回報；保留 harness 值不屬於 HarnessKind。
+pub fn record_control_group_report(
+    connection: &mut rusqlite::Connection,
+    used_basis_points: u32,
+    condition: thala_domain::trial::EnvelopeCondition,
+    observed_unix: u64,
+) -> rusqlite::Result<()> {
+    immediate(connection, |tx| {
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO envelope_observations(observation_id, harness, profile, model,
+               trial_used_basis_points, account_exhausted, condition, observed_unix)
+             VALUES (?1, 'control_group', NULL, NULL, ?2, 0, ?3, ?4)",
+            params![
+                format!("env-{seq}"),
+                used_basis_points,
+                tag!(&condition)?,
+                unix(observed_unix, "observed_unix")?
+            ],
+        )?;
+        witness_bump(tx, "envelope_observations", inserted)
+    })
+    .map_err(|error| match error {
+        StoreError::Sqlite(error) => error,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+    })
+}
+
 /// §9.6：包絡觀測；回傳 observation_id。
 pub fn record_envelope_observation(
     connection: &rusqlite::Connection,
@@ -1040,12 +1281,13 @@ pub fn record_envelope_observation(
         let seq = allocate_seq(tx)?;
         let id = format!("env-{seq}");
         let inserted = tx.execute(
-            "INSERT INTO envelope_observations(observation_id, harness, profile, trial_used_basis_points,
-               account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO envelope_observations(observation_id, harness, profile, model, trial_used_basis_points,
+               account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id,
                 tag!(&view.harness)?,
                 view.profile,
+                view.model,
                 view.trial_used_basis_points,
                 view.account_exhausted,
                 tag!(&view.condition)?,

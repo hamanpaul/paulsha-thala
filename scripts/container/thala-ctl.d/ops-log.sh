@@ -299,6 +299,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -348,8 +349,10 @@ BOOLEAN_FLAGS = {
 }
 
 # 1. 依參數語法抽取 flag_names、claim，並跳過旗標值收集命令位置 token
+#    `--file` 的值只在下方計算 preflight_digest 時使用，不寫入紀錄。
 flag_names = []
 claim = None
+file_values = []
 pos = []
 i = 0
 while i < len(all_tokens):
@@ -362,6 +365,8 @@ while i < len(all_tokens):
             flag_names.append(name)
             if name in ("--claim", "--claim-id") and claim is None:
                 claim = val
+            if name == "--file":
+                file_values.append(val)
             i += 1
         else:
             flag_names.append(tok)
@@ -371,6 +376,8 @@ while i < len(all_tokens):
                 val = all_tokens[i + 1]
                 if tok in ("--claim", "--claim-id") and claim is None:
                     claim = val
+                if tok == "--file":
+                    file_values.append(val)
                 i += 2
             else:
                 i += 1
@@ -436,6 +443,37 @@ elif command == "advance-target":
 else:
     declared_purpose = None
 
+# 3b. §5.2、J14（實作期修訂，WP4 review7 #4）：凍結安裝列帶凍結目錄最新 preflight 證據的 sha256。
+#     只認 `/etc/thala/` 開頭的 `--file`，固定對應 `$THALA_HOST_ROOT/config/`（容器內 /etc/thala 的 bind 來源），
+#     與容器內 install 讀同一份 bytes；最新＝檔名 preflight-YYYYMMDDTHHMMSSZ.json 字典序最大者（不用 mtime）。
+PREFLIGHT_NAME = re.compile(r"preflight-[0-9]{8}T[0-9]{6}Z\.json")
+CONFIG_BIND = "/etc/thala/"
+
+
+def freeze_preflight_digest(value):
+    if not value.startswith(CONFIG_BIND):
+        return None
+    parts = value[len(CONFIG_BIND):].split("/")
+    if any(part in ("", ".", "..") or "\0" in part for part in parts):
+        return None
+    bundle_dir = os.path.join(os.environ["THALA_HOST_ROOT"], "config", *parts[:-1])
+    try:
+        names = [name for name in os.listdir(bundle_dir) if PREFLIGHT_NAME.fullmatch(name)]
+    except OSError:
+        return None
+    if not names:
+        return None
+    try:
+        with open(os.path.join(bundle_dir, max(names)), "rb") as evidence:
+            return hashlib.sha256(evidence.read()).hexdigest()
+    except OSError:
+        return None
+
+
+preflight_digest = None
+if command == "exec trial freeze" and len(pos) >= 4 and pos[3] == "install" and len(file_values) == 1:
+    preflight_digest = freeze_preflight_digest(file_values[0])
+
 audit_dir = os.path.dirname(ops_file)
 if audit_dir:
     os.makedirs(audit_dir, mode=0o700, exist_ok=True)
@@ -500,6 +538,9 @@ with open(ops_file, "a+", encoding="utf-8") as f:
         "op_id": op_id,
         "prev_hash": prev_hash,
     }
+    # 只有凍結安裝列寫此鍵；舊列與其他列的 payload 不變。
+    if preflight_digest is not None:
+        payload["preflight_digest"] = preflight_digest
 
     # 不含 hash 欄的 JSON 行文字
     json_without_hash = json.dumps(payload, separators=(',', ':'), sort_keys=True)

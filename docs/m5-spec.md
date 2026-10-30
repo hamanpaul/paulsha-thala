@@ -476,7 +476,7 @@
 | # | 旅程 | 入口 | 成功訊號 | 出事時回復 | 機制 |
 |---|---|---|---|---|---|
 | J13 | 試跑前就緒檢查 | `thala-ctl m5 preflight`（host 蒐集＋容器內 `thala trial preflight`） | 首行 `OK`；逐項 `PASS`；輸出 `docs/m5-exit/preflight-<ts>.json` | 任一 `FAIL` → 退出 3 並列補救命令 | §5.2 |
-| J14 | 簽署並安裝凍結檔 | `thala-ctl exec trial freeze install --file docs/m5-exit/freeze.json`（檔案在 `m5-evidence` checkout） | `OK freeze=<digest> taxonomy=m5-taxonomy-1 price=<digest> rc=<build-id> route=<full\|no_copilot> trial=m5-trial@<base>` | digest／taxonomy／價格表／build-id／路由／分支／base commit 不符或已有 active → `REFUSED`；不得手改檔後硬裝 | §5.1 |
+| J14 | 簽署並安裝凍結檔 | owner 先把 `m5-evidence` checkout 的 `freeze.json`、`price-table.json`、`issues.json`、`signoffs.json` 放到 `$THALA_HOST_ROOT/config/m5-exit/`（容器內唯讀 bind `/etc/thala/m5-exit/`；J13 的 `preflight-<ts>.json` 已由 `thala-ctl m5 preflight` 另寫一份到同目錄），再執行 `thala-ctl exec trial freeze install --file /etc/thala/m5-exit/freeze.json`；ops hook 在該列記 `preflight_digest`（實作期修訂，WP4 review7 #4） | `OK freeze=<digest> taxonomy=m5-taxonomy-1 price=<digest> rc=<build-id> route=<full\|no_copilot> trial=m5-trial@<base>` | digest／taxonomy／價格表／build-id／路由／分支／base commit 不符或已有 active → `REFUSED`；同目錄最新的 preflight 證據（檔名 `preflight-YYYYMMDDTHHMMSSZ.json` 字典序最大者）不存在、非 `ready` 或 `build_id` ≠ 凍結 `rc_build_id` → `REFUSED`，訊息指向 J13（實作期修訂，WP4 review7 #4）；不得手改檔後硬裝 | §5.1、§5.2 |
 | J15 | 開 lane、提交 claim | `thala-ctl exec trial lane open … --signoff S`；`thala-ctl exec submit --file C [--lane L] [--spec-input B]…`（r4：無 `--parent`；子 claim 由 Core 自動建立，§11.2） | cohort claim 不帶 lane、target＝`m5-trial`；`thala report --cohort` 出現該 work item | issue 未登記、跳號無紀錄、授權 digest 不符、事後掛 lane、target 不在白名單 → `REFUSED`／ABORT | §5.3～§5.4、§5.9 |
 | J16 | 日常巡檢 | `thala-ctl m5 watch` | `envelope=within`、`disk_free`、`load`、並行數；追加 `watch.jsonl` | `warn`／`suspended` → J18 | §9.8 |
 | J17 | 記錄介入、處理未分類動作 | `thala-ctl exec intervene record …`；`thala-ctl exec intervene unclassified`；`… --classify <op-id> [--as <K>] [--signoff S] --reason …`（K 只能取凍結命令映射表的候選；四個不計入類必須帶 owner 簽註）；r4：break-glass 後在 GitHub 開 bug issue，再 `thala-ctl exec intervene follow-up --intervention I --issue N`（§6.5） | 未分類清單為空 | 未分類動作使 `--finalize` REFUSED；候選外的 K 或無簽註的不計入 → `REFUSED` | §6.4 |
@@ -502,7 +502,7 @@
 7. **磁碟**：D 槽可用 ≥120 GiB，`thala-ctl disk-guard` 已排程（D-04）；不足先 handoff。
 8. **負載**：記 `/proc/loadavg` 與他專案長跑容器數（只記，不操作）。
 9. **flaky 前置**：WP-F 已合併（D-44／D-46）。
-10. **issue 供應**：唯讀 token 列 `hamanpaul/paulsha-thala` 標籤 `m5-cohort` 的 open issue ≥12，與 `docs/m5-exit/issues.json` 一致。
+10. **issue 供應**：唯讀 token 列 `hamanpaul/paulsha-thala` 標籤 `m5-cohort` 的 open issue，其集合必須與 `docs/m5-exit/issues.json` 登記集合相同（以 issue 編號比對），且數量 ≥ 凍結（或凍結草稿）的 `min_cohort_items`＋`skip_cap`；另列標籤 `m5-control` 的 issue（含已關閉），登記中任一 issue 帶 `m5-control` → `FAIL`（對照臂永不以 cohort 提交）；m5-control 清單取不到或無凍結可判定下限 → `FAIL`（實作期修訂，m5-owner-43 連帶，WP4 review7）。
 11. **時鐘**：host 與容器時間差 ≤2 秒。
 12. **egress 取樣器**：daemon 取樣器在跑、最近 60 秒有樣本列（`NoSamples` → `FAIL`）。
 13. **trial 分支**（r2，Q-E1）：受管 repo 的 `m5-trial`、`m5-inject` 皆存在且 tip＝凍結檔 `base_commit`＝RC image label `source_tree` 的 commit；GitHub 的 `m5-trial` 同 tip；owner 的分支保護簽註存在（`SignoffSubjectKind::BranchProtection`）。失敗＝`FAIL trial_branch`。
@@ -1051,6 +1051,7 @@ pub struct ClaimFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_spawns: Vec<ChildClaimSpawnRecord>,
 }
+// projection.rs ClaimStatusView additive（實作期修訂，WP4-L1；由 claim_lanes 讀出、None 不序列化；lane_id 同 SubmitPlacementRecord.lane 用 String）：#[serde(default, skip_serializing_if = "Option::is_none")] pub lane: Option<String>,
 
 // next_step.rs:1698 NextAction additive 變體：
 pub enum NextAction {
@@ -1397,6 +1398,8 @@ pub struct OperatorActionRecord {
     pub mutating: bool,
     pub claim: Option<String>,
     pub declared_purpose: Option<String>, // 例 "gc_readback"、"uid_probe"、"c7_injection"；r2：由 thala-ctl 依命令固定對應產生，不收操作者輸入
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_digest: Option<String>, // （實作期修訂，WP4 review7 #4）只在 `exec trial freeze install --file /etc/thala/…` 列：凍結目錄最新 preflight 證據的 sha256；None 不序列化，hash payload 只在有值時含此鍵，舊列與鏈不變
     pub prev_hash: String,                // hash 鏈（前一行 sha256）
     pub hash: String,
 }
@@ -2059,6 +2062,8 @@ pub enum ReadinessOutcomeKind {
 pub struct ReadinessView {
     pub checks: Vec<(ReadinessCheckKind, ReadinessOutcomeKind, String)>, // 說明不含憑證
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<BuildId>, // （實作期修訂，WP4 review7 #4）preflight 由 HostFacts 的 build_id 填入；J14 install 要求最新證據 ready 且等於凍結 rc_build_id
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -4005,13 +4010,13 @@ pub fn retract_intervention(connection: &rusqlite::Connection, intervention: &st
 
 1. **產生**：編排者依 §14 的 A 組答案產生 `docs/m5-exit/freeze.json`（WP0 提供樣板 `docs/m5-measurement-freeze.md`，以人話寫同一份內容供 owner 審閱）。凍結的是**口徑**，不是結果：分類表、cohort 規則、wall 時鐘（含扣除上限）、統計定義、價格表 digest、對照組 schema 與分層規則、包絡、路由版本、tier 表、命令映射表、issue 登記 digest、lane／skip 上限、break-glass 門檻、target 三分支與 base commit、hot upgrade 子集。
 2. **簽署**：owner 在 repo commit 內確認 digest（簽署行不入 DB）。
-3. **安裝**（J14）：`thala trial freeze install` 檢查 (a) 檔內 `freeze_digest` 等於重算值；(b) `counted_kinds == counted_intervention_kinds()`；(c) `taxonomy_revision == TAXONOMY_REVISION`；(d) `price_table_digest` 等於 `docs/m5-exit/price-table.json` 的 `Digest::of`；(e) `issue_registry_digest` 等於 `docs/m5-exit/issues.json`（≥12 筆）；(f) `rc_build_id` 等於目前 Core release 的 build-id（m5-owner-1）；(g) `route_version=Full` 時 copilot 已可非互動且 F-COP8 有紀錄，`route_version=NoCopilot` 時有 owner 豁免簽註（`CopilotRouteWaiver`，Q-D13）；(h) 無其他 active；r2：(i) `base_commit` 等於 RC image label `source_tree` 的 commit，受管 repo 的 `trial_branch`、`inject_branch` 存在且 tip 皆為 `base_commit`，`trial_branch ≠ inject_branch ≠ evidence_branch`；(j) `tier_set_revision`／`tier_set_digest` 等於 `capability_tier_sets` 已載入列；(k) `command_map` 涵蓋 §6.4 第 2 點的全部變更型命令（未列者在執行期仍預設計入，但 install 時列出提醒）；(l) `skip_cap ≤ 1`、`approval_wait_cap_secs ≤ deduction_total_cap_secs < wall_limit_secs`；r6（N3，Q-F4）：(m) `follow_up_issue_authors` 非空且每個值符合 GitHub login 形狀、`follow_up_check_max_age_secs` 在 3 600～604 800、`break_glass_event_gap_secs` 在 60～86 400（與 §1.7 第 18 項同一檢查；F-PRE7）。任一不符 → `REFUSED`（退出 3），不寫任何列。成功寫一列，內容欄不可改。
+3. **安裝**（J14）：`thala trial freeze install` 檢查 (a) 檔內 `freeze_digest` 等於重算值；(b) `counted_kinds == counted_intervention_kinds()`；(c) `taxonomy_revision == TAXONOMY_REVISION`；(d) `price_table_digest` 等於 `docs/m5-exit/price-table.json` 的 `Digest::of`；(e) `issue_registry_digest` 等於 `docs/m5-exit/issues.json`，登記筆數 ≥ `min_cohort_items`＋`skip_cap`（讀凍結值，不用常數；m5-owner-43 的試跑只登記 cohort issue #7、#8、#9、#13、#14、#18，依此順序；實作期修訂，m5-owner-43 連帶，WP4 review7）；(f) `rc_build_id` 等於目前 Core release 的 build-id（m5-owner-1）；(g) `route_version=Full` 時 copilot 已可非互動且 F-COP8 有紀錄，`route_version=NoCopilot` 時有 owner 豁免簽註（`CopilotRouteWaiver`，Q-D13）；(h) 無其他 active；r2：(i) `base_commit` 等於 RC image label `source_tree` 的 commit，受管 repo 的 `trial_branch`、`inject_branch` 存在且 tip 皆為 `base_commit`，`trial_branch ≠ inject_branch ≠ evidence_branch`；(j) `tier_set_revision`／`tier_set_digest` 等於 `capability_tier_sets` 已載入列；(k) `command_map` 涵蓋 §6.4 第 2 點的全部變更型命令（未列者在執行期仍預設計入，但 install 時列出提醒）；(l) `skip_cap ≤ 1`、`approval_wait_cap_secs ≤ deduction_total_cap_secs < wall_limit_secs`；r6（N3，Q-F4）：(m) `follow_up_issue_authors` 非空且每個值符合 GitHub login 形狀、`follow_up_check_max_age_secs` 在 3 600～604 800、`break_glass_event_gap_secs` 在 60～86 400（與 §1.7 第 18 項同一檢查；F-PRE7）。任一不符 → `REFUSED`（退出 3），不寫任何列。成功寫一列，內容欄不可改。
 4. **寫進授權**（L2323、L2858；C-2）：凍結有效期間，每張提交（cohort 與 lane 皆然）的 `authorization.measurement_freeze` 必須等於 active digest，否則 `REFUSED`（I-FZ2）。授權版本 append-only，事後不可改綁。
 5. **為何凍結要入庫而非只放 repo**：repo 檔可被事後改，DB 內 digest 不可變；報表出具時重算 repo 檔 digest，不符＝`FreezeDrift`，定稿阻擋（F-FRZ5）。
 
 ### 5.2 就緒檢查（契約：`ReadinessCheckKind`、`ReadinessView`；J13）
 
-十八項如 §1.7（r2 加第 13～16 項；r4 加第 17 項；r6 加第 18 項）；daemon 側純函式 `evaluate_readiness`（domain，零 I/O），host 側 `thala-ctl.d/m5.sh` 蒐集 image label、`gh`（唯讀 token）、`df`、`loadavg`、discovery 結果後餵入。輸出存 `docs/m5-exit/preflight-<ts>.json`，並把其 digest 寫進凍結後第一列 `ops.jsonl`，讓報表能指出開跑時的就緒證據。任一 `Fail` → 退出 3；`Note` 不擋。
+十八項如 §1.7（r2 加第 13～16 項；r4 加第 17 項；r6 加第 18 項）；daemon 側純函式 `evaluate_readiness`（domain，零 I/O），host 側 `thala-ctl.d/m5.sh` 蒐集 image label、`gh`（唯讀 token）、`df`、`loadavg`、discovery 結果後餵入；第 16 項的 Vertex 憑證由 host 以 `sync-creds` 的離線形狀檢查判定，HostFacts 只送 `vertex_key_shape_ok: bool`（找不到憑證檔則不送），不送原值、不寫原值暫存檔，容器端不收原值（實作期修訂，WP4 review7）。輸出存 `docs/m5-exit/preflight-<ts>.json`，並把其 digest 寫進凍結後第一列 `ops.jsonl`，讓報表能指出開跑時的就緒證據。任一 `Fail` → 退出 3；`Note` 不擋。
 
 ### 5.3 issue 供應與提交順序（m5-owner-1；契約：`CohortIssueEventRecord`；I-ISS）
 

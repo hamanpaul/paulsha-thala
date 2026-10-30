@@ -7,6 +7,12 @@
 //! launch 時的白名單解析紀錄（[`resolve_and_record_allowlist`]，寫入 store）與逐 job 的 egress 判定組裝
 //! （[`job_egress_verdict`]）也在本模組；judgment／proxy 歸因（[`classify_judgment_rows`]）與容器層
 //! 判定（[`container_egress_verdict`]）已在本模組落地（WP8-9）。
+//!
+//! WP4 提供試跑包絡自動觀測與暫停（規格 §9.6 第 4 點、§13.2 WP4）；
+//! egress 取樣與 UID 探針由 WP8（`m5-isolation-egress`）接續交付。
+//!
+//! 跨包掛點交接：WP8 實作 egress 取樣與主迴圈單行呼叫時，應在取樣循環中保留呼叫
+//! [`observe_envelope_tick`] 以完成 daemon 每五分鐘自動觀測與額度耗盡止血。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -20,6 +26,7 @@ use thala_domain::agent::HarnessKind;
 use thala_domain::ids::Seq;
 use thala_domain::job::{JobRef, UidLeaseRecord};
 use thala_domain::judgment_provider::JudgmentProxyEventRecord;
+use thala_domain::trial::EnvelopeUsageView;
 use thala_domain::trial::{
     container_egress_verdict as domain_container_egress_verdict, egress_verdict,
     EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord, EgressVerdict,
@@ -693,6 +700,22 @@ fn is_loopback_or_unconnected(addr: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// §9.6 第 4 點：daemon 取樣器週期性執行的試跑包絡自動觀測與暫停。
+/// 跨包掛點：由 WP4 交付實作，由 WP8（或 daemon 排程）在主迴圈每 tick 呼叫。
+pub fn observe_envelope_tick(
+    conn: &Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+) -> Result<Vec<EnvelopeUsageView>, StoreError> {
+    crate::cli_m5::trial_envelope::daemon_envelope_tick(conn, config, now_unix)
+}
+
+/// daemon 每 tick 的取樣入口（跨包掛點）。
+pub fn tick(conn: &Connection, config: &DaemonConfig, now_unix: u64) -> Result<(), StoreError> {
+    observe_envelope_tick(conn, config, now_unix)?;
+    Ok(())
 }
 
 #[cfg(test)]

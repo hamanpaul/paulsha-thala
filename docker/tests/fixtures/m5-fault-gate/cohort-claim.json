@@ -1,0 +1,91 @@
+{
+  "claim": "m5-inj12-cohort",
+  "issue": null,
+  "repo": "repo",
+  "target_branch": "m5-trial",
+  "spec": {
+    "id": "spec-m5-inj12-cohort",
+    "version": 1,
+    "goal": "cohort claim that stays active while F-INJ-12 runs INJ-02",
+    "scope": "no lane; submitted before any freeze",
+    "non_goals": [],
+    "constraints": [],
+    "acceptance_criteria": [
+      {
+        "id": "AC-1",
+        "statement": "unit gate passes",
+        "verification": {
+          "machine_gate": {
+            "gate": "unit"
+          }
+        },
+        "gherkin": []
+      },
+      {
+        "id": "AC-2",
+        "statement": "independent review passes",
+        "verification": {
+          "review": {
+            "independence": "different_agent_model"
+          }
+        },
+        "gherkin": []
+      }
+    ],
+    "derived_from": null,
+    "jev_fields": {
+      "task_class": "normal_development",
+      "sizing_inputs": {
+        "criteria_count": 2,
+        "touched_areas": [
+          "src"
+        ]
+      },
+      "uncertainty": "low",
+      "candidate_context": "builder candidate",
+      "agent_model_context": [
+        {
+          "harness": "claude",
+          "model": "claude-haiku-5-5"
+        },
+        {
+          "harness": "claude",
+          "model": "claude-sonnet-5-5"
+        }
+      ]
+    }
+  },
+  "authorization": {
+    "version": 1,
+    "allowed_agent_models": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "retry_limit": 1,
+    "adversarial_review_limit": 1,
+    "allowed_git_operations": [],
+    "api_fallback": "forbidden",
+    "auto_adopt_judgment": {},
+    "independence": "different_agent_model",
+    "max_concurrent_jobs_global": 1,
+    "max_concurrent_jobs_per_subscription": 1,
+    "cancel_running_on_tighten": false,
+    "require_plan_review_on_risk": false,
+    "blocked_ask_after_secs": null
+  },
+  "budget": {
+    "id": "budget-m5-inj12-cohort",
+    "scope": "claim",
+    "owner": {
+      "claim": "m5-inj12-cohort"
+    },
+    "limit": 100
+  },
+  "workflow": "satisfy_until_done"
+}

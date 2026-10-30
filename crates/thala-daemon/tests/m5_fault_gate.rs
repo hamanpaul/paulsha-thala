@@ -7,15 +7,22 @@ use std::process::{Command, Output};
 
 use common::{cli, TestRuntime};
 use serde_json::{json, Value};
+use thala_domain::authorization::AgentModel;
 use thala_domain::candidate::CandidateRefRecord;
+use thala_domain::capability::{
+    CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+};
+use thala_domain::digest::Digest;
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
 };
-use thala_domain::ids::{OperationId, Seq};
+use thala_domain::ids::{BuildId, OperationId, Seq};
 use thala_domain::job::RuntimeEnvelope;
 use thala_domain::ports::GitHistoryPort;
+use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
 use thala_git::cli::GitCli;
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+use thala_testkit::m5_fake_freeze::fake_freeze_bundle;
 
 fn json_output(output: &Output, code: i32) -> Value {
     assert_eq!(
@@ -260,4 +267,257 @@ fn s17f_6_exit_gate_read_errors_exit_four() {
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(4));
     assert!(output.stdout.is_empty());
+}
+
+/// docker/tests/fixtures/m5-fault-gate: fake-mode freeze templates and the trial driver's
+/// injection claim template.
+fn fault_gate_fixture(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/tests/fixtures/m5-fault-gate")
+        .join(name);
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+}
+
+fn owner_63_tiers() -> CapabilityTierSetRecord {
+    let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+        agent_model: AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        },
+        tier,
+        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "m5-owner-63".into(),
+    };
+    CapabilityTierSetRecord {
+        revision: "m5-owner-63".into(),
+        entries: vec![
+            entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+            entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
+            entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+            entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
+        ],
+    }
+}
+
+/// WP17-15 (r19 ruling 4(a)): the bundle `thala-m5-fake-freeze` builds from the fixture templates
+/// installs through `thala trial freeze install`, its batch lane signoff opens the INJ-01
+/// fault_injection lane, and the driver's injection claim template submits under that lane. The
+/// generator refuses a container whose branch tip does not carry the image source tree.
+#[test]
+fn m5_inj12_fake_freeze_bundle_installs_and_injection_claim_submits_under_lane() {
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = cli::config(&runtime).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let tip = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    let tree = git.tree_of(&tip).unwrap();
+    for branch in ["refs/heads/m5-trial", "refs/heads/m5-inject"] {
+        assert!(git.update_ref_cas(branch, &tip, None).unwrap());
+    }
+    config
+        .inherited_env
+        .insert("THALA_BUILD_SOURCE_TREE".into(), tree.as_ref().to_owned());
+    let releases = runtime.root.path().join("releases");
+    config.paths.release_root = releases.to_string_lossy().into_owned();
+    common::initialize_test_store(&config).unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    let build = BuildId::of_integration_tree(&tree);
+    let binary = Digest::of(&("fake-freeze-core", build));
+    let release = ReleaseId(binary.to_string()[..16].to_owned());
+    thala_store::write::record_release_manifest(
+        &connection,
+        &ReleaseManifestRecord {
+            format_version: 1,
+            release: release.clone(),
+            source_tree: Some(build),
+            binary_sha256: binary,
+            schema_version: 6,
+            daemon_protocol: 2,
+            monitor_wire: 2,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::TestSupport,
+        },
+    )
+    .unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(format!("build-{}", release.0), releases.join("current")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(format!("build-{}", release.0), releases.join("current"))
+        .unwrap();
+    let tiers = owner_63_tiers();
+    thala_store::write::record_capability_tier_set(&connection, &tiers, 1).unwrap();
+
+    let templates = json!({
+        "freeze": fault_gate_fixture("freeze-template.json"),
+        "price_table": fault_gate_fixture("price-table.json"),
+        "signoffs": fault_gate_fixture("signoffs.json"),
+    });
+    let stamp = "20261029T000000Z";
+    let other_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    assert!(
+        fake_freeze_bundle(&templates, &runtime.repo_dir, other_tree, &tiers, stamp).is_err(),
+        "a tip whose tree is not the image source tree must not yield a freeze"
+    );
+    let bundle =
+        fake_freeze_bundle(&templates, &runtime.repo_dir, tree.as_ref(), &tiers, stamp).unwrap();
+    assert_eq!(
+        bundle.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "fake-bundle.json",
+            "freeze.json",
+            "issues.json",
+            "preflight-20261029T000000Z.json",
+            "price-table.json",
+            "signoffs.json",
+        ]
+    );
+    let freeze = &bundle["freeze.json"];
+    assert_eq!(freeze["base_commit"], json!(tip.as_ref()));
+    assert_eq!(freeze["lane_caps"]["fault_injection"], json!(14));
+    assert_eq!(
+        bundle["fake-bundle.json"],
+        json!({"generator": "thala-m5-fake-freeze", "freeze_digest": freeze["freeze_digest"]})
+    );
+    assert!(bundle["issues.json"].as_array().unwrap().len() >= 12);
+    let dir = runtime.root.path().join("m5-exit");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, value) in &bundle {
+        std::fs::write(dir.join(name), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    }
+
+    // F-INJ-12 submits its cohort claim (no lane) before any freeze exists.
+    let cohort_file = runtime.root.path().join("cohort-claim.json");
+    std::fs::write(
+        &cohort_file,
+        serde_json::to_vec_pretty(&fault_gate_fixture("cohort-claim.json")).unwrap(),
+    )
+    .unwrap();
+    let cohort = cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", cohort_file.to_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        cohort.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&cohort.stderr)
+    );
+
+    let file = dir.join("freeze.json");
+    let installed = cli::run(
+        &runtime,
+        &config,
+        &[
+            "trial",
+            "freeze",
+            "install",
+            "--file",
+            file.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        installed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let digest = freeze["freeze_digest"].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&installed.stdout).starts_with(&format!("OK freeze={digest} ")));
+
+    let signoff = bundle["signoffs.json"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["subject"] == "lane_open" && row["subject_ref"] == "INJ-01")
+        .and_then(|row| row["signoff_id"].as_str())
+        .unwrap()
+        .to_owned();
+    let opened = cli::run(
+        &runtime,
+        &config,
+        &[
+            "trial",
+            "lane",
+            "open",
+            "--kind",
+            "fault_injection",
+            "--reason",
+            "INJ-01 fault injection claim",
+            "--signoff",
+            &signoff,
+            "--scenario",
+            "INJ-01",
+        ],
+    )
+    .unwrap();
+    let opened_text = String::from_utf8(opened.stdout).unwrap();
+    assert_eq!(opened.status.code(), Some(0), "{opened_text}");
+    let lane = opened_text
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("lane="))
+        .unwrap()
+        .to_owned();
+
+    // The same fields m5_trial_driver.py fills in before `thala submit --lane`.
+    let claim = "inject-inj-01-fixture";
+    let mut record = fault_gate_fixture("inject-claim.json");
+    record["claim"] = json!(claim);
+    record["issue"] = json!("inject/INJ-01");
+    record["repo"] = freeze["target_repo"].clone();
+    record["target_branch"] = freeze["inject_branch"].clone();
+    record["spec"]["id"] = json!(format!("spec-{claim}"));
+    record["budget"]["id"] = json!(format!("budget-{claim}"));
+    record["budget"]["owner"]["claim"] = json!(claim);
+    record["authorization"]["measurement_freeze"] = json!(digest);
+    let claim_file = runtime.root.path().join("inject-claim.json");
+    std::fs::write(&claim_file, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let submitted = cli::run(
+        &runtime,
+        &config,
+        &[
+            "submit",
+            "--file",
+            claim_file.to_str().unwrap(),
+            "--lane",
+            &lane,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        submitted.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let claim_lane: String = connection
+        .query_row(
+            "SELECT lane_id FROM claim_lanes WHERE claim_id = ?1",
+            [claim],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(claim_lane, lane);
+    let cohort_lanes: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM claim_lanes WHERE claim_id = 'm5-inj12-cohort'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cohort_lanes, 0, "the cohort claim has no lane");
+
+    // Without the inject branch the container cannot carry the freeze's base commit.
+    git.run_with_timeout(
+        ["update-ref", "-d", "refs/heads/m5-inject"],
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(
+        fake_freeze_bundle(&templates, &runtime.repo_dir, tree.as_ref(), &tiers, stamp).is_err()
+    );
 }

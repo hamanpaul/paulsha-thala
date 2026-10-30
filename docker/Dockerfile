@@ -43,6 +43,8 @@ ENV CARGO_TARGET_DIR=/workspace/target/test-support
 RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
       -p thala-daemon --features test-support \
       --bin thala-daemon --bin thala-core --bin thala --bin thala-installer --bin thala-fake-harness
+# M5 fake-mode freeze generator (WP17); copied into ci-test only.
+RUN cargo build --release --locked -p thala-testkit --bin thala-m5-fake-freeze
 
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG UBUNTU_SNAPSHOT
@@ -263,10 +265,11 @@ COPY --from=test-builder /workspace/target/test-support/release/thala-core /opt/
 COPY --from=test-builder /workspace/target/test-support/release/thala /opt/thala/bin/thala
 COPY --from=test-builder /workspace/target/test-support/release/thala-installer /opt/thala/bin/thala-installer
 COPY --from=test-builder /workspace/target/test-support/release/thala-fake-harness /opt/harness/libexec/thala-fake-harness
+COPY --from=test-builder /workspace/target/test-support/release/thala-m5-fake-freeze /usr/local/libexec/thala-m5-fake-freeze
 RUN set -eux; \
     python3 /usr/share/thala/generate-ci-harness-wrappers.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin; \
     ln -s /usr/share/thala/ci-fake-gh /opt/harness/bin/gh; \
-    chmod 0555 /opt/thala/bin/* /opt/harness/libexec/*; \
+    chmod 0555 /opt/thala/bin/* /opt/harness/libexec/* /usr/local/libexec/thala-m5-fake-freeze; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
     python3 /usr/local/libexec/thala-builtin-release.py /opt/thala; \
     chmod 0444 /opt/thala/harness-versions.json; \

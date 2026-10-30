@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M5 WP17 fault-gate container fixture for F-INJ-13 (spec §11.3 D-27, Q-B11 (a)).
+"""M5 WP17 fault-gate container fixtures: F-INJ-13 (spec §11.3 D-27, Q-B11 (a)) and F-INJ-12.
 
 host/inside split as in docker/tests/wp14.py; only the host invokes Docker.
 The host pins the ci-release image by id and starts it through its normal
@@ -16,6 +16,19 @@ marker field yet: doctor_marker=absent), and state.db mtime and PRAGMA
 data_version must not change across either call. PASS is printed only after
 every step succeeded; any missing docker, failed step, timeout or cleanup
 failure is FAIL, and owned containers and volumes are always removed.
+
+F-INJ-12 (spec §11.3, §12.4 point 2; m5-owner-49) boots the same way, but the
+managed repo is seeded with the image source tree (packed from the host repo)
+on one base commit for main, m5-trial and m5-inject, and the host config
+directory is bound over /etc/thala as thala-ctl does (J14). The ci-test image's
+thala-m5-fake-freeze builds the fake J14 bundle from fixtures/m5-fault-gate.
+`m5_trial_driver.py --mode fault --fake` then runs through the real thala-ctl:
+with a cohort claim (no lane) active, INJ-02 must print QUEUED and record
+precondition_met=false without opening a lane or submitting; INJ-01 installs
+the fake freeze, opens its fault_injection lane and submits its injection
+claim, whose builder never runs (no harness credentials), so the driver must
+time out NOT_COUNTED with precondition_met=false. Core and daemon pids must be
+unchanged across both runs; recording a pass, injecting or exiting 0 is FAIL.
 """
 
 from __future__ import annotations
@@ -36,12 +49,15 @@ import time
 import uuid
 
 FIXTURE_CASES = {
+    "F-INJ-12": "m5_inj12_precondition_not_met_means_not_counted_as_pass",
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
 }
 RELEASE_FLAVOR = "ci-release"
+TEST_FLAVOR = "ci-test"
 # Container layout of the image-owned default config (docker/generate-default-config.py).
 CORE = 23003  # docker/uids.env THALA_CORE_UID
 CONFIG = "/etc/thala/daemon.json"
+IMAGE_DEFAULT_CONFIG = "/opt/thala/daemon.default.json"
 THALA = "/opt/thala/bin/thala"
 GIT = "/usr/bin/git"
 STATE_DIR = Path("/state")
@@ -67,6 +83,22 @@ CAPABILITIES = ("--cap-add=DAC_OVERRIDE", "--cap-add=SETUID", "--cap-add=SETGID"
 # Only these variables reach docker; HOME is a temporary directory (wp14.py).
 DOCKER_ENVIRONMENT = ("PATH", "DOCKER_HOST", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+TREE_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# F-INJ-12 host side. The container runs this source through `python3 -c`, which has
+# no __file__; these host paths are only used by the host.
+HOST_DIR = Path(globals().get("__file__", "/")).resolve().parent
+REPO_ROOT = HOST_DIR / ".." / ".."
+DRIVER = HOST_DIR / "m5_trial_driver.py"
+THALA_CTL = REPO_ROOT / "scripts" / "container" / "thala-ctl"
+FIXTURE_DIR = HOST_DIR / "fixtures" / "m5-fault-gate"
+GENERATOR = "/usr/local/libexec/thala-m5-fake-freeze"
+SOURCE_TREE_LABEL = "org.opencontainers.image.revision"
+BASE_BRANCHES = ("main", "m5-trial", "m5-inject")
+COHORT_CLAIM = "m5-inj12-cohort"
+OK_HEADING = "OK thala 命令完成"
+BUNDLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*\.json")
+BUNDLE_REQUIRED = ("freeze.json", "price-table.json", "issues.json", "signoffs.json", "fake-bundle.json")
+DRIVER_TIMEOUT_S = 300
 # Holds the write lock while Core and daemon stop (wp14b_cases.pause_core).
 LOCK_HOLDER = r'''
 import sqlite3, sys
@@ -107,18 +139,29 @@ def _as_core() -> dict:
     return {"user": CLI_USER, "group": CLI_USER, "extra_groups": []}
 
 
+def _config() -> str:
+    # F-INJ-12 binds the host config directory over /etc/thala (J14); like thala-init
+    # and thala-ctl, fall back to the image default when it holds no daemon.json.
+    return CONFIG if os.path.isfile(CONFIG) else IMAGE_DEFAULT_CONFIG
+
+
 def _core_env() -> dict:
     return {"PATH": "/opt/thala/bin:/usr/bin:/bin", "HOME": CLI_HOME, "LANG": "C.UTF-8",
-            "THALA_CONFIG": CONFIG, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            "THALA_CONFIG": _config(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
 
-def _core_run(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(args, env=_core_env(), cwd="/", text=True, capture_output=True,
-                          stdin=subprocess.DEVNULL, timeout=CLI_TIMEOUT_S, check=False, **_as_core())
+def _core_run(*args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+    if stdin is None:
+        return subprocess.run(args, env=_core_env(), cwd="/", text=True, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=CLI_TIMEOUT_S, check=False, **_as_core())
+    result = subprocess.run(args, env=_core_env(), cwd="/", capture_output=True, input=stdin,
+                            timeout=CLI_TIMEOUT_S, check=False, **_as_core())
+    return subprocess.CompletedProcess(args, result.returncode, result.stdout.decode(errors="replace"),
+                                       result.stderr.decode(errors="replace"))
 
 
 def _thala(*args: str) -> subprocess.CompletedProcess:
-    return _core_run(THALA, "--config", CONFIG, *args)
+    return _core_run(THALA, "--config", _config(), *args)
 
 
 def _read_json(path: Path) -> dict:
@@ -230,9 +273,17 @@ def _chown(path: Path) -> None:
         os.chown(path, CLI_USER, CLI_USER)
 
 
-def prepare(case: str = "F-INJ-13") -> int:
-    """One-off container after the first boot: seed the managed repo (wp14.inside_prepare)."""
+def prepare(case: str = "F-INJ-13", tree: str | None = None) -> int:
+    """One-off container after the first boot: seed the managed repo (wp14.inside_prepare).
+
+    F-INJ-12 passes the image source tree: its objects arrive as a git pack on stdin and
+    become one base commit for main, m5-trial and m5-inject (freeze install check (i)).
+    """
     def body():
+        if (case == "F-INJ-12") != (tree is not None):
+            raise _Failure("--tree 只用於且必須用於 F-INJ-12")
+        if tree is not None and not TREE_ID.fullmatch(tree):
+            raise _Failure("source tree id 無法判讀")
         markers = [_read_json(VOLUME_ROOT / name / "volume-set.json") for name in VOLUMES]
         if not all(marker.get("format_version") == 1 and marker.get("state") == "complete"
                    for marker in markers) or len({marker.get("key") for marker in markers}) != 1:
@@ -241,27 +292,50 @@ def prepare(case: str = "F-INJ-13") -> int:
             raise _Failure("builtin release 尚未就位")
         if os.path.lexists(REPO):
             raise _Failure("受管 repo 已存在，volume 不是全新的")
+        pack = sys.stdin.buffer.read() if tree is not None else None
+        if pack is not None and not pack.startswith(b"PACK"):
+            raise _Failure("stdin 不是 source tree 的 git pack")
         REPO.mkdir(mode=0o755)
         _chown(REPO)
 
-        def git(*args):
-            result = _core_run(GIT, "-C", str(REPO), *args)
+        def git(*args, stdin=None):
+            result = _core_run(GIT, "-C", str(REPO), *args, stdin=stdin)
             if result.returncode:
                 raise _Failure(f"git {args[0]} 失敗：{result.stderr.strip()[-200:]}")
+            return result.stdout.strip()
 
         git("init", "-q", "-b", "main")
         git("config", "user.name", "Thala fixture")
         git("config", "user.email", "fixture@example.invalid")
-        (REPO / "input.txt").write_text("M5 F-INJ-13 fixture\n", encoding="utf-8")
-        _chown(REPO / "input.txt")
-        git("add", "input.txt")
-        git("commit", "-q", "-m", "F-INJ-13 fixture input")
+        details = None
+        if tree is None:
+            (REPO / "input.txt").write_text("M5 F-INJ-13 fixture\n", encoding="utf-8")
+            _chown(REPO / "input.txt")
+            git("add", "input.txt")
+            git("commit", "-q", "-m", "F-INJ-13 fixture input")
+        else:
+            git("index-pack", "--stdin", stdin=pack)
+            if _core_run(GIT, "-C", str(REPO), "cat-file", "-t", tree).stdout.strip() != "tree":
+                raise _Failure("pack 沒有 image 的 source tree")
+            base = git("commit-tree", tree, "-m", "M5 F-INJ-12 fake base")
+            for branch in BASE_BRANCHES:
+                git("update-ref", f"refs/heads/{branch}", base)
+            git("reset", "-q", "--hard", "refs/heads/main")
+            details = f"base={base} tree={tree}"
         for name in ("worktrees", "logs"):
             path = REPO / ".git" / name
             path.mkdir(exist_ok=True)
             _chown(path)
-        return None
+        return details
     return _run_mode(case, "prepare", body)
+
+
+def runtime_pids(case: str = "F-INJ-12") -> int:
+    """Identity of the live Core and daemon; F-INJ-12 compares it across each driver run."""
+    def body():
+        pids = _live_runtime()
+        return "runtime " + " ".join(f"{name}={pid}" for name, pid in pids.items())
+    return _run_mode(case, "runtime-pids", body)
 
 
 def _wait_stopped(pids: dict) -> None:
@@ -359,30 +433,95 @@ def _interrupt(*_):
     raise KeyboardInterrupt()
 
 
-def _docker(docker: str, env: dict, *args: str, timeout: float | None = None):
-    return subprocess.run([docker, *args], env=env, text=True,
-                          timeout=CONTAINER_TIMEOUT_S if timeout is None else timeout,
-                          capture_output=True, stdin=subprocess.DEVNULL, check=False)
+def _docker(docker: str, env: dict, *args: str, timeout: float | None = None,
+            stdin: bytes | None = None):
+    result = subprocess.run([docker, *args], env=env, input=stdin,
+                            timeout=CONTAINER_TIMEOUT_S if timeout is None else timeout,
+                            capture_output=True, check=False,
+                            **({} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+    return subprocess.CompletedProcess(result.args, result.returncode,
+                                       result.stdout.decode(errors="replace"),
+                                       result.stderr.decode(errors="replace"))
 
 
-def _pin_release(docker: str, env: dict, release: str) -> tuple[str, str]:
-    # Same pin as m5.sh: the image must be ci-release; every run then uses the
-    # inspected image id, never the mutable tag.
-    result = _docker(docker, env, "image", "inspect", release)
+def _pin_image(docker: str, env: dict, image: str, flavor: str, role: str) -> tuple[str, dict]:
+    # Same pin as m5.sh: the image must carry the expected flavor; every run then
+    # uses the inspected image id, never the mutable tag.
+    result = _docker(docker, env, "image", "inspect", image)
     if result.returncode:
         print(result.stderr, end="", file=sys.stderr, flush=True)
-        raise _Failure(f"release image 檢查失敗（退出碼 {result.returncode}）")
+        raise _Failure(f"{role} image 檢查失敗（退出碼 {result.returncode}）")
     try:
         record = json.loads(result.stdout)[0]
         image_id = record["Id"]
-        flavor = ((record.get("Config") or {}).get("Labels") or {}).get("thala.flavor")
+        labels = (record.get("Config") or {}).get("Labels") or {}
+        actual = labels.get("thala.flavor")
     except (ValueError, LookupError, TypeError, AttributeError):
-        raise _Failure("release image 檢查輸出無法判讀") from None
+        raise _Failure(f"{role} image 檢查輸出無法判讀") from None
     if not isinstance(image_id, str) or not IMAGE_ID.fullmatch(image_id):
-        raise _Failure("release image id 無法判讀")
-    if flavor != RELEASE_FLAVOR:
-        raise _Failure(f"release image 的 thala.flavor 不是 {RELEASE_FLAVOR}")
-    return image_id, flavor
+        raise _Failure(f"{role} image id 無法判讀")
+    if actual != flavor:
+        raise _Failure(f"{role} image 的 thala.flavor 不是 {flavor}")
+    return image_id, labels
+
+
+def _pin_release(docker: str, env: dict, release: str) -> tuple[str, str]:
+    image_id, _ = _pin_image(docker, env, release, RELEASE_FLAVOR, "release")
+    return image_id, RELEASE_FLAVOR
+
+
+def _source_tree(release_labels: dict, test_labels: dict) -> str:
+    """The Git tree both images were built from (docker/build.sh labels it)."""
+    tree = release_labels.get(SOURCE_TREE_LABEL)
+    if not isinstance(tree, str) or not TREE_ID.fullmatch(tree):
+        raise _Failure("release image 沒有可用的 source tree label")
+    if test_labels.get(SOURCE_TREE_LABEL) != tree:
+        raise _Failure("ci-test 與 ci-release 的 source tree 不同")
+    return tree
+
+
+def _source_pack(tree: str, home: Path) -> bytes:
+    """A git pack of the source tree's objects from the host checkout (read-only)."""
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "LANG": "C.UTF-8",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+    def git(*args, stdin=None):
+        return subprocess.run(["git", "-C", str(REPO_ROOT), *args], env=env, input=stdin,
+                              capture_output=True, timeout=CONTAINER_TIMEOUT_S, check=False,
+                              **({} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+
+    kind = git("cat-file", "-t", tree)
+    if kind.returncode or kind.stdout.strip() != b"tree":
+        raise _Failure("host repo 沒有 image 的 source tree")
+    objects = git("rev-list", "--objects", tree)
+    pack = git("pack-objects", "--stdout", "-q", stdin=objects.stdout) if not objects.returncode else objects
+    if pack.returncode or not pack.stdout.startswith(b"PACK"):
+        raise _Failure("無法打包 image 的 source tree")
+    return pack.stdout
+
+
+def _fixture(name: str):
+    try:
+        return json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise _Failure(f"fixture {name} 無法讀取") from None
+
+
+def _json_body(body: str):
+    """First JSON value after thala-ctl's verdict line (its inner output is indented)."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"^[ \t]*[\[{]", body, re.MULTILINE):
+        try:
+            return decoder.raw_decode(body, match.end() - 1)[0]
+        except ValueError:
+            continue
+    return None
+
+
+def _not_counted(record: dict, kind: str) -> bool:
+    return (record.get("scenario") == kind and record.get("precondition_met") is False
+            and record.get("injected_unix") == 0 and record.get("converged_unix") is None
+            and record.get("exit_gate") != "pass")
 
 
 class _Run:
@@ -395,9 +534,10 @@ class _Run:
         self.containers: list[str] = []
         self.volumes: list[str] = []
         self.mounts: list[str] = []
+        self.binds: list[str] = []
 
-    def dock(self, *args: str) -> subprocess.CompletedProcess:
-        return _docker(self.docker, self.env, *args)
+    def dock(self, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+        return _docker(self.docker, self.env, *args, stdin=stdin)
 
     @staticmethod
     def check(result: subprocess.CompletedProcess, step: str) -> None:
@@ -423,7 +563,7 @@ class _Run:
                              "--cap-drop=ALL", *CAPABILITIES, "--security-opt=no-new-privileges",
                              "--pids-limit", "4096", "--tmpfs", "/run/thala:rw,nosuid,nodev,mode=0755",
                              "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777", *self.mounts,
-                             "--env", "THALA_CONFIG=" + CONFIG, image_id),
+                             *self.binds, "--env", "THALA_CONFIG=" + CONFIG, image_id),
                    "以 image 入口啟動容器")
 
     def wait(self, mode: str) -> None:
@@ -438,7 +578,7 @@ class _Run:
                 raise _Failure(f"{mode} 逾時（{READY_TIMEOUT_S} 秒）")
             time.sleep(READY_POLL_S)
 
-    def drive(self, image_id: str) -> str:
+    def initialize(self, image_id: str) -> None:
         for kind in VOLUMES:
             volume = f"{self.name}-{kind}"
             self.volumes.append(volume)
@@ -449,6 +589,9 @@ class _Run:
         self.wait("init-ready")
         self.check(self.dock("stop", "-t", str(STOP_GRACE_S), self.name), "停止初始化容器")
         self.check(self.dock("rm", self.name), "移除初始化容器")
+
+    def drive(self, image_id: str) -> str:
+        self.initialize(image_id)
         prepare_name = self.name + "-prepare"
         self.containers.append(prepare_name)
         self.expect(self.dock("run", "--rm", "--name", prepare_name, "--network", "none", "--read-only",
@@ -499,8 +642,181 @@ class _Run:
         return errors
 
 
+class _Inj12Run(_Run):
+    """F-INJ-12: the trial driver runs through the real thala-ctl against this container."""
+
+    def __init__(self, docker: str, env: dict, case: str, work: Path):
+        super().__init__(docker, env, case)
+        self.host_root = work / "host"
+        self.config_dir = self.host_root / "config"
+        self.evidence = work / "evidence"
+        self.config_dir.mkdir(parents=True)
+        self.config_dir.chmod(0o755)  # read by the container's Core UID through the bind
+        (self.host_root / "audit").mkdir(mode=0o700)
+        # thala-ctl's J14 layout: $THALA_HOST_ROOT/config is /etc/thala, read-only.
+        self.binds = ["--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"]
+        self.ctl_env = dict(env, THALA_CONTAINER=self.name, THALA_HOST_ROOT=str(self.host_root))
+
+    def drive(self, release_id: str, test_id: str, tree: str, pack: bytes) -> str:
+        self.initialize(release_id)
+        prepare_name = self.name + "-prepare"
+        self.containers.append(prepare_name)
+        self.expect(self.dock("run", "--rm", "-i", "--name", prepare_name, "--network", "none",
+                              "--read-only", "--user", "0", "--cap-drop=ALL", *CAPABILITIES,
+                              "--security-opt=no-new-privileges",
+                              "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", *self.mounts,
+                              "--entrypoint", "python3", release_id, "-I", "-c", self.source,
+                              "prepare", "--case", self.case, "--tree", tree, stdin=pack),
+                    "prepare", "準備受管 repo")
+        self.write_bundle(self.generate(test_id))
+        self.boot(release_id)
+        self.wait("core-ready")
+        self.queued_while_cohort_active()
+        lane = self.not_counted_without_builder()
+        return f"queued=INJ-02 not_counted=INJ-01 lane={lane}"
+
+    def generate(self, test_id: str) -> dict:
+        """ci-test's thala-m5-fake-freeze builds the fake J14 bundle from the fixture templates."""
+        templates = {"freeze": _fixture("freeze-template.json"),
+                     "price_table": _fixture("price-table.json"),
+                     "signoffs": _fixture("signoffs.json")}
+        name = self.name + "-freeze"
+        self.containers.append(name)
+        result = self.dock("run", "--rm", "-i", "--name", name, "--network", "none", "--read-only",
+                           "--user", f"{CORE}:{CORE}", "--cap-drop=ALL",
+                           "--security-opt=no-new-privileges",
+                           "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+                           "--mount", f"type=volume,src={self.name}-git,dst=/git,readonly",
+                           "--env", "HOME=/tmp", "--env", "GIT_CONFIG_NOSYSTEM=1",
+                           "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--entrypoint", GENERATOR, test_id,
+                           "--repo-dir", str(REPO), "--config", IMAGE_DEFAULT_CONFIG,
+                           "--preflight-stamp", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+                           stdin=json.dumps(templates).encode())
+        self.check(result, "產生測試凍結包")
+        try:
+            bundle = json.loads(result.stdout)
+        except ValueError:
+            raise _Failure("測試凍結包不是 JSON") from None
+        if not isinstance(bundle, dict) or not all(BUNDLE_NAME.fullmatch(name) for name in bundle) \
+                or not all(name in bundle for name in BUNDLE_REQUIRED):
+            raise _Failure("測試凍結包的檔案清單不符")
+        return bundle
+
+    def write_bundle(self, bundle: dict) -> None:
+        target = self.config_dir / "m5-exit"
+        target.mkdir()
+        target.chmod(0o755)
+        for name, value in bundle.items():
+            path = target / name
+            path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            path.chmod(0o644)
+
+    def ctl(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([str(THALA_CTL), *args], env=self.ctl_env, text=True, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=CONTAINER_TIMEOUT_S, check=False)
+
+    def status(self) -> dict:
+        result = self.ctl("exec", "status", "--json")
+        heading, _, body = result.stdout.partition("\n")
+        status = _json_body(body) if result.returncode == 0 and heading == OK_HEADING else None
+        if not isinstance(status, dict) or not isinstance(status.get("claims"), list):
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure("thala-ctl exec status 讀回失敗")
+        return status
+
+    def claim_view(self, claim: str):
+        views = [view for view in self.status()["claims"]
+                 if isinstance(view, dict) and view.get("claim") == claim]
+        return views[0] if len(views) == 1 else None
+
+    def pids(self) -> dict:
+        result = self.exec("runtime-pids")
+        self.expect(result, "runtime-pids", "讀取 Core／daemon pid")
+        found = re.findall(rf"^{re.escape(self.case)} runtime thala-core=(\d+) thala-daemon=(\d+)$",
+                           result.stdout, re.MULTILINE)
+        if len(found) != 1:
+            raise _Failure("runtime-pids 輸出無法判讀")
+        return {"thala-core": int(found[0][0]), "thala-daemon": int(found[0][1])}
+
+    def driver(self, scenario: str, run_id: str) -> tuple[int, str, list]:
+        try:
+            result = subprocess.run([sys.executable, "-I", str(DRIVER), "--mode", "fault", "--fake",
+                                     "--scenario", scenario, "--out", str(self.evidence),
+                                     "--run-id", run_id, "--thala-ctl", str(THALA_CTL)],
+                                    env=self.ctl_env, text=True, capture_output=True,
+                                    stdin=subprocess.DEVNULL, timeout=DRIVER_TIMEOUT_S, check=False)
+        except subprocess.TimeoutExpired:
+            raise _Failure(f"driver {scenario} 逾時（{DRIVER_TIMEOUT_S} 秒）") from None
+        output = result.stdout + result.stderr
+        print(output, end="", file=sys.stderr, flush=True)
+        path = self.evidence / "faults" / f"{run_id}.jsonl"
+        try:
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] \
+                if path.exists() else []
+        except (OSError, ValueError):
+            raise _Failure(f"driver {scenario} 的 JSONL 無法判讀") from None
+        return result.returncode, output, records
+
+    def same_runtime(self, before: dict, scenario: str) -> None:
+        if self.pids() != before:
+            raise _Failure(f"{scenario} 期間 Core 或 daemon 的 pid 改變（被注入）")
+
+    def queued_while_cohort_active(self) -> None:
+        """INJ-02 affects the whole container: with a cohort claim active it only queues."""
+        directory = self.config_dir / "m5-inject"
+        directory.mkdir()
+        directory.chmod(0o755)
+        path = directory / f"{COHORT_CLAIM}.json"
+        path.write_text(json.dumps(_fixture("cohort-claim.json"), ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+        path.chmod(0o644)
+        result = self.ctl("exec", "submit", "--file", f"/etc/thala/m5-inject/{COHORT_CLAIM}.json")
+        if result.returncode or not result.stdout.startswith(OK_HEADING + "\n"):
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure("cohort claim 提交失敗")
+        deadline = time.monotonic() + READY_TIMEOUT_S
+        while True:
+            view = self.claim_view(COHORT_CLAIM)
+            if isinstance(view, dict) and view.get("closed") is False and view.get("lane") is None:
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure("cohort claim 未以 active（無 lane）出現在 status")
+            time.sleep(READY_POLL_S)
+        before = self.pids()
+        rc, output, records = self.driver("INJ-02", "inj12-queued")
+        self.same_runtime(before, "INJ-02")
+        if rc != 3 or "QUEUED INJ-02" not in output \
+                or any(token in output for token in ("NOT_COUNTED", "PASS", "OK INJ-02")):
+            raise _Failure(f"cohort active 時 INJ-02 未排隊（退出碼 {rc}）")
+        if len(records) != 1 or not _not_counted(records[0], "daemon_kill") \
+                or records[0].get("claim") != "" or records[0].get("lane_id") != "":
+            raise _Failure("INJ-02 排隊的 JSONL 不是 precondition_met=false 的未注入紀錄")
+        if any(isinstance(view, dict) and str(view.get("claim", "")).startswith("inject-inj-02-")
+               for view in self.status()["claims"]):
+            raise _Failure("INJ-02 排隊時仍提交了注入 claim")
+
+    def not_counted_without_builder(self) -> str:
+        """INJ-01's builder never runs here: the driver times out, injects nothing, counts nothing."""
+        before = self.pids()
+        rc, output, records = self.driver("INJ-01", "inj12-not-counted")
+        self.same_runtime(before, "INJ-01")
+        if rc != 3 or "NOT_COUNTED INJ-01" not in output \
+                or any(token in output for token in ("QUEUED", "PASS", "OK INJ-01")):
+            raise _Failure(f"builder 未 running 時 INJ-01 未以 NOT_COUNTED 結束（退出碼 {rc}）")
+        claim = "inject-inj-01-inj12-not-counted"
+        if len(records) != 1 or not _not_counted(records[0], "core_kill") \
+                or records[0].get("claim") != claim \
+                or not re.fullmatch(r"lane-[0-9]+", str(records[0].get("lane_id"))):
+            raise _Failure("INJ-01 的 JSONL 不是 precondition_met=false 的未注入紀錄")
+        lane = records[0]["lane_id"]
+        view = self.claim_view(claim)
+        if not isinstance(view, dict) or view.get("lane") != lane or view.get("closed") is not False:
+            raise _Failure("注入 claim 未掛在它的 fault_injection lane 上")
+        return lane
+
+
 def host(release: str, test: str, case: str = "F-INJ-13") -> int:
-    """Host-side driver: PASS only after the container really ran `inside`."""
+    """Host-side driver: PASS only after every container step of the case succeeded."""
     case = _ensure_case(case)
     if not release or not test:
         raise ValueError("host fixture requires both release and test image identifiers")
@@ -512,13 +828,21 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     work = Path(tempfile.mkdtemp(prefix="thala-m5-"))
     env = {key: value for key, value in os.environ.items() if key in DOCKER_ENVIRONMENT}
     env.update(HOME=str(work), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1")
-    run = _Run(docker, env, case)
+    run = _Inj12Run(docker, env, case, work) if case == "F-INJ-12" else _Run(docker, env, case)
     failures = []
     # KeyboardInterrupt (and SIGTERM) still remove the owned resources (wp14.py).
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        image_id, flavor = _pin_release(docker, env, release)
-        marker = run.drive(image_id)
+        if case == "F-INJ-12":
+            release_id, release_labels = _pin_image(docker, env, release, RELEASE_FLAVOR, "release")
+            test_id, test_labels = _pin_image(docker, env, test, TEST_FLAVOR, "test")
+            tree = _source_tree(release_labels, test_labels)
+            summary = run.drive(release_id, test_id, tree, _source_pack(tree, work))
+            detail = f"image_id={release_id} test_id={test_id} {summary}"
+        else:
+            image_id, flavor = _pin_release(docker, env, release)
+            marker = run.drive(image_id)
+            detail = f"image_id={image_id} flavor={flavor} test={test} doctor_marker={marker}"
     except _Failure as failure:
         failures.append(str(failure))
     except subprocess.TimeoutExpired as error:
@@ -536,13 +860,12 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     if failures:
         print(f"FAIL {label}: {'；'.join(failures)}", flush=True)
         return 1
-    print(f"PASS {label} image_id={image_id} flavor={flavor} test={test} doctor_marker={marker}",
-          flush=True)
+    print(f"PASS {label} {detail}", flush=True)
     return 0
 
 
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
-                   "pause": pause, "inside": inside}
+                   "pause": pause, "inside": inside, "runtime-pids": runtime_pids}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -560,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:
     for mode in CONTAINER_MODES:
         container_parser = subparsers.add_parser(mode, help="container-side step (root in the container)")
         container_parser.add_argument("--case", default="F-INJ-13")
+        if mode == "prepare":
+            container_parser.add_argument("--tree", help="F-INJ-12: image source tree (git pack on stdin)")
 
     status_parser = subparsers.add_parser("status", help="degraded status check (not implemented)")
     status_parser.add_argument("--json", action="store_true")
@@ -572,6 +897,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.mode == "host":
         return host(args.release, args.test, args.case)
+    if args.mode == "prepare":
+        return prepare(args.case, args.tree)
     if args.mode in CONTAINER_MODES:
         return CONTAINER_MODES[args.mode](args.case)
     if args.mode in ("status", "doctor"):

@@ -24,7 +24,9 @@ DRIVER = Path(__file__).with_name("m5_trial_driver.py")
 FAULT_GATE = Path(__file__).with_name("m5_fault_gate.py")
 M5_SH = Path(__file__).with_name("m5.sh")
 IMAGE_ID = "sha256:" + "a" * 64
+TEST_IMAGE_ID = "sha256:" + "b" * 64
 INJ13 = "F-INJ-13 m5_inj13_status_doctor_degrade_read_only_when_core_absent"
+CLAIM_TEMPLATE = Path(__file__).with_name("fixtures") / "m5-fault-gate" / "inject-claim.json"
 
 # Fake docker: state lives in a directory baked in at generation time, because
 # the host passes docker only a filtered environment (wp14.py convention).
@@ -59,9 +61,11 @@ def finish(entry):
     sys.stderr.write(entry.get("stderr", ""))
     sys.exit(entry.get("rc", 0))
 def mode():
+    if "--entrypoint" in args and args[args.index("--entrypoint") + 1] == @GENERATOR@:
+        return "generate"
     return args[args.index("-c") + 2]
 if args[:2] == ["image", "inspect"]:
-    image = spec["image"]
+    image = spec.get("images", {}).get(args[-1], spec["image"])
     if image.get("rc"):
         sys.stderr.write("Error: No such image\n")
         sys.exit(image["rc"])
@@ -74,7 +78,8 @@ if args[:2] == ["image", "inspect"]:
         else:
             sys.exit(98)
     else:
-        print(json.dumps([{"Id": image["id"], "Config": {"Labels": {"thala.flavor": image["flavor"]}}}]))
+        labels = dict(image.get("labels", {}), **{"thala.flavor": image["flavor"]})
+        print(json.dumps([{"Id": image["id"], "Config": {"Labels": labels}}]))
     sys.exit(0)
 if args[:2] == ["volume", "create"] and len(args) == 3:
     entry = respond("volume_create")
@@ -100,7 +105,10 @@ if args[:1] == ["run"]:
             live[name] = "running"
             save("containers.json", live)
         finish(entry if entry.get("rc") else dict(entry, stdout="f" * 64 + "\n"))
-    entry = respond(mode())
+    key = mode()
+    if "-i" in args:
+        (STATE / ("stdin-" + key + ".bin")).write_bytes(sys.stdin.buffer.read())
+    entry = respond(key)
     live[name] = "running"
     save("containers.json", live)
     time.sleep(entry.get("sleep", 0))
@@ -155,7 +163,9 @@ class FakeDocker:
         self.bin.mkdir()
         self.state.mkdir()
         docker = self.bin / "docker"
-        docker.write_text(FAKE_DOCKER.replace("@STATE@", repr(str(self.state))), encoding="utf-8")
+        docker.write_text(FAKE_DOCKER.replace("@STATE@", repr(str(self.state)))
+                          .replace("@GENERATOR@", repr("/usr/local/libexec/thala-m5-fake-freeze")),
+                          encoding="utf-8")
         docker.chmod(0o700)
         self.spec = {"image": {"id": IMAGE_ID, "flavor": "ci-release"},
                      "init-ready": {"stdout": "OK F-INJ-13 init-ready\n"},
@@ -192,7 +202,10 @@ class FakeDocker:
         """Each docker call as a short step name; fixture modes by their mode argument."""
         names = []
         for argv in self.argv():
-            if argv[:1] == ["exec"] or (argv[:1] == ["run"] and "-c" in argv):
+            if argv[:1] == ["run"] and "--entrypoint" in argv \
+                    and argv[argv.index("--entrypoint") + 1] == "/usr/local/libexec/thala-m5-fake-freeze":
+                names.append("generate")
+            elif argv[:1] == ["exec"] or (argv[:1] == ["run"] and "-c" in argv):
                 names.append(argv[argv.index("-c") + 2])
             elif argv[:2] == ["run", "-d"]:
                 names.append("boot")
@@ -391,6 +404,87 @@ sys.exit(response['rc'])
                 self.assertEqual(self.calls(), [])
 
 
+FREEZE_STATUS = ["exec", "trial", "freeze", "status"]
+FREEZE_INSTALL = ["exec", "trial", "freeze", "install", "--file", "/etc/thala/m5-exit/freeze.json"]
+DIGEST = "d" * 64
+FREEZE_LINE = (f"freeze={DIGEST} rc_build_id={'b' * 64} trial_branch=m5-trial inject_branch=m5-inject "
+               "evidence_branch=m5-evidence installed_unix=1")
+# Fake thala-ctl: argv joined by spaces selects the response; a list answers
+# successive calls and repeats its last entry (like FAKE_DOCKER).
+FAKE_CTL = r'''#!@PYTHON@
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
+    target.write(json.dumps(argv) + '\n')
+with open(os.environ['FAKE_CTL_RESPONSES']) as source:
+    responses = json.load(source)
+key = ' '.join(argv)
+response = responses.get(key)
+if response is None:
+    sys.exit(99)
+if isinstance(response, list):
+    counts_path = os.environ['FAKE_CTL_LOG'] + '.counts'
+    counts = json.load(open(counts_path)) if os.path.exists(counts_path) else {}
+    index = counts.get(key, 0)
+    counts[key] = index + 1
+    json.dump(counts, open(counts_path, 'w'))
+    response = response[min(index, len(response) - 1)]
+sys.stdout.write(response['stdout'])
+sys.exit(response['rc'])
+'''
+
+
+def lane_open(scenario, run="r1"):
+    return ["exec", "trial", "lane", "open", "--kind", "fault_injection", "--reason",
+            f"故障注入 {scenario} 專用 claim（run {run}）", "--signoff", f"so-{scenario.lower()}",
+            "--scenario", scenario]
+
+
+def submit(scenario, run="r1", lane="lane-7"):
+    return ["exec", "submit", "--file", f"/etc/thala/m5-inject/inject-{scenario.lower()}-{run}.json",
+            "--lane", lane]
+
+
+def inspect(claim, job):
+    return ["exec", "inspect", "--claim", claim, job]
+
+
+def wrapped(heading, text, rc):
+    """thala-ctl output: verdict line, then the inner output indented two spaces."""
+    return {"rc": rc, "stdout": heading + "\n" + "".join("  " + line + "\n" for line in text.splitlines())}
+
+
+def ok_text(text):
+    return wrapped("OK thala 命令完成", text, 0)
+
+
+def ok_json(value):
+    return ok_text(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def refused(text):
+    return wrapped("REFUSED thala 命令拒絕", text, 3)
+
+
+def claim_view(claim, *, lane=None, closed=False, running=()):
+    view = {"claim": claim, "closed": closed, "rendered": {}, "facts_seq": 1, "view_stale": False,
+            "derived_unix": 1, "running_jobs": [{"job": job, "attempt": 1} for job in running],
+            "pending_launch": [], "launch_refusals": [], "pending_answers": 0,
+            "recent_answer_outcomes": []}
+    if lane is not None:
+        view["lane"] = lane
+    return view
+
+
+def inspected(persona, state):
+    return ok_json({"job": {"job": {"ref": {"job": "j", "attempt": 1}, "persona": persona, "state": state},
+                            "runtime": None, "results": []}})
+
+
+LAUNCHED = {"launched": {"runtime_instance_id": "r", "pid": 7, "process_start_time": 1,
+                         "process_group_id": 7, "nonce": "n"}}
+
+
 class TrialDriverTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -400,25 +494,19 @@ class TrialDriverTests(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         self.responses = self.root / "responses.json"
         self.ctl = self.root / "thala-ctl"
-        self.ctl.write_text("""#!/usr/bin/env python3
-import json, os, sys
-with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
-    target.write(json.dumps(sys.argv[1:]) + '\\n')
-with open(os.environ['FAKE_CTL_RESPONSES']) as source:
-    responses = json.load(source)
-response = responses.get(' '.join(sys.argv[1:]))
-if response is None:
-    sys.exit(99)
-sys.stdout.write(response['stdout'])
-sys.exit(response['rc'])
-""", encoding="utf-8")
+        self.ctl.write_text(FAKE_CTL.replace("@PYTHON@", sys.executable), encoding="utf-8")
         self.ctl.chmod(0o700)
         home = self.root / "home"
         home.mkdir()
-        self.env = {"PATH": os.defpath, "HOME": str(home),
+        self.host_root = self.root / "host"
+        self.bundle_dir = self.host_root / "config" / "m5-exit"
+        self.bundle_dir.mkdir(parents=True)
+        self.claims_dir = self.host_root / "config" / "m5-inject"
+        self.env = {"PATH": os.defpath, "HOME": str(home), "THALA_HOST_ROOT": str(self.host_root),
                     "FAKE_CTL_LOG": str(self.log), "FAKE_CTL_RESPONSES": str(self.responses)}
-        self.answers = {" ".join(STATUS): self.ok({"active_jobs": 0}),
+        self.answers = {" ".join(STATUS): self.ok({"claims": [], "active_jobs": 0}),
                         " ".join(DOCTOR): self.ok({"verdict": "pass"})}
+        self.write_bundle(fake=False)
         spec = importlib.util.spec_from_file_location("m5_trial_driver", DRIVER)
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
@@ -429,6 +517,38 @@ sys.exit(response['rc'])
     def ok(body, rc=0):
         return {"rc": rc, "stdout": "OK thala 命令完成\n" + json.dumps(body) + "\n"}
 
+    def write_bundle(self, *, fake, signoffs=None, marker=None):
+        freeze = {"freeze_digest": DIGEST, "target_repo": "repo", "trial_branch": "m5-trial",
+                  "inject_branch": "m5-inject", "evidence_branch": "m5-evidence"}
+        (self.bundle_dir / "freeze.json").write_text(json.dumps(freeze), encoding="utf-8")
+        if signoffs is None:
+            signoffs = [{"signoff_id": f"so-inj-{n:02d}", "subject": "lane_open", "subject_ref": f"INJ-{n:02d}",
+                         "note": "batch", "signed_date": "2026-10-20"} for n in (1, 2)]
+            signoffs.append({"signoff_id": "so-route", "subject": "copilot_route_waiver",
+                             "subject_ref": "copilot", "note": "waiver", "signed_date": "2026-10-20"})
+        (self.bundle_dir / "signoffs.json").write_text(json.dumps(signoffs), encoding="utf-8")
+        path = self.bundle_dir / "fake-bundle.json"
+        if fake or marker is not None:
+            path.write_text(json.dumps(marker or {"generator": "thala-m5-fake-freeze",
+                                                  "freeze_digest": DIGEST}), encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+
+    def arrange(self, scenario, *, fake, claims=()):
+        """Answers for the fault flow: freeze readback (install first in fake mode), lane, submit, status."""
+        self.write_bundle(fake=fake)
+        claim = f"inject-{scenario.lower()}-r1"
+        self.answers[" ".join(FREEZE_STATUS)] = (
+            [ok_text("none"), ok_text(FREEZE_LINE)] if fake else ok_text(FREEZE_LINE))
+        self.answers[" ".join(FREEZE_INSTALL)] = ok_text(
+            "提醒：command_map 未涵蓋變更型命令 exec submit（執行期仍預設計入）\n"
+            f"OK freeze={DIGEST} taxonomy=m5-taxonomy-1 price={'c' * 64}")
+        self.answers[" ".join(lane_open(scenario))] = ok_text(
+            f"OK lane=lane-7 kind=fault_injection signoff=so-{scenario.lower()}")
+        self.answers[" ".join(submit(scenario))] = ok_json({"claim": claim, "訊息": "已提交"})
+        self.answers[" ".join(STATUS)] = ok_json({"claims": list(claims), "runtime": {}, "degraded": False})
+        return claim
+
     def calls(self):
         if not self.log.exists():
             return []
@@ -436,6 +556,7 @@ sys.exit(response['rc'])
 
     def run_driver(self, args):
         self.responses.write_text(json.dumps(self.answers), encoding="utf-8")
+        Path(str(self.log) + ".counts").unlink(missing_ok=True)
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, self.env, clear=True))
@@ -445,51 +566,71 @@ sys.exit(response['rc'])
                                           "--thala-ctl", str(self.ctl)])
         return rc, stdout.getvalue() + stderr.getvalue()
 
+    def reset(self):
+        self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.out, ignore_errors=True)
+        shutil.rmtree(self.claims_dir, ignore_errors=True)
+
     def records(self):
         path = self.out / "faults" / "r1.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()]
 
-    def scenario(self, precondition, inject, facts=None):
-        base = self.module.SCENARIOS["INJ-01"]
+    def scenario(self, precondition, inject, facts=None, key="INJ-01"):
+        base = self.module.SCENARIOS[key]
         changes = {"precondition": precondition, "inject": inject}
         if facts:
             changes["facts"] = facts
-        return patch.dict(self.module.SCENARIOS, {"INJ-01": base._replace(**changes)})
+        return patch.dict(self.module.SCENARIOS, {key: base._replace(**changes)})
 
     @staticmethod
     def clean_facts(status):
         return {"lost_jobs": 0, "witness_consistent": True, "operator_audit_clean": True}
 
+    def assert_not_counted_record(self, record, kind, claim, lane):
+        self.assertEqual(set(record), RECORD_KEYS)
+        self.assertEqual((record["scenario"], record["claim"], record["lane_id"]), (kind, claim, lane))
+        self.assertIs(record["precondition_met"], False)
+        self.assertEqual(record["injected_unix"], 0)
+        self.assertIsNone(record["converged_unix"])
+        self.assertIn("fail", record["exit_gate"])
+
     def test_inj12_precondition_not_met_never_injects(self):
         injected = []
+        claim = self.arrange("INJ-01", fake=False)
         with self.scenario(lambda status: False, lambda ctl: injected.append(1)):
             rc, output = self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
         self.assertEqual(injected, [])
-        self.assertEqual(rc, 3)
+        self.assertEqual(rc, 3, output)
         self.assertIn("NOT_COUNTED", output)
         self.assertNotIn("PASS", output)
         (record,) = self.records()
-        self.assertIs(record["precondition_met"], False)
-        self.assertIsNone(record["converged_unix"])
+        self.assert_not_counted_record(record, "core_kill", claim, "lane-7")
         self.assertNotIn(DOCTOR, self.calls())
+        # Real mode never installs: it requires the J14 freeze to be active already.
+        self.assertEqual(self.calls()[:3], [FREEZE_STATUS, lane_open("INJ-01"), submit("INJ-01")])
 
     def test_fault_record_keys_match_domain(self):
         injected = []
+        claim = self.arrange("INJ-01", fake=False)
         with self.scenario(lambda status: True, lambda ctl: injected.append(1), self.clean_facts):
-            rc, _ = self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
-        self.assertEqual((rc, injected), (0, [1]))
+            rc, output = self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
+        self.assertEqual((rc, injected), (0, [1]), output)
         (record,) = self.records()
         self.assertEqual(set(record), RECORD_KEYS)
         self.assertEqual(record["scenario"], "core_kill")
+        self.assertEqual((record["claim"], record["lane_id"]), (claim, "lane-7"))
         self.assertEqual(record["exit_gate"], "pass")
+        self.assertIs(record["precondition_met"], True)
         self.assertIsInstance(record["converged_unix"], int)
-        self.out.joinpath("faults", "r1.jsonl").unlink()
+        self.reset()
         with self.scenario(lambda status: False, lambda ctl: None):
             self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
         self.assertEqual(set(self.records()[0]), RECORD_KEYS)
 
     def test_exit_gate_fail_preserves_scene_and_exits_4(self):
-        self.answers[" ".join(DOCTOR)] = self.ok({"verdict": {"fail": {"reasons": ["x=1"]}}}, rc=3)
+        # doctor --exit-gate exits 3 on Fail; thala-ctl then heads its output REFUSED.
+        self.arrange("INJ-01", fake=False)
+        self.answers[" ".join(DOCTOR)] = refused(json.dumps({"view": {}, "verdict": {"fail": {"reasons": ["x=1"]}}}))
         with self.scenario(lambda status: True, lambda ctl: None, self.clean_facts):
             rc, output = self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
         self.assertEqual(rc, 4)
@@ -507,7 +648,10 @@ sys.exit(response['rc'])
 
     def test_usage_errors(self):
         for args in ([], ["--mode", "fault"], ["--mode", "trial", "--scenario", "INJ-01"],
-                     ["--mode", "fault", "--scenario", "INJ-11"], ["--mode", "x"]):
+                     ["--mode", "fault", "--scenario", "INJ-11"], ["--mode", "x"],
+                     ["--mode", "fault", "--scenario", "INJ-01", "--run-id", "../r1"],
+                     ["--mode", "fault", "--scenario", "INJ-01", "--run-id", "-r"],
+                     ["--mode", "fault", "--scenario", "INJ-01", "--run-id", "r" * 65]):
             with self.subTest(args=args):
                 result = subprocess.run([sys.executable, "-I", str(DRIVER), *args, "--out", str(self.out)],
                                         env=self.env, capture_output=True, check=False)
@@ -525,9 +669,8 @@ sys.exit(response['rc'])
 
     def test_fake_mode_not_implemented_fails_before_any_call(self):
         # --fake used to be accepted and ignored: trial/rehearsal returned 0 after
-        # calling the real thala-ctl path.
-        for args in (["--mode", "trial", "--fake"], ["--mode", "rehearsal", "--fake"],
-                     ["--mode", "fault", "--scenario", "INJ-01", "--fake"]):
+        # calling the real thala-ctl path. Only `--mode fault --fake` is implemented.
+        for args in (["--mode", "trial", "--fake"], ["--mode", "rehearsal", "--fake"]):
             with self.subTest(args=args):
                 self.log.unlink(missing_ok=True)
                 rc, output = self.run_driver(args)
@@ -538,16 +681,225 @@ sys.exit(response['rc'])
                 self.assertFalse(self.out.exists())
 
     def test_unimplemented_scenarios_fail_without_injection_or_evidence(self):
-        # Placeholder scenarios must FAIL, not end as NOT_COUNTED evidence.
-        for key in self.module.CASES:
-            with self.subTest(scenario=key):
-                self.log.unlink(missing_ok=True)
-                rc, output = self.run_driver(["--mode", "fault", "--scenario", key])
+        # Placeholder scenarios must FAIL, not end as NOT_COUNTED evidence. Without
+        # --fake no injection body exists yet; with --fake only scenarios whose
+        # precondition readback exists may go on (to NOT_COUNTED or FAILED).
+        implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
+        self.assertEqual(implemented, {"INJ-01", "INJ-02"})
+        runs = [(key, []) for key in self.module.CASES]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented]
+        self.write_bundle(fake=True)
+        for key, extra in runs:
+            with self.subTest(scenario=key, extra=extra):
+                self.reset()
+                rc, output = self.run_driver(["--mode", "fault", "--scenario", key, *extra])
                 self.assertEqual(rc, 4)
                 self.assertIn(f"FAILED {key}", output)
                 self.assertNotIn("NOT_COUNTED", output)
                 self.assertEqual(self.calls(), [])
                 self.assertFalse(self.out.exists())
+
+    def test_inj12_cohort_active_queues_inj02_before_any_mutation(self):
+        self.arrange("INJ-02", fake=True, claims=[
+            claim_view("cohort-1"), claim_view("coverage-1", lane="lane-3"),
+            claim_view("done-1", closed=True)])
+        rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-02"])
+        self.assertEqual(rc, 3, output)
+        self.assertIn("QUEUED INJ-02", output)
+        for token in ("NOT_COUNTED", "PASS", "OK "):
+            self.assertNotIn(token, output)
+        # Only the status readback: no freeze install, lane, claim or injection.
+        self.assertEqual(self.calls(), [STATUS])
+        (record,) = self.records()
+        self.assert_not_counted_record(record, "daemon_kill", "", "")
+        self.assertFalse(self.claims_dir.exists())
+
+    def test_cohort_gate_ignores_lane_and_closed_claims(self):
+        claim = self.arrange("INJ-02", fake=True, claims=[
+            claim_view("coverage-1", lane="lane-3"), claim_view("done-1", closed=True)])
+        rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-02"])
+        self.assertEqual(rc, 3, output)
+        self.assertNotIn("QUEUED", output)
+        self.assertIn("NOT_COUNTED INJ-02", output)
+        self.assertEqual(self.calls()[:7], [STATUS, FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS,
+                                            lane_open("INJ-02"), submit("INJ-02"), STATUS])
+        self.assert_not_counted_record(self.records()[0], "daemon_kill", claim, "lane-7")
+
+    def test_inj01_is_not_gated_by_cohort_claims(self):
+        self.arrange("INJ-01", fake=True, claims=[claim_view("cohort-1")])
+        rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+        self.assertEqual(rc, 3, output)
+        self.assertNotIn("QUEUED", output)
+        self.assertEqual(self.calls()[0], FREEZE_STATUS)
+
+    def test_fake_installs_test_freeze_opens_lane_and_submits_injection_claim(self):
+        claim = self.arrange("INJ-01", fake=True)
+        self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j-plan"])],
+                                                  "runtime": {}, "degraded": False})
+        self.answers[" ".join(inspect(claim, "j-plan@1"))] = inspected("planner", LAUNCHED)
+        rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+        self.assertEqual(rc, 3, output)
+        self.assertIn("NOT_COUNTED INJ-01", output)
+        calls = self.calls()
+        self.assertEqual(calls[:7], [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"),
+                                     submit("INJ-01"), STATUS, inspect(claim, "j-plan@1")])
+        self.assertNotIn(DOCTOR, calls)
+        self.assert_not_counted_record(self.records()[0], "core_kill", claim, "lane-7")
+        path = self.claims_dir / f"{claim}.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.claims_dir.stat().st_mode & 0o777, 0o755)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        template = json.loads(CLAIM_TEMPLATE.read_text(encoding="utf-8"))
+        self.assertEqual((record["claim"], record["issue"], record["repo"], record["target_branch"]),
+                         (claim, "inject/INJ-01", "repo", "m5-inject"))
+        self.assertEqual(record["authorization"]["measurement_freeze"], DIGEST)
+        self.assertEqual((record["spec"]["id"], record["budget"]["id"], record["budget"]["owner"]),
+                         (f"spec-{claim}", f"budget-{claim}", {"claim": claim}))
+        # Everything else is the claude haiku minimal spec of the fixture template.
+        for key in ("workflow", "spec", "authorization", "budget"):
+            for field, value in template[key].items() if isinstance(template[key], dict) else ():
+                if field not in ("id", "owner", "measurement_freeze"):
+                    self.assertEqual(record[key][field], value, (key, field))
+        self.assertEqual(record["workflow"], template["workflow"])
+
+    def test_precondition_met_without_injection_fails_without_evidence(self):
+        for key, persona in (("INJ-01", "builder"), ("INJ-02", "reviewer")):
+            with self.subTest(scenario=key):
+                self.reset()
+                claim = self.arrange(key, fake=True)
+                self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j1"])],
+                                                          "runtime": {}, "degraded": False})
+                self.answers[" ".join(inspect(claim, "j1@1"))] = inspected(persona, LAUNCHED)
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", key])
+                self.assertEqual(rc, 4, output)
+                self.assertIn(f"FAILED {key} 注入動作尚未實作", output)
+                self.assertNotIn("NOT_COUNTED", output)
+                self.assertNotIn(DOCTOR, self.calls())
+                self.assertFalse((self.out / "faults").exists())
+
+    def test_precondition_needs_a_launched_job_of_the_scenario_persona(self):
+        for label, persona, state, answer in (
+                ("ready builder", "builder", "ready", None),
+                ("terminal builder", "builder", {"terminal": {"collected": False}}, None),
+                ("launched reviewer", "reviewer", LAUNCHED, None),
+                ("collected between reads", None, None, refused("找不到指定 job"))):
+            with self.subTest(label):
+                self.reset()
+                claim = self.arrange("INJ-01", fake=True)
+                self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j1"])],
+                                                          "runtime": {}, "degraded": False})
+                self.answers[" ".join(inspect(claim, "j1@1"))] = answer or inspected(persona, state)
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+                self.assertEqual(rc, 3, output)
+                self.assertIn("NOT_COUNTED INJ-01", output)
+
+    def test_fake_requires_generated_bundle_before_any_call(self):
+        cases = (("no marker", {"fake": False}),
+                 ("marker for another freeze", {"fake": False, "marker": {"generator": "thala-m5-fake-freeze",
+                                                                         "freeze_digest": "e" * 64}}),
+                 ("marker from another generator", {"fake": False, "marker": {"generator": "owner",
+                                                                             "freeze_digest": DIGEST}}))
+        for label, bundle in cases:
+            with self.subTest(label):
+                self.reset()
+                self.arrange("INJ-01", fake=True)
+                self.write_bundle(**bundle)
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+                self.assertEqual(rc, 4, output)
+                self.assertIn("FAILED", output)
+                self.assertEqual(self.calls(), [])
+                self.assertFalse(self.out.exists())
+                self.assertFalse(self.claims_dir.exists())
+        for label, change in (("no THALA_HOST_ROOT", lambda: self.env.pop("THALA_HOST_ROOT")),
+                              ("unreadable freeze", lambda: (self.bundle_dir / "freeze.json").write_text("{"))):
+            with self.subTest(label):
+                self.reset()
+                self.arrange("INJ-01", fake=True)
+                change()
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+                self.assertEqual(rc, 4, output)
+                self.assertEqual(self.calls(), [])
+
+    def test_real_mode_refuses_fake_bundle_and_needs_its_freeze_active(self):
+        cases = (("fake bundle", True, ok_text(FREEZE_LINE), []),
+                 ("no active freeze", False, ok_text("none"), [FREEZE_STATUS]),
+                 ("another active freeze", False, ok_text(f"freeze={'e' * 64} installed_unix=1"), [FREEZE_STATUS]))
+        for label, fake, status, calls in cases:
+            with self.subTest(label):
+                self.reset()
+                self.arrange("INJ-01", fake=fake)
+                self.answers[" ".join(FREEZE_STATUS)] = status
+                with self.scenario(lambda status: True, lambda ctl: None, self.clean_facts):
+                    rc, output = self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
+                self.assertEqual(rc, 4, output)
+                self.assertIn("FAILED", output)
+                self.assertEqual(self.calls(), calls)
+
+    def test_fake_never_replaces_another_active_freeze(self):
+        self.arrange("INJ-01", fake=True)
+        self.answers[" ".join(FREEZE_STATUS)] = ok_text(f"freeze={'e' * 64} installed_unix=1")
+        rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(self.calls(), [FREEZE_STATUS])
+
+    def test_failed_install_lane_or_submit_stops_the_flow(self):
+        cases = (("install refused", FREEZE_INSTALL, refused("REFUSED tier 表不符"),
+                  [FREEZE_STATUS, FREEZE_INSTALL]),
+                 ("install without its OK line", FREEZE_INSTALL, ok_text("OK freeze=" + "e" * 64 + " x"),
+                  [FREEZE_STATUS, FREEZE_INSTALL]),
+                 ("still no active freeze", FREEZE_STATUS, ok_text("none"),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS]),
+                 ("lane refused", lane_open("INJ-01"), refused("REFUSED 沒有 active 凍結"),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01")]),
+                 ("submit refused", submit("INJ-01"), refused("REFUSED target 不在白名單"),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"), submit("INJ-01")]),
+                 ("submit of another claim", submit("INJ-01"), ok_json({"claim": "other"}),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"), submit("INJ-01")]))
+        for label, command, answer, calls in cases:
+            with self.subTest(label):
+                self.reset()
+                self.arrange("INJ-01", fake=True)
+                self.answers[" ".join(command)] = answer
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+                self.assertEqual(rc, 4, output)
+                self.assertIn("FAILED", output)
+                self.assertNotIn("NOT_COUNTED", output)
+                self.assertEqual(self.calls(), calls)
+                self.assertFalse(self.out.exists())
+
+    def test_lane_needs_exactly_one_owner_signoff_for_the_scenario(self):
+        batch = {"subject": "lane_open", "subject_ref": "INJ-01", "note": "batch", "signed_date": "2026-10-20"}
+        for label, signoffs in (("missing", [dict(batch, subject_ref="INJ-02", signoff_id="so-inj-02")]),
+                                ("other subject", [dict(batch, subject="issue_skip", signoff_id="so-inj-01")]),
+                                ("duplicate", [dict(batch, signoff_id="so-inj-01"), dict(batch, signoff_id="so-x")])):
+            with self.subTest(label):
+                self.reset()
+                self.arrange("INJ-01", fake=True)
+                self.write_bundle(fake=True, signoffs=signoffs)
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+                self.assertEqual(rc, 4, output)
+                self.assertIn("lane_open", output)
+                self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS])
+
+    def test_unreadable_status_fails_closed_instead_of_skipping_the_queue(self):
+        for label, answer in (("not json", ok_text("monitor 暫不可用")),
+                              ("no claims list", ok_json({"runtime": {}})),
+                              ("claim without closed", ok_json({"claims": [{"claim": "c"}]})),
+                              ("status failed", {"rc": 4, "stdout": "FAILED thala 或 Docker 命令失敗\n"})):
+            with self.subTest(label):
+                self.reset()
+                self.arrange("INJ-02", fake=True)
+                self.answers[" ".join(STATUS)] = answer
+                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-02"])
+                self.assertEqual(rc, 4, output)
+                self.assertNotIn("QUEUED", output)
+                self.assertEqual(self.calls(), [STATUS])
+                self.assertFalse(self.out.exists())
+
+    def test_thala_ctl_wrapped_json_is_read_through_surrounding_diagnostics(self):
+        body = "  提醒：stderr 在前\n  {\n    \"claim\": \"c\"\n  }\n  ops hook 補簽延後\n"
+        self.assertEqual(self.module._json_body(body), {"claim": "c"})
+        self.assertIsNone(self.module._json_body("  OK lane=lane-1\n"))
 
 
 VOLUME_KINDS = ("state", "git", "claim", "releases")
@@ -771,6 +1123,377 @@ class FaultGateHostTests(unittest.TestCase):
                 self.assertNotIn("PASS", result.stdout + result.stderr)
                 self.assertNotIn("OK ", result.stdout + result.stderr)
                 self.assertNotIn("degraded", result.stdout)
+
+
+INJ12 = "F-INJ-12 m5_inj12_precondition_not_met_means_not_counted_as_pass"
+GENERATOR_PATH = "/usr/local/libexec/thala-m5-fake-freeze"
+FLOW12 = (["image inspect"] * 2 + ["volume create"] * 4
+          + ["boot", "init-ready", "stop", "rm", "prepare", "generate", "boot", "core-ready"]
+          + ["runtime-pids"] * 4 + ["rm -f"] * 3 + ["volume rm"] * 4)
+COHORT = "m5-inj12-cohort"
+INJECT01 = "inject-inj-01-inj12-not-counted"
+# Fake trial driver for the F-INJ-12 host: logs argv, environment and the bundle it
+# would install, then writes the configured JSONL record and output.
+FAKE_DRIVER = r'''import json, os, pathlib, sys
+STATE = pathlib.Path(@STATE@)
+args = sys.argv[1:]
+scenario = args[args.index("--scenario") + 1]
+out = pathlib.Path(args[args.index("--out") + 1])
+run_id = args[args.index("--run-id") + 1]
+bundle = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config" / "m5-exit"
+with (STATE / "driver-calls.jsonl").open("a") as log:
+    log.write(json.dumps({"argv": args, "container": os.environ.get("THALA_CONTAINER"),
+                          "root": os.environ.get("THALA_HOST_ROOT"),
+                          "bundle": sorted(path.name for path in bundle.glob("*"))}) + "\n")
+spec = json.loads((STATE / "driver-spec.json").read_text())[scenario]
+for record in spec.get("records", []):
+    (out / "faults").mkdir(parents=True, exist_ok=True)
+    with (out / "faults" / (run_id + ".jsonl")).open("a") as target:
+        target.write(json.dumps(record) + "\n")
+sys.stdout.write(spec.get("stdout", ""))
+sys.stderr.write(spec.get("stderr", ""))
+sys.exit(spec["rc"])
+'''
+# Fake thala-ctl for the F-INJ-12 host (the driver it would run is faked above).
+FAKE_HOST_CTL = r'''#!@PYTHON@
+import json, os, pathlib, sys
+STATE = pathlib.Path(@STATE@)
+args = sys.argv[1:]
+cohort = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config/m5-inject/m5-inj12-cohort.json"
+with (STATE / "ctl-calls.jsonl").open("a") as log:
+    log.write(json.dumps({"argv": args, "container": os.environ.get("THALA_CONTAINER"),
+                          "cohort": json.loads(cohort.read_text()) if cohort.exists() else None}) + "\n")
+entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
+if entry is None:
+    sys.exit(99)
+if isinstance(entry, list):
+    counts = STATE / "ctl-counts.json"
+    seen = json.loads(counts.read_text()) if counts.exists() else {}
+    index = seen.get(" ".join(args), 0)
+    seen[" ".join(args)] = index + 1
+    counts.write_text(json.dumps(seen))
+    entry = entry[min(index, len(entry) - 1)]
+sys.stdout.write(entry["stdout"])
+sys.exit(entry["rc"])
+'''
+
+
+def git_env(home):
+    return {"PATH": os.defpath, "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+
+
+def source_repo(root):
+    """A host checkout whose HEAD tree stands in for the image source tree."""
+    repo = root / "source"
+    repo.mkdir()
+    env = git_env(root)
+    for args in (["init", "-q", "-b", "main"],):
+        subprocess.run(["git", "-C", str(repo), *args], env=env, check=True)
+    (repo / "src").mkdir()
+    (repo / "src" / "lib.rs").write_text("// source\n", encoding="utf-8")
+    (repo / "README.md").write_text("fixture\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "source"], env=env, check=True)
+    tree = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    return repo, tree
+
+
+def queued_record():
+    return {"run_id": "inj12-queued", "scenario": "daemon_kill", "lane_id": "", "claim": "",
+            "injected_unix": 0, "precondition_met": False, "converged_unix": None,
+            "exit_gate": {"fail": {"reasons": ["cohort active claim 1 張，排隊"]}}, "lost_jobs": 0,
+            "witness_consistent": False, "operator_audit_clean": False}
+
+
+def not_counted_record():
+    return dict(queued_record(), run_id="inj12-not-counted", scenario="core_kill", lane_id="lane-7",
+                claim=INJECT01, exit_gate={"fail": {"reasons": ["precondition 未滿足"]}})
+
+
+class FaultGateInj12HostTests(unittest.TestCase):
+    """F-INJ-12 host side: PASS only after INJ-02 queued and INJ-01 stayed NOT_COUNTED."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.docker = FakeDocker(self.root)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.env = {"PATH": str(self.docker.bin) + os.pathsep + os.defpath, "HOME": str(self.home)}
+        self.repo, self.tree = source_repo(self.root)
+        labels = {"org.opencontainers.image.revision": self.tree}
+        self.docker.spec["images"] = {
+            "release:tag": {"id": IMAGE_ID, "flavor": "ci-release", "labels": labels},
+            "test:tag": {"id": TEST_IMAGE_ID, "flavor": "ci-test", "labels": labels}}
+        self.docker.spec.update({
+            "init-ready": {"stdout": "OK F-INJ-12 init-ready\n"},
+            "prepare": {"stdout": f"F-INJ-12 base={'e' * 40} tree={self.tree}\nOK F-INJ-12 prepare\n"},
+            "core-ready": {"stdout": "OK F-INJ-12 core-ready\n"},
+            "runtime-pids": {"stdout": "F-INJ-12 runtime thala-core=101 thala-daemon=102\n"
+                                       "OK F-INJ-12 runtime-pids\n"},
+            "generate": {"stdout": json.dumps({name: {"generated": name} for name in (
+                "freeze.json", "price-table.json", "issues.json", "signoffs.json",
+                "preflight-20261030T000000Z.json", "fake-bundle.json")})}})
+        self.driver = self.root / "fake-driver.py"
+        self.driver.write_text(FAKE_DRIVER.replace("@STATE@", repr(str(self.root))), encoding="utf-8")
+        self.ctl = self.root / "fake-thala-ctl"
+        self.ctl.write_text(FAKE_HOST_CTL.replace("@PYTHON@", sys.executable)
+                            .replace("@STATE@", repr(str(self.root))), encoding="utf-8")
+        self.ctl.chmod(0o700)
+        self.driver_spec = {
+            "INJ-02": {"rc": 3, "stderr": "QUEUED INJ-02 cohort active claim 1 張，排隊，未注入\n",
+                       "records": [queued_record()]},
+            "INJ-01": {"rc": 3, "stderr": "NOT_COUNTED INJ-01 precondition 未滿足，未注入\n",
+                       "records": [not_counted_record()]}}
+        status = {"claims": [{"claim": COHORT, "closed": False},
+                             {"claim": INJECT01, "closed": False, "lane": "lane-7"}]}
+        self.ctl_spec = {
+            f"exec submit --file /etc/thala/m5-inject/{COHORT}.json": {
+                "rc": 0, "stdout": "OK thala 命令完成\n  {\n    \"claim\": \"m5-inj12-cohort\"\n  }\n"},
+            "exec status --json": {"rc": 0, "stdout": "OK thala 命令完成\n" + "".join(
+                "  " + line + "\n" for line in json.dumps(status, indent=2).splitlines())}}
+        spec = importlib.util.spec_from_file_location("m5_fault_gate", FAULT_GATE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.module.READY_POLL_S = 0
+        self.module.REPO_ROOT = self.repo
+        self.module.DRIVER = self.driver
+        self.module.THALA_CTL = self.ctl
+
+    def run_host(self):
+        self.docker.reset()
+        self.docker.write_spec()
+        for name in ("driver-calls.jsonl", "ctl-calls.jsonl", "ctl-counts.json"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "driver-spec.json").write_text(json.dumps(self.driver_spec), encoding="utf-8")
+        (self.root / "ctl-spec.json").write_text(json.dumps(self.ctl_spec), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, self.env, clear=True))
+            stack.enter_context(patch.object(tempfile, "tempdir", str(self.root)))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            rc = self.module.host("release:tag", "test:tag", "F-INJ-12")
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def logged(self, name):
+        path = self.root / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def calls_for(self, step):
+        return [argv for name, argv in zip(self.docker.steps(), self.docker.argv()) if name == step]
+
+    def assert_failed(self, rc, stdout):
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL " + INJ12, stdout)
+        self.assertNotIn("PASS", stdout)
+        self.assertEqual(self.docker.live(), {})
+        self.assertEqual(self.docker.volumes(), [])
+
+    def test_inj12_host_full_flow_passes_only_after_both_driver_runs(self):
+        rc, stdout, stderr = self.run_host()
+        self.assertEqual(rc, 0, stdout + stderr)
+        self.assertIn(f"PASS {INJ12} image_id={IMAGE_ID} test_id={TEST_IMAGE_ID} queued=INJ-02 "
+                      "not_counted=INJ-01 lane=lane-7", stdout)
+        self.assertEqual(self.docker.steps(), FLOW12)
+        self.assertEqual([argv[-1] for argv in self.calls_for("image inspect")], ["release:tag", "test:tag"])
+        boots = self.calls_for("boot")
+        name = boots[0][boots[0].index("--name") + 1]
+        for boot in boots:
+            self.assertEqual(boot[-1], IMAGE_ID)
+            self.assertNotIn("--entrypoint", boot)
+            binds = [boot[i + 1] for i, arg in enumerate(boot) if arg == "--mount" and "type=bind" in boot[i + 1]]
+            self.assertEqual(len(binds), 1)
+            self.assertRegex(binds[0], r"^type=bind,src=.+/host/config,dst=/etc/thala,readonly$")
+        (prepare,) = self.calls_for("prepare")
+        self.assertEqual(prepare[:3], ["run", "--rm", "-i"])
+        self.assertEqual(prepare[-4:], ["--case", "F-INJ-12", "--tree", self.tree])
+        self.assertTrue(all(prepare[i + 1].startswith("type=volume,")
+                            for i, arg in enumerate(prepare) if arg == "--mount"))
+        # The prepare stdin is a git pack that carries the whole source tree.
+        pack = (self.docker.state / "stdin-prepare.bin").read_bytes()
+        probe = self.root / "probe"
+        subprocess.run(["git", "init", "-q", str(probe)], env=git_env(self.root), check=True)
+        subprocess.run(["git", "-C", str(probe), "index-pack", "--stdin"], input=pack,
+                       env=git_env(self.root), check=True, capture_output=True)
+        listed = subprocess.run(["git", "-C", str(probe), "ls-tree", "-r", "--name-only", self.tree],
+                                env=git_env(self.root), check=True, capture_output=True, text=True)
+        self.assertEqual(listed.stdout.split(), ["README.md", "src/lib.rs"])
+        (generate,) = self.calls_for("generate")
+        entrypoint = generate.index("--entrypoint")
+        self.assertEqual(generate[entrypoint:entrypoint + 3], ["--entrypoint", GENERATOR_PATH, TEST_IMAGE_ID])
+        self.assertEqual(generate[entrypoint + 3:entrypoint + 9],
+                         ["--repo-dir", "/git/repo", "--config", "/opt/thala/daemon.default.json",
+                          "--preflight-stamp", generate[entrypoint + 8]])
+        self.assertRegex(generate[-1], r"^\d{8}T\d{6}Z$")
+        self.assertTrue(has_flag(generate, ["--user", "23003:23003"]))
+        self.assertTrue(has_flag(generate, ["--mount", f"type=volume,src={name}-git,dst=/git,readonly"]))
+        self.assertEqual([arg for arg in generate if arg.startswith("type=")],
+                         [f"type=volume,src={name}-git,dst=/git,readonly"])
+        templates = json.loads((self.docker.state / "stdin-generate.bin").read_text(encoding="utf-8"))
+        fixtures = FAULT_GATE.with_name("fixtures") / "m5-fault-gate"
+        self.assertEqual(templates, {
+            "freeze": json.loads((fixtures / "freeze-template.json").read_text(encoding="utf-8")),
+            "price_table": json.loads((fixtures / "price-table.json").read_text(encoding="utf-8")),
+            "signoffs": json.loads((fixtures / "signoffs.json").read_text(encoding="utf-8"))})
+        # Cohort claim first (it must be active), then INJ-02 queues, then INJ-01.
+        ctl_calls = self.logged("ctl-calls.jsonl")
+        self.assertEqual(ctl_calls[0]["argv"], ["exec", "submit", "--file", f"/etc/thala/m5-inject/{COHORT}.json"])
+        self.assertEqual(ctl_calls[0]["cohort"]["claim"], COHORT)
+        self.assertIsNone(ctl_calls[0]["cohort"]["issue"])
+        self.assertNotIn("measurement_freeze", ctl_calls[0]["cohort"]["authorization"])
+        self.assertTrue(all(call["container"] == name for call in ctl_calls))
+        drivers = self.logged("driver-calls.jsonl")
+        self.assertEqual([call["argv"][call["argv"].index("--scenario") + 1] for call in drivers],
+                         ["INJ-02", "INJ-01"])
+        for call in drivers:
+            self.assertEqual(call["argv"][:3], ["--mode", "fault", "--fake"])
+            self.assertEqual(call["argv"][-2:], ["--thala-ctl", str(self.ctl)])
+            self.assertEqual(call["container"], name)
+            self.assertIn("fake-bundle.json", call["bundle"])
+            self.assertIn("freeze.json", call["bundle"])
+        self.assertEqual(len(self.calls_for("rm -f")), 3)
+        self.assertEqual(self.docker.live(), {})
+        self.assertEqual(self.docker.volumes(), [])
+        self.assertFalse(Path(drivers[0]["root"]).exists())
+
+    def test_inj12_driver_outcomes_that_count_inject_or_skip_the_queue_fail(self):
+        def change(scenario, **updates):
+            def apply(spec):
+                spec[scenario].update(updates)
+            return apply
+
+        def record(scenario, **updates):
+            def apply(spec):
+                spec[scenario]["records"] = [dict(spec[scenario]["records"][0], **updates)]
+            return apply
+
+        cases = {
+            "INJ-02 exits 0": change("INJ-02", rc=0),
+            "INJ-02 not queued": change("INJ-02", stderr="NOT_COUNTED INJ-02 precondition 未滿足\n"),
+            "INJ-02 queued and passed": change("INJ-02", stdout="PASS\n"),
+            "INJ-02 recorded as met": record("INJ-02", precondition_met=True),
+            "INJ-02 injected": record("INJ-02", injected_unix=5),
+            "INJ-02 submitted a claim": record("INJ-02", claim="inject-inj-02-inj12-queued"),
+            "INJ-02 without record": change("INJ-02", records=[]),
+            "INJ-02 two records": change("INJ-02", records=[queued_record(), queued_record()]),
+            "INJ-01 exits 0": change("INJ-01", rc=0),
+            "INJ-01 reports OK": change("INJ-01", stdout="OK INJ-01 收斂 exit-gate=pass\n"),
+            "INJ-01 queued": change("INJ-01", stderr="QUEUED INJ-01\n"),
+            "INJ-01 recorded as met": record("INJ-01", precondition_met=True),
+            "INJ-01 converged": record("INJ-01", converged_unix=9),
+            "INJ-01 exit-gate pass": record("INJ-01", exit_gate="pass"),
+            "INJ-01 other claim": record("INJ-01", claim="inject-inj-01-other"),
+            "INJ-01 without lane": record("INJ-01", lane_id=""),
+            "INJ-01 failed": change("INJ-01", rc=4, stderr="FAILED INJ-01 注入動作尚未實作\n", records=[]),
+        }
+        default = json.dumps(self.driver_spec)
+        for label, apply in cases.items():
+            with self.subTest(label):
+                self.driver_spec = json.loads(default)
+                apply(self.driver_spec)
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+
+    def test_inj12_pid_change_or_unlisted_claims_fail(self):
+        pids = "F-INJ-12 runtime thala-core={} thala-daemon=102\nOK F-INJ-12 runtime-pids\n"
+        for label, steps in (
+                ("Core restarted during INJ-02", [101, 103, 103, 103]),
+                ("Core restarted during INJ-01", [101, 101, 101, 104])):
+            with self.subTest(label):
+                self.docker.spec["runtime-pids"] = [{"stdout": pids.format(pid)} for pid in steps]
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+                self.assertIn("pid 改變", stdout)
+        self.docker.spec["runtime-pids"] = {"stdout": pids.format(101)}
+        wrapped_status = self.ctl_spec["exec status --json"]
+        status_without_inject = {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps(
+            {"claims": [{"claim": COHORT, "closed": False}]}) + "\n"}
+        status_with_inj02 = {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps(
+            {"claims": [{"claim": COHORT, "closed": False}, {"claim": "inject-inj-02-inj12-queued",
+                                                             "closed": False, "lane": "lane-6"}]}) + "\n"}
+        for label, status in (("inject claim not under its lane", status_without_inject),
+                              ("INJ-02 claim submitted while queued", status_with_inj02)):
+            with self.subTest(label):
+                self.ctl_spec["exec status --json"] = status
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+        self.ctl_spec["exec status --json"] = wrapped_status
+
+    def test_inj12_cohort_claim_must_be_submitted_and_listed_before_any_driver_run(self):
+        self.module.READY_TIMEOUT_S = 0.2
+        self.module.READY_POLL_S = 0.05
+        for label, key, answer in (
+                ("submit refused", f"exec submit --file /etc/thala/m5-inject/{COHORT}.json",
+                 {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n  REFUSED\n"}),
+                ("never listed", "exec status --json",
+                 {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps({"claims": []}) + "\n"}),
+                ("listed under a lane", "exec status --json",
+                 {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps(
+                     {"claims": [{"claim": COHORT, "closed": False, "lane": "lane-1"}]}) + "\n"}),
+                ("status unreadable", "exec status --json", {"rc": 4, "stdout": "FAILED thala 或 Docker 命令失敗\n"})):
+            with self.subTest(label):
+                original = self.ctl_spec[key]
+                self.ctl_spec[key] = answer
+                rc, stdout, _ = self.run_host()
+                self.ctl_spec[key] = original
+                self.assert_failed(rc, stdout)
+                self.assertEqual(self.logged("driver-calls.jsonl"), [])
+
+    def test_inj12_image_and_source_tree_pins_fail_before_any_container(self):
+        default = json.dumps(self.docker.spec["images"])
+        unknown = {"org.opencontainers.image.revision": "unknown"}
+        other = {"org.opencontainers.image.revision": "f" * 40}
+        cases = (("test image is ci-release", "test:tag", {"flavor": "ci-release"}),
+                 ("release image is ci-test", "release:tag", {"flavor": "ci-test"}),
+                 ("no source tree label", "release:tag", {"labels": {}}),
+                 ("unknown source tree", "release:tag", {"labels": unknown}),
+                 ("images from different trees", "test:tag", {"labels": other}))
+        for label, image, update in cases:
+            with self.subTest(label):
+                self.docker.spec["images"] = json.loads(default)
+                self.docker.spec["images"][image].update(update)
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+                self.assertEqual(set(self.docker.steps()), {"image inspect"})
+        self.docker.spec["images"] = json.loads(default)
+        for image in ("release:tag", "test:tag"):
+            self.docker.spec["images"][image]["labels"] = other
+        rc, stdout, _ = self.run_host()
+        self.assert_failed(rc, stdout)
+        self.assertIn("source tree", stdout)
+        self.assertEqual(set(self.docker.steps()), {"image inspect"})
+
+    def test_inj12_generator_failure_or_unsafe_bundle_fails_before_the_runtime_boot(self):
+        names = ("freeze.json", "price-table.json", "issues.json", "signoffs.json", "fake-bundle.json")
+        for label, answer in (
+                ("generator refused", {"rc": 3, "stderr": "thala-m5-fake-freeze: tree differs\n"}),
+                ("not json", {"stdout": "bundle"}),
+                ("no fake marker", {"stdout": json.dumps({name: {} for name in names[:-1]})}),
+                ("path in a name", {"stdout": json.dumps(dict({name: {} for name in names}, **{"../x.json": {}}))})):
+            with self.subTest(label):
+                self.docker.spec["generate"] = answer
+                rc, stdout, _ = self.run_host()
+                self.assert_failed(rc, stdout)
+                self.assertEqual(self.docker.steps().count("boot"), 1)
+                self.assertNotIn("core-ready", self.docker.steps())
+                self.assertEqual(self.logged("driver-calls.jsonl"), [])
+
+    def test_inj12_prepare_or_runtime_probe_failure_stops_the_flow(self):
+        for step, response in (("prepare", {"rc": 1, "stdout": "FAILED F-INJ-12 prepare: pack 沒有 image 的 source tree\n"}),
+                               ("runtime-pids", {"rc": 1, "stdout": "FAILED F-INJ-12 runtime-pids: Core 已暫停\n"}),
+                               ("runtime-pids", {"stdout": "OK F-INJ-12 runtime-pids\n"})):
+            with self.subTest(step=step, response=response):
+                original = self.docker.spec[step]
+                self.docker.spec[step] = response
+                rc, stdout, _ = self.run_host()
+                self.docker.spec[step] = original
+                self.assert_failed(rc, stdout)
+                self.assertEqual(self.logged("driver-calls.jsonl"), [])
 
 
 # Fake product CLI for the container side: records argv and answers status,
@@ -1058,6 +1781,101 @@ class FaultGateContainerTests(unittest.TestCase):
         self.assertEqual(rc, 1, output)
         self.assertNotIn("OK ", output)
 
+    def run_case(self, function, case, **kwargs):
+        (self.root / "thala-spec.json").write_text(json.dumps(self.thala_spec), encoding="utf-8")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = function(case, **kwargs)
+        return rc, stdout.getvalue()
+
+    def complete_volumes(self):
+        for name in ("state", "git", "claim", "releases"):
+            (self.root / name).mkdir(exist_ok=True)
+            self.write_json(self.root / name / "volume-set.json",
+                            {"key": "k", "state": "complete", "format_version": 1, "created_unix": 1})
+
+    def pack_of(self, repo, tree):
+        env = git_env(self.root)
+        objects = subprocess.run(["git", "-C", str(repo), "rev-list", "--objects", tree], env=env,
+                                 capture_output=True, check=True).stdout
+        return subprocess.run(["git", "-C", str(repo), "pack-objects", "--stdout", "-q"], input=objects,
+                              env=env, capture_output=True, check=True).stdout
+
+    def prepare_inj12(self, tree, stdin):
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin))):
+            return self.run_case(self.module.prepare, "F-INJ-12", tree=tree)
+
+    def test_prepare_inj12_seeds_source_tree_on_one_base_commit(self):
+        source, tree = source_repo(self.root)
+        self.complete_volumes()
+        rc, output = self.prepare_inj12(tree, self.pack_of(source, tree))
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(output.splitlines().count("OK F-INJ-12 prepare"), 1)
+        repo = self.root / "git/repo"
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], env=git_env(self.root), check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        heads = {branch: git("rev-parse", f"refs/heads/{branch}") for branch in ("main", "m5-trial", "m5-inject")}
+        self.assertEqual(len(set(heads.values())), 1, heads)
+        self.assertEqual(git("rev-parse", heads["main"] + "^{tree}"), tree)
+        self.assertEqual(git("symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual(git("status", "--porcelain"), "")
+        self.assertEqual((repo / "src" / "lib.rs").read_text(encoding="utf-8"), "// source\n")
+        self.assertIn(f"F-INJ-12 base={heads['main']} tree={tree}", output)
+        for name in ("worktrees", "logs"):
+            self.assertTrue((repo / ".git" / name).is_dir())
+
+    def test_prepare_inj12_refuses_missing_tree_bad_pack_or_other_tree(self):
+        source, tree = source_repo(self.root)
+        pack = self.pack_of(source, tree)
+        self.complete_volumes()
+        repo = self.root / "git/repo"
+        cases = (("F-INJ-12 without tree", lambda: self.prepare_inj12(None, pack)),
+                 ("F-INJ-13 with tree", lambda: self.run_case(self.module.prepare, "F-INJ-13", tree=tree)),
+                 ("tree id not hex", lambda: self.prepare_inj12("t" * 40, pack)),
+                 ("stdin not a pack", lambda: self.prepare_inj12(tree, b"tree objects\n")))
+        for label, attempt in cases:
+            with self.subTest(label):
+                rc, output = attempt()
+                self.assertEqual(rc, 1, output)
+                self.assertNotIn("OK ", output)
+                self.assertFalse(repo.exists())
+        rc, output = self.prepare_inj12("f" * 40, pack)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("source tree", output)
+        self.assertNotIn("OK ", output)
+
+    def test_runtime_pids_reports_only_a_live_runtime(self):
+        rc, output = self.run_case(self.module.runtime_pids, "F-INJ-12")
+        self.assertEqual(rc, 0, output)
+        self.assertIn(f"F-INJ-12 runtime thala-core={self.processes['thala-core']} "
+                      f"thala-daemon={self.processes['thala-daemon']}", output)
+        self.assertEqual(output.splitlines().count("OK F-INJ-12 runtime-pids"), 1)
+        os.kill(self.processes["thala-core"], signal.SIGSTOP)
+        self.wait_state(self.processes["thala-core"], "T")
+        rc, output = self.run_case(self.module.runtime_pids, "F-INJ-12")
+        self.assertEqual(rc, 1, output)
+        self.assertNotIn("OK ", output)
+        self.assertEqual(self.thala_calls(), [])
+
+    def test_cli_falls_back_to_the_image_default_config_under_a_config_bind(self):
+        # F-INJ-12 binds an empty host config directory over /etc/thala.
+        default = self.root / "daemon.default.json"
+        self.module.IMAGE_DEFAULT_CONFIG = str(default)
+        rc, output = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 0, output)
+        calls = [json.loads(line) for line in (self.root / "thala-calls.jsonl").read_text().splitlines()]
+        self.assertEqual([(call["argv"][:2], call["config"]) for call in calls],
+                         [(["--config", str(default)], str(default))])
+        configured = self.root / "daemon.json"
+        configured.write_text("{}", encoding="utf-8")
+        (self.root / "thala-calls.jsonl").unlink()
+        rc, output = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 0, output)
+        (call,) = [json.loads(line) for line in (self.root / "thala-calls.jsonl").read_text().splitlines()]
+        self.assertEqual((call["argv"][:2], call["config"]), (["--config", str(configured)], str(configured)))
 
 class M5ShDispatchTests(unittest.TestCase):
     """docker/tests/m5.sh: every dispatch entry either really runs or FAILs."""
@@ -1092,11 +1910,23 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertIn("FAIL " + INJ13, result.stdout)
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
+    def test_m5_sh_inj12_dispatches_to_the_fault_gate_host(self):
+        # The fake docker answers every image as ci-release, so the host's ci-test pin
+        # fails: the case really reached m5_fault_gate.py and FAILs without containers.
+        result = self.run_m5("--case", "F-INJ-12")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("FAIL F-INJ-12 m5_inj12_precondition_not_met_means_not_counted_as_pass", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertNotIn("not_implemented", result.stdout)
+        self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+        self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        self.assertIn("F-INJ-13", cases)
+        wired = {"F-INJ-12", "F-INJ-13"}
+        self.assertLessEqual(wired, set(cases))
         for case in cases:
-            if case == "F-INJ-13":
+            if case in wired:
                 continue
             with self.subTest(case=case):
                 result = self.run_m5("--case", case)

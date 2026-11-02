@@ -395,9 +395,9 @@ fn m5_iso6_cli_list_reports_incidents_resolutions_and_cleanup() {
     assert_eq!(f.count("SELECT count(*) FROM mutation_audit"), rows_before);
 }
 
-/// isolation 分派不得吞掉其他 trial 子命令：egress-verdict 仍由原 handler 處理，其餘仍回尚未實作。
+/// WP8 的 egress-verdict 與 isolation 已接入 WP4 trial 參數樹；其他 WP4 命令到達正式 handler。
 #[test]
-fn m5_iso6_cli_trial_dispatch_keeps_egress_verdict_and_stub() {
+fn m5_iso6_cli_trial_dispatch_reaches_wp4_and_wp8_handlers() {
     let f = Fixture::new();
     let help = f.run(&["isolation", "--help"]);
     assert_eq!(help.status.code(), Some(0), "{help:?}");
@@ -411,9 +411,12 @@ fn m5_iso6_cli_trial_dispatch_keeps_egress_verdict_and_stub() {
         "{egress:?}"
     );
 
-    let stub = f.run(&["preflight"]);
-    assert_eq!(stub.status.code(), Some(2), "{stub:?}");
-    assert!(stderr(&stub).contains("尚未實作"), "{stub:?}");
+    let preflight = f.run(&["preflight"]);
+    assert_eq!(preflight.status.code(), Some(3), "{preflight:?}");
+    assert!(
+        String::from_utf8_lossy(&preflight.stdout).contains("FAIL rc_build_id"),
+        "WP4 preflight handler should return its structured readiness result: {preflight:?}"
+    );
 }
 
 #[cfg(unix)]

@@ -6826,23 +6826,30 @@ fn m5_env5_sampler_scheduled_observation_and_auto_suspend() {
     let conn = site_connection(&site);
 
     seed_control_report(&site, 20_000);
-    // 透過 trial_sampler / daemon_envelope_tick 週期性驅動
-    let views = thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_000)
-        .expect("tick");
-    assert!(!views.is_empty());
+    // 透過正式 daemon sampler tick 驅動 envelope observer。
+    thala_daemon::trial_sampler::sampler_tick(&conn, &site.config, 20_000);
 
     let rows = harness_observations(&conn).expect("load observations");
-    assert_eq!(rows.len(), views.len(), "首次排程 tick 應寫入觀測列");
+    let expected_views = thala_store::facts::load_active_measurement_freeze(&conn)
+        .expect("load active freeze")
+        .expect("active freeze")
+        .0
+        .envelope
+        .per_harness
+        .len();
+    assert_eq!(
+        rows.len(),
+        expected_views,
+        "首次 sampler tick 應寫入全部觀測列"
+    );
 
     // 間隔未滿 300 秒，排程 tick 不寫入多餘列
-    thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_100)
-        .expect("tick 2");
+    thala_daemon::trial_sampler::sampler_tick(&conn, &site.config, 20_100);
     let rows2 = harness_observations(&conn).expect("load observations 2");
     assert_eq!(rows2.len(), rows.len(), "未滿 300 秒不應重複寫入");
 
     // 滿 300 秒後再次寫入
-    thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_300)
-        .expect("tick 3");
+    thala_daemon::trial_sampler::sampler_tick(&conn, &site.config, 20_300);
     let rows3 = harness_observations(&conn).expect("load observations 3");
     assert_eq!(rows3.len(), rows.len() * 2, "滿 300 秒應寫入第二輪觀測列");
 }

@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::error::ErrorKind;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
 use thala_store::facts::load_isolation_incidents;
@@ -21,9 +20,9 @@ use thala_store::write::resolve_isolation_incident;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
-#[derive(Debug, Parser)]
+#[derive(Debug, clap::Args)]
 #[command(about = "隔離事故：owner 裁決與唯讀列表")]
-struct IsolationArgs {
+pub(super) struct IsolationArgs {
     #[command(subcommand)]
     command: IsolationCommand,
 }
@@ -62,21 +61,13 @@ impl Resolution {
 }
 
 /// `args` 為 `trial isolation` 之後的參數。
-pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliError> {
-    let argv = std::iter::once("thala trial isolation").chain(args.iter().map(String::as_str));
-    let parsed = match IsolationArgs::try_parse_from(argv) {
-        Ok(parsed) => parsed,
-        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
-            return Ok(error.render().to_string().trim_end().to_owned());
-        }
-        Err(_) => return Err(CliError::Input("參數格式錯誤")),
-    };
-    match parsed.command {
+pub(super) fn run(args: &IsolationArgs, config: &DaemonConfig) -> Result<String, CliError> {
+    match &args.command {
         IsolationCommand::Resolve {
             incident,
             resolution,
             note,
-        } => resolve(config, &incident, resolution, &note),
+        } => resolve(config, incident, *resolution, note),
         IsolationCommand::List => list(config),
     }
 }

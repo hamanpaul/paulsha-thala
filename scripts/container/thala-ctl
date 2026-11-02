@@ -58,7 +58,6 @@ main() {
     volume-key) thala_ctl_volume_key "$@" ;;
     disk-guard) thala_ctl_disk_guard "$@" ;;
     doctor) thala_ctl_doctor "$@" ;;
-    m5) thala_ctl_m5 "$@" ;;
     replace) thala_ctl_replace "$@" ;;
     m5)
       case "${1:-}" in

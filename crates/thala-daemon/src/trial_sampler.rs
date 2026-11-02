@@ -198,7 +198,7 @@ pub fn sampler_tick_with_dir(
     }
 
     // (2) witness scan：距上次 ≥ 60 秒呼叫 witness_scan_once（若函式存在；WP5 未合併故保留擴充點）
-    // (3) envelope tick：距上次 ≥ 300 秒呼叫 envelope_observe_tick（若函式存在；其內部另有 300 秒節流，這裡只負責呼叫；WP4 未合併故保留擴充點）
+    // Envelope observation is driven by `sampler_tick` after egress sampling.
 }
 
 /// §13.4「取樣器」：daemon 主迴圈單行呼叫（WP8 實作）。
@@ -210,6 +210,9 @@ pub fn sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u6
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (connection, config, now_unix);
+    }
+    if let Err(error) = observe_envelope_tick(connection, config, now_unix) {
+        eprintln!("Trial envelope observation failed: {error}");
     }
 }
 
@@ -710,12 +713,6 @@ pub fn observe_envelope_tick(
     now_unix: u64,
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
     crate::cli_m5::trial_envelope::daemon_envelope_tick(conn, config, now_unix)
-}
-
-/// daemon 每 tick 的取樣入口（跨包掛點）。
-pub fn tick(conn: &Connection, config: &DaemonConfig, now_unix: u64) -> Result<(), StoreError> {
-    observe_envelope_tick(conn, config, now_unix)?;
-    Ok(())
 }
 
 #[cfg(test)]

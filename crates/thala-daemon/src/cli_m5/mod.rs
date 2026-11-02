@@ -2,7 +2,7 @@
 //!
 //! 未實作的子命令保留 clap stub（`#[command(hide = true)]`），回「尚未實作」並以退出碼 2 結束。
 //! WP5：`intervene`、`ops`；WP4：`trial` 正式參數樹；WP8：`m5` root 子命令。
-//! WP8 的 `trial egress-verdict` 與 `trial isolation` 待接進 WP4 的 trial 參數樹（WP4×WP8 整合子任務）。
+//! WP8 的 `trial egress-verdict` 與 `trial isolation` 由 WP4 trial 參數樹分派。
 //! 各包實作時取消隱藏並在本模組新增子檔（`trial.rs`、`intervene.rs`、`report.rs`、`shadow.rs`、
 //! `exit_gate.rs`、`ops.rs`、`m5_root.rs`）。
 
@@ -48,7 +48,7 @@ pub(crate) struct StubArgs {
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M5Command {
     #[command(
-        about = "試跑 preflight、freeze、lane、issue、envelope、throttle、parallel-window、reservation"
+        about = "試跑 preflight、freeze、lane、issue、envelope、throttle、parallel-window、reservation、egress-verdict、isolation"
     )]
     Trial(trial::TrialArgs),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]

@@ -41,16 +41,7 @@ struct SessionVerdict {
     container: Vec<EgressVerdict>,
 }
 
-pub(super) fn run(args: &[String], config: &DaemonConfig) -> Result<String, CliError> {
-    if args.first().map(String::as_str) != Some("egress-verdict") {
-        return Err(CliError::Input(super::NOT_IMPLEMENTED));
-    }
-    if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
-        return Ok("trial egress-verdict：stdin JSON {session, events}；host 證據由 thala-ctl m5 egress-verdict --session 傳入".into());
-    }
-    if args.len() != 1 {
-        return Err(CliError::Input("egress-verdict 只接受 stdin JSON"));
-    }
+pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     let mut bytes = Vec::new();
     io::stdin()
         .take(envelope_io::MAX_ENVELOPE_BYTES as u64 + 1)

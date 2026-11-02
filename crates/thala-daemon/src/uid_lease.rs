@@ -323,6 +323,8 @@ fn unlaunched_incident_attempts(
         .into_iter()
         .map(|incident| incident.1)
         .collect::<BTreeSet<_>>();
+    sync_isolation_incident_suspension(connection, !unresolved.is_empty(), unix_now())
+        .map_err(store)?;
     let leases = thala_store::facts::load_uid_leases(connection, false).map_err(store)?;
     let mut attempts: Vec<UnlaunchedIncidentAttempt> = Vec::new();
     for (incident, job, claim, _, _, _, detected_unix, _) in
@@ -351,6 +353,70 @@ fn unlaunched_incident_attempts(
         });
     }
     Ok(attempts)
+}
+
+/// Keep the trial suspension span aligned with unresolved isolation incidents (I-2).
+/// Other open causes absorb the incident suspension until a later daemon tick.
+fn sync_isolation_incident_suspension(
+    connection: &Connection,
+    has_unresolved_incidents: bool,
+    now_unix: u64,
+) -> Result<(), thala_store::connection::StoreError> {
+    use thala_domain::trial::SuspensionCauseKind;
+
+    let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(connection)? else {
+        return Ok(());
+    };
+    let spans = thala_store::facts::load_suspension_spans(connection, &freeze.freeze_digest)?;
+    let open = spans
+        .iter()
+        .find(|(_, _, _, ended_unix)| ended_unix.is_none());
+
+    if has_unresolved_incidents {
+        // Any cause already suspending the trial absorbs this incident interval.
+        if open.is_some() {
+            return Ok(());
+        }
+        let started = thala_store::write::start_suspension_if_none(
+            connection,
+            SuspensionCauseKind::IsolationIncident,
+            "存在尚未裁決的隔離事故",
+            now_unix,
+        );
+        return match started {
+            Ok(_) => Ok(()),
+            Err(start_error) => {
+                // A concurrent tick may have opened another cause, or the active freeze may
+                // have been superseded after our read. Treat those races as already handled.
+                let Some((active, _)) =
+                    thala_store::facts::load_active_measurement_freeze(connection)?
+                else {
+                    return Ok(());
+                };
+                if thala_store::facts::load_suspension_spans(connection, &active.freeze_digest)?
+                    .iter()
+                    .any(|(_, _, _, ended_unix)| ended_unix.is_none())
+                {
+                    Ok(())
+                } else {
+                    Err(start_error)
+                }
+            }
+        };
+    }
+
+    if let Some((span_id, cause, _, _)) = open {
+        if *cause == SuspensionCauseKind::IsolationIncident {
+            thala_store::write::end_suspension(
+                connection,
+                span_id,
+                "所有隔離事故均已裁決",
+                None,
+                now_unix,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// 從未 launch（runtime 欄位全 NULL）時回 `Some(是否為 local gate)`；已有 runtime 紀錄或沒有 job 列回 `None`。
@@ -1461,6 +1527,95 @@ fn claim_for(_config: &DaemonConfig, _job: &JobRef) -> Option<ClaimId> {
 mod tests {
     use super::*;
     use thala_domain::ids::JobId;
+
+    #[cfg(unix)]
+    fn suspension_fixture(
+        root: &Path,
+        install_freeze: bool,
+    ) -> thala_store::connection::StoreConnectionReceipt {
+        let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+        if install_freeze {
+            let freeze = crate::harvest::throttle_freeze();
+            thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+        }
+        connection
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_iso12_unresolved_incidents_open_and_close_only_their_suspension_span() {
+        use thala_domain::trial::SuspensionCauseKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let connection = suspension_fixture(temp.path(), true);
+        let freeze = crate::harvest::throttle_freeze();
+
+        sync_isolation_incident_suspension(&connection, true, 1_100).unwrap();
+        sync_isolation_incident_suspension(&connection, true, 1_200).unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans.len(), 1, "仍有未裁決事故時只保留一筆開啟 span");
+        assert_eq!(spans[0].1, SuspensionCauseKind::IsolationIncident);
+        assert_eq!(spans[0].2, 1_100);
+        assert_eq!(spans[0].3, None);
+
+        sync_isolation_incident_suspension(&connection, false, 1_300).unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans[0].3, Some(1_300), "事故全數裁決後結束事故 span");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_iso12_other_suspension_absorbs_incident_until_next_tick() {
+        use thala_domain::trial::SuspensionCauseKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let connection = suspension_fixture(temp.path(), true);
+        let freeze = crate::harvest::throttle_freeze();
+        let throttle = thala_store::write::start_suspension_if_none(
+            &connection,
+            SuspensionCauseKind::ProviderThrottle,
+            "provider cooldown",
+            1_100,
+        )
+        .unwrap();
+
+        sync_isolation_incident_suspension(&connection, true, 1_200).unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1, SuspensionCauseKind::ProviderThrottle);
+        assert_eq!(spans[0].3, None);
+
+        thala_store::write::end_suspension(&connection, &throttle, "cooldown ended", None, 1_300)
+            .unwrap();
+        sync_isolation_incident_suspension(&connection, true, 1_400).unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].1, SuspensionCauseKind::IsolationIncident);
+        assert_eq!(spans[1].3, None);
+
+        sync_isolation_incident_suspension(&connection, false, 1_500).unwrap();
+        let spans =
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest).unwrap();
+        assert_eq!(spans[0].3, Some(1_300), "保留 throttle 自己的結束時刻");
+        assert_eq!(spans[1].3, Some(1_500), "只結束 isolation_incident span");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_iso12_no_active_freeze_does_not_open_an_incident_span() {
+        let temp = tempfile::tempdir().unwrap();
+        let connection = suspension_fixture(temp.path(), false);
+
+        sync_isolation_incident_suspension(&connection, true, 1_100).unwrap();
+
+        assert!(thala_store::facts::load_measurement_freezes(&connection)
+            .unwrap()
+            .is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

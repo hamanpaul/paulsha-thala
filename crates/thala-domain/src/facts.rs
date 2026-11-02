@@ -87,6 +87,9 @@ pub struct ClaimFacts {
     /// 子 claim → 該就緒 candidate；store 每 tick 重新推導，不持久化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_outputs: BTreeMap<ClaimId, CandidateId>,
+    /// M5 additive（WP16 CC1b）：子 claim 的父 plan 是否宣告其 ChildOutput；非 spawned claim 為 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_declares_child_output: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +310,7 @@ pub(crate) mod tests {
             child_spawns: Vec::new(),
             spawn_record: None,
             child_outputs: BTreeMap::new(),
+            parent_declares_child_output: None,
         }
     }
 

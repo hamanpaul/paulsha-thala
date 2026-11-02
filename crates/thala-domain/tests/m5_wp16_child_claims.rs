@@ -119,6 +119,51 @@ fn derive(facts: &ClaimFacts) -> NextStep {
     }
 }
 
+#[test]
+fn m5_wp16_plan_declares_child_output_checks_integrator_inputs_only_by_name() {
+    let mut plan = ClaimFactsBuilder::new("parent").build().plan.unwrap();
+    plan.stages[0].inputs = vec![StageInput::ChildOutput(ChildName::from("research"))];
+    assert!(thala_domain::child_claim::plan_declares_child_output(
+        &plan,
+        &ChildName::from("research")
+    ));
+    assert!(!thala_domain::child_claim::plan_declares_child_output(
+        &plan,
+        &ChildName::from("other")
+    ));
+
+    plan.stages[0].inputs = vec![StageInput::Spec];
+    assert!(!thala_domain::child_claim::plan_declares_child_output(
+        &plan,
+        &ChildName::from("research")
+    ));
+}
+
+#[test]
+fn m5_wp16_parent_child_output_fact_is_serde_compatible_and_omitted_when_none() {
+    let facts = ClaimFactsBuilder::new("parent").build();
+    let mut legacy = serde_json::to_value(&facts).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("parent_declares_child_output");
+    let decoded: ClaimFacts = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.parent_declares_child_output, None);
+    assert!(serde_json::to_value(&decoded)
+        .unwrap()
+        .get("parent_declares_child_output")
+        .is_none());
+
+    let mut present = decoded;
+    present.parent_declares_child_output = Some(true);
+    assert_eq!(
+        serde_json::from_value::<ClaimFacts>(serde_json::to_value(&present).unwrap())
+            .unwrap()
+            .parent_declares_child_output,
+        Some(true)
+    );
+}
+
 fn created(step: &NextStep) -> &ChildClaimIntent {
     let intents: Vec<_> = step
         .actions()

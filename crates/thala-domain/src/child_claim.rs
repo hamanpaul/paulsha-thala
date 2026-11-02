@@ -11,6 +11,7 @@ use crate::facts::ClaimFacts;
 use crate::git_operation::GitOperationKind;
 use crate::ids::{CandidateId, ChildName, ClaimId, DecisionId, ReservationId, Seq};
 use crate::job::JobState;
+use crate::plan::{Plan, StageInput};
 use crate::workflow::WorkflowIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -90,6 +91,16 @@ pub struct ChildClaimSpawnRecord {
 }
 
 pub const CHILD_CLAIM_MAX_DEPTH: u32 = 1;
+
+/// Whether an integrator stage in the plan declares this child's output as an input.
+pub fn plan_declares_child_output(plan: &Plan, child_name: &ChildName) -> bool {
+    plan.stages.iter().any(|stage| {
+        stage
+            .inputs
+            .iter()
+            .any(|input| matches!(input, StageInput::ChildOutput(name) if name == child_name))
+    })
+}
 
 /// 確定性子 claim id："<parent>~<name>"；名稱不合字元集或結果過長 → None（ChildNameInvalid）。
 pub fn child_claim_id(parent: &ClaimId, name: &ChildName) -> Option<ClaimId> {

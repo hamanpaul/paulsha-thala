@@ -1026,6 +1026,8 @@ pub fn child_claim_id(parent: &ClaimId, name: &ChildName) -> Option<ClaimId>;
 pub fn derive_child_authorization(parent: &Authorization) -> Result<Authorization, ChildClaimRefusalReason>;
 /// child 是否不寬於 parent（逐欄）；derive 的結果與 store 寫入前都要過這一關。
 pub fn authorization_within(child: &Authorization, parent: &Authorization) -> bool;
+/// 實作期修訂，WP16 CC1b：plan 任一 integrator stage 的 inputs 含 ChildOutput(child_name) 時回傳 true。
+pub fn plan_declares_child_output(plan: &Plan, child_name: &ChildName) -> bool;
 /// 純推導（零 I/O）：父 facts 下某子名稱可否建立。可 → Ok(intent)；否則 Err(原因)。
 /// 呼叫前提：facts.children 與 facts.child_spawns 都沒有同名者（有則由 next_step 走 WaitChildren 或 ChildNotDone）。
 pub fn child_spawn_evaluation(facts: &ClaimFacts, name: &ChildName) -> Result<ChildClaimIntent, ChildClaimRefusalReason>;
@@ -1086,6 +1088,9 @@ pub struct ClaimFacts {
     /// store 對每個這樣的子 claim 載入其 facts 後呼叫 child_output_ready（深度 1，不遞迴）；每 tick 重新推導，不持久化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_outputs: BTreeMap<ClaimId, CandidateId>,
+    /// 實作期修訂，WP16 CC1b：子 claim 的父 plan 是否宣告該子名稱的 ChildOutput；非 spawned claim 為 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_declares_child_output: Option<bool>,
 }
 
 // job.rs:143 InputManifest additive（空時不序列化 → 既有 manifest JSON 與 digest 不變，F-CHD24；§13.5 第 32 列）：

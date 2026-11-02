@@ -45,6 +45,7 @@ use thala_domain::measurement::{
 };
 use thala_domain::next_step::{DerivationTrace, NextAction, NextStep, Question, ReconcileSummary};
 use thala_domain::persona::Persona;
+use thala_domain::plan::{Stage, StageInput, StageOutput};
 use thala_domain::ports::GitHistoryPort;
 use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
 use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
@@ -2091,6 +2092,61 @@ fn s9_core_spawned_child_sets_parent_root_name_and_inherits_target() {
     assert_eq!(
         facts::load_claim_lane(&parent.conn, &child).unwrap(),
         facts::load_claim_lane(&parent.conn, &parent.facts.claim.id).unwrap()
+    );
+}
+
+#[test]
+fn m5_wp16_child_facts_reconcile_parent_integrator_plan_each_load() {
+    let mut parent = parent(
+        "parent-output-fact",
+        Some(allowance(&["research"], 30, 30, 1)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    let child = ClaimId::from("parent-output-fact~research");
+
+    // Missing parent plan is fail closed for a spawned child.
+    assert_eq!(
+        facts::load_claim_facts(&parent.conn, &child)
+            .unwrap()
+            .parent_declares_child_output,
+        Some(false)
+    );
+    assert_eq!(
+        facts::load_claim_facts(&parent.conn, &parent.facts.claim.id)
+            .unwrap()
+            .parent_declares_child_output,
+        None
+    );
+
+    let mut plan = parent.facts.plan.clone().unwrap();
+    plan.workflow = parent.facts.claim.workflow.clone();
+    plan.stages = vec![Stage {
+        id: StageId::from("integrator"),
+        persona: Persona::Builder,
+        inputs: vec![StageInput::ChildOutput(ChildName::from("research"))],
+        outputs: vec![StageOutput::Candidate],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    }];
+    thala_store::write::insert_plan(&parent.conn, &plan).unwrap();
+    assert_eq!(
+        facts::load_claim_facts(&parent.conn, &child)
+            .unwrap()
+            .parent_declares_child_output,
+        Some(true)
+    );
+
+    // A new adopted/latest revision that names another child is observed on the next load.
+    let mut revised = plan;
+    revised.revision += 1;
+    revised.stages[0].inputs = vec![StageInput::ChildOutput(ChildName::from("other"))];
+    thala_store::write::insert_plan(&parent.conn, &revised).unwrap();
+    assert_eq!(
+        facts::load_claim_facts(&parent.conn, &child)
+            .unwrap()
+            .parent_declares_child_output,
+        Some(false)
     );
 }
 

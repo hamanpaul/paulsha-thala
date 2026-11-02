@@ -2269,6 +2269,26 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     } else {
         None
     };
+    let parent_declares_child_output = match spawn_record.as_ref() {
+        Some(spawn) => {
+            let parent_plan_json: Option<String> = connection
+                .query_row(
+                    "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+                    [spawn.parent.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Some(
+                parent_plan_json
+                    .as_deref()
+                    .and_then(|json| decode::<Plan>(json).ok())
+                    .is_some_and(|plan| {
+                        thala_domain::child_claim::plan_declares_child_output(&plan, &spawn.name)
+                    }),
+            )
+        }
+        None => None,
+    };
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2333,6 +2353,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
         child_spawns,
         spawn_record,
         child_outputs: BTreeMap::new(),
+        parent_declares_child_output,
     })
 }
 

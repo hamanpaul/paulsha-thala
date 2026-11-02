@@ -1,7 +1,7 @@
 //! `thala-m5-fake-freeze` command line: usage, environment and config refusals, and one bundle
 //! from a temporary managed repo (WP17-15, r19 ruling 4(a)).
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -109,7 +109,15 @@ fn run(site: &Site, args: &[&str], source_tree: Option<&str>, stdin: &[u8]) -> O
         command.env("THALA_BUILD_SOURCE_TREE", tree);
     }
     let mut child = command.spawn().expect("spawn generator");
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let mut child_stdin = child.stdin.take().unwrap();
+    if !stdin.is_empty() {
+        match child_stdin.write_all(stdin) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
+            Err(error) => panic!("write generator stdin: {error}"),
+        }
+    }
+    drop(child_stdin);
     child.wait_with_output().unwrap()
 }
 

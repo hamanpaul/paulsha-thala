@@ -435,15 +435,23 @@ fn attempt_self_dirs(
         expected_names: home_names.into_iter().collect(),
     }];
     if let Some(path) = launch.worktree_path {
-        let baseline: Vec<TrackedFileBaseline> =
-            serde_json::from_slice(&fs::read(runtime.join("baseline.json"))?)
-                .map_err(io::Error::other)?;
-        if launch.checkout_baseline_digest != Some(thala_domain::digest::Digest::of(&baseline)) {
-            return Err(io::Error::other("探針 checkout baseline 摘要不符"));
-        }
         let mut names = BTreeSet::from([".git".to_string()]);
-        for file in baseline {
-            names.insert(first_name(Path::new(&file.path))?);
+        if let Some(expected_digest) = launch.checkout_baseline_digest {
+            let baseline: Vec<TrackedFileBaseline> =
+                serde_json::from_slice(&fs::read(runtime.join("baseline.json"))?)
+                    .map_err(io::Error::other)?;
+            if expected_digest != thala_domain::digest::Digest::of(&baseline) {
+                return Err(io::Error::other("探針 checkout baseline 摘要不符"));
+            }
+            for file in baseline {
+                names.insert(first_name(Path::new(&file.path))?);
+            }
+        } else {
+            let commit = launch
+                .launch_commit
+                .as_ref()
+                .ok_or_else(|| io::Error::other("無 checkout baseline 且 launch_commit 缺失"))?;
+            names.extend(tracked_tree_names(Path::new(&path), commit)?);
         }
         dirs.push(SelfDirSpec {
             path,
@@ -463,6 +471,49 @@ fn attempt_self_dirs(
         expected_names: names.into_iter().collect(),
     });
     Ok(dirs)
+}
+
+/// 無 checkout baseline 的一般 builder job 仍需以 launch 時的 tracked tree 為殘留基準。
+/// 只讀 launch_commit，不依賴 agent 可改寫的 worktree index；任何 Git 或路徑解析錯誤都拒絕探針。
+fn tracked_tree_names(
+    worktree: &Path,
+    commit: &thala_domain::ids::CommitId,
+) -> io::Result<BTreeSet<String>> {
+    let git = thala_git::cli::GitCli::open(worktree.to_path_buf()).map_err(|error| {
+        io::Error::other(format!(
+            "git 無法開啟 worktree 以讀取 launch_commit {}：{error}",
+            commit.as_ref()
+        ))
+    })?;
+    let output = git
+        .run_with_timeout_in_worktree(
+            worktree,
+            [
+                "--no-replace-objects",
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                commit.as_ref(),
+            ],
+            Duration::from_secs(10),
+        )
+        .map_err(|error| {
+            io::Error::other(format!(
+                "git ls-tree 無法讀取 launch_commit {}：{error}",
+                commit.as_ref()
+            ))
+        })?;
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            let path = std::str::from_utf8(path)
+                .map_err(|error| io::Error::other(format!("git ls-tree 路徑非 UTF-8：{error}")))?;
+            first_name(Path::new(path))
+        })
+        .collect()
 }
 
 fn first_name(path: &Path) -> io::Result<String> {
@@ -1601,6 +1652,188 @@ pub(crate) mod tests {
             job_isolation_verdict(&connection, &job()),
             IsolationVerdict::Missing { job: job() }
         );
+    }
+
+    /// WP8 review6 #2b：沒有 checkout baseline 時，以 launch_commit 的 tracked tree
+    /// 建立 worktree 殘留比較分母；Git 讀取失敗仍須 fail-closed。
+    #[test]
+    fn m5_iso_baseline_free_worktree_uses_launch_commit_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+        write_probe_launch(&config, &job());
+
+        let worktree = root.path().join("worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("tracked.txt"), "tracked").unwrap();
+        let commit = init_probe_git_tree(&worktree);
+        set_probe_launch_worktree(&config, &job(), &worktree, &commit);
+
+        let spec = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::BeforeAgent,
+            &root.path().join("proc"),
+        )
+        .expect("無 checkout baseline 的 BeforeAgent spec 應可建構");
+        let worktree_dir = spec
+            .input
+            .self_dirs
+            .iter()
+            .find(|dir| dir.path == worktree.display().to_string())
+            .expect("worktree self dir");
+        assert_eq!(
+            worktree_dir.expected_names,
+            [".git", "tracked.txt"],
+            "launch_commit 的 tracked tree 是無 baseline 時的名稱基準"
+        );
+    }
+
+    #[test]
+    fn m5_iso_worktree_with_checkout_baseline_keeps_baseline_names() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        write_probe_launch(&config, &job());
+        let worktree = root.path().join("worktree");
+        fs::create_dir_all(worktree.join("nested")).unwrap();
+        let baseline = vec![TrackedFileBaseline {
+            path: "nested/tracked.txt".into(),
+            mode: 0o100644,
+            digest: thala_domain::digest::Digest::of(&"tracked"),
+        }];
+        let runtime = Path::new(&config.paths.runtime_root).join("job-job-1@1");
+        fs::write(
+            runtime.join("baseline.json"),
+            serde_json::to_vec(&baseline).unwrap(),
+        )
+        .unwrap();
+        let launch_path = runtime.join("launch.json");
+        let mut launch: serde_json::Value =
+            serde_json::from_slice(&fs::read(&launch_path).unwrap()).unwrap();
+        launch["worktree_path"] = serde_json::json!(worktree.display().to_string());
+        launch["checkout_baseline_digest"] =
+            serde_json::json!(thala_domain::digest::Digest::of(&baseline));
+        fs::write(launch_path, serde_json::to_vec(&launch).unwrap()).unwrap();
+
+        let dirs = attempt_self_dirs(&connection, &config, &job()).unwrap();
+        let worktree_dir = dirs
+            .iter()
+            .find(|dir| dir.path == worktree.display().to_string())
+            .expect("worktree self dir");
+        assert_eq!(worktree_dir.expected_names, [".git", "nested"]);
+    }
+
+    #[test]
+    fn m5_iso_baseline_free_worktree_residue_is_outside_launch_commit_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+        write_probe_launch(&config, &job());
+
+        let worktree = root.path().join("worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("tracked.txt"), "tracked").unwrap();
+        let commit = init_probe_git_tree(&worktree);
+        fs::write(worktree.join("stale.txt"), "residue").unwrap();
+        set_probe_launch_worktree(&config, &job(), &worktree, &commit);
+
+        let spec = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::BeforeAgent,
+            &root.path().join("proc"),
+        )
+        .expect("tracked tree 應能建構 BeforeAgent spec");
+        let worktree_dir = spec
+            .input
+            .self_dirs
+            .iter()
+            .find(|dir| dir.path == worktree.display().to_string())
+            .expect("worktree self dir");
+        assert!(!worktree_dir
+            .expected_names
+            .iter()
+            .any(|name| name == "stale.txt"));
+        let expected: BTreeSet<_> = worktree_dir.expected_names.iter().collect();
+        let residue_count = fs::read_dir(&worktree)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| !expected.contains(&name.to_string_lossy().to_string()))
+            .count();
+        assert_eq!(residue_count, 1, "未追蹤殘留必須仍被探針計入");
+    }
+
+    #[test]
+    fn m5_iso_baseline_free_worktree_git_read_failure_is_probe_error() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39_999, false);
+        write_probe_launch(&config, &job());
+        let worktree = root.path().join("worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("tracked.txt"), "tracked").unwrap();
+        init_probe_git_tree(&worktree);
+        set_probe_launch_worktree(&config, &job(), &worktree, "missing-commit");
+
+        let error = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::BeforeAgent,
+            &root.path().join("proc"),
+        )
+        .expect_err("Git 讀取失敗不得略過 worktree 殘留比對");
+        assert!(matches!(error, ProbeError::Input(_)), "{error}");
+        assert!(
+            error.to_string().contains("launch_commit")
+                || error.to_string().contains("git ls-tree"),
+            "錯誤需指出 launch_commit tracked tree 讀取失敗：{error}"
+        );
+        assert_eq!(probe_row_count(&connection), 0);
+    }
+
+    fn init_probe_git_tree(worktree: &Path) -> String {
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(worktree)
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Fixture"]);
+        run(&["config", "user.email", "fixture@example.invalid"]);
+        run(&["add", "tracked.txt"]);
+        run(&["commit", "-qm", "fixture"]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    fn set_probe_launch_worktree(
+        config: &DaemonConfig,
+        job: &JobRef,
+        worktree: &Path,
+        commit: &str,
+    ) {
+        let runtime =
+            Path::new(&config.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt));
+        let path = runtime.join("launch.json");
+        let mut launch: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).expect("launch json");
+        launch["worktree_path"] = serde_json::json!(worktree);
+        launch["launch_commit"] = serde_json::json!(commit);
+        fs::write(path, serde_json::to_vec(&launch).unwrap()).unwrap();
     }
 
     fn write_proc_peer(proc_root: &Path, pid: u32, uid: u32) {

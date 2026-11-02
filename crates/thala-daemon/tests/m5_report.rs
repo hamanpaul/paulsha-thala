@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -16,6 +17,7 @@ use thala_domain::ids::{
 use thala_domain::intervention::{
     counted_intervention_kinds, follow_up_issue_marker, FollowUpIssueVerdict, ForgeIssueRecord,
     InterventionActionKind, InterventionKind, InterventionRecord, InterventionSourceKind,
+    OperatorActionRecord, OperatorAuditVerdict,
 };
 use thala_domain::measurement::{
     freeze_digest, CohortItemKey, CohortReportView, LaneKind, MeasurementFreezeRecord,
@@ -275,26 +277,7 @@ impl Fixture {
                 |row| row.get(0),
             )
             .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
-        command
-            .env_clear()
-            .env("HOME", self.root.path())
-            .env("USERPROFILE", self.root.path());
-        #[cfg(windows)]
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", system_root);
-        }
-        command
-            .current_dir(self.root.path())
-            .arg("--config")
-            .arg(self.root.path().join("config.json"))
-            .args(["report", "--cohort", "--format", format]);
-        if priced {
-            command
-                .arg("--price-table")
-                .arg(self.root.path().join("price-table.json"));
-        }
-        let output = command.output().unwrap();
+        let output = self.run_cli(&["report", "--cohort", "--format", format], priced, None);
         assert!(
             output.status.success(),
             "{}",
@@ -312,8 +295,80 @@ impl Fixture {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn run_cli(&self, args: &[&str], priced: bool, stdin: Option<&[u8]>) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path());
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        command
+            .current_dir(self.root.path())
+            .arg("--config")
+            .arg(self.root.path().join("config.json"))
+            .args(args);
+        if priced {
+            command
+                .arg("--price-table")
+                .arg(self.root.path().join("price-table.json"));
+        }
+        if let Some(input) = stdin {
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            command.output().unwrap()
+        }
+    }
+
     fn report(&self) -> CohortReportView {
         serde_json::from_str(&self.output("json", true)).unwrap()
+    }
+
+    fn report_with_ops(&self, ops: Option<&[u8]>) -> CohortReportView {
+        let mut args = vec!["report", "--cohort", "--format", "json"];
+        if ops.is_some() {
+            args.push("--ops-stdin");
+        }
+        let output = self.run_cli(&args, true, ops);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn record_manual_not_counted(&self, claim: &str, op_id: &str, kind: InterventionKind) {
+        write::record_intervention(
+            &self.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: Some(ClaimId::from(claim)),
+                freeze: Some(self.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind,
+                source: InterventionSourceKind::ClassifiedFromOperatorAction,
+                actions: BTreeSet::new(),
+                detail: NonEmptyString::new("owner classified not-counted action").unwrap(),
+                decision: None,
+                op_id: Some(op_id.into()),
+                signoff: Some("owner-signoff".into()),
+                detection_key: None,
+                occurred_unix: now(),
+                recorded_unix: now(),
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap();
     }
 
     fn break_glass(
@@ -425,6 +480,35 @@ impl Fixture {
     }
 }
 
+fn ops_jsonl(entries: &[(&str, &str, Option<&str>)]) -> String {
+    let mut previous = "0".repeat(64);
+    let mut lines = Vec::new();
+    for (index, (op_id, command, purpose)) in entries.iter().enumerate() {
+        let at_unix_ms = now() * 1_000 + index as u64;
+        let mut payload = serde_json::json!({
+            "at_unix_ms": at_unix_ms,
+            "claim": null,
+            "command": command,
+            "declared_purpose": purpose,
+            "flag_names": [],
+            "mutating": true,
+            "op_id": op_id,
+            "prev_hash": previous.clone(),
+        });
+        let canonical = serde_json::to_string(&payload).unwrap();
+        let mut hash = sha2::Sha256::new();
+        use sha2::Digest as _;
+        hash.update(previous.as_bytes());
+        hash.update(b"\n");
+        hash.update(canonical.as_bytes());
+        let current = format!("{:x}", hash.finalize());
+        payload["hash"] = serde_json::Value::String(current.clone());
+        lines.push(serde_json::to_string(&payload).unwrap());
+        previous = current;
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
 fn verified_issue(intervention: &InterventionRecord, number: u64) -> ForgeIssueRecord {
     ForgeIssueRecord {
         http_status: 200,
@@ -534,6 +618,199 @@ fn m5_aud9_auto_ops_schema_round_trip_and_legacy_default() {
         .as_object()
         .unwrap()
         .contains_key("not_counted_auto_ops"));
+}
+
+#[test]
+fn m5_aud9_report_lists_all_not_counted_op_ids() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let claim = fixture.submission("manual-classifications", "12", &workflow);
+    fixture.submit(&claim, &workflow);
+    let auto_ids = ["auto-1", "auto-2", "auto-3"];
+    let manual_ids = ["manual-1", "manual-2"];
+    fixture.record_manual_not_counted(
+        "manual-classifications",
+        manual_ids[0],
+        InterventionKind::Submission,
+    );
+    fixture.record_manual_not_counted(
+        "manual-classifications",
+        manual_ids[1],
+        InterventionKind::SpecQuestionAnswer,
+    );
+    let entries = [
+        (auto_ids[0], "exec submit", Some("fixed purpose")),
+        (auto_ids[1], "exec submit", Some("fixed purpose")),
+        (auto_ids[2], "exec submit", Some("fixed purpose")),
+        (manual_ids[0], "custom action", None),
+        (manual_ids[1], "custom action", None),
+    ];
+    let input = ops_jsonl(&entries).into_bytes();
+    let args = ["report", "--cohort", "--ops-stdin", "--format", "json"];
+    let first_output = fixture.run_cli(&args, true, Some(&input));
+    let second_output = fixture.run_cli(&args, true, Some(&input));
+    assert!(first_output.status.success());
+    assert!(second_output.status.success());
+    assert_eq!(
+        first_output.stdout, second_output.stdout,
+        "原始 JSON 報表 bytes 應完全一致"
+    );
+    let first: CohortReportView = serde_json::from_slice(&first_output.stdout).unwrap();
+    let second: CohortReportView = serde_json::from_slice(&second_output.stdout).unwrap();
+    assert_eq!(
+        first.not_counted_auto_ops,
+        auto_ids.map(str::to_owned),
+        "自動不計入清單應恰有三筆並依 op-id 排序"
+    );
+    assert_eq!(first.not_counted_ops.len(), 2);
+    assert_eq!(
+        first
+            .not_counted_ops
+            .iter()
+            .map(|(op_id, _)| op_id.as_str())
+            .collect::<Vec<_>>(),
+        manual_ids
+    );
+    assert_eq!(
+        first.not_counted_ops,
+        vec![
+            (manual_ids[0].to_owned(), InterventionKind::Submission),
+            (
+                manual_ids[1].to_owned(),
+                InterventionKind::SpecQuestionAnswer
+            ),
+        ]
+    );
+    assert_eq!(
+        first.not_counted_auto_ops.len() + first.not_counted_ops.len(),
+        5
+    );
+    assert_eq!(
+        first.not_counted_ops, second.not_counted_ops,
+        "兩次 report 的人工分類列值應一致"
+    );
+    let text = fixture.run_cli(
+        &["report", "--cohort", "--format", "text", "--ops-stdin"],
+        true,
+        Some(&input),
+    );
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for op_id in auto_ids.into_iter().chain(manual_ids) {
+        assert!(text.contains(op_id), "文字報表漏列 {op_id}");
+    }
+}
+
+#[test]
+fn m5_aud9_cli_ops_input_fail_closed() {
+    let omitted = Fixture::new().report_with_ops(None);
+    assert_eq!(omitted.operator_audit, OperatorAuditVerdict::Missing);
+
+    for input in [b"".as_slice(), b"{bad json}\n".as_slice()] {
+        let report = Fixture::new().report_with_ops(Some(input));
+        assert_eq!(report.operator_audit, OperatorAuditVerdict::Missing);
+    }
+
+    let broken = ops_jsonl(&[("broken", "anything", Some("fixed purpose"))]);
+    let mut value: serde_json::Value =
+        serde_json::from_str(broken.lines().next().unwrap()).unwrap();
+    value["hash"] = serde_json::Value::String("f".repeat(64));
+    let broken = format!("{}\n", serde_json::to_string(&value).unwrap());
+    let report = Fixture::new().report_with_ops(Some(broken.as_bytes()));
+    assert!(matches!(
+        report.operator_audit,
+        OperatorAuditVerdict::ChainBroken { .. }
+    ));
+
+    let fixture = Fixture::new();
+    let active_workflow = workflow();
+    let record = fixture.submission("active-claim", "12", &active_workflow);
+    fixture.submit(&record, &active_workflow);
+    let unclassified = ops_jsonl(&[("unclassified", "unknown command", None)]);
+    let report = fixture.report_with_ops(Some(unclassified.as_bytes()));
+    assert!(matches!(
+        report.operator_audit,
+        OperatorAuditVerdict::Unclassified { .. }
+    ));
+
+    let valid = ops_jsonl(&[("classified", "exec submit", Some("fixed purpose"))]);
+    let report = Fixture::new().report_with_ops(Some(valid.as_bytes()));
+    assert_eq!(report.operator_audit, OperatorAuditVerdict::Clean);
+
+    let finalize_refuses = |input: Option<Vec<u8>>, enabled: bool, active_claim: bool| {
+        let fixture = Fixture::new();
+        if active_claim {
+            let workflow = workflow();
+            let record = fixture.submission("active-finalize", "12", &workflow);
+            fixture.submit(&record, &workflow);
+        }
+        let out = fixture.root.path().join("finalize-out");
+        let out = out.to_str().unwrap().to_owned();
+        let mut args = vec![
+            "report",
+            "--finalize",
+            "--out",
+            &out,
+            "--forge-wait-secs",
+            "0",
+        ];
+        if enabled {
+            args.push("--ops-stdin");
+        }
+        let output = fixture.run_cli(&args, false, input.as_deref());
+        assert_eq!(output.status.code(), Some(3));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("(c) operator_audit="), "{stderr}");
+    };
+    finalize_refuses(None, false, false);
+    finalize_refuses(Some(Vec::new()), true, false);
+    finalize_refuses(Some(b"{bad json}\n".to_vec()), true, false);
+    finalize_refuses(Some(broken.into_bytes()), true, false);
+    finalize_refuses(Some(unclassified.into_bytes()), true, true);
+}
+
+#[test]
+fn m5_aud9_cli_receipt_mismatch_blocks_finalize() {
+    let fixture = Fixture::new();
+    let matching = ops_jsonl(&[("receipt-op", "exec submit", Some("fixed purpose"))]);
+    let matching_line = matching.lines().next().unwrap();
+    let matching_action: OperatorActionRecord = serde_json::from_str(matching_line).unwrap();
+    write::record_ops_chain_receipt(
+        &fixture.store,
+        &matching_action.op_id,
+        &matching_action.hash,
+        now(),
+    )
+    .unwrap();
+
+    let out_path = fixture.root.path().join("finalize-out");
+    let out = out_path.to_str().unwrap().to_owned();
+    let args = [
+        "report",
+        "--finalize",
+        "--out",
+        out.as_str(),
+        "--forge-wait-secs",
+        "0",
+        "--ops-stdin",
+    ];
+    let matching_output = fixture.run_cli(&args, false, Some(matching.as_bytes()));
+    let matching_stderr = String::from_utf8_lossy(&matching_output.stderr);
+    assert!(
+        !matching_stderr.contains("OpsReceiptMismatch"),
+        "{matching_stderr}"
+    );
+    assert!(
+        !matching_stderr.contains("(d) witness_mismatches"),
+        "{matching_stderr}"
+    );
+
+    let mismatch = ops_jsonl(&[("receipt-op", "changed action", Some("fixed purpose"))]);
+    let mismatch_output = fixture.run_cli(&args, false, Some(mismatch.as_bytes()));
+    assert_eq!(mismatch_output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&mismatch_output.stderr);
+    assert!(stderr.contains("(s) OpsReceiptMismatch"), "{stderr}");
+    assert!(stderr.contains("(d) witness_mismatches"), "{stderr}");
 }
 
 #[test]
@@ -3681,9 +3958,7 @@ mod finalize_fixture_tests {
     use thala_daemon::cli_m5::report::output::{secret_scan, write_evidence};
     use thala_domain::capability::ShadowAuditView;
     use thala_domain::ids::JobId;
-    use thala_domain::intervention::{
-        JobCheckpointKind, OperatorAuditVerdict, WitnessMismatchKind, WitnessVerdict,
-    };
+    use thala_domain::intervention::{JobCheckpointKind, WitnessMismatchKind, WitnessVerdict};
     use thala_domain::job::JobRef;
     use thala_domain::measurement::{
         CohortIssueEventKind, CohortIssueEventRecord, CohortOutcomeKind, ControlSampleRecord,
@@ -3757,10 +4032,9 @@ mod finalize_fixture_tests {
         .unwrap()
     }
 
-    /// 「全部通過」基準：5 個已結（Rejected）item（store 寫入、真 CLI 組報表）、out 檔照凍結寫出、checkout 在
-    /// m5-evidence、最後一個 build 子集 PASS、一個原始檔 digest 相符的對照樣本。(c)(j)(m)(o) 目前沒有 CLI
-    /// 來源（ops 匯入待 WP6-19、並行視窗尚未接、bypass 需受管 repo、owner 身分未接），只在本測試的組裝輸入
-    /// 直接填入。
+    /// 「全部通過」基準：5 個已結（Rejected）item、有效 ops stdin、out 檔照凍結寫出、checkout 在
+    /// m5-evidence、最後一個 build 子集 PASS、一個原始檔 digest 相符的對照樣本。(j)(m) 仍由本測試組裝，
+    /// 因並行視窗與 bypass 需要其他來源。
     fn passing_baseline(fixture: &Fixture, evidence: &Evidence) -> CohortReportView {
         let workflow = workflow();
         for issue in 12..=16 {
@@ -3779,13 +4053,13 @@ mod finalize_fixture_tests {
             )
             .unwrap();
         }
-        let mut report = fixture.report();
+        let ops_input = ops_jsonl(&[("baseline-op", "exec submit", Some("fixed purpose"))]);
+        let mut report = fixture.report_with_ops(Some(ops_input.as_bytes()));
         assert_eq!(report.items.len(), 5);
         assert!(report
             .items
             .iter()
             .all(|item| item.outcome == CohortOutcomeKind::Rejected));
-        report.operator_audit = OperatorAuditVerdict::Clean;
         report.parallel_windows = vec![ParallelWindowView {
             repo: fixture.freeze.target_repo.clone(),
             start_unix: 100,
@@ -3866,7 +4140,7 @@ mod finalize_fixture_tests {
             "(c) operator audit",
             "c",
             &with(&base, |report| {
-                report.operator_audit = OperatorAuditVerdict::Missing
+                report.operator_audit = fixture.report_with_ops(None).operator_audit
             }),
         );
         refuses(
@@ -4013,9 +4287,6 @@ mod finalize_fixture_tests {
                 from: JobCheckpointKind::AgentExited,
                 to: JobCheckpointKind::BeforeHarvest,
             },
-            WitnessVerdict::OpsReceiptMismatch {
-                op_id: "op-1".into(),
-            },
         ] {
             let case = format!("(s) {verdict:?}");
             refuses(
@@ -4024,6 +4295,29 @@ mod finalize_fixture_tests {
                 &with(&base, |report| report.witness = vec![verdict]),
             );
         }
+        let matching = ops_jsonl(&[("rpt6-receipt", "exec submit", Some("fixed purpose"))]);
+        let matching_action: OperatorActionRecord =
+            serde_json::from_str(matching.lines().next().unwrap()).unwrap();
+        write::record_ops_chain_receipt(
+            &fixture.store,
+            &matching_action.op_id,
+            &matching_action.hash,
+            now(),
+        )
+        .unwrap();
+        let mismatch = ops_jsonl(&[("rpt6-receipt", "changed action", Some("fixed purpose"))]);
+        let mismatch_report = fixture.report_with_ops(Some(mismatch.as_bytes()));
+        assert!(mismatch_report.witness.iter().any(|verdict| matches!(
+            verdict,
+            WitnessVerdict::OpsReceiptMismatch { op_id } if op_id == "rpt6-receipt"
+        )));
+        refuses(
+            "(s) receipt mismatch from signed action",
+            "ds",
+            &with(&base, |report| {
+                report.witness = mismatch_report.witness.clone()
+            }),
+        );
         evidence.write_bytes(RAW_PATH, b"tampered\n");
         refuses("(u) raw usage digest mismatch", "u", &base);
         evidence.write_bytes(RAW_PATH, RAW);

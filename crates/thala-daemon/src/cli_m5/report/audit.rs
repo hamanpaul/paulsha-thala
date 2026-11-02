@@ -18,7 +18,6 @@ use crate::cli_m5::ops::{read_ops_actions, OpsLoadError};
 
 /// 比對 host 提供的 ops actions 與既有簽收，排除只對應到精確 ops detection key 的已沖銷 witness。
 /// 呼叫端仍須先處理缺少或無效的 ops 輸入；空 findings 本身不代表 ops 鏈一致。
-#[allow(dead_code)] // 正式 witness 合併由後續子任務交付。
 pub(crate) fn receipt_findings(
     actions: &[OperatorActionRecord],
     connection: &Connection,
@@ -50,7 +49,6 @@ pub(crate) fn receipt_findings(
 /// WP6's read-only operator audit result. The two not-counted lists have separate evidence sources:
 /// automatic classifications come from WP5's audit, while manual classifications come from active
 /// freeze interventions.
-#[allow(dead_code)] // 正式 report 接線由 WP6-19 後續子任務交付。
 pub(crate) struct OperatorAuditReport {
     pub(crate) verdict: OperatorAuditVerdict,
     pub(crate) not_counted_auto_ops: Vec<String>,
@@ -60,16 +58,17 @@ pub(crate) struct OperatorAuditReport {
 
 /// Reuse WP5's store-backed classification, decision mapping, frozen audit window, and idle rules.
 /// Invalid/missing host input is fail-closed; a broken chain retains the offending op_id.
-#[allow(dead_code)] // 正式 report 接線由 WP6-19 後續子任務交付。
 pub(crate) fn audit_operator_actions(
-    input: Result<Vec<OperatorActionRecord>, OpsLoadError>,
+    input: &Result<Vec<OperatorActionRecord>, OpsLoadError>,
     connection: &Connection,
 ) -> Result<OperatorAuditReport, CliError> {
     let actions = match input {
         Ok(actions) => actions,
         Err(OpsLoadError::ChainBroken { at_op_id }) => {
             return Ok(OperatorAuditReport {
-                verdict: OperatorAuditVerdict::ChainBroken { at_op_id },
+                verdict: OperatorAuditVerdict::ChainBroken {
+                    at_op_id: at_op_id.clone(),
+                },
                 not_counted_auto_ops: Vec::new(),
                 not_counted_ops: Vec::new(),
                 idle_ops: Vec::new(),
@@ -98,7 +97,7 @@ pub(crate) fn audit_operator_actions(
         .map(|(freeze, _)| &freeze.command_map)
         .unwrap_or(&empty_map);
     let audit = crate::cli_m5::ops::audit_actions_with_store(
-        &actions,
+        actions,
         connection,
         &classified_op_ids,
         command_map,
@@ -130,8 +129,10 @@ pub(crate) fn audit_operator_actions(
 
 /// Stable plain-text appendix for WP5's automatic not-counted and idle classifications.
 /// Manual classifications remain in the report's existing not-counted rendering.
-#[allow(dead_code)] // 正式 report 接線由 WP6-19 後續子任務交付。
-fn render_ops_text(auto_ops: &[String], idle_ops: &[crate::cli_m5::ops::IdleOp]) -> String {
+pub(super) fn render_ops_text(
+    auto_ops: &[String],
+    idle_ops: &[crate::cli_m5::ops::IdleOp],
+) -> String {
     let mut auto_ops = auto_ops.to_vec();
     auto_ops.sort();
     let mut idle_ops = idle_ops.to_vec();
@@ -148,8 +149,7 @@ fn render_ops_text(auto_ops: &[String], idle_ops: &[crate::cli_m5::ops::IdleOp])
 }
 
 /// 解析 host 交付的 ops.jsonl；未啟用、空輸入或任何解析錯誤皆 fail-closed。
-#[allow(dead_code)] // 正式接線由 WP6-19 後續子任務交付。
-fn parse_ops_input(
+pub(super) fn parse_ops_input(
     enabled: bool,
     reader: impl BufRead,
 ) -> Result<Vec<OperatorActionRecord>, OpsLoadError> {
@@ -665,17 +665,17 @@ mod tests {
         let claim = fixture.submit_active_claim();
         let first = valid_actions().lines().next().unwrap().to_owned();
         let valid = parse_ops_input(true, Cursor::new(first)).unwrap();
-        let report = audit_operator_actions(Ok(valid), &fixture.store).unwrap();
+        let report = audit_operator_actions(&Ok(valid), &fixture.store).unwrap();
         assert!(matches!(report.verdict, OperatorAuditVerdict::Clean));
         assert_eq!(report.not_counted_auto_ops, ["1700000000000-1"]);
 
         for input in [OpsLoadError::Missing, OpsLoadError::Malformed] {
-            let report = audit_operator_actions(Err(input), &fixture.store).unwrap();
+            let report = audit_operator_actions(&Err(input), &fixture.store).unwrap();
             assert_eq!(report.verdict, OperatorAuditVerdict::Missing);
         }
         let changed_content = valid_actions().replacen("exec submit", "exec changed", 1);
         let broken = parse_ops_input(true, Cursor::new(changed_content)).unwrap_err();
-        let report = audit_operator_actions(Err(broken), &fixture.store).unwrap();
+        let report = audit_operator_actions(&Err(broken), &fixture.store).unwrap();
         assert_eq!(
             report.verdict,
             OperatorAuditVerdict::ChainBroken {
@@ -691,7 +691,7 @@ mod tests {
             "0",
             "hash-1",
         )];
-        let report = audit_operator_actions(Ok(unclassified), &fixture.store).unwrap();
+        let report = audit_operator_actions(&Ok(unclassified), &fixture.store).unwrap();
         assert_eq!(
             report.verdict,
             OperatorAuditVerdict::Unclassified {
@@ -705,7 +705,7 @@ mod tests {
         let first = valid_actions().lines().next().unwrap().to_owned();
         let valid = parse_ops_input(true, Cursor::new(first)).unwrap();
         assert!(matches!(
-            audit_operator_actions(Ok(valid), &connection),
+            audit_operator_actions(&Ok(valid), &connection),
             Err(CliError::Store)
         ));
     }
@@ -737,7 +737,7 @@ mod tests {
             ),
             action("readonly", 270_000, "help", false, "hash-4", "hash-5"),
         ];
-        let report = audit_operator_actions(Ok(actions), &fixture.store).unwrap();
+        let report = audit_operator_actions(&Ok(actions), &fixture.store).unwrap();
         assert!(matches!(report.verdict, OperatorAuditVerdict::Clean));
         assert_eq!(report.not_counted_auto_ops, ["auto"]);
         assert_eq!(

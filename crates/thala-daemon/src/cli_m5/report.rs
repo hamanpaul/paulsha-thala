@@ -25,7 +25,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use thala_domain::intervention::OperatorAuditVerdict;
 use thala_domain::measurement::{CohortReportView, PriceTableRecord};
 use thala_store::facts::{
     load_active_measurement_freeze, load_cohort_items, load_follow_up_issue_checks,
@@ -132,12 +131,29 @@ pub(crate) fn run(
     } else {
         None
     };
+    // Read host input once before opening the report snapshot; without --ops-stdin it remains Missing.
+    let ops_input = if args.ops_stdin {
+        let stdin = std::io::stdin();
+        Some(audit::parse_ops_input(true, stdin.lock()))
+    } else {
+        None
+    };
     let transaction = connection
         .unchecked_transaction()
         .map_err(|_| CliError::Store)?;
     let (freeze, installed_unix) = load_active_measurement_freeze(&transaction)
         .map_err(|_| CliError::Store)?
         .ok_or(CliError::Input("REFUSED：缺少 active 量測凍結"))?;
+    let missing_ops_input = Err(crate::cli_m5::ops::OpsLoadError::Missing);
+    let operator_audit = audit::audit_operator_actions(
+        ops_input.as_ref().unwrap_or(&missing_ops_input),
+        &transaction,
+    )?;
+    let mut receipt_witness = match ops_input.as_ref() {
+        Some(Ok(actions)) => audit::receipt_findings(actions, &transaction)?,
+        _ => Vec::new(),
+    };
+    let idle_ops = operator_audit.idle_ops.clone();
     // No prices means jobs remain unpriced in the store's normalized cost records.
     let unpriced = || PriceTableRecord {
         revision: String::new(),
@@ -202,7 +218,7 @@ pub(crate) fn run(
         queue: Vec::new(),
         shadow: Vec::new(),
         model_evidence: Vec::new(),
-        operator_audit: OperatorAuditVerdict::Missing,
+        operator_audit: operator_audit.verdict,
         witness: Vec::new(),
         direct_rescue_violations: Vec::new(),
         break_glass_without_follow_up: Vec::new(),
@@ -212,8 +228,10 @@ pub(crate) fn run(
         throttle_events: 0,
         suspended_secs_total: 0,
         finalizable: false,
-        blockers: vec!["報表稽核與定稿尚未實作".into()],
+        blockers: Vec::new(),
     };
+    report.not_counted_auto_ops = operator_audit.not_counted_auto_ops;
+    report.not_counted_ops = operator_audit.not_counted_ops;
     follow_up::populate(
         &transaction,
         &freeze,
@@ -246,6 +264,12 @@ pub(crate) fn run(
     transaction.commit().map_err(|_| CliError::Store)?;
     // witness_check opens its own read transaction, so it runs once the cohort snapshot is closed.
     let retracted_lines = audit::populate(&connection, &mut report)?;
+    // `populate` owns WP6's existing witness projection; append host receipt findings afterward so it cannot erase them.
+    report.witness.append(&mut receipt_witness);
+    report
+        .witness
+        .sort_by_cached_key(|verdict| format!("{verdict:?}"));
+    report.witness.dedup();
     // --control-group 尚未接入（report.control 為空）：X7 以零配對渲染，標「實作完成、缺實證」。
     let x7 = x7::x7_summary(
         &report.items,
@@ -259,10 +283,12 @@ pub(crate) fn run(
         if !report.finalizable {
             return Err(finalize::refused(&report.blockers));
         }
-        let text = appendix::append(
+        let text = append_operator_audit_text(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),
-            &side_metrics,
+            &report,
+            &idle_ops,
         );
+        let text = appendix::append(text, &side_metrics);
         let files = output::write_evidence(out, &report, &follow_up_checks, &text)
             .map_err(|lines| finalize::refused(&lines))?;
         return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
@@ -271,11 +297,26 @@ pub(crate) fn run(
         // Serialize the struct directly to retain CohortReportView's declared field order.
         serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
     } else {
-        Ok(appendix::append(
+        let text = append_operator_audit_text(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),
-            &side_metrics,
-        ))
+            &report,
+            &idle_ops,
+        );
+        Ok(appendix::append(text, &side_metrics))
     }
+}
+
+fn append_operator_audit_text(
+    mut markdown: String,
+    report: &CohortReportView,
+    idle_ops: &[crate::cli_m5::ops::IdleOp],
+) -> String {
+    markdown.push_str("\n\n");
+    markdown.push_str(&audit::render_ops_text(
+        &report.not_counted_auto_ops,
+        idle_ops,
+    ));
+    markdown
 }
 
 #[cfg(test)]

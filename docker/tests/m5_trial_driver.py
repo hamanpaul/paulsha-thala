@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-06／07 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+產品命令經 thala-ctl 操作；INJ-06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交一張專用 claim（issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
@@ -13,7 +13,7 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-06／07 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。INJ-06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
@@ -290,7 +290,7 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
-        if scenario in ("INJ-06", "INJ-07"):
+        if scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
             record["spec"]["goal"] = claim
         record["budget"]["id"] = f"budget-{claim}"
         record["budget"]["owner"] = {"claim": claim}
@@ -327,7 +327,7 @@ def _wait_precondition(ctl: str, scenario: Scenario, claim: str) -> bool:
         time.sleep(POLL_INTERVAL_S)
 
 
-# INJ-06/07 use only the ci-test harness. Product state is always read-only here.
+# Implemented injections use only the ci-test harness. Product state is always read-only here.
 INJECTION_SUPPORT = CLAIM_TEMPLATE.with_name('injection.py')
 CONVERGENCE_TIMEOUT_S = 120.0
 
@@ -340,7 +340,11 @@ def _fixture_module(name, path):
     return module
 
 
-def _probe_source():
+def _probe_source(scenario="INJ-07"):
+    if scenario in ("INJ-08", "INJ-10"):
+        support = _fixture_module("m5_injection_support", INJECTION_SUPPORT)
+        return support.BUILD_PROBE if scenario == "INJ-08" else support.FENCE_PROBE
+
     import inspect
     # Import the existing read-only X3 probe; do not run a separate M4 fixture.
     directory = str(Path(__file__).resolve().parent)
@@ -401,15 +405,21 @@ def _injection_job(scenario, claim, status, data):
         if scenario == 'INJ-06' and job.get('persona') == 'builder' \
                 and (job.get('agent_harness'), job.get('agent_model')) == ('claude', 'claude-haiku-5-5'):
             return job
-        if scenario == 'INJ-07' and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate') \
+        if scenario in ('INJ-07', 'INJ-08', 'INJ-10') and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate') \
                 and any(lease.get('pool') == 'candidate_test' and lease.get('released_seq') is None
                         and (lease.get('job_id'), lease.get('attempt')) == (job['job_id'], job['attempt'])
                         for lease in data.get('leases', [])):
+            if scenario in ('INJ-08', 'INJ-10') and (
+                    f'M5 {scenario} ready {job["job_id"]}@{job["attempt"]}'
+                    not in data.get('logs', {}).get(f'{job["job_id"]}@{job["attempt"]}', '').splitlines()):
+                continue
+            if scenario == 'INJ-08' and not DIGEST.fullmatch(job.get('expected_build_id') or ''):
+                continue
             return job
     return None
 
 
-def _injection_converged(scenario, claim, job, data):
+def _injection_converged(scenario, claim, job, data, build=None):
     key = (job['job_id'], job['attempt'])
     if not any(row.get('claim_id') == claim and (row.get('job_id'), row.get('attempt')) == key
                for row in data.get('jobs', [])):
@@ -423,6 +433,39 @@ def _injection_converged(scenario, claim, job, data):
                    and json.loads(row.get('mismatch_json') or '[]') == ['agent_model'] for row in results) \
             and not any(row.get('origin_job_id') == key[0] and row.get('origin_attempt') == key[1] \
                         and row.get('accepted') == 1 for row in data.get('evidence', []))
+    if scenario in ('INJ-08', 'INJ-10'):
+        if not isinstance(data.get('ship_candidates'), list) or data['ship_candidates'] \
+                or not isinstance(data.get('git_operations'), list) \
+                or any(row.get('kind') in ('form_ship_candidate', 'merge', 'create_pull_request')
+                       for row in data['git_operations']):
+            return False
+        reports = [json.loads(line[len('M5 ' + scenario + ' '):])
+                   for line in data.get('logs', {}).get(f'{key[0]}@{key[1]}', '').splitlines()
+                   if line.startswith('M5 ' + scenario + ' {')]
+        if len(reports) != 1 or reports[0].get('job') != f'{key[0]}@{key[1]}':
+            return False
+        report = reports[0]
+        if scenario == 'INJ-08':
+            return (build is not None and report.get('core_build') == build['build']
+                    and report.get('candidate_build') == job['expected_build_id']
+                    and report['core_build'] != report['candidate_build']
+                    and all(row.get('acceptance') == 'history_only' and row.get('outcome') == 'completed'
+                            and row.get('terminal_exit') == 0
+                            and json.loads(row.get('mismatch_json') or '[]') == ['build_id'] for row in results)
+                    and not any(row.get('origin_job_id') == key[0] and row.get('origin_attempt') == key[1]
+                                and row.get('accepted') == 1 for row in data.get('evidence', [])))
+        return (report.get('fixture_only') is True and report.get('first_scan_clean') is True
+                and report.get('mutation_rc') == 0 and report.get('resume_rc') == 3
+                and report.get('stopped') == 'non_terminal_claims'
+                and report.get('second_scan_claims') == ['intake-0']
+                and report.get('deletion_started') is False and report.get('preserved') is True
+                and report.get('ctl_calls') == [['volume-key', '--help'], ['exec', '--help']] * 2
+                and all(row.get('acceptance') == 'applied' and row.get('outcome') == 'completed'
+                        and row.get('terminal_exit') == 0 and not json.loads(row.get('mismatch_json') or '[]')
+                        for row in results)
+                and any(row.get('origin_job_id') == key[0] and row.get('origin_attempt') == key[1]
+                        and row.get('accepted') == 1 and row.get('verdict') == 'pass'
+                        for row in data.get('evidence', [])))
     leases = [row for row in data.get('leases', []) if
               (row.get('job_id'), row.get('attempt')) == key and row.get('pool') == 'candidate_test']
     reports = []
@@ -442,6 +485,23 @@ def _injection_converged(scenario, claim, job, data):
                     for row in data.get('evidence', [])))
 
 
+def _release_command(ctl, *args):
+    rc, heading, _ = _ctl(ctl, 'exec', 'release', *args)
+    if rc or heading != OK_HEADING:
+        raise _Failure('release ' + args[0] + ' 失敗')
+
+
+def _wait_build(container, value, expected, operation='build-state'):
+    deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+    while True:
+        state = _container(container, operation, value)
+        if state.get('healthy') is True and state.get('build') == expected:
+            return
+        if time.monotonic() >= deadline:
+            raise _Failure('Core build／release 尚未收斂')
+        time.sleep(POLL_INTERVAL_S)
+
+
 def _run_fake_injection(args, ctl):
     if not args.fake:
         print(f'FAILED {args.scenario} 注入只允許 --fake', file=sys.stderr)
@@ -453,8 +513,10 @@ def _run_fake_injection(args, ctl):
         raise _Failure('注入的 drain 前置要求沒有其他 active claim')
     _ensure_freeze(ctl, bundle, True)
     lane = _open_lane(ctl, bundle, args.scenario, args.run_id)
-    value = dict(claim=claim, scenario=args.scenario, plan=_injection_plan(claim), probe=_probe_source())
+    value = dict(claim=claim, scenario=args.scenario, plan=_injection_plan(claim),
+                 probe=_probe_source(args.scenario))
     installed, met, injected, converged, failure = False, False, 0, None, None
+    build, paused, promoted, cancelled = None, False, False, False
     try:
         _container(container, 'install', value)
         installed = True
@@ -468,30 +530,98 @@ def _run_fake_injection(args, ctl):
             if time.monotonic() >= deadline:
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
-        met = True
         value['job'] = f"{job['job_id']}@{job['attempt']}"
-        injected = int(time.time())
+        if args.scenario == 'INJ-08':
+            import inspect
+            directory = str(Path(__file__).resolve().parent)
+            sys.path.insert(0, directory)
+            try:
+                from wp14b_cases import pause_core
+                value['pause_source'] = inspect.getsource(pause_core)
+            finally:
+                sys.path.remove(directory)
+            build = _container(container, 'build-info', value)
+            if build.get('path') != f'/claim/m5-inj/INJ-08/{claim}/thala-core' \
+                    or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', build.get('source_tree', '')) \
+                    or not re.fullmatch(r'[0-9a-f]{16}', build.get('release', '')) \
+                    or any(not DIGEST.fullmatch(build.get(k, '')) for k in ('build', 'sha256', 'previous_build')) \
+                    or build['build'] in (job['expected_build_id'], build['previous_build']):
+                raise _Failure('換 build 的注入素材不符')
+            if job['expected_build_id'] == build['previous_build']:
+                raise _Failure('precondition 未滿足，未注入')
+            met = True
+            _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
+            injected = int(time.time())
+            paused = True
+            pause_state = _container(container, 'pause', value)
+            if not isinstance(pause_state.get('pid'), int) or pause_state['pid'] <= 1:
+                raise _Failure('Core pause 讀回失敗')
+            # Release owns the stop/start and all safety gates. SIGSTOP only
+            # bounds the observation window; resume before requesting promote.
+            _container(container, 'resume', value)
+            paused = False
+            promoted = True  # even a failed reply can have committed a request
+            _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+            _wait_build(container, value, build['build'])
+            value['build'] = build['build']
+            value['replacement'] = build['path']
+        met = True
+        injected = injected or int(time.time())
         _container(container, 'release', value)
         deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
         while True:
             data = _container(container, 'readback', value)
-            if _injection_converged(args.scenario, claim, job, data):
+            if _injection_converged(args.scenario, claim, job, data, build):
                 converged = int(time.time())
                 break
             if time.monotonic() >= deadline:
                 raise _Failure('本注入 claim 的 job 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
+        if args.scenario in ('INJ-08', 'INJ-10'):
+            # Close while the tested Core is still running. Otherwise a retry
+            # can be launched during rollback and race the final exit-gate.
+            rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
+            if rc or heading != OK_HEADING:
+                raise _Failure('注入 claim 結案失敗')
+            cancelled = True
+            deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+            while True:
+                status = _status(ctl)
+                view = _claim_view(status, claim)
+                if view and view.get('closed') is True and not view.get('running_jobs') \
+                        and status.get('active_jobs') == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise _Failure('注入 claim 尚未完成結案／job 收取')
+                time.sleep(POLL_INTERVAL_S)
+            if not _injection_converged(args.scenario, claim, job,
+                                         _container(container, 'readback', value), build):
+                raise _Failure('結案後本注入 claim 的證據不符或出現 ship')
     except (_Failure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         failure = str(error)
     finally:
+        if paused:
+            try:
+                _container(container, 'resume', value)
+            except (_Failure, OSError, subprocess.SubprocessError) as error:
+                failure = str(error)
+        if promoted:
+            try:
+                current = _container(container, 'build-state', value)
+                if current.get('build') != build['previous_build'] or current.get('healthy') is not True:
+                    _wait_build(container, value, build['build'])
+                    _release_command(ctl, 'rollback')
+                _wait_build(container, value, build['previous_build'], operation='restore-build')
+            except (_Failure, OSError, subprocess.SubprocessError) as error:
+                failure = str(error)
         if installed:
             try:
                 _container(container, 'restore', value)
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure = str(error)
-    # Both scenarios always run exit-gate and write evidence, including failures.
+    # Implemented scenarios always run exit-gate and write evidence, including failures.
     # A partial fixture success is distinct from WP17-24's full audit convergence.
-    if converged is not None and not failure:
+    if converged is not None and not failure and not cancelled:
         rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
         if rc or heading != OK_HEADING:
             failure = '注入 claim 結案失敗'
@@ -509,7 +639,7 @@ def _run_fake_injection(args, ctl):
 
 
 def _run_fault(args, ctl: str) -> int:
-    if args.scenario in ("INJ-06", "INJ-07"):
+    if args.scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
         return _run_fake_injection(args, ctl)
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
     if scenario.precondition is None or (scenario.inject is None and not args.fake):
@@ -577,7 +707,7 @@ def container_fixture(release, test, case):
     import shutil
     import tempfile
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
-    scenario = {'F-INJ-06': 'INJ-06', 'F-INJ-07': 'INJ-07'}[case]
+    scenario = {('F-' + key): key for key in ('INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')}[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
@@ -631,7 +761,7 @@ def container_fixture(release, test, case):
         result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
                                  '--fake', '--scenario', scenario, '--out', str(run.evidence),
                                  '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
-                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=360)
+                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=600 if scenario == 'INJ-08' else 360)
         print(result.stdout + result.stderr, end='', flush=True)
         path = run.evidence / 'faults/fixture.jsonl'
         if path.is_file():

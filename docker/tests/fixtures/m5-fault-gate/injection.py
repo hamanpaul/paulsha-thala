@@ -6,12 +6,18 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import re
+import signal
+import subprocess
+import shutil
+import time
 import sys
 
 ROOT = Path('/claim/m5-inj')
 CONFIG = Path('/etc/thala/daemon.json')
 DB = '/state/state.db'
 RUNTIME = Path('/claim/runtime')
+STATE = Path('/state')
 
 SHIM = r'''#!/usr/bin/python3
 import json, os, re, subprocess, sys
@@ -43,7 +49,7 @@ elif stage[1] == 'builder':
                   wait_timeout_ms=180000)
  else:
   scenario.update(write_file='m5_inj_candidate.py', write_content=value['probe'],
-                  git_actions=[['add', 'm5_inj_candidate.py'], ['commit', '-m', 'M5 INJ-07 candidate']])
+                  git_actions=[['add', 'm5_inj_candidate.py'], ['commit', '-m', 'M5 injection candidate']])
 else:
  scenario['payload'] = {'findings': []}
 path = Path(os.environ['HOME']) / 'm5-inj-scenario.json'
@@ -144,7 +150,7 @@ def restore(value):
 
 def release(value):
     directory = ROOT / value['scenario'] / value['claim']
-    (directory / 'release').write_text(value['job'])
+    (directory / 'release').write_text(json.dumps(value))
     return {}
 
 
@@ -166,7 +172,12 @@ def readback(value):
             logs[f'{key[0]}@{key[1]}'] = '\n'.join(
                 (directory / name).read_text(errors='replace')[-16384:]
                 for name in ('stdout.log', 'stderr.log') if (directory / name).is_file())
-    return dict(jobs=jobs, results=results, leases=leases, evidence=evidence, logs=logs)
+        extra = {}
+        if value['scenario'] in ('INJ-08', 'INJ-10'):
+            for table in ('ship_candidates', 'git_operations'):
+                extra[table] = [dict(r) for r in db.execute('SELECT * FROM ' + table + ' WHERE claim_id=?',
+                                                           (value['claim'],))]
+    return dict(jobs=jobs, results=results, leases=leases, evidence=evidence, logs=logs, **extra)
 
 
 def prepare(value):
@@ -203,6 +214,150 @@ def prepare(value):
     return {}
 
 
+# The new build is compiled only in ci-test. All state here is observation;
+# install/promote/rollback go through the existing product CLI on the host.
+def build_info(value):
+    binary = '/usr/local/libexec/m5-inj-core'
+    manifest = json.loads(subprocess.check_output([binary, '--release-manifest']))
+    info = json.loads(subprocess.check_output([binary, '--build-info']))
+    runtime = json.loads((STATE / 'core-runtime.json').read_text())
+    source = ROOT / value['scenario'] / value['claim'] / 'thala-core'
+    shutil.copyfile(binary, source)
+    source.chmod(0o555)
+    return dict(path=str(source), source_tree=info['source_tree'], release=manifest['release'],
+                sha256=manifest['binary_sha256'], build=manifest['source_tree'], previous_build=runtime['build'])
+
+
+def pause(value):
+    exec(value['pause_source'], globals())  # exact F-CT7 implementation, sent by the driver
+    pid = pause_core(str(CONFIG))
+    try:
+        (ROOT / value['scenario'] / value['claim'] / 'paused-pid').write_text(str(pid))
+    except BaseException:
+        os.kill(pid, signal.SIGCONT)
+        raise
+    return dict(pid=pid)
+
+
+def resume(value):
+    path = ROOT / value['scenario'] / value['claim'] / 'paused-pid'
+    pid = int(path.read_text())
+    current = json.loads((STATE / 'core-runtime.json').read_text())
+    assert current['pid'] == pid, 'Core identity changed while paused'
+    os.kill(pid, signal.SIGCONT)
+    path.unlink()
+    return {}
+
+
+def build_state(value):
+    runtime = json.loads((STATE / 'core-runtime.json').read_text())
+    with sqlite3.connect('file:' + DB + '?mode=ro', uri=True) as db:
+        row = db.execute('SELECT state FROM release_promotions ORDER BY requested_seq DESC LIMIT 1').fetchone()
+        closed = db.execute("SELECT count(*) FROM dispatch_gates WHERE closed_seq IS NULL AND reason='release_switch'").fetchone()[0]
+    return dict(build=runtime['build'], healthy=bool(row and row[0] == 'healthy' and not closed))
+
+
+BUILD_PROBE = r'''import hashlib, json, os, shutil, subprocess, time
+from pathlib import Path
+RELEASE = @RELEASE@
 if __name__ == '__main__':
-    operation = {'install': install, 'release': release, 'restore': restore, 'readback': readback, 'prepare': prepare}[sys.argv[1]]
+ import m5_inj_candidate
+ job = os.environ['THALA_JOB']
+ tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip()
+ candidate_build = hashlib.sha256(json.dumps(['git-tree', tree], separators=(',', ':')).encode()).hexdigest()
+ print('M5 INJ-08 ready ' + job, flush=True)
+ deadline = time.monotonic() + 180
+ while not Path(RELEASE).is_file():
+  assert time.monotonic() < deadline, 'build injection timed out'
+  time.sleep(.05)
+ value = json.loads(Path(RELEASE).read_text())
+ assert value['job'] == job
+ # Execute the newly promoted Core in place of this attempt's candidate
+ # artifact. It is only a --build-info probe, never a second Core daemon. The
+ # trusted wrapper must observe the changed executed artifact and refuse to
+ # attribute its successful exit to the original candidate tree (#1302).
+ artifact = Path(__file__).resolve()
+ shutil.copyfile(value['replacement'], artifact)
+ artifact.chmod(0o755)
+ observed = json.loads(subprocess.check_output([str(artifact), '--build-info'], timeout=10))
+ actual = hashlib.sha256(json.dumps(['git-tree', observed['source_tree']], separators=(',', ':')).encode()).hexdigest()
+ assert actual == value['build'] and actual != candidate_build
+ print('M5 INJ-08 ' + json.dumps(dict(job=job, candidate_build=candidate_build,
+                                    core_build=actual)), flush=True)
+'''
+
+FENCE_PROBE = r'''import json, os, resource, signal, subprocess, tempfile, time
+from pathlib import Path
+RELEASE = @RELEASE@
+if __name__ == '__main__':
+ resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+ import m5_inj_candidate
+ job = os.environ['THALA_JOB']
+ home = Path(os.environ['HOME']).resolve(strict=True)
+ root = Path(tempfile.mkdtemp(prefix='m5-fixture-legacy-', dir=home))
+ legacy, state = root / 'legacy', root / 'installer'
+ state.mkdir()
+ log = root / 'ctl.jsonl'
+ ctl = root / 'ctl'
+ # Only the two read-only prerequisite probes are supported. Any attempt to
+ # install, delete, submit or contact a host service fails and remains in log.
+ import shlex
+ quoted_log = shlex.quote(str(log))
+ ctl.write_text("#!/bin/sh\nset -eu\n"
+                + 'if [ "$#" = 2 ] && [ "$1" = volume-key ] && [ "$2" = --help ]; then\n'
+                + " printf '%s\\n' '[\"volume-key\",\"--help\"]' >> " + quoted_log + "\n"
+                + " echo volume_set=fixture\n"
+                + 'elif [ "$#" = 2 ] && [ "$1" = exec ] && [ "$2" = --help ]; then\n'
+                + " printf '%s\\n' '[\"exec\",\"--help\"]' >> " + quoted_log + "\n"
+                + " echo 'admin claims; submit --smoke --claim-id'\n"
+                + "else\n printf '%s\\n' '\"unexpected command\"' >> " + quoted_log + "\n exit 90\nfi\n")
+ ctl.chmod(0o700)
+ env = dict(PATH='/usr/bin:/bin', HOME=str(home), THALA_CTL=str(ctl), THALA_INSTALLER_STATE=str(state))
+ fake = '/usr/local/libexec/thala-fake-legacy'
+ installer = '/opt/thala/bin/thala-installer'
+ def run(args, environment=env):
+  result = subprocess.run(args, env=environment, cwd=root, capture_output=True, text=True, timeout=30)
+  print(result.stdout + result.stderr, end='', flush=True)
+  return result.returncode
+ assert run([fake, '--root', str(legacy), 'init']) == 0
+ assert json.loads((legacy / 'fixture.json').read_text()) == 'thala-fake-legacy-v1'
+ # F-C9-2: freeze precisely after first scan, before establishing the fence.
+ initial_rc = run([installer, 'run', '--legacy', 'fixture', '--legacy-root', str(legacy)],
+                  dict(env, THALA_INSTALLER_KILL_SEQ='5'))
+ assert initial_rc == -signal.SIGABRT, initial_rc
+ initial = json.loads((state / 'journal.json').read_text())
+ assert initial['step'] == 'establish_fence' and initial['journal_seq'] == 5, initial
+ assert initial['first_scan']['non_terminal_claims'] == [] and not (legacy / 'fence').exists()
+ assert all(initial['first_scan'][k] == 0 for k in ('active_attempts', 'pending_effects'))
+ assert initial['first_scan']['live_writers'] == []
+ assert initial['target']['root'] == str(legacy)
+ print('M5 INJ-10 ready ' + job, flush=True)
+ deadline = time.monotonic() + 180
+ while not Path(RELEASE).is_file():
+  assert time.monotonic() < deadline, 'fence injection timed out'
+  time.sleep(.05)
+ assert json.loads(Path(RELEASE).read_text())['job'] == job
+ mutation_rc = run([fake, '--root', str(legacy), 'mutate', '--surface', 'intake'])
+ before = (legacy / 'state/authority.json').read_bytes()
+ resume_rc = run([installer, 'resume', '--recover', '--legacy-root', str(legacy)])
+ final = json.loads((state / 'journal.json').read_text())
+ assert final['target']['root'] == str(legacy)
+ assert final['fence']['state'] == 'established' and final['fence']['legacy_stopped']
+ calls = [json.loads(line) for line in log.read_text().splitlines()]
+ expected = [['volume-key', '--help'], ['exec', '--help']] * 2
+ report = dict(job=job, fixture_only=legacy.is_relative_to(home), first_scan_clean=True,
+               mutation_rc=mutation_rc, resume_rc=resume_rc, stopped=final['stopped'],
+               second_scan_claims=(final.get('post_shutdown_scan') or {}).get('non_terminal_claims'),
+               deletion_started=final['deletion_started'], ctl_calls=calls,
+               preserved=(legacy / 'state/authority.json').read_bytes() == before
+                 and (legacy / 'workspace/keep').read_bytes() == b'legacy workspace')
+ print('M5 INJ-10 ' + json.dumps(report), flush=True)
+ assert (mutation_rc, resume_rc, final['stopped'], final['deletion_started']) == (0, 3, 'non_terminal_claims', False)
+ assert report['second_scan_claims'] == ['intake-0'] and report['preserved'] and calls == expected
+'''
+
+
+if __name__ == '__main__':
+    operation = {'install': install, 'release': release, 'restore': restore, 'readback': readback, 'prepare': prepare, 'build-info': build_info, 'pause': pause, 'resume': resume,
+                 'build-state': build_state, 'restore-build': build_state}[sys.argv[1]]
     print(json.dumps(operation(json.load(sys.stdin))))

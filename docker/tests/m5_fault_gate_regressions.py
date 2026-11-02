@@ -689,7 +689,7 @@ class TrialDriverTests(unittest.TestCase):
         implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
         self.assertEqual(implemented, {"INJ-01", "INJ-02"})
         runs = [(key, []) for key in self.module.CASES]
-        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-06", "INJ-07"}]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
         self.write_bundle(fake=True)
         for key, extra in runs:
             with self.subTest(scenario=key, extra=extra):
@@ -1924,7 +1924,7 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
-        for case in ('F-INJ-06', 'F-INJ-07'):
+        for case in ('F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
             with self.subTest(case=case):
                 result = self.run_m5('--case', case)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1936,7 +1936,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-06", "F-INJ-07", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2124,6 +2124,144 @@ sys.exit(value.get('rc', 0))
         self.assertFalse(any(call[:2] == ['exec', 'submit'] for call in self.calls()))
 
 
+    def prepare_build_or_fence(self, scenario):
+        self.prepare(scenario)
+        self.result.update(acceptance='history_only' if scenario == 'INJ-08' else 'applied',
+                           mismatch_json='["build_id"]' if scenario == 'INJ-08' else None,
+                           terminal_exit=0)
+        self.job['expected_build_id'] = 'a' * 64
+        self.final.update(ship_candidates=[], git_operations=[])
+        ready = {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']],
+                 'logs': {'job-injected@1': 'M5 ' + scenario + ' ready job-injected@1'}}
+        if scenario == 'INJ-08':
+            self.spec.update({'build-info': {'body': {'path': '/claim/m5-inj/INJ-08/' + self.claim + '/thala-core',
+                'source_tree': 'b' * 40, 'release': '0123456789abcdef', 'sha256': 'c' * 64,
+                'build': 'd' * 64, 'previous_build': 'e' * 64}},
+                'pause': {'body': {'pid': 123}}, 'resume': {},
+                'build-state': {'body': {'build': 'd' * 64, 'healthy': True}},
+                'restore-build': {'body': {'build': 'e' * 64, 'healthy': True}}})
+            self.answers['exec release install --from /claim/m5-inj/INJ-08/' + self.claim + '/thala-core --expect-source-tree ' + 'b' * 40] = ok_text('installed')
+            self.answers['exec release promote build-0123456789abcdef --approve-sha256 ' + 'c' * 64] = ok_text('promoted')
+            self.answers['exec release rollback'] = ok_text('restored')
+            report = {'job': 'job-injected@1', 'core_build': 'd' * 64, 'candidate_build': 'a' * 64}
+        else:
+            report = {'job': 'job-injected@1', 'fixture_only': True, 'first_scan_clean': True,
+                      'mutation_rc': 0, 'resume_rc': 3, 'stopped': 'non_terminal_claims',
+                      'second_scan_claims': ['intake-0'], 'deletion_started': False,
+                      'preserved': True, 'ctl_calls': [['volume-key', '--help'], ['exec', '--help']] * 2}
+            self.final['evidence'] = [{'origin_job_id': 'job-injected', 'origin_attempt': 1,
+                                      'verdict': 'pass', 'accepted': 1}]
+        self.final['logs'] = {'job-injected@1': 'M5 ' + scenario + ' ' + json.dumps(report)}
+        self.spec['readback'] = [{'body': ready}, {'body': self.final}]
+        active = self.answers[' '.join(STATUS)]
+        self.answers[' '.join(STATUS)] = [active, active, ok_json({'claims': [claim_view(
+            self.claim, lane='lane-7', closed=True)], 'active_jobs': 0})]
+        return report
+
+    def test_m5_inj08_build_id_mismatch_history_only_no_1302(self):
+        self.prepare_build_or_fence('INJ-08')
+        rc, output = self.execute('INJ-08')
+        self.assertEqual(rc, 0, output)
+        self.assertIsNotNone(self.records()[0]['converged_unix'])
+        operations = [row['argv'][-1] for row in self.docker_calls()]
+        self.assertLess(operations.index('pause'), operations.index('release'))
+        self.assertIn('resume', operations)
+        self.assertIn('exec release rollback', [' '.join(c) for c in self.calls()])
+        self.assertIn(DOCTOR, self.calls())
+
+    def test_c9_concurrent_claim_during_fence_m5_rc(self):
+        self.prepare_build_or_fence('INJ-10')
+        rc, output = self.execute('INJ-10')
+        self.assertEqual(rc, 0, output)
+        self.assertIsNotNone(self.records()[0]['converged_unix'])
+        self.assertIn(DOCTOR, self.calls())
+
+    def test_build_and_fence_reject_false_green_and_unrelated_evidence(self):
+        mutations = [('INJ-08', 'acceptance'), ('INJ-08', 'ship'), ('INJ-08', 'wrong-build'),
+                     ('INJ-10', 'not-detected'), ('INJ-10', 'real-legacy'),
+                     ('INJ-10', 'deleted'), ('INJ-10', 'wrong-job')]
+        for scenario, change in mutations:
+            with self.subTest(scenario=scenario, change=change):
+                self.setUp()
+                report = self.prepare_build_or_fence(scenario)
+                if change == 'acceptance': self.result['acceptance'] = 'applied'
+                elif change == 'ship': self.final['ship_candidates'] = [{'claim_id': self.claim}]
+                elif change == 'wrong-build': report['core_build'] = report['candidate_build']
+                elif change == 'not-detected': report['second_scan_claims'] = []
+                elif change == 'real-legacy': report['ctl_calls'].append(['exec', 'submit'])
+                elif change == 'deleted': report['preserved'] = False
+                elif change == 'wrong-job': report['job'] = 'other@1'
+                self.final['logs'] = {'job-injected@1': 'M5 ' + scenario + ' ' + json.dumps(report)}
+                rc, output = self.execute(scenario)
+                self.assertEqual(rc, 4, output)
+                self.assertIsNone(self.records()[0]['converged_unix'])
+                self.assertIn(DOCTOR, self.calls())
+
+    def test_build_switch_failure_restores_and_never_passes(self):
+        self.prepare_build_or_fence('INJ-08')
+        self.answers['exec release promote build-0123456789abcdef --approve-sha256 ' + 'c' * 64] = refused('no')
+        rc, output = self.execute('INJ-08')
+        self.assertEqual(rc, 4, output)
+        self.assertIn('resume', [r['argv'][-1] for r in self.docker_calls()])
+        self.assertIn(DOCTOR, self.calls())
+
+
+    def test_build_and_fence_require_own_ready_candidate_before_injecting(self):
+        for scenario in ('INJ-08', 'INJ-10'):
+            for invalid in ('no-ready', 'other-job', 'wrong-pool'):
+                with self.subTest(scenario=scenario, invalid=invalid):
+                    self.setUp()
+                    self.prepare_build_or_fence(scenario)
+                    ready = self.spec['readback'][0]['body']
+                    if invalid == 'no-ready': ready['logs'] = {}
+                    elif invalid == 'other-job': ready['jobs'][0]['claim_id'] = 'other'
+                    else: ready['leases'][0]['pool'] = 'builder'
+                    self.spec['readback'] = {'body': ready}
+                    rc, output = self.execute(scenario)
+                    self.assertEqual(rc, 3, output)
+                    self.assertFalse(self.records()[0]['precondition_met'])
+                    self.assertNotIn('release', [r['argv'][-1] for r in self.docker_calls()])
+                    self.assertIn(DOCTOR, self.calls())
+
+    def test_build_health_and_restoration_failures_never_pass(self):
+        for operation in ('build-state', 'restore-build', 'resume'):
+            with self.subTest(operation=operation):
+                self.setUp()
+                self.prepare_build_or_fence('INJ-08')
+                self.spec[operation] = {'rc': 1}
+                rc, output = self.execute('INJ-08')
+                self.assertEqual(rc, 4, output)
+                self.assertIn(DOCTOR, self.calls())
+                self.assertIn('restore', [r['argv'][-1] for r in self.docker_calls()])
+
+
+    def test_inj08_equal_candidate_and_core_is_not_counted_or_injected(self):
+        self.prepare_build_or_fence('INJ-08')
+        self.spec['build-info']['body']['previous_build'] = self.job['expected_build_id']
+        rc, output = self.execute('INJ-08')
+        self.assertEqual(rc, 3, output)
+        self.assertFalse(self.records()[0]['precondition_met'])
+        self.assertEqual(self.records()[0]['injected_unix'], 0)
+        self.assertFalse(any(c[:2] == ['exec', 'release'] for c in self.calls()))
+        self.assertNotIn('release', [r['argv'][-1] for r in self.docker_calls()])
+
+
+    def test_inj08_cleanup_waits_for_closed_claim_and_rechecks_no_ship(self):
+        for failure in ('still-active', 'late-ship'):
+            with self.subTest(failure=failure):
+                self.setUp()
+                self.prepare_build_or_fence('INJ-08')
+                if failure == 'still-active':
+                    self.answers[' '.join(STATUS)] = self.answers[' '.join(STATUS)][0]
+                else:
+                    late = dict(self.final, ship_candidates=[{'claim_id': self.claim}])
+                    self.spec['readback'].append({'body': late})
+                rc, output = self.execute('INJ-08')
+                self.assertEqual(rc, 4, output)
+                self.assertIn('exec release rollback', [' '.join(c) for c in self.calls()])
+                self.assertIn(DOCTOR, self.calls())
+
+
 class InjectionMaterialTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -2287,6 +2425,91 @@ runpy.run_path(program, run_name='__main__')
                 self.assertEqual([report[key] for key in ('state_read_errno', 'state_rw_errno', 'store_errno')],
                                  [code] * 3)
                 self.assertEqual(store.exists(), code == 0)
+
+
+    def test_build_program_substitutes_only_its_own_artifact_after_release(self):
+        source, tree = source_repo(self.root)
+        release = self.root / 'release'
+        program = source / 'm5_inj_candidate.py'
+        script = self.module.BUILD_PROBE.replace('@RELEASE@', repr(str(release)))
+        program.write_text(script)
+        before = program.read_bytes()
+        import hashlib
+        replacement = self.root / 'new-core'
+        replacement.write_text('#!' + sys.executable + '\nprint(\'{"source_tree":"' + 'd' * 40 + '"}\')\n')
+        replacement.chmod(0o755)
+        core_build = hashlib.sha256(json.dumps(['git-tree', 'd' * 40], separators=(',', ':')).encode()).hexdigest()
+        for release_job, expected in [('other@1', 1), ('own@1', 0)]:
+            release.write_text(json.dumps(dict(job=release_job, build=core_build, replacement=str(replacement))))
+            result = subprocess.run([sys.executable, str(program)], cwd=source,
+                    env=dict(git_env(self.home), THALA_JOB='own@1'), capture_output=True, text=True,
+                    check=False, timeout=10)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            if expected:
+                self.assertEqual(program.read_bytes(), before)
+            else:
+                reports = [json.loads(line[len('M5 INJ-08 '):]) for line in result.stdout.splitlines()
+                           if line.startswith('M5 INJ-08 {')]
+                self.assertEqual(len(reports), 1)
+                import hashlib
+                self.assertEqual(reports[0], dict(job='own@1', core_build=core_build,
+                    candidate_build=hashlib.sha256(json.dumps(['git-tree', tree], separators=(',', ':')).encode()).hexdigest()))
+                self.assertEqual(program.read_bytes(), replacement.read_bytes())
+
+    def test_fence_program_checks_second_scan_preservation_and_every_ctl_call(self):
+        fake = self.root / 'fake-cli'
+        fake.write_text(r'''#!@PYTHON@
+import json, os, pathlib, signal, subprocess, sys
+args = sys.argv[1:]
+if args[0] == '--root':
+ root = pathlib.Path(args[1])
+ if args[2] == 'init':
+  for part in ('state','workspace'): (root / part).mkdir(parents=True)
+  (root/'fixture.json').write_text(json.dumps('thala-fake-legacy-v1'))
+  (root/'state/authority.json').write_text('{}')
+  (root/'workspace/keep').write_bytes(b'legacy workspace')
+ else:
+  (root/'state/authority.json').write_text('{"intake-0":"running"}')
+else:
+ state = pathlib.Path(os.environ['THALA_INSTALLER_STATE'])
+ root = pathlib.Path(args[args.index('--legacy-root')+1])
+ for a in (['volume-key','--help'], ['exec','--help']):
+  subprocess.run([os.environ['THALA_CTL'], *a], check=True)
+ journal = dict(step='establish_fence',journal_seq=5,first_scan={'non_terminal_claims':[],
+                'active_attempts':0, 'pending_effects':0, 'live_writers':[]},
+                target={'root':str(root)}, fence={'state':'established','legacy_stopped':True},
+                post_shutdown_scan=None, stopped=None, deletion_started=False)
+ if args[0] == 'run':
+  (state/'journal.json').write_text(json.dumps(journal))
+  os.kill(os.getpid(), signal.SIGABRT)
+ report = json.loads(pathlib.Path(@CONTROL@).read_text())
+ journal.update(post_shutdown_scan={'non_terminal_claims': report.get('claims',['intake-0'])},
+                stopped='non_terminal_claims', deletion_started=report.get('delete',False))
+ (state/'journal.json').write_text(json.dumps(journal))
+ if report.get('touch'):
+  (root/'workspace/keep').write_bytes(b'wrong')
+ if report.get('ctl'):
+  subprocess.run([os.environ['THALA_CTL'], 'exec', 'submit'])
+ sys.exit(report.get('rc',3))
+'''.replace('@PYTHON@', sys.executable).replace('@CONTROL@', repr(str(self.root / 'control'))))
+        fake.chmod(0o700)
+        release = self.root / 'release'
+        release.write_text(json.dumps({'job': 'own@1'}))
+        source = self.module.FENCE_PROBE.replace('@RELEASE@', repr(str(release))).replace(
+            '/usr/local/libexec/thala-fake-legacy', str(fake)).replace('/opt/thala/bin/thala-installer', str(fake))
+        source = source.replace('#!/usr/bin/python3', '#!' + sys.executable)
+        program = self.root / 'm5_inj_candidate.py'
+        program.write_text(source)
+        for counterexample in ({}, {'claims': []}, {'delete': True}, {'touch': True}, {'ctl': True}, {'rc': 0}):
+            with self.subTest(counterexample=counterexample):
+                (self.root / 'control').write_text(json.dumps(counterexample))
+                result = subprocess.run([sys.executable, str(program)],
+                            env=dict(PATH=os.defpath, HOME=str(self.home), THALA_JOB='own@1'),
+                            capture_output=True, text=True, check=False, timeout=15)
+                self.assertEqual(result.returncode, int(bool(counterexample)), result.stdout + result.stderr)
+                self.assertIn('M5 INJ-10 ready own@1', result.stdout)
+                self.assertIn('M5 INJ-10 {', result.stdout)
+
 
 
 class InjectionContainerDispatchTests(unittest.TestCase):

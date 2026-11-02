@@ -259,6 +259,10 @@ ARG THALA_TEST_SUPPORT
 LABEL thala.flavor="ci-test"
 LABEL thala.harness-absent=""
 RUN test "$THALA_FAKE_HARNESSES" = 1 && test "$THALA_TEST_SUPPORT" = 1
+# WP17 fixtures only: scoped C9 entry and a genuinely compiled second Core.
+RUN --mount=from=test-builder,source=/workspace,target=/tmp/m5-injection-build,rw \
+    --mount=from=test-builder,source=/usr/local/cargo/registry,target=/tmp/m5-injection-registry \
+    bash /tmp/m5-injection-build/docker/tests/fixtures/m5-fault-gate/build-ci-injections.sh
 COPY --from=builder /workspace/target/release/thala-init /opt/thala/bin/thala-init
 COPY --from=test-builder /workspace/target/test-support/release/thala-daemon /opt/thala/bin/thala-daemon
 COPY --from=test-builder /workspace/target/test-support/release/thala-core /opt/thala/bin/thala-core

@@ -2009,6 +2009,7 @@ pub enum SuspensionCauseKind {
     ExternalExhaustion, // 帳號層級耗盡但試跑自身未達上限（自動；含 copilot 單點故障超過門檻，§10.2）
     ProviderThrottle,   // 限流冷卻累計觸發（自動，§9.7）
     Manual,             // 主 agent 手動；需 owner 簽註，缺則阻擋定稿
+    IsolationIncident,  // 隔離事故暫停區間（stop-the-line，不扣時）；（實作期修訂，WP8 整合 I-0）
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2919,11 +2920,11 @@ CREATE TRIGGER approval_waits_immutable BEFORE UPDATE ON approval_waits
   BEGIN SELECT RAISE(ABORT, 'M5: 等待紀錄不可改寫'); END;
 CREATE TRIGGER approval_waits_no_delete BEFORE DELETE ON approval_waits
   BEGIN SELECT RAISE(ABORT, 'M5: 等待紀錄 append-only'); END;
--- r2（finding 8、19）：cause 區分試跑自身用量、外部耗盡、限流、手動；只有 envelope_trial_usage 可進 adjusted 扣除
+-- r2（finding 8、19）：cause 區分試跑自身用量、外部耗盡、限流、手動、隔離事故（實作期修訂，WP8 整合 I-0）；只有 envelope_trial_usage 可進 adjusted 扣除
 CREATE TABLE suspension_spans (
   span_id TEXT PRIMARY KEY,
   freeze_digest TEXT NOT NULL REFERENCES measurement_freezes(freeze_digest),
-  cause TEXT NOT NULL CHECK (cause IN ('envelope_trial_usage','external_exhaustion','provider_throttle','manual')),
+  cause TEXT NOT NULL CHECK (cause IN ('envelope_trial_usage','external_exhaustion','provider_throttle','manual','isolation_incident')),
   started_unix INTEGER NOT NULL,
   ended_unix INTEGER,
   start_reason TEXT NOT NULL,

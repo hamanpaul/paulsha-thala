@@ -914,6 +914,7 @@ fn cause_label(cause: SuspensionCauseKind) -> &'static str {
         SuspensionCauseKind::ExternalExhaustion => "external_exhaustion",
         SuspensionCauseKind::ProviderThrottle => "provider_throttle",
         SuspensionCauseKind::Manual => "manual",
+        SuspensionCauseKind::IsolationIncident => "isolation_incident",
     }
 }
 

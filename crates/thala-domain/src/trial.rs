@@ -102,6 +102,7 @@ pub enum SuspensionCauseKind {
     ExternalExhaustion, // 帳號層級耗盡但試跑自身未達上限（自動）
     ProviderThrottle,   // 限流冷卻累計觸發（自動）
     Manual,             // 主 agent 手動；需 owner 簽註，缺則阻擋定稿
+    IsolationIncident,  // 隔離事故暫停區間（stop-the-line，不扣時）；實作期修訂，WP8 整合 I-0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1003,6 +1004,31 @@ mod tests {
             .is_err(),
             "deny_unknown_fields 仍生效"
         );
+    }
+
+    #[test]
+    fn m5_i0_isolation_incident_serde_roundtrip() {
+        let parsed: SuspensionCauseKind = serde_json::from_str("\"isolation_incident\"").unwrap();
+        assert_eq!(parsed, SuspensionCauseKind::IsolationIncident);
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            "\"isolation_incident\""
+        );
+    }
+
+    #[test]
+    fn m5_i0_suspension_legacy_tags_and_unknown_rejected() {
+        for tag in [
+            "envelope_trial_usage",
+            "external_exhaustion",
+            "provider_throttle",
+            "manual",
+        ] {
+            let text = format!("\"{tag}\"");
+            let parsed: SuspensionCauseKind = serde_json::from_str(&text).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
+        }
+        assert!(serde_json::from_str::<SuspensionCauseKind>("\"unknown\"").is_err());
     }
 
     fn container_run(

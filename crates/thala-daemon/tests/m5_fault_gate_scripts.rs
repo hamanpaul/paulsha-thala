@@ -130,6 +130,9 @@ fn run_m5(extra_args: &[&str]) -> (i32, String, String) {
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", dir.path())
+        // Python's retained injection fixture directory follows TMPDIR. Keep
+        // it inside this test's TempDir so it is removed even on failure.
+        .env("TMPDIR", dir.path())
         .output()
         .expect("run m5.sh");
 
@@ -158,10 +161,36 @@ fn m5_sh_usage_and_unknown_case_exit_2() {
 
 #[test]
 fn m5_sh_unimplemented_case_never_passes() {
-    let (code, stdout, _stderr) =
-        run_m5(&["ci-release-image", "ci-test-image", "--case", "F-INJ-01"]);
-    assert_eq!(code, 4, "code={code} stdout={stdout}");
-    assert!(!stdout.contains("PASS"), "code={code} stdout={stdout}");
+    let m5 = fs::read_to_string(repo_root().join("docker/tests/m5.sh"))
+        .expect("read m5.sh dispatch table");
+    let unimplemented = m5.lines().find_map(|line| {
+        let line = line.trim();
+        let case_id = line.strip_prefix('[')?.split_once("]='")?.0;
+        (line.ends_with("']='__UNIMPLEMENTED__'")).then(|| case_id.to_owned())
+    });
+
+    if let Some(case_id) = unimplemented {
+        let (code, stdout, stderr) =
+            run_m5(&["ci-release-image", "ci-test-image", "--case", &case_id]);
+        assert_eq!(
+            code, 4,
+            "case={case_id} code={code} stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("FAILED {case_id} not_implemented")),
+            "case={case_id} stdout={stdout}"
+        );
+        assert!(!stdout.contains("PASS"), "case={case_id} stdout={stdout}");
+    } else {
+        let (code, stdout, stderr) =
+            run_m5(&["ci-release-image", "ci-test-image", "--case", "F-XXX"]);
+        assert_ne!(
+            code, 0,
+            "unknown case unexpectedly succeeded: stdout={stdout}"
+        );
+        assert!(!stdout.contains("PASS"), "code={code} stdout={stdout}");
+        assert!(stderr.contains("unknown case F-XXX"), "stderr={stderr}");
+    }
 }
 
 const FAKE_DOCKER_ADVANCE_TARGET: &str = r#"#!/usr/bin/env bash

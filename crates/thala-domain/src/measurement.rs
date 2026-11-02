@@ -2478,7 +2478,7 @@ pub(crate) mod tests {
         let item = CohortItemView {
             item: cohort_item_key("owner/repo", "1").unwrap(),
             claims: vec![ClaimId::from("root")],
-            child_claims: vec![ClaimId::from("root~a"), ClaimId::from("root~b")],
+            child_claims: vec![ClaimId::from("root+a"), ClaimId::from("root+b")],
             outcome: CohortOutcomeKind::Merged,
             first_claim_outcome: CohortOutcomeKind::Merged,
             reopen_count: 0,

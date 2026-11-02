@@ -178,8 +178,8 @@ fn freeze(conn: &Connection, digest: &str) {
 }
 
 fn claim(conn: &Connection, id: &str, branch: &str, parent: Option<&str>, closed: bool) {
-    let root = parent.map_or(id.to_owned(), |_| id.split('~').next().unwrap().to_owned());
-    let name = parent.map(|_| id.rsplit('~').next().unwrap().to_owned());
+    let root = parent.map_or(id.to_owned(), |_| id.split('+').next().unwrap().to_owned());
+    let name = parent.map(|_| id.rsplit('+').next().unwrap().to_owned());
     conn.execute(
         "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id,
             spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq)
@@ -1076,20 +1076,20 @@ fn s9_child_spawn_refused_when_parent_closed_or_other_target() {
     claim(&conn, "Q", "m5-trial", None, true);
     claim(&conn, "R", "main", None, false);
     // 父已結案 → 拒。
-    let message = rejects(&conn, "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) VALUES ('Q~a','Q','Q','a','org/repo','m5-trial','spec-1',1,'wf-1',1,1)");
+    let message = rejects(&conn, "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) VALUES ('Q+a','Q','Q','a','org/repo','m5-trial','spec-1',1,'wf-1',1,1)");
     assert!(message.contains("parent 必須未結案"), "{message}");
     // target 不同、root 不一致 → 拒。
-    rejects(&conn, "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) VALUES ('P~b','P','P','b','org/repo','main','spec-1',1,'wf-1',1,1)");
-    rejects(&conn, "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) VALUES ('P~c','R','P','c','org/repo','m5-trial','spec-1',1,'wf-1',1,1)");
+    rejects(&conn, "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) VALUES ('P+b','P','P','b','org/repo','main','spec-1',1,'wf-1',1,1)");
+    rejects(&conn, "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, child_name, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) VALUES ('P+c','R','P','c','org/repo','m5-trial','spec-1',1,'wf-1',1,1)");
     // 同 target、root 一致 → 接受；整個 spawn 交易回滾不留半套。
     conn.execute_batch("BEGIN;").unwrap();
-    claim(&conn, "P~ok", "m5-trial", Some("P"), false);
+    claim(&conn, "P+ok", "m5-trial", Some("P"), false);
     conn.execute_batch("ROLLBACK;").unwrap();
     assert_eq!(
-        count(&conn, "SELECT count(*) FROM claims WHERE claim_id = 'P~ok'"),
+        count(&conn, "SELECT count(*) FROM claims WHERE claim_id = 'P+ok'"),
         0
     );
-    claim(&conn, "P~ok", "m5-trial", Some("P"), false);
+    claim(&conn, "P+ok", "m5-trial", Some("P"), false);
 }
 
 #[test]
@@ -1098,57 +1098,57 @@ fn m5_chd2_child_claim_clock_requires_spawn_row() {
     claim(&conn, "P", "m5-trial", None, false);
     conn.execute_batch("INSERT INTO budgets(budget_id, scope, claim_id, limit_units) VALUES ('bP','claim','P',100);").unwrap();
     // 無 spawn 列即寫 claim_clock → 拒。
-    claim(&conn, "P~x", "m5-trial", Some("P"), false);
-    rejects(&conn, "INSERT INTO claim_clock VALUES ('P~x', 31)");
+    claim(&conn, "P+x", "m5-trial", Some("P"), false);
+    rejects(&conn, "INSERT INTO claim_clock VALUES ('P+x', 31)");
     decision(&conn, "d1", "P", "child_claim_authorized");
-    hold(&conn, "e1", "P~x", 30, "bP", "hold", None).unwrap();
+    hold(&conn, "e1", "P+x", 30, "bP", "hold", None).unwrap();
     // 金額與父 hold 不符、decision 種類或歸屬不對、child id 與命名不符、r4 預留形式 → 拒。
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~x", "P", "x", "d1", D64, 40, "hold:P~x"],
+        params!["P+x", "P", "x", "d1", D64, 40, "hold:P+x"],
     );
     decision(&conn, "d3", "P", "blocked_resolved");
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~x", "P", "x", "d3", D64, 30, "hold:P~x"],
+        params!["P+x", "P", "x", "d3", D64, 30, "hold:P+x"],
     );
     claim(&conn, "Q", "m5-trial", None, false);
     decision(&conn, "d4", "Q", "child_claim_authorized");
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~x", "P", "x", "d4", D64, 30, "hold:P~x"],
+        params!["P+x", "P", "x", "d4", D64, 30, "hold:P+x"],
     );
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~y", "P", "x", "d1", D64, 30, "hold:P~y"],
+        params!["P+y", "P", "x", "d1", D64, 30, "hold:P+y"],
     );
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~x", "P", "x", "d1", D64, 30, "child:P~x"],
+        params!["P+x", "P", "x", "d1", D64, 30, "child:P+x"],
     );
     // 正確綁定 → 接受，之後 claim_clock 可寫；重複 spawn 與孫 claim 被拒。
-    conn.execute(SPAWN, params!["P~x", "P", "x", "d1", D64, 30, "hold:P~x"])
+    conn.execute(SPAWN, params!["P+x", "P", "x", "d1", D64, 30, "hold:P+x"])
         .unwrap();
-    conn.execute_batch("INSERT INTO claim_clock VALUES ('P~x', 31)")
+    conn.execute_batch("INSERT INTO claim_clock VALUES ('P+x', 31)")
         .unwrap();
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~x", "P", "x", "d1", D64, 30, "hold:P~x"],
+        params!["P+x", "P", "x", "d1", D64, 30, "hold:P+x"],
     );
-    claim(&conn, "P~x~g", "m5-trial", Some("P~x"), false);
-    decision(&conn, "d5", "P~x", "child_claim_authorized");
-    conn.execute_batch("INSERT INTO budgets(budget_id, scope, claim_id, limit_units) VALUES ('bX','claim','P~x',30);").unwrap();
-    hold(&conn, "e5", "P~x~g", 10, "bX", "hold", None).unwrap();
+    claim(&conn, "P+x+g", "m5-trial", Some("P+x"), false);
+    decision(&conn, "d5", "P+x", "child_claim_authorized");
+    conn.execute_batch("INSERT INTO budgets(budget_id, scope, claim_id, limit_units) VALUES ('bX','claim','P+x',30);").unwrap();
+    hold(&conn, "e5", "P+x+g", 10, "bX", "hold", None).unwrap();
     rejects_p(
         &conn,
         SPAWN,
-        params!["P~x~g", "P~x", "g", "d5", D64, 10, "hold:P~x~g"],
+        params!["P+x+g", "P+x", "g", "d5", D64, 10, "hold:P+x+g"],
     );
     rejects(&conn, "UPDATE child_claim_spawns SET budget_units = 1");
     rejects(&conn, "DELETE FROM child_claim_spawns");
@@ -1158,48 +1158,48 @@ fn m5_chd2_child_claim_clock_requires_spawn_row() {
 fn m5_bud7_budget_holds_sql_guards() {
     let conn = common::seeded();
     claim(&conn, "P", "m5-trial", None, false);
-    claim(&conn, "P~r", "m5-trial", Some("P"), false);
-    claim(&conn, "P~x", "m5-trial", Some("P"), false);
+    claim(&conn, "P+r", "m5-trial", Some("P"), false);
+    claim(&conn, "P+x", "m5-trial", Some("P"), false);
     conn.execute_batch(
         "INSERT INTO budgets(budget_id, scope, claim_id, limit_units) VALUES ('bP','claim','P',100);
-         INSERT INTO budgets(budget_id, scope, claim_id, limit_units) VALUES ('bC','claim','P~r',40);",
+         INSERT INTO budgets(budget_id, scope, claim_id, limit_units) VALUES ('bC','claim','P+r',40);",
     )
     .unwrap();
-    hold(&conn, "e1", "P~r", 40, "bP", "hold", None).unwrap();
+    hold(&conn, "e1", "P+r", 40, "bP", "hold", None).unwrap();
     // hold 的前置規則。
     assert!(
-        hold(&conn, "h1", "P~x", 10, "bC", "hold", None).is_err(),
+        hold(&conn, "h1", "P+x", 10, "bC", "hold", None).is_err(),
         "hold 記在非父 budget"
     );
     assert!(
-        hold(&conn, "h1", "P~x", 0, "bP", "hold", None).is_err(),
+        hold(&conn, "h1", "P+x", 0, "bP", "hold", None).is_err(),
         "金額 0"
     );
-    assert!(conn.execute("INSERT INTO budget_holds(entry_id,budget_id,reservation_id,child_claim_id,kind,amount,seq) VALUES ('h1','bP','hold:P~other','P~x','hold',10,21)", []).is_err(), "id 與 child 不符");
+    assert!(conn.execute("INSERT INTO budget_holds(entry_id,budget_id,reservation_id,child_claim_id,kind,amount,seq) VALUES ('h1','bP','hold:P+other','P+x','hold',10,21)", []).is_err(), "id 與 child 不符");
     assert!(
-        hold(&conn, "h1", "P~r", 10, "bP", "hold", None).is_err(),
+        hold(&conn, "h1", "P+r", 10, "bP", "hold", None).is_err(),
         "同 child 第二筆 hold"
     );
     assert!(
-        hold(&conn, "h1", "P~x", 0, "bP", "hold_release", None).is_err(),
+        hold(&conn, "h1", "P+x", 0, "bP", "hold_release", None).is_err(),
         "無 hold 即 release"
     );
     assert!(
-        hold(&conn, "h1", "P~r", 40, "bP", "hold_release", None).is_err(),
+        hold(&conn, "h1", "P+r", 40, "bP", "hold_release", None).is_err(),
         "release 先於 settle"
     );
     assert!(
-        hold(&conn, "h1", "P~r", 0, "bP", "hold_settle", None).is_err(),
+        hold(&conn, "h1", "P+r", 0, "bP", "hold_settle", None).is_err(),
         "settle 缺 key"
     );
     assert!(
-        hold(&conn, "h1", "P~r", 0, "bP", "hold_settle", Some("x")).is_err(),
+        hold(&conn, "h1", "P+r", 0, "bP", "hold_settle", Some("x")).is_err(),
         "settle key 格式不符"
     );
-    let key = "hold-settle:P~r";
+    let key = "hold-settle:P+r";
     // 子 claim 未結案 → settle 拒。
-    assert!(hold(&conn, "h2", "P~r", 10, "bP", "hold_settle", Some(key)).is_err());
-    conn.execute_batch("UPDATE claims SET closure_kind='reject', closure_json='{\"reason\":\"parent_closed:P\",\"decided_by\":\"dc1\"}', closure_seq=55 WHERE claim_id='P~r'").unwrap();
+    assert!(hold(&conn, "h2", "P+r", 10, "bP", "hold_settle", Some(key)).is_err());
+    conn.execute_batch("UPDATE claims SET closure_kind='reject', closure_json='{\"reason\":\"parent_closed:P\",\"decided_by\":\"dc1\"}', closure_seq=55 WHERE claim_id='P+r'").unwrap();
     // 子 budget 帳：job A settled 10；job B reserve 20 尚未 release。
     conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let led = |id: &str,
@@ -1233,7 +1233,7 @@ fn m5_bud7_budget_holds_sql_guards() {
     led("b3", "rB", "bind", 0, Some("jB"), None, 50);
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     assert!(
-        hold(&conn, "h2", "P~r", 10, "bP", "hold_settle", Some(key)).is_err(),
+        hold(&conn, "h2", "P+r", 10, "bP", "hold_settle", Some(key)).is_err(),
         "仍有 job 未 terminal"
     );
     conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -1249,21 +1249,21 @@ fn m5_bud7_budget_holds_sql_guards() {
     led("b5", "rB", "release", 0, None, None, 61);
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     assert!(
-        hold(&conn, "h2", "P~r", 10, "bP", "hold_settle", Some(key)).is_err(),
+        hold(&conn, "h2", "P+r", 10, "bP", "hold_settle", Some(key)).is_err(),
         "金額須＝子樹 settle 合計 30"
     );
     assert!(
-        hold(&conn, "h2", "P~r", 41, "bP", "hold_settle", Some(key)).is_err(),
+        hold(&conn, "h2", "P+r", 41, "bP", "hold_settle", Some(key)).is_err(),
         "settle 大於 hold"
     );
-    hold(&conn, "h2", "P~r", 30, "bP", "hold_settle", Some(key)).unwrap();
+    hold(&conn, "h2", "P+r", 30, "bP", "hold_settle", Some(key)).unwrap();
     assert!(
-        hold(&conn, "h3", "P~r", 9, "bP", "hold_release", None).is_err(),
+        hold(&conn, "h3", "P+r", 9, "bP", "hold_release", None).is_err(),
         "release 金額須＝held−settled"
     );
-    hold(&conn, "h3", "P~r", 10, "bP", "hold_release", None).unwrap();
+    hold(&conn, "h3", "P+r", 10, "bP", "hold_release", None).unwrap();
     assert!(
-        hold(&conn, "h4", "P~r", 30, "bP", "hold_settle", Some(key)).is_err(),
+        hold(&conn, "h4", "P+r", 30, "bP", "hold_settle", Some(key)).is_err(),
         "第二筆 settle"
     );
     // 結算後子 budget 封存；一般 claim 不受影響。

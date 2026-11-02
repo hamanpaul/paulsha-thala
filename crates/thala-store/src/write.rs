@@ -2870,7 +2870,7 @@ pub(crate) fn insert_candidate_with_touched_paths_tx(
 }
 
 /// r7c（m5-owner-64，§11.2 第 9 點 (a)）：integrator job 的 `child_inputs` 每值一條 `child_output` 邊。
-/// 只驗靜態事實——candidate 存在、屬於有 spawn 列的 `<parent>~<name>`、已採信；不沿用 legacy 的
+/// 只驗靜態事實——candidate 存在、屬於有 spawn 列的 `<parent>+<name>`、已採信；不沿用 legacy 的
 /// 「子 claim 最新已採信者」規則（子 claim 之後有更新的 candidate 時 harvest 仍要成功，F-CHD33）。
 fn child_input_edges_tx(
     tx: &Transaction<'_>,
@@ -2900,7 +2900,7 @@ fn child_input_edges_tx(
             .is_some();
         if !valid {
             return Err(StoreError::InvalidData(format!(
-                "child_inputs {name}={child_candidate} 不是 {parent}~{name}（有 spawn 列）已採信的 candidate"
+                "child_inputs {name}={child_candidate} 不是 {parent}+{name}（有 spawn 列）已採信的 candidate"
             )));
         }
         edges.push((CandidateId::from(child_candidate), "child_output"));

@@ -41,7 +41,7 @@ pub enum ChildAuthorizationSourceKind {
 pub struct ChildClaimIntent {
     pub parent: ClaimId,
     pub root: ClaimId,  // = 父 claim 的 root
-    pub child: ClaimId, // = child_claim_id(parent, name)，即 "<parent>~<name>"
+    pub child: ClaimId, // = child_claim_id(parent, name)，即 "<parent>+<name>"
     pub name: ChildName,
     pub workflow: WorkflowIdentity, // 取自父 workflow.children 的宣告
     pub spec_template_digest: Digest, // = Digest::of(宣告的 spec_template)
@@ -102,14 +102,24 @@ pub fn plan_declares_child_output(plan: &Plan, child_name: &ChildName) -> bool {
     })
 }
 
-/// 確定性子 claim id："<parent>~<name>"；名稱不合字元集或結果過長 → None（ChildNameInvalid）。
+/// 確定性子 claim id："<parent>+<name>"；名稱不合字元集、父 id 含 `+` 或結果過長 → None（ChildNameInvalid）。
 pub fn child_claim_id(parent: &ClaimId, name: &ChildName) -> Option<ClaimId> {
+    let safe_root = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('.')
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if !safe_root(parent.as_ref()) {
+        return None;
+    }
     let name = name.as_ref();
     let charset_ok = (1..=CHILD_NAME_MAX_LEN).contains(&name.len())
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    let id = format!("{parent}~{name}");
+    let id = format!("{parent}+{name}");
     (charset_ok && id.len() <= CLAIM_ID_MAX_LEN).then_some(ClaimId(id))
 }
 
@@ -530,7 +540,7 @@ mod tests {
         GitOperationKind::Resync,
     ];
 
-    const TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+    const TEMPLATE: &str = r#"{"id":"{parent_claim}+{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
 
     fn workflow_identity(json: &str) -> WorkflowIdentity {
         serde_json::from_str::<Workflow>(json).unwrap().identity()
@@ -622,11 +632,16 @@ mod tests {
         let parent = ClaimId::from("claim");
         assert_eq!(
             child_claim_id(&parent, &name("research")),
-            Some(ClaimId::from("claim~research"))
+            Some(ClaimId::from("claim+research"))
         );
         assert_eq!(
             child_claim_id(&parent, &name("a.B_9-")),
-            Some(ClaimId::from("claim~a.B_9-"))
+            Some(ClaimId::from("claim+a.B_9-"))
+        );
+        assert_eq!(
+            child_claim_id(&ClaimId::from("claim+invalid"), &name("research")),
+            None,
+            "根 claim ID 不得包含子 claim 分隔符"
         );
         for bad in ["", "bad/name", "a b", "é", "a~b"] {
             assert_eq!(child_claim_id(&parent, &name(bad)), None, "{bad:?}");
@@ -647,7 +662,7 @@ mod tests {
         let intent = child_spawn_evaluation(&facts, &name("research")).unwrap();
         assert_eq!(intent.parent, facts.claim.id);
         assert_eq!(intent.root, facts.claim.root);
-        assert_eq!(intent.child, ClaimId::from("claim~research"));
+        assert_eq!(intent.child, ClaimId::from("claim+research"));
         assert_eq!(intent.workflow, research_identity());
         assert_eq!(intent.spec_template_digest, Digest::of(TEMPLATE));
         assert_eq!(intent.source, ChildAuthorizationSourceKind::ParentAllowance);
@@ -717,7 +732,7 @@ mod tests {
             id: DecisionId::from("approve-det"),
             claim: Some(deterministic.claim.id.clone()),
             kind: DecisionKind::ChildClaimAuthorized {
-                child: ClaimId::from("claim~other"),
+                child: ClaimId::from("claim+other"),
                 name: name("other"),
             },
             seq: Seq(21),
@@ -930,13 +945,13 @@ mod tests {
         let reason = BlockedReason::ChildClaim {
             name: name("research"),
             reason: ChildClaimRefusalReason::ChildNotDone {
-                child: ClaimId::from("claim~research"),
+                child: ClaimId::from("claim+research"),
             },
         };
         let json = serde_json::to_value(&reason).unwrap();
         assert_eq!(
             json["child_claim"]["reason"]["child_not_done"]["child"],
-            "claim~research"
+            "claim+research"
         );
         assert_eq!(
             serde_json::from_value::<BlockedReason>(json).unwrap(),

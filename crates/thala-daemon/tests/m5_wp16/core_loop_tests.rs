@@ -35,7 +35,7 @@ fn seed_parent_on(connection: &Connection, configure: impl FnOnce(&mut ClaimFact
     .unwrap();
     write::insert_workflow(connection, &research).unwrap();
     let mut template = serde_json::to_value(&parent.spec).unwrap();
-    template["id"] = "{parent_claim}~{child_name}".into();
+    template["id"] = "{parent_claim}+{child_name}".into();
     parent.workflow = research.clone();
     parent.workflow.children.push(ChildClaimDeclaration {
         name: ChildName::from("research"),
@@ -123,7 +123,7 @@ fn m5_chd9_rejected_child_blocks_parent_no_respawn() {
         kind: DoctorKind::ChildClaimRefused,
         claim: Some(ClaimId::from("parent")),
         job: None,
-        detail: "research: {\"child_not_done\":{\"child\":\"parent~research\"}}".into(),
+        detail: "research: {\"child_not_done\":{\"child\":\"parent+research\"}}".into(),
     }];
     let changes = total_changes(&connection);
     assert_eq!(doctor_entries(&connection, 3_001).unwrap(), expected);
@@ -150,7 +150,7 @@ fn m5_wp16_stale_hold_reports_child_hold_pending() {
             &connection,
             &LedgerEntry {
                 id: LedgerEntryId::from(format!("child-ledger-{index}")),
-                budget: BudgetId::from("parent~research:budget"),
+                budget: BudgetId::from("parent+research:budget"),
                 reservation: ReservationId::from("child-reservation"),
                 kind,
                 amount: Units(20),
@@ -175,7 +175,7 @@ fn m5_wp16_stale_hold_reports_child_hold_pending() {
         kind: DoctorKind::ChildHoldPending,
         claim: Some(child),
         job: None,
-        detail: "hold:parent~research: {\"subtree_reservation_open\":{\"reservation\":\"child-reservation\"}}".into(),
+        detail: "hold:parent+research: {\"subtree_reservation_open\":{\"reservation\":\"child-reservation\"}}".into(),
     }]);
     assert_eq!(total_changes(&connection), changes, "doctor 不得結算 hold");
 }
@@ -196,7 +196,7 @@ fn m5_wp16_child_refusal_reports_evaluation_reason_once() {
 
 #[test]
 fn m5_wp16_child_approval_recognizes_both_ids_and_requires_own_parent() {
-    for approved in ["research", "parent~research"] {
+    for approved in ["research", "parent+research"] {
         let connection = parent_with(|facts| {
             facts.authorization.child_claim_allowance = None;
             facts.decisions.push(Decision {
@@ -340,7 +340,7 @@ mod dispatch_tests {
         .unwrap();
         write::insert_workflow(connection, &research).unwrap();
         let mut template = serde_json::to_value(&parent.spec).unwrap();
-        template["id"] = "{parent_claim}~{child_name}".into();
+        template["id"] = "{parent_claim}+{child_name}".into();
         let mut workflow: Workflow = serde_json::from_str(include_str!(
             "../../../thala-domain/tests/fixtures/workflow/classify_children.json"
         ))
@@ -444,7 +444,7 @@ mod dispatch_tests {
         // (c) 分派若仍是空掛點，或 id 不含父名稱，便不會有這兩組獨立列。
         let dir = tempfile::tempdir().unwrap();
         let connection = open_path(&dir.path().join("state.sqlite3")).unwrap();
-        for (parent, child) in [("P1", "P1~research"), ("P2", "P2~research")] {
+        for (parent, child) in [("P1", "P1+research"), ("P2", "P2+research")] {
             seed_parent(&connection, parent, true);
             let (facts, step) = derive(&connection, parent);
             let intent = intent(&step);
@@ -483,7 +483,7 @@ mod dispatch_tests {
             worker.join().unwrap().unwrap();
         }
         let connection = open_path(&path).unwrap();
-        assert_one_spawn(&connection, "P1", "P1~research");
+        assert_one_spawn(&connection, "P1", "P1+research");
     }
 
     #[test]
@@ -534,7 +534,7 @@ mod dispatch_tests {
         let (facts, step) = derive(&connection, "P1");
         assert_eq!(intent(&step).parent_authorization_version, 2);
         super::super::m5_child_claim_dispatch(&connection, &facts, intent(&step)).unwrap();
-        assert_one_spawn(&connection, "P1", "P1~research");
+        assert_one_spawn(&connection, "P1", "P1+research");
     }
 
     #[test]
@@ -544,7 +544,7 @@ mod dispatch_tests {
         let (facts, step) = derive(&connection, "P1");
         // 模擬同名子 claim 已由其他寫入者建立，store 必須回 SpawnConflict。
         let mut child = facts.claim.clone();
-        child.id = ClaimId::from("P1~research");
+        child.id = ClaimId::from("P1+research");
         child.parent = Some(facts.claim.id.clone());
         child.workflow = facts.workflow.children[0].workflow.clone();
         write::insert_claim(&connection, &child).unwrap();
@@ -801,7 +801,7 @@ mod dispatch_tests {
                     1_001,
                 )
                 .unwrap();
-                assert_one_spawn(&connection, "P1", "P1~research");
+                assert_one_spawn(&connection, "P1", "P1+research");
                 assert_eq!(
                     facts::load_child_spawns(&connection, &before.claim.id).unwrap()[0].source,
                     ChildAuthorizationSourceKind::MainAgentDecision
@@ -976,13 +976,13 @@ mod dispatch_tests {
         fn assert_spawn_rows(connection: &Connection, expected: u64) {
             for sql in [
                 "SELECT count(*) FROM claims WHERE parent_claim_id = 'P1'",
-                "SELECT count(*) FROM specs WHERE spec_id = 'P1~research'",
-                "SELECT count(*) FROM authorization WHERE claim_id = 'P1~research'",
-                "SELECT count(*) FROM budgets WHERE claim_id = 'P1~research'",
-                "SELECT count(*) FROM budget_holds WHERE reservation_id = 'hold:P1~research'",
-                "SELECT count(*) FROM claim_lanes WHERE claim_id = 'P1~research'",
+                "SELECT count(*) FROM specs WHERE spec_id = 'P1+research'",
+                "SELECT count(*) FROM authorization WHERE claim_id = 'P1+research'",
+                "SELECT count(*) FROM budgets WHERE claim_id = 'P1+research'",
+                "SELECT count(*) FROM budget_holds WHERE reservation_id = 'hold:P1+research'",
+                "SELECT count(*) FROM claim_lanes WHERE claim_id = 'P1+research'",
                 "SELECT count(*) FROM child_claim_spawns WHERE parent_claim_id = 'P1'",
-                "SELECT count(*) FROM claim_clock WHERE claim_id = 'P1~research'",
+                "SELECT count(*) FROM claim_clock WHERE claim_id = 'P1+research'",
                 "SELECT count(*) FROM decisions WHERE claim_id = 'P1' AND kind = 'child_claim_authorized'",
                 "SELECT count(*) FROM decision_clock dc JOIN decisions d USING(decision_id)
                    WHERE d.claim_id = 'P1' AND d.kind = 'child_claim_authorized'",
@@ -1000,13 +1000,13 @@ mod dispatch_tests {
             assert_eq!(
                 step.actions(),
                 &[NextAction::Waiting(WaitingCondition::ChildClaims(vec![
-                    ClaimId::from("P1~research",)
+                    ClaimId::from("P1+research",)
                 ]))]
             );
         }
 
         fn assert_replays(connection: &Connection, parent: &ClaimFacts, intent: &ChildClaimIntent) {
-            assert_one_spawn(connection, "P1", "P1~research");
+            assert_one_spawn(connection, "P1", "P1+research");
             assert_spawn_rows(connection, 1);
             let before = database_rows(connection);
             let record = facts::load_child_spawns(connection, &intent.parent)
@@ -1046,7 +1046,7 @@ mod dispatch_tests {
                 ("claim_lanes", ""),
                 ("child_claim_spawns", ""),
                 ("claim_clock", ""),
-                ("notifications", "WHEN NEW.claim_id = 'P1~research'"),
+                ("notifications", "WHEN NEW.claim_id = 'P1+research'"),
                 ("notifications", "WHEN NEW.claim_id = 'P1'"),
             ] {
                 let point = format!("{table} {condition}");
@@ -1353,7 +1353,7 @@ mod hold_checkpoint_tests {
     use thala_domain::job::JobRef;
     use thala_store::connection::open_path;
 
-    const CHILD: &str = "parent~research";
+    const CHILD: &str = "parent+research";
 
     fn checkpoint(connection: &Connection, now: u64) -> std::io::Result<()> {
         super::super::m5_hold_checkpoint(connection, now)
@@ -1513,8 +1513,8 @@ mod hold_checkpoint_tests {
         let error = connection
             .execute(
                 "INSERT INTO budget_holds(entry_id, budget_id, reservation_id, child_claim_id, kind, amount, settlement_key, seq)
-                 VALUES ('late', 'parent-budget', 'hold:parent~research', 'parent~research', 'hold_settle', 10,
-                         'hold-settle:parent~research', 9000)",
+                 VALUES ('late', 'parent-budget', 'hold:parent+research', 'parent+research', 'hold_settle', 10,
+                         'hold-settle:parent+research', 9000)",
                 [],
             )
             .unwrap_err();
@@ -1632,8 +1632,8 @@ mod cascade_tests {
 
     fn children() -> [ClaimId; 2] {
         [
-            ClaimId::from("parent~research"),
-            ClaimId::from("parent~survey"),
+            ClaimId::from("parent+research"),
+            ClaimId::from("parent+survey"),
         ]
     }
 
@@ -1810,7 +1810,7 @@ mod cascade_tests {
         }
         assert_eq!(
             open_children(&connection),
-            ["parent~research", "parent~survey"]
+            ["parent+research", "parent+survey"]
         );
         tick(&connection, &config, &mut fixture);
         let [research, survey] = children();
@@ -1820,8 +1820,8 @@ mod cascade_tests {
         assert_eq!(
             hold_kinds(&connection),
             [
-                ("parent~research".to_owned(), "hold".to_owned()),
-                ("parent~survey".to_owned(), "hold".to_owned())
+                ("parent+research".to_owned(), "hold".to_owned()),
+                ("parent+survey".to_owned(), "hold".to_owned())
             ]
         );
 
@@ -1976,7 +1976,7 @@ mod cascade_tests {
         // exit-gate 由 WP17 交付；此處以 worktrees 表與 doctor 的 orphan_worktrees 代替。
         let live_worktrees: u64 = connection
             .query_row(
-                "SELECT count(*) FROM worktrees WHERE claim_id LIKE 'parent~%' AND deleted_seq IS NULL",
+                "SELECT count(*) FROM worktrees WHERE claim_id LIKE 'parent+%' AND deleted_seq IS NULL",
                 [],
                 |row| row.get(0),
             )

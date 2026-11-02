@@ -12764,8 +12764,8 @@ mod wp5_domain_rule_tests {
         ship_candidate_with_gate_passes(&mut facts, &t0, None);
         facts.merge_queue.position = queued.then_some(0);
         facts.merge_queue.is_head = queued;
-        let child = ClaimId::from("parent~research");
-        let second_child = ClaimId::from("parent~analysis");
+        let child = ClaimId::from("parent+research");
+        let second_child = ClaimId::from("parent+analysis");
         let research = crate::ids::ChildName::from("research");
         let analysis = crate::ids::ChildName::from("analysis");
         let research_output = CandidateId::from("research-output");
@@ -12847,7 +12847,7 @@ mod wp5_domain_rule_tests {
         facts.merge_queue.is_head = false;
         ship_candidate_with_gate_passes(&mut facts, &t1, None);
         wp16_make_child_output_ready(&mut facts);
-        let child = ClaimId::from("parent~research");
+        let child = ClaimId::from("parent+research");
         facts.spawn_record = Some(wp16_spawn_record(
             &ClaimId::from("parent"),
             &child,
@@ -12877,7 +12877,7 @@ mod wp5_domain_rule_tests {
         wp16_make_child_output_ready(&mut facts);
         facts.merge_queue.position = Some(0);
         facts.merge_queue.is_head = true;
-        let child = ClaimId::from("parent~research");
+        let child = ClaimId::from("parent+research");
         facts.spawn_record = Some(wp16_spawn_record(
             &ClaimId::from("parent"),
             &child,
@@ -12973,7 +12973,7 @@ mod wp5_domain_rule_tests {
         let mut facts = resync_facts();
         facts.merge_queue.current_tip = t1.clone();
         ship_candidate_with_gate_passes(&mut facts, &t1, None);
-        let child = ClaimId::from("parent~research");
+        let child = ClaimId::from("parent+research");
         facts.spawn_record = Some(wp16_spawn_record(
             &ClaimId::from("parent"),
             &child,

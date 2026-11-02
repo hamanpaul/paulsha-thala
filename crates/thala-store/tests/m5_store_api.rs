@@ -1919,7 +1919,7 @@ fn m5_rq8_missing_quality_never_counts_as_pass_or_score() {
 
 // ---- 子 claim：F-WF1、F-CHD3、F-CHD6、F-CHD7、F-CHD14～F-CHD17、F-BUD9 ----
 
-const TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+const TEMPLATE: &str = r#"{"id":"{parent_claim}+{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
 
 fn allowance(names: &[&str], per: u64, total: u64, max: u32) -> ChildClaimAllowanceRecord {
     ChildClaimAllowanceRecord {
@@ -2056,7 +2056,7 @@ fn latest_authorization(conn: &Connection, claim: &ClaimId) -> (u32, Authorizati
 fn s9_core_spawned_child_sets_parent_root_name_and_inherits_target() {
     let mut parent = parent("wf1", Some(allowance(&["research"], 40, 100, 3)), true);
     let spawn = parent.spawn("research").unwrap();
-    let child = ClaimId::from("wf1~research");
+    let child = ClaimId::from("wf1+research");
     assert_eq!(spawn.child, child);
     let row: (String, String, String, Option<String>, String, String) = parent
         .conn
@@ -2081,7 +2081,7 @@ fn s9_core_spawned_child_sets_parent_root_name_and_inherits_target() {
     assert_eq!(
         count(
             &parent.conn,
-            "SELECT count(*) FROM child_claim_spawns WHERE child_claim_id = 'wf1~research'"
+            "SELECT count(*) FROM child_claim_spawns WHERE child_claim_id = 'wf1+research'"
         ),
         1
     );
@@ -2103,7 +2103,7 @@ fn m5_wp16_child_facts_reconcile_parent_integrator_plan_each_load() {
         false,
     );
     parent.spawn("research").unwrap();
-    let child = ClaimId::from("parent-output-fact~research");
+    let child = ClaimId::from("parent-output-fact+research");
 
     // Missing parent plan is fail closed for a spawned child.
     assert_eq!(
@@ -2166,14 +2166,14 @@ fn m5_chd3_allowance_covered_child_spawned_by_core_with_core_decision() {
     assert_eq!(
         count(
             conn,
-            "SELECT count(*) FROM authorization WHERE claim_id = 'chd3~research'"
+            "SELECT count(*) FROM authorization WHERE claim_id = 'chd3+research'"
         ),
         1
     );
     assert_eq!(
         count(
             conn,
-            "SELECT count(*) FROM budgets WHERE claim_id = 'chd3~research'"
+            "SELECT count(*) FROM budgets WHERE claim_id = 'chd3+research'"
         ),
         1
     );
@@ -2312,7 +2312,7 @@ fn child_job_spend(conn: &Connection, child: &ClaimId, spent: u64, reserved: u64
 fn m5_chd7_child_hold_settles_after_subtree_final() {
     let mut parent = parent("chd7", Some(allowance(&["research"], 40, 100, 3)), false);
     parent.spawn("research").unwrap();
-    let child = ClaimId::from("chd7~research");
+    let child = ClaimId::from("chd7+research");
     child_job_spend(&parent.conn, &child, 15, 30);
     // 子 claim 未結案 → SubtreeOpen、不寫列
     assert!(matches!(
@@ -2381,7 +2381,7 @@ fn m5_chd14_parent_authorization_change_narrows_open_children() {
     );
     // 下一 tick 依新版本重推並建立
     parent.spawn("research").unwrap();
-    let child = ClaimId::from("chd14~research");
+    let child = ClaimId::from("chd14+research");
     // spawn 後父授權再收緊 → 同交易寫子授權新版本，authorization_within 恆真
     let mut narrower = tightened.clone();
     narrower.version = 3;
@@ -2423,11 +2423,11 @@ fn m5_wp16_child_authorization_widening_is_refused() {
         false,
     );
     parent.spawn("research").unwrap();
-    let child = ClaimId::from("d7~research");
+    let child = ClaimId::from("d7+research");
     let rows = |conn: &Connection| {
         count(
             conn,
-            "SELECT count(*) FROM authorization WHERE claim_id = 'd7~research'",
+            "SELECT count(*) FROM authorization WHERE claim_id = 'd7+research'",
         )
     };
     let (version, current) = latest_authorization(&parent.conn, &child);
@@ -2545,7 +2545,7 @@ fn old_runtime(key: &str) -> RuntimeEnvelope {
 }
 
 fn child_content(parent: &str, name: &str) -> ChildContent {
-    let claim = format!("{parent}~{name}");
+    let claim = format!("{parent}+{name}");
     let mut facts = ClaimFactsBuilder::new(&claim)
         .accepted_candidate(&format!("tree-{claim}"), "T0")
         .build();
@@ -2668,7 +2668,7 @@ struct Family {
 
 impl Family {
     fn child(&self, name: &str) -> ClaimId {
-        ClaimId::from(format!("{}~{name}", self.parent.facts.claim.id))
+        ClaimId::from(format!("{}+{name}", self.parent.facts.claim.id))
     }
 
     fn output(&self, name: &str) -> CandidateId {
@@ -2947,7 +2947,7 @@ fn m5_wp16_parent_done_never_rolls_back_after_merge() {
     let parent = family.parent.facts.claim.id.clone();
     let (research, other) = (family.child("research"), family.child("other"));
     let done = integrate(&family, &["research", "other"]);
-    // (1) merge 後、close 前主 agent `thala cancel P~research`。
+    // (1) merge 後、close 前主 agent `thala cancel P+research`。
     write::cancel_claim(conn, &research, "operator cancelled after merge", 4_500, 60).unwrap();
     let research_before = closure_columns(conn, &research);
     // (2) other 在 merge 後出現新的已採信 candidate → 不再就緒。
@@ -3180,7 +3180,7 @@ fn child_output_edges(outputs: &[&CandidateId]) -> Vec<(String, String)> {
 #[test]
 fn m5_wp16_integrator_edges_one_per_child_input() {
     // F-CHD32：integrator 產出（JobOutput）對每個 child_inputs 值恰寫一條 child_output 邊、沒有 chain_input；
-    // 只讀 candidate_input 會少邊；不驗靜態事實，不屬 <P>~<name>、無 spawn 列或未採信的 candidate 也會成為子產出邊。
+    // 只讀 candidate_input 會少邊；不驗靜態事實，不屬 <P>+<name>、無 spawn 列或未採信的 candidate 也會成為子產出邊。
     let family = family("cc32", &["research", "other"]);
     let conn = family.conn();
     let parent = family.parent.facts.claim.clone();
@@ -3217,7 +3217,7 @@ fn m5_wp16_integrator_edges_one_per_child_input() {
     legacy_output.lineage.origin = CandidateOrigin::JobOutput(legacy_job.r#ref.clone());
     legacy_output.accepted.as_mut().unwrap().by_job = Some(legacy_job.r#ref.clone());
     insert_accepted_candidate(conn, &legacy_output);
-    // 未採信：`<P>~research` 名下尚未採信的 candidate。
+    // 未採信：`<P>+research` 名下尚未採信的 candidate。
     let unaccepted = Candidate::new(
         family.child("research"),
         CandidateIdentity::Git {
@@ -3469,7 +3469,7 @@ fn m5_chd16_parent_reject_cascade_store_unit() {
     );
     parent.spawn("research").unwrap();
     parent.spawn("other").unwrap();
-    let running = ClaimId::from("chd16~research");
+    let running = ClaimId::from("chd16+research");
     parent
         .conn
         .execute(

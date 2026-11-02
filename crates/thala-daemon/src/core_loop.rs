@@ -9299,7 +9299,7 @@ mod cleanup {
             .unwrap();
             let name = ChildName::from("research");
             let mut template = serde_json::to_value(&facts.spec).unwrap();
-            template["id"] = "{parent_claim}~{child_name}".into();
+            template["id"] = "{parent_claim}+{child_name}".into();
             facts.workflow.children.push(ChildClaimDeclaration {
                 name: name.clone(),
                 workflow: child_workflow.identity(),
@@ -9382,7 +9382,7 @@ mod cleanup {
         #[test]
         fn m5_wp16_parent_merge_and_child_same_tick_closes_both() {
             let (mut fixture, connection, facts, form) = parent_with_child();
-            let child = ClaimId::from("wp16-parent~research");
+            let child = ClaimId::from("wp16-parent+research");
             let config = m4_fixture_config(&fixture, &facts);
             std::fs::create_dir_all(&config.paths.skills_root).unwrap();
             std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
@@ -9391,7 +9391,7 @@ mod cleanup {
                 .execute_batch(
                     "CREATE TEMP TRIGGER fail_child_cascade_once
                      BEFORE UPDATE OF closure_kind ON claims
-                     WHEN OLD.claim_id = 'wp16-parent~research' AND NEW.closure_kind IS NOT NULL
+                     WHEN OLD.claim_id = 'wp16-parent+research' AND NEW.closure_kind IS NOT NULL
                      BEGIN SELECT RAISE(ABORT, 'injected child cascade failure'); END;",
                 )
                 .unwrap();
@@ -9460,7 +9460,7 @@ mod cleanup {
 
         #[test]
         fn m5_wp16_child_waiting_parent_has_no_main_agent_question() {
-            let mut child = ClaimFactsBuilder::new("wp16-parent~research")
+            let mut child = ClaimFactsBuilder::new("wp16-parent+research")
                 .accepted_candidate("tree-research", "T0")
                 .build();
             child.claim.parent = Some(ClaimId::from("wp16-parent"));
@@ -9547,7 +9547,7 @@ mod cleanup {
                 child_authorization_digest: Digest::of("child-auth"),
                 parent_authorization_version: 1,
                 budget_units: Units(30),
-                parent_reservation: ReservationId::from("hold:wp16-parent~research"),
+                parent_reservation: ReservationId::from("hold:wp16-parent+research"),
                 intent_digest: Digest::of("spawn-intent"),
                 recorded_unix: 1,
                 recorded_seq: Seq(1),

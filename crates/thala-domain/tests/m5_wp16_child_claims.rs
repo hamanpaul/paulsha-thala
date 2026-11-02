@@ -53,7 +53,7 @@ fn child_facts(name: &str) -> ClaimFacts {
     .unwrap();
     research.validate().unwrap();
     let mut template = serde_json::to_value(&facts.spec).unwrap();
-    template["id"] = "{parent_claim}~{child_name}".into();
+    template["id"] = "{parent_claim}+{child_name}".into();
     template["goal"] = "research {child_name} for {issue}".into();
     let mut workflow: Workflow =
         serde_json::from_str(include_str!("fixtures/workflow/classify_children.json")).unwrap();
@@ -177,7 +177,7 @@ fn created(step: &NextStep) -> &ChildClaimIntent {
     let intent = intents[0];
     assert_eq!(intent.parent, ClaimId::from("parent"));
     assert_eq!(intent.root, ClaimId::from("parent"));
-    assert_eq!(intent.child, ClaimId::from("parent~research"));
+    assert_eq!(intent.child, ClaimId::from("parent+research"));
     assert_eq!(intent.name, ChildName::from("research"));
     assert_eq!(intent.budget_units, Units(30));
     assert!(!step.actions().iter().any(|action| matches!(
@@ -221,7 +221,7 @@ fn m5_chd4_uncovered_child_asks_main_agent_then_core_creates() {
 fn m5_chd4_deterministic_child_id_approval_is_recognized() {
     let mut facts = child_facts("research");
     // 拿掉確定性 id 的授權判定，便會回 Ask 而使這裡紅。
-    approve(&mut facts, "parent~research");
+    approve(&mut facts, "parent+research");
     let step = derive(&facts);
     let intent = created(&step);
     assert_eq!(
@@ -360,7 +360,7 @@ fn existing_child_facts(closure: Option<Closure>) -> ClaimFacts {
         .retain(|id, _| id == &AcceptanceCriterionId::from("AC-1"));
     facts.authorization.allowed_agent_models = vec![builder_model()];
     facts.children.push(ChildClaimFact {
-        id: ClaimId::from("parent~research"),
+        id: ClaimId::from("parent+research"),
         name: ChildName::from("research"),
         terminal_candidate: closure
             .as_ref()
@@ -379,7 +379,7 @@ fn rejected_child() -> Closure {
 
 fn child_spawn() -> ChildClaimSpawnRecord {
     ChildClaimSpawnRecord {
-        child: ClaimId::from("parent~research"),
+        child: ClaimId::from("parent+research"),
         parent: ClaimId::from("parent"),
         name: ChildName::from("research"),
         source: ChildAuthorizationSourceKind::ParentAllowance,
@@ -387,7 +387,7 @@ fn child_spawn() -> ChildClaimSpawnRecord {
         child_authorization_digest: Digest::of("child-authorization"),
         parent_authorization_version: 1,
         budget_units: Units(30),
-        parent_reservation: ReservationId::from("hold:parent~research"),
+        parent_reservation: ReservationId::from("hold:parent+research"),
         intent_digest: Digest::of("research-intent"),
         recorded_unix: 100,
         recorded_seq: Seq(500),
@@ -426,7 +426,7 @@ fn m5_chd9_rejected_child_blocks_parent_no_respawn() {
     let reason = BlockedReason::ChildClaim {
         name: ChildName::from("research"),
         reason: ChildClaimRefusalReason::ChildNotDone {
-            child: ClaimId::from("parent~research"),
+            child: ClaimId::from("parent+research"),
         },
     };
     for m5_authorization in [true, false] {
@@ -476,7 +476,7 @@ fn m5_chd13_m5_parent_with_unspawned_child_blocks() {
                 reason: BlockedReason::ChildClaim {
                     name: ChildName::from("research"),
                     reason: ChildClaimRefusalReason::SpawnRecordMissing {
-                        child: ClaimId::from("parent~research"),
+                        child: ClaimId::from("parent+research"),
                     },
                 },
             }]
@@ -484,9 +484,9 @@ fn m5_chd13_m5_parent_with_unspawned_child_blocks() {
     }
     // 別的子 claim 有 spawn 列不能掩蓋本子 claim 的缺列。
     let mut unrelated = child_spawn();
-    unrelated.child = ClaimId::from("parent~other");
+    unrelated.child = ClaimId::from("parent+other");
     unrelated.name = ChildName::from("other");
-    unrelated.parent_reservation = ReservationId::from("hold:parent~other");
+    unrelated.parent_reservation = ReservationId::from("hold:parent+other");
     facts.child_spawns.push(unrelated);
     assert_eq!(
         derive(&facts).actions(),
@@ -494,7 +494,7 @@ fn m5_chd13_m5_parent_with_unspawned_child_blocks() {
             reason: BlockedReason::ChildClaim {
                 name: ChildName::from("research"),
                 reason: ChildClaimRefusalReason::SpawnRecordMissing {
-                    child: ClaimId::from("parent~research"),
+                    child: ClaimId::from("parent+research"),
                 },
             },
         }]
@@ -505,7 +505,7 @@ fn m5_chd13_m5_parent_with_unspawned_child_blocks() {
         reason: BlockedReason::ChildClaim {
             name: ChildName::from("research"),
             reason: ChildClaimRefusalReason::SpawnRecordMissing {
-                child: ClaimId::from("parent~research"),
+                child: ClaimId::from("parent+research"),
             },
         },
     }));
@@ -520,7 +520,7 @@ fn m5_chd13_legacy_unspawned_child_keeps_wait_and_child_output() {
     assert_eq!(
         derive(&facts).actions(),
         vec![NextAction::Waiting(WaitingCondition::ChildClaims(vec![
-            ClaimId::from("parent~research"),
+            ClaimId::from("parent+research"),
         ]))]
     );
     facts.children[0].closure = Some(rejected_child());
@@ -577,7 +577,7 @@ fn m5_chd13_spawned_child_keeps_wait_and_child_output() {
     assert_eq!(
         derive(&facts).actions(),
         vec![NextAction::Waiting(WaitingCondition::ChildClaims(vec![
-            ClaimId::from("parent~research"),
+            ClaimId::from("parent+research"),
         ]))]
     );
     facts.children[0].closure = Some(done_child());
@@ -610,7 +610,7 @@ fn m5_wp16_undeclared_child_blocks_before_asking() {
 
 // ── r7c（m5-owner-64）CC1：子 claim 結案 (c′) 的純判定、多子輸入 (i) 與 additive 型別 ──
 
-const CHILD: &str = "parent~research";
+const CHILD: &str = "parent+research";
 
 fn candidate_ref_operation(claim: &str, candidate: &CandidateId, id: &str) -> GitOperation {
     GitOperation {
@@ -1071,7 +1071,7 @@ fn m5_wp16_child_output_integrated_follows_resync_and_job_inputs_not_selection()
     // legacy ChildOutput(child) → 該子 claim 的 terminal candidate。
     let legacy_output = CandidateId::from("legacy-output");
     parent.children.push(ChildClaimFact {
-        id: ClaimId::from("parent~legacy"),
+        id: ClaimId::from("parent+legacy"),
         name: ChildName::from("legacy"),
         closure: Some(Closure::Done(DoneRecord {
             ship_candidate: ShipCandidateId::from("legacy-ship"),
@@ -1085,7 +1085,7 @@ fn m5_wp16_child_output_integrated_follows_resync_and_job_inputs_not_selection()
         &mut parent,
         "tree-legacy",
         None,
-        CandidateOrigin::ChildOutput(ClaimId::from("parent~legacy")),
+        CandidateOrigin::ChildOutput(ClaimId::from("parent+legacy")),
         60,
     );
     assert!(child_output_integrated(&parent, &legacy, &legacy_output));
@@ -1197,12 +1197,12 @@ fn m5_wp16_waiting_parent_integration_round_trip() {
 
     let (mut child, _) = ready_child();
     child.child_outputs.insert(
-        ClaimId::from("parent~survey"),
+        ClaimId::from("parent+survey"),
         CandidateId::from("survey-output"),
     );
     let value = serde_json::to_value(&child).unwrap();
     assert_eq!(value["spawn_record"]["child"], CHILD);
-    assert_eq!(value["child_outputs"]["parent~survey"], "survey-output");
+    assert_eq!(value["child_outputs"]["parent+survey"], "survey-output");
     assert_eq!(serde_json::from_value::<ClaimFacts>(value).unwrap(), child);
 
     let trace = derive(&child_facts("research")).trace;
@@ -1252,7 +1252,7 @@ fn two_child_facts() -> ClaimFacts {
         StageInput::ChildOutput(ChildName::from("p2")),
     ];
     for name in ["p1", "p2"] {
-        let child = ClaimId::from(format!("parent~{name}"));
+        let child = ClaimId::from(format!("parent+{name}"));
         facts.children.push(ChildClaimFact {
             id: child.clone(),
             name: ChildName::from(name),
@@ -1273,7 +1273,7 @@ fn m5_wp16_integrator_single_ready_job_for_all_children() {
     // F-CHD31：每個子名稱各推一個帶單一子產出的 integrator job，會被同 stage 不同綁定去重成 NoLegalPath；
     // 部分就緒就派，integrator 會漏掉尚未就緒的子產出。
     let mut facts = two_child_facts();
-    let (p1, p2) = (ClaimId::from("parent~p1"), ClaimId::from("parent~p2"));
+    let (p1, p2) = (ClaimId::from("parent+p1"), ClaimId::from("parent+p2"));
     // 只有 p1 就緒 → 等 p2，不派。
     facts
         .child_outputs

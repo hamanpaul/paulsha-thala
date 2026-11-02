@@ -695,7 +695,7 @@ class TrialDriverTests(unittest.TestCase):
         implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
         self.assertEqual(implemented, {"INJ-01", "INJ-02"})
         runs = [(key, []) for key in self.module.CASES]
-        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-09", "INJ-10"}]
         self.write_bundle(fake=True)
         for key, extra in runs:
             with self.subTest(scenario=key, extra=extra):
@@ -1931,7 +1931,7 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
-        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-04', 'F-INJ-05', 'F-CZ6', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
+        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-04', 'F-INJ-05', 'F-CZ6', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-09', 'F-INJ-10', 'F-C7R2', 'F-C7R3', 'F-C7R7'):
             with self.subTest(case=case):
                 result = self.run_m5('--case', case)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1943,7 +1943,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-C7R2", "F-C7R3", "F-C7R7", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -3472,6 +3472,41 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                 self.assertEqual(bool(self.docker.live()),driver_rc!=0)
 
 
+    def test_target_cases_use_ci_test_own_config_and_propagate_driver_failure(self):
+        for case in ('F-INJ-09','F-C7R2'):
+            for result in (0,4):
+                with self.subTest(case=case,result=result):
+                    self.setUp();self.driver_rc=result
+                    rc,output=self.run_case(case)
+                    self.assertEqual(rc,0 if result==0 else 1,output)
+                    self.assertEqual('PASS '+case in output,result==0)
+                    argv,options=self.driver_calls[0]
+                    self.assertIn('INJ-09',argv)
+                    config=json.loads(next(self.root.glob('thala-m5-injection-*/host/config/daemon.json')).read_text()) if result else None
+                    if config:
+                        self.assertEqual(config['inherited_env']['THALA_GIT_BIN'],'/claim/m5-inj/git')
+                    inputs=[a for a in self.docker.argv() if a[:1]==['run'] and '-c' in a
+                            and a[a.index('-c')+2]=='prepare' and a[a.index('-c')+1]==self.helpers.TARGET_SUPPORT]
+                    self.assertEqual(len(inputs),1)
+                    self.assertEqual(inputs[0][inputs[0].index('--entrypoint')+2],TEST_IMAGE_ID)
+                    self.assertEqual(bool(self.docker.live()),result!=0)
+
+    def test_target_refusal_container_results_control_fixture_pass(self):
+        for case in ('F-C7R3','F-C7R7'):
+            for failure in (False,True):
+                with self.subTest(case=case,failure=failure):
+                    self.setUp()
+                    with patch.object(self.module,'_run_target_refusals',
+                        side_effect=self.module._Failure('missing refusal') if failure else None) as refusal:
+                        rc,output=self.run_case(case)
+                    self.assertEqual(rc,1 if failure else 0,output)
+                    self.assertEqual('PASS '+case in output,not failure)
+                    refusal.assert_called_once()
+                    self.assertEqual(refusal.call_args.args[-1],case)
+                    self.assertEqual(self.driver_calls,[])
+                    self.assertEqual(bool(self.docker.live()),failure)
+
+
 class ProviderCorruptionDriverTests(unittest.TestCase):
     setUp = InjectionDriverTests.setUp
     ok = staticmethod(InjectionDriverTests.ok)
@@ -3762,6 +3797,341 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
         config['api_profiles'][0]['key_file']='unexpected/key'
         with self.assertRaises(self.driver._Failure):
             self.driver._provider_config(config)
+
+
+
+class TargetMovementTests(unittest.TestCase):
+    setUp = TrialDriverTests.setUp
+    ok = staticmethod(TrialDriverTests.ok)
+    write_bundle = TrialDriverTests.write_bundle
+    arrange = TrialDriverTests.arrange
+    calls = TrialDriverTests.calls
+    run_driver = TrialDriverTests.run_driver
+    records = TrialDriverTests.records
+    execute = InjectionDriverTests.execute
+    docker_calls = InjectionDriverTests.docker_calls
+
+    def prepare(self):
+        InjectionDriverTests.prepare(self, 'INJ-09')
+        self.ctl.write_text(self.ctl.read_text().replace("key = ' '.join(argv)", """if argv[0]=='advance-target':
+ from pathlib import Path
+ audit=Path(os.environ['THALA_HOST_ROOT'])/'audit'
+ audit.mkdir(exist_ok=True)
+ with (audit/'ops.jsonl').open('a') as f:
+  f.write(json.dumps(dict(command='advance-target',declared_purpose='c7_injection',flag_names=['--repo','--branch','--commit']))+'\\n')
+key = ' '.join(argv)"""))
+        self.old, self.move, self.merged = 'a'*40, 'b'*40, 'c'*40
+        op = dict(operation_id='merge-1', claim_id=self.claim, kind='merge',
+                  target_branch='m5-inject', expected_target_commit=self.old,
+                  ship_candidate_id='ship-1', result_kind=None, requested_seq=40)
+        ship = dict(ship_candidate_id='ship-1', claim_id=self.claim, source_candidate_id='source-1',
+                    expected_target_commit=self.old, created_seq=30, result_tree='d'*40)
+        approval = dict(decision_id='approval-1', claim_id=self.claim, kind='final_approval', created_seq=35)
+        self.ready = dict(jobs=[], results=[], evidence=[], questions=[],
+            git_operations=[op], ships=[ship], approvals=[approval], candidates=[],
+            intents=[dict(operation_id='merge-1',expected_old=self.old,planned_commit='e'*40)],
+            cas={'operation':'merge-1'}, target=self.old, trial=self.old, main=self.old, closure=None)
+        self.final = json.loads(json.dumps(self.ready))
+        self.final['git_operations'][0].update(result_kind='failed', completed_seq=45,
+            failure_json=json.dumps({'expected_target_mismatch':{'actual':self.move}}))
+        self.final['git_operations'] += [dict(operation_id='resync-1',claim_id=self.claim,kind='resync',
+            expected_target_commit=self.move,result_kind='succeeded',completed_seq=50,
+            result_candidate_id='source-2'), dict(op,operation_id='merge-2',expected_target_commit=self.move,
+            ship_candidate_id='ship-2',result_kind='succeeded',receipt_commit=self.merged,
+            receipt_tree='f'*40,receipt_strategy='merge_commit',requested_seq=75)]
+        self.final['ships'].append(dict(ship,ship_candidate_id='ship-2',source_candidate_id='source-2',
+            expected_target_commit=self.move,result_tree='f'*40,created_seq=60))
+        self.final['candidates'] = [dict(candidate_id='source-1',claim_id=self.claim,work_diff_id='diff'),
+            dict(candidate_id='source-2',claim_id=self.claim,work_diff_id='diff',base_commit=self.move,
+                 accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','from':'source-1','new_base':self.move}}))]
+        job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,terminal_collected=1)
+        self.final.update(closure='done',target=self.merged,target_marker='M5 target movement',parents=[self.move,'9'*40],jobs=[job],
+            results=[dict(job_id='verify-2',attempt=1,acceptance='applied',outcome='completed')],
+            evidence=[dict(claim_id=self.claim,subject_kind='ship_candidate',subject_id='ship-2',
+                origin_job_id='verify-2',origin_attempt=1,accepted=1,verdict='pass',producer_kind='gate',
+                gate_identity=__import__('hashlib').sha256(b'["integration",1]').hexdigest(),created_seq=70)])
+        self.spec.update(install={},release={},restore={},seed={'body':dict(commit=self.old)},
+                         readback=[{'body':dict(self.ready,target='0'*40)},{'body':self.ready},{'body':self.final}],
+                         commits={'body':dict(commit=self.move,old=self.old)})
+        self.answers['advance-target --repo /git/repo --branch m5-inject --commit '+self.old] = ok_text('OK advance-target branch=m5-inject')
+        self.answers['advance-target --repo /git/repo --branch m5-inject --commit '+self.move] = ok_text('OK advance-target branch=m5-inject')
+        view=claim_view(self.claim,lane='lane-7')
+        self.answers[' '.join(STATUS)] = [ok_json({'claims':[]}),ok_json({'claims':[view]}),
+            ok_json({'claims':[dict(view,closed=True)],'active_jobs':0})]
+
+    def test_m5_inj09_target_moves_after_approval_resync_rebind(self):
+        self.prepare()
+        rc,output=self.execute('INJ-09')
+        self.assertEqual(rc,0,output)
+        row,=self.records()
+        self.assertTrue(row['precondition_met'])
+        self.assertIsNotNone(row['converged_unix'])
+        calls=self.calls()
+        self.assertIn(['advance-target','--repo','/git/repo','--branch','m5-inject','--commit',self.move],calls)
+        submitted=json.loads((self.claims_dir/(self.claim+'.json')).read_text())
+        self.assertIn('resync',submitted['authorization']['allowed_git_operations'])
+        self.assertEqual(submitted['target_branch'],'m5-inject')
+        self.assertFalse(any('push' in call for call in calls))
+
+    def test_c7_b_container_advance_target_after_approval_rebinds(self):
+        self.prepare()
+        self.assertTrue(self.module._target_converged(self.claim,self.ready,self.final,self.move))
+        mutations=[lambda d:d.update(trial=self.move),lambda d:d.update(main=self.move),
+            lambda d:d.update(parents=[self.old,'9'*40]),
+            lambda d:d['git_operations'][0].update(failure_json='{}'),
+            lambda d:d['git_operations'][1].update(result_kind='failed'),
+            lambda d:d['git_operations'][2].update(expected_target_commit=self.old),
+            lambda d:d['git_operations'][2].update(receipt_commit='7'*40),
+            lambda d:d['ships'][1].update(expected_target_commit=self.old),
+            lambda d:d['evidence'][0].update(subject_id='ship-1'),
+            lambda d:d['evidence'][0].update(origin_job_id='another-claim-job'),
+            lambda d:d['evidence'][0].update(created_seq=39),
+            lambda d:d['approvals'].append(dict(d['approvals'][0],decision_id='renewed'))]
+        for change in mutations:
+            with self.subTest(change=change):
+                data=json.loads(json.dumps(self.final));change(data)
+                self.assertFalse(self.module._target_converged(self.claim,self.ready,data,self.move))
+
+    def test_target_precondition_or_convergence_failure_never_counts_as_pass(self):
+        for phase in ('precondition','convergence','advance'):
+            with self.subTest(phase=phase):
+                self.setUp();self.prepare()
+                if phase=='precondition': self.ready['approvals']=[];self.spec['readback']=[{'body':self.ready}]
+                if phase=='convergence': self.final['target']=self.old
+                if phase=='advance':
+                    self.answers['advance-target --repo /git/repo --branch m5-inject --commit '+self.move]=dict(rc=3,stdout='REFUSED thala 命令拒絕\n  REFUSED advance-target\n')
+                rc,output=self.execute('INJ-09')
+                self.assertNotEqual(rc,0,output)
+                self.assertIsNone(self.records()[0]['converged_unix'])
+                if phase=='precondition':
+                    self.assertFalse(self.records()[0]['precondition_met'])
+                    self.assertFalse(any(c[0]=='advance-target' and c[-1]==self.move for c in self.calls()))
+
+
+class TargetAdvanceTests(unittest.TestCase):
+    """Real thala-ctl/ops and real temporary Git, with fake Docker transport."""
+    def setUp(self):
+        temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
+        self.root=Path(temporary.name)
+        spec=importlib.util.spec_from_file_location('target_helpers',FAULT_GATE)
+        self.helpers=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.helpers)
+        self.repo=self.root/'repo';self.repo.mkdir()
+        self.home=self.root/'home';self.home.mkdir()
+        self.host=self.root/'host';self.host.mkdir()
+        self.bin=self.root/'bin';self.bin.mkdir()
+        self.env=dict(PATH=str(self.bin)+os.pathsep+os.defpath,HOME=str(self.home),
+            THALA_HOST_ROOT=str(self.host),THALA_CONTAINER='ci-own',TMPDIR=str(self.root),
+            GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null')
+        def git(*args,stdin=None):
+            return subprocess.run(['git','-C',str(self.repo),*args],input=stdin,env=self.env,
+                text=True,capture_output=True,check=True).stdout.strip()
+        self.git=git
+        git('init','-q','-b','main');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid')
+        (self.repo/'file').write_text('base');git('add','file');git('commit','-qm','base')
+        self.old=git('rev-parse','HEAD');git('branch','m5-trial');git('branch','m5-inject')
+        tree=git('rev-parse','HEAD^{tree}')
+        self.commit=git('commit-tree',tree,'-p',self.old,stdin='fixture movement')
+        self.race=git('commit-tree',tree,'-p',self.old,stdin='concurrent movement')
+        self.calls=self.root/'docker-calls.jsonl'
+        self.fake=self.bin/'docker'
+        self.fake.write_text('''#!@PYTHON@
+import json, subprocess, sys
+from pathlib import Path
+a=sys.argv[1:]
+with Path(@LOG@).open('a') as f:f.write(json.dumps(a)+'\\n')
+if a[:4]!=['exec','--user','thala-core','ci-own']:sys.exit(98)
+if a[4:6]==['sh','-c']:
+ if 'exec thala trial freeze status' in a[6]:
+  print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)
+ sys.exit(1) # no ops receipt capability: real hook defers, still logs
+if a[4:6]==['sh','-lc']:
+ command=a[6].replace('/git/repo',@REPO@)
+ r=subprocess.run(['sh','-c',command],capture_output=True)
+elif a[4:6]==['/usr/bin/git','-C']:
+ r=subprocess.run(['/usr/bin/git','-C',@REPO@,*a[7:]],capture_output=True)
+else:sys.exit(97)
+sys.stdout.buffer.write(r.stdout);sys.stderr.buffer.write(r.stderr);sys.exit(r.returncode)
+'''.replace('@PYTHON@',sys.executable).replace('@REPO@',repr(str(self.repo))).replace('@LOG@',repr(str(self.calls))))
+        self.fake.chmod(0o700)
+
+    def advance(self,branch,*,race=False):
+        with patch.dict(os.environ,self.env,clear=True):
+            return self.helpers.target_advance(str(self.helpers.THALA_CTL),'ci-own',self.host,
+                self.commit,branch=branch,race=dict(old=self.old,race=self.race) if race else None)
+
+    def test_c7_b_advance_target_refuses_stale_old_value(self):
+        result=self.advance('m5-inject',race=True)
+        self.assertEqual(result.returncode,3,result.stdout+result.stderr)
+        self.assertIn('REFUSED advance-target',result.stdout)
+        self.assertEqual(self.git('rev-parse','m5-inject'),self.race)
+        self.assertEqual(self.git('rev-parse','m5-trial'),self.old)
+        calls=[json.loads(l) for l in self.calls.read_text().splitlines()]
+        cas=[a for a in calls if a[4:6]==['sh','-lc'] and ' update-ref ' in a[6]]
+        self.assertEqual(len(cas),1)
+        self.assertTrue(cas[0][6].endswith(self.old))
+        rows=[json.loads(l) for l in (self.host/'audit/ops.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['declared_purpose'],'c7_injection')
+
+    def test_c7_advance_target_refuses_trial_branch(self):
+        for branch in ('m5-trial','main'):
+            result=self.advance(branch)
+            self.assertEqual(result.returncode,3,result.stdout+result.stderr)
+            self.assertIn('REFUSED advance-target',result.stdout)
+            for ref in ('m5-inject','m5-trial','main'):
+                self.assertEqual(self.git('rev-parse',ref),self.old)
+        rows=[json.loads(l) for l in (self.host/'audit/ops.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows),2)
+        self.assertTrue(all(r['declared_purpose']=='c7_injection' for r in rows))
+        calls=[json.loads(l) for l in self.calls.read_text().splitlines()]
+        self.assertFalse(any(a[4:6]==['sh','-lc'] and 'update-ref' in a[6] for a in calls))
+
+    def test_advance_success_and_missing_ops_or_unfired_race_fail_closed(self):
+        result=self.advance('m5-inject')
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.git('rev-parse','m5-inject'),self.commit)
+        self.assertEqual(self.git('rev-parse','m5-trial'),self.old)
+        # If the race wrapper delegates but never observes the precise read,
+        # its marker is absent and refusal alone cannot become a fixture pass.
+        self.git('update-ref','refs/heads/m5-inject',self.old,self.commit)
+        source=self.fake.read_text()
+        self.fake.write_text(source.replace("print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)","sys.exit(1)"))
+        with self.assertRaisesRegex(self.helpers._Failure,'race 未執行'):
+            self.advance('m5-inject',race=True)
+
+
+class TargetMaterialTests(unittest.TestCase):
+    setUp=TargetAdvanceTests.setUp
+
+    def namespace(self):
+        n={'__name__':'target_material'}
+        exec(compile(self.helpers.TARGET_SUPPORT,'m5-target','exec'),n)
+        n.update(ROOT=self.root/'m5-inj',REPO=self.repo,DB=str(self.root/'state.db'),CORE_ARGS={})
+        n['ROOT'].mkdir(exist_ok=True)
+        return n
+
+    def test_seed_and_injection_commits_never_move_refs_or_use_working_index(self):
+        n=self.namespace()
+        gates=self.repo/'.thala/gates';gates.mkdir(parents=True)
+        # Test the production preparation transform without root or credentials.
+        unit=dict(id='unit',evidence_surfaces=['work_diff','spec'],revision=1,ship_required=False,
+                  implementation_paths=[])
+        def prepare(v):
+            (gates/'unit.json').write_text(json.dumps(unit))
+        fake=dict(GIT_SHIM="while True:\n pass",prepare=prepare)
+        n['material']=lambda v:fake
+        with patch.object(os,'chown'):
+            n['prepare']({})
+        self.assertIn("while not (Path(value['directory']) / 'release').is_file():",fake['GIT_SHIM'])
+        gate=json.loads((gates/'integration.json').read_text())
+        self.assertTrue(gate['ship_required'])
+        self.assertEqual(gate['implementation_paths'],['m5_gate.py'])
+        self.assertIn('base',json.loads((gates/'unit.json').read_text())['evidence_surfaces'])
+        index=(self.repo/'.git/index').read_bytes()
+        with patch.dict(os.environ,self.env,clear=True):
+            seed=n['seed']({})
+            commit=n['commits']({'claim':'own'})
+        self.assertEqual(seed['old'],self.old)
+        for ref in ('m5-inject','m5-trial','main'):
+            self.assertEqual(self.git('rev-parse',ref),self.old)
+        self.assertEqual((self.repo/'.git/index').read_bytes(),index)
+        self.assertEqual(self.git('show',commit['commit']+':m5_target_moved.txt'),'M5 target movement')
+        self.assertEqual(self.git('show','-s','--format=%P',commit['commit']),self.old)
+        self.assertNotEqual(commit['commit'],commit['race'])
+        self.assertIn('base',json.loads(self.git('show',seed['commit']+':.thala/gates/unit.json'))['evidence_surfaces'])
+        # The actual gate imports a module from its candidate, and leaves that
+        # package loaded for WorktreeExec's #1302 report.
+        work=self.root/'candidate';work.mkdir()
+        (work/'m5_gate.py').write_text(self.git('show',seed['commit']+':m5_gate.py'))
+        spec=importlib.util.spec_from_file_location('target_driver',DRIVER)
+        driver=importlib.util.module_from_spec(spec);spec.loader.exec_module(driver)
+        value=driver._target_value('own')
+        (work/'m5_inj_candidate.py').write_text(value['probe'])
+        result=subprocess.run([sys.executable,'-I','-c',
+            'import sys,runpy;sys.path.insert(0,sys.argv[1]);runpy.run_path(sys.argv[1]+"/m5_gate.py");assert "m5_inj_candidate" in sys.modules',str(work)],
+            env=self.env,text=True,capture_output=True,check=False)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_first_merge_waits_for_movement_then_rebuilt_merge_runs_in_same_instance(self):
+        n=self.namespace()
+        spec=importlib.util.spec_from_file_location('target_recovery',CLAIM_TEMPLATE.with_name('recovery.py'))
+        recovery=importlib.util.module_from_spec(spec);spec.loader.exec_module(recovery)
+        gates=self.repo/'.thala/gates';gates.mkdir(parents=True)
+        def prepare(v):
+            (gates/'unit.json').write_text(json.dumps(dict(id='unit',revision=1,
+                evidence_surfaces=['work_diff','spec'],implementation_paths=[])))
+        fake=dict(GIT_SHIM=recovery.GIT_SHIM,prepare=prepare)
+        n['material']=lambda v:fake
+        with patch.object(os,'chown'):
+            n['prepare']({})
+        directory=self.root/'merge';directory.mkdir()
+        control=self.root/'merge-control.json'
+        control.write_text(json.dumps(dict(claim='own',directory=str(directory))))
+        instance=self.root/'instance';instance.write_text('instance-1')
+        with sqlite3.connect(n['DB']) as db:
+            db.executescript("CREATE TABLE merge_intents(operation_id,planned_commit,expected_old);"
+                "CREATE TABLE git_operations(operation_id,claim_id,kind,target_branch,result_kind);"
+                "INSERT INTO merge_intents VALUES ('first','new','old');"
+                "INSERT INTO git_operations VALUES ('first','own','merge','m5-inject',NULL);")
+        real=self.root/'real-git';real.write_text('#!/bin/sh\nexit 0\n');real.chmod(0o700)
+        source=fake['GIT_SHIM'].replace('/usr/bin/python3',sys.executable).replace('/usr/bin/git',str(real))
+        for old,new in [('/claim/m5-inj/merge-control.json',str(control)),('/git/repo',str(self.repo)),
+                        ('/state/state.db',n['DB']),('/run/thala/instance-id',str(instance))]:
+            source=source.replace(old,new)
+        shim=self.root/'git-shim';shim.write_text(source);shim.chmod(0o700)
+        argv=[str(shim),'update-ref','--no-deref','refs/heads/m5-inject','new','old']
+        first=subprocess.Popen(argv,cwd=self.repo,env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            deadline=time.monotonic()+3
+            while not (directory/'cas-ready.json').exists():
+                self.assertIsNone(first.poll());self.assertLess(time.monotonic(),deadline);time.sleep(.01)
+            self.assertIsNone(first.poll())
+            (directory/'release').touch()
+            _,stderr=first.communicate(timeout=3)
+            self.assertEqual(first.returncode,0,stderr)
+            with sqlite3.connect(n['DB']) as db:
+                db.execute("UPDATE git_operations SET result_kind='failed'")
+                db.execute("INSERT INTO git_operations VALUES ('second','own','merge','m5-inject',NULL)")
+                db.execute("INSERT INTO merge_intents VALUES ('second','rebuilt','moved')")
+            second=subprocess.run([*argv[:-2],'rebuilt','moved'],cwd=self.repo,env=self.env,capture_output=True,timeout=3)
+            self.assertEqual(second.returncode,0,second.stderr)
+            self.assertEqual(json.loads((directory/'cas-ready.json').read_text())['operation'],'first')
+        finally:
+            if first.poll() is None:
+                first.kill();first.communicate(timeout=3)
+
+    def test_readback_is_claim_scoped_read_only_and_detects_target_tree(self):
+        n=self.namespace()
+        db=sqlite3.connect(n['DB'])
+        # Match the referenced DDL column names; exercise every SELECT, including
+        # the job_results join and an absent derived view before submit.
+        for table in ('jobs','evidence','ship_candidates','candidates','decisions'):
+            db.execute('CREATE TABLE '+table+' (claim_id TEXT, created_seq INTEGER, kind TEXT, job_id TEXT, attempt INTEGER)')
+            db.execute('INSERT INTO '+table+' VALUES (?,?,?,?,?)',('own',1,'final_approval','job-own',1))
+            db.execute('INSERT INTO '+table+' VALUES (?,?,?,?,?)',('other',2,'final_approval','job-other',1))
+        db.executescript('''CREATE TABLE job_results (job_id TEXT,attempt INTEGER);
+            INSERT INTO job_results VALUES ('job-own',1),('job-other',1);
+            CREATE TABLE git_operations (claim_id TEXT,operation_id TEXT,requested_seq INTEGER);
+            INSERT INTO git_operations VALUES ('own','merge-own',1),('other','merge-other',2);
+            CREATE TABLE merge_intents (operation_id TEXT,created_seq INTEGER);
+            INSERT INTO merge_intents VALUES ('merge-own',1),('merge-other',2);
+            CREATE TABLE derived_views (claim_id TEXT,view_json TEXT);
+            CREATE TABLE claims (claim_id TEXT,closure_kind TEXT);
+            INSERT INTO claims VALUES ('own','done');''')
+        db.commit();db.close()
+        before=Path(n['DB']).read_bytes()
+        with patch.dict(os.environ,self.env,clear=True):
+            data=n['readback']({'claim':'own'})
+        self.assertEqual(Path(n['DB']).read_bytes(),before)
+        self.assertEqual(data['closure'],'done')
+        self.assertEqual(data['questions'],[])
+        self.assertEqual(data['results'],[dict(job_id='job-own',attempt=1)])
+        self.assertEqual(data['intents'],[dict(operation_id='merge-own',created_seq=1)])
+        for key in ('jobs','evidence','ships','candidates','approvals','git_operations'):
+            self.assertEqual(len(data[key]),1)
+            self.assertEqual(data[key][0]['claim_id'],'own')
+        self.assertEqual(data['trial'],self.old)
+        self.assertIsNone(data['target_marker'])
 
 
 if __name__ == "__main__":

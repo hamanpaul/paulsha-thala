@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-01／02／03／04／05／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+產品命令經 thala-ctl 操作；INJ-01／02／03／04／05／06／07／08／09／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交專用 claim（INJ-04 三張，INJ-05 另加 Claude 對照 claim，其餘一張；issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
@@ -13,13 +13,14 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-01／02／03／04／05／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。INJ-01／02／03／04／05／06／07／08／09／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -291,8 +292,11 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
-        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
+        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             record["spec"]["goal"] = claim
+        if scenario == "INJ-09":
+            record["authorization"]["allowed_git_operations"] = ["form_ship_candidate","merge","resync","create_candidate_ref","delete_branch"]
+            record["spec"]["acceptance_criteria"].append(dict(id="AC-3",statement="integration gate passes",verification={"machine_gate":{"gate":"integration"}},gherkin=[]))
         if scenario == "INJ-05":
             record["authorization"].update(max_concurrent_jobs_global=2,
                                            max_concurrent_jobs_per_subscription=2)
@@ -1499,7 +1503,206 @@ def _run_hot_upgrade(args, ctl):
     return rc
 
 
+def _target_helpers():
+    return _fixture_module('m5_target_helpers',Path(__file__).with_name('m5_fault_gate.py'))
+
+
+def _target_value(claim):
+    plan=_read_json(CLAIM_TEMPLATE.parent.parent/'wp9-plan.json')
+    plan.update(claim=claim,id='plan-'+claim)
+    return dict(claim=claim,scenario='INJ-09',plan=plan,probe='EXPECTED = \"M5 injection candidate\"\n',
+                recovery_source=RECOVERY_SUPPORT.read_text(),material_source=INJECTION_SUPPORT.read_text())
+
+
+def _target_ready(claim,status,data):
+    try:
+        view=_claim_view(status,claim)
+        merges=[r for r in data['git_operations'] if r['kind']=='merge']
+        if not view or view.get('closed') is not False or len(merges)!=1:
+            return False
+        op=merges[0]
+        ship=next(s for s in data['ships'] if s['ship_candidate_id']==op['ship_candidate_id'])
+        intent=next(i for i in data['intents'] if i['operation_id']==op['operation_id'])
+        approvals=data['approvals']
+        return (op['claim_id']==ship['claim_id']==claim and op['target_branch']=='m5-inject'
+                and op['result_kind'] is None and data['cas']['operation']==op['operation_id']
+                and ship['expected_target_commit']==op['expected_target_commit']==intent['expected_old']==data['target']
+                and intent['planned_commit']!=data['target'] and len(approvals)==1
+                and approvals[0]['kind']=='final_approval' and approvals[0]['claim_id']==claim
+                and ship['created_seq']<approvals[0]['created_seq']<op['requested_seq'])
+    except (KeyError,TypeError,StopIteration):
+        return False
+
+
+def _target_converged(claim,before,after,moved):
+    try:
+        if after.get('target_marker')!='M5 target movement' or after['closure']!='done' or after['trial']!=before['trial'] or after['main']!=before['main'] \
+                or after['approvals']!=before['approvals']:
+            return False
+        ops=after['git_operations']
+        if any(r['claim_id']!=claim for r in ops+after['ships']+after['candidates']+after['jobs']):
+            return False
+        first=next(r for r in ops if r['operation_id']==before['cas']['operation'])
+        if first['result_kind']!='failed' or json.loads(first['failure_json'])!={'expected_target_mismatch':{'actual':moved}}:
+            return False
+        merges=[r for r in ops if r['kind']=='merge']
+        if len(merges)!=2:
+            return False
+        last=next(r for r in merges if r['operation_id']!=first['operation_id'])
+        ship=next(s for s in after['ships'] if s['ship_candidate_id']==last['ship_candidate_id'])
+        if (last['result_kind']!='succeeded' or last['target_branch']!='m5-inject'
+                or last['expected_target_commit']!=moved or ship['expected_target_commit']!=moved
+                or ship['ship_candidate_id']==first['ship_candidate_id']
+                or ship['created_seq']<=first['completed_seq']
+                or last['receipt_commit']!=after['target'] or after['parents'][0]!=moved
+                or last['receipt_tree']!=ship['result_tree'] or last['receipt_strategy']!='merge_commit'):
+            return False
+        source=next(c for c in after['candidates'] if c['candidate_id']==ship['source_candidate_id'])
+        old_ship=next(s for s in before['ships'] if s['ship_candidate_id']==first['ship_candidate_id'])
+        old=next(c for c in after['candidates'] if c['candidate_id']==old_ship['source_candidate_id'])
+        origin=json.loads(source['lineage_json'])['origin']
+        if source['base_commit']!=moved or source['work_diff_id']!=old['work_diff_id'] \
+                or origin!={'kind':'resync','from':old['candidate_id'],'new_base':moved}:
+            return False
+        resync=next(r for r in ops if r['kind']=='resync' and r['result_kind']=='succeeded'
+                    and r['result_candidate_id']==source['candidate_id'] and r['expected_target_commit']==moved)
+        if not first['completed_seq']<resync['completed_seq']<=ship['created_seq']:
+            return False
+        for e in after['evidence']:
+            if e['claim_id']==claim and e['producer_kind']=='gate' and e['subject_kind']=='ship_candidate' \
+                    and e['subject_id']==ship['ship_candidate_id'] and e['gate_identity']==hashlib.sha256(b'["integration",1]').hexdigest() \
+                    and e['accepted']==1 and e['verdict']=='pass' \
+                    and ship['created_seq']<e['created_seq']<last['requested_seq']:
+                key=(e['origin_job_id'],e['origin_attempt'])
+                job=next(j for j in after['jobs'] if (j['job_id'],j['attempt'])==key)
+                result=next(r for r in after['results'] if (r['job_id'],r['attempt'])==key)
+                if job['terminal_collected']==1 and result['acceptance']=='applied' and result['outcome']=='completed':
+                    return True
+        return False
+    except (KeyError,ValueError,TypeError,StopIteration,IndexError):
+        return False
+
+
+def _run_target_movement(args,ctl):
+    if not args.fake:
+        print('FAILED INJ-09 注入只允許 --fake',file=sys.stderr)
+        return 4
+    helpers=_target_helpers()
+    bundle=_load_bundle(True)
+    container=_ci_test_container()
+    if any(not row.get('closed',False) for row in _status(ctl)['claims']):
+        raise _Failure('INJ-09 要求沒有其他 active claim')
+    _ensure_freeze(ctl,bundle,True)
+    lane=_open_lane(ctl,bundle,'INJ-09',args.run_id)
+    claim=f'inject-inj-09-{args.run_id}'
+    value=_target_value(claim)
+    def call(operation):
+        return helpers._target_call(container,operation,value)
+    met,injected,converged,failure=False,0,None,None
+    try:
+        initial=call('readback')
+        seed=call('seed')
+        result=helpers.target_advance(ctl,container,bundle.host_root,seed['commit'])
+        if result.returncode or not result.stdout.startswith(OK_HEADING+'\n'):
+            raise _Failure('INJ-09 gate 素材未準備')
+        call('install')
+        _submit_claim(ctl,bundle,'INJ-09',lane,args.run_id)
+        deadline=time.monotonic()+PRECONDITION_TIMEOUT_S
+        approved=False
+        while True:
+            before=call('readback')
+            if before['trial']!=initial['trial'] or before['main']!=initial['main']:
+                raise _Failure('INJ-09 trial／main 在準備或 approval 期間改變')
+            if _target_ready(claim,_status(ctl),before):
+                if before['target']!=seed['commit']:
+                    raise _Failure('INJ-09 approval 的 target 不是準備 commit')
+                break
+            if not approved:
+                for index,q in enumerate(before.get('questions',[])):
+                    if isinstance(q,dict) and 'final_approval' in q:
+                        code,heading,_=_ctl(ctl,'exec','decide','--claim',claim,'--question',str(index),
+                            '--answer',f'/claim/m5-inj/INJ-09/{claim}/approve.json')
+                        if code or heading!=OK_HEADING:
+                            raise _Failure('INJ-09 final approval 失敗')
+                        approved=True
+                        break
+            if time.monotonic()>=deadline:
+                raise _Failure('precondition 未滿足，未注入')
+            time.sleep(POLL_INTERVAL_S)
+        commits=call('commits')
+        if commits.get('old')!=before['target'] or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',commits.get('commit','')) \
+                or commits['commit']==before['target']:
+            raise _Failure('INJ-09 fixture commit 不符')
+        met=True
+        # Product command, not a direct fixture update-ref. The same helper also
+        # checks this invocation's ops record in the container acceptance run.
+        result=helpers.target_advance(ctl,container,bundle.host_root,commits['commit'])
+        rc=result.returncode
+        heading,_,body=result.stdout.partition('\n')
+        if rc or heading!=OK_HEADING or not any(l.startswith('OK advance-target ') for l in _lines(body)):
+            raise _Failure('INJ-09 advance-target 失敗')
+        injected=int(time.time())
+        call('release')
+        deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
+        while True:
+            after=call('readback')
+            if after['trial']!=initial['trial'] or after['main']!=initial['main']:
+                raise _Failure('INJ-09 trial／main 在收斂期間改變')
+            if _target_converged(claim,before,after,commits['commit']):
+                converged=int(time.time());break
+            if time.monotonic()>=deadline:
+                raise _Failure('INJ-09 CAS／resync／verify／rebind 未收斂')
+            time.sleep(POLL_INTERVAL_S)
+        deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
+        while True:
+            status=_status(ctl);view=_claim_view(status,claim)
+            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs')==0:
+                break
+            if time.monotonic()>=deadline:
+                raise _Failure('INJ-09 尚未完成結案／job 收取')
+            time.sleep(POLL_INTERVAL_S)
+        call('restore')
+    except (helpers._Failure,_Failure,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as error:
+        failure=str(error);converged=None
+    # Keep a failed claim and its shim for diagnosis, matching other drivers.
+    if not failure:
+        rc,heading,_=_ctl(ctl,'exec','drain','--reason','operator')
+        if rc or heading!=OK_HEADING:
+            failure='drain 未完成'
+    gate=_verdict(ctl)
+    _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-09'],lane,claim,injected,met,converged,gate,NO_FACTS))
+    if failure or gate!='pass':
+        print(f'FAILED INJ-09 {failure or "exit-gate 未通過"}，現場已保留',file=sys.stderr)
+        return 3 if not met and failure=='precondition 未滿足，未注入' else 4
+    print('OK INJ-09 CAS／resync／verify／rebind 收斂（半邊：待 WP17-24 witness／ops）')
+    return 0
+
+
+def _run_target_refusals(helpers,run,case):
+    ctl=str(helpers.THALA_CTL)
+    bundle=_load_bundle(True)
+    _ci_test_container()
+    _ensure_freeze(ctl,bundle,True)
+    value=_target_value('inject-inj-09-refusal')
+    def call(operation):
+        return helpers._target_call(run.name,operation,value)
+    before=call('readback');commits=call('commits')
+    branches=('m5-inject',) if case=='F-C7R3' else ('m5-trial','main')
+    for branch in branches:
+        result=helpers.target_advance(ctl,run.name,run.host_root,commits['commit'],branch=branch,
+                                     race=commits if case=='F-C7R3' else None)
+        if result.returncode!=3 or result.stdout.splitlines()[0]!=REFUSED_HEADING \
+                or 'REFUSED advance-target' not in result.stdout:
+            raise _Failure('advance-target 未拒絕')
+        after=call('readback')
+        expected=commits['race'] if case=='F-C7R3' else before['target']
+        if after['target']!=expected or after['trial']!=before['trial'] or after['main']!=before['main']:
+            raise _Failure('advance-target 拒絕後 ref 改變')
+
+
 def _run_fault(args, ctl: str) -> int:
+    if args.scenario == "INJ-09":
+        return _run_target_movement(args,ctl)
     if args.scenario == "INJ-05":
         return _run_provider_corruption(args, ctl)
     if args.scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
@@ -1601,8 +1804,8 @@ def container_fixture(release, test, case):
     import shutil
     import tempfile
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
-    scenario = ({'F-CZ6':'INJ-04'} | {('F-' + key): key for key in
-                ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')})[case]
+    scenario = ({'F-CZ6':'INJ-04', **{c:'INJ-09' for c in helpers.C7_CASES}} | {('F-' + key): key for key in
+                ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10')})[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
@@ -1624,7 +1827,7 @@ def container_fixture(release, test, case):
             config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
         if scenario == 'INJ-05':
             _provider_config(config)
-        if scenario == 'INJ-03':
+        if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
                       credential_poll_secs=1)
@@ -1654,8 +1857,10 @@ def container_fixture(release, test, case):
         # Add only test input files, keeping all three branch tips at the image
         # source tree. These gate definitions are discovered from the managed repo.
         recovery = scenario in ('INJ-02','INJ-03')
-        setup = (HOT_UPGRADE_SUPPORT if scenario == 'INJ-04' else CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else PROVIDER_SUPPORT if scenario == 'INJ-05' else INJECTION_SUPPORT).read_text()
+        setup = helpers.TARGET_SUPPORT if scenario == 'INJ-09' else (HOT_UPGRADE_SUPPORT if scenario == 'INJ-04' else CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else PROVIDER_SUPPORT if scenario == 'INJ-05' else INJECTION_SUPPORT).read_text()
         setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario in ('INJ-01','INJ-04','INJ-05') else {}
+        if scenario == 'INJ-09':
+            setup_value=_target_value('inject-inj-09-fixture')
         name = run.name + '-inputs'
         run.containers.append(name)
         run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
@@ -1693,13 +1898,16 @@ def container_fixture(release, test, case):
             run.boot(test_id)
         run.wait('core-ready')
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)
-        if case == 'F-CZ6':
+        if case in ('F-CZ6','F-C7R3','F-C7R7'):
             # Test infrastructure entry, no additional product CLI flag.
             saved = dict(os.environ)
             try:
                 os.environ.clear()
                 os.environ.update(run.ctl_env)
-                _run_cz6(str(helpers.THALA_CTL))
+                if case == 'F-CZ6':
+                    _run_cz6(str(helpers.THALA_CTL))
+                else:
+                    _run_target_refusals(helpers,run,case)
             finally:
                 os.environ.clear()
                 os.environ.update(saved)
@@ -1707,7 +1915,7 @@ def container_fixture(release, test, case):
             if errors:
                 raise _Failure('；'.join(errors))
             shutil.rmtree(directory)
-            print('PASS F-CZ6 '+CZ6_FIXTURE, flush=True)
+            print('PASS '+case+' '+(CZ6_FIXTURE if case=='F-CZ6' else helpers.C7_CASES[case]), flush=True)
             return 0
         result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
                                  '--fake', '--scenario', scenario, '--out', str(run.evidence),
@@ -1734,7 +1942,7 @@ def container_fixture(release, test, case):
         run.diagnostics()
         print(f'FAIL {case} {error}；現場保留於 {directory}', flush=True)
         return 1
-    print(f'PASS {case} {CASES[scenario].fixture}（半邊：待 WP17-24 witness／ops）', flush=True)
+    print(f'PASS {case} {helpers.C7_CASES.get(case, CASES[scenario].fixture)}（半邊：待 WP17-24 witness／ops）', flush=True)
     return 0
 
 

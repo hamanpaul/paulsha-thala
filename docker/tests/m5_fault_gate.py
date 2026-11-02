@@ -112,6 +112,225 @@ connection.close()
 '''
 
 
+# ci-test container source. Reuse the claim-scoped harness and durable-CAS shim;
+# no product SQL writes or alternate product control channel.
+TARGET_SUPPORT = r'''
+import contextlib, json, os, sqlite3, subprocess, sys, tempfile
+from pathlib import Path
+CORE_ARGS = dict(user=23003,group=23003,extra_groups=[])
+ROOT = Path('/claim/m5-inj')
+REPO = Path('/git/repo')
+DB = '/state/state.db'
+
+def material(v):
+ n = {'__name__':'m5_target_material'}
+ exec(compile(v['recovery_source'].replace('INJ-03','INJ-09'),'m5-recovery','exec'),n)
+ return n
+
+def git(*args, stdin=None):
+ env = dict(os.environ, HOME='/tmp',GIT_CONFIG_GLOBAL='/dev/null',GIT_CONFIG_NOSYSTEM='1',GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+            GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+ return subprocess.run(['/usr/bin/git','-c','safe.directory=*','-C',str(REPO),*args],
+     input=stdin, text=True, capture_output=True, check=True, timeout=10, env=env, **CORE_ARGS).stdout.strip()
+
+@contextlib.contextmanager
+def index_git():
+ with tempfile.TemporaryDirectory(prefix='m5-target-index-') as directory:
+  if CORE_ARGS: os.chown(directory,23003,23003)
+  env=dict(os.environ,GIT_INDEX_FILE=directory+'/index',GIT_AUTHOR_NAME='Fixture',
+           GIT_AUTHOR_EMAIL='fixture@example.invalid',GIT_COMMITTER_NAME='Fixture',
+           GIT_COMMITTER_EMAIL='fixture@example.invalid',HOME='/tmp',
+           GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null')
+  def indexed(*args,stdin=None):
+   return subprocess.run(['/usr/bin/git','-c','safe.directory=*','-C',str(REPO),*args],
+       input=stdin,text=True,capture_output=True,check=True,timeout=10,env=env,**CORE_ARGS).stdout.strip()
+  yield indexed
+
+
+def prepare(v):
+ n = material(v)
+ # Hold just the first pending merge CAS until the host has moved the target.
+ n['GIT_SHIM'] = n['GIT_SHIM'].replace('while True:',
+     "while not (Path(value['directory']) / 'release').is_file():")
+ n['GIT_SHIM'] = n['GIT_SHIM'].replace(
+     "assert previous['operation'] == row[0][0] and previous['instance'] != instance, 'CAS repeated before restart'",
+     "assert (Path(value['directory']) / 'release').is_file(), 'CAS repeated before target movement'")
+ n['prepare'](v)
+ gates = REPO / '.thala/gates'
+ unit = json.loads((gates/'unit.json').read_text())
+ unit['evidence_surfaces'].append('base')  # force Resync and a new unit job
+ unit.update(how_to_execute='m5_gate.py',required_environment='runner=worktree-exec\npackage=m5_inj_candidate')
+ (gates/'unit.json').write_text(json.dumps(unit))
+ integration = dict(unit, id='integration', ship_required=True,
+                    evidence_surfaces=['integration_tree','base','spec'],
+                    implementation_paths=['m5_gate.py'])
+ (gates/'integration.json').write_text(json.dumps(integration))
+ os.chown(gates/'integration.json',23003,23003)
+ return {}
+
+def seed(v):
+ # Freeze is already installed. Write objects only; the host moves inject with
+ # advance-target, keeping the frozen trial tip and image source tree intact.
+ old=git('rev-parse','refs/heads/m5-inject')
+ with index_git() as indexed:
+  indexed('read-tree',old)
+  files={'.thala/gates/'+name:(REPO/'.thala/gates'/name).read_text()
+         for name in ('unit.json','integration.json')}
+  files['m5_gate.py']='import m5_inj_candidate\nassert m5_inj_candidate.EXPECTED == \"M5 injection candidate\"\n'
+  for path,content in files.items():
+   blob=indexed('hash-object','-w','--stdin',stdin=content)
+   indexed('update-index','--add','--cacheinfo','100644',blob,path)
+  tree=indexed('write-tree')
+  commit=indexed('commit-tree',tree,'-p',old,stdin='M5 injection gate material\n')
+ return dict(old=old,commit=commit)
+
+
+def install(v):
+ n=material(v)
+ # Reuse the scoped merge control, with INJ-09's own directory and claim.
+ return n['install'](v)
+
+def directory(v):
+ return ROOT/'INJ-09'/v['claim']
+
+def readback(v):
+ # Read only this claim in one SQLite snapshot; no unrelated fixture proof.
+ with sqlite3.connect('file:'+DB+'?mode=ro',uri=True) as db:
+  db.row_factory=sqlite3.Row
+  db.execute('BEGIN')
+  data={}
+  for key,table in [('jobs','jobs'),('results','job_results'),('evidence','evidence'),
+                   ('git_operations','git_operations'),('ships','ship_candidates'),
+                   ('candidates','candidates'),('approvals','decisions')]:
+   if key=='results':
+    sql='SELECT r.* FROM job_results r JOIN jobs j ON j.job_id=r.job_id AND j.attempt=r.attempt WHERE j.claim_id=?'
+   else: sql='SELECT * FROM '+table+' WHERE claim_id=? ORDER BY '+('requested_seq' if key=='git_operations' else 'created_seq')
+   data[key]=[dict(r) for r in db.execute(sql,(v['claim'],))]
+  data['approvals']=[r for r in data['approvals'] if r['kind'] in ('final_approval','derived_approval')]
+  data['intents']=[dict(r) for r in db.execute('SELECT i.* FROM merge_intents i JOIN git_operations g ON g.operation_id=i.operation_id WHERE g.claim_id=? ORDER BY i.created_seq',(v['claim'],))]
+  row=db.execute('SELECT view_json FROM derived_views WHERE claim_id=?',(v['claim'],)).fetchone()
+  data['questions']=json.loads(row[0])['questions'] if row else []
+  row=db.execute('SELECT closure_kind FROM claims WHERE claim_id=?',(v['claim'],)).fetchone()
+  data['closure']=row[0] if row else None
+ for key,branch in [('target','m5-inject'),('trial','m5-trial'),('main','main')]:
+  data[key]=git('rev-parse','refs/heads/'+branch)
+ marker=directory(v)/'merge/cas-ready.json'
+ data['cas']=json.loads(marker.read_text()) if marker.is_file() else None
+ data['parents']=git('show','-s','--format=%P',data['target']).split()
+ data['target_marker']=git('show',data['target']+':m5_target_moved.txt') if git('ls-tree',data['target'],'m5_target_moved.txt') else None
+ return data
+
+def commits(v):
+ old=git('rev-parse','refs/heads/m5-inject')
+ tree=git('rev-parse',old+'^{tree}')
+ # A disjoint real change makes loss of the advanced target observable in the
+ # final merge tree as well as its first parent; index uses a temporary directory.
+ with index_git() as indexed:
+  indexed('read-tree',tree)
+  blob=indexed('hash-object','-w','--stdin',stdin='M5 target movement\n')
+  indexed('update-index','--add','--cacheinfo','100644',blob,'m5_target_moved.txt')
+  tree=indexed('write-tree')
+  commit=indexed('commit-tree',tree,'-p',old,stdin='M5 injection target\n')
+  # A second immutable commit is for the stale-read race only, never pushed.
+  race=indexed('commit-tree',tree,'-p',old,stdin='M5 concurrent target\n')
+ return dict(old=old,commit=commit,race=race)
+
+
+def release(v):
+ (directory(v)/'merge/release').touch()
+ return {}
+
+def restore(v):
+ return material(v)['restore'](v)
+
+if __name__=='__main__':
+ v=json.load(sys.stdin)
+ print(json.dumps(globals()[sys.argv[1]](v)))
+'''
+
+C7_CASES = {
+    'F-C7R2': 'c7_b_container_advance_target_after_approval_rebinds',
+    'F-C7R3': 'c7_b_advance_target_refuses_stale_old_value',
+    'F-C7R7': 'c7_advance_target_refuses_trial_branch',
+}
+
+# Host fake Docker forwards everything to the actual Docker executable. Only a
+# successful read of this disposable container's inject tip triggers the race.
+TARGET_RACE_DOCKER = '''#!@PYTHON@
+import json, os, subprocess, sys
+from pathlib import Path
+a=sys.argv[1:]
+r=subprocess.run([@DOCKER@,*a],stdin=None,capture_output=True)
+if a[:4]==['exec','--user','thala-core',@CONTAINER@] and a[4:6]==['sh','-lc'] and a[6:]==['git -C /git/repo rev-parse refs/heads/m5-inject'] and r.returncode==0:
+ marker=Path(@MARKER@)
+ if not marker.exists():
+  old=r.stdout.decode().strip()
+  assert old==@OLD@, 'race old tip changed'
+  subprocess.run([@DOCKER@,'exec','--user','thala-core',@CONTAINER@,
+                  '/usr/bin/git','-C','/git/repo','update-ref','refs/heads/m5-inject',@RACE@,old],check=True)
+  marker.write_text(json.dumps(dict(old=old,new=@RACE@)))
+sys.stdout.buffer.write(r.stdout);sys.stderr.buffer.write(r.stderr)
+sys.exit(r.returncode)
+'''
+
+
+def _target_call(container, operation, value):
+    result = subprocess.run(['docker','exec','-i','--user','0',container,'python3','-I','-c',
+                             TARGET_SUPPORT,operation],input=json.dumps(value).encode(),
+                            capture_output=True,check=False,timeout=30)
+    if result.returncode:
+        raise _Failure(f'target {operation} 失敗：{result.stderr.decode(errors="replace")[-1000:]}')
+    data=json.loads(result.stdout)
+    if not isinstance(data,dict):
+        raise _Failure('target 讀回無法判讀')
+    return data
+
+
+def target_fixture(release, test, case):
+    """C7-B shares the exact INJ-09 claim flow; refusal cases stop before submit."""
+    directory=str(HOST_DIR)
+    sys.path.insert(0,directory)
+    try:
+        import m5_trial_driver as driver
+        return driver.container_fixture(release,test,case)
+    finally:
+        sys.path.remove(directory)
+
+
+def target_advance(ctl, container, host_root, commit, *, branch='m5-inject', race=None):
+    """Run the real thala-ctl, requiring one newly appended C7 ops record."""
+    audit=Path(host_root)/'audit/ops.jsonl'
+    previous=audit.read_bytes() if audit.exists() else b''
+    env=dict(os.environ)
+    marker=None
+    with tempfile.TemporaryDirectory(prefix='m5-target-race-') as temp:
+        if race:
+            docker=shutil.which('docker')
+            if not docker:
+                raise _Failure('找不到 docker')
+            marker=Path(temp)/'race.json'
+            wrapper=Path(temp)/'docker'
+            source=TARGET_RACE_DOCKER.replace('@PYTHON@',sys.executable)
+            for key,value in dict(DOCKER=docker,CONTAINER=container,MARKER=str(marker),
+                                  OLD=race['old'],RACE=race['race']).items():
+                source=source.replace('@'+key+'@',repr(value))
+            wrapper.write_text(source);wrapper.chmod(0o700)
+            env['PATH']=temp+os.pathsep+env.get('PATH',os.defpath)
+        result=subprocess.run([ctl,'advance-target','--repo','/git/repo','--branch',branch,
+                               '--commit',commit],env=env,stdin=subprocess.DEVNULL,
+                              capture_output=True,text=True,check=False,timeout=60)
+        if marker is not None and not marker.is_file():
+            raise _Failure('stale-read race 未執行')
+    content=audit.read_bytes()
+    if not content.startswith(previous):
+        raise _Failure('ops 舊紀錄改變')
+    rows=[json.loads(line) for line in content[len(previous):].splitlines()]
+    if len(rows)!=1 or rows[0].get('command')!='advance-target' \
+            or rows[0].get('flag_names')!=['--repo','--branch','--commit'] \
+            or rows[0].get('declared_purpose')!='c7_injection':
+        raise _Failure('advance-target 缺本次 c7_injection ops 紀錄')
+    return result
+
 class _Failure(Exception):
     pass
 

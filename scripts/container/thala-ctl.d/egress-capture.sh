@@ -174,8 +174,10 @@ thala_ctl_egress_capture_abort() {
 
 # 正式 start 的串流轉換器。conntrack 必須有 -o timestamp；tshark 只輸出白名單欄位，
 # 不依賴 tcpdump 摘要猜測 SNI、不以轉換時鐘補事件時間，也不等 EOF 才交付證據。
-# conntrack 列恆為無名（sni／dns_qname 皆 null）、ClientHello／DNS 另列一筆；JSONL 保留兩種原始列，
-# 同五元組的名稱關聯在判定端完成（thala-daemon trial_sampler::join_connection_names，finding #4）。
+# conntrack 列恆為無名（sni／dns_qname 皆 null）、ClientHello／DNS 另列一筆；每條 flow 以 NEW
+# 作起點，已有 NEW 的 DESTROY 不輸出，避免以 TCP TIME_WAIT 清理時間重新計入工作時窗。
+# 擷取期間沒有對應 NEW 時保留 DESTROY 作為首次可見事件。同五元組的名稱關聯在判定端完成
+# （thala-daemon trial_sampler::join_connection_names，finding #4）。
 # argv: session source container_addr。只保留來源位址等於目標容器的列（finding #5）：
 # host、其他容器與 dockerd 的流量在這裡丟棄，不進入 JSONL。
 thala_ctl_egress_capture_decode() {
@@ -186,6 +188,7 @@ from decimal import Decimal
 
 session, source, target_text = sys.argv[1:4]
 target = ipaddress.IPv4Address(target_text)
+active_conntrack_flows = set()
 
 def is_target(ip):
     try:
@@ -203,14 +206,14 @@ def address(ip, port):
 for line in sys.stdin:
     sni = qname = None
     if source == "conntrack":
-        flow = re.search(r'\[(?:NEW|DESTROY)\]\s+(tcp|udp)\b.*?\bsrc=(\S+)\s+dst=(\S+)\s+sport=(\d+)\s+dport=(\d+)', line)
+        flow = re.search(r'\[(NEW|DESTROY)\]\s+(tcp|udp)\b.*?\bsrc=(\S+)\s+dst=(\S+)\s+sport=(\d+)\s+dport=(\d+)', line)
         if not flow:
             continue  # conntrack also reports protocols without TCP/UDP ports.
         stamp = re.match(r'^\s*\[(\d+\.\d+)\]', line)
         if not stamp:
             raise ValueError("conntrack event has no original timestamp")
         timestamp = stamp.group(1)
-        proto, src, dst, sport, dport = flow.groups()
+        event_type, proto, src, dst, sport, dport = flow.groups()
     else:
         # https://www.wireshark.org/docs/man-pages/tshark.html (-T fields, -e, -E)
         fields = line.rstrip("\r\n").split("\t")
@@ -222,6 +225,15 @@ for line in sys.stdin:
         sni, qname = sni.rstrip(".") or None, qname.rstrip(".") or None
     if not is_target(src):
         continue
+    if source == "conntrack":
+        flow_key = (proto, address(src, sport), address(dst, dport))
+        if event_type == "NEW":
+            if flow_key in active_conntrack_flows:
+                continue
+            active_conntrack_flows.add(flow_key)
+        elif flow_key in active_conntrack_flows:
+            active_conntrack_flows.remove(flow_key)
+            continue
     if not re.fullmatch(r'\d+(?:\.\d+)?', timestamp):
         raise ValueError("capture event has no original timestamp")
     observed = int(Decimal(timestamp) * 1000)

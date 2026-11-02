@@ -1143,7 +1143,7 @@ while true; do sleep 1; done
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let events = loop {
         let events = load_host_events(&egress).expect("start must write only fixed-schema JSONL");
-        if events.len() >= 6 {
+        if events.len() >= 5 {
             break events;
         }
         assert!(
@@ -1152,11 +1152,11 @@ while true; do sleep 1; done
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    // 目標容器 172.17.0.2 的 conntrack 4 筆 + docker0 2 筆；其餘來源全部排除。
+    // 目標容器 172.17.0.2 的 conntrack flow 起點 3 筆 + docker0 2 筆；其餘來源全部排除。
     assert_eq!(
         events.len(),
-        6,
-        "only target-container events are retained, each with its original time"
+        5,
+        "only target-container flow starts and name evidence are retained"
     );
     assert!(
         events
@@ -1170,9 +1170,12 @@ while true; do sleep 1; done
     assert!(events
         .iter()
         .any(|e| e.observed_unix_ms == 1729814400010 && e.proto == "tcp"));
-    assert!(events
-        .iter()
-        .any(|e| e.observed_unix_ms == 1729814400090 && e.proto == "tcp"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.observed_unix_ms == 1729814400090 && e.proto == "tcp"),
+        "a DESTROY after a matching NEW must not be emitted as a separate event"
+    );
     assert!(events.iter().any(
         |e| e.observed_unix_ms == 1729814400020 && e.sni.as_deref() == Some("blocked.example")
     ));

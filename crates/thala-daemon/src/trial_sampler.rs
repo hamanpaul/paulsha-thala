@@ -721,6 +721,44 @@ mod tests {
     use thala_domain::ids::Seq;
     use thala_domain::judgment_provider::JudgmentProxyRefusalReason;
 
+    #[cfg(unix)]
+    fn decode_live_conntrack(input: &str) -> Vec<EgressHostEventRecord> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/container/thala-ctl.d/egress-capture.sh");
+        let mut child = Command::new("bash")
+            .args([
+                "-c",
+                "source \"$1\"; thala_ctl_egress_capture_decode unit conntrack 172.17.0.2",
+                "test",
+            ])
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash decoder");
+        child
+            .stdin
+            .take()
+            .expect("decoder stdin")
+            .write_all(input.as_bytes())
+            .expect("write conntrack fixture");
+        let output = child.wait_with_output().expect("decoder output");
+        assert!(
+            output.status.success(),
+            "decoder failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("decoder UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("host event JSON"))
+            .collect()
+    }
+
     fn sample_row(uid: Option<u32>, remote: &str) -> ProcNetRow {
         ProcNetRow {
             proto: "tcp".into(),
@@ -750,6 +788,91 @@ mod tests {
             bytes_down: 20,
             recorded_seq: Seq(1),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_conntrack_destroy_after_job_terminal_does_not_become_container_egress() {
+        let events = decode_live_conntrack(concat!(
+            "[1.000000] [NEW] tcp 6 120 SYN_SENT src=172.17.0.2 dst=203.0.113.10 sport=45001 dport=443\n",
+            "[121.000000] [DESTROY] tcp 6 src=172.17.0.2 dst=203.0.113.10 sport=45001 dport=443\n",
+        ));
+        let mut host_events = events;
+        host_events.push(EgressHostEventRecord {
+            observed_unix_ms: 1_005,
+            container_addr: "172.17.0.2:45001".into(),
+            remote_addr: "203.0.113.10:443".into(),
+            proto: "tcp".into(),
+            sni: Some("api.anthropic.com".into()),
+            dns_qname: None,
+            session: "unit".into(),
+        });
+        let connection = thala_store::connection::open_in_memory().expect("in-memory store");
+        let job = JobRef {
+            job: thala_domain::ids::JobId::from("late-destroy"),
+            attempt: 1,
+        };
+        let verdicts = container_egress_verdict(
+            &connection,
+            (0, 121_000),
+            &host_events,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            23_013,
+            &[(job, 1_000, 2_000)],
+        )
+        .expect("container egress verdict");
+        assert!(
+            verdicts.is_empty(),
+            "the NEW event belongs to the job window; its late DESTROY must not become container egress: {verdicts:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_conntrack_destroy_after_proxy_close_does_not_become_proxy_bypass() {
+        let mut events = decode_live_conntrack(concat!(
+            "[1.500000] [NEW] tcp 6 120 SYN_SENT src=172.17.0.2 dst=203.0.113.9 sport=45000 dport=443\n",
+            "[121.500000] [DESTROY] tcp 6 src=172.17.0.2 dst=203.0.113.9 sport=45000 dport=443\n",
+        ));
+        events.push(EgressHostEventRecord {
+            observed_unix_ms: 1_505,
+            container_addr: "172.17.0.2:45000".into(),
+            remote_addr: "203.0.113.9:443".into(),
+            proto: "tcp".into(),
+            sni: Some("api.typesafe.ai".into()),
+            dns_qname: None,
+            session: "unit".into(),
+        });
+        let connection = thala_store::connection::open_in_memory().expect("in-memory store");
+        let proxies = [sample_proxy_event("proxy", Some("203.0.113.9:443"), None)];
+        let verdicts = container_egress_verdict(
+            &connection,
+            (0, 121_500),
+            &events,
+            &proxies,
+            &BTreeSet::from(["api.typesafe.ai".into()]),
+            &BTreeSet::new(),
+            23_013,
+            &[],
+        )
+        .expect("container egress verdict");
+        assert!(
+            verdicts.is_empty(),
+            "the flow began during the proxy call; its late DESTROY must not become bypass: {verdicts:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_conntrack_destroy_without_observed_new_is_retained() {
+        let events = decode_live_conntrack(
+            "[121.000000] [DESTROY] tcp 6 src=172.17.0.2 dst=203.0.113.10 sport=45001 dport=443\n",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].observed_unix_ms, 121_000);
+        assert_eq!(events[0].container_addr, "172.17.0.2:45001");
     }
 
     #[test]

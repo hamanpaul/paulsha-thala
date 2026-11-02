@@ -565,6 +565,11 @@ class TrialDriverTests(unittest.TestCase):
             stack.enter_context(patch.dict(os.environ, self.env, clear=True))
             stack.enter_context(contextlib.redirect_stdout(stdout))
             stack.enter_context(contextlib.redirect_stderr(stderr))
+            if type(self) is TrialDriverTests:
+                # Generic orchestration tests do not launch Docker; the complete
+                # INJ-01 path has its own PATH-only fake Docker below.
+                stack.enter_context(patch.object(self.module, '_ci_test_container', return_value='fake'))
+                stack.enter_context(patch.object(self.module, '_container', return_value={}))
             rc = self.module.main(args + ["--out", str(self.out), "--run-id", "r1",
                                           "--thala-ctl", str(self.ctl)])
         return rc, stdout.getvalue() + stderr.getvalue()
@@ -743,8 +748,8 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(rc, 3, output)
         self.assertIn("NOT_COUNTED INJ-01", output)
         calls = self.calls()
-        self.assertEqual(calls[:7], [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"),
-                                     submit("INJ-01"), STATUS, inspect(claim, "j-plan@1")])
+        self.assertEqual(calls[:6], [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"),
+                                     submit("INJ-01"), STATUS])
         self.assertNotIn(DOCTOR, calls)
         self.assert_not_counted_record(self.records()[0], "core_kill", claim, "lane-7")
         path = self.claims_dir / f"{claim}.json"
@@ -760,40 +765,35 @@ class TrialDriverTests(unittest.TestCase):
         # Everything else is the claude haiku minimal spec of the fixture template.
         for key in ("workflow", "spec", "authorization", "budget"):
             for field, value in template[key].items() if isinstance(template[key], dict) else ():
-                if field not in ("id", "owner", "measurement_freeze"):
+                if field not in ("id", "owner", "measurement_freeze", "goal"):
                     self.assertEqual(record[key][field], value, (key, field))
         self.assertEqual(record["workflow"], template["workflow"])
+        self.assertEqual(record["spec"]["goal"],claim)
 
-    def test_precondition_met_without_injection_fails_without_evidence(self):
-        for key, persona in (("INJ-01", "builder"),):
-            with self.subTest(scenario=key):
-                self.reset()
-                claim = self.arrange(key, fake=True)
-                self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j1"])],
-                                                          "runtime": {}, "degraded": False})
-                self.answers[" ".join(inspect(claim, "j1@1"))] = inspected(persona, LAUNCHED)
-                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", key])
-                self.assertEqual(rc, 4, output)
-                self.assertIn(f"FAILED {key} 注入動作尚未實作", output)
-                self.assertNotIn("NOT_COUNTED", output)
-                self.assertNotIn(DOCTOR, self.calls())
-                self.assertFalse((self.out / "faults").exists())
+    def test_builder_running_without_reservation_never_injects(self):
+        claim = self.arrange('INJ-01',fake=True)
+        view = claim_view(claim,lane='lane-7',running=['j1'])
+        job = dict(job_id='j1',attempt=1,claim_id=claim,persona='builder',state='launched',
+                   agent_harness='claude',agent_model='claude-haiku-5-5',pid=123,
+                   generation=1,process_start_time=1,nonce='job',runtime_instance_id='instance')
+        data = dict(jobs=[job],instance='instance',daemon={},core=dict(pid=42,process_start_time=2,
+                    nonce='core',build='a'*64,runtime_instance_id='instance'),ledger=[])
+        self.assertIsNone(self.module._core_builder(claim,{'claims':[view]},data))
 
     def test_precondition_needs_a_launched_job_of_the_scenario_persona(self):
         for label, persona, state, answer in (
-                ("ready builder", "builder", "ready", None),
-                ("terminal builder", "builder", {"terminal": {"collected": False}}, None),
-                ("launched reviewer", "reviewer", LAUNCHED, None),
-                ("collected between reads", None, None, refused("找不到指定 job"))):
-            with self.subTest(label):
-                self.reset()
-                claim = self.arrange("INJ-01", fake=True)
-                self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j1"])],
-                                                          "runtime": {}, "degraded": False})
-                self.answers[" ".join(inspect(claim, "j1@1"))] = answer or inspected(persona, state)
-                rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
-                self.assertEqual(rc, 3, output)
-                self.assertIn("NOT_COUNTED INJ-01", output)
+                ('ready builder','builder','ready',None),
+                ('terminal builder','builder',{'terminal':{'collected':False}},None),
+                ('launched reviewer','reviewer',LAUNCHED,None),
+                ('collected between reads',None,None,refused('找不到指定 job'))):
+            with self.subTest(label=label):
+                claim = 'own'
+                self.answers[' '.join(inspect(claim,'j1@1'))] = answer or inspected(persona,state)
+                self.responses.write_text(json.dumps(self.answers))
+                status = {'claims':[claim_view(claim,lane='lane-7',running=['j1'])]}
+                with patch.dict(os.environ,self.env,clear=True):
+                    readback = self.module.Readback(str(self.ctl),claim,status)
+                    self.assertFalse(self.module._persona_running('builder')(readback))
 
     def test_fake_requires_generated_bundle_before_any_call(self):
         cases = (("no marker", {"fake": False}),
@@ -867,7 +867,14 @@ class TrialDriverTests(unittest.TestCase):
                 self.assertIn("FAILED", output)
                 self.assertNotIn("NOT_COUNTED", output)
                 self.assertEqual(self.calls(), calls)
-                self.assertFalse(self.out.exists())
+                if command == submit('INJ-01'):
+                    # The installed shim is retained for diagnosis, with failed
+                    # (never converged) evidence even when submit was refused.
+                    record, = self.records()
+                    self.assertFalse(record['precondition_met'])
+                    self.assertIsNone(record['converged_unix'])
+                else:
+                    self.assertFalse(self.out.exists())
 
     def test_lane_needs_exactly_one_owner_signoff_for_the_scenario(self):
         batch = {"subject": "lane_open", "subject_ref": "INJ-01", "note": "batch", "signed_date": "2026-10-20"}
@@ -1924,7 +1931,7 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
-        for case in ('F-INJ-02', 'F-INJ-03', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
+        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
             with self.subTest(case=case):
                 result = self.run_m5('--case', case)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1936,7 +1943,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-02", "F-INJ-03", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2803,6 +2810,228 @@ class RecoveryDriverTests(unittest.TestCase):
         self.assertFalse(self.module._recovery_converged('INJ-03', self.claim, self.ready, self.final))
 
 
+class CoreKillDriverTests(unittest.TestCase):
+    setUp = RecoveryDriverTests.setUp
+    ok = staticmethod(TrialDriverTests.ok)
+    write_bundle = TrialDriverTests.write_bundle
+    arrange = TrialDriverTests.arrange
+    calls = TrialDriverTests.calls
+    run_driver = TrialDriverTests.run_driver
+    records = TrialDriverTests.records
+    docker_calls = InjectionDriverTests.docker_calls
+    execute = InjectionDriverTests.execute
+    prepare = RecoveryDriverTests.prepare
+    def prepare_core(self):
+        self.prepare('INJ-01')
+        self.job.update(persona='builder', agent_model='claude-haiku-5-5', reservation_id='reserve-own')
+        self.ready.update(jobs=[dict(self.job)], core=dict(pid=77, process_start_time=7,
+            nonce='core-1', build='a'*64, runtime_instance_id='instance-1'))
+        self.ledger = [dict(reservation_id='reserve-own', kind='reserve', amount=10,
+                            job_id=None, attempt=None),
+                       dict(reservation_id='reserve-own', kind='bind', amount=10,
+                            job_id=self.job['job_id'], attempt=1)]
+        self.ready['ledger'] = list(self.ledger)
+        self.restarted = json.loads(json.dumps(self.ready))
+        self.restarted['core'].update(pid=88, process_start_time=8, nonce='core-2')
+        self.final = json.loads(json.dumps(self.restarted))
+        self.final['jobs'][0].update(state='terminal', terminal_collected=1)
+        self.final['results'] = [dict(self.result, acceptance='applied', outcome='completed', mismatch_json=None)]
+        self.final['ledger'] += [dict(self.ledger[1], kind='settle', amount=4,
+                                     settlement_key='job-injected:1:terminal'),
+                                 dict(self.ledger[1], kind='release', amount=10)]
+        self.audit = dict(scope='claim', reserved_total=10, settled_total=0, released_total=0,
+                          open_total=10, double_settled=[], orphan_reservations=[], budgets_over_limit=[],
+                          open_holds=[], stale_holds=[], slots_peak=1, limit=4)
+        self.final_audit = dict(self.audit, settled_total=4, released_total=10, open_total=0)
+        self.answers['exec trial reservation audit'] = [ok_json([self.audit]), ok_json([self.final_audit])]
+        own = claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])
+        self.answers[' '.join(STATUS)] = [ok_json({'claims':[own], 'active_jobs':1}),
+            ok_json({'claims':[dict(own,closed=True,running_jobs=[])], 'active_jobs':0})]
+        self.spec.update(readback=[{'body':self.ready},{'body':self.restarted},{'body':self.final}],
+                         **{'kill-core':{}})
+
+    def test_m5_inj01_core_kill_mid_builder_keeps_generation_and_budget(self):
+        self.prepare_core()
+        rc, output = self.execute('INJ-01')
+        self.assertEqual(rc,0,output)
+        record, = self.records()
+        self.assertEqual(record['lost_jobs'],0)
+        self.assertTrue(record['precondition_met'])
+        self.assertIsNotNone(record['converged_unix'])
+        ops = [c['argv'][-1] for c in self.docker_calls()]
+        self.assertLess(ops.index('kill-core'),ops.index('release'))
+        self.assertEqual(ops[ops.index('kill-core')+1:ops.index('release')], ['readback'])
+        self.assertEqual(self.calls().count(['exec','trial','reservation','audit']),2)
+        self.assertFalse(record['witness_consistent'])
+
+    def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
+        self.prepare_core()
+        self.spec['inspect']['body'][0]['Config']['Labels']['thala.flavor'] = 'ci-release'
+        self.answers[' '.join(STATUS)] = ok_json({'claims':[claim_view(self.claim,lane='lane-7')]})
+        rc, output = self.execute('INJ-01')
+        self.assertEqual(rc,3,output)
+        self.assertIn('NOT_COUNTED INJ-01',output)
+        self.assertEqual([c['argv'][0] for c in self.docker_calls()],['inspect'])
+        self.assertFalse(self.records()[0]['precondition_met'])
+
+    def test_ci_release_with_running_builder_refuses_injection(self):
+        self.prepare_core()
+        self.spec['inspect']['body'][0]['Config']['Labels']['thala.flavor'] = 'ci-release'
+        self.answers[' '.join(inspect(self.claim,'job-injected@1'))] = inspected('builder',LAUNCHED)
+        rc, output = self.execute('INJ-01')
+        self.assertEqual(rc,4,output)
+        self.assertIn('注入只允許 ci-test',output)
+        self.assertEqual([c['argv'][0] for c in self.docker_calls()],['inspect'])
+
+    def test_core_precondition_requires_own_open_reservation_and_launched_builder(self):
+        for change in (lambda d:d.update(ledger=[]),
+                       lambda d:d['ledger'].append(dict(d['ledger'][1],kind='settle')),
+                       lambda d:d['ledger'][1].update(job_id='other'),
+                       lambda d:d['jobs'][0].update(persona='reviewer'),
+                       lambda d:d['jobs'][0].update(state='ready')):
+            with self.subTest(change=change):
+                self.setUp(); self.prepare_core(); change(self.ready)
+                self.spec['readback'] = {'body':self.ready}
+                rc, output = self.execute('INJ-01')
+                self.assertEqual(rc,3,output)
+                self.assertEqual(self.records()[0]['injected_unix'],0)
+                self.assertFalse(any(c['argv'][-1]=='kill-core' for c in self.docker_calls()))
+
+    def test_core_recovery_rejects_identity_changes_retries_and_lost_jobs(self):
+        changes = [lambda d:d['jobs'].clear(),
+                   lambda d:d['jobs'].append(dict(d['jobs'][0],attempt=2)),
+                   lambda d:d.update(instance='new'),
+                   lambda d:d['core'].update(pid=77),
+                   lambda d:d['results'][0].update(acceptance='history_only')]
+        changes += [(lambda d,k=k:d['jobs'][0].update({k:'changed'}))
+                    for k in ('generation','pid','process_start_time','nonce','runtime_instance_id')]
+        for change in changes:
+            with self.subTest(change=change):
+                self.setUp(); self.prepare_core(); change(self.final)
+                rc, output = self.execute('INJ-01')
+                self.assertEqual(rc,4,output)
+                self.assertIsNone(self.records()[0]['converged_unix'])
+                self.assertNotIn('restore',[c['argv'][-1] for c in self.docker_calls()])
+                if not self.final['jobs']:
+                    self.assertEqual(self.records()[0]['lost_jobs'],1)
+
+    def test_core_audit_missing_unreadable_or_double_settle_fails_closed(self):
+        for answer in (ok_json([]), ok_json({}), ok_text('unavailable'),
+                       refused('audit unavailable'), ok_json([dict(scope='claim')]),
+                       ok_json([dict(scope='claim',double_settled=['reserve-own'])])):
+            with self.subTest(answer=answer):
+                self.setUp(); self.prepare_core()
+                self.answers['exec trial reservation audit'] = answer
+                rc, output = self.execute('INJ-01')
+                self.assertEqual(rc,4,output)
+                self.assertFalse(any(c['argv'][-1]=='kill-core' for c in self.docker_calls()))
+
+    def test_core_final_audit_and_own_settlement_are_both_required(self):
+        for change in (lambda s:s.final['ledger'].pop(2),
+                       lambda s:s.final['ledger'].append(dict(s.final['ledger'][2])),
+                       lambda s:s.final_audit.update(double_settled=['other-reservation']),
+                       lambda s:s.final_audit.update(open_total=10)):
+            with self.subTest(change=change):
+                self.setUp(); self.prepare_core(); change(self)
+                self.answers['exec trial reservation audit'] = [ok_json([self.audit]), ok_json([self.final_audit])]
+                rc, output = self.execute('INJ-01')
+                self.assertEqual(rc,4,output)
+                self.assertNotIn('OK INJ-',output)
+                self.assertNotIn('restore',[c['argv'][-1] for c in self.docker_calls()])
+
+    def test_core_kill_or_missing_replacement_preserves_scene(self):
+        for failure in ('kill','restart'):
+            with self.subTest(failure=failure):
+                self.setUp(); self.prepare_core()
+                if failure == 'kill': self.spec['kill-core'] = {'rc':1}
+                else: self.spec['readback'] = {'body':self.ready}
+                rc, output = self.execute('INJ-01')
+                self.assertEqual(rc,4,output)
+                self.assertNotIn('release',[c['argv'][-1] for c in self.docker_calls()])
+                self.assertNotIn('restore',[c['argv'][-1] for c in self.docker_calls()])
+
+
+class CoreKillMaterialTests(unittest.TestCase):
+    setUp = InjectionMaterialTests.setUp
+    launch = InjectionMaterialTests.launch
+    def core_material(self):
+        spec = importlib.util.spec_from_file_location('core_material',CLAIM_TEMPLATE.with_name('core_kill.py'))
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        module.material = lambda v:self.module.__dict__
+        return module
+
+    def test_core_shim_holds_only_the_injection_builder(self):
+        core = self.core_material()
+        self.value.update(scenario='INJ-01',claim='inject-inj-01-r1',probe='raise SystemExit(0)')
+        core.install(dict(self.value))
+        own = self.launch(self.value['claim'])['scenario']
+        self.assertIn('wait_for_release_file',own)
+        self.assertEqual(own['model'],'claude-haiku-5-5')
+        self.assertNotIn('wait_for_release_file',self.launch(self.value['claim'],persona='reviewer')['scenario'])
+        self.assertIsNone(self.launch('cohort')['scenario'])
+        self.module.restore(self.value)
+        self.assertEqual(self.wrapper.read_bytes(),self.before)
+
+    def test_core_kill_rechecks_runtime_and_own_job_before_sigkill(self):
+        core = self.core_material()
+        identity = dict(pid=123,process_start_time=456,nonce='core-1')
+        builder = dict(job_id='own',attempt=1,state='launched',persona='builder',generation=4)
+        before = dict(core=identity,instance='same',jobs=[builder],ledger=[{'kind':'reserve'}])
+        value = dict(before=before,job='own@1',builder=builder)
+        with patch.object(core,'readback',return_value=before), \
+                patch.object(core,'process_identity',return_value=('thala-core',456)), \
+                patch.object(core.os,'kill') as kill:
+            core.kill_core(value)
+            kill.assert_called_once_with(123,signal.SIGKILL)
+        for change in (dict(core=dict(identity,pid=999)),dict(jobs=[]),dict(ledger=[])):
+            with patch.object(core,'readback',return_value=dict(before,**change)), \
+                    patch.object(core.os,'kill') as kill:
+                with self.assertRaises(AssertionError): core.kill_core(value)
+                kill.assert_not_called()
+
+    def test_core_readback_joins_reserve_via_own_bind_without_writing_store(self):
+        core = self.core_material()
+        core.STATE = self.root / 'state'; core.STATE.mkdir()
+        core.INSTANCE = self.root / 'instance'; core.INSTANCE.write_text('same')
+        (core.STATE / 'core-runtime.json').write_text(json.dumps({'pid':123,'nonce':'core'}))
+        (core.STATE / 'daemon-ready.json').write_text(json.dumps({'daemon_pid':42}))
+        self.module.DB = str(core.STATE / 'state.db')
+        self.module.RUNTIME = self.root / 'runtime'
+        with sqlite3.connect(self.module.DB) as db:
+            db.executescript("""
+CREATE TABLE jobs(job_id,attempt,claim_id);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(origin_job_id,origin_attempt,claim_id);
+CREATE TABLE budget_ledger(reservation_id,kind,job_id,attempt,seq);
+INSERT INTO jobs VALUES ('own-job',1,'own'),('other-job',1,'cohort');
+INSERT INTO budget_ledger VALUES ('own-reserve','reserve',NULL,NULL,1),
+ ('own-reserve','bind','own-job',1,2),('other-reserve','reserve',NULL,NULL,3),
+ ('other-reserve','bind','other-job',1,4);
+""")
+        before = Path(self.module.DB).read_bytes()
+        data = core.readback(dict(self.value,claim='own'))
+        self.assertEqual([j['job_id'] for j in data['jobs']],['own-job'])
+        self.assertEqual([r['kind'] for r in data['ledger']],['reserve','bind'])
+        self.assertEqual({r['reservation_id'] for r in data['ledger']},{'own-reserve'})
+        self.assertEqual(data['core'],{'pid':123,'nonce':'core'})
+        self.assertEqual(data['instance'],'same')
+        self.assertEqual(Path(self.module.DB).read_bytes(),before)
+
+    def test_core_pid_reuse_or_wrong_executable_never_receives_a_signal(self):
+        core = self.core_material()
+        builder = dict(job_id='own',attempt=1,state='launched',persona='builder')
+        data = dict(core=dict(pid=123,process_start_time=456),instance='same',
+                    jobs=[builder],ledger=[{'kind':'reserve'}])
+        value = dict(before=data,builder=builder,job='own@1')
+        for identity in (('thala-core',999),('thala-daemon',456)):
+            with patch.object(core,'readback',return_value=data), \
+                    patch.object(core,'process_identity',return_value=identity), \
+                    patch.object(core.os,'kill') as kill:
+                with self.assertRaises(AssertionError): core.kill_core(value)
+                kill.assert_not_called()
+
+
 class InjectionContainerDispatchTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -2869,7 +3098,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertTrue(all('--read-only' in a and '--security-opt=no-new-privileges' in a for a in boots))
 
     def test_recovery_cases_dispatch_fake_driver_with_owned_restart_volumes(self):
-        for case in ('F-INJ-02','F-INJ-03'):
+        for case in ('F-INJ-01','F-INJ-02','F-INJ-03'):
             with self.subTest(case=case):
                 self.setUp()
                 rc, output = self.run_case(case)

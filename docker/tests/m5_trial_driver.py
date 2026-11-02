@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-02／03／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+產品命令經 thala-ctl 操作；INJ-01／02／03／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交一張專用 claim（issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
@@ -13,7 +13,7 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-02／03／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。INJ-01／02／03／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
@@ -165,7 +165,8 @@ class Readback:
 
 
 def _persona_running(persona: str) -> Callable[[Readback], bool]:
-    # INJ-01 的「≥1 筆已 Reserve 未 Settle」：Launched job 的預留在收取結果前不會 Settle。
+    # Persona-only readback for the generic orchestration tests; INJ-01 uses
+    # _core_builder plus trial reservation audit before destructive injection.
     return lambda readback: persona in readback.running_personas()
 
 
@@ -290,7 +291,7 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
-        if scenario in ("INJ-02", "INJ-03", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
+        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
             record["spec"]["goal"] = claim
         if scenario == "INJ-03":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate", "merge", "create_candidate_ref", "delete_branch"]
@@ -369,7 +370,7 @@ def _injection_plan(claim):
     return plan
 
 
-def _ci_test_container():
+def _ci_test_container(*, precondition_only=False):
     container = os.environ.get('THALA_CONTAINER', 'thala-runtime')
     result = subprocess.run(['docker', 'inspect', container], capture_output=True, check=False,
                             stdin=subprocess.DEVNULL, timeout=30)
@@ -377,6 +378,8 @@ def _ci_test_container():
         flavor = json.loads(result.stdout)[0]['Config']['Labels']['thala.flavor']
     except (ValueError, KeyError, IndexError, TypeError):
         raise _Failure('ci-test 容器讀回失敗') from None
+    if not result.returncode and precondition_only and flavor == 'ci-release':
+        return None  # F-INJ-12 observes only; never installs a shim or injects.
     if result.returncode or flavor != 'ci-test':
         raise _Failure('注入只允許 ci-test 容器')
     return container
@@ -880,10 +883,205 @@ def _run_recovery(args, ctl):
     return 0
 
 
+# INJ-01 uses the same ci-test shim protocol as INJ-02, but kills only Core.
+CORE_KILL_SUPPORT = CLAIM_TEMPLATE.with_name('core_kill.py')
+
+
+def _reservation_audit(ctl, *, drained=False):
+    code, heading, body = _ctl(ctl, 'exec', 'trial', 'reservation', 'audit')
+    rows = _json_body(body) if code == 0 and heading == OK_HEADING else None
+    if not isinstance(rows, list) or not rows:
+        raise _Failure('reservation audit 讀回失敗')
+    numbers = ('reserved_total', 'settled_total', 'released_total', 'open_total', 'slots_peak', 'limit')
+    lists = ('double_settled', 'orphan_reservations', 'budgets_over_limit', 'open_holds', 'stale_holds')
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get('scope'), str) \
+                or any(type(row.get(k)) is not int or row[k] < 0 for k in numbers) \
+                or any(not isinstance(row.get(k), list) for k in lists):
+            raise _Failure('reservation audit 輸出無法判讀')
+        if row['double_settled'] or row['budgets_over_limit'] or row['slots_peak'] > row['limit'] \
+                or (drained and (row['open_total'] or any(row[k] for k in lists))):
+            raise _Failure('reservation audit 未通過')
+    return rows
+
+
+def _core_builder(claim, status, data):
+    view = _claim_view(status, claim)
+    if not view or view.get('closed') is not False or not data.get('instance') \
+            or not isinstance(data.get('core'), dict) or not isinstance(data.get('daemon'), dict):
+        return None
+    core = data['core']
+    if any(core.get(k) is None for k in ('pid','process_start_time','nonce','build')) \
+            or core.get('runtime_instance_id') != data['instance']:
+        return None
+    for job in data.get('jobs', []):
+        if job.get('claim_id') != claim or job.get('persona') != 'builder' \
+                or job.get('state') != 'launched' \
+                or (job.get('agent_harness'),job.get('agent_model')) != ('claude','claude-haiku-5-5') \
+                or job.get('runtime_instance_id') != data['instance'] \
+                or any(job.get(k) is None for k in ('pid','process_start_time','nonce','generation')) \
+                or {'job':job['job_id'],'attempt':job['attempt']} not in view.get('running_jobs', []):
+            continue
+        rows = [r for r in data.get('ledger', []) if r.get('reservation_id') == job.get('reservation_id')]
+        reserve = [r for r in rows if r.get('kind') == 'reserve']
+        bind = [r for r in rows if r.get('kind') == 'bind'
+                and (r.get('job_id'),r.get('attempt')) == (job['job_id'],job['attempt'])]
+        if len(reserve) == 1 and reserve[0].get('amount',0) > 0 and len(bind) == 1 \
+                and not any(r.get('kind') in ('settle','release') for r in rows):
+            return job
+    return None
+
+
+def _core_reattached(claim, before, after):
+    try:
+        if before['instance'] != after['instance'] or before['daemon'] != after['daemon']:
+            return False
+        old, new = before['core'], after['core']
+        if old['pid'] == new['pid'] or old['nonce'] == new['nonce'] \
+                or old['build'] != new['build'] or new['runtime_instance_id'] != before['instance']:
+            return False
+        m4 = _fixture_module('m5_core_kill_m4', Path(__file__).with_name('wp14.py'))
+        for job in before['jobs']:
+            if job['claim_id'] != claim:
+                return False
+            current = [j for j in after['jobs'] if j['job_id'] == job['job_id']]
+            if len(current) != 1 or current[0]['attempt'] != job['attempt']:
+                return False  # neither loss nor another attempt is acceptable
+            if job['state'] == 'launched':
+                m4.same_job(job, current[0])
+        return True
+    except (AssertionError, KeyError, TypeError):
+        return False
+
+
+def _core_settled(claim, before, after, builder):
+    if not _core_reattached(claim, before, after):
+        return False
+    key = (builder['job_id'],builder['attempt'])
+    jobs = [j for j in after['jobs'] if (j['job_id'],j['attempt']) == key]
+    results = [r for r in after.get('results',[]) if (r.get('job_id'),r.get('attempt')) == key]
+    rows = [r for r in after.get('ledger',[]) if r.get('reservation_id') == builder['reservation_id']]
+    settles = [r for r in rows if r.get('kind') == 'settle']
+    releases = [r for r in rows if r.get('kind') == 'release']
+    return (len(jobs) == 1 and jobs[0].get('terminal_collected') == 1
+            and len(results) == 1 and results[0].get('acceptance') == 'applied'
+            and results[0].get('outcome') == 'completed'
+            and not json.loads(results[0].get('mismatch_json') or '[]')
+            and len(settles) == 1 and len(releases) == 1
+            and (settles[0].get('job_id'),settles[0].get('attempt')) == key
+            and settles[0].get('settlement_key') == f'{key[0]}:{key[1]}:terminal')
+
+
+def _run_core_kill(args, ctl):
+    bundle = _load_bundle(True)
+    _ensure_freeze(ctl,bundle,True)
+    lane = _open_lane(ctl,bundle,args.scenario,args.run_id)
+    container = _ci_test_container(precondition_only=True)
+    claim = f'inject-{args.scenario.lower()}-{args.run_id}'
+    if container is None:
+        # Preserve F-INJ-12's ci-release-only negative fixture. It deliberately
+        # has no usable builder harness, and may never reach a destructive step.
+        _submit_claim(ctl,bundle,args.scenario,lane,args.run_id)
+        if _wait_precondition(ctl,SCENARIOS[args.scenario],claim):
+            raise _Failure('注入只允許 ci-test 容器')
+        _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,0,False,None,
+                {'fail':{'reasons':['precondition 未滿足']}},NO_FACTS))
+        print(f'NOT_COUNTED {args.scenario} precondition 未滿足，未注入',file=sys.stderr)
+        return 3
+    value = dict(claim=claim,scenario=args.scenario,plan=_injection_plan(claim),
+                 probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text())
+    def call(operation):
+        return _container(container,operation,value,support=CORE_KILL_SUPPORT)
+    met, injected, converged, failure, rc = False, 0, None, None, 4
+    before, after = None, None
+    try:
+        call('install')
+        _submit_claim(ctl,bundle,args.scenario,lane,args.run_id)
+        deadline = time.monotonic()+PRECONDITION_TIMEOUT_S
+        while True:
+            before = call('readback')
+            builder = _core_builder(claim,_status(ctl),before)
+            if builder:
+                audit = _reservation_audit(ctl)
+                if not any(row['open_total'] > 0 for row in audit):
+                    raise _Failure('reservation audit 缺少未結算的 Reserve')
+                break
+            if time.monotonic() >= deadline:
+                rc = 3
+                raise _Failure('precondition 未滿足，未注入')
+            time.sleep(POLL_INTERVAL_S)
+        value.update(before=before,builder=builder,job=f"{builder['job_id']}@{builder['attempt']}")
+        met, injected = True, int(time.time())
+        call('kill-core')
+        deadline = time.monotonic()+CONVERGENCE_TIMEOUT_S
+        while True:
+            after = call('readback')
+            if _core_reattached(claim,before,after):
+                # Verify that the held builder itself is still launched before
+                # allowing it to finish; terminal history cannot prove reattach.
+                current = [j for j in after['jobs'] if j['job_id'] == builder['job_id']]
+                if current[0].get('state') == 'launched':
+                    break
+            if time.monotonic() >= deadline:
+                raise _Failure('Core 未以同 generation 接回本注入 claim 的 job')
+            time.sleep(POLL_INTERVAL_S)
+        call('release')
+        deadline = time.monotonic()+CONVERGENCE_TIMEOUT_S
+        while True:
+            after = call('readback')
+            if _core_settled(claim,before,after,builder):
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('本注入 claim 的 job／budget 未通過收斂檢查')
+            time.sleep(POLL_INTERVAL_S)
+        code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
+        if code or heading != OK_HEADING:
+            raise _Failure('注入 claim 結案失敗')
+        deadline = time.monotonic()+CONVERGENCE_TIMEOUT_S
+        while True:
+            status = _status(ctl)
+            view = _claim_view(status,claim)
+            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('注入 claim 尚未結案／收取')
+            time.sleep(POLL_INTERVAL_S)
+        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
+        if code or heading != OK_HEADING:
+            raise _Failure('drain 未完成')
+        _reservation_audit(ctl,drained=True)
+        # Read once more after drain: catch a retry or loss after the first
+        # collection, and do not let cancellation stand in for builder success.
+        after = call('readback')
+        if not _core_settled(claim,before,after,builder):
+            raise _Failure('drain 後本注入 claim 的 job／budget 不符')
+        if _verdict(ctl) != 'pass':
+            raise _Failure('exit-gate 未通過')
+        call('restore')
+        converged, rc = int(time.time()), 0
+    except (_Failure,OSError,ValueError,KeyError,TypeError,AssertionError,subprocess.SubprocessError) as error:
+        failure = str(error)
+    facts = dict(NO_FACTS)
+    if injected and before is not None and after is not None:
+        originals = {(j['job_id'],j['attempt']) for j in before.get('jobs',[])}
+        current = {(j['job_id'],j['attempt']) for j in after.get('jobs',[])}
+        facts['lost_jobs'] = len(originals-current)
+    gate = ({'fail': {'reasons': [failure]}} if not injected else _verdict(ctl)) if failure else 'pass'
+    _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,facts))
+    if failure:
+        label = 'NOT_COUNTED' if rc == 3 else 'FAILED'
+        print(f'{label} {args.scenario} {failure}，現場已保留',file=sys.stderr)
+        return rc
+    print(f'OK {args.scenario} job／budget 收斂（半邊：待 WP17-24 witness／ops）')
+    return 0
+
+
 def _run_fault(args, ctl: str) -> int:
     if args.scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
         return _run_fake_injection(args, ctl)
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
+    if args.scenario == "INJ-01" and args.fake and scenario.inject is None:
+        return _run_core_kill(args, ctl)
     recovery = args.scenario in ("INJ-02", "INJ-03")
     if (not recovery and scenario.precondition is None) or (scenario.inject is None and not args.fake):
         print(f"FAILED {args.scenario} 情境尚未實作", file=sys.stderr)
@@ -952,7 +1150,7 @@ def container_fixture(release, test, case):
     import shutil
     import tempfile
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
-    scenario = {('F-' + key): key for key in ('INJ-02', 'INJ-03', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')}[case]
+    scenario = {('F-' + key): key for key in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')}[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
@@ -998,8 +1196,8 @@ def container_fixture(release, test, case):
         # Add only test input files, keeping all three branch tips at the image
         # source tree. These gate definitions are discovered from the managed repo.
         recovery = scenario in ('INJ-02','INJ-03')
-        setup = (RECOVERY_SUPPORT if recovery else INJECTION_SUPPORT).read_text()
-        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery else {}
+        setup = (CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else INJECTION_SUPPORT).read_text()
+        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario == 'INJ-01' else {}
         name = run.name + '-inputs'
         run.containers.append(name)
         run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',

@@ -178,7 +178,8 @@ pub fn submit_claim_m5(
         let mut inputs = Vec::new();
         for input in &placement.spec_inputs {
             match m5_facts::claim_row(tx, input) {
-                Ok(claim) => inputs.push(claim),
+                Ok(claim) if claim.parent.is_none() => inputs.push(claim),
+                Ok(_) => return Err(refused("--spec-input 只接受根 claim")),
                 Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {}
                 Err(error) => return Err(error),
             }

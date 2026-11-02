@@ -641,6 +641,46 @@ fn p3_spec_input_requires_done_non_development_claim() {
 }
 
 #[test]
+fn m5_wp16_done_child_is_not_spec_input() {
+    let mut parent = parent(
+        "wp16-done-child-spec-input",
+        Some(allowance(&["research"], 40, 100, 1)),
+        false,
+    );
+    let spawn = parent.spawn("research").unwrap();
+    write::close_claim(
+        &parent.conn,
+        &spawn.child,
+        &done_closure("child"),
+        3_000,
+        60,
+    )
+    .unwrap();
+    let placement = SubmitPlacementRecord {
+        lane: None,
+        spec_inputs: vec![spawn.child],
+    };
+    let candidate = submission(
+        "wp16-child-spec-input",
+        workflow_fixture("sud"),
+        None,
+        "main",
+    );
+
+    assert!(is_refused(submit(
+        &parent.conn,
+        &candidate,
+        &placement,
+        &[]
+    )));
+    assert_eq!(
+        count(&parent.conn, "SELECT count(*) FROM claim_spec_inputs"),
+        0
+    );
+    assert_eq!(count(&parent.conn, "SELECT count(*) FROM claim_clock"), 2);
+}
+
+#[test]
 fn m5_chd1_submit_parent_flag_refused() {
     // 半邊：clap 未知參數（`thala submit --parent`）由 daemon CLI 測試守護；store 端只接受無 parent 的 placement。
     for json in [

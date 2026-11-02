@@ -2749,6 +2749,140 @@ fn suspension_span_count(conn: &Connection) -> i64 {
     count(conn, "SELECT COUNT(*) FROM suspension_spans")
 }
 
+fn m5_i0_installed_with_clock(
+    conn: &Connection,
+    suspension_clock: SuspensionClockKind,
+) -> MeasurementFreezeRecord {
+    let mut freeze = sample_freeze(&repo());
+    freeze.suspension_clock = suspension_clock;
+    freeze.freeze_digest = freeze_digest(&freeze);
+    write::install_measurement_freeze(conn, &freeze, 500).unwrap();
+    freeze
+}
+
+fn m5_i0_submit_cohort_claim(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    id: &str,
+) -> ClaimId {
+    let submission = frozen(
+        submission(id, workflow_fixture("sud"), Some("#1"), "m5-trial"),
+        freeze,
+    );
+    submit(
+        conn,
+        &submission,
+        &SubmitPlacementRecord::default(),
+        &registry(&[1]),
+    )
+    .unwrap()
+}
+
+fn m5_i0_assert_clock_and_cohort(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    claim: &ClaimId,
+    now_unix: u64,
+    expected_adjusted: u64,
+    expected_suspended: u64,
+) {
+    let clock = facts::load_claim_clock_view(conn, claim, freeze, now_unix).unwrap();
+    assert_eq!(clock.raw_wall_secs, Some(2_000));
+    assert_eq!(clock.adjusted_wall_secs, Some(expected_adjusted));
+    assert_eq!(clock.suspended_secs, expected_suspended);
+
+    let table = thala_domain::measurement::PriceTableRecord {
+        revision: "p".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let items = facts::load_cohort_items(conn, freeze, 500, &table, now_unix).unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.clocks, vec![clock]);
+    assert_eq!(item.raw_wall_secs, Some(2_000));
+    assert_eq!(item.adjusted_wall_secs, Some(expected_adjusted));
+}
+
+#[test]
+fn m5_i0_clock_and_cohort_preserve_isolation_incident_time() {
+    for (index, cause, expected_adjusted, expected_suspended) in [
+        (0, SuspensionCauseKind::IsolationIncident, 2_000, 0),
+        (1, SuspensionCauseKind::EnvelopeTrialUsage, 1_800, 200),
+        (2, SuspensionCauseKind::ExternalExhaustion, 2_000, 0),
+        (3, SuspensionCauseKind::ProviderThrottle, 2_000, 0),
+        (4, SuspensionCauseKind::Manual, 2_000, 0),
+    ] {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join(format!("clock-{index}.db"));
+        let conn = thala_store::connection::open_path(&path).unwrap();
+        let freeze = m5_i0_installed_with_clock(&conn, SuspensionClockKind::ExcludeSuspended);
+        let claim = m5_i0_submit_cohort_claim(&conn, &freeze, &format!("i0-clock-{index}"));
+        let span = write::start_suspension_if_none(&conn, cause, "clock test", 1_100).unwrap();
+        write::end_suspension(&conn, &span, "clock test complete", None, 1_300).unwrap();
+
+        m5_i0_assert_clock_and_cohort(
+            &conn,
+            &freeze,
+            &claim,
+            3_000,
+            expected_adjusted,
+            expected_suspended,
+        );
+    }
+}
+
+#[test]
+fn m5_i0_open_isolation_incident_span_does_not_deduct() {
+    for (index, suspension_clock, cause, expected_adjusted, expected_suspended) in [
+        (
+            0,
+            SuspensionClockKind::ExcludeSuspended,
+            SuspensionCauseKind::IsolationIncident,
+            2_000,
+            0,
+        ),
+        (
+            1,
+            SuspensionClockKind::ExcludeSuspended,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            100,
+            1_900,
+        ),
+        (
+            2,
+            SuspensionClockKind::CountSuspended,
+            SuspensionCauseKind::IsolationIncident,
+            2_000,
+            0,
+        ),
+        (
+            3,
+            SuspensionClockKind::CountSuspended,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            2_000,
+            1_900,
+        ),
+    ] {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join(format!("open-clock-{index}.db"));
+        let conn = thala_store::connection::open_path(&path).unwrap();
+        let freeze = m5_i0_installed_with_clock(&conn, suspension_clock);
+        let claim = m5_i0_submit_cohort_claim(&conn, &freeze, &format!("i0-open-{index}"));
+        write::start_suspension_if_none(&conn, cause, "open clock test", 1_100).unwrap();
+
+        m5_i0_assert_clock_and_cohort(
+            &conn,
+            &freeze,
+            &claim,
+            3_000,
+            expected_adjusted,
+            expected_suspended,
+        );
+    }
+}
+
 #[test]
 fn m5_i0_store_isolation_incident_span_roundtrip() {
     let directory = tempfile::tempdir().expect("temporary state directory");

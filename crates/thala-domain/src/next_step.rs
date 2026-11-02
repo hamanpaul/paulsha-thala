@@ -4117,6 +4117,51 @@ fn find_producers_inner(
         }
     }
 
+    // r7c (m5-owner-64): a spawned child whose parent did not declare its output has no legal
+    // close path. For a declared output, hold a ready child before Resync so a parent merge that
+    // advances the target cannot detach the child's accepted output from the parent's lineage.
+    if let Some(spawn) = facts.spawn_record.as_ref() {
+        match facts.parent_declares_child_output {
+            Some(false) => {
+                producers.push(Producer::Ask(Question::ResolveBlocked(
+                    BlockedReason::NoLegalPath {
+                        diagnostics: vec![Diagnostic::ResourcePolicy(
+                            "父 plan 未宣告本子 claim 的 ChildOutput".into(),
+                        )],
+                    },
+                )));
+                return (
+                    producers,
+                    queue_event,
+                    derived_approval,
+                    judgments,
+                    diagnostics,
+                );
+            }
+            Some(true) => {
+                let was_queued = facts.merge_queue.position.is_some();
+                let mut output_facts = facts.clone();
+                output_facts.merge_queue.position = None;
+                output_facts.merge_queue.is_head = false;
+                output_facts.merge_queue.ahead.clear();
+                if crate::child_claim::child_output_ready(&output_facts).is_some() {
+                    if was_queued {
+                        queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+                    }
+                    producers.push(Producer::WaitParentIntegration(spawn.parent.clone()));
+                    return (
+                        producers,
+                        queue_event,
+                        derived_approval,
+                        judgments,
+                        diagnostics,
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+
     if let Some(source_id) = reconciled.current_source.as_ref() {
         let source = facts
             .candidates
@@ -4337,8 +4382,41 @@ fn find_producers_inner(
             diagnostics,
         );
     };
+
+    // r7c (m5-owner-64): a parent may enter or remain in the merge queue only after each spawned
+    // child output declared by its integrator is present in the current source's lineage.
+    if let Some(names) = spawned_integrator_child_names(facts, plan) {
+        if !parent_child_outputs_integrated(facts, source_id, &names) {
+            if facts.merge_queue.position.is_some() {
+                queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+            }
+            for name in names {
+                for producer in m5_child_claim_producers_hook(facts, reconciled, plan, &name) {
+                    if !producers.contains(&producer) {
+                        producers.push(producer);
+                    }
+                }
+            }
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+    }
+
     if facts.merge_queue.position.is_none() {
-        producers.push(Producer::EnqueueMergeQueue);
+        if let Some(spawn) = facts
+            .spawn_record
+            .as_ref()
+            .filter(|_| facts.parent_declares_child_output == Some(true))
+        {
+            producers.push(Producer::WaitParentIntegration(spawn.parent.clone()));
+        } else {
+            producers.push(Producer::EnqueueMergeQueue);
+        }
         return (
             producers,
             queue_event,
@@ -6249,6 +6327,60 @@ fn spawned_child_mapping(
         Some(AcceptanceProducer::ChildClaim(name))
             if facts.child_spawns.iter().any(|spawn| &spawn.name == name)
     )
+}
+
+/// r7c (m5-owner-64): names whose spawned child output the parent's integrator explicitly
+/// consumes and whose acceptance criterion is mapped to that child.
+fn spawned_integrator_child_names(facts: &ClaimFacts, plan: &Plan) -> Option<Vec<ChildName>> {
+    let stage = integrator_stage(facts, plan)?;
+    let declared = stage
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            StageInput::ChildOutput(name) => Some(name),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut names = plan
+        .acceptance_mapping
+        .values()
+        .filter_map(|producer| match producer {
+            AcceptanceProducer::ChildClaim(name)
+                if declared.contains(name)
+                    && facts.child_spawns.iter().any(|spawn| &spawn.name == name) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Return true only when every applicable child output occurs in the current source lineage.
+fn parent_child_outputs_integrated(
+    facts: &ClaimFacts,
+    source: &CandidateId,
+    names: &[ChildName],
+) -> bool {
+    names.iter().all(|name| {
+        let Some(spawn) = facts.child_spawns.iter().find(|spawn| &spawn.name == name) else {
+            return false;
+        };
+        let Some(child) = facts.children.iter().find(|child| child.id == spawn.child) else {
+            return false;
+        };
+        let output = match &child.closure {
+            None => facts.child_outputs.get(&child.id),
+            Some(Closure::Done(_)) => child.terminal_candidate.as_ref(),
+            Some(Closure::Reject { .. }) => None,
+        };
+        output.is_some_and(|output| {
+            crate::child_claim::child_output_integrated(facts, source, output)
+        })
+    })
 }
 
 /// r7c（(i)）：integrator stage 宣告的子產出名稱；`name` 不在宣告中時只有 `name`（N＝1 也走同一路徑）。
@@ -12556,5 +12688,312 @@ mod wp5_domain_rule_tests {
             "GenerateSelect must retain its existing builder producer: {:#?}",
             producer_trace.0
         );
+    }
+
+    fn wp16_spawn_record(
+        parent: &ClaimId,
+        child: &ClaimId,
+        name: &str,
+    ) -> crate::child_claim::ChildClaimSpawnRecord {
+        crate::child_claim::ChildClaimSpawnRecord {
+            child: child.clone(),
+            parent: parent.clone(),
+            name: crate::ids::ChildName::from(name),
+            source: crate::child_claim::ChildAuthorizationSourceKind::ParentAllowance,
+            decision: DecisionId::from("wp16-child-authorized"),
+            child_authorization_digest: Digest::of("wp16-child-authorization"),
+            parent_authorization_version: 1,
+            budget_units: Units(30),
+            parent_reservation: crate::ids::ReservationId::from(format!("hold:{child}")),
+            intent_digest: Digest::of("wp16-child-intent"),
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        }
+    }
+
+    fn wp16_make_child_output_ready(facts: &mut ClaimFacts) {
+        let source = facts.candidates[0].id.clone();
+        let operation = OperationId::from("wp16-create-candidate-ref");
+        facts.plan.as_mut().unwrap().required_closing_operations =
+            BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        facts
+            .candidate_refs
+            .push(crate::candidate::CandidateRefRecord {
+                claim: facts.claim.id.clone(),
+                candidate: source.clone(),
+                ref_name: "refs/thala/candidates/wp16".into(),
+                created_by: operation.clone(),
+                recycled_by: None,
+                retain_until_unix: None,
+            });
+        facts.git_operations.push(GitOperation {
+            id: operation,
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from("source-commit")),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree"))),
+            ship_candidate: None,
+            candidate: Some(source),
+            child_candidate: None,
+            requested_seq: Seq(300),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(301),
+            }),
+        });
+    }
+
+    fn wp16_parent_with_child_output(
+        integrated_children: usize,
+        queued: bool,
+    ) -> (ClaimFacts, TestGit) {
+        let (mut git, _, t0, _) = target_history();
+        git.tip = Some(t0.clone());
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t0.clone();
+        ship_candidate_with_gate_passes(&mut facts, &t0, None);
+        facts.merge_queue.position = queued.then_some(0);
+        facts.merge_queue.is_head = queued;
+        let child = ClaimId::from("parent~research");
+        let second_child = ClaimId::from("parent~analysis");
+        let research = crate::ids::ChildName::from("research");
+        let analysis = crate::ids::ChildName::from("analysis");
+        let research_output = CandidateId::from("research-output");
+        let analysis_output = CandidateId::from("analysis-output");
+        facts.child_spawns = vec![
+            wp16_spawn_record(&facts.claim.id, &child, "research"),
+            wp16_spawn_record(&facts.claim.id, &second_child, "analysis"),
+        ];
+        facts.children = vec![
+            crate::facts::ChildClaimFact {
+                id: child.clone(),
+                name: research.clone(),
+                closure: None,
+                terminal_candidate: None,
+            },
+            crate::facts::ChildClaimFact {
+                id: second_child.clone(),
+                name: analysis.clone(),
+                closure: None,
+                terminal_candidate: None,
+            },
+        ];
+        facts.child_outputs.insert(child, research_output.clone());
+        facts.child_outputs.insert(second_child, analysis_output);
+        let plan = facts.plan.as_mut().expect("development plan");
+        let integrator = plan
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("build"))
+            .expect("builder stage");
+        integrator
+            .inputs
+            .push(StageInput::ChildOutput(research.clone()));
+        integrator
+            .inputs
+            .push(StageInput::ChildOutput(analysis.clone()));
+        let first_criterion = facts.spec.acceptance_criteria[0].id.clone();
+        let second_criterion = facts.spec.acceptance_criteria[1].id.clone();
+        plan.acceptance_mapping.insert(
+            first_criterion,
+            AcceptanceProducer::ChildClaim(research.clone()),
+        );
+        plan.acceptance_mapping
+            .insert(second_criterion, AcceptanceProducer::ChildClaim(analysis));
+
+        if integrated_children > 0 {
+            let source = facts.candidates[0].id.clone();
+            let candidate = facts
+                .candidates
+                .iter_mut()
+                .find(|candidate| candidate.id == source)
+                .unwrap();
+            let CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin else {
+                panic!("fixture candidate must be a JobOutput");
+            };
+            let job_ref = job_ref.clone();
+            let job = facts
+                .jobs
+                .iter_mut()
+                .find(|job| job.r#ref == job_ref)
+                .unwrap();
+            job.input.child_inputs.insert(research, research_output);
+            if integrated_children > 1 {
+                job.input.child_inputs.insert(
+                    crate::ids::ChildName::from("analysis"),
+                    CandidateId::from("analysis-output"),
+                );
+            }
+        }
+        (facts, git)
+    }
+
+    #[test]
+    fn m5_wp16_ready_child_does_not_resync_when_target_moves() {
+        let (git, _, _, t1) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t1.clone();
+        facts.merge_queue.position = None;
+        facts.merge_queue.is_head = false;
+        ship_candidate_with_gate_passes(&mut facts, &t1, None);
+        wp16_make_child_output_ready(&mut facts);
+        let child = ClaimId::from("parent~research");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &ClaimId::from("parent"),
+            &child,
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(true);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("ready child remains open");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(WaitingCondition::ParentIntegration(parent)) if parent == &ClaimId::from("parent")
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Resync { .. })
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_queued_child_leaves_merge_queue() {
+        let (mut git, _, _, t1) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t1.clone();
+        ship_candidate_with_gate_passes(&mut facts, &t1, None);
+        wp16_make_child_output_ready(&mut facts);
+        facts.merge_queue.position = Some(0);
+        facts.merge_queue.is_head = true;
+        let child = ClaimId::from("parent~research");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &ClaimId::from("parent"),
+            &child,
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(true);
+        git.tip = Some(t1);
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("queued child remains open");
+        };
+        assert_eq!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(WaitingCondition::ParentIntegration(parent)) if parent == &ClaimId::from("parent")
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_parent_not_enqueued_until_all_child_outputs_integrated() {
+        let (facts, git) = wp16_parent_with_child_output(1, false);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("parent remains open");
+        };
+        assert_ne!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady {
+                claim: facts.claim.id.clone(),
+                seq: facts.observed_seq,
+            })
+        );
+
+        let (all_integrated, git) = wp16_parent_with_child_output(2, false);
+        let Derivation::Continue(step) =
+            derive_next_step(&all_integrated, &git, &DeterministicFallback)
+        else {
+            panic!("fully integrated parent remains open for merge");
+        };
+        assert!(matches!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady { claim, .. }) if claim == all_integrated.claim.id
+        ));
+    }
+
+    #[test]
+    fn m5_wp16_queued_parent_leaves_queue_when_child_output_changes() {
+        let (facts, git) = wp16_parent_with_child_output(1, true);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("parent remains open");
+        };
+        assert_eq!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Merge(_))
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_rejected_child_still_blocks_parent_child_not_done() {
+        let (mut facts, git) = wp16_parent_with_child_output(0, true);
+        facts.children[0].closure = Some(Closure::Reject {
+            reason: NonEmptyString::new("child failed").unwrap(),
+            decided_by: DecisionId::from("child-reject"),
+        });
+        facts.child_outputs.clear();
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("parent remains blocked");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::ChildClaim {
+                    reason: crate::child_claim::ChildClaimRefusalReason::ChildNotDone { .. },
+                    ..
+                }
+            }
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_child_with_undeclared_output_is_blocked_and_not_queued() {
+        let (mut git, _, _, t1) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t1.clone();
+        ship_candidate_with_gate_passes(&mut facts, &t1, None);
+        let child = ClaimId::from("parent~research");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &ClaimId::from("parent"),
+            &child,
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(false);
+        git.tip = Some(t1);
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("undeclared output blocks the child");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked { reason: BlockedReason::NoLegalPath { diagnostics } }
+                if diagnostics == &vec![Diagnostic::ResourcePolicy("父 plan 未宣告本子 claim 的 ChildOutput".into())]
+        )));
+        assert!(!matches!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady { .. })
+        ));
     }
 }

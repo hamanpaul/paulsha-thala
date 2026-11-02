@@ -612,6 +612,8 @@ pub struct CohortReportView {
     pub unattributed_non_direct: u32,
     pub break_glass_events: u32,
     pub not_counted_ops: Vec<(String, InterventionKind)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_counted_auto_ops: Vec<String>,
     pub signoff_gaps: Vec<String>,
     pub raw_wall_secs: StatSummaryView,
     pub adjusted_wall_secs: StatSummaryView,
@@ -2407,6 +2409,7 @@ pub(crate) mod tests {
             unattributed_non_direct: 0,
             break_glass_events: 0,
             not_counted_ops: Vec::new(),
+            not_counted_auto_ops: Vec::new(),
             signoff_gaps: Vec::new(),
             raw_wall_secs: summary.clone(),
             adjusted_wall_secs: summary.clone(),

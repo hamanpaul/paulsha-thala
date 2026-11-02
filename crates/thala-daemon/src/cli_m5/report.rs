@@ -188,6 +188,7 @@ pub(crate) fn run(
         unattributed_non_direct: 0,
         break_glass_events: 0,
         not_counted_ops: Vec::new(),
+        not_counted_auto_ops: Vec::new(),
         signoff_gaps: Vec::new(),
         raw_wall_secs: summary.raw_wall_secs,
         adjusted_wall_secs: summary.adjusted_wall_secs,

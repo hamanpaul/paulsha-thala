@@ -497,6 +497,45 @@ fn s17d_6_break_glass_without_verified_follow_up_issue_blocks_finalize() {
     assert!(!report.finalizable, "本子任務尚未交付完整定稿鎖");
 }
 
+/// F-AUD9 相容欄位：自動分類 op-id 與人工分類 tuple 分開序列化，舊報表仍可讀。
+#[test]
+fn m5_aud9_auto_ops_schema_round_trip_and_legacy_default() {
+    let fixture = Fixture::new();
+    let mut report: serde_json::Value =
+        serde_json::from_str(&fixture.output("json", true)).unwrap();
+    report["not_counted_auto_ops"] = serde_json::json!(["auto-1", "auto-2"]);
+    report["not_counted_ops"] = serde_json::json!([["manual-1", "manual_retry"]]);
+
+    let parsed: CohortReportView = serde_json::from_value(report.clone()).unwrap();
+    let serialized = serde_json::to_value(parsed).unwrap();
+    assert_eq!(
+        serialized["not_counted_auto_ops"],
+        serde_json::json!(["auto-1", "auto-2"])
+    );
+    assert_eq!(
+        serialized["not_counted_ops"],
+        serde_json::json!([["manual-1", "manual_retry"]])
+    );
+
+    let mut legacy = report;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("not_counted_auto_ops");
+    let parsed_legacy: CohortReportView = serde_json::from_value(legacy).unwrap();
+    let serialized_legacy = serde_json::to_value(parsed_legacy).unwrap();
+    assert!(!serialized_legacy
+        .as_object()
+        .unwrap()
+        .contains_key("not_counted_auto_ops"));
+
+    let empty: serde_json::Value = serde_json::from_str(&fixture.output("json", true)).unwrap();
+    assert!(!empty
+        .as_object()
+        .unwrap()
+        .contains_key("not_counted_auto_ops"));
+}
+
 #[test]
 fn m5_report_follow_up_writes_only_refresh_request() {
     let fixture = Fixture::new();

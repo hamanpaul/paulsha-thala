@@ -4198,6 +4198,74 @@ fn m5_iso5_facts_loader_lists_only_unresolved_incidents_of_this_claim() {
 }
 
 #[test]
+fn m5_iso5_facts_loader_tracks_retry_attempts_without_changing_history() {
+    use thala_domain::job::JobRef;
+
+    let (conn, claim, job) = iso5_job();
+    let loaded_before = facts::load_claim_facts(&conn, &claim).unwrap();
+    let add_job = |id: &str| {
+        let mut record = loaded_before.jobs[0].clone();
+        record.r#ref = JobRef {
+            job: JobId::from(id),
+            attempt: 1,
+        };
+        record.reservation = ReservationId::from(format!("reservation-{id}"));
+        write::insert_job(&conn, &record).unwrap();
+        record.r#ref
+    };
+    let withdrawn_job = add_job("iso5-withdraw-job");
+    let unresolved_job = add_job("iso5-unresolved-job");
+    let retry_incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let withdraw_incident = iso5_incident(&conn, &claim, &withdrawn_job, "before_agent");
+    let pending_incident = iso5_incident(&conn, &claim, &unresolved_job, "before_agent");
+
+    iso5_resolution(&conn, &retry_incident, "retry");
+    iso5_resolution(&conn, &withdraw_incident, "withdraw");
+
+    let loaded = facts::load_claim_facts(&conn, &claim).unwrap();
+    assert_eq!(
+        loaded.isolation_retried_attempts,
+        [job.clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<JobRef>>()
+    );
+    assert!(loaded
+        .unresolved_isolation_incidents
+        .iter()
+        .all(|incident| {
+            incident.incident_id != retry_incident && incident.incident_id != withdraw_incident
+        }));
+    assert!(loaded
+        .unresolved_isolation_incidents
+        .iter()
+        .any(|incident| incident.incident_id == pending_incident));
+
+    let encoded = serde_json::to_value(&loaded).unwrap();
+    assert!(encoded["isolation_retried_attempts"].is_array());
+    let decoded: ClaimFacts = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        decoded.isolation_retried_attempts,
+        loaded.isolation_retried_attempts
+    );
+
+    let mut empty_facts = loaded.clone();
+    empty_facts.isolation_retried_attempts.clear();
+    let empty_json = serde_json::to_value(&empty_facts).unwrap();
+    assert!(empty_json.get("isolation_retried_attempts").is_none());
+    let mut legacy_json = serde_json::to_value(&loaded).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("isolation_retried_attempts");
+    let empty: ClaimFacts = serde_json::from_value(legacy_json).unwrap();
+    assert!(empty.isolation_retried_attempts.is_empty());
+    assert!(serde_json::to_value(empty)
+        .unwrap()
+        .get("isolation_retried_attempts")
+        .is_none());
+}
+
+#[test]
 fn m5_iso5_facts_loaded_incident_blocks_claim_until_owner_resolution() {
     use thala_domain::next_step::{derive_next_step, BlockedReason, Derivation};
     use thala_domain::ports::DeterministicFallback;

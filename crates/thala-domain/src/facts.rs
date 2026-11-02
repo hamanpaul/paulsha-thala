@@ -83,6 +83,10 @@ pub struct ClaimFacts {
     /// 非空時 Core 推導整張開放 claim 受阻；已裁決的歷史事故不在此列。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_isolation_incidents: Vec<IsolationIncidentRecord>,
+    /// M5 實作期修訂（WP8 review6 #4）：本 claim 中由 owner 以 retry 裁決的隔離事故 attempt。
+    /// store 從 isolation_incident_resolutions 載入；withdraw 與未裁決事故不列入。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub isolation_retried_attempts: BTreeSet<crate::job::JobRef>,
 }
 
 /// ISO-3：未裁決隔離事故的推導所需欄位（phase、reason、時間留在 store）。
@@ -312,6 +316,7 @@ pub(crate) mod tests {
             adopted_skill_list: None,
             child_spawns: Vec::new(),
             unresolved_isolation_incidents: Vec::new(),
+            isolation_retried_attempts: BTreeSet::new(),
         }
     }
 

@@ -1115,6 +1115,28 @@ pub(crate) fn load_claim_unresolved_isolation_incidents(
     )
 }
 
+/// M5 實作期修訂（WP8 review6 #4）：載入本 claim 經 owner 判定 retry 的事故 attempt。
+/// 同一 attempt 若有多個事故只保留一個 JobRef；withdraw 與未裁決事故不列入。
+pub(crate) fn load_claim_isolation_retried_attempts(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<BTreeSet<JobRef>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT i.job_id, i.attempt FROM isolation_incidents i
+         JOIN isolation_incident_resolutions r ON r.incident_id = i.incident_id
+         WHERE i.claim_id = ?1 AND r.resolution = 'retry'
+         ORDER BY i.job_id, i.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok(JobRef {
+            job: JobId::from(row.get::<_, String>(0)?),
+            attempt: row.get(1)?,
+        })
+    })?;
+    rows.collect::<Result<BTreeSet<_>, _>>()
+        .map_err(StoreError::from)
+}
+
 fn load_isolation_incidents_by_status(
     connection: &Connection,
     unresolved_only: bool,

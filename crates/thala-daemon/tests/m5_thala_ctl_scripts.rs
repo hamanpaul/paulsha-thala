@@ -50,6 +50,17 @@ case "$sub" in
     ;;
   exec)
     joined="$*"
+    if [[ "$joined" == *' report '* ]]; then
+      if [[ " $joined " == *' -i '* ]]; then
+        cat > "${DOCKER_STDIN:?}"
+      fi
+      printf '%s\n' ok
+      exit 100
+    fi
+    if [[ "$joined" == *' status --runtime'* ]]; then
+      printf '%s\n' ok
+      exit 100
+    fi
     if [[ "$joined" == *'trial envelope status --control-group-stdin'* ]]; then
       [[ "${1:-}" == -i ]] || exit 1
       cat > "${DOCKER_STDIN:?}"
@@ -251,6 +262,75 @@ fn run_m5_with(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+#[test]
+fn m5_ctl_report_cohort_and_finalize_forward_ops_stdin_and_flag() {
+    for (name, args) in [
+        ("cohort", vec!["exec", "report", "--cohort"]),
+        (
+            "finalize",
+            vec!["exec", "report", "--finalize", "--out", "evidence"],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("host/audit");
+        fs::create_dir_all(&audit).unwrap();
+        fs::write(
+            audit.join("ops.jsonl"),
+            "{\"op_id\":\"test-op\",\"hash\":\"test-hash\"}\n",
+        )
+        .unwrap();
+
+        let run = run_m5(dir.path(), &args);
+        assert_eq!(run.code, 0, "{name}: {} {}", run.stdout, run.stderr);
+        let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        assert!(
+            docker_log.contains("-i -e THALA_OPS_LOG=")
+                && docker_log.contains("report")
+                && docker_log.contains("--ops-stdin")
+                && docker_log.contains(if name == "cohort" {
+                    "--cohort"
+                } else {
+                    "--finalize"
+                }),
+            "{name}: report must receive stdin mode and ops flag: {docker_log}"
+        );
+        let stdin = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+        assert!(
+            stdin
+                .lines()
+                .any(|line| line == "{\"op_id\":\"test-op\",\"hash\":\"test-hash\"}"),
+            "{name}: original host ops row missing from stdin: {stdin}"
+        );
+    }
+}
+
+#[test]
+fn m5_ctl_non_report_exec_does_not_receive_ops_stdin_or_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_m5(dir.path(), &["exec", "status", "--runtime"]);
+    assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
+    let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+    assert!(!docker_log.contains("--ops-stdin"), "{docker_log}");
+    assert!(
+        !docker_log.lines().any(|line| line.contains("-i")),
+        "{docker_log}"
+    );
+}
+
+#[test]
+fn m5_ctl_report_refuses_when_host_ops_file_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_m5(dir.path(), &["exec", "report", "--cohort"]);
+    assert_eq!(run.code, 3, "{} {}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("REFUSED"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("無法讀取 host ops.jsonl"),
+        "{}",
+        run.stdout
+    );
+    assert!(!dir.path().join("docker.log").exists());
 }
 
 #[test]

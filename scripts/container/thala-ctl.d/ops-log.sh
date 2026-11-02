@@ -14,7 +14,8 @@
 # 只為 ops 匯入改接 stdin；receipt 與其他命令保留原本的輸入。
 thala_ctl_ops_stdin_required() {
   local -a pos=()
-  while (( $# > 0 && ${#pos[@]} < 2 )); do
+  local report_mode=0
+  while (( $# > 0 )); do
     case "$1" in
       --config)
         shift
@@ -22,10 +23,15 @@ thala_ctl_ops_stdin_required() {
         shift
         ;;
       --config=*) shift ;;
-      *) pos+=("$1"); shift ;;
+      --cohort|--finalize) report_mode=1; shift ;;
+      *)
+        if ((${#pos[@]} < 2)); then pos+=("$1"); fi
+        shift
+        ;;
     esac
   done
-  [[ "${pos[0]:-}" == "intervene" && "${pos[1]:-}" == "unclassified" ]]
+  [[ "${pos[0]:-}" == "intervene" && "${pos[1]:-}" == "unclassified" ]] \
+    || [[ "${pos[0]:-}" == "report" && "$report_mode" -eq 1 ]]
 }
 
 # 判定是否為不帶值的布林旗標；其餘非 `=` 形式的旗標視為帶值旗標，解析時跳過下一個 token（旗標值）。

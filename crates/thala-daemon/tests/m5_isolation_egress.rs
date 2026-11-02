@@ -664,6 +664,18 @@ fn run_iso5_harvest_scenario(
     Vec<thala_domain::projection::DoctorEntry>,
     thala_domain::next_step::Derivation,
 ) {
+    run_iso5_harvest_scenario_with(scenario, |_| {})
+}
+
+fn run_iso5_harvest_scenario_with(
+    scenario: &str,
+    after_harvest: impl FnOnce(&common::harvest::CoreHarvestFixture),
+) -> (
+    thala_domain::job::JobResult,
+    Option<thala_domain::evidence::Evidence>,
+    Vec<thala_domain::projection::DoctorEntry>,
+    thala_domain::next_step::Derivation,
+) {
     let mut fixture = common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4(&format!(
         "iso5-{scenario}"
     ));
@@ -816,6 +828,8 @@ fn run_iso5_harvest_scenario(
     common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
+    after_harvest(&fixture);
+
     let result = fixture.result();
     let evidence = fixture.evidence();
 
@@ -841,6 +855,157 @@ fn run_iso5_harvest_scenario(
     );
 
     (result, evidence, doctor_entries, derivation)
+}
+
+fn resolve_iso5_incident(
+    fixture: &common::harvest::CoreHarvestFixture,
+    incident: &str,
+    resolution: &str,
+) -> std::process::Output {
+    let root = fixture.runtime.root.path();
+    let config_path = root.join("iso5-resolution-config.json");
+    fs::write(
+        &config_path,
+        serde_json::to_vec(&fixture.config).expect("serialize isolated config"),
+    )
+    .expect("write isolated config");
+    Command::new(env!("CARGO_BIN_EXE_thala"))
+        .env_clear()
+        .env("HOME", root)
+        .env("THALA_OP_ID", "1700000000000-0")
+        .current_dir(root)
+        .arg("--config")
+        .arg(config_path)
+        .args([
+            "trial",
+            "isolation",
+            "resolve",
+            "--incident",
+            incident,
+            "--resolution",
+            resolution,
+            "--note",
+            "owner reviewed the AgentExited isolation incident",
+        ])
+        .output()
+        .expect("run trial isolation resolve")
+}
+
+fn iso5_agent_exited_incident(fixture: &common::harvest::CoreHarvestFixture) -> String {
+    thala_store::write::record_isolation_incident(
+        &fixture.connection,
+        &fixture.job.r#ref,
+        &fixture.job.claim,
+        "agent_exited",
+        "leak",
+        "AgentExited probe detected peer access",
+        1_800_000_001,
+    )
+    .expect("persist the root daemon's AgentExited incident")
+}
+
+// WP8 review6 #4c: a persisted AgentExited Sandbox result stays visible after owner retry;
+// the next real Core tick creates the same-stage next attempt without asking ResolveBlocked.
+#[test]
+fn m5_iso5_agent_exited_retry_dispatches_same_stage_attempt_on_next_core_tick() {
+    use thala_domain::job::{FailureClass, JobOutcome};
+    use thala_domain::next_step::{Derivation, NextAction, Question};
+
+    let (result, _, _, derivation) = run_iso5_harvest_scenario_with("leak", |fixture| {
+        let incident = iso5_agent_exited_incident(fixture);
+        let output = resolve_iso5_incident(fixture, &incident, "retry");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+        let facts = thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+            .expect("load retry-resolved facts");
+        assert!(facts
+            .isolation_retried_attempts
+            .contains(&fixture.job.r#ref));
+        assert!(
+            facts.pending_results.iter().any(|stored| {
+                stored.binding.job == fixture.job.r#ref
+                    && stored.outcome == JobOutcome::Failed(FailureClass::Sandbox)
+            }),
+            "the complete failed result must remain in ClaimFacts: {:?}",
+            facts.pending_results
+        );
+
+        let git = thala_git::cli::GitCli::open(&fixture.config.repo_dir).unwrap();
+        let Derivation::Continue(step) = thala_domain::next_step::derive_next_step(
+            &facts,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("retry-resolved claim must remain open");
+        };
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::AskMainAgent(Question::ResolveBlocked(_))
+            )),
+            "retry resolution must bypass the M4 ResolveBlocked question: {:?}",
+            step.actions()
+        );
+
+        let mut core = common::core_loop::spawn_core(
+            &fixture.runtime,
+            &fixture.config,
+            "m5-iso5-retry-next-tick",
+        )
+        .expect("spawn Core for the next tick");
+        core.wait_for_first_tick().expect("complete next Core tick");
+        core.request_stop().expect("stop Core after next tick");
+        assert!(core.wait().expect("wait for Core").success());
+
+        let after_tick =
+            thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+                .expect("load facts after next Core tick");
+        assert!(
+            after_tick.jobs.iter().any(|job| {
+                job.stage == fixture.job.stage && job.r#ref.attempt == fixture.job.r#ref.attempt + 1
+            }),
+            "next Core tick must persist a new attempt for the same stage: {:?}",
+            after_tick.jobs
+        );
+        let Derivation::Continue(after_step) = thala_domain::next_step::derive_next_step(
+            &after_tick,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("claim must remain open after retry dispatch");
+        };
+        assert!(
+            !after_step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::AskMainAgent(Question::ResolveBlocked(_))
+            )),
+            "next tick must not create an M4 ResolveBlocked question: {:?}",
+            after_step.actions()
+        );
+    });
+
+    assert_eq!(result.outcome, JobOutcome::Failed(FailureClass::Sandbox));
+    assert!(matches!(derivation, Derivation::Continue(_)));
+}
+
+// The opposite owner decision keeps its established withdrawal semantics and closes the claim.
+#[test]
+fn m5_iso5_agent_exited_withdraw_closes_claim() {
+    let (_, _, _, derivation) = run_iso5_harvest_scenario_with("leak", |fixture| {
+        let incident = iso5_agent_exited_incident(fixture);
+        let output = resolve_iso5_incident(fixture, &incident, "withdraw");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let closed = thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+            .expect("load withdrawn facts");
+        assert!(
+            closed.claim.closure.is_some(),
+            "withdraw must close the claim"
+        );
+    });
+    assert!(matches!(
+        derivation,
+        thala_domain::next_step::Derivation::Close(_)
+    ));
 }
 
 // F-ISO5（§12.2 同名測試函式）：

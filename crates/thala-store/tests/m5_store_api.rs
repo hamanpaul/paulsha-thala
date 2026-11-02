@@ -3936,7 +3936,7 @@ fn m5_iso5_resolve_claim_closed_by_cancel_refuses_retry_and_withdraw_only_record
 }
 
 #[test]
-fn m5_iso5_resolve_launched_attempt_retry_records_resolution_only() {
+fn m5_iso5_resolve_launched_attempt_retry_marks_claim_facts_and_keeps_uid_held() {
     let (conn, claim, job) = iso5_job();
     assert!(write::begin_launch_with_uid_pool(
         &conn,
@@ -3957,10 +3957,19 @@ fn m5_iso5_resolve_launched_attempt_retry_records_resolution_only() {
     let ledger = iso5_ledger_kinds(&conn, "reservation-iso5-job-1");
 
     write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
-    // 已啟動的 attempt 沒有 Ready attempt 可 supersede；收尾走既有收取路徑。
+    // 已啟動的 attempt 沒有 Ready attempt 可 supersede；facts 仍標記 owner retry 裁決。
     assert!(iso5_job_current(&conn, &job));
     assert_eq!(iso5_ledger_kinds(&conn, "reservation-iso5-job-1"), ledger);
     assert!(iso5_claim_open(&conn, &claim));
+    assert_eq!(
+        facts::load_claim_facts(&conn, &claim)
+            .unwrap()
+            .isolation_retried_attempts,
+        [job.clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "Core needs the retry-resolved attempt while retaining the full result history"
+    );
 
     // 已啟動 attempt 的 UID 由既有 process 回收路徑釋放；清理紀錄不得繞過。
     write::record_isolation_cleanup(&conn, &incident, "attempt home removed", 40).unwrap();

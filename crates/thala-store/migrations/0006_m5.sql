@@ -188,7 +188,7 @@ CREATE TRIGGER approval_waits_no_delete BEFORE DELETE ON approval_waits
 CREATE TABLE suspension_spans (
   span_id TEXT PRIMARY KEY,
   freeze_digest TEXT NOT NULL REFERENCES measurement_freezes(freeze_digest),
-  cause TEXT NOT NULL CHECK (cause IN ('envelope_trial_usage','external_exhaustion','provider_throttle','manual')),
+  cause TEXT NOT NULL CHECK (cause IN ('envelope_trial_usage','external_exhaustion','provider_throttle','manual','isolation_incident')),
   started_unix INTEGER NOT NULL,
   ended_unix INTEGER,
   start_reason TEXT NOT NULL,

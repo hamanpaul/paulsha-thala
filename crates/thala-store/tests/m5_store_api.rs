@@ -2750,6 +2750,152 @@ fn suspension_span_count(conn: &Connection) -> i64 {
 }
 
 #[test]
+fn m5_i0_store_isolation_incident_span_roundtrip() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("isolation-incident.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let freeze = installed(&conn);
+
+    let span = write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::IsolationIncident,
+        "isolation incident",
+        1_000,
+    )
+    .unwrap();
+    let raw_cause: String = conn
+        .query_row(
+            "SELECT cause FROM suspension_spans WHERE span_id = ?1",
+            [&span],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_cause, "isolation_incident");
+    assert_eq!(
+        facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
+        vec![(
+            span.clone(),
+            SuspensionCauseKind::IsolationIncident,
+            1_000,
+            None,
+        )]
+    );
+
+    write::end_suspension(&conn, &span, "resolved", None, 1_300).unwrap();
+    assert!(is_refused(write::end_suspension(
+        &conn,
+        &span,
+        "duplicate close",
+        None,
+        1_400,
+    )));
+    assert_eq!(
+        facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
+        vec![(
+            span,
+            SuspensionCauseKind::IsolationIncident,
+            1_000,
+            Some(1_300),
+        )]
+    );
+}
+
+#[test]
+fn m5_i0_store_isolation_incident_respects_existing_open_span() {
+    for cause in [
+        SuspensionCauseKind::EnvelopeTrialUsage,
+        SuspensionCauseKind::ExternalExhaustion,
+        SuspensionCauseKind::ProviderThrottle,
+        SuspensionCauseKind::Manual,
+    ] {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("existing-suspension.db");
+        let conn = thala_store::connection::open_path(&path).unwrap();
+        let freeze = installed(&conn);
+        let span = write::start_suspension_if_none(&conn, cause, "existing", 1_000).unwrap();
+
+        assert!(is_refused(write::start_suspension_if_none(
+            &conn,
+            SuspensionCauseKind::IsolationIncident,
+            "isolation incident",
+            1_100,
+        )));
+        let raw: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT cause, ended_unix FROM suspension_spans WHERE span_id = ?1",
+                [&span],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            raw.0,
+            match cause {
+                SuspensionCauseKind::EnvelopeTrialUsage => "envelope_trial_usage",
+                SuspensionCauseKind::ExternalExhaustion => "external_exhaustion",
+                SuspensionCauseKind::ProviderThrottle => "provider_throttle",
+                SuspensionCauseKind::Manual => "manual",
+                SuspensionCauseKind::IsolationIncident => unreachable!(),
+            }
+        );
+        assert_eq!(raw.1, None);
+        assert_eq!(
+            facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
+            vec![(span.clone(), cause, 1_000, None)]
+        );
+
+        write::end_suspension(&conn, &span, "resolved", None, 1_200).unwrap();
+        let isolation_span = write::start_suspension_if_none(
+            &conn,
+            SuspensionCauseKind::IsolationIncident,
+            "isolation incident",
+            1_300,
+        )
+        .unwrap();
+        let spans = facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+        assert_eq!(
+            spans.last(),
+            Some(&(
+                isolation_span,
+                SuspensionCauseKind::IsolationIncident,
+                1_300,
+                None,
+            ))
+        );
+    }
+}
+
+#[test]
+fn m5_i0_store_suspension_unknown_cause_fails_closed() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("unknown-suspension-cause.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let freeze = installed(&conn);
+
+    let insert = conn.execute(
+        "INSERT INTO suspension_spans(
+             span_id, freeze_digest, cause, started_unix, start_reason
+         ) VALUES ('unknown-cause', ?1, 'unknown', 1000, 'injected for fail-closed test')",
+        [freeze.freeze_digest.to_string()],
+    );
+    let error = insert.expect_err("unknown cause must fail the SQL CHECK");
+    assert!(format!("{error:?}").contains("CHECK constraint failed: cause IN"));
+
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO suspension_spans(
+             span_id, freeze_digest, cause, started_unix, start_reason
+         ) VALUES ('unknown-cause', ?1, 'unknown', 1000, 'injected for fail-closed test')",
+        [freeze.freeze_digest.to_string()],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")
+        .unwrap();
+
+    assert!(facts::load_suspension_spans(&conn, &freeze.freeze_digest).is_err());
+}
+
+#[test]
 fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
     let conn = open_in_memory().unwrap();
     installed(&conn);

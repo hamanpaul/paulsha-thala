@@ -83,13 +83,14 @@ if args[:2] == ["image", "inspect"]:
         labels = dict(image.get("labels", {}), **{"thala.flavor": image["flavor"]})
         print(json.dumps([{"Id": image["id"], "Config": {"Labels": labels}}]))
     sys.exit(0)
-if args[:2] == ["volume", "create"] and len(args) == 3:
+if args[:2] == ["volume", "create"] and (len(args) == 3 or (len(args) == 5 and args[2] == "--label")):
     entry = respond("volume_create")
     if entry.get("rc"):
         finish(entry)
-    volumes.append(args[2])
+    if args[-1] not in volumes:
+        volumes.append(args[-1])
     save("volumes.json", volumes)
-    finish({"stdout": args[2] + "\n"})
+    finish({"stdout": args[-1] + "\n"})
 if args[:2] == ["volume", "rm"] and len(args) == 3:
     entry = respond("volume_rm")
     if entry.get("rc"):
@@ -689,7 +690,7 @@ class TrialDriverTests(unittest.TestCase):
         implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
         self.assertEqual(implemented, {"INJ-01", "INJ-02"})
         runs = [(key, []) for key in self.module.CASES]
-        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
         self.write_bundle(fake=True)
         for key, extra in runs:
             with self.subTest(scenario=key, extra=extra):
@@ -717,15 +718,14 @@ class TrialDriverTests(unittest.TestCase):
         self.assertFalse(self.claims_dir.exists())
 
     def test_cohort_gate_ignores_lane_and_closed_claims(self):
-        claim = self.arrange("INJ-02", fake=True, claims=[
+        self.arrange("INJ-02", fake=True, claims=[
             claim_view("coverage-1", lane="lane-3"), claim_view("done-1", closed=True)])
-        rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-02"])
+        with patch.object(self.module, '_run_recovery', return_value=3) as recovery:
+            rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-02"])
         self.assertEqual(rc, 3, output)
         self.assertNotIn("QUEUED", output)
-        self.assertIn("NOT_COUNTED INJ-02", output)
-        self.assertEqual(self.calls()[:7], [STATUS, FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS,
-                                            lane_open("INJ-02"), submit("INJ-02"), STATUS])
-        self.assert_not_counted_record(self.records()[0], "daemon_kill", claim, "lane-7")
+        recovery.assert_called_once()
+        self.assertEqual(self.calls(), [STATUS])
 
     def test_inj01_is_not_gated_by_cohort_claims(self):
         self.arrange("INJ-01", fake=True, claims=[claim_view("cohort-1")])
@@ -765,7 +765,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(record["workflow"], template["workflow"])
 
     def test_precondition_met_without_injection_fails_without_evidence(self):
-        for key, persona in (("INJ-01", "builder"), ("INJ-02", "reviewer")):
+        for key, persona in (("INJ-01", "builder"),):
             with self.subTest(scenario=key):
                 self.reset()
                 claim = self.arrange(key, fake=True)
@@ -1924,7 +1924,7 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
-        for case in ('F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
+        for case in ('F-INJ-02', 'F-INJ-03', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
             with self.subTest(case=case):
                 result = self.run_m5('--case', case)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1936,7 +1936,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-02", "F-INJ-03", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2512,6 +2512,297 @@ else:
 
 
 
+
+class RecoveryMaterialTests(unittest.TestCase):
+    setUp = InjectionMaterialTests.setUp
+    launch = InjectionMaterialTests.launch
+
+    def recovery(self):
+        spec = importlib.util.spec_from_file_location('recovery_material', CLAIM_TEMPLATE.with_name('recovery.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.ROOT = self.module.ROOT
+        module.material = lambda value: self.module.__dict__
+        return module
+
+    def test_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
+        recovery = self.recovery()
+        self.value.update(scenario='INJ-02', claim='inject-inj-02-r1', probe='raise SystemExit(0)\n')
+        recovery.install(dict(self.value))
+        own = self.launch(self.value['claim'], persona='reviewer')['scenario']
+        self.assertIn('wait_for_release_file', own)
+        self.assertEqual(own['payload'], {'findings': []})
+        builder = self.launch(self.value['claim'])['scenario']
+        self.assertEqual(builder['write_content'], 'raise SystemExit(0)\n')
+        self.assertNotIn('wait_for_release_file', builder)
+        for goal, job in [('other','job-2@1'), (self.value['claim'],'')]:
+            self.assertIsNone(self.launch(goal,persona='reviewer',job=job)['scenario'])
+        recovery.restore(self.value)
+        self.assertEqual(self.wrapper.read_bytes(), self.before)
+
+    def test_merge_git_waits_only_for_own_intent_and_resumes_on_new_instance(self):
+        recovery = self.recovery()
+        repo = self.root / 'repo'; repo.mkdir()
+        directory = self.root / 'merge'; directory.mkdir()
+        control = self.root / 'merge-control.json'
+        control.write_text(json.dumps(dict(claim='own',directory=str(directory))))
+        instance = self.root / 'instance'; instance.write_text('instance-1')
+        db = self.root / 'state.db'
+        with sqlite3.connect(db) as conn:
+            conn.executescript("CREATE TABLE merge_intents(operation_id,planned_commit,expected_old);"
+                "CREATE TABLE git_operations(operation_id,claim_id,kind,target_branch,result_kind);"
+                "INSERT INTO merge_intents VALUES ('merge-own','new','old');"
+                "INSERT INTO git_operations VALUES ('merge-own','own','merge','m5-inject',NULL);")
+        fake_git = self.root / 'real-git'
+        fake_git.write_text('#!/bin/sh\nexit 0\n'); fake_git.chmod(0o700)
+        source = recovery.GIT_SHIM.replace('/usr/bin/python3',sys.executable).replace('/usr/bin/git',str(fake_git))
+        source = source.replace('/claim/m5-inj/merge-control.json',str(control)).replace('/git/repo',str(repo))
+        source = source.replace('/run/thala/instance-id',str(instance)).replace('/state/state.db',str(db))
+        shim = self.root / 'git'; shim.write_text(source); shim.chmod(0o700)
+        env = dict(PATH=os.defpath, HOME=str(self.home))
+        def run(*args):
+            return subprocess.run([str(shim),*args],cwd=repo,env=env,capture_output=True,timeout=5)
+        self.assertEqual(run('--version').returncode,0)
+        self.assertEqual(run('update-ref','refs/heads/other','new','old').returncode,0)
+        self.assertEqual(run('update-ref','--no-deref','refs/heads/m5-inject','wrong','old').returncode,0)
+        first = subprocess.Popen([str(shim),'update-ref','--no-deref','refs/heads/m5-inject','new','old'],
+                                 cwd=repo,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic()+5
+            while not (directory / 'cas-ready.json').is_file():
+                self.assertIsNone(first.poll())
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.01)
+            first.kill(); first.communicate(timeout=5)
+            self.assertNotEqual(run('update-ref','--no-deref','refs/heads/m5-inject','new','old').returncode,0)
+            instance.write_text('instance-2')
+            self.assertEqual(run('update-ref','--no-deref','refs/heads/m5-inject','new','old').returncode,0)
+            self.assertEqual(json.loads((directory / 'cas-ready.json').read_text()),
+                             dict(operation='merge-own',instance='instance-1'))
+        finally:
+            if first.poll() is None:
+                first.kill(); first.communicate(timeout=5)
+
+    def test_recovery_readback_is_readonly_and_claim_scoped(self):
+        recovery = self.recovery()
+        repo, _ = source_repo(self.root)
+        commit = subprocess.run(['git','-C',str(repo),'rev-parse','HEAD'],env=git_env(self.home),check=True,capture_output=True,text=True).stdout.strip()
+        subprocess.run(['git','-C',str(repo),'branch','m5-inject'],env=git_env(self.home),check=True,capture_output=True)
+        recovery.REPO = repo
+        recovery.STATE = self.root / 'state'; recovery.STATE.mkdir()
+        recovery.INSTANCE = self.root / 'instance'; recovery.INSTANCE.write_text('instance-1')
+        (recovery.STATE / 'daemon-ready.json').write_text(json.dumps({'daemon_pid':44}))
+        self.module.DB = str(recovery.STATE / 'state.db')
+        self.module.RUNTIME = self.root / 'runtime'
+        self.value.update(claim='own',scenario='INJ-03')
+        with sqlite3.connect(self.module.DB) as db:
+            db.executescript("""
+CREATE TABLE jobs(job_id,attempt,claim_id);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt,pool);
+CREATE TABLE evidence(origin_job_id,origin_attempt,claim_id);
+CREATE TABLE git_operations(operation_id,claim_id,kind);
+CREATE TABLE merge_intents(operation_id,expected_old);
+CREATE TABLE process_tree_exits(job_id,attempt);
+CREATE TABLE derived_views(claim_id,view_json);
+CREATE TABLE claims(claim_id,closure_kind);
+INSERT INTO jobs VALUES ('own-job',1,'own'),('other-job',1,'cohort');
+INSERT INTO job_results VALUES ('own-job',1),('other-job',1);
+INSERT INTO uid_leases VALUES ('own-job',1,'reviewer'),('other-job',1,'reviewer');
+INSERT INTO evidence VALUES ('own-job',1,'own'),('other-job',1,'cohort');
+INSERT INTO git_operations VALUES ('own-op','own','merge'),('other-op','cohort','merge');
+INSERT INTO process_tree_exits VALUES ('own-job',1),('other-job',1);
+INSERT INTO derived_views VALUES ('own','{"questions":[]}');
+INSERT INTO claims VALUES ('own','done');
+""")
+            db.executemany('INSERT INTO merge_intents VALUES (?,?)',[('own-op',commit),('other-op',commit)])
+        before = Path(self.module.DB).read_bytes()
+        result = recovery.readback(self.value)
+        self.assertEqual([j['job_id'] for j in result['jobs']],['own-job'])
+        self.assertEqual([j['job_id'] for j in result['results']],['own-job'])
+        self.assertEqual([j['job_id'] for j in result['exits']],['own-job'])
+        self.assertEqual([j['operation_id'] for j in result['intents']],['own-op'])
+        self.assertEqual([j['operation_id'] for j in result['git_operations']],['own-op'])
+        self.assertEqual(result['target'],commit)
+        self.assertEqual(result['first_parent'],[])
+        self.assertEqual(result['closure'],'done')
+        self.assertEqual(Path(self.module.DB).read_bytes(),before)
+
+    def test_restart_proxy_maps_owned_volumes_and_refuses_mutation_and_canonical_mount(self):
+        spec = importlib.util.spec_from_file_location('recovery_driver',DRIVER)
+        driver = importlib.util.module_from_spec(spec); spec.loader.exec_module(driver)
+        target = self.root / 'real-docker'
+        target.write_text('#!' + sys.executable + '\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+        target.chmod(0o700)
+        proxy = self.root / 'docker'
+        proxy.write_text(driver.RESTART_DOCKER.replace('@PYTHON@',sys.executable)
+                         .replace('@MAPPING@',repr({'thala-state':'owned-state'})).replace('@DOCKER@',repr(str(target))))
+        proxy.chmod(0o700)
+        def run(*args):
+            return subprocess.run([str(proxy),*args],env=dict(PATH=os.defpath,HOME=str(self.home)),
+                                  text=True,capture_output=True,timeout=5)
+        self.assertEqual(json.loads(run('volume','inspect','thala-state').stdout),['volume','inspect','owned-state'])
+        self.assertNotEqual(run('volume','create','thala-state').returncode,0)
+        self.assertNotEqual(run('run','--mount','type=volume,src=thala-state,dst=/state').returncode,0)
+        self.assertEqual(run('start','owned').returncode,0)
+
+
+class RecoveryDriverTests(unittest.TestCase):
+    setUp = TrialDriverTests.setUp
+    ok = staticmethod(TrialDriverTests.ok)
+    write_bundle = TrialDriverTests.write_bundle
+    arrange = TrialDriverTests.arrange
+    calls = TrialDriverTests.calls
+    run_driver = TrialDriverTests.run_driver
+    records = TrialDriverTests.records
+    docker_calls = InjectionDriverTests.docker_calls
+    execute = InjectionDriverTests.execute
+
+    def prepare(self, scenario):
+        InjectionDriverTests.prepare(self, scenario)
+        signoffs = json.loads((self.bundle_dir / 'signoffs.json').read_text())
+        unique = {row['signoff_id']:row for row in signoffs}
+        self.write_bundle(fake=True, signoffs=list(unique.values()))
+        self.job.update(persona='reviewer', agent_harness='claude', agent_model='claude-sonnet-5-5',
+                        generation=2, runtime_instance_id='instance-1', pid=123,
+                        process_start_time=987, nonce='nonce', terminal_collected=0, created_seq=10)
+        self.result.update(acceptance='applied', outcome='completed', mismatch_json=None, terminal_exit=0)
+        intent = dict(operation_id='merge-own', planned_commit='b'*40, planned_tree='c'*40,
+                      expected_old='a'*40, strategy='merge_commit', created_seq=30)
+        op = dict(operation_id='merge-own', claim_id=self.claim, kind='merge', target_branch='m5-inject',
+                  expected_target_commit='a'*40, expected_result_id='c'*40, strategy='merge_commit',
+                  expected_source_commit='d'*40, result_kind=None)
+        self.ready = dict(jobs=[dict(self.job)], results=[], leases=[], exits=[],
+                          instance='instance-1', daemon={'daemon_pid': 44, 'runtime_instance_id':'instance-1'},
+                          intents=[intent], git_operations=[op], target='a'*40,
+                          cas={'operation':'merge-own', 'instance':'instance-1'}, questions=[], closure=None)
+        self.restarted = json.loads(json.dumps(self.ready))
+        self.restarted['daemon']['daemon_pid'] = 55
+        self.final = json.loads(json.dumps(self.restarted))
+        self.final.update(results=[self.result], closure='done', evidence=[dict(origin_job_id='job-injected',origin_attempt=1,accepted=1,verdict='pass')])
+        self.final['jobs'][0].update(state='terminal', terminal_collected=1)
+        if scenario == 'INJ-03':
+            self.final.update(instance='instance-2', target='b'*40, first_parent=['b'*40])
+            self.final['daemon'].update(runtime_instance_id='instance-2')
+            self.final['git_operations'][0].update(result_kind='succeeded', receipt_commit='b'*40,
+                                                  receipt_tree='c'*40, receipt_strategy='merge_commit')
+        self.spec.update(readback=[{'body': self.ready}, {'body': self.restarted}, {'body': self.final}],
+                         **{'kill-daemon': {}, 'ci-injection': {}})
+        self.spec['inspect']['body'][0]['Config']['Labels']['thala.installer-run'] = 'owned-run'
+        self.spec['inspect']['body'][0]['Mounts'] = [dict(Type='volume', Name='owned-run-'+k, Destination='/'+k)
+                                                    for k in ('state','git','claim','releases')]
+        self.spec['inspect']['body'][0]['Image'] = TEST_IMAGE_ID
+        view = claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])
+        self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims': [view]}),
+                                         ok_json({'claims': [view]}),
+                                         ok_json({'claims': [dict(view, closed=True, running_jobs=[])], 'active_jobs':0})]
+        self.answers['up --resume-fresh --installer-run owned-run'] = ok_text('resumed')
+        if scenario == 'INJ-03':
+            self.spec['readback'] = [{'body':self.ready},{'body':self.final}]
+        self.env['THALA_IMAGE'] = TEST_IMAGE_ID
+        self.answers[' '.join(inspect(self.claim, 'job-injected@1'))] = inspected('reviewer', LAUNCHED)
+
+    def test_m5_inj02_daemon_sigkill_during_review_keeps_instance(self):
+        self.prepare('INJ-02')
+        rc, output = self.execute('INJ-02')
+        self.assertEqual(rc, 0, output)
+        self.assertTrue(self.records()[0]['precondition_met'])
+        self.assertIsNotNone(self.records()[0]['converged_unix'])
+        operations = [r['argv'][-1] for r in self.docker_calls()]
+        self.assertLess(operations.index('kill-daemon'), operations.index('release'))
+        self.assertIn('restore', operations)
+        self.assertFalse(self.records()[0]['witness_consistent'])
+
+    def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
+        self.prepare('INJ-03')
+        rc, output = self.execute('INJ-03')
+        self.assertEqual(rc, 0, output)
+        self.assertIn(['kill', 'ci-injection'], [r['argv'] for r in self.docker_calls()])
+        self.assertIn(['up','--resume-fresh','--installer-run','owned-run'], self.calls())
+        self.assertFalse(any('down' in c or '--crash' in c for c in self.calls()))
+        submitted = json.loads((self.claims_dir / (self.claim+'.json')).read_text())
+        self.assertIn('merge', submitted['authorization']['allowed_git_operations'])
+        self.assertNotIn('create_pull_request', submitted['authorization']['allowed_git_operations'])
+
+    def test_recovery_rejects_changed_job_identity_or_retried_review(self):
+        for field, changed in [('runtime_instance_id','new'), ('pid',999), ('generation',3),
+                               ('process_start_time',1), ('nonce','wrong'), ('attempt',2)]:
+            with self.subTest(field=field):
+                self.setUp(); self.prepare('INJ-02')
+                self.final['jobs'][0][field] = changed
+                rc, output = self.execute('INJ-02')
+                self.assertEqual(rc, 4, output)
+                self.assertIsNone(self.records()[0]['converged_unix'])
+
+    def test_merge_recovery_rejects_duplicate_intent_merge_and_wrong_receipt(self):
+        mutations = [lambda d: d['intents'][0].update(planned_commit='e'*40),
+                     lambda d: d['git_operations'].append(dict(d['git_operations'][0], operation_id='second')),
+                     lambda d: d.update(first_parent=['b'*40,'e'*40]),
+                     lambda d: d.update(target='e'*40),
+                     lambda d: d.update(instance='instance-1'),
+                     lambda d: d['git_operations'][0].update(receipt_tree='e'*40),
+                     lambda d: d['jobs'].append(dict(d['jobs'][0], attempt=2, created_seq=70))]
+        for change in mutations:
+            with self.subTest(change=change):
+                self.setUp(); self.prepare('INJ-03'); change(self.final)
+                rc, output = self.execute('INJ-03')
+                self.assertEqual(rc, 4, output)
+                self.assertIsNone(self.records()[0]['converged_unix'])
+
+    def test_missing_preconditions_never_kill_or_restart(self):
+        for scenario, change in [('INJ-02', lambda d: d['jobs'][0].update(persona='builder')),
+                                 ('INJ-03', lambda d: d.update(target='b'*40)),
+                                 ('INJ-03', lambda d: d.update(intents=[])),
+                                 ('INJ-03', lambda d: d.update(cas=None))]:
+            with self.subTest(scenario=scenario, change=change):
+                self.setUp(); self.prepare(scenario); change(self.ready)
+                self.spec['readback'] = {'body':self.ready}
+                rc, output = self.execute(scenario)
+                self.assertEqual(rc, 3, output)
+                self.assertFalse(self.records()[0]['precondition_met'])
+                self.assertFalse(any(c['argv'][0]=='kill' or c['argv'][-1]=='kill-daemon' for c in self.docker_calls()))
+
+    def test_cohort_appearing_at_injection_boundary_prevents_kill(self):
+        self.prepare('INJ-02')
+        own = claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])
+        self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims':[own]}),
+                                         ok_json({'claims':[own, claim_view('new-cohort')]})]
+        rc, output = self.execute('INJ-02')
+        self.assertEqual(rc, 3, output)
+        self.assertEqual(self.records()[0]['injected_unix'], 0)
+        self.assertFalse(any(c['argv'][-1]=='kill-daemon' for c in self.docker_calls()))
+
+    def test_recovery_failures_preserve_scene_and_never_pass(self):
+        for failure in ('kill-daemon', 'restore', 'exit-gate', 'up'):
+            with self.subTest(failure=failure):
+                self.setUp(); scenario = 'INJ-03' if failure == 'up' else 'INJ-02'
+                self.prepare(scenario)
+                if failure == 'exit-gate':
+                    self.answers[' '.join(DOCTOR)] = refused(json.dumps({'verdict':{'fail':{'reasons':['residual']}}}))
+                elif failure == 'up':
+                    self.answers['up --resume-fresh --installer-run owned-run'] = {'rc':4,'stdout':'FAILED up\n'}
+                else:
+                    self.spec[failure] = {'rc':1}
+                rc, output = self.execute(scenario)
+                self.assertEqual(rc,4,output)
+                self.assertNotIn('OK INJ-',output)
+                self.assertEqual(len(self.records()),1)
+                self.assertIn(DOCTOR,self.calls())
+                if failure in ('kill-daemon','up'):
+                    self.assertNotIn('restore',[row['argv'][-1] for row in self.docker_calls()])
+
+    def test_retry_requires_confirmed_absence_and_uid_clear_before_creation(self):
+        self.prepare('INJ-03')
+        retry = dict(self.job, attempt=2, runtime_instance_id='instance-2', generation=3, created_seq=70)
+        self.final['jobs'].append(retry)
+        self.final['exits'] = [dict(job_id=self.job['job_id'], attempt=1, reason='runtime_instance_changed',
+                                   runtime_instance_id='instance-1', observed_seq=65)]
+        self.final['leases'] = [dict(job_id=self.job['job_id'], attempt=1, processes_cleared_seq=66)]
+        self.assertTrue(self.module._recovery_converged('INJ-03', self.claim, self.ready, self.final))
+        self.final['leases'][0]['processes_cleared_seq'] = 71
+        self.assertFalse(self.module._recovery_converged('INJ-03', self.claim, self.ready, self.final))
+
+
 class InjectionContainerDispatchTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -2576,6 +2867,22 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(len(boots), 2)
         self.assertTrue(all(a[-1] == TEST_IMAGE_ID for a in boots))
         self.assertTrue(all('--read-only' in a and '--security-opt=no-new-privileges' in a for a in boots))
+
+    def test_recovery_cases_dispatch_fake_driver_with_owned_restart_volumes(self):
+        for case in ('F-INJ-02','F-INJ-03'):
+            with self.subTest(case=case):
+                self.setUp()
+                rc, output = self.run_case(case)
+                self.assertEqual(rc,0,output)
+                argv, options = self.driver_calls[0]
+                self.assertIn(case[2:],argv)
+                if case == 'F-INJ-03':
+                    self.assertEqual(options['env']['THALA_IMAGE'],TEST_IMAGE_ID)
+                    boots = [a for a in self.docker.argv() if a[:2]==['run','-d']]
+                    self.assertIn('--label',boots[-1])
+                    volumes = [a for a in self.docker.argv() if a[:2]==['volume','create']]
+                    self.assertTrue(any('--label' in a for a in volumes))
+                self.assertEqual((self.docker.live(),self.docker.volumes()),({},[]))
 
     def test_failed_driver_retains_owned_container_and_volumes_and_never_passes(self):
         self.driver_rc = 4

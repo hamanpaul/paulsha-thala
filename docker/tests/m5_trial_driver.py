@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+產品命令經 thala-ctl 操作；INJ-02／03／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交一張專用 claim（issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
@@ -13,7 +13,7 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。INJ-02／03／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
@@ -290,8 +290,10 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
-        if scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
+        if scenario in ("INJ-02", "INJ-03", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
             record["spec"]["goal"] = claim
+        if scenario == "INJ-03":
+            record["authorization"]["allowed_git_operations"] = ["form_ship_candidate", "merge", "create_candidate_ref", "delete_branch"]
         record["budget"]["id"] = f"budget-{claim}"
         record["budget"]["owner"] = {"claim": claim}
         record["authorization"]["measurement_freeze"] = bundle.freeze["freeze_digest"]
@@ -380,9 +382,9 @@ def _ci_test_container():
     return container
 
 
-def _container(container, operation, value):
+def _container(container, operation, value, *, support=INJECTION_SUPPORT):
     result = subprocess.run(['docker', 'exec', '-i', '--user', '0', container,
-                             'python3', '-I', '-c', INJECTION_SUPPORT.read_text(), operation],
+                             'python3', '-I', '-c', support.read_text(), operation],
                             input=json.dumps(value).encode(), capture_output=True, check=False, timeout=30)
     if result.returncode:
         raise _Failure(f'注入 {operation} 失敗')
@@ -638,11 +640,252 @@ def _run_fake_injection(args, ctl):
     return 0
 
 
+RECOVERY_SUPPORT = CLAIM_TEMPLATE.with_name('recovery.py')
+
+
+def _recovery_ready(scenario, claim, status, data):
+    view = _claim_view(status, claim)
+    if not view or view.get('closed') is not False or not data.get('instance') \
+            or not isinstance(data.get('daemon'), dict):
+        return False
+    if scenario == 'INJ-02':
+        return any(j.get('claim_id') == claim and j.get('persona') == 'reviewer'
+                   and j.get('agent_harness') == 'claude' and j.get('state') == 'launched'
+                   and j.get('runtime_instance_id') == data['instance']
+                   and all(j.get(k) is not None for k in ('pid','generation','process_start_time','nonce'))
+                   and {'job':j['job_id'],'attempt':j['attempt']} in view.get('running_jobs', [])
+                   for j in data.get('jobs', []))
+    intents = data.get('intents', [])
+    merges = [op for op in data.get('git_operations', []) if op.get('kind') == 'merge']
+    if len(intents) != 1 or len(merges) != 1:
+        return False
+    intent, op = intents[0], merges[0]
+    return (op.get('claim_id') == claim and op.get('target_branch') == 'm5-inject'
+            and op.get('operation_id') == intent.get('operation_id')
+            and op.get('result_kind') is None and data.get('target') == intent.get('expected_old')
+            and intent.get('planned_commit') != data.get('target')
+            and data.get('cas') == dict(operation=op['operation_id'], instance=data['instance']))
+
+
+def _recovery_converged(scenario, claim, before, after):
+    try:
+        # Use the existing M4 identity and confirmed-absence assertions, on this
+        # claim's readback, rather than executing an unrelated M4 fixture.
+        m4 = _fixture_module('m5_recovery_m4', Path(__file__).with_name('wp14.py'))
+        jobs = after['jobs']
+        if any(j['claim_id'] != claim for j in jobs):
+            return False
+        if scenario == 'INJ-02':
+            if before['instance'] != after['instance'] \
+                    or before['daemon']['daemon_pid'] == after['daemon']['daemon_pid'] \
+                    or after['daemon']['runtime_instance_id'] != before['instance']:
+                return False
+            review = next(j for j in before['jobs'] if j['state'] == 'launched' and j['persona'] == 'reviewer')
+            current = [j for j in jobs if j['job_id'] == review['job_id']]
+            if len(current) != 1:
+                return False
+            m4.same_job(review, current[0])
+            results = [r for r in after['results'] if (r['job_id'],r['attempt']) == (review['job_id'],review['attempt'])]
+            return (current[0]['terminal_collected'] == 1 and len(results) == 1
+                    and results[0]['acceptance'] == 'applied' and results[0]['outcome'] == 'completed'
+                    and not json.loads(results[0].get('mismatch_json') or '[]')
+                    and any(e.get('origin_job_id') == review['job_id']
+                            and e.get('origin_attempt') == review['attempt'] and e.get('accepted') == 1
+                            and e.get('verdict') == 'pass' for e in after.get('evidence', [])))
+        if before['instance'] == after['instance'] or after['closure'] != 'done' \
+                or after['intents'] != before['intents']:
+            return False
+        originals = {(j['job_id'],j['attempt']):j for j in before['jobs']}
+        for key, old in originals.items():
+            current = [j for j in jobs if (j['job_id'],j['attempt']) == key]
+            if len(current) != 1:
+                return False  # no lost job
+        for new in jobs:
+            if (new['job_id'],new['attempt']) in originals:
+                continue
+            old = originals.get((new['job_id'],new['attempt']-1))
+            if not old or old['state'] != 'launched':
+                return False
+            exit_row = next(e for e in after['exits'] if (e['job_id'],e['attempt']) == (old['job_id'],old['attempt']))
+            lease = next(e for e in after['leases'] if (e['job_id'],e['attempt']) == (old['job_id'],old['attempt']))
+            m4.confirm_retry(old, new, exit_row, lease)
+            if new['generation'] != old['generation']+1 or exit_row['runtime_instance_id'] != old['runtime_instance_id']:
+                return False
+        merges = [op for op in after['git_operations'] if op['kind'] == 'merge']
+        intent = before['intents'][0]
+        return (len(merges) == 1 and merges[0]['claim_id'] == claim
+                and merges[0]['operation_id'] == intent['operation_id']
+                and merges[0]['result_kind'] == 'succeeded'
+                and merges[0]['receipt_commit'] == intent['planned_commit']
+                and merges[0]['receipt_tree'] == intent['planned_tree']
+                and merges[0]['receipt_strategy'] == intent['strategy']
+                and after['target'] == intent['planned_commit']
+                and after['first_parent'] == [intent['planned_commit']])
+    except (AssertionError, KeyError, TypeError, ValueError, StopIteration):
+        return False
+
+
+# up uses fixed product volume names. Redirect only those names to the volumes
+# of the inspected disposable container, without changing product CLI code.
+RESTART_DOCKER = '''#!@PYTHON@
+import os, sys
+a = sys.argv[1:]
+mapping = @MAPPING@
+if a[:1] == ['volume']:
+ if a[1] not in ('inspect',):
+  raise SystemExit('fixture refuses volume mutations during up')
+ a = [mapping.get(v,v) for v in a]
+if a[:1] == ['run']:
+ # up's preflight may launch a read-only probe, but it must never recreate a
+ # missing runtime against the canonical volumes.
+ if any('src=thala-' in v for v in a):
+  raise SystemExit('fixture refuses canonical volume mounts')
+os.execv(@DOCKER@, [@DOCKER@, *a])
+'''
+
+
+def _restart_container(ctl, container):
+    import shutil
+    import tempfile
+    result = subprocess.run(['docker','inspect',container], capture_output=True, check=True, timeout=30)
+    record, = json.loads(result.stdout)
+    labels = record['Config']['Labels']
+    label = labels.get('thala.installer-run')
+    if labels.get('thala.flavor') != 'ci-test' or not label or record['Image'] != os.environ.get('THALA_IMAGE'):
+        raise _Failure('restart 需要專用 ci-test 容器與 image')
+    mapping = {}
+    for kind in ('state','git','claim','releases'):
+        mount, = [m for m in record['Mounts'] if m['Destination'] == '/' + kind and m['Type'] == 'volume']
+        if not mount['Name'].startswith(label + '-'):
+            raise _Failure('restart volume 不是本注入案例的暫存 volume')
+        mapping['thala-' + kind] = mount['Name']
+    docker = shutil.which('docker')
+    if not docker:
+        raise _Failure('找不到 docker')
+    with tempfile.TemporaryDirectory(prefix='m5-restart-') as directory:
+        proxy = Path(directory) / 'docker'
+        proxy.write_text(RESTART_DOCKER.replace('@PYTHON@',sys.executable)
+                         .replace('@MAPPING@',repr(mapping)).replace('@DOCKER@',repr(docker)))
+        proxy.chmod(0o700)
+        subprocess.run(['docker','kill',container], capture_output=True, check=True, timeout=30)
+        env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get('PATH',os.defpath))
+        result = subprocess.run([ctl,'up','--resume-fresh','--installer-run',label], env=env,
+                                 capture_output=True, text=True, check=False, timeout=180)
+        if result.returncode or not result.stdout.startswith('OK '):
+            raise _Failure('thala-ctl up 未恢復容器')
+
+
+def _run_recovery(args, ctl):
+    bundle = _load_bundle(True)
+    container = _ci_test_container()
+    _ensure_freeze(ctl, bundle, True)
+    lane = _open_lane(ctl, bundle, args.scenario, args.run_id)
+    claim = f'inject-{args.scenario.lower()}-{args.run_id}'
+    plan = _injection_plan(claim)
+    if args.scenario == 'INJ-03':
+        plan['required_closing_operations'] = ['create_candidate_ref','delete_branch']
+    value = dict(claim=claim,scenario=args.scenario,plan=plan,probe='raise SystemExit(0)\n',
+                 material_source=INJECTION_SUPPORT.read_text())
+    def call(operation):
+        return _container(container, operation, value, support=RECOVERY_SUPPORT)
+    installed, met, injected, converged, failure, rc = False, False, 0, None, None, 4
+    try:
+        call('install'); installed = True
+        _submit_claim(ctl, bundle, args.scenario, lane, args.run_id)
+        deadline = time.monotonic() + PRECONDITION_TIMEOUT_S
+        approved = False
+        while True:
+            before = call('readback')
+            status = _status(ctl)
+            if _recovery_ready(args.scenario, claim, status, before):
+                break
+            if args.scenario == 'INJ-03' and not approved:
+                for index, question in enumerate(before.get('questions', [])):
+                    if isinstance(question,dict) and 'final_approval' in question:
+                        answer = f'/claim/m5-inj/{args.scenario}/{claim}/approve.json'
+                        code, heading, _ = _ctl(ctl,'exec','decide','--claim',claim,'--question',str(index),'--answer',answer)
+                        if code or heading != OK_HEADING:
+                            raise _Failure('注入 claim 的 final approval 失敗')
+                        approved = True
+                        break
+            if time.monotonic() >= deadline:
+                rc = 3
+                raise _Failure('precondition 未滿足，未注入')
+            time.sleep(POLL_INTERVAL_S)
+        # Global faults must also check at the destructive boundary.
+        if _cohort_active(_status(ctl)):
+            rc = 3
+            raise _Failure('cohort active，未注入')
+        value['before'] = before
+        if args.scenario == 'INJ-02':
+            reviewer = next(j for j in before['jobs'] if j['persona']=='reviewer' and j['state']=='launched'
+                            and {'job':j['job_id'],'attempt':j['attempt']} in _claim_view(status,claim)['running_jobs'])
+            value.update(reviewer=reviewer,job=f"{reviewer['job_id']}@{reviewer['attempt']}")
+        met, injected = True, int(time.time())
+        if args.scenario == 'INJ-03':
+            _restart_container(ctl, container)
+        else:
+            call('kill-daemon')
+            deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+            while True:
+                after = call('readback')
+                if after['instance'] != before['instance']:
+                    raise _Failure('daemon 重啟改變 instance')
+                if after['daemon'] and after['daemon']['daemon_pid'] != before['daemon']['daemon_pid']:
+                    break
+                if time.monotonic() >= deadline:
+                    raise _Failure('thala-init 未重啟 daemon')
+                time.sleep(POLL_INTERVAL_S)
+            call('release')
+        deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+        while True:
+            if _recovery_converged(args.scenario,claim,before,call('readback')):
+                converged = int(time.time())
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('本注入 claim 的 job／merge 未通過收斂檢查')
+            time.sleep(POLL_INTERVAL_S)
+        if args.scenario == 'INJ-02':
+            code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
+            if code or heading != OK_HEADING:
+                raise _Failure('注入 claim 結案失敗')
+        deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+        while True:
+            status = _status(ctl)
+            view = _claim_view(status,claim)
+            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('注入 claim 尚未結案／收取')
+            time.sleep(POLL_INTERVAL_S)
+        rc = 0
+    except (_Failure, OSError, ValueError, KeyError, TypeError, StopIteration, AssertionError, subprocess.SubprocessError) as error:
+        failure = str(error)
+        converged = None
+    finally:
+        if installed and not failure:
+            try:
+                call('restore')
+            except (_Failure, OSError, subprocess.SubprocessError) as error:
+                failure, rc = str(error), 4
+    code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
+    if code or heading != OK_HEADING:
+        failure, rc = failure or 'drain 未完成', 4
+    gate = _verdict(ctl)
+    _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,NO_FACTS))
+    if failure or gate != 'pass':
+        print(f'FAILED {args.scenario} {failure or "exit-gate 未通過"}，現場已保留',file=sys.stderr)
+        return rc or 4
+    print(f'OK {args.scenario} job 收斂（半邊：待 WP17-24 witness／ops）')
+    return 0
+
+
 def _run_fault(args, ctl: str) -> int:
     if args.scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
         return _run_fake_injection(args, ctl)
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
-    if scenario.precondition is None or (scenario.inject is None and not args.fake):
+    recovery = args.scenario in ("INJ-02", "INJ-03")
+    if (not recovery and scenario.precondition is None) or (scenario.inject is None and not args.fake):
         print(f"FAILED {args.scenario} 情境尚未實作", file=sys.stderr)
         return 4
     if case.requires_no_cohort_active:
@@ -654,6 +897,8 @@ def _run_fault(args, ctl: str) -> int:
                                                    {"fail": {"reasons": [reason]}}, NO_FACTS))
             print(f"QUEUED {args.scenario} {reason}，未注入", file=sys.stderr)
             return 3
+    if recovery:
+        return _run_recovery(args, ctl)
     bundle = _load_bundle(args.fake)
     _ensure_freeze(ctl, bundle, args.fake)
     lane = _open_lane(ctl, bundle, args.scenario, args.run_id)
@@ -707,7 +952,7 @@ def container_fixture(release, test, case):
     import shutil
     import tempfile
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
-    scenario = {('F-' + key): key for key in ('INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')}[case]
+    scenario = {('F-' + key): key for key in ('INJ-02', 'INJ-03', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')}[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
@@ -723,6 +968,8 @@ def container_fixture(release, test, case):
         run.check(result, '讀取測試設定')
         config = json.loads(result.stdout)
         config['harness_executables']['claude'] = '/claim/m5-inj/claude'
+        if scenario == 'INJ-03':
+            config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
                       credential_poll_secs=1)
         (run.config_dir / 'daemon.json').write_text(json.dumps(config))
@@ -736,6 +983,9 @@ def container_fixture(release, test, case):
             mount = f'type=volume,src={volume},dst={destination}'
             input_mounts += ['--mount', mount]
             run.binds += ['--mount', mount + ',readonly']
+        if scenario == 'INJ-03':
+            for kind in helpers.VOLUMES:
+                run.check(run.dock('volume','create','--label','thala.installer-run='+run.name,run.name+'-'+kind), '建立 restart 暫存 volume')
         run.initialize(test_id)
         name = run.name + '-prepare'
         run.containers.append(name)
@@ -747,16 +997,30 @@ def container_fixture(release, test, case):
                    'prepare', '準備受管 repo')
         # Add only test input files, keeping all three branch tips at the image
         # source tree. These gate definitions are discovered from the managed repo.
-        setup = INJECTION_SUPPORT.read_text()
+        recovery = scenario in ('INJ-02','INJ-03')
+        setup = (RECOVERY_SUPPORT if recovery else INJECTION_SUPPORT).read_text()
+        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery else {}
         name = run.name + '-inputs'
         run.containers.append(name)
         run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
                            '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
                            '--security-opt=no-new-privileges', *run.mounts, *input_mounts,
-                           '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare', stdin=b'{}'),
+                           '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare', stdin=json.dumps(setup_value).encode()),
                   '準備注入素材')
         run.write_bundle(run.generate(test_id))
-        run.boot(test_id)
+        if scenario == 'INJ-03':
+            # The existing container is resumed by up; its mounts stay intact.
+            run.containers.append(run.name)
+            run.check(run.dock('run','-d','--name',run.name,'--label','thala.installer-run='+run.name,
+                               '--network','none','--read-only','--cap-drop=ALL',*helpers.CAPABILITIES,
+                               '--security-opt=no-new-privileges','--pids-limit','4096',
+                               '--tmpfs','/run/thala:rw,nosuid,nodev,mode=0755',
+                               '--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777',*run.mounts,*run.binds,
+                               '--env','THALA_CONFIG=/etc/thala/daemon.json',test_id), '啟動 restart 注入容器')
+            run.ctl_env.update(THALA_IMAGE=test_id,THALA_CONTAINER_TEST_IMAGE='1',
+                               THALA_HOST_DISK_CRITICAL_GIB='0',THALA_HOST_DISK_HYSTERESIS_GIB='0')
+        else:
+            run.boot(test_id)
         run.wait('core-ready')
         result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
                                  '--fake', '--scenario', scenario, '--out', str(run.evidence),

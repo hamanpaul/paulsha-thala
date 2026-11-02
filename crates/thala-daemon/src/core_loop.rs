@@ -620,6 +620,10 @@ fn process_claim(
     claim: &thala_domain::ids::ClaimId,
     now: u64,
 ) -> io::Result<()> {
+    if claim_is_closed(connection, claim)? {
+        // The open-claim snapshot was taken before another claim in this tick closed it.
+        return Ok(());
+    }
     // Derivation and reconciliation also run merge-tree --write-tree. Leave all pending
     // work intact during maintenance, including the missing-ref grace counters.
     if !crate::gates::git_effects_open(connection)? {
@@ -676,14 +680,32 @@ fn process_claim(
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
-            thala_store::write::close_claim_with_retention(
+            let closed = thala_store::write::close_claim_with_retention(
                 connection,
                 claim,
                 &closure,
                 i64::try_from(now).unwrap_or(i64::MAX),
                 i64::try_from(config.retention_secs).unwrap_or(i64::MAX),
-            )
-            .map_err(store_error)?;
+            );
+            match closed {
+                Ok(()) => {
+                    if matches!(closure, thala_domain::closure::Closure::Done(_)) {
+                        persist_parent_close_view_after_retry(connection, claim, now)?;
+                    }
+                }
+                Err(error) if matches!(closure, thala_domain::closure::Closure::Done(_)) => {
+                    if claim_is_closed(connection, claim)? {
+                        // A concurrent same-tick close is already authoritative (P2).
+                        return Ok(());
+                    }
+                    if facts.child_spawns.is_empty() {
+                        return Err(store_error(error));
+                    }
+                    persist_parent_done_cascade_failure_view(connection, claim, now, &error)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(store_error(error)),
+            }
             return Ok(());
         }
     };
@@ -1562,6 +1584,62 @@ fn persist_planner_adoption_failure_view(
     // Reuse the existing fail-closed projection and store format. The rendered
     // action carries the actual cause so status/monitor can expose the failure.
     view.rendered.actions = vec![message];
+    thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    Ok(())
+}
+
+fn claim_is_closed(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL)",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .map_err(store_error)
+}
+
+fn persist_parent_done_cascade_failure_view(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+    error: &impl std::fmt::Display,
+) -> io::Result<()> {
+    let message = format!("目前受阻：父 claim 結案級聯失敗：{error}");
+    eprintln!("claim {claim}：{message}");
+    let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    view.rendered.actions = vec![message];
+    thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    Ok(())
+}
+
+/// A successful retry closes the claim before ordinary `Continue` projection runs. Refresh only
+/// the prior cascade-failure view so it cannot remain visible for a now-closed claim.
+fn persist_parent_close_view_after_retry(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+) -> io::Result<()> {
+    let prior = thala_store::facts::load_derived_view(connection, claim).map_err(store_error)?;
+    let Some(prior) = prior else { return Ok(()) };
+    if !prior
+        .rendered
+        .actions
+        .iter()
+        .any(|action| action.starts_with("目前受阻：父 claim 結案級聯失敗："))
+    {
+        return Ok(());
+    }
+    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+    let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    view.rendered.actions.clear();
+    view.rendered.action_attempts.clear();
+    view.rendered.selection_traces.clear();
+    view.questions.clear();
+    view.progress = thala_domain::projection::workflow_progress(&facts.workflow, &facts);
+    view.closed = facts.claim.closure.is_some();
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
 }
@@ -3215,7 +3293,7 @@ mod tests {
     use thala_domain::next_step::ReadyJob;
     use thala_domain::persona::Persona;
 
-    fn m4_ship_fixture() -> (
+    pub(super) fn m4_ship_fixture() -> (
         thala_git::fixture::RepoFixture,
         Connection,
         ClaimFacts,
@@ -4726,7 +4804,7 @@ mod tests {
         assert_eq!(stored.merge_queue.current_tip, before);
     }
 
-    fn m4_approve_ship(connection: &Connection, facts: &ClaimFacts) -> ClaimFacts {
+    pub(super) fn m4_approve_ship(connection: &Connection, facts: &ClaimFacts) -> ClaimFacts {
         use thala_domain::candidate::Surface;
         use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
         use thala_domain::evidence::{EvidenceProducer, EvidenceSubject};
@@ -9148,6 +9226,356 @@ mod cleanup {
 
     fn store_error(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+
+    #[cfg(test)]
+    mod wp16_cc5_round27_tests {
+        use super::*;
+        use crate::core_loop::tests::{m4_approve_ship, m4_fixture_config};
+        use crate::core_loop::{derive_core_step, run_git_operation, run_tick, TargetTipWatch};
+        use std::collections::BTreeSet;
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::candidate::{CandidateIdentity, CandidateRefRecord};
+        use thala_domain::child_claim::{
+            child_spawn_evaluation, ChildAuthorizationSourceKind, ChildClaimAllowanceRecord,
+            ChildClaimSpawnRecord,
+        };
+        use thala_domain::closure::Closure;
+        use thala_domain::digest::Digest;
+        use thala_domain::facts::ClaimFacts;
+        use thala_domain::git_operation::{
+            ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+        };
+        use thala_domain::ids::{
+            BranchName, BudgetId, ChildName, ClaimId, DecisionId, ReservationId, Seq,
+        };
+        use thala_domain::job::JobIsolation;
+        use thala_domain::next_step::{
+            Derivation, GitOperationIntent, NextAction, WaitingCondition,
+        };
+        use thala_domain::plan::StageInput;
+        use thala_domain::ports::GitHistoryPort;
+        use thala_domain::ship_candidate::TargetTip;
+        use thala_domain::snapshot::SnapshotBody;
+        use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
+        use thala_git::fixture::RepoFixture;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        fn parent_with_child() -> (RepoFixture, Connection, ClaimFacts, GitOperationIntent) {
+            let fixture = RepoFixture::init(false);
+            let target = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+            let source = fixture.commit_file("source.txt", b"verified source\n", "source");
+            fixture.branch("source", &source);
+            fixture.branch("main", &target);
+            let identity = fixture
+                .cli
+                .candidate_identity_of(&ClaimId::from("wp16-parent"), &source, &target)
+                .unwrap();
+            let mut facts = ClaimFactsBuilder::new("wp16-parent")
+                .accepted_candidate_identity(identity)
+                .build();
+            facts.claim.target_branch = BranchName::from("main");
+            facts.merge_queue.current_tip = target.clone();
+            facts
+                .gate_sources
+                .values_mut()
+                .for_each(|value| *value = target.clone());
+            for snapshot in facts.snapshots.values_mut() {
+                if let SnapshotBody::GitTargetTip(tip) = &snapshot.body {
+                    let mut tip = tip.clone();
+                    tip.commit = target.clone();
+                    *snapshot = thala_domain::snapshot::Snapshot::new(
+                        snapshot.kind,
+                        snapshot.observed_seq,
+                        SnapshotBody::GitTargetTip(tip),
+                    )
+                    .unwrap();
+                }
+            }
+
+            let child_workflow: Workflow = serde_json::from_str(include_str!(
+                "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+            ))
+            .unwrap();
+            let name = ChildName::from("research");
+            let mut template = serde_json::to_value(&facts.spec).unwrap();
+            template["id"] = "{parent_claim}~{child_name}".into();
+            facts.workflow.children.push(ChildClaimDeclaration {
+                name: name.clone(),
+                workflow: child_workflow.identity(),
+                spec_template: serde_json::to_string(&template).unwrap(),
+            });
+            let workflow = facts.workflow.identity();
+            facts.claim.workflow = workflow.clone();
+            let plan = facts.plan.as_mut().unwrap();
+            plan.workflow = workflow;
+            plan.stages[0]
+                .inputs
+                .push(StageInput::ChildOutput(name.clone()));
+            facts.authorization.child_claim_allowance = Some(ChildClaimAllowanceRecord {
+                allowed_children: [name].into_iter().collect(),
+                budget_units_per_child: Units(30),
+                total_budget_units: Units(90),
+                max_children: 4,
+            });
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("wp16-parent-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                )
+                .unwrap(),
+            );
+
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            thala_store::write::insert_workflow(&connection, &child_workflow).unwrap();
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+            let parent =
+                thala_store::facts::load_claim_facts(&connection, &ClaimId::from("wp16-parent"))
+                    .unwrap();
+            let intent = child_spawn_evaluation(&parent, &ChildName::from("research")).unwrap();
+            thala_store::write::spawn_child_claim(&connection, &intent, 5_000)
+                .unwrap()
+                .unwrap();
+
+            let tip = TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: target,
+            };
+            let intent = GitOperationIntent::FormShipCandidate {
+                source: facts.candidates[0].id.clone(),
+                source_commit: source,
+                target: tip,
+                strategy: thala_domain::ship_candidate::MergeStrategy::MergeCommit,
+            };
+            (fixture, connection, facts, intent)
+        }
+
+        fn advance_parent_to_merged(
+            fixture: &mut RepoFixture,
+            connection: &Connection,
+            facts: &ClaimFacts,
+            form: &GitOperationIntent,
+        ) {
+            run_git_operation(connection, &mut fixture.cli, facts, form).unwrap();
+            let formed = thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap();
+            let approved = m4_approve_ship(connection, &formed);
+            let Derivation::Continue(step) = derive_core_step(&approved, &mut fixture.cli, &[])
+            else {
+                panic!("parent must derive its merge after final approval");
+            };
+            let merge = step
+                .actions()
+                .iter()
+                .find_map(|action| match action {
+                    NextAction::GitOperation(intent @ GitOperationIntent::Merge(_)) => {
+                        Some(intent.clone())
+                    }
+                    _ => None,
+                })
+                .expect("parent merge intent");
+            run_git_operation(connection, &mut fixture.cli, &approved, &merge).unwrap();
+        }
+
+        #[test]
+        fn m5_wp16_parent_merge_and_child_same_tick_closes_both() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent~research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_child_cascade_once
+                     BEFORE UPDATE OF closure_kind ON claims
+                     WHEN OLD.claim_id = 'wp16-parent~research' AND NEW.closure_kind IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'injected child cascade failure'); END;",
+                )
+                .unwrap();
+
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let parent_after_failure =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let child_after_failure =
+                thala_store::facts::load_claim_facts(&connection, &child).unwrap();
+            assert!(parent_after_failure.claim.closure.is_none());
+            assert!(child_after_failure.claim.closure.is_none());
+            let blocked = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .expect("failed cascade must persist a view");
+            assert_eq!(blocked.rendered.actions.len(), 1);
+            assert!(blocked.rendered.actions[0].starts_with("目前受阻：父 claim 結案級聯失敗："));
+            assert!(blocked.rendered.actions[0].contains("injected child cascade failure"));
+            assert!(
+                thala_store::facts::load_derived_view(&connection, &child)
+                    .unwrap()
+                    .is_some(),
+                "the same tick must continue processing the other open claim"
+            );
+
+            connection
+                .execute_batch("DROP TRIGGER fail_child_cascade_once;")
+                .unwrap();
+            tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let parent_after_retry =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let child_after_retry =
+                thala_store::facts::load_claim_facts(&connection, &child).unwrap();
+            assert!(matches!(
+                parent_after_retry.claim.closure,
+                Some(Closure::Done(_))
+            ));
+            assert!(child_after_retry.claim.closure.is_some());
+            let recovered = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .expect("successful retry must refresh the parent view");
+            assert!(!recovered
+                .rendered
+                .actions
+                .iter()
+                .any(|action| action.contains("級聯失敗")));
+            assert!(recovered.closed);
+        }
+
+        #[test]
+        fn m5_wp16_child_waiting_parent_has_no_main_agent_question() {
+            let mut child = ClaimFactsBuilder::new("wp16-parent~research")
+                .accepted_candidate("tree-research", "T0")
+                .build();
+            child.claim.parent = Some(ClaimId::from("wp16-parent"));
+            child.claim.root = ClaimId::from("wp16-parent");
+            child.budgets.push(
+                Budget::new(
+                    BudgetId::from("wp16-child-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(child.claim.id.clone()),
+                    Units(30),
+                )
+                .unwrap(),
+            );
+            child.merge_queue.position = None;
+            child.merge_queue.is_head = false;
+            let integration = thala_domain::ids::AcceptanceCriterionId::from("AC-3");
+            child
+                .spec
+                .acceptance_criteria
+                .retain(|criterion| criterion.id != integration);
+            for binding in &mut child.workflow.bindings {
+                binding.satisfies.retain(|id| id != &integration);
+            }
+            let workflow = child.workflow.identity();
+            child.claim.workflow = workflow.clone();
+            let plan = child.plan.as_mut().unwrap();
+            plan.workflow = workflow;
+            plan.acceptance_mapping.remove(&integration);
+            plan.required_closing_operations =
+                BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+            child.authorization.allowed_git_operations =
+                BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+            let candidate = child.candidates[0].id.clone();
+            let spec_digest = child.spec.content_digest();
+            for evidence in &mut child.evidence {
+                if let Some(digest) = evidence
+                    .required_surfaces
+                    .get_mut(&thala_domain::candidate::Surface::Spec)
+                {
+                    *digest = spec_digest;
+                }
+            }
+            let operation = thala_domain::ids::OperationId::from("wp16-child-ref");
+            let CandidateIdentity::Git { tree, .. } = &child.candidates[0].identity else {
+                panic!("child output fixture candidate is Git");
+            };
+            let source = thala_testkit::builders::facts_git_for_test(&child)
+                .commit_of_candidate(&child.candidates[0].identity);
+            child.git_operations.push(GitOperation {
+                id: operation.clone(),
+                claim: child.claim.id.clone(),
+                kind: GitOperationKind::CreateCandidateRef,
+                expected_source: source,
+                expected_target: None,
+                strategy: None,
+                expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+                ship_candidate: None,
+                candidate: Some(candidate.clone()),
+                child_candidate: None,
+                requested_seq: Seq(10),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(11),
+                }),
+            });
+            child.candidate_refs.push(CandidateRefRecord {
+                claim: child.claim.id.clone(),
+                candidate: candidate.clone(),
+                ref_name: format!("refs/thala/candidates/{}/{}", child.claim.id, candidate),
+                created_by: operation,
+                recycled_by: None,
+                retain_until_unix: None,
+            });
+            child.spawn_record = Some(ChildClaimSpawnRecord {
+                child: child.claim.id.clone(),
+                parent: ClaimId::from("wp16-parent"),
+                name: ChildName::from("research"),
+                source: ChildAuthorizationSourceKind::ParentAllowance,
+                decision: DecisionId::from("spawn-research"),
+                child_authorization_digest: Digest::of("child-auth"),
+                parent_authorization_version: 1,
+                budget_units: Units(30),
+                parent_reservation: ReservationId::from("hold:wp16-parent~research"),
+                intent_digest: Digest::of("spawn-intent"),
+                recorded_unix: 1,
+                recorded_seq: Seq(1),
+            });
+            child.parent_declares_child_output = Some(true);
+            assert_eq!(
+                thala_domain::child_claim::child_output_ready(&child),
+                Some(candidate)
+            );
+            let step = match thala_domain::next_step::derive_next_step(
+                &child,
+                &thala_testkit::builders::facts_git_for_test(&child),
+                &thala_domain::ports::DeterministicFallback,
+            ) {
+                Derivation::Continue(step) => step,
+                Derivation::Close(closure) => panic!("child should stay open: {closure:?}"),
+            };
+            assert_eq!(
+                step.actions(),
+                [NextAction::Waiting(WaitingCondition::ParentIntegration(
+                    ClaimId::from("wp16-parent")
+                ))]
+            );
+            assert!(!step
+                .actions()
+                .iter()
+                .any(|action| matches!(action, NextAction::AskMainAgent(_))));
+        }
     }
 }
 

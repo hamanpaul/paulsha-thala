@@ -4334,6 +4334,139 @@ mod finalize_fixture_tests {
         assert_eq!(lock(&base), Vec::<String>::new(), "每個違反都已還原");
     }
 
+    /// WP6 review1 #1: an empty loaded control arm must not skip lock (u).
+    #[test]
+    fn m5_rpt6_finalize_lock_u_refuses_empty_control_when_pairs_are_expected() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let mut report = base;
+        report.control.clear();
+
+        let blockers = lock_blockers(&evidence.out, &fixture.freeze, &mut report, now());
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(u)")),
+            "空 control 不得略過 raw digest 鎖：(u) missing control samples; got {blockers:?}"
+        );
+    }
+
+    /// WP6 review1 #1: --control-group is loaded into the report and the X7 pairing.
+    #[test]
+    fn m5_report_control_group_argument_loads_samples_and_x7_pair() {
+        let fixture = Fixture::for_finalize();
+        let workflow = workflow();
+        let record = fixture.submission("control-pair", "12", &workflow);
+        fixture.submit(&record, &workflow);
+        write::close_claim(
+            &fixture.store,
+            &record.claim,
+            &Closure::Reject {
+                reason: NonEmptyString::new("fixture close").unwrap(),
+                decided_by: DecisionId::from("control-pair-reject"),
+            },
+            (now() - 1) as i64,
+            0,
+        )
+        .unwrap();
+
+        let input_root = fixture.root.path().join("control-input");
+        let control_dir = input_root.join("control-group");
+        let raw_dir = control_dir.join("raw");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::write(
+            input_root.join("issues.json"),
+            serde_json::to_vec(&registry(&fixture.freeze.target_repo)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            control_dir.join("12.json"),
+            serde_json::to_vec(&control_sample()).unwrap(),
+        )
+        .unwrap();
+        fs::write(raw_dir.join("owner#repo#12.direct-subagent.jsonl"), RAW).unwrap();
+
+        let control_path = control_dir.to_str().unwrap();
+        let output = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "json",
+                "--control-group",
+                control_path,
+            ],
+            true,
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: CohortReportView = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report.control.len(), 1, "--control-group 樣本必須進報表");
+
+        let output = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "text",
+                "--control-group",
+                control_path,
+            ],
+            true,
+            None,
+        );
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("配對 1 組"),
+            "X7 必須使用已載入的 control 樣本：{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let missing = fixture.root.path().join("missing-control-group");
+        let missing_path = missing.to_str().unwrap();
+        let output = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "json",
+                "--control-group",
+                missing_path,
+            ],
+            true,
+            None,
+        );
+        assert!(!output.status.success(), "指定目錄讀取失敗必須拒絕");
+    }
+
+    /// WP6 review1 #1: finalize loads its snapshot control-group directory before lock (u).
+    #[test]
+    fn m5_report_finalize_loads_control_group_snapshot_for_lock_u() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        evidence.write("control-group/12.json", &control_sample());
+        evidence.write_bytes(RAW_PATH, RAW);
+
+        let valid = fixture.finalize_output(&evidence.out);
+        let valid_stderr = String::from_utf8_lossy(&valid.stderr);
+        assert_eq!(valid.status.code(), Some(3), "其他未滿足的鎖仍會拒絕定稿");
+        assert!(
+            !valid_stderr.lines().any(|line| line.starts_with("(u)")),
+            "有效 snapshot control 不應被視為空或 raw digest 失敗：{valid_stderr}"
+        );
+
+        evidence.write_bytes(RAW_PATH, b"tampered\n");
+        let tampered = fixture.finalize_output(&evidence.out);
+        let tampered_stderr = String::from_utf8_lossy(&tampered.stderr);
+        assert!(
+            tampered_stderr.contains("(u) control owner/repo#12: raw_usage_digest"),
+            "定稿必須從 snapshot 載入樣本並驗 raw digest：{tampered_stderr}"
+        );
+    }
+
     /// F-FRZ5：repo 凍結檔被改一欄（含重算 freeze_digest、只改 digest 欄、無法解析）→ (e) FreezeDrift、
     /// `--finalize` 拒；與凍結一致時不出 (e)（反例：照常定稿）。
     #[test]

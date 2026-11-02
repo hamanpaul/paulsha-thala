@@ -125,6 +125,9 @@ pub(crate) fn external_blockers(
     kinds.dedup();
     blockers.extend(kinds.into_iter().map(|kind| format!("(s) {kind}")));
     let raw_dir = out_dir.join("control-group").join("raw");
+    if report.control.is_empty() && freeze.min_cohort_items > 0 {
+        blockers.push("(u) control samples missing".to_owned());
+    }
     for sample in &report.control {
         if let Err(error) = verify_control_raw(sample, &raw_dir) {
             blockers.push(format!(

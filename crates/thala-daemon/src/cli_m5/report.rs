@@ -47,7 +47,7 @@ pub(crate) struct ReportArgs {
     #[arg(long, value_parser = ["json", "text"], default_value = "text")]
     format: String,
     /// 對照組資料目錄。
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", conflicts_with = "finalize")]
     control_group: Option<PathBuf>,
     /// owner 簽註檔。
     #[arg(long, value_name = "FILE")]
@@ -169,6 +169,20 @@ pub(crate) fn run(
             .map_err(|_| CliError::Input("REFUSED：價格表無法讀取或不符合凍結"))?,
         (None, None) => unpriced(),
     };
+    let control_samples = if let Some(out) = out {
+        let control_dir = out.join("control-group");
+        if control_dir.is_dir() {
+            inputs::load_control_samples(&control_dir, &freeze, &price_table, &config.api_profiles)
+                .map_err(|_| CliError::Input("REFUSED：對照組無法讀取或不符合凍結"))?
+        } else {
+            Vec::new()
+        }
+    } else if let Some(control_dir) = args.control_group.as_deref() {
+        inputs::load_control_samples(control_dir, &freeze, &price_table, &config.api_profiles)
+            .map_err(|_| CliError::Input("REFUSED：對照組無法讀取或不符合凍結"))?
+    } else {
+        Vec::new()
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| CliError::Store)?
@@ -209,7 +223,10 @@ pub(crate) fn run(
         raw_wall_secs: summary.raw_wall_secs,
         adjusted_wall_secs: summary.adjusted_wall_secs,
         cost_micros: summary.cost_micros,
-        control: Vec::new(),
+        control: control_samples
+            .iter()
+            .map(|(sample, _)| sample.clone())
+            .collect(),
         cost_ratio_milli: None,
         judgment_provider_cost_micros: 0,
         cost_ratio_with_judgment_milli: None,
@@ -270,10 +287,9 @@ pub(crate) fn run(
         .witness
         .sort_by_cached_key(|verdict| format!("{verdict:?}"));
     report.witness.dedup();
-    // --control-group 尚未接入（report.control 為空）：X7 以零配對渲染，標「實作完成、缺實證」。
     let x7 = x7::x7_summary(
         &report.items,
-        &[],
+        &control_samples,
         &freeze,
         report.judgment_provider_cost_micros,
     );
@@ -415,6 +431,20 @@ mod tests {
             "--ops-stdin"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn report_finalize_cannot_override_snapshot_control_group() {
+        assert!(ReportCli::try_parse_from([
+            "thala",
+            "report",
+            "--finalize",
+            "--out",
+            "evidence",
+            "--control-group",
+            "external-control"
+        ])
+        .is_err());
     }
 
     #[test]

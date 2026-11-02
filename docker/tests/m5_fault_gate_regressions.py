@@ -695,7 +695,7 @@ class TrialDriverTests(unittest.TestCase):
         implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
         self.assertEqual(implemented, {"INJ-01", "INJ-02"})
         runs = [(key, []) for key in self.module.CASES]
-        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-04", "INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
         self.write_bundle(fake=True)
         for key, extra in runs:
             with self.subTest(scenario=key, extra=extra):
@@ -1931,7 +1931,7 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
-        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
+        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-04', 'F-CZ6', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
             with self.subTest(case=case):
                 result = self.run_m5('--case', case)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1943,7 +1943,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -3032,6 +3032,311 @@ INSERT INTO budget_ledger VALUES ('own-reserve','reserve',NULL,NULL,1),
                 kill.assert_not_called()
 
 
+class HotUpgradeDriverTests(unittest.TestCase):
+    setUp = TrialDriverTests.setUp
+    ok = staticmethod(TrialDriverTests.ok)
+    write_bundle = TrialDriverTests.write_bundle
+    arrange = TrialDriverTests.arrange
+    calls = TrialDriverTests.calls
+    run_driver = TrialDriverTests.run_driver
+    records = TrialDriverTests.records
+    docker_calls = InjectionDriverTests.docker_calls
+    execute = InjectionDriverTests.execute
+
+    def prepare(self, *, empty=False):
+        import copy
+        InjectionDriverTests.prepare(self, 'INJ-04')
+        self.claims = [self.claim, self.claim + '-2', self.claim + '-3'] if not empty else []
+        members = []
+        for n, claim in enumerate(self.claims):
+            job = dict(job_id='held-' + str(n), attempt=1, claim_id=claim, state='launched',
+                       persona='builder', agent_harness='claude', agent_model='claude-haiku-5-5',
+                       runtime_instance_id='instance', generation=3, pid=123+n, nonce='n'+str(n),
+                       process_start_time=456+n, terminal_collected=0)
+            members.append(dict(claim=claim, lane='lane-7', target='m5-inject', closed=False,
+                                jobs=[job], results=[], logs={job['job_id']+'@1':'M5 INJ-04 ready '+job['job_id']+'@1'}))
+            if n:
+                self.answers[' '.join(submit('INJ-04', run='r1-'+str(n+1)))] = ok_json({'claim':claim})
+        self.ready = dict(members=members, core=dict(pid=80, nonce='old', build='a'*64,
+                          runtime_instance_id='instance'), daemon={'daemon_pid':44},
+                          git_effects_open=True, pending_git_operations=0, schema=6, promotion=None,
+                          switched=False, exe_sha256='d'*64)
+        self.build = dict(path='/claim/m5-inj/INJ-04/'+('m5-cz6' if empty else self.claim)+'/thala-core',
+                          source_tree='c'*40, release='b'*16, sha256='b'*64,
+                          build='c'*64, previous_build='a'*64, schema=6, current_schema=6)
+        self.switched = copy.deepcopy(self.ready)
+        self.switched.update(switched=True, git_effects_open=False,
+                             promotion=dict(to_release='b'*16, state='switched'))
+        self.healthy = copy.deepcopy(self.ready)
+        self.healthy.update(core=dict(pid=81, nonce='new', build='c'*64, runtime_instance_id='instance'),
+                            exe='/releases/build-'+'b'*16+'/thala-core', exe_sha256='b'*64, promotion=dict(to_release='b'*16, state='healthy'))
+        self.final = copy.deepcopy(self.healthy)
+        for member in self.final['members']:
+            job = member['jobs'][0]
+            job.update(state='terminal', terminal_collected=1)
+            member['results'] = [dict(job_id=job['job_id'], attempt=1, acceptance='applied',
+                                      outcome='completed', terminal_exit=0, mismatch_json=None)]
+        running = dict(claims=[claim_view(m['claim'],lane='lane-7',running=[m['jobs'][0]['job_id']])
+                               for m in members], active_jobs=len(members))
+        closed = dict(claims=[claim_view(c,lane='lane-7',closed=True) for c in self.claims],active_jobs=0)
+        self.answers[' '.join(STATUS)] = [ok_json(dict(claims=[],active_jobs=0)),ok_json(running),
+                                         ok_json(running),ok_json(closed)]
+        self.answers[' '.join(DOCTOR)] = [refused(json.dumps({'verdict':
+            {'fail':{'reasons':['git_effects_gate_closed']}} if empty else 'refused_active_jobs'})),
+                                         ok_json({'verdict':'pass'})]
+        for c in self.claims:
+            self.answers['exec cancel '+c+' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
+        for command in [('install','--from',self.build['path'],'--expect-source-tree',self.build['source_tree']),
+                        ('promote','build-'+self.build['release'],'--approve-sha256',self.build['sha256']),
+                        ('rollback',)]:
+            self.answers['exec release '+' '.join(command)] = ok_text('release done')
+        self.spec.update({'readback':[{'body':self.ready},{'body':self.switched},
+                                      {'body':self.healthy},{'body':self.final}],
+                          'build-info':{'body':self.build}, 'continue':{},
+                          'build-state':{'body':dict(healthy=True,build='a'*64)}})
+
+    def execute_upgrade(self, *, rc_subset=0, empty=False):
+        (self.root/'injection-spec.json').write_text(json.dumps(self.spec))
+        self.module.PRECONDITION_TIMEOUT_S = self.module.CONVERGENCE_TIMEOUT_S = .02
+        self.rc_calls = []
+        if rc_subset:
+            import copy
+            rollback=copy.deepcopy(self.ready)
+            rollback['promotion']=dict(state='rolled_back')
+            self.spec['readback']=self.spec['readback'][:3]+[{'body':rollback}]
+            (self.root/'injection-spec.json').write_text(json.dumps(self.spec))
+        def subset(build):
+            self.rc_calls.append(build)
+            if rc_subset:
+                raise self.module._Failure('rc-subset 未通過')
+        with patch.object(self.module,'_hot_rc_subset',side_effect=subset):
+            if not empty:
+                return self.run_driver(['--mode','fault','--fake','--scenario','INJ-04'])
+            self.responses.write_text(json.dumps(self.answers))
+            output = io.StringIO()
+            with patch.dict(os.environ,self.env,clear=True), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                try:
+                    self.module._run_cz6(str(self.ctl))
+                    rc = 0
+                except self.module._Failure as error:
+                    print(error)
+                    rc = 4
+            return rc, output.getvalue()
+
+    def test_m5_inj04_hot_upgrade_with_three_active_claims_no_job_lost(self):
+        self.prepare()
+        rc, output = self.execute_upgrade()
+        self.assertEqual(rc,0,output)
+        self.assertEqual(self.rc_calls,['c'*64])
+        records = self.records()
+        self.assertEqual({r['claim'] for r in records},set(self.claims))
+        self.assertTrue(all(r['precondition_met'] and r['converged_unix'] and r['lost_jobs']==0 for r in records))
+        files = list(self.claims_dir.glob('*.json'))
+        self.assertEqual(len(files),3)
+        for f in files:
+            value=json.loads(f.read_text())
+            self.assertEqual(value['target_branch'],'m5-inject')
+            self.assertEqual(value['authorization']['max_concurrent_jobs_global'],3)
+            self.assertEqual(value['authorization']['max_concurrent_jobs_per_subscription'],3)
+        self.assertEqual(sum(c[:2]==['exec','submit'] for c in self.calls()),3)
+        self.assertEqual(sum(c==DOCTOR for c in self.calls()),2)
+        ops=[c['argv'][-1] for c in self.docker_calls()[1:]]
+        self.assertLess(ops.index('continue'),ops.index('release'))
+
+    def test_upgrade_requires_three_distinct_own_active_jobs_and_scoped_status(self):
+        for mutation in ('missing','wrong_lane','wrong_target','not_running','other_claim','no_marker'):
+            with self.subTest(mutation=mutation):
+                self.setUp(); self.prepare()
+                if mutation=='missing': self.ready['members'].pop()
+                elif mutation=='wrong_lane': self.ready['members'][0]['lane']='other'
+                elif mutation=='wrong_target': self.ready['members'][0]['target']='m5-trial'
+                elif mutation=='not_running': self.ready['members'][0]['jobs'][0]['state']='terminal'
+                elif mutation=='other_claim': self.ready['members'][0]['jobs'][0]['claim_id']='other'
+                else: self.ready['members'][0]['logs']={}
+                self.spec['readback']=[{'body':self.ready}]
+                rc,output=self.execute_upgrade()
+                self.assertEqual(rc,3,output)
+                self.assertFalse(any(c[:3]==['exec','release','promote'] for c in self.calls()))
+                self.assertTrue(all(not r['precondition_met'] and r['injected_unix']==0 for r in self.records()))
+
+    def test_upgrade_rejects_lost_retried_or_restarted_job_and_wrong_executed_core(self):
+        for mutation in ('generation','attempt','pid','nonce','lost','core','digest','terminal'):
+            with self.subTest(mutation=mutation):
+                self.setUp(); self.prepare()
+                job=self.healthy['members'][0]['jobs'][0]
+                if mutation=='lost': self.healthy['members'].pop()
+                elif mutation=='core': self.healthy['core']['build']='d'*64
+                elif mutation=='digest': self.healthy['exe_sha256']='d'*64
+                elif mutation=='terminal': job['state']='terminal'
+                elif mutation=='nonce': job['nonce']='changed'
+                else: job[mutation]+=1
+                self.spec['readback']=self.spec['readback'][:2]+[{'body':self.healthy}]
+                rc,output=self.execute_upgrade()
+                self.assertEqual(rc,4,output)
+                self.assertEqual(self.rc_calls,[])
+                self.assertTrue(all(r['converged_unix'] is None for r in self.records()))
+
+    def test_rc_subset_failure_is_failure_and_rolls_back_without_cancelling_held_jobs(self):
+        self.prepare()
+        rc,output=self.execute_upgrade(rc_subset=4)
+        self.assertEqual(rc,4,output)
+        self.assertIn('rc-subset',output)
+        self.assertIn(['exec','release','rollback'],self.calls())
+        self.assertFalse(any(c[:2]==['exec','cancel'] for c in self.calls()))
+        self.assertNotIn('restore',[c['argv'][-1] for c in self.docker_calls()])
+        self.assertTrue(all(r['converged_unix'] is None for r in self.records()))
+
+    def test_failed_terminal_or_retry_cannot_be_hidden_by_cancel_or_pass(self):
+        for mutation in ('failed','history','missing','retry'):
+            with self.subTest(mutation=mutation):
+                self.setUp(); self.prepare()
+                member=self.final['members'][0]
+                if mutation=='failed': member['results'][0]['terminal_exit']=1
+                elif mutation=='history': member['results'][0]['acceptance']='history_only'
+                elif mutation=='missing': member['jobs']=[]
+                else: member['jobs'].append(dict(member['jobs'][0],job_id='retry'))
+                rc,output=self.execute_upgrade()
+                self.assertEqual(rc,4,output)
+                self.assertFalse(any(c[:2]==['exec','cancel'] for c in self.calls()))
+                self.assertTrue(all(r['converged_unix'] is None for r in self.records()))
+
+    def test_upgrade_queues_for_cohort_and_rejects_migration_and_nonfake(self):
+        self.prepare()
+        self.answers[' '.join(STATUS)]=ok_json(dict(claims=[claim_view('cohort')],active_jobs=0))
+        rc,output=self.execute_upgrade()
+        self.assertEqual(rc,3,output)
+        self.assertIn('QUEUED',output)
+        self.assertEqual(self.calls(),[STATUS])
+        self.assertFalse((self.root/'injection-calls.jsonl').exists())
+        self.setUp(); self.prepare(); self.build['schema']=7
+        rc,output=self.execute_upgrade()
+        self.assertEqual(rc,4,output)
+        self.assertFalse(any(c[:2]==['exec','release'] for c in self.calls()))
+        self.setUp()
+        rc,output=self.run_driver(['--mode','fault','--scenario','INJ-04'])
+        self.assertEqual(rc,4,output)
+        self.assertEqual(self.calls(),[])
+
+    def test_m5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate(self):
+        self.prepare(empty=True)
+        rc,output=self.execute_upgrade(empty=True)
+        self.assertEqual(rc,0,output)
+        self.assertEqual(sum(c==DOCTOR for c in self.calls()),2)
+        self.assertFalse(any(c[:2]==['exec','submit'] for c in self.calls()))
+        self.assertEqual(self.rc_calls,[])
+
+    def test_cz6_rejects_early_pass_unobserved_gate_and_premature_final_pass(self):
+        for mutation in ('early','open','no_pause','pending','not_healthy','final'):
+            with self.subTest(mutation=mutation):
+                self.setUp(); self.prepare(empty=True)
+                if mutation=='early': self.answers[' '.join(DOCTOR)][0]=ok_json({'verdict':'pass'})
+                elif mutation=='open': self.switched['git_effects_open']=True
+                elif mutation=='no_pause': self.switched['switched']=False
+                elif mutation=='pending': self.healthy['pending_git_operations']=1
+                elif mutation=='not_healthy': self.healthy['promotion']['state']='switched'
+                else: self.answers[' '.join(DOCTOR)][1]=refused('no')
+                self.spec['readback']=self.spec['readback'][:2]+[{'body':self.healthy}]
+                rc,output=self.execute_upgrade(empty=True)
+                self.assertEqual(rc,4,output)
+
+
+class HotUpgradeMaterialTests(unittest.TestCase):
+    setUp = InjectionMaterialTests.setUp
+
+    def hot(self):
+        spec=importlib.util.spec_from_file_location('hot_upgrade_material',CLAIM_TEMPLATE.with_name('hot_upgrade.py'))
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.ROOT=self.module.ROOT
+        module.material=lambda v:self.module.__dict__
+        return module
+
+    def test_batch_shim_scopes_all_three_plans_and_only_holds_their_builders(self):
+        hot=self.hot()
+        claims=['inject-inj-04-r1'+suffix for suffix in ('','-2','-3')]
+        value=dict(self.value,claim=claims[0],scenario='INJ-04',claims=claims,
+                   plans={c:dict(claim=c,id='plan-'+c) for c in claims},probe='raise SystemExit(0)\n')
+        hot.install(value)
+        def launch(claim,persona='builder',job='own@1'):
+            env=dict(PATH=os.defpath,HOME=str(self.home),THALA_JOB=job,THALA_FAKE_SCENARIO='must-not-leak')
+            result=subprocess.run([str(self.wrapper),'-p','--model','claude-haiku-5-5'],
+                input=f'# Goal\n{claim}\n\n# Stage\npersona: {persona}\nstage: build\n',
+                env=env,text=True,capture_output=True,check=True)
+            return json.loads(result.stdout.splitlines()[-1])['scenario']
+        for c in claims:
+            builder=launch(c)
+            self.assertEqual(builder['model'],'claude-haiku-5-5')
+            self.assertFalse(builder['paid_call'])
+            self.assertTrue(builder['wait_for_release_file'].endswith('/INJ-04/'+claims[0]+'/release'))
+            self.assertEqual(builder['write_content'],'raise SystemExit(0)\n')
+            self.assertEqual(launch(c,'planner')['payload']['claim'],c)
+            self.assertNotIn('wait_for_release_file',launch(c,'reviewer'))
+        for claim,job in [('cohort','other@1'),(claims[0]+'-other','own@1'),(claims[0],'')]:
+            self.assertIsNone(launch(claim,job=job))
+        self.module.release(value)
+        self.assertTrue(Path(value['release']).is_file())
+        self.module.restore(value)
+        self.assertEqual(self.wrapper.read_bytes(),self.before)
+
+    def test_readback_is_readonly_scoped_and_reads_real_gate_and_promotion(self):
+        hot=self.hot()
+        hot.STATE=self.root/'state'; hot.STATE.mkdir()
+        hot.PAUSE=self.root/'pause'; hot.PAUSE.mkdir()
+        (hot.PAUSE/'switched.reached').touch()
+        self.module.DB=str(hot.STATE/'state.db')
+        self.module.RUNTIME=self.root/'runtime'
+        with sqlite3.connect(self.module.DB) as db:
+            db.executescript("""
+CREATE TABLE jobs(job_id,attempt,claim_id);
+CREATE TABLE job_results(job_id,attempt,acceptance);
+CREATE TABLE uid_leases(job_id,attempt,pool);
+CREATE TABLE evidence(origin_job_id,origin_attempt,claim_id,verdict);
+CREATE TABLE claims(claim_id,closure_kind,target_branch);
+CREATE TABLE claim_lanes(claim_id,lane_id);
+CREATE TABLE release_promotions(requested_seq,to_release,state);
+CREATE TABLE dispatch_gates(reason,closed_seq);
+CREATE TABLE git_operations(operation_id,result_kind);
+PRAGMA user_version=6;
+INSERT INTO jobs VALUES ('own',1,'a'),('other',1,'cohort');
+INSERT INTO job_results VALUES ('own',1,'applied'),('other',1,'history_only');
+INSERT INTO claims VALUES ('a',NULL,'m5-inject'),('cohort',NULL,'m5-trial');
+INSERT INTO claim_lanes VALUES ('a','lane-7');
+INSERT INTO release_promotions VALUES (1,'old','healthy'),(2,'new','switched');
+INSERT INTO dispatch_gates VALUES ('release_switch',NULL);
+INSERT INTO git_operations VALUES ('pending',NULL);
+""")
+        (hot.STATE/'core-runtime.json').write_text(json.dumps(dict(pid=123,build='c'*64)))
+        (hot.STATE/'daemon-ready.json').write_text(json.dumps(dict(daemon_pid=44)))
+        database=Path(self.module.DB); before=database.read_bytes()
+        with patch.object(hot,'core_exe',return_value=dict(exe='core',exe_sha256='b'*64)):
+            data=hot.readback(dict(claims=['a'],scenario='INJ-04'))
+        self.assertEqual(data['promotion']['state'],'switched')
+        self.assertFalse(data['git_effects_open'])
+        self.assertEqual(data['pending_git_operations'],1)
+        self.assertTrue(data['switched'])
+        member,=data['members']
+        self.assertEqual((member['claim'],member['lane'],member['target']),('a','lane-7','m5-inject'))
+        self.assertEqual([j['job_id'] for j in member['jobs']],['own'])
+        self.assertEqual(database.read_bytes(),before)
+        hot.continue_switch({})
+        self.assertTrue((hot.PAUSE/'switched.continue').is_file())
+
+    def test_rc_subset_invokes_real_shell_dispatch_and_missing_wp17_21_fails(self):
+        spec=importlib.util.spec_from_file_location('hot_driver',DRIVER)
+        driver=importlib.util.module_from_spec(spec); spec.loader.exec_module(driver)
+        (self.root/'docker').mkdir()
+        docker=FakeDocker(self.root/'docker'); docker.write_spec()
+        env=dict(PATH=str(docker.bin)+os.pathsep+os.defpath,HOME=str(self.home),
+                 THALA_M5_RELEASE_IMAGE='release:tag',THALA_M5_TEST_IMAGE='test:tag')
+        output=io.StringIO()
+        with patch.dict(os.environ,env,clear=True),contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(driver._Failure,'rc-subset'):
+                driver._hot_rc_subset('c'*64)
+        self.assertIn('FAILED rc-subset not_implemented build='+'c'*64,output.getvalue())
+        self.assertNotIn('PASS',output.getvalue())
+        self.assertEqual(docker.steps(),['image inspect']*4)
+
+
 class InjectionContainerDispatchTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -3112,6 +3417,29 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                     volumes = [a for a in self.docker.argv() if a[:2]==['volume','create']]
                     self.assertTrue(any('--label' in a for a in volumes))
                 self.assertEqual((self.docker.live(),self.docker.volumes()),({},[]))
+
+    def test_upgrade_and_cz6_use_test_support_switch_handshake_and_propagate_failure(self):
+        for case in ('F-INJ-04','F-CZ6'):
+            with self.subTest(case=case):
+                self.setUp()
+                self.driver_rc=4
+                with patch.object(self.module,'_run_cz6',side_effect=self.module._Failure('early Pass')) as cz6:
+                    rc,output=self.run_case(case)
+                self.assertEqual(rc,1,output)
+                self.assertIn('FAIL '+case,output)
+                self.assertNotIn('PASS '+case,output)
+                boots=[a for a in self.docker.argv() if a[:2]==['run','-d']]
+                self.assertEqual(boots[-1][-1],TEST_IMAGE_ID)
+                self.assertIn('THALA_TEST_RELEASE_PAUSE=switched',boots[-1])
+                self.assertIn('/opt/thala/bin/thala-daemon',boots[-1])
+                self.assertTrue(self.docker.live())
+                if case=='F-CZ6':
+                    cz6.assert_called_once()
+                    self.assertEqual(self.driver_calls,[])
+                else:
+                    env=self.driver_calls[0][1]['env']
+                    self.assertEqual(env['THALA_M5_RELEASE_IMAGE'],IMAGE_ID)
+                    self.assertEqual(env['THALA_M5_TEST_IMAGE'],TEST_IMAGE_ID)
 
     def test_failed_driver_retains_owned_container_and_volumes_and_never_passes(self):
         self.driver_rc = 4

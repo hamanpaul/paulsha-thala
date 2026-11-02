@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-01／02／03／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
-提交一張專用 claim（issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
+產品命令經 thala-ctl 操作；INJ-01／02／03／04／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+提交專用 claim（INJ-04 三張，其餘一張；issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
 印 QUEUED、寫 precondition_met=false、退出 3，不開 lane、不提交、不注入。
@@ -13,7 +13,7 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-01／02／03／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。INJ-01／02／03／04／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
@@ -291,8 +291,11 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
-        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
+        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
             record["spec"]["goal"] = claim
+        if scenario == "INJ-04":
+            record["authorization"]["max_concurrent_jobs_global"] = 3
+            record["authorization"]["max_concurrent_jobs_per_subscription"] = 3
         if scenario == "INJ-03":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate", "merge", "create_candidate_ref", "delete_branch"]
         record["budget"]["id"] = f"budget-{claim}"
@@ -1076,14 +1079,263 @@ def _run_core_kill(args, ctl):
     return 0
 
 
+HOT_UPGRADE_SUPPORT = CLAIM_TEMPLATE.with_name('hot_upgrade.py')
+CZ6_FIXTURE = 'm5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate'
+
+
+def _hot_value(claim, claims):
+    return dict(claim=claim, claims=claims, scenario='INJ-04', probe="raise SystemExit(0)\n",
+                plan=_injection_plan(claim), plans={c:_injection_plan(c) for c in claims},
+                material_source=INJECTION_SUPPORT.read_text())
+
+
+def _hot_call(container, operation, value):
+    return _container(container, operation, value, support=HOT_UPGRADE_SUPPORT)
+
+
+def _hot_jobs(value, lane, status, data):
+    members = data.get('members', [])
+    if len(value['claims']) != 3 or {m.get('claim') for m in members} != set(value['claims']) \
+            or len(members) != 3 or _cohort_active(status):
+        return None
+    jobs = []
+    for member in members:
+        claim = member['claim']
+        view = _claim_view(status, claim)
+        if member.get('lane') != lane or member.get('target') != 'm5-inject' \
+                or member.get('closed') is not False or not view or view.get('lane') != lane \
+                or view.get('closed') is not False:
+            return None
+        own = [j for j in member.get('jobs', []) if j.get('claim_id') == claim
+               and j.get('state') == 'launched' and j.get('terminal_collected') == 0
+               and (j.get('agent_harness'),j.get('agent_model'),j.get('persona')) ==
+                   ('claude','claude-haiku-5-5','builder')
+               and {'job':j.get('job_id'),'attempt':j.get('attempt')} in view.get('running_jobs', [])
+               and all(j.get(k) is not None for k in
+                       ('generation','runtime_instance_id','pid','nonce','process_start_time'))
+               and ('M5 INJ-04 ready ' + j['job_id'] + '@' + str(j['attempt'])) in
+                   member.get('logs', {}).get(j['job_id'] + '@' + str(j['attempt']), '').splitlines()]
+        if len(own) != 1 or sum(j.get('persona') == 'builder' for j in member.get('jobs',[])) != 1 \
+                or own[0]['runtime_instance_id'] != data['core']['runtime_instance_id']:
+            return None
+        jobs.append(own[0])
+    if len({j['job_id'] for j in jobs}) != 3:
+        return None
+    return jobs
+
+
+def _hot_same_jobs(jobs, data, *, collected=False):
+    members = data.get('members', [])
+    if len(members) != 3 or {m.get('claim') for m in members} != {j['claim_id'] for j in jobs}:
+        return False
+    for job in jobs:
+        member = next(m for m in members if m['claim'] == job['claim_id'])
+        current = [j for j in member.get('jobs', []) if j.get('job_id') == job['job_id']]
+        if sum(j.get('persona') == 'builder' for j in member.get('jobs',[])) != 1 \
+                or len(current) != 1 or any(current[0].get(k) != job[k] for k in
+                ('claim_id','attempt','generation','runtime_instance_id','pid','nonce','process_start_time')):
+            return False
+        if not collected:
+            if current[0].get('state') != 'launched' or current[0].get('terminal_collected') != 0:
+                return False
+        else:
+            results = [r for r in member.get('results', []) if
+                       (r.get('job_id'),r.get('attempt')) == (job['job_id'],job['attempt'])]
+            if current[0].get('terminal_collected') != 1 or len(results) != 1 \
+                    or results[0].get('acceptance') != 'applied' or results[0].get('outcome') != 'completed' \
+                    or results[0].get('terminal_exit') != 0 or json.loads(results[0].get('mismatch_json') or '[]'):
+                return False
+    return True
+
+
+def _hot_wait(container, value, description, check):
+    deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+    while True:
+        data = _hot_call(container, 'readback', value)
+        if check(data):
+            return data
+        if time.monotonic() >= deadline:
+            raise _Failure(description)
+        time.sleep(POLL_INTERVAL_S)
+
+
+def _hot_build(container, value):
+    build = _hot_call(container, 'build-info', value)
+    if build.get('path') != '/claim/m5-inj/INJ-04/' + value['claim'] + '/thala-core' \
+            or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', build.get('source_tree','')) \
+            or not re.fullmatch(r'[0-9a-f]{16}', build.get('release','')) \
+            or any(not DIGEST.fullmatch(build.get(k,'')) for k in ('build','previous_build','sha256')) \
+            or build['build'] == build['previous_build'] \
+            or type(build.get('schema')) is not int or build['schema'] != build.get('current_schema'):
+        raise _Failure('hot upgrade 只接受相容且無 migration 的不同 build')
+    return build
+
+
+def _hot_switch(ctl, container, value, build, before, jobs):
+    _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
+    _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+    switched = _hot_wait(container, value, '未觀察到 release switch 關閉 Git gate', lambda d:
+        d.get('switched') is True and d.get('git_effects_open') is False
+        and (d.get('promotion') or {}).get('to_release') == build['release']
+        and d['promotion'].get('state') == 'switched')
+    if jobs and not _hot_same_jobs(jobs, switched):
+        raise _Failure('release switch 期間本注入 claim 的 job 中斷')
+    early = _verdict(ctl)
+    if jobs:
+        if early != 'refused_active_jobs':
+            raise _Failure('release switch 期間 active job 的 exit-gate 判定不符')
+    elif early != {'fail': {'reasons': ['git_effects_gate_closed']}}:
+        raise _Failure('release switch 期間 exit-gate 提早 Pass 或未讀回 Git gate')
+    _hot_call(container, 'continue', value)
+    healthy = _hot_wait(container, value, '新 build／Git gate／reconcile 尚未收斂', lambda d:
+        (d.get('promotion') or {}).get('to_release') == build['release']
+        and d['promotion'].get('state') == 'healthy' and d.get('git_effects_open') is True
+        and d.get('pending_git_operations') == 0 and d.get('schema') == build['schema']
+        and (d.get('core') or {}).get('build') == build['build'])
+    core = healthy['core']
+    if healthy.get('daemon') != before.get('daemon') \
+            or core.get('runtime_instance_id') != before['core'].get('runtime_instance_id') \
+            or core.get('pid') == before['core'].get('pid') or core.get('nonce') == before['core'].get('nonce') \
+            or healthy.get('exe_sha256') != build['sha256'] \
+            or healthy.get('exe') != '/releases/build-' + build['release'] + '/thala-core' \
+            or (jobs and not _hot_same_jobs(jobs, healthy)):
+        raise _Failure('新 Core 或本注入 claim 的 job 身分／generation 不符')
+
+
+def _hot_rc_subset(build):
+    # Test-driver inputs, not product flags. The container entry pins both images.
+    release, test = (os.environ.get(k) for k in ('THALA_M5_RELEASE_IMAGE','THALA_M5_TEST_IMAGE'))
+    if not release or not test:
+        raise _Failure('rc-subset 缺少已 pin 的測試 image')
+    result = subprocess.run(['bash', str(Path(__file__).with_name('m5.sh')), release, test,
+                             '--rc-subset', '--build', build], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, check=False, timeout=600)
+    print(result.stdout + result.stderr, end='', flush=True)
+    if result.returncode:
+        raise _Failure('rc-subset 未通過（半邊：待 WP17-21）')
+
+
+def _run_cz6(ctl):
+    if _cohort_active(_status(ctl)):
+        raise _Failure('cohort active claim 存在，未注入')
+    container = _ci_test_container()
+    bundle = _load_bundle(True)
+    _ensure_freeze(ctl, bundle, True)
+    value = _hot_value('m5-cz6', [])
+    _hot_call(container, 'install', value)
+    before = _hot_call(container, 'readback', value)
+    if _status(ctl).get('active_jobs') != 0:
+        raise _Failure('F-CZ6 要求沒有 active job')
+    build = _hot_build(container, value)
+    _hot_switch(ctl, container, value, build, before, [])
+    if _verdict(ctl) != 'pass':
+        raise _Failure('release switch 完成後 exit-gate 未通過')
+    _hot_call(container, 'restore', value)
+    print('OK F-CZ6 ' + CZ6_FIXTURE)
+
+
+def _run_hot_upgrade(args, ctl):
+    bundle = _load_bundle(True)
+    container = _ci_test_container()
+    _ensure_freeze(ctl, bundle, True)
+    lane = _open_lane(ctl, bundle, 'INJ-04', args.run_id)
+    base = 'inject-inj-04-' + args.run_id
+    claims = [base, base+'-2', base+'-3']
+    value = _hot_value(base, claims)
+    met, injected, converged, failure, rc = False, 0, None, None, 4
+    jobs, before, after = [], None, None
+    try:
+        _hot_call(container, 'install', value)
+        for n, claim in enumerate(claims):
+            run = args.run_id if n == 0 else args.run_id+'-'+str(n+1)
+            if _submit_claim(ctl, bundle, 'INJ-04', lane, run) != claim:
+                raise _Failure('注入 claim id 不符')
+        deadline = time.monotonic() + PRECONDITION_TIMEOUT_S
+        while True:
+            before = _hot_call(container, 'readback', value)
+            status = _status(ctl)
+            jobs = _hot_jobs(value, lane, status, before)
+            if jobs:
+                break
+            if time.monotonic() >= deadline:
+                rc = 3
+                raise _Failure('precondition 未滿足，未注入')
+            time.sleep(POLL_INTERVAL_S)
+        # Recheck owner-49 immediately before the container-wide effect.
+        if _cohort_active(_status(ctl)):
+            rc = 3
+            raise _Failure('cohort active claim 出現，未注入')
+        build = _hot_build(container, value)
+        met, injected = True, int(time.time())
+        _hot_switch(ctl, container, value, build, before, jobs)
+        try:
+            _hot_rc_subset(build['build'])
+        except (_Failure, OSError, subprocess.SubprocessError):
+            # §5.7(f): a failed subset stops the run and restores the old build.
+            _release_command(ctl, 'rollback')
+            restored = _hot_wait(container, value, 'rc-subset 失敗後 rollback 尚未收斂', lambda d:
+                (d.get('core') or {}).get('build') == build['previous_build']
+                and (d.get('promotion') or {}).get('state') == 'rolled_back'
+                and d.get('git_effects_open') is True and d.get('exe_sha256') == before.get('exe_sha256'))
+            if not _hot_same_jobs(jobs, restored):
+                raise _Failure('rc-subset 失敗後 rollback 的 job 身分不符')
+            raise
+        rc0, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
+        if rc0 or heading != OK_HEADING:
+            raise _Failure('drain 未完成')
+        _hot_call(container, 'release', value)
+        after = _hot_wait(container, value, '本注入 claim 的 job 未正常收取',
+                          lambda d: _hot_same_jobs(jobs, d, collected=True))
+        for claim in claims:
+            r, h, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
+            if r or h != OK_HEADING:
+                raise _Failure('注入 claim 結案失敗')
+        deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+        while True:
+            status = _status(ctl)
+            if status.get('active_jobs') == 0 and all(
+                    (_claim_view(status,c) or {}).get('closed') is True for c in claims) \
+                    and _verdict(ctl) == 'pass':
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('drain／結案後 exit-gate 尚未收斂')
+            time.sleep(POLL_INTERVAL_S)
+        after = _hot_call(container, 'readback', value)
+        if not _hot_same_jobs(jobs, after, collected=True) or after.get('pending_git_operations') != 0 \
+                or after.get('git_effects_open') is not True:
+            raise _Failure('結案後本注入 claim 的 job／Git gate 不符')
+        _hot_call(container, 'restore', value)
+        converged, rc = int(time.time()), 0
+    except (_Failure,OSError,ValueError,KeyError,TypeError,AssertionError,subprocess.SubprocessError) as error:
+        failure = str(error)
+    gate = {'fail': {'reasons':[failure]}} if failure else 'pass'
+    for claim in claims:
+        current = next((m for m in (after or {}).get('members',[]) if m.get('claim') == claim), {})
+        missing = sum(j['claim_id']==claim and not any(
+            (r.get('job_id'),r.get('attempt')) == (j['job_id'],j['attempt'])
+            for r in current.get('jobs',[])) for j in (jobs or [])) if after else 0
+        facts = dict(NO_FACTS, lost_jobs=missing)
+        _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-04'],lane,claim,
+                                            injected,met,converged,gate,facts))
+    if failure:
+        print(('NOT_COUNTED' if rc == 3 else 'FAILED')+' INJ-04 '+failure+'，現場已保留',file=sys.stderr)
+    else:
+        print('OK INJ-04 三個 claim 的 job／generation 收斂（半邊：待 WP17-24 witness／ops）')
+    return rc
+
+
 def _run_fault(args, ctl: str) -> int:
     if args.scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
         return _run_fake_injection(args, ctl)
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
+    upgrade = args.scenario == "INJ-04"
+    if upgrade and not args.fake:
+        print("FAILED INJ-04 注入只允許 --fake", file=sys.stderr)
+        return 4
     if args.scenario == "INJ-01" and args.fake and scenario.inject is None:
         return _run_core_kill(args, ctl)
     recovery = args.scenario in ("INJ-02", "INJ-03")
-    if (not recovery and scenario.precondition is None) or (scenario.inject is None and not args.fake):
+    if (not recovery and not upgrade and scenario.precondition is None) or (scenario.inject is None and not args.fake):
         print(f"FAILED {args.scenario} 情境尚未實作", file=sys.stderr)
         return 4
     if case.requires_no_cohort_active:
@@ -1095,6 +1347,8 @@ def _run_fault(args, ctl: str) -> int:
                                                    {"fail": {"reasons": [reason]}}, NO_FACTS))
             print(f"QUEUED {args.scenario} {reason}，未注入", file=sys.stderr)
             return 3
+    if upgrade:
+        return _run_hot_upgrade(args, ctl)
     if recovery:
         return _run_recovery(args, ctl)
     bundle = _load_bundle(args.fake)
@@ -1150,13 +1404,14 @@ def container_fixture(release, test, case):
     import shutil
     import tempfile
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
-    scenario = {('F-' + key): key for key in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')}[case]
+    scenario = ({'F-CZ6':'INJ-04'} | {('F-' + key): key for key in
+                ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')})[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
     run = helpers._Inj12Run('docker', env, 'F-INJ-12', directory)
     try:
-        _, release_labels = helpers._pin_image('docker', env, release, 'ci-release', 'release')
+        release_id, release_labels = helpers._pin_image('docker', env, release, 'ci-release', 'release')
         test_id, test_labels = helpers._pin_image('docker', env, test, 'ci-test', 'test')
         tree = helpers._source_tree(release_labels, test_labels)
         pack = helpers._source_pack(tree, directory)
@@ -1166,6 +1421,10 @@ def container_fixture(release, test, case):
         run.check(result, '讀取測試設定')
         config = json.loads(result.stdout)
         config['harness_executables']['claude'] = '/claim/m5-inj/claude'
+        if scenario == 'INJ-04':
+            config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
+                                            'per_subscription':{}, 'per_provider':{}}
+            config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
         if scenario == 'INJ-03':
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
@@ -1196,8 +1455,8 @@ def container_fixture(release, test, case):
         # Add only test input files, keeping all three branch tips at the image
         # source tree. These gate definitions are discovered from the managed repo.
         recovery = scenario in ('INJ-02','INJ-03')
-        setup = (CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else INJECTION_SUPPORT).read_text()
-        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario == 'INJ-01' else {}
+        setup = (HOT_UPGRADE_SUPPORT if scenario == 'INJ-04' else CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else INJECTION_SUPPORT).read_text()
+        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario in ('INJ-01','INJ-04') else {}
         name = run.name + '-inputs'
         run.containers.append(name)
         run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
@@ -1217,13 +1476,44 @@ def container_fixture(release, test, case):
                                '--env','THALA_CONFIG=/etc/thala/daemon.json',test_id), '啟動 restart 注入容器')
             run.ctl_env.update(THALA_IMAGE=test_id,THALA_CONTAINER_TEST_IMAGE='1',
                                THALA_HOST_DISK_CRITICAL_GIB='0',THALA_HOST_DISK_HYSTERESIS_GIB='0')
+        elif scenario == 'INJ-04':
+            # thala-init deliberately filters test handshake env. Follow WP4b's
+            # ci-test-only direct daemon entry after normal volume initialization.
+            run.containers.append(run.name)
+            run.check(run.dock('run','-d','--name',run.name,'--network','none','--read-only',
+                               '--cap-drop=ALL',*helpers.CAPABILITIES,'--security-opt=no-new-privileges',
+                               '--pids-limit','4096','--tmpfs','/run/thala:rw,nosuid,nodev,mode=0755',
+                               '--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777',*run.mounts,*run.binds,
+                               '--env','THALA_CONFIG=/etc/thala/daemon.json',
+                               '--env','THALA_RUNTIME_INSTANCE_ID='+run.name,
+                               '--env','THALA_CLAUDE_BIN=/claim/m5-inj/claude',
+                               '--env','THALA_TEST_RELEASE_PAUSE=switched',
+                               '--env','THALA_TEST_RELEASE_PAUSE_DIR=/claim/m5-inj/INJ-04/switch',
+                               '--entrypoint','/opt/thala/bin/thala-daemon',test_id), '啟動 hot upgrade 測試容器')
         else:
             run.boot(test_id)
         run.wait('core-ready')
+        run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)
+        if case == 'F-CZ6':
+            # Test infrastructure entry, no additional product CLI flag.
+            saved = dict(os.environ)
+            try:
+                os.environ.clear()
+                os.environ.update(run.ctl_env)
+                _run_cz6(str(helpers.THALA_CTL))
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+            errors = run.cleanup()
+            if errors:
+                raise _Failure('；'.join(errors))
+            shutil.rmtree(directory)
+            print('PASS F-CZ6 '+CZ6_FIXTURE, flush=True)
+            return 0
         result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
                                  '--fake', '--scenario', scenario, '--out', str(run.evidence),
                                  '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
-                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=600 if scenario == 'INJ-08' else 360)
+                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=1200 if scenario == 'INJ-04' else 600 if scenario == 'INJ-08' else 360)
         print(result.stdout + result.stderr, end='', flush=True)
         path = run.evidence / 'faults/fixture.jsonl'
         if path.is_file():
@@ -1231,9 +1521,10 @@ def container_fixture(release, test, case):
         if result.returncode:
             raise _Failure(f'driver 退出碼 {result.returncode}')
         records = [json.loads(line) for line in path.read_text().splitlines()]
-        if len(records) != 1 or not records[0]['precondition_met'] or records[0]['converged_unix'] is None \
-                or records[0]['exit_gate'] != 'pass' or records[0]['witness_consistent'] \
-                or records[0]['operator_audit_clean']:
+        expected_records = 3 if scenario == 'INJ-04' else 1
+        if len(records) != expected_records or any(not r['precondition_met'] or r['converged_unix'] is None
+                or r['exit_gate'] != 'pass' or r['witness_consistent'] or r['operator_audit_clean']
+                for r in records):
             raise _Failure('注入 JSONL 無法判讀')
         errors = run.cleanup()
         if errors:

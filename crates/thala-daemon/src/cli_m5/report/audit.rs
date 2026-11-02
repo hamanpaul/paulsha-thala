@@ -3,15 +3,118 @@
 use std::io::BufRead;
 
 use rusqlite::Connection;
-use thala_domain::intervention::{worktree_digest_verdict, OperatorActionRecord, WitnessVerdict};
+use thala_domain::intervention::{
+    not_counted_intervention_kinds, worktree_digest_verdict, InterventionKind,
+    InterventionSourceKind, OperatorActionRecord, OperatorAuditVerdict, WitnessVerdict,
+};
 use thala_domain::measurement::CohortReportView;
 use thala_store::facts::{
-    load_intervention_retractions, load_mutation_audit_retractions, load_worktree_digests,
-    mutation_audit_findings, witness_check,
+    load_active_measurement_freeze, load_intervention_retractions, load_interventions,
+    load_mutation_audit_retractions, load_worktree_digests, mutation_audit_findings, witness_check,
 };
 
 use crate::cli::CliError;
 use crate::cli_m5::ops::{read_ops_actions, OpsLoadError};
+
+/// WP6's read-only operator audit result. The two not-counted lists have separate evidence sources:
+/// automatic classifications come from WP5's audit, while manual classifications come from active
+/// freeze interventions.
+#[allow(dead_code)] // 正式 report 接線由 WP6-19 後續子任務交付。
+pub(crate) struct OperatorAuditReport {
+    pub(crate) verdict: OperatorAuditVerdict,
+    pub(crate) not_counted_auto_ops: Vec<String>,
+    pub(crate) not_counted_ops: Vec<(String, InterventionKind)>,
+    pub(crate) idle_ops: Vec<crate::cli_m5::ops::IdleOp>,
+}
+
+/// Reuse WP5's store-backed classification, decision mapping, frozen audit window, and idle rules.
+/// Invalid/missing host input is fail-closed; a broken chain retains the offending op_id.
+#[allow(dead_code)] // 正式 report 接線由 WP6-19 後續子任務交付。
+pub(crate) fn audit_operator_actions(
+    input: Result<Vec<OperatorActionRecord>, OpsLoadError>,
+    connection: &Connection,
+) -> Result<OperatorAuditReport, CliError> {
+    let actions = match input {
+        Ok(actions) => actions,
+        Err(OpsLoadError::ChainBroken { at_op_id }) => {
+            return Ok(OperatorAuditReport {
+                verdict: OperatorAuditVerdict::ChainBroken { at_op_id },
+                not_counted_auto_ops: Vec::new(),
+                not_counted_ops: Vec::new(),
+                idle_ops: Vec::new(),
+            });
+        }
+        Err(OpsLoadError::Missing | OpsLoadError::Unreadable | OpsLoadError::Malformed) => {
+            return Ok(OperatorAuditReport {
+                verdict: OperatorAuditVerdict::Missing,
+                not_counted_auto_ops: Vec::new(),
+                not_counted_ops: Vec::new(),
+                idle_ops: Vec::new(),
+            });
+        }
+    };
+
+    let active_freeze = load_active_measurement_freeze(connection).map_err(|_| CliError::Store)?;
+    let interventions = load_interventions(connection).map_err(|_| CliError::Store)?;
+    let classified_op_ids = interventions
+        .iter()
+        .filter(|record| record.source == InterventionSourceKind::ClassifiedFromOperatorAction)
+        .filter_map(|record| record.op_id.clone())
+        .collect();
+    let empty_map = Vec::new();
+    let command_map = active_freeze
+        .as_ref()
+        .map(|(freeze, _)| &freeze.command_map)
+        .unwrap_or(&empty_map);
+    let audit = crate::cli_m5::ops::audit_actions_with_store(
+        &actions,
+        connection,
+        &classified_op_ids,
+        command_map,
+    )
+    .map_err(|_| CliError::Store)?;
+
+    let freeze_digest = active_freeze.map(|(freeze, _)| freeze.freeze_digest);
+    let mut not_counted_ops: Vec<_> = interventions
+        .into_iter()
+        .filter(|record| freeze_digest.is_some_and(|digest| record.freeze == Some(digest)))
+        .filter(|record| {
+            record.source == InterventionSourceKind::ClassifiedFromOperatorAction
+                && not_counted_intervention_kinds().contains(&record.kind)
+        })
+        .filter_map(|record| record.op_id.map(|op_id| (op_id, record.kind)))
+        .collect();
+    not_counted_ops.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+    let not_counted_auto_ops = audit.not_counted_ops.into_iter().collect();
+    let mut idle_ops = audit.idle_ops;
+    idle_ops.sort_by(|left, right| left.op_id.cmp(&right.op_id));
+
+    Ok(OperatorAuditReport {
+        verdict: audit.verdict,
+        not_counted_auto_ops,
+        not_counted_ops,
+        idle_ops,
+    })
+}
+
+/// Stable plain-text appendix for WP5's automatic not-counted and idle classifications.
+/// Manual classifications remain in the report's existing not-counted rendering.
+#[allow(dead_code)] // 正式 report 接線由 WP6-19 後續子任務交付。
+fn render_ops_text(auto_ops: &[String], idle_ops: &[crate::cli_m5::ops::IdleOp]) -> String {
+    let mut auto_ops = auto_ops.to_vec();
+    auto_ops.sort();
+    let mut idle_ops = idle_ops.to_vec();
+    idle_ops.sort_by(|left, right| left.op_id.cmp(&right.op_id));
+    let mut lines = vec!["自動不計入 op：".to_owned()];
+    lines.extend(auto_ops.into_iter().map(|op_id| format!("  {op_id}")));
+    lines.push("Idle op：".to_owned());
+    lines.extend(
+        idle_ops
+            .into_iter()
+            .map(|op| format!("  {} ({})", op.op_id, op.reason)),
+    );
+    lines.join("\n")
+}
 
 /// 解析 host 交付的 ops.jsonl；未啟用、空輸入或任何解析錯誤皆 fail-closed。
 #[allow(dead_code)] // 正式接線由 WP6-19 後續子任務交付。
@@ -73,13 +176,212 @@ fn retracted_lines(connection: &Connection) -> Result<Vec<String>, CliError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::{self, BufRead, Cursor};
 
     use super::*;
     use crate::cli_m5::ops::OpsLoadError;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{BudgetId, BuildId, ClaimId, NonEmptyString};
+    use thala_domain::intervention::{
+        counted_intervention_kinds, CommandClassRecord, InterventionActionKind, InterventionRecord,
+        OperatorAuditVerdict,
+    };
+    use thala_domain::measurement::{
+        freeze_digest, CohortItemKey, MeasurementFreezeRecord, RegisteredIssueRecord,
+        RouteVersionKind, StatDefinitionKind, SuspensionClockKind, WallClockPolicyKind,
+        TAXONOMY_REVISION,
+    };
+    use thala_domain::projection::{SubmitPlacementRecord, SubmitRecord};
+    use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
+    use thala_store::connection::{open_path, StoreConnectionReceipt};
+    use thala_store::write;
+    use thala_testkit::builders::ClaimFactsBuilder;
 
     const FIRST_HASH: &str = "e29f683f4b9e667bb2e503611408c72bae37de42621e53886614bebab4b254bb";
     const SECOND_HASH: &str = "3414220e5c2c23b9a94bcebaf6fd0135937d079163a3e919fa507d0865f5c91d";
+
+    struct AuditFixture {
+        _root: tempfile::TempDir,
+        store: StoreConnectionReceipt,
+        freeze: thala_domain::measurement::MeasurementFreezeRecord,
+    }
+
+    impl AuditFixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let store = open_path(&root.path().join("state.sqlite")).unwrap();
+            let mut freeze = MeasurementFreezeRecord {
+                freeze_digest: Digest([0; 32]),
+                schema_version: 1,
+                source_repo: "owner/repo".into(),
+                rc_build_id: BuildId(Digest([9; 32])),
+                target_repo: "owner/repo".into(),
+                trial_branch: "m5-trial".into(),
+                inject_branch: "m5-inject".into(),
+                evidence_branch: "m5-evidence".into(),
+                base_commit: "a".repeat(40),
+                issue_registry_digest: Digest([1; 32]),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                counted_kinds: counted_intervention_kinds(),
+                min_cohort_items: 1,
+                wall_limit_secs: 172_800,
+                wall_clock_policy: WallClockPolicyKind::ExcludeFinalApprovalWait,
+                suspension_clock: SuspensionClockKind::ExcludeSuspended,
+                approval_wait_cap_secs: 43_200,
+                deduction_total_cap_secs: 86_400,
+                mean_intervention_max_milli: 1_000,
+                zero_intervention_min_milli: 750,
+                cost_ratio_max_milli: 1_500,
+                statistic: StatDefinitionKind::NearestRank,
+                regression_window_secs: 0,
+                parallel_window_secs: 1_800,
+                parallel_min_active_claims: 3,
+                parallel_gap_tolerance_secs: 300,
+                price_table_digest: Digest([2; 32]),
+                control_group_schema_revision: "m5-control-1".into(),
+                size_rule_revision: "m5-size-1".into(),
+                route_version: RouteVersionKind::Full,
+                tier_set_revision: "tier-1".into(),
+                tier_set_digest: Digest([3; 32]),
+                command_map: vec![
+                    CommandClassRecord {
+                        command: "exec submit".into(),
+                        flag_names: Vec::new(),
+                        kinds: BTreeSet::from([InterventionKind::Submission]),
+                    },
+                    CommandClassRecord {
+                        command: "custom action".into(),
+                        flag_names: Vec::new(),
+                        kinds: BTreeSet::from([InterventionKind::ManualRetry]),
+                    },
+                ],
+                envelope: TrialEnvelopeRecord {
+                    claude_kilo_tokens_per_basis_point: Default::default(),
+                    per_harness: vec![HarnessEnvelopeRecord {
+                        harness: thala_domain::agent::HarnessKind::Pi,
+                        model: Some("gemini-4-argon".into()),
+                        profile: Some("vertex".into()),
+                        limit: EnvelopeLimitKind::KiloTokens(10_000),
+                    }],
+                    per_claim_job_max: 24,
+                    warn_basis_points: 8_000,
+                    suspend_basis_points: 10_000,
+                    max_consecutive_429: 6,
+                    cooldown_secs: 300,
+                    throttle_suspend_secs: 7_200,
+                },
+                lane_caps: BTreeMap::new(),
+                skip_cap: 1,
+                break_glass_readiness_threshold: 2,
+                rc_subset_fixtures: vec!["F-RC1".into()],
+                follow_up_issue_authors: BTreeSet::new(),
+                follow_up_check_max_age_secs: 86_400,
+                break_glass_event_gap_secs: 1_800,
+                child_allowance_cap: None,
+                judgment_outbound_revision: "m5-outbound-1".into(),
+            };
+            freeze.freeze_digest = freeze_digest(&freeze);
+            write::install_measurement_freeze(&store, &freeze, 100).unwrap();
+            Self {
+                _root: root,
+                store,
+                freeze,
+            }
+        }
+
+        fn submit_active_claim(&self) -> ClaimId {
+            let facts = ClaimFactsBuilder::new("claim-a").build();
+            let mut authorization = facts.authorization;
+            authorization.measurement_freeze = Some(self.freeze.freeze_digest);
+            let workflow = facts.workflow;
+            let claim = ClaimId::from("claim-a");
+            let record = SubmitRecord {
+                claim: claim.clone(),
+                issue: Some("1".into()),
+                repo: self.freeze.target_repo.clone(),
+                target_branch: self.freeze.trial_branch.clone(),
+                spec: facts.spec,
+                authorization,
+                budget: Budget::new(
+                    BudgetId::from("budget-a"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(claim.clone()),
+                    Units(100),
+                )
+                .unwrap(),
+                workflow: workflow.kind,
+            };
+            let registry = [RegisteredIssueRecord {
+                issue: CohortItemKey {
+                    repo: self.freeze.target_repo.clone(),
+                    issue: "1".into(),
+                },
+                title: "fixture".into(),
+                created_date: "2026-10-26".into(),
+                base_commit: self.freeze.base_commit.clone(),
+                reproduction: NonEmptyString::new("reproduce").unwrap(),
+            }];
+            write::submit_claim_m5(
+                &self.store,
+                &record,
+                &workflow,
+                &SubmitPlacementRecord::default(),
+                &registry,
+                200,
+            )
+            .unwrap();
+            claim
+        }
+
+        fn classified_intervention(&self, claim: &ClaimId, op_id: &str, kind: InterventionKind) {
+            write::record_intervention(
+                &self.store,
+                &InterventionRecord {
+                    id: String::new(),
+                    claim: Some(claim.clone()),
+                    freeze: Some(self.freeze.freeze_digest),
+                    taxonomy_revision: TAXONOMY_REVISION.into(),
+                    kind,
+                    source: InterventionSourceKind::ClassifiedFromOperatorAction,
+                    actions: BTreeSet::<InterventionActionKind>::new(),
+                    detail: NonEmptyString::new("fixture classification").unwrap(),
+                    decision: None,
+                    op_id: Some(op_id.into()),
+                    signoff: Some("owner-signoff".into()),
+                    detection_key: None,
+                    occurred_unix: 250,
+                    recorded_unix: 250,
+                    recorded_seq: thala_domain::ids::Seq(0),
+                },
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    fn action(
+        op_id: &str,
+        at_unix_ms: u64,
+        command: &str,
+        mutating: bool,
+        prev_hash: &str,
+        hash: &str,
+    ) -> OperatorActionRecord {
+        OperatorActionRecord {
+            op_id: op_id.into(),
+            at_unix_ms,
+            command: command.into(),
+            flag_names: Vec::new(),
+            mutating,
+            claim: None,
+            declared_purpose: None,
+            preflight_digest: None,
+            prev_hash: prev_hash.into(),
+            hash: hash.into(),
+        }
+    }
 
     fn valid_actions() -> String {
         let first = serde_json::json!({
@@ -188,5 +490,116 @@ mod tests {
         assert_eq!(valid.len(), 2);
         assert_eq!(valid[0].hash, FIRST_HASH);
         assert_eq!(valid[1].hash, SECOND_HASH);
+    }
+
+    #[test]
+    fn m5_aud9_operator_audit_uses_wp5_store_facts() {
+        let fixture = AuditFixture::new();
+        let claim = fixture.submit_active_claim();
+        let first = valid_actions().lines().next().unwrap().to_owned();
+        let valid = parse_ops_input(true, Cursor::new(first)).unwrap();
+        let report = audit_operator_actions(Ok(valid), &fixture.store).unwrap();
+        assert!(matches!(report.verdict, OperatorAuditVerdict::Clean));
+        assert_eq!(report.not_counted_auto_ops, ["1700000000000-1"]);
+
+        for input in [OpsLoadError::Missing, OpsLoadError::Malformed] {
+            let report = audit_operator_actions(Err(input), &fixture.store).unwrap();
+            assert_eq!(report.verdict, OperatorAuditVerdict::Missing);
+        }
+        let changed_content = valid_actions().replacen("exec submit", "exec changed", 1);
+        let broken = parse_ops_input(true, Cursor::new(changed_content)).unwrap_err();
+        let report = audit_operator_actions(Err(broken), &fixture.store).unwrap();
+        assert_eq!(
+            report.verdict,
+            OperatorAuditVerdict::ChainBroken {
+                at_op_id: "1700000000000-1".into()
+            }
+        );
+
+        let unclassified = vec![action(
+            "unclassified",
+            250_000,
+            "custom action",
+            true,
+            "0",
+            "hash-1",
+        )];
+        let report = audit_operator_actions(Ok(unclassified), &fixture.store).unwrap();
+        assert_eq!(
+            report.verdict,
+            OperatorAuditVerdict::Unclassified {
+                op_ids: vec!["unclassified".into()]
+            }
+        );
+        assert_eq!(claim, ClaimId::from("claim-a"));
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection.execute("DROP TABLE interventions", []).unwrap();
+        let first = valid_actions().lines().next().unwrap().to_owned();
+        let valid = parse_ops_input(true, Cursor::new(first)).unwrap();
+        assert!(matches!(
+            audit_operator_actions(Ok(valid), &connection),
+            Err(CliError::Store)
+        ));
+    }
+
+    #[test]
+    fn m5_aud9_not_counted_lists_split_and_sorted() {
+        let fixture = AuditFixture::new();
+        let claim = fixture.submit_active_claim();
+        fixture.classified_intervention(&claim, "manual-z", InterventionKind::SpecQuestionAnswer);
+        fixture.classified_intervention(&claim, "manual-a", InterventionKind::Submission);
+        let actions = vec![
+            action("auto", 120_000, "exec submit", true, "0", "hash-1"),
+            action("idle", 150_000, "custom action", true, "hash-1", "hash-2"),
+            action(
+                "manual-z",
+                250_000,
+                "custom action",
+                true,
+                "hash-2",
+                "hash-3",
+            ),
+            action(
+                "manual-a",
+                260_000,
+                "custom action",
+                true,
+                "hash-3",
+                "hash-4",
+            ),
+            action("readonly", 270_000, "help", false, "hash-4", "hash-5"),
+        ];
+        let report = audit_operator_actions(Ok(actions), &fixture.store).unwrap();
+        assert!(matches!(report.verdict, OperatorAuditVerdict::Clean));
+        assert_eq!(report.not_counted_auto_ops, ["auto"]);
+        assert_eq!(
+            report.not_counted_ops,
+            vec![
+                ("manual-a".into(), InterventionKind::Submission),
+                ("manual-z".into(), InterventionKind::SpecQuestionAnswer),
+            ]
+        );
+        assert_eq!(report.idle_ops.len(), 1);
+        assert_eq!(report.idle_ops[0].op_id, "idle");
+    }
+
+    #[test]
+    fn m5_aud9_ops_text_lists_auto_and_idle_stably() {
+        let idle = vec![
+            crate::cli_m5::ops::IdleOp {
+                op_id: "idle-b".into(),
+                reason: crate::cli_m5::ops::IDLE_NO_ACTIVE_COHORT_CLAIM,
+            },
+            crate::cli_m5::ops::IdleOp {
+                op_id: "idle-a".into(),
+                reason: crate::cli_m5::ops::IDLE_NO_ACTIVE_COHORT_CLAIM,
+            },
+        ];
+        let output = render_ops_text(&["op-b".into(), "op-a".into()], &idle);
+        assert_eq!(
+            output,
+            "自動不計入 op：\n  op-a\n  op-b\nIdle op：\n  idle-a (idle_no_active_cohort_claim)\n  idle-b (idle_no_active_cohort_claim)"
+        );
     }
 }

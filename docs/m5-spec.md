@@ -1133,6 +1133,7 @@ pub fn child_output_integrated(parent: &ClaimFacts, from: &CandidateId, output: 
 // close_claim_tx（write.rs:7972）的 Done 分支在同一交易呼叫；分區規則見 §11.2 第 6 點；不因分區結果回滾父 Done。
 pub(super) fn cascade_parent_done_tx(tx: &Transaction<'_>, parent: &ClaimId, done: &DoneRecord,
     closure_unix: i64, retain_until: i64) -> Result<(), StoreError>;
+// report.rs additive（實作期修訂，WP6-19）：CohortReportView.not_counted_auto_ops: Vec<String>；#[serde(default, skip_serializing_if = "Vec::is_empty")]，空時不序列化。
 ```
 
 說明：`DecisionKind::ChildClaimAuthorized`（`decision.rs:57`）與 `Question::ApproveChildClaim`（`next_step.rs:1778`）沿用，不新增 decision 種類（r5：approve 時補 allowance 用既有 `DecisionKind::AuthorizationChanged`，`decision.rs:54`）；`decision.rs:224` 對核准回答仍產生 `child: ClaimId::from(name)`（M1 形式，不改），`producers_for_criterion` 的授權判定同時承認 M1 形式與確定性 id（§13.5 第 3 列）。推導條件、交易順序與 fail-closed 規則見 §11.2。r7c（m5-owner-64）：子 claim 結案 (c′)、等待分支與父 merge 前守衛的位置、分區級聯、多子輸入 (i)、子授權寫入守衛 (d7) 與 `--spec-input` 根 claim 規則見 §11.2 第 3、5a、6、8～10 點；naming lint 只檢 `pub struct|enum|trait` 的型別名，上段重述的 `ClaimFacts`、`InputManifest`、`WaitingCondition`、`Producer`、`AuthorizedProducer` 都已在 `EXACT_WHITELIST`，變體、欄位與 fn 不受檢，所以本追補不改 `EXACT_WHITELIST`；實作若需要任何新 pub 型別，仍須停工回報（§4.0 第 7 點）。

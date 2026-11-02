@@ -4,7 +4,7 @@ use std::io::BufRead;
 
 use rusqlite::Connection;
 use thala_domain::intervention::{
-    not_counted_intervention_kinds, worktree_digest_verdict, InterventionKind,
+    detection_key_for, not_counted_intervention_kinds, worktree_digest_verdict, InterventionKind,
     InterventionSourceKind, OperatorActionRecord, OperatorAuditVerdict, WitnessVerdict,
 };
 use thala_domain::measurement::CohortReportView;
@@ -15,6 +15,37 @@ use thala_store::facts::{
 
 use crate::cli::CliError;
 use crate::cli_m5::ops::{read_ops_actions, OpsLoadError};
+
+/// 比對 host 提供的 ops actions 與既有簽收，排除只對應到精確 ops detection key 的已沖銷 witness。
+/// 呼叫端仍須先處理缺少或無效的 ops 輸入；空 findings 本身不代表 ops 鏈一致。
+#[allow(dead_code)] // 正式 witness 合併由後續子任務交付。
+pub(crate) fn receipt_findings(
+    actions: &[OperatorActionRecord],
+    connection: &Connection,
+) -> Result<Vec<WitnessVerdict>, CliError> {
+    let mut findings =
+        crate::cli_m5::ops::audit_ops_receipts(actions, connection).map_err(|_| CliError::Store)?;
+    let interventions = load_interventions(connection).map_err(|_| CliError::Store)?;
+    let retracted: std::collections::BTreeSet<_> = load_intervention_retractions(connection)
+        .map_err(|_| CliError::Store)?
+        .into_iter()
+        .map(|record| record.intervention)
+        .collect();
+
+    findings.retain(|finding| {
+        let Some(key) = detection_key_for(finding, 0, None) else {
+            return true;
+        };
+        !interventions.iter().any(|intervention| {
+            intervention.source == InterventionSourceKind::DetectedByWitness
+                && intervention.detection_key.as_deref() == Some(key.as_str())
+                && retracted.contains(&intervention.id)
+        })
+    });
+    findings.sort_by_cached_key(|finding| format!("{finding:?}"));
+    findings.dedup();
+    Ok(findings)
+}
 
 /// WP6's read-only operator audit result. The two not-counted lists have separate evidence sources:
 /// automatic classifications come from WP5's audit, while manual classifications come from active
@@ -181,6 +212,7 @@ mod tests {
 
     use super::*;
     use crate::cli_m5::ops::OpsLoadError;
+    use sha2::{Digest as _, Sha256};
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
     use thala_domain::digest::Digest;
     use thala_domain::ids::{BudgetId, BuildId, ClaimId, NonEmptyString};
@@ -407,6 +439,141 @@ mod tests {
             "hash": SECOND_HASH,
         });
         format!("{first}\n{second}\n")
+    }
+
+    fn rehashed_action(op_id: &str, command: &str, prev_hash: &str) -> OperatorActionRecord {
+        let mut record = action(op_id, 1_700_000_000_000, command, true, prev_hash, "");
+        let payload = serde_json::json!({
+            "at_unix_ms": record.at_unix_ms,
+            "claim": record.claim,
+            "command": record.command,
+            "declared_purpose": record.declared_purpose,
+            "flag_names": record.flag_names,
+            "mutating": record.mutating,
+            "op_id": record.op_id,
+            "prev_hash": record.prev_hash,
+        });
+        let mut hash = Sha256::new();
+        hash.update(record.prev_hash.as_bytes());
+        hash.update(b"\n");
+        hash.update(serde_json::to_string(&payload).unwrap().as_bytes());
+        record.hash = format!("{:x}", hash.finalize());
+        record
+    }
+
+    fn parsed_ops_chain(actions: &[OperatorActionRecord]) -> Vec<OperatorActionRecord> {
+        let input = actions
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        crate::cli_m5::ops::read_ops_actions(Cursor::new(input)).unwrap()
+    }
+
+    fn detected_receipt_intervention(fixture: &AuditFixture, detection_key: &str) -> String {
+        write::record_intervention(
+            &fixture.store,
+            &InterventionRecord {
+                id: String::new(),
+                claim: None,
+                freeze: Some(fixture.freeze.freeze_digest),
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source: InterventionSourceKind::DetectedByWitness,
+                actions: BTreeSet::from([InterventionActionKind::DirectDb]),
+                detail: NonEmptyString::new("receipt mismatch fixture").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: Some(detection_key.into()),
+                occurred_unix: 300,
+                recorded_unix: 300,
+                recorded_seq: thala_domain::ids::Seq(0),
+            },
+            None,
+        )
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn m5_aud9_receipt_findings_match_rewrite_and_missing_row() {
+        let fixture = AuditFixture::new();
+        let original = rehashed_action("op-a", "exec submit", &"0".repeat(64));
+        let original_tail = rehashed_action("op-b", "exec decide", &original.hash);
+        write::record_ops_chain_receipt(&fixture.store, "op-a", &original.hash, 301).unwrap();
+        let valid_original = parsed_ops_chain(&[original.clone(), original_tail]);
+        assert!(receipt_findings(&valid_original, &fixture.store)
+            .unwrap()
+            .is_empty());
+
+        let rewritten = rehashed_action("op-a", "exec submit --changed", &"0".repeat(64));
+        let rewritten_tail = rehashed_action("op-b", "exec decide", &rewritten.hash);
+        let valid_rewrite = parsed_ops_chain(&[rewritten, rewritten_tail]);
+        assert_eq!(
+            receipt_findings(&valid_rewrite, &fixture.store).unwrap(),
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-a".into()
+            }]
+        );
+        let valid_chain_without_signed_row =
+            parsed_ops_chain(&[rehashed_action("op-b", "exec decide", &"0".repeat(64))]);
+        assert_eq!(
+            receipt_findings(&valid_chain_without_signed_row, &fixture.store).unwrap(),
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-a".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn m5_aud9_receipt_retraction_matches_exact_detection_key() {
+        let fixture = AuditFixture::new();
+        write::record_ops_chain_receipt(&fixture.store, "op-a", &"a".repeat(64), 301).unwrap();
+        write::record_ops_chain_receipt(&fixture.store, "op-b", &"b".repeat(64), 302).unwrap();
+        let mismatches = receipt_findings(&[], &fixture.store).unwrap();
+        assert_eq!(mismatches.len(), 2);
+
+        let matching = detected_receipt_intervention(&fixture, "ops:op-a");
+        write::retract_intervention(
+            &fixture.store,
+            &matching,
+            "owner-signoff",
+            "false positive",
+            303,
+        )
+        .unwrap();
+        assert_eq!(
+            receipt_findings(&[], &fixture.store).unwrap(),
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-b".into()
+            }]
+        );
+
+        let other_op = detected_receipt_intervention(&fixture, "ops:other");
+        write::retract_intervention(
+            &fixture.store,
+            &other_op,
+            "owner-signoff",
+            "false positive",
+            304,
+        )
+        .unwrap();
+        detected_receipt_intervention(&fixture, "ops:op-b");
+        assert_eq!(
+            receipt_findings(&[], &fixture.store).unwrap(),
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-b".into()
+            }]
+        );
+        let claim = fixture.submit_active_claim();
+        fixture.classified_intervention(&claim, "op-b", InterventionKind::Submission);
+        assert_eq!(
+            receipt_findings(&[], &fixture.store).unwrap(),
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-b".into()
+            }]
+        );
     }
 
     struct UnreadableReader;

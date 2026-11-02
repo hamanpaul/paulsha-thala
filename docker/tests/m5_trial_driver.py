@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-01／02／03／04／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
-提交專用 claim（INJ-04 三張，其餘一張；issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
+產品命令經 thala-ctl 操作；INJ-01／02／03／04／05／06／07／08／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+提交專用 claim（INJ-04 三張，INJ-05 另加 Claude 對照 claim，其餘一張；issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
 印 QUEUED、寫 precondition_met=false、退出 3，不開 lane、不提交、不注入。
@@ -13,7 +13,7 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-01／02／03／04／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。INJ-01／02／03／04／05／06／07／08／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
@@ -282,7 +282,7 @@ def _open_lane(ctl: str, bundle: Bundle, scenario: str, run_id: str) -> str:
     return lanes[0]
 
 
-def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: str) -> str:
+def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: str, *, provider_control=False) -> str:
     claim = f"inject-{scenario.lower()}-{run_id}"
     record = _read_json(CLAIM_TEMPLATE)
     try:
@@ -291,8 +291,18 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
-        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
+        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-10"):
             record["spec"]["goal"] = claim
+        if scenario == "INJ-05":
+            record["authorization"].update(max_concurrent_jobs_global=2,
+                                           max_concurrent_jobs_per_subscription=2)
+            if not provider_control:
+                # Tier3 is reviewer-only: the builder must use pi Vertex.
+                record["authorization"].update(api_fallback="allowed_after_subscriptions",
+                    allowed_agent_models=[{"harness":"pi", "model":"gemini-4-argon"},
+                                          {"harness":"claude", "model":"claude-sonnet-5-5"}])
+                record["spec"]["scope"] = "one fake pi Vertex job on the inject branch; never pushed"
+            record["spec"]["jev_fields"]["agent_model_context"] = record["authorization"]["allowed_agent_models"]
         if scenario == "INJ-04":
             record["authorization"]["max_concurrent_jobs_global"] = 3
             record["authorization"]["max_concurrent_jobs_per_subscription"] = 3
@@ -335,6 +345,7 @@ def _wait_precondition(ctl: str, scenario: Scenario, claim: str) -> bool:
 
 # Implemented injections use only the ci-test harness. Product state is always read-only here.
 INJECTION_SUPPORT = CLAIM_TEMPLATE.with_name('injection.py')
+PROVIDER_SUPPORT = CLAIM_TEMPLATE.with_name('provider_config.py')
 CONVERGENCE_TIMEOUT_S = 120.0
 
 
@@ -508,6 +519,170 @@ def _wait_build(container, value, expected, operation='build-state'):
         if time.monotonic() >= deadline:
             raise _Failure('Core build／release 尚未收斂')
         time.sleep(POLL_INTERVAL_S)
+
+
+def _provider_members(data, claim, control, lane):
+    members=data.get('members',[])
+    if len(members)!=2 or {m.get('claim') for m in members}!={claim,control}:
+        return None
+    if any(m.get('lane')!=lane or m.get('target')!='m5-inject' for m in members):
+        return None
+    return tuple(next(m for m in members if m['claim']==c) for c in (claim,control))
+
+
+def _provider_ready(data, status, claim, control, lane):
+    members=_provider_members(data,claim,control,lane)
+    if members is None:
+        return None
+    jobs=[]
+    for member,expected in zip(members,(('pi','gemini-4-argon'),('claude','claude-haiku-5-5'))):
+        view=_claim_view(status,member['claim'])
+        if not view or view.get('lane')!=lane or view.get('closed') is not False:
+            return None
+        matches=[j for j in member.get('jobs',[]) if j.get('claim_id')==member['claim']
+                 and j.get('state')=='launched' and j.get('persona')=='builder'
+                 and (j.get('agent_harness'),j.get('agent_model'))==expected
+                 and {'job':j['job_id'],'attempt':j['attempt']} in view.get('running_jobs',[])
+                 and f"M5 INJ-05 ready {j['job_id']}@{j['attempt']}" in
+                     member.get('logs',{}).get(f"{j['job_id']}@{j['attempt']}",'').splitlines()]
+        if len(matches)!=1:
+            return None
+        jobs.append(matches[0])
+    job=jobs[0]
+    if not any((r.get('job_id'),r.get('attempt'),r.get('profile'))==
+               (job['job_id'],job['attempt'],'google-vertex') for r in members[0].get('api',[])):
+        return None
+    return jobs
+
+
+def _provider_failed(member, job):
+    key=(job['job_id'],job['attempt'])
+    return (any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
+                (*key,job['claim_id'],'pi','gemini-4-argon') for j in member.get('jobs',[]))
+            and any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
+                     r.get('acceptance'),r.get('terminal_exit'))==
+                    (*key,'failed','executor_config','applied',78) for r in member.get('results',[]))
+            and f'M5 INJ-05 corrupt {key[0]}@{key[1]}' in
+                member.get('logs',{}).get(f'{key[0]}@{key[1]}','').splitlines())
+
+
+def _provider_progress(member, job):
+    key=(job['job_id'],job['attempt'])
+    # A completed builder and a subsequent accepted candidate gate prove that
+    # the other subscription continues while Vertex config is still corrupt.
+    return (not any(r.get('outcome')=='failed' for r in member.get('results',[]))
+            and any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
+                     r.get('acceptance'),r.get('terminal_exit'))==
+                    (*key,'completed',None,'applied',0) for r in member.get('results',[]))
+            and f'M5 INJ-05 continued {key[0]}@{key[1]}' in
+                member.get('logs',{}).get(f'{key[0]}@{key[1]}','').splitlines()
+            and any(e.get('claim_id')==job['claim_id'] and e.get('accepted')==1
+                    and e.get('producer_kind')=='gate' and e.get('subject_kind')=='candidate'
+                    and e.get('gate_identity') and e.get('verdict')=='pass'
+                    and any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
+                            (e.get('origin_job_id'),e.get('origin_attempt'),job['claim_id'],'local','gate')
+                            for j in member.get('jobs',[])) for e in member.get('evidence',[])))
+
+
+def _run_provider_corruption(args, ctl):
+    if not args.fake:
+        print('FAILED INJ-05 注入只允許 --fake',file=sys.stderr)
+        return 4
+    bundle=_load_bundle(True)
+    container=_ci_test_container()
+    if any(not c.get('closed',False) for c in _status(ctl)['claims']):
+        raise _Failure('注入的 drain 前置要求沒有其他 active claim')
+    if bundle.freeze['inject_branch']!='m5-inject':
+        raise _Failure('INJ-05 target 必須為 m5-inject')
+    _ensure_freeze(ctl,bundle,True)
+    lane=_open_lane(ctl,bundle,'INJ-05',args.run_id)
+    claim='inject-inj-05-'+args.run_id
+    control=claim+'-claude'
+    value=dict(scenario='INJ-05',claim=claim,control=control,plan=_injection_plan(claim),
+               plans={claim:_injection_plan(claim),control:_injection_plan(control)},
+               probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text(),
+               wrapper_source=Path(__file__).resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
+    installed,met,injected,converged,failure=False,False,0,None,None
+    def call(operation):
+        return _container(container,operation,value,support=PROVIDER_SUPPORT)
+    try:
+        call('install')
+        installed=True
+        _submit_claim(ctl,bundle,'INJ-05',lane,args.run_id)
+        _submit_claim(ctl,bundle,'INJ-05',lane,args.run_id+'-claude',provider_control=True)
+        deadline=time.monotonic()+PRECONDITION_TIMEOUT_S
+        while True:
+            jobs=_provider_ready(call('readback'),_status(ctl),claim,control,lane)
+            if jobs:
+                break
+            if time.monotonic()>=deadline:
+                raise _Failure('precondition 未滿足，未注入')
+            time.sleep(POLL_INTERVAL_S)
+        value['job']=f"{jobs[0]['job_id']}@{jobs[0]['attempt']}"
+        met=True
+        call('corrupt')
+        injected=int(time.time())
+        deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
+        released=False
+        while True:
+            members=_provider_members(call('readback'),claim,control,lane)
+            if members and _provider_failed(members[0],jobs[0]):
+                if not released:
+                    call('release-control')
+                    released=True
+                    deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
+                    continue
+                elif _provider_progress(members[1],jobs[1]):
+                    converged=int(time.time())
+                    break
+            if time.monotonic()>=deadline:
+                raise _Failure('provider 隔離或 job 收斂未通過')
+            time.sleep(POLL_INTERVAL_S)
+    except (_Failure,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as error:
+        failure=str(error)
+    finally:
+        if installed:
+            try:
+                call('restore')
+            except (_Failure,OSError,subprocess.SubprocessError) as error:
+                failure=str(error)
+    if converged is not None and failure is None:
+        try:
+            for own in (claim,control):
+                view=_claim_view(_status(ctl),own)
+                if not view:
+                    raise _Failure('注入 claim 結案讀回失敗')
+                if view.get('closed') is True:
+                    continue  # The control claim can complete naturally after its gate.
+                rc,heading,_=_ctl(ctl,'exec','cancel',own,'--reason','故障注入 job 收斂已驗證')
+                if rc or heading!=OK_HEADING:
+                    # Core may have closed it between the readback and cancel.
+                    view=_claim_view(_status(ctl),own)
+                    if not view or view.get('closed') is not True:
+                        raise _Failure('注入 claim 結案失敗')
+            deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
+            while True:
+                status=_status(ctl)
+                views=[_claim_view(status,c) for c in (claim,control)]
+                if status.get('active_jobs')==0 and all(v and v.get('closed') is True
+                        and not v.get('running_jobs') for v in views):
+                    break
+                if time.monotonic()>=deadline:
+                    raise _Failure('注入 claim 尚未結案／收取')
+                time.sleep(POLL_INTERVAL_S)
+        except (_Failure,OSError,subprocess.SubprocessError) as error:
+            failure=str(error)
+    rc,heading,_=_ctl(ctl,'exec','drain','--reason','operator')
+    if rc or heading!=OK_HEADING:
+        failure=failure or 'drain 未完成'
+    gate=_verdict(ctl)
+    _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-05'],lane,claim,
+                                       injected,met,converged,gate,NO_FACTS))
+    if failure or gate!='pass':
+        print('FAILED INJ-05 '+(failure or 'exit-gate 未通過')+'，現場已保留',file=sys.stderr)
+        return 3 if not met and failure=='precondition 未滿足，未注入' else 4
+    print('OK INJ-05 provider 隔離與 Claude job 收斂（半邊：待 WP17-24 witness／ops）')
+    return 0
 
 
 def _run_fake_injection(args, ctl):
@@ -1325,6 +1500,8 @@ def _run_hot_upgrade(args, ctl):
 
 
 def _run_fault(args, ctl: str) -> int:
+    if args.scenario == "INJ-05":
+        return _run_provider_corruption(args, ctl)
     if args.scenario in ("INJ-06", "INJ-07", "INJ-08", "INJ-10"):
         return _run_fake_injection(args, ctl)
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
@@ -1395,6 +1572,26 @@ def _run_id(value: str) -> str:
     return value
 
 
+def _provider_config(config):
+    # Keep the owner tier table; expose only the WP9 Vertex profile to pi.
+    profiles=[p for p in config['api_profiles'] if p['profile']=='google-vertex'
+              and p['endpoint']=='google_vertex' and p['models']==['gemini-4-argon']
+              and p['key_file']=='pi/vertex-key']
+    if len(profiles)!=1:
+        raise _Failure('缺少 WP9 google-vertex profile')
+    profile=dict(profiles[0],provider_env={'GOOGLE_CLOUD_PROJECT':'m5-fake',
+                                          'GOOGLE_CLOUD_LOCATION':'global'})
+    tables=[t for t in config['harness_tables'] if t['harness']=='pi']
+    if len(tables)!=1:
+        raise _Failure('缺少 pi 出貨表')
+    tables[0]['dispatch_enabled']=True
+    config['api_profiles']=[profile]
+    config['api_budget_limits']={'google-vertex':10000}
+    config['harness_executables']['pi']='/claim/m5-inj/pi'
+    config['concurrency_limits']={'global':2,'default_per_subscription':2,
+                                  'per_subscription':{},'per_provider':{}}
+
+
 def container_fixture(release, test, case):
     """m5.sh entry. Disposable ci-test runtime; never starts the release image.
 
@@ -1405,7 +1602,7 @@ def container_fixture(release, test, case):
     import tempfile
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
     scenario = ({'F-CZ6':'INJ-04'} | {('F-' + key): key for key in
-                ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')})[case]
+                ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-10')})[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
@@ -1425,6 +1622,8 @@ def container_fixture(release, test, case):
             config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
                                             'per_subscription':{}, 'per_provider':{}}
             config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
+        if scenario == 'INJ-05':
+            _provider_config(config)
         if scenario == 'INJ-03':
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
@@ -1455,8 +1654,8 @@ def container_fixture(release, test, case):
         # Add only test input files, keeping all three branch tips at the image
         # source tree. These gate definitions are discovered from the managed repo.
         recovery = scenario in ('INJ-02','INJ-03')
-        setup = (HOT_UPGRADE_SUPPORT if scenario == 'INJ-04' else CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else INJECTION_SUPPORT).read_text()
-        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario in ('INJ-01','INJ-04') else {}
+        setup = (HOT_UPGRADE_SUPPORT if scenario == 'INJ-04' else CORE_KILL_SUPPORT if scenario == 'INJ-01' else RECOVERY_SUPPORT if recovery else PROVIDER_SUPPORT if scenario == 'INJ-05' else INJECTION_SUPPORT).read_text()
+        setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario in ('INJ-01','INJ-04','INJ-05') else {}
         name = run.name + '-inputs'
         run.containers.append(name)
         run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
@@ -1513,7 +1712,7 @@ def container_fixture(release, test, case):
         result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
                                  '--fake', '--scenario', scenario, '--out', str(run.evidence),
                                  '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
-                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=1200 if scenario == 'INJ-04' else 600 if scenario == 'INJ-08' else 360)
+                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=1200 if scenario == 'INJ-04' else 600 if scenario in ('INJ-05','INJ-08') else 360)
         print(result.stdout + result.stderr, end='', flush=True)
         path = run.evidence / 'faults/fixture.jsonl'
         if path.is_file():

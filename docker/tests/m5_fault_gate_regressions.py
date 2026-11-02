@@ -695,7 +695,7 @@ class TrialDriverTests(unittest.TestCase):
         implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
         self.assertEqual(implemented, {"INJ-01", "INJ-02"})
         runs = [(key, []) for key in self.module.CASES]
-        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-04", "INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-10"}]
         self.write_bundle(fake=True)
         for key, extra in runs:
             with self.subTest(scenario=key, extra=extra):
@@ -1931,7 +1931,7 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
-        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-04', 'F-CZ6', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
+        for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-04', 'F-INJ-05', 'F-CZ6', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-10'):
             with self.subTest(case=case):
                 result = self.run_m5('--case', case)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1943,7 +1943,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -3449,6 +3449,319 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertNotIn('PASS', output)
         self.assertTrue(self.docker.live())
         self.assertTrue(self.docker.volumes())
+
+
+    def test_provider_case_uses_disposable_ci_test_and_propagates_driver_failure(self):
+        for driver_rc in (0,4):
+            with self.subTest(driver_rc=driver_rc):
+                self.setUp()
+                self.driver_rc=driver_rc
+                self.docker.spec['config']['stdout']=json.dumps(dict(harness_executables={},
+                    api_profiles=[dict(profile='google-vertex',endpoint='google_vertex',
+                                       models=['gemini-4-argon'],key_file='pi/vertex-key')],
+                    harness_tables=[dict(harness='pi')]))
+                rc,output=self.run_case('F-INJ-05')
+                self.assertEqual(rc,0 if driver_rc==0 else 1,output)
+                self.assertEqual('PASS F-INJ-05' in output,driver_rc==0)
+                argv,options=self.driver_calls[0]
+                self.assertIn('INJ-05',argv)
+                inputs=[a for a in self.docker.argv() if a[:1]==['run'] and '-c' in a
+                        and a[a.index('-c')+2]=='prepare' and 'PI_SHIM' in a[a.index('-c')+1]]
+                self.assertEqual(len(inputs),1)
+                self.assertEqual(inputs[0][inputs[0].index('--entrypoint')+2],TEST_IMAGE_ID)
+                self.assertEqual(bool(self.docker.live()),driver_rc!=0)
+
+
+class ProviderCorruptionDriverTests(unittest.TestCase):
+    setUp = InjectionDriverTests.setUp
+    ok = staticmethod(InjectionDriverTests.ok)
+    write_bundle = InjectionDriverTests.write_bundle
+    arrange = InjectionDriverTests.arrange
+    calls = InjectionDriverTests.calls
+    run_driver = InjectionDriverTests.run_driver
+    records = InjectionDriverTests.records
+    prepare = InjectionDriverTests.prepare
+    execute = InjectionDriverTests.execute
+    docker_calls = InjectionDriverTests.docker_calls
+
+    def prepare_provider(self):
+        self.prepare('INJ-05')
+        self.control = self.claim + '-claude'
+        self.job.update(persona='builder', agent_harness='pi', agent_model='gemini-4-argon')
+        self.peer = dict(self.job, job_id='job-claude', claim_id=self.control,
+                         agent_harness='claude', agent_model='claude-haiku-5-5')
+        def member(claim, job):
+            key = job['job_id'] + '@1'
+            return dict(claim=claim, lane='lane-7', target='m5-inject', jobs=[dict(job)],
+                        results=[], evidence=[], leases=[],
+                        api=[dict(job_id=job['job_id'], attempt=1, profile='google-vertex')]
+                            if claim == self.claim else [],
+                        logs={key: 'M5 INJ-05 ready ' + key})
+        self.before = dict(members=[member(self.claim,self.job), member(self.control,self.peer)])
+        self.after = json.loads(json.dumps(self.before))
+        main, peer = self.after['members']
+        main['results'] = [dict(job_id='job-injected', attempt=1, outcome='failed',
+            failure_class='executor_config', acceptance='applied', terminal_exit=78)]
+        main['logs']['job-injected@1'] += '\nM5 INJ-05 corrupt job-injected@1'
+        peer['results'] = [dict(job_id='job-claude', attempt=1, outcome='completed',
+            failure_class=None, acceptance='applied', terminal_exit=0)]
+        peer['logs']['job-claude@1'] += '\nM5 INJ-05 continued job-claude@1'
+        peer['jobs'].append(dict(self.peer, job_id='job-unit', agent_harness='local', agent_model='gate'))
+        peer['evidence'] = [dict(claim_id=self.control, origin_job_id='job-unit',
+                                origin_attempt=1, accepted=1, verdict='pass', producer_kind='gate', subject_kind='candidate', gate_identity='unit-digest')]
+        self.spec['readback'] = [dict(body=self.before),dict(body=self.after)]
+        self.spec.update(corrupt={}, **{'release-control': {}})
+        self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims': [
+            claim_view(self.claim,lane='lane-7',running=['job-injected']),
+            claim_view(self.control,lane='lane-7',running=['job-claude'])]}),
+            ok_json({'claims':[claim_view(self.claim,lane='lane-7'),
+                               claim_view(self.control,lane='lane-7',closed=True)]}),
+            ok_json({'claims':[claim_view(c,lane='lane-7',closed=True)
+                               for c in (self.claim,self.control)],'active_jobs':0})]
+        command = ['exec','submit','--file','/etc/thala/m5-inject/'+self.control+'.json','--lane','lane-7']
+        self.answers[' '.join(command)] = ok_json({'claim':self.control})
+        self.answers['exec cancel '+self.control+' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
+
+    def test_m5_inj05_provider_config_corruption_isolated_to_provider(self):
+        self.prepare_provider()
+        rc, output = self.execute('INJ-05')
+        self.assertEqual(rc,0,output)
+        row, = self.records()
+        self.assertTrue(row['precondition_met'])
+        self.assertIsNotNone(row['converged_unix'])
+        calls=self.docker_calls()
+        operations=[c['argv'][-1] for c in calls[1:]]
+        self.assertLess(operations.index('corrupt'),operations.index('release-control'))
+        self.assertEqual(operations[-1],'restore')
+        self.assertIn(DOCTOR,self.calls())
+        for claim in (self.claim,self.control):
+            record=json.loads((self.claims_dir/(claim+'.json')).read_text())
+            self.assertEqual(record['spec']['goal'],claim)
+            self.assertEqual(record['target_branch'],'m5-inject')
+            self.assertEqual(record['authorization']['max_concurrent_jobs_global'],2)
+        main=json.loads((self.claims_dir/(self.claim+'.json')).read_text())
+        self.assertIn({'harness':'pi','model':'gemini-4-argon'},main['authorization']['allowed_agent_models'])
+        self.assertEqual(main['authorization']['api_fallback'],'allowed_after_subscriptions')
+
+    def test_provider_rejects_wrong_precondition_and_never_corrupts(self):
+        for change in ('profile','claim','model','status','ready','lane','target'):
+            with self.subTest(change=change):
+                self.setUp(); self.prepare_provider()
+                m=self.before['members'][0]
+                if change=='profile': m['api'][0]['profile']='anthropic'
+                if change=='claim': m['jobs'][0]['claim_id']='other'
+                if change=='model': m['jobs'][0]['agent_model']='claude-haiku-5-5'
+                if change=='status': self.answers[' '.join(STATUS)][1]=ok_json({'claims':[]})
+                if change=='ready': m['logs'].clear()
+                if change=='lane': m['lane']='another-lane'
+                if change=='target': m['target']='m5-trial'
+                self.spec['readback']=[dict(body=self.before)]
+                rc,output=self.execute('INJ-05')
+                self.assertNotEqual(rc,0,output)
+                self.assertNotIn('corrupt',[c['argv'][-1] for c in self.docker_calls()])
+                self.assertEqual(self.records()[0]['injected_unix'],0)
+
+    def test_provider_rejects_cross_claim_or_cross_provider_false_green(self):
+        for change in ('classification','acceptance','attempt','control-failed','no-progress',
+                       'no-gate','gate-claim','gate-job','marker'):
+            with self.subTest(change=change):
+                self.setUp(); self.prepare_provider()
+                main,peer=self.after['members']
+                if change=='classification': main['results'][0]['failure_class']='auth'
+                if change=='acceptance': main['results'][0]['acceptance']='history_only'
+                if change=='attempt': main['results'][0]['attempt']=2
+                if change=='control-failed': peer['results'][0].update(outcome='failed',failure_class='executor_config')
+                if change=='no-progress': peer['logs'].clear()
+                if change=='no-gate': peer['evidence'].clear()
+                if change=='gate-claim': peer['evidence'][0]['claim_id']=self.claim
+                if change=='gate-job': peer['evidence'][0]['origin_job_id']='other'
+                if change=='marker': main['logs'].clear()
+                rc,output=self.execute('INJ-05')
+                self.assertEqual(rc,4,output)
+                self.assertIsNone(self.records()[0]['converged_unix'])
+                self.assertEqual(self.docker_calls()[-1]['argv'][-1],'restore')
+                self.assertIn(DOCTOR,self.calls())
+
+    def test_provider_install_and_corruption_errors_fail_closed(self):
+        for operation in ('install','corrupt','release-control','restore'):
+            with self.subTest(operation=operation):
+                self.setUp(); self.prepare_provider()
+                self.spec[operation]={'rc':1}
+                rc,output=self.execute('INJ-05')
+                self.assertEqual(rc,4,output)
+                self.assertIn(DOCTOR,self.calls())
+                self.assertNotIn('OK INJ-05',output)
+
+    def test_provider_accepts_already_closed_control_and_waits_for_collection(self):
+        self.prepare_provider()
+        rc,output=self.execute('INJ-05')
+        self.assertEqual(rc,0,output)
+        self.assertFalse(any(c[:3]==['exec','cancel',self.control] for c in self.calls()))
+        self.assertTrue(any(c[:3]==['exec','cancel',self.claim] for c in self.calls()))
+
+    def test_provider_finalization_errors_do_not_pass(self):
+        for mode in ('cancel','uncollected','drain','exit-gate'):
+            with self.subTest(mode=mode):
+                self.setUp(); self.prepare_provider()
+                if mode=='cancel':
+                    self.answers['exec cancel '+self.claim+' --reason 故障注入 job 收斂已驗證']={
+                        'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
+                    self.answers[' '.join(STATUS)]=self.answers[' '.join(STATUS)][:3]
+                elif mode=='uncollected':
+                    self.answers[' '.join(STATUS)][-1]=ok_json({'claims':[
+                        claim_view(c,lane='lane-7',closed=True) for c in (self.claim,self.control)],
+                        'active_jobs':1})
+                elif mode=='drain':
+                    self.answers['exec drain --reason operator']={'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
+                else:
+                    self.answers[' '.join(DOCTOR)]=ok_json({'verdict':{'fail':{'reasons':['residual']}}})
+                rc,output=self.execute('INJ-05')
+                self.assertEqual(rc,4,output)
+                self.assertIn('FAILED INJ-05',output)
+                self.assertIn(DOCTOR,self.calls())
+                self.assertEqual(self.docker_calls()[-1]['argv'][-1],'restore')
+
+    def test_provider_refuses_nonfake_release_image_and_other_active_claim(self):
+        for mode in ('nonfake','release','cohort'):
+            with self.subTest(mode=mode):
+                self.setUp(); self.prepare_provider()
+                if mode=='nonfake':
+                    rc,output=self.run_driver(['--mode','fault','--scenario','INJ-05'])
+                else:
+                    if mode=='release':
+                        self.spec['inspect']['body'][0]['Config']['Labels']['thala.flavor']='ci-release'
+                    else:
+                        self.answers[' '.join(STATUS)]=ok_json({'claims':[claim_view('cohort')]})
+                    rc,output=self.execute('INJ-05')
+                    self.assertNotIn('install',[c['argv'][-1] for c in self.docker_calls()])
+                self.assertEqual(rc,4,output)
+                self.assertFalse(any(c[:2]==['exec','submit'] for c in self.calls()))
+
+
+
+class ProviderCorruptionSupportTests(unittest.TestCase):
+    def setUp(self):
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root=Path(temporary.name)
+        spec=importlib.util.spec_from_file_location('provider_driver',DRIVER)
+        self.driver=importlib.util.module_from_spec(spec); spec.loader.exec_module(self.driver)
+        self.support=self.driver._fixture_module('provider_material',self.driver.INJECTION_SUPPORT)
+        self.fixture=self.driver._fixture_module('provider_fixture',self.driver.PROVIDER_SUPPORT)
+        self.base=self.root/'inputs'; self.base.mkdir()
+        self.config=self.root/'config.json'
+        self.homes=self.root/'homes'; self.homes.mkdir()
+        self.config.write_text(json.dumps(dict(harness_executables={
+            'claude':str(self.base/'claude'),'pi':str(self.base/'pi')},
+            paths={'job_home_root':str(self.homes)})))
+        for name in ('claude','pi'):
+            (self.base/name).write_text('original '+name)
+            (self.base/name).chmod(0o755)
+        self.support.ROOT=self.fixture.ROOT=self.base
+        self.support.CONFIG=self.fixture.CONFIG=self.config
+        self.claim='inject-inj-05-offline'; self.control=self.claim+'-claude'
+        self.value=dict(claim=self.claim,control=self.control,scenario='INJ-05',
+                        plan=self.driver._injection_plan(self.claim),
+                        plans={c:self.driver._injection_plan(c) for c in (self.claim,self.control)},
+                        probe='raise SystemExit(0)\n',
+                        wrapper_source=DRIVER.resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
+        self.material_patch=patch.object(self.fixture,'material',return_value=vars(self.support))
+        self.material_patch.start(); self.addCleanup(self.material_patch.stop)
+
+    def test_provider_shims_install_restore_and_exclusive_lock(self):
+        self.fixture.install(self.value)
+        for name in ('claude','pi'):
+            compile((self.base/name).read_text(),str(self.base/name),'exec')
+        scenario=json.loads((self.base/'INJ-05'/self.claim/'scenario.json').read_text())
+        self.assertEqual(set(scenario['plans']),{self.claim,self.control})
+        with self.assertRaises((AssertionError,FileExistsError)):
+            self.fixture.install(self.value)
+        self.fixture.restore(self.value)
+        self.assertFalse((self.base/'active').exists())
+        for name in ('claude','pi'):
+            self.assertEqual((self.base/name).read_text(),'original '+name)
+
+    def test_provider_real_wp9_validator_rejects_only_corrupted_job_key(self):
+        self.fixture.install(self.value)
+        self.addCleanup(self.fixture.restore,self.value)
+        directory=self.base/'INJ-05'/self.claim
+        # A native fake endpoint, no network or paid executable. Keep WP9's
+        # validator intact except its final endpoint, exactly as in its fixture.
+        fake=self.root/'fake-pi'
+        fake.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+p=Path(os.environ['HOME'])/'payload.json'
+p.write_text(json.dumps({'observed_agent_model':{},'used_skills':[]}))
+print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'gemini-4-argon'}}),flush=True)
+''')
+        fake.chmod(0o755)
+        for path in (self.base/'pi',directory/'pi-validate'):
+            path.chmod(0o755)
+            path.write_text(path.read_text().replace('/opt/harness/bin/pi',str(fake)))
+        home=self.homes/'pi-job@1'; (home/'pi').mkdir(parents=True)
+        key=home/'pi/vertex-key'; key.write_text('{"type":"service_account"}'); key.chmod(0o600)
+        source=self.root/'source-key'; source.write_bytes(key.read_bytes())
+        other=self.homes/'other@1'; (other/'pi').mkdir(parents=True)
+        (other/'pi/vertex-key').write_bytes(key.read_bytes())
+        env=dict(PATH=os.defpath,HOME=str(home),THALA_JOB='pi-job@1',
+                 GOOGLE_CLOUD_PROJECT='m5-fake',GOOGLE_CLOUD_LOCATION='global')
+        args=[str(self.base/'pi'),'--mode','json','--provider','google-vertex','--model','gemini-4-argon']
+        prompt='# Goal\n'+self.claim+'\n# Stage\npersona: builder\nstage: build\n'
+        process=subprocess.Popen(args,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE,text=True)
+        def stop():
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+        self.addCleanup(stop)
+        process.stdin.write(prompt); process.stdin.close(); process.stdin=None
+        # Wait on the read-only readiness log rather than arbitrary sleep.
+        import select
+        ready=False
+        deadline=time.monotonic()+5
+        prefix=[]
+        # TextIO may buffer later lines; use fd readiness and raw bytes.
+        while time.monotonic()<deadline:
+            if select.select([process.stdout],[],[],.1)[0]:
+                line=os.read(process.stdout.fileno(),8192).decode()
+                prefix.append(line)
+                if 'M5 INJ-05 ready pi-job@1' in ''.join(prefix):
+                    ready=True; break
+        self.assertTrue(ready,''.join(prefix))
+        value=dict(self.value,job='pi-job@1')
+        own=dict(jobs=[dict(job_id='pi-job',attempt=1,state='launched',persona='builder',
+                           agent_harness='pi',agent_model='gemini-4-argon')],
+                 api=[dict(job_id='pi-job',attempt=1,profile='google-vertex')])
+        with patch.object(self.fixture,'readback',return_value={'members':[own]}):
+            self.fixture.corrupt(value)
+        stdout,stderr=process.communicate(timeout=5)
+        self.assertEqual(process.returncode,78,stderr)
+        self.assertIn('config invalid',stderr)
+        self.assertIn('M5 INJ-05 corrupt pi-job@1',stdout)
+        self.assertEqual(json.loads(key.read_text()),{'type':'authorized_user'})
+        self.assertEqual(source.read_bytes(),(other/'pi/vertex-key').read_bytes())
+        self.assertNotEqual(source.read_bytes(),key.read_bytes())
+        self.assertNotIn('observed_agent_model',json.loads((home/'payload.json').read_text()))
+        # A different claim/provider is delegated without waiting or corruption.
+        for changed,argv in [(prompt.replace(self.claim,self.control),args),
+                             (prompt,[a.replace('google-vertex','anthropic') for a in args])]:
+            delegated=subprocess.run(argv,input=changed,env=env,text=True,capture_output=True,timeout=5)
+            self.assertEqual(delegated.returncode,0,delegated.stderr)
+            self.assertNotIn('M5 INJ-05',delegated.stdout)
+
+    def test_provider_config_requires_wp9_and_keeps_owner_tiers(self):
+        config=dict(harness_executables={},harness_tables=[{'harness':'pi','dispatch_enabled':False}],
+                    capability_tiers={'revision':'m5-owner-63'},
+                    api_profiles=[dict(profile='google-vertex',endpoint='google_vertex',
+                                       models=['gemini-4-argon'],key_file='pi/vertex-key')])
+        self.driver._provider_config(config)
+        self.assertTrue(config['harness_tables'][0]['dispatch_enabled'])
+        self.assertEqual(config['capability_tiers'],{'revision':'m5-owner-63'})
+        self.assertEqual(config['api_budget_limits'],{'google-vertex':10000})
+        config['api_profiles'][0]['key_file']='unexpected/key'
+        with self.assertRaises(self.driver._Failure):
+            self.driver._provider_config(config)
 
 
 if __name__ == "__main__":

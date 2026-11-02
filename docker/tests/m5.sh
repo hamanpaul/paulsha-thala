@@ -111,7 +111,7 @@ fi
 m5_test_id=$(docker image inspect --format '{{.Id}}' "$m5_test_image" 2>/dev/null || true)
 printf 'm5.sh release_id=%s test_id=%s\n' "$m5_release_id" "$m5_test_id"
 
-# --- dispatch table: WP17 container F-codes only; all not yet wired ---
+# --- dispatch table: WP17 container F-codes only ---
 # Each value is the executor command (run with `bash -c "$body" <case>`).
 # "__UNIMPLEMENTED__" is a placeholder: not wired yet → FAILED, exit 4.
 # Future sub-tasks replace a placeholder with a real `docker exec ...` command.
@@ -121,8 +121,8 @@ declare -A m5_case_dispatch=(
   [F-INJ-03]='__UNIMPLEMENTED__'
   [F-INJ-04]='__UNIMPLEMENTED__'
   [F-INJ-05]='__UNIMPLEMENTED__'
-  [F-INJ-06]='__UNIMPLEMENTED__'
-  [F-INJ-07]='__UNIMPLEMENTED__'
+  [F-INJ-06]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_trial_driver as d; sys.exit(d.container_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-INJ-06'
+  [F-INJ-07]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_trial_driver as d; sys.exit(d.container_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-INJ-07'
   [F-INJ-08]='__UNIMPLEMENTED__'
   [F-INJ-09]='__UNIMPLEMENTED__'
   [F-INJ-10]='__UNIMPLEMENTED__'

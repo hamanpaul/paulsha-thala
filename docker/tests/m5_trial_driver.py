@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-只經 thala-ctl 操作。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+產品命令經 thala-ctl 操作；INJ-06／07 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交一張專用 claim（issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
@@ -13,7 +13,8 @@ fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target �
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
 `--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
+active 凍結就是這份 J14 凍結。INJ-06／07 已實作 fake shim 與自身 job 讀回；其他
+情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
 """
@@ -289,6 +290,8 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["repo"] = bundle.freeze["target_repo"]
         record["target_branch"] = bundle.freeze["inject_branch"]
         record["spec"]["id"] = f"spec-{claim}"
+        if scenario in ("INJ-06", "INJ-07"):
+            record["spec"]["goal"] = claim
         record["budget"]["id"] = f"budget-{claim}"
         record["budget"]["owner"] = {"claim": claim}
         record["authorization"]["measurement_freeze"] = bundle.freeze["freeze_digest"]
@@ -324,7 +327,190 @@ def _wait_precondition(ctl: str, scenario: Scenario, claim: str) -> bool:
         time.sleep(POLL_INTERVAL_S)
 
 
+# INJ-06/07 use only the ci-test harness. Product state is always read-only here.
+INJECTION_SUPPORT = CLAIM_TEMPLATE.with_name('injection.py')
+CONVERGENCE_TIMEOUT_S = 120.0
+
+
+def _fixture_module(name, path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _probe_source():
+    import inspect
+    # Import the existing read-only X3 probe; do not run a separate M4 fixture.
+    directory = str(Path(__file__).resolve().parent)
+    sys.path.insert(0, directory)
+    try:
+        from wp14b_cases import x3_probe_state
+        support = _fixture_module('m5_injection_support', INJECTION_SUPPORT)
+        return ('import os, stat, sqlite3, json\nfrom pathlib import Path\nRELEASE = @RELEASE@\n'
+                + inspect.getsource(x3_probe_state) + support.PROBE)
+    finally:
+        sys.path.remove(directory)
+
+
+def _injection_plan(claim):
+    plan = _read_json(CLAIM_TEMPLATE.parent.parent / 'wp9-plan.json')
+    plan.update(claim=claim, id='plan-' + claim, required_closing_operations=[])
+    plan['gate_pins'] = [p for p in plan['gate_pins'] if p['gate'] == 'unit']
+    plan['acceptance_mapping'].pop('AC-3')
+    plan['stages'] = [stage for stage in plan['stages'] if stage['id'] != 'integration-gate']
+    return plan
+
+
+def _ci_test_container():
+    container = os.environ.get('THALA_CONTAINER', 'thala-runtime')
+    result = subprocess.run(['docker', 'inspect', container], capture_output=True, check=False,
+                            stdin=subprocess.DEVNULL, timeout=30)
+    try:
+        flavor = json.loads(result.stdout)[0]['Config']['Labels']['thala.flavor']
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise _Failure('ci-test 容器讀回失敗') from None
+    if result.returncode or flavor != 'ci-test':
+        raise _Failure('注入只允許 ci-test 容器')
+    return container
+
+
+def _container(container, operation, value):
+    result = subprocess.run(['docker', 'exec', '-i', '--user', '0', container,
+                             'python3', '-I', '-c', INJECTION_SUPPORT.read_text(), operation],
+                            input=json.dumps(value).encode(), capture_output=True, check=False, timeout=30)
+    if result.returncode:
+        raise _Failure(f'注入 {operation} 失敗')
+    try:
+        body = json.loads(result.stdout)
+    except ValueError:
+        raise _Failure(f'注入 {operation} 輸出無法判讀') from None
+    if not isinstance(body, dict):
+        raise _Failure(f'注入 {operation} 輸出無法判讀')
+    return body
+
+
+def _injection_job(scenario, claim, status, data):
+    view = _claim_view(status, claim)
+    running = view.get('running_jobs', []) if view else []
+    for job in data.get('jobs', []):
+        if job.get('claim_id') != claim or job.get('state') != 'launched' \
+                or {'job': job['job_id'], 'attempt': job['attempt']} not in running:
+            continue
+        if scenario == 'INJ-06' and job.get('persona') == 'builder' \
+                and (job.get('agent_harness'), job.get('agent_model')) == ('claude', 'claude-haiku-5-5'):
+            return job
+        if scenario == 'INJ-07' and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate') \
+                and any(lease.get('pool') == 'candidate_test' and lease.get('released_seq') is None
+                        and (lease.get('job_id'), lease.get('attempt')) == (job['job_id'], job['attempt'])
+                        for lease in data.get('leases', [])):
+            return job
+    return None
+
+
+def _injection_converged(scenario, claim, job, data):
+    key = (job['job_id'], job['attempt'])
+    if not any(row.get('claim_id') == claim and (row.get('job_id'), row.get('attempt')) == key
+               for row in data.get('jobs', [])):
+        return False
+    results = [row for row in data.get('results', [])
+               if (row.get('job_id'), row.get('attempt')) == key]
+    if not results:
+        return False
+    if scenario == 'INJ-06':
+        return all(row.get('acceptance') == 'history_only' and row.get('outcome') == 'completed'
+                   and json.loads(row.get('mismatch_json') or '[]') == ['agent_model'] for row in results) \
+            and not any(row.get('origin_job_id') == key[0] and row.get('origin_attempt') == key[1] \
+                        and row.get('accepted') == 1 for row in data.get('evidence', []))
+    leases = [row for row in data.get('leases', []) if
+              (row.get('job_id'), row.get('attempt')) == key and row.get('pool') == 'candidate_test']
+    reports = []
+    for line in data.get('logs', {}).get(f'{key[0]}@{key[1]}', '').splitlines():
+        if line.startswith('M5 INJ-07 {'):
+            reports.append(json.loads(line[len('M5 INJ-07 '):]))
+    return (len(leases) == 1 and len(reports) == 1
+            and reports[0].get('job') == f'{key[0]}@{key[1]}'
+            and reports[0].get('uid') == leases[0]['uid']
+            and all(reports[0].get(field) == 13 for field in
+                    ('state_read_errno', 'state_rw_errno', 'store_errno'))
+            and all(row.get('outcome') == 'completed' and row.get('acceptance') == 'applied'
+                    and isinstance(row.get('terminal_exit'), int) and row['terminal_exit'] != 0
+                    and not json.loads(row.get('mismatch_json') or '[]') for row in results)
+            and any(row.get('origin_job_id') == key[0] and row.get('origin_attempt') == key[1]
+                    and row.get('verdict') == 'fail' and row.get('accepted') == 1
+                    for row in data.get('evidence', [])))
+
+
+def _run_fake_injection(args, ctl):
+    if not args.fake:
+        print(f'FAILED {args.scenario} 注入只允許 --fake', file=sys.stderr)
+        return 4
+    bundle = _load_bundle(True)
+    container = _ci_test_container()  # before freeze/lane/submit mutations
+    claim = f'inject-{args.scenario.lower()}-{args.run_id}'
+    if any(not row.get('closed', False) and row.get('claim') != claim for row in _status(ctl)['claims']):
+        raise _Failure('注入的 drain 前置要求沒有其他 active claim')
+    _ensure_freeze(ctl, bundle, True)
+    lane = _open_lane(ctl, bundle, args.scenario, args.run_id)
+    value = dict(claim=claim, scenario=args.scenario, plan=_injection_plan(claim), probe=_probe_source())
+    installed, met, injected, converged, failure = False, False, 0, None, None
+    try:
+        _container(container, 'install', value)
+        installed = True
+        _submit_claim(ctl, bundle, args.scenario, lane, args.run_id)
+        deadline = time.monotonic() + PRECONDITION_TIMEOUT_S
+        while True:
+            data = _container(container, 'readback', value)
+            job = _injection_job(args.scenario, claim, _status(ctl), data)
+            if job:
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('precondition 未滿足，未注入')
+            time.sleep(POLL_INTERVAL_S)
+        met = True
+        value['job'] = f"{job['job_id']}@{job['attempt']}"
+        injected = int(time.time())
+        _container(container, 'release', value)
+        deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+        while True:
+            data = _container(container, 'readback', value)
+            if _injection_converged(args.scenario, claim, job, data):
+                converged = int(time.time())
+                break
+            if time.monotonic() >= deadline:
+                raise _Failure('本注入 claim 的 job 未通過收斂檢查')
+            time.sleep(POLL_INTERVAL_S)
+    except (_Failure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        failure = str(error)
+    finally:
+        if installed:
+            try:
+                _container(container, 'restore', value)
+            except (_Failure, OSError, subprocess.SubprocessError) as error:
+                failure = str(error)
+    # Both scenarios always run exit-gate and write evidence, including failures.
+    # A partial fixture success is distinct from WP17-24's full audit convergence.
+    if converged is not None and not failure:
+        rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
+        if rc or heading != OK_HEADING:
+            failure = '注入 claim 結案失敗'
+    rc, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
+    if rc or heading != OK_HEADING:
+        failure = failure or 'drain 未完成'
+    gate = _verdict(ctl)
+    _append(args.out, args.run_id, _record(args.run_id, CASES[args.scenario], lane, claim,
+                                          injected, met, converged, gate, NO_FACTS))
+    if failure or gate != 'pass':
+        print(f"FAILED {args.scenario} {failure or 'exit-gate 未通過'}", file=sys.stderr)
+        return 4 if met or failure != 'precondition 未滿足，未注入' else 3
+    print(f'OK {args.scenario} job 收斂（半邊：待 WP17-24 witness／ops）')
+    return 0
+
+
 def _run_fault(args, ctl: str) -> int:
+    if args.scenario in ("INJ-06", "INJ-07"):
+        return _run_fake_injection(args, ctl)
     case, scenario = CASES[args.scenario], SCENARIOS[args.scenario]
     if scenario.precondition is None or (scenario.inject is None and not args.fake):
         print(f"FAILED {args.scenario} 情境尚未實作", file=sys.stderr)
@@ -380,6 +566,94 @@ def _run_id(value: str) -> str:
     if not RUN_ID.fullmatch(value):
         raise argparse.ArgumentTypeError("run id 只能用英數與 . _ -，最長 64 字")
     return value
+
+
+def container_fixture(release, test, case):
+    """m5.sh entry. Disposable ci-test runtime; never starts the release image.
+
+    Reuse WP17-15's volume initialization, source pack and fake-freeze generator.
+    Keep failed runs intact; print JSONL before retiring a successful run.
+    """
+    import shutil
+    import tempfile
+    helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
+    scenario = {'F-INJ-06': 'INJ-06', 'F-INJ-07': 'INJ-07'}[case]
+    directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
+    env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
+    env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
+    run = helpers._Inj12Run('docker', env, 'F-INJ-12', directory)
+    try:
+        _, release_labels = helpers._pin_image('docker', env, release, 'ci-release', 'release')
+        test_id, test_labels = helpers._pin_image('docker', env, test, 'ci-test', 'test')
+        tree = helpers._source_tree(release_labels, test_labels)
+        pack = helpers._source_pack(tree, directory)
+        result = run.dock('run', '--rm', '--name', run.name + '-config', '--network', 'none',
+                          '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                          '--entrypoint', 'cat', test_id, '/opt/thala/daemon.default.json')
+        run.check(result, '讀取測試設定')
+        config = json.loads(result.stdout)
+        config['harness_executables']['claude'] = '/claim/m5-inj/claude'
+        config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
+                      credential_poll_secs=1)
+        (run.config_dir / 'daemon.json').write_text(json.dumps(config))
+        (run.config_dir / 'daemon.json').chmod(0o644)
+        # Extra disposable inputs use volumes; never mount host credentials.
+        input_mounts = []
+        for kind, destination in (('skills', '/skills'), ('creds', '/run/thala-cred-src')):
+            volume = run.name + '-' + kind
+            run.volumes.append(volume)
+            run.check(run.dock('volume', 'create', volume), '建立測試輸入 volume')
+            mount = f'type=volume,src={volume},dst={destination}'
+            input_mounts += ['--mount', mount]
+            run.binds += ['--mount', mount + ',readonly']
+        run.initialize(test_id)
+        name = run.name + '-prepare'
+        run.containers.append(name)
+        run.expect(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
+                            '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
+                            '--security-opt=no-new-privileges', '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
+                            *run.mounts, '--entrypoint', 'python3', test_id, '-I', '-c', run.source,
+                            'prepare', '--case', 'F-INJ-12', '--tree', tree, stdin=pack),
+                   'prepare', '準備受管 repo')
+        # Add only test input files, keeping all three branch tips at the image
+        # source tree. These gate definitions are discovered from the managed repo.
+        setup = INJECTION_SUPPORT.read_text()
+        name = run.name + '-inputs'
+        run.containers.append(name)
+        run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
+                           '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
+                           '--security-opt=no-new-privileges', *run.mounts, *input_mounts,
+                           '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare', stdin=b'{}'),
+                  '準備注入素材')
+        run.write_bundle(run.generate(test_id))
+        run.boot(test_id)
+        run.wait('core-ready')
+        result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
+                                 '--fake', '--scenario', scenario, '--out', str(run.evidence),
+                                 '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
+                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=360)
+        print(result.stdout + result.stderr, end='', flush=True)
+        path = run.evidence / 'faults/fixture.jsonl'
+        if path.is_file():
+            print(path.read_text(), end='', flush=True)
+        if result.returncode:
+            raise _Failure(f'driver 退出碼 {result.returncode}')
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        if len(records) != 1 or not records[0]['precondition_met'] or records[0]['converged_unix'] is None \
+                or records[0]['exit_gate'] != 'pass' or records[0]['witness_consistent'] \
+                or records[0]['operator_audit_clean']:
+            raise _Failure('注入 JSONL 無法判讀')
+        errors = run.cleanup()
+        if errors:
+            raise _Failure('；'.join(errors))
+        shutil.rmtree(directory)
+    except (helpers._Failure, _Failure, OSError, ValueError, KeyError, subprocess.SubprocessError,
+            KeyboardInterrupt) as error:
+        run.diagnostics()
+        print(f'FAIL {case} {error}；現場保留於 {directory}', flush=True)
+        return 1
+    print(f'PASS {case} {CASES[scenario].fixture}（半邊：待 WP17-24 witness／ops）', flush=True)
+    return 0
 
 
 def main(argv: list[str]) -> int:

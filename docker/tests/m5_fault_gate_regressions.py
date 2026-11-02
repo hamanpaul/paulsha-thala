@@ -61,6 +61,8 @@ def finish(entry):
     sys.stderr.write(entry.get("stderr", ""))
     sys.exit(entry.get("rc", 0))
 def mode():
+    if "--entrypoint" in args and args[args.index("--entrypoint") + 1] == "cat":
+        return "config"
     if "--entrypoint" in args and args[args.index("--entrypoint") + 1] == @GENERATOR@:
         return "generate"
     return args[args.index("-c") + 2]
@@ -687,7 +689,7 @@ class TrialDriverTests(unittest.TestCase):
         implemented = {key for key, scenario in self.module.SCENARIOS.items() if scenario.precondition}
         self.assertEqual(implemented, {"INJ-01", "INJ-02"})
         runs = [(key, []) for key in self.module.CASES]
-        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented]
+        runs += [(key, ["--fake"]) for key in self.module.CASES if key not in implemented | {"INJ-06", "INJ-07"}]
         self.write_bundle(fake=True)
         for key, extra in runs:
             with self.subTest(scenario=key, extra=extra):
@@ -1921,9 +1923,20 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
+    def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
+        for case in ('F-INJ-06', 'F-INJ-07'):
+            with self.subTest(case=case):
+                result = self.run_m5('--case', case)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('FAIL ' + case, result.stdout)
+                self.assertNotIn('not_implemented', result.stdout)
+                self.assertNotIn('PASS', result.stdout)
+                self.assertEqual(self.docker.steps(), ['image inspect'] * 6)
+                self.assertEqual(self.docker.live(), {})
+
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-06", "F-INJ-07", "F-INJ-12", "F-INJ-13"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -1938,6 +1951,417 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 4)
         self.assertIn("FAILED rc-subset not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
+
+
+class InjectionDriverTests(unittest.TestCase):
+    setUp = TrialDriverTests.setUp
+    ok = staticmethod(TrialDriverTests.ok)
+    write_bundle = TrialDriverTests.write_bundle
+    arrange = TrialDriverTests.arrange
+    calls = TrialDriverTests.calls
+    run_driver = TrialDriverTests.run_driver
+    records = TrialDriverTests.records
+
+    def prepare(self, scenario):
+        self.claim = self.arrange(scenario, fake=True)
+        signoffs = json.loads((self.bundle_dir / 'signoffs.json').read_text())
+        signoffs.append({'signoff_id': 'so-' + scenario.lower(), 'subject': 'lane_open',
+                         'subject_ref': scenario})
+        self.write_bundle(fake=True, signoffs=signoffs)
+        self.job = dict(job_id='job-injected', attempt=1, claim_id=self.claim, state='launched',
+                        persona='builder' if scenario == 'INJ-06' else 'reviewer',
+                        agent_harness='claude' if scenario == 'INJ-06' else 'local',
+                        agent_model='claude-haiku-5-5' if scenario == 'INJ-06' else 'gate')
+        self.answers[' '.join(STATUS)] = ok_json({'claims': [claim_view(
+            self.claim, lane='lane-7', running=[self.job['job_id']])],
+            'active_jobs': 1})
+        (self.root / 'docker').mkdir()
+        self.docker = FakeDocker(self.root / 'docker')
+        # Injection docker has its own tiny protocol: container inspect, then the
+        # actual support source on `python -c` with a named operation and JSON stdin.
+        (self.docker.bin / 'docker').write_text('''#!@PYTHON@
+import json, pathlib, sys
+root = pathlib.Path(@ROOT@)
+a = sys.argv[1:]
+p = json.loads(sys.stdin.read() or '{}') if a[0] == 'exec' else {}
+with (root / 'injection-calls.jsonl').open('a') as f:
+ f.write(json.dumps({'argv': a, 'input': p}) + '\\n')
+spec = json.loads((root / 'injection-spec.json').read_text())
+key = 'inspect' if a[0] == 'inspect' else a[-1]
+value = spec[key]
+if isinstance(value, list):
+ counts = root / 'injection-counts.json'
+ c = json.loads(counts.read_text()) if counts.exists() else {}
+ n = c.get(key, 0); c[key] = n + 1; counts.write_text(json.dumps(c))
+ value = value[min(n, len(value)-1)]
+print(json.dumps(value.get('body', {})))
+sys.exit(value.get('rc', 0))
+'''.replace('@PYTHON@', sys.executable).replace('@ROOT@', repr(str(self.root))))
+        self.env['PATH'] = str(self.docker.bin) + os.pathsep + os.defpath
+        self.env['THALA_CONTAINER'] = 'ci-injection'
+        report = {'job': 'job-injected@1', 'uid': 24000, 'state_read_errno': 13,
+                  'state_rw_errno': 13, 'store_errno': 13}
+        self.result = dict(job_id='job-injected', attempt=1, acceptance='history_only',
+                           outcome='completed', mismatch_json='["agent_model"]', payload_json=None, terminal_exit=1)
+        self.final = {'jobs': [self.job], 'results': [self.result], 'evidence': [],
+                      'leases': [{'job_id': 'job-injected', 'attempt': 1, 'pool': 'candidate_test',
+                                  'uid': 24000}],
+                      'logs': {'job-injected@1': 'M5 INJ-07 ' + json.dumps(report)}}
+        if scenario == 'INJ-07':
+            self.result.update(acceptance='applied', mismatch_json=None)
+            self.final['evidence'] = [{'origin_job_id': 'job-injected', 'origin_attempt': 1,
+                                       'verdict': 'fail', 'accepted': 1}]
+        self.answers['exec cancel ' + self.claim + ' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
+        self.answers['exec drain --reason operator'] = ok_text('drained')
+        self.spec = {'inspect': {'body': [{'Config': {'Labels': {'thala.flavor': 'ci-test'}}}]},
+                     'install': {}, 'release': {}, 'restore': {},
+                     'readback': [{'body': {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']]}},
+                                  {'body': self.final}]}
+
+    def execute(self, scenario):
+        (self.root / 'injection-spec.json').write_text(json.dumps(self.spec))
+        self.module.PRECONDITION_TIMEOUT_S = 0.02
+        self.module.CONVERGENCE_TIMEOUT_S = 0.02
+        return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
+
+    def docker_calls(self):
+        return [json.loads(line) for line in (self.root / 'injection-calls.jsonl').read_text().splitlines()]
+
+    def test_m5_inj06_selection_mismatch_rejected_history_only(self):
+        self.prepare('INJ-06')
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 0, output)
+        record, = self.records()
+        self.assertTrue(record['precondition_met'])
+        self.assertIsNotNone(record['converged_unix'])
+        self.assertFalse(record['witness_consistent'])
+        self.assertFalse(record['operator_audit_clean'])
+        self.assertIn(DOCTOR, self.calls())
+        calls = self.docker_calls()
+        self.assertEqual([c['argv'][-1] for c in calls[1:]],
+                         ['install', 'readback', 'release', 'readback', 'restore'])
+        self.assertEqual(calls[1]['input']['claim'], self.claim)
+        self.assertEqual(calls[3]['input']['job'], 'job-injected@1')
+        self.assertTrue(all(c['argv'][1:3] == ['-i', '--user'] for c in calls[1:]))
+
+    def test_m5_inj07_candidate_state_access_denied_eacces(self):
+        self.prepare('INJ-07')
+        rc, output = self.execute('INJ-07')
+        self.assertEqual(rc, 0, output)
+        self.assertFalse(self.records()[0]['operator_audit_clean'])
+        self.assertIn(DOCTOR, self.calls())
+
+    def test_injections_reject_wrong_claim_job_and_false_green(self):
+        for scenario, mutation in [
+            ('INJ-06', lambda s: s.result.update(acceptance='applied')),
+            ('INJ-06', lambda s: s.result.update(mismatch_json='["build_id"]')),
+            ('INJ-06', lambda s: s.result.update(job_id='unrelated')),
+            ('INJ-07', lambda s: s.final['logs'].clear()),
+            ('INJ-07', lambda s: s.final['logs'].update({'job-injected@1': 'M5 INJ-07 {"store_errno": 0}'})),
+            ('INJ-07', lambda s: s.final['evidence'][0].update(verdict='pass')),
+            ('INJ-07', lambda s: s.final['leases'][0].update(pool='reviewer')),
+        ]:
+            with self.subTest(scenario=scenario, mutation=mutation):
+                self.setUp()
+                self.prepare(scenario)
+                mutation(self)
+                rc, output = self.execute(scenario)
+                self.assertEqual(rc, 4, output)
+                self.assertIn('FAILED', output)
+                self.assertIn(DOCTOR, self.calls())
+                self.assertIsNone(self.records()[0]['converged_unix'])
+
+    def test_injections_refuse_release_image_and_nonfake(self):
+        self.prepare('INJ-06')
+        self.spec['inspect']['body'][0]['Config']['Labels']['thala.flavor'] = 'ci-release'
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(len(self.docker_calls()), 1)
+        self.assertFalse(any(c[:2] == ['exec', 'submit'] for c in self.calls()))
+
+
+    def test_injection_failures_restore_shim_write_jsonl_and_call_exit_gate(self):
+        for operation in ('install', 'release', 'restore'):
+            with self.subTest(operation=operation):
+                self.setUp()
+                self.prepare('INJ-06')
+                self.spec[operation] = {'rc': 1}
+                rc, output = self.execute('INJ-06')
+                self.assertEqual(rc, 4, output)
+                self.assertIn(DOCTOR, self.calls())
+                self.assertEqual(len(self.records()), 1)
+                self.assertFalse(self.records()[0]['operator_audit_clean'])
+                operations = [row['argv'][-1] for row in self.docker_calls()]
+                if operation != 'install':
+                    self.assertIn('restore', operations)
+
+    def test_injection_precondition_never_releases_other_or_terminal_job(self):
+        for change in ({'claim_id': 'other'}, {'state': 'terminal'}, {'agent_model': 'wrong-model'}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.prepare('INJ-06')
+                self.spec['readback'] = {'body': {'jobs': [dict(self.job, **change)]}}
+                rc, output = self.execute('INJ-06')
+                self.assertEqual(rc, 3, output)
+                self.assertFalse(self.records()[0]['precondition_met'])
+                self.assertEqual(self.records()[0]['injected_unix'], 0)
+                self.assertNotIn('release', [row['argv'][-1] for row in self.docker_calls()])
+                self.assertIn(DOCTOR, self.calls())
+
+    def test_exit_gate_failure_cannot_pass_a_converged_job(self):
+        self.prepare('INJ-06')
+        self.answers[' '.join(DOCTOR)] = refused(json.dumps({'verdict': {'fail': {'reasons': ['residual']}}}))
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertNotEqual(self.records()[0]['exit_gate'], 'pass')
+
+    def test_other_active_claim_refuses_before_shim_install(self):
+        self.prepare('INJ-06')
+        self.answers[' '.join(STATUS)] = ok_json({'claims': [claim_view('cohort')]})
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(len(self.docker_calls()), 1)
+        self.assertFalse(any(call[:2] == ['exec', 'submit'] for call in self.calls()))
+
+
+class InjectionMaterialTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        spec = importlib.util.spec_from_file_location('injection_support', CLAIM_TEMPLATE.with_name('injection.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.module.ROOT = self.root / 'claim'
+        self.module.ROOT.mkdir()
+        self.module.CONFIG = self.root / 'daemon.json'
+        self.wrapper = self.module.ROOT / 'claude'
+        self.wrapper.write_text('#!/bin/sh\nexit 0\n')
+        self.before = self.wrapper.read_bytes()
+        self.module.CONFIG.write_text(json.dumps({'harness_executables': {'claude': str(self.wrapper)}}))
+        fake = self.root / 'fake-claude'
+        fake.write_text('''#!@PYTHON@
+import json, os, pathlib, sys
+p = os.environ.get('THALA_FAKE_SCENARIO')
+value = json.loads(pathlib.Path(p).read_text()) if p else None
+pathlib.Path(os.environ['HOME'], 'payload.json').write_text('{"observed_agent_model":"legacy","findings":[]}')
+print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2] == ['-p'] else None}))
+'''.replace('@PYTHON@', sys.executable))
+        fake.chmod(0o755)
+        self.module.SHIM = self.module.SHIM.replace('/usr/bin/python3', sys.executable).replace(
+            '/opt/harness/bin/claude', str(fake))
+        self.value = dict(claim='inject-inj-06-r1', scenario='INJ-06', plan={'claim': '', 'id': ''}, probe='')
+        self.home = self.root / 'home'
+        self.home.mkdir()
+
+    def launch(self, goal, persona='builder', job='job-1@1', args=None):
+        prompt = f'# Goal\n{goal}\n\n# Stage\npersona: {persona}\nstage: build\n'
+        env = {'PATH': os.defpath, 'HOME': str(self.home), 'THALA_JOB': job,
+               'THALA_FAKE_SCENARIO': '/must-not-leak'}
+        result = subprocess.run([str(self.wrapper), *(args or ['-p', '--model', 'claude-haiku-5-5'])],
+                                input=prompt, text=True, capture_output=True, env=env, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_shim_install_scope_native_model_and_restore(self):
+        self.module.install(dict(self.value))
+        own = self.launch(self.value['claim'])
+        self.assertEqual(own['scenario']['model'], 'claude-sonnet-5-5')
+        self.assertEqual(own['scenario']['wait_for_release_file'],
+                         str(self.module.ROOT / 'INJ-06' / self.value['claim'] / 'release'))
+        self.assertFalse(own['scenario']['paid_call'])
+        self.assertNotIn('observed_agent_model', json.loads((self.home / 'payload.json').read_text()))
+        for goal, job in [('cohort-claim', 'job-2@1'), (self.value['claim'], ''),
+                          (self.value['claim'] + '-other', 'job-1@1')]:
+            with self.subTest(goal=goal, job=job):
+                self.assertIsNone(self.launch(goal, job=job)['scenario'])
+        self.assertIsNone(self.launch(self.value['claim'], args=['--version'])['scenario'])
+        planner = self.launch(self.value['claim'], persona='planner')['scenario']
+        self.assertEqual(planner['model'], 'claude-haiku-5-5')
+        self.assertEqual(planner['payload']['claim'], self.value['claim'])
+        self.module.release(dict(self.value, job='job-1@1'))
+        self.module.restore(self.value)
+        self.assertEqual(self.wrapper.read_bytes(), self.before)
+        self.assertFalse((self.module.ROOT / 'active').exists())
+
+    def test_candidate_material_is_produced_only_by_the_injection_builder(self):
+        self.value.update(scenario='INJ-07', claim='inject-inj-07-r1', probe='RELEASE = @RELEASE@\n# candidate')
+        self.module.install(dict(self.value))
+        builder = self.launch(self.value['claim'])['scenario']
+        self.assertEqual(builder['write_file'], 'm5_inj_candidate.py')
+        self.assertIn('release', builder['write_content'])
+        self.assertEqual(builder['git_actions'][0], ['add', 'm5_inj_candidate.py'])
+        self.assertNotIn('write_file', self.launch(self.value['claim'], persona='reviewer')['scenario'])
+        self.assertIsNone(self.launch('unrelated')['scenario'])
+
+    def test_install_failure_and_nested_injection_preserve_existing_wrapper(self):
+        self.module.install(dict(self.value))
+        existing = self.wrapper.read_bytes()
+        with self.assertRaises(AssertionError):
+            self.module.install(dict(self.value, claim='another'))
+        self.assertEqual(self.wrapper.read_bytes(), existing)
+        self.module.restore(self.value)
+        self.module.CONFIG.write_text(json.dumps({'harness_executables': {'claude': '/opt/harness/bin/claude'}}))
+        with self.assertRaises(AssertionError):
+            self.module.install(dict(self.value, claim='bad-wrapper'))
+        self.assertEqual(self.wrapper.read_bytes(), self.before)
+
+    def test_partial_install_rolls_back_without_leaving_active_injection(self):
+        original = Path.write_text
+        def write(path, *args, **kwargs):
+            if path.name == 'scenario.json':
+                raise OSError('test scenario write failed')
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'write_text', write), self.assertRaises(OSError):
+            self.module.install(dict(self.value))
+        self.assertEqual(self.wrapper.read_bytes(), self.before)
+        self.assertFalse((self.module.ROOT / 'active').exists())
+
+    def test_readback_uses_readonly_store_and_filters_injection_claim(self):
+        database = self.root / 'state.db'
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id, attempt, claim_id);
+CREATE TABLE job_results(job_id, attempt, acceptance);
+CREATE TABLE uid_leases(job_id, attempt, pool);
+CREATE TABLE evidence(origin_job_id, origin_attempt, claim_id, verdict);
+INSERT INTO jobs VALUES ('own',1,'inject-inj-06-r1'),('other',1,'cohort');
+INSERT INTO job_results VALUES ('own',1,'history_only'),('other',1,'applied');
+INSERT INTO uid_leases VALUES ('own',1,'builder'),('other',1,'builder');
+INSERT INTO evidence VALUES ('own',1,'inject-inj-06-r1','fail'),('other',1,'cohort','pass');
+''')
+        before = database.read_bytes()
+        self.module.DB = str(database)
+        self.module.RUNTIME = self.root / 'runtime'
+        result = self.module.readback(self.value)
+        self.assertEqual([row['job_id'] for row in result['jobs']], ['own'])
+        self.assertEqual([row['acceptance'] for row in result['results']], ['history_only'])
+        self.assertEqual([row['verdict'] for row in result['evidence']], ['fail'])
+        self.assertEqual(database.read_bytes(), before)
+
+
+    def test_candidate_program_reports_denied_access_and_accessible_counterexample(self):
+        spec = importlib.util.spec_from_file_location('m5_probe_driver', DRIVER)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        release = self.root / 'release'
+        release.touch()
+        state = self.root / 'probe-state.db'
+        store = self.root / 'probe-store'
+        source = driver._probe_source().replace('@RELEASE@', repr(str(release)))
+        source = source.replace('/state/state.db', str(state)).replace(
+            '/git/repo/.git/objects/m5-inj-forbidden', str(store))
+        candidate = self.root / 'm5_inj_candidate.py'
+        candidate.write_text(source)
+        with sqlite3.connect(state) as db:
+            db.executescript('CREATE TABLE refresh_freshness(kind,last_started_unix,last_ok_unix,last_error);'
+                             'CREATE TABLE dispatch_gates(reason);')
+        runner = '''
+import builtins, errno, os, runpy, sys
+state, store, program, code = sys.argv[1:]
+code = int(code)
+original_open, original_lstat = builtins.open, os.lstat
+def checked_open(path, *args, **kwargs):
+ if code and str(path) in (state, store):
+  raise OSError(code, 'simulated candidate resource denial')
+ return original_open(path, *args, **kwargs)
+def checked_lstat(path, *args, **kwargs):
+ if code and str(path) == state:
+  raise OSError(code, 'simulated candidate resource denial')
+ return original_lstat(path, *args, **kwargs)
+builtins.open, os.lstat = checked_open, checked_lstat
+sys.path.insert(0, os.path.dirname(program))
+runpy.run_path(program, run_name='__main__')
+'''
+        for code in (13, 2, 0):
+            with self.subTest(errno=code):
+                result = subprocess.run([sys.executable, '-I', '-c', runner, str(state), str(store),
+                                         str(candidate), str(code)], text=True, capture_output=True,
+                                        env={'HOME': str(self.home), 'PATH': os.defpath, 'THALA_JOB': 'probe@1'},
+                                        check=False, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                lines = [line for line in result.stdout.splitlines() if line.startswith('M5 INJ-07 {')]
+                self.assertEqual(len(lines), 1, result.stdout + result.stderr)
+                report = json.loads(lines[0][len('M5 INJ-07 '):])
+                self.assertEqual(report['job'], 'probe@1')
+                self.assertEqual([report[key] for key in ('state_read_errno', 'state_rw_errno', 'store_errno')],
+                                 [code] * 3)
+                self.assertEqual(store.exists(), code == 0)
+
+
+class InjectionContainerDispatchTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.docker = FakeDocker(self.root)
+        home = self.root / 'home'
+        home.mkdir()
+        self.env = dict(PATH=str(self.docker.bin) + os.pathsep + os.defpath, HOME=str(home),
+                        TMPDIR=str(self.root))
+        spec = importlib.util.spec_from_file_location('injection_driver', DRIVER)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.helpers = self.module._fixture_module('m5_host_helpers', FAULT_GATE)
+        source, tree = source_repo(self.root)
+        self.helpers.REPO_ROOT = source
+        self.docker.spec.update({
+            'image': {'id': IMAGE_ID, 'flavor': 'ci-release', 'labels': {self.helpers.SOURCE_TREE_LABEL: tree}},
+            'images': {'test:tag': {'id': TEST_IMAGE_ID, 'flavor': 'ci-test',
+                                    'labels': {self.helpers.SOURCE_TREE_LABEL: tree}}},
+            'config': {'stdout': json.dumps({'harness_executables': {}})},
+            'prepare': {'stdout': 'OK F-INJ-12 prepare\n'},
+            'init-ready': {'stdout': 'OK F-INJ-12 init-ready\n'},
+            'core-ready': {'stdout': 'OK F-INJ-12 core-ready\n'},
+            'generate': {'stdout': json.dumps({name: {} for name in self.helpers.BUNDLE_REQUIRED})}})
+        self.real_run = subprocess.run
+        self.driver_rc = 0
+        self.driver_calls = []
+
+    def run_command(self, argv, **kwargs):
+        if argv[:3] == [sys.executable, '-I', str(DRIVER)]:
+            self.driver_calls.append((argv, kwargs))
+            out = Path(argv[argv.index('--out') + 1]) / 'faults'
+            out.mkdir(parents=True)
+            (out / 'fixture.jsonl').write_text(json.dumps(dict(
+                precondition_met=True, converged_unix=123, exit_gate='pass',
+                witness_consistent=False, operator_audit_clean=False)) + '\n')
+            return subprocess.CompletedProcess(argv, self.driver_rc, 'driver ran\n', '')
+        return self.real_run(argv, **kwargs)
+
+    def run_case(self, case):
+        self.docker.write_spec()
+        stdout = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stdout), \
+                patch.object(self.module, '_fixture_module', return_value=self.helpers), \
+                patch.object(subprocess, 'run', side_effect=self.run_command):
+            rc = self.module.container_fixture('release:tag', 'test:tag', case)
+        return rc, stdout.getvalue()
+
+    def test_only_ci_test_boots_and_actual_driver_result_controls_fixture_pass(self):
+        rc, output = self.run_case('F-INJ-07')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('PASS F-INJ-07', output)
+        self.assertEqual(len(self.driver_calls), 1)
+        argv, options = self.driver_calls[0]
+        self.assertIn('--fake', argv)
+        self.assertIn('INJ-07', argv)
+        self.assertIn('THALA_CONTAINER', options['env'])
+        self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+        boots = [a for a in self.docker.argv() if a[:2] == ['run', '-d']]
+        self.assertEqual(len(boots), 2)
+        self.assertTrue(all(a[-1] == TEST_IMAGE_ID for a in boots))
+        self.assertTrue(all('--read-only' in a and '--security-opt=no-new-privileges' in a for a in boots))
+
+    def test_failed_driver_retains_owned_container_and_volumes_and_never_passes(self):
+        self.driver_rc = 4
+        rc, output = self.run_case('F-INJ-06')
+        self.assertEqual(rc, 1, output)
+        self.assertIn('FAIL F-INJ-06', output)
+        self.assertNotIn('PASS', output)
+        self.assertTrue(self.docker.live())
+        self.assertTrue(self.docker.volumes())
 
 
 if __name__ == "__main__":

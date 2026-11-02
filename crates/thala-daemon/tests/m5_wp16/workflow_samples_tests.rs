@@ -1502,7 +1502,9 @@ mod wf5_r12_migration {
     use super::*;
     use thala_domain::authorization::IndependenceRequirement;
     use thala_domain::budget::{balance, BudgetOwner, BudgetScope, SettlementKey};
-    use thala_domain::child_claim::{authorization_within, ChildClaimAllowanceRecord};
+    use thala_domain::child_claim::{
+        authorization_within, ChildClaimAllowanceRecord, ChildClaimRefusalReason,
+    };
     use thala_domain::ids::{ChildName, GateRevision, PlanId};
     use thala_domain::measurement::{
         freeze_digest, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
@@ -2404,5 +2406,194 @@ mod wf5_r12_migration {
             wf5_assert_child_waiting(&connection, &parent.claim.id, child);
         }
         wf5_collect_integrator(&mut fixture, &connection, &integrator, &expected_inputs);
+    }
+
+    #[test]
+    fn s9_multi_producer_integrate_daemon_rejected_child_blocks_parent_no_respawn() {
+        let mut fixture = RepoFixture::init(false);
+        let connection = open_in_memory().unwrap();
+        let (parent, _) = wf5_seed(&fixture, &connection);
+        let config = m4_fixture_config(&fixture, &parent);
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        let mut tips = TargetTipWatch::default();
+        let children = wf5_producers().map(|name| wf5_child_id(&parent.claim.id, name));
+
+        // Use production Core to create both children and their holds, then drive each through
+        // planning, builder harvest, and the unit gate. Reject p1 before another Core tick can
+        // dispatch the parent integrator.
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        assert_eq!(
+            wf5_child_rows(&connection),
+            WF5_PRODUCERS.map(|name| (
+                wf5_child_id(&parent.claim.id, name).to_string(),
+                name.to_owned()
+            ))
+        );
+        let spawn_decisions = wf5_spawn_decisions(&connection);
+        let initial_holds = wf5_hold_rows(&connection);
+        assert_eq!(spawn_decisions.len(), 2);
+        assert_eq!(initial_holds.len(), 2);
+
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        for child in &children {
+            let job = wf5_ready(&connection, child, "planning");
+            let child_facts = facts::load_claim_facts(&connection, child).unwrap();
+            let plan = wf5_child_plan(&child_facts, &parent);
+            wf5_harvest(&connection, &job, serde_json::to_value(plan).unwrap(), None);
+        }
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        for (child, name) in children.iter().zip(wf5_producers()) {
+            let job = wf5_ready(&connection, child, "build");
+            let candidate = wf5_git_candidate(&connection, &fixture, &job, &format!("{name}.md"));
+            wf5_harvest(
+                &connection,
+                &job,
+                serde_json::json!({"status": "ok"}),
+                Some(candidate),
+            );
+        }
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        for child in &children {
+            let job = wf5_ready(&connection, child, "unit-gate");
+            wf5_harvest(&connection, &job, serde_json::json!({"status": "ok"}), None);
+        }
+
+        let rejected = &children[0];
+        write::cancel_claim(
+            &connection,
+            rejected,
+            "research rejected before parent integration",
+            4_000,
+            0,
+        )
+        .unwrap();
+
+        // Bounded production ticks let p2 produce an output while the parent keeps failing
+        // closed on p1. The hold checkpoint settles only the terminal child's hold.
+        for _ in 0..6 {
+            super::tick(&connection, &config, &mut fixture, &mut tips);
+        }
+        let mut parent_facts = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
+        let child_facts = facts::load_claim_facts(&connection, rejected).unwrap();
+        assert!(matches!(
+            child_facts.claim.closure,
+            Some(Closure::Reject { .. })
+        ));
+        let other = &children[1];
+        assert!(
+            facts::load_claim_facts(&connection, other)
+                .unwrap()
+                .claim
+                .closure
+                .is_none(),
+            "另一子 claim 應保持開啟"
+        );
+        assert!(parent_facts.child_outputs.contains_key(other));
+        assert!(!parent_facts.child_outputs.contains_key(rejected));
+
+        let parent_step = match thala_domain::next_step::derive_next_step(
+            &parent_facts,
+            &thala_testkit::builders::facts_git_for_test(&parent_facts),
+            &thala_domain::ports::DeterministicFallback,
+        ) {
+            Derivation::Continue(step) => step,
+            Derivation::Close(closure) => panic!("父 claim 不得結案：{closure:?}"),
+        };
+        assert!(
+            parent_step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: thala_domain::next_step::BlockedReason::ChildClaim {
+                        name,
+                        reason: ChildClaimRefusalReason::ChildNotDone { child },
+                    },
+                } if name.as_ref() == "p1" && child == rejected
+            )),
+            "父 claim 必須 Blocked(ChildNotDone)：{:?}",
+            parent_step.actions()
+        );
+        assert!(parent_facts.claim.closure.is_none(), "父 claim 不得 Done");
+        assert!(!parent_facts.git_operations.iter().any(|operation| {
+            operation.kind == GitOperationKind::Merge
+                && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+        }));
+        assert!(
+            !parent_facts.jobs.iter().any(|job| {
+                job.current
+                    && job.stage.as_ref() == "build"
+                    && matches!(job.state, JobState::Ready | JobState::Launched(_))
+            }),
+            "另一子輸出不得讓父派出 integrator"
+        );
+
+        let rejected_ledger = facts::load_ledger(&connection, rejected).unwrap();
+        assert!(
+            rejected_ledger
+                .iter()
+                .filter(|entry| entry.kind == LedgerKind::Reserve)
+                .all(|reserve| rejected_ledger.iter().any(|entry| {
+                    entry.reservation == reserve.reservation && entry.kind == LedgerKind::Release
+                })),
+            "被 reject 子 claim 的所有 reservation 必須先 terminal/release"
+        );
+        let parent_ledger = facts::load_ledger(&connection, &parent.claim.id).unwrap();
+        let rejected_hold = thala_domain::budget::hold_reservation_id(rejected);
+        let other_hold = thala_domain::budget::hold_reservation_id(other);
+        assert_eq!(
+            parent_ledger
+                .iter()
+                .filter(|entry| {
+                    entry.reservation == rejected_hold && entry.kind == LedgerKind::HoldSettle
+                })
+                .count(),
+            1,
+            "已 reject 且 reservation 全部 release 的子 hold 應結算一次"
+        );
+        assert!(
+            !parent_ledger.iter().any(|entry| {
+                entry.reservation == other_hold
+                    && matches!(entry.kind, LedgerKind::HoldSettle | LedgerKind::HoldRelease)
+            }),
+            "仍開啟的子 claim hold 不得提前結算"
+        );
+
+        assert_eq!(wf5_child_rows(&connection).len(), 2);
+        assert_eq!(wf5_spawn_decisions(&connection), spawn_decisions);
+        assert_eq!(
+            wf5_hold_rows(&connection)
+                .iter()
+                .filter(|(child, kind, _)| { child == rejected.as_ref() && kind == "hold_settle" })
+                .count(),
+            1,
+            "reject 子的 hold 不得重複結算"
+        );
+
+        let holds_before_recheck = wf5_hold_rows(&connection);
+        for _ in 0..2 {
+            super::tick(&connection, &config, &mut fixture, &mut tips);
+        }
+        parent_facts = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
+        assert!(matches!(
+            facts::load_claim_facts(&connection, rejected)
+                .unwrap()
+                .claim
+                .closure,
+            Some(Closure::Reject { .. })
+        ));
+        assert!(parent_facts.claim.closure.is_none());
+        assert_eq!(wf5_child_rows(&connection).len(), 2, "不得重生子 claim");
+        assert_eq!(wf5_spawn_decisions(&connection), spawn_decisions);
+        assert_eq!(wf5_hold_rows(&connection), holds_before_recheck);
+        let final_parent_ledger = facts::load_ledger(&connection, &parent.claim.id).unwrap();
+        assert_eq!(
+            final_parent_ledger
+                .iter()
+                .filter(|entry| {
+                    entry.reservation == rejected_hold && entry.kind == LedgerKind::HoldSettle
+                })
+                .count(),
+            1
+        );
     }
 }

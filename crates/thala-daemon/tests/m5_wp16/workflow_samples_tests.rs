@@ -1503,8 +1503,7 @@ mod wf5_r12_migration {
     use thala_domain::authorization::IndependenceRequirement;
     use thala_domain::budget::{balance, BudgetOwner, BudgetScope, SettlementKey};
     use thala_domain::child_claim::{authorization_within, ChildClaimAllowanceRecord};
-    use thala_domain::evidence::Provenance;
-    use thala_domain::ids::{ChildName, EvidenceId, GateRevision, PlanId};
+    use thala_domain::ids::{ChildName, GateRevision, PlanId};
     use thala_domain::measurement::{
         freeze_digest, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
         SuspensionClockKind, WallClockPolicyKind, TAXONOMY_REVISION,
@@ -1661,6 +1660,10 @@ mod wf5_r12_migration {
         }
         parent.authorization.max_concurrent_jobs_global = 8;
         parent.authorization.max_concurrent_jobs_per_subscription = 8;
+        parent
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
         parent.authorization.child_claim_allowance = Some(ChildClaimAllowanceRecord {
             allowed_children: WF5_PRODUCERS.into_iter().map(ChildName::from).collect(),
             budget_units_per_child: Units(30),
@@ -1817,9 +1820,9 @@ mod wf5_r12_migration {
         job: &Job,
         payload: serde_json::Value,
         candidate: Option<Candidate>,
-        evidence: Option<Evidence>,
     ) {
         assert!(write::begin_launch(connection, &job.r#ref, JobIsolation::UidSeparated).unwrap());
+        let facts = facts::load_claim_facts(connection, &job.claim).unwrap();
         let envelope = RuntimeEnvelope {
             runtime_instance_id: "runtime".into(),
             pid: 801,
@@ -1827,6 +1830,7 @@ mod wf5_r12_migration {
             process_group_id: 803,
             nonce: format!("nonce-{}-{}", job.r#ref.job, job.r#ref.attempt),
         };
+        let launch = launch_record(&facts, job, &envelope);
         write::launch_job(connection, &job.r#ref, &envelope, 12).unwrap();
         let reserve = facts::load_ledger(connection, &job.claim)
             .unwrap()
@@ -1834,23 +1838,25 @@ mod wf5_r12_migration {
             .find(|entry| entry.reservation == job.reservation && entry.kind == LedgerKind::Reserve)
             .expect("job reservation");
         let spent = Units(1).min(reserve.amount);
+        let result = JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id.clone(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            outcome: JobOutcome::Completed { payload },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(0),
+        };
+        let evidence = crate::harvest::build_evidence(&facts, job, &launch, &result);
         let record = write::HarvestRecord {
             quality: None,
             job: job.r#ref.clone(),
-            result: JobResult {
-                binding: JobResultBinding {
-                    job: job.r#ref.clone(),
-                    stage_contract_digest: job.stage_contract_digest,
-                    input_manifest_digest: job.input.digest(),
-                    runtime_instance_id: envelope.runtime_instance_id.clone(),
-                    resolved_agent_model: job.agent_model.clone(),
-                    actual_build: job.input.expected_build,
-                },
-                outcome: JobOutcome::Completed { payload },
-                used_skills: Vec::new(),
-                result_seq: Seq(0),
-                terminal_exit: Some(0),
-            },
+            result,
             isolation: JobIsolation::UidSeparated,
             candidate,
             evidence,
@@ -1916,7 +1922,9 @@ mod wf5_r12_migration {
             .into_iter()
             .collect(),
             merge_strategy: template.merge_strategy,
-            required_closing_operations: Default::default(),
+            required_closing_operations: [GitOperationKind::CreateCandidateRef]
+                .into_iter()
+                .collect(),
             tasks: Vec::new(),
             planning_risk: template.planning_risk.clone(),
             skill_list_digest: template.skill_list_digest,
@@ -1972,64 +1980,85 @@ mod wf5_r12_migration {
         )
     }
 
-    fn wf5_gate_evidence(connection: &Connection, job: &Job, gate: &str) -> Evidence {
-        let facts = facts::load_claim_facts(connection, &job.claim).unwrap();
-        let candidate_id = job
-            .input
-            .candidate_input
-            .clone()
-            .expect("gate 的受測 candidate");
-        let candidate = facts
-            .candidates
-            .iter()
-            .find(|candidate| candidate.id == candidate_id)
+    fn wf5_integrator_candidate(
+        connection: &Connection,
+        fixture: &RepoFixture,
+        job: &Job,
+    ) -> Candidate {
+        assert!(job.input.candidate_input.is_none());
+        let base = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+        fixture
+            .cli
+            .run_with_timeout(
+                ["checkout", "--detach", "-f", base.as_ref()],
+                Duration::from_secs(10),
+            )
             .unwrap();
-        let gate = facts
-            .gates
-            .iter()
-            .find(|definition| definition.id == GateId::from(gate))
-            .unwrap();
-        let surfaces = candidate.surfaces(facts.spec.content_digest()).surfaces;
-        let subject = EvidenceSubject::Candidate(candidate.id.clone());
-        let producer = EvidenceProducer::Gate {
-            identity: gate.identity(),
-        };
-        Evidence::new(
-        Evidence {
-            id: EvidenceId::from(format!(
-                "e-{}",
-                &Digest::of(&(&job.r#ref, &subject, &producer, Some(0))).to_string()[..16]
-            )),
-            claim: job.claim.clone(),
-            subject,
-            producer,
-            criteria: facts
-                .spec
-                .acceptance_criteria
+        for (name, candidate_id) in &job.input.child_inputs {
+            let child = wf5_child_id(&job.claim, name.as_ref());
+            let child_facts = facts::load_claim_facts(connection, &child).unwrap();
+            let reference = child_facts
+                .candidate_refs
                 .iter()
-                .filter(|criterion| {
-                    matches!(&criterion.verification, VerificationKind::MachineGate { gate: id } if id == &gate.id)
-                })
-                .map(|criterion| criterion.id.clone())
-                .collect(),
-            required_surfaces: surfaces
-                .into_iter()
-                .filter(|(surface, _)| gate.evidence_surfaces.contains(surface))
-                .collect(),
-            verdict: thala_domain::agent::gate_verdict_from_exit(Some(0), Vec::new()),
-            origin: job.r#ref.clone(),
-            provenance: Provenance {
-                agent_model: job.agent_model.clone(),
-                persona: job.persona,
-                workflow_kind: facts.workflow.kind,
-                candidate_origin: Some(candidate.lineage.origin.clone()),
+                .find(|reference| &reference.candidate == candidate_id)
+                .unwrap_or_else(|| panic!("{child}/{candidate_id} 沒有 live candidate ref"));
+            let commit = fixture
+                .cli
+                .resolve_ref(&reference.ref_name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{child}/{candidate_id} 的 ref 不存在"));
+            fixture
+                .cli
+                .run_with_timeout(
+                    ["merge", "--no-ff", "--no-edit", commit.as_ref()],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+        }
+        let head = thala_domain::ids::CommitId::from(
+            String::from_utf8(
+                fixture
+                    .cli
+                    .run_with_timeout(["rev-parse", "HEAD"], Duration::from_secs(10))
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned(),
+        );
+        fixture.branch(&format!("thala/{}", job.r#ref.job), &head);
+        let identity = fixture
+            .cli
+            .candidate_identity_of(&job.claim, &head, &base)
+            .unwrap();
+        let accepted = AcceptanceRecord::new(
+            Some(job.r#ref.clone()),
+            None,
+            Seq(0),
+            CandidateChecks {
+                commit_exists: true,
+                lineage_ok: true,
+                within_allowed_scope: true,
+                branch_rules_ok: true,
+                terminal_collected: true,
             },
-            freshness: None,
-            accepted: true,
-        },
-        job.persona,
-    )
-    .unwrap()
+        )
+        .unwrap();
+        let spec_version = facts::load_claim_facts(connection, &job.claim)
+            .unwrap()
+            .spec
+            .version;
+        Candidate::new(
+            job.claim.clone(),
+            identity,
+            spec_version,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
+            },
+            Some(accepted),
+        )
     }
 
     fn wf5_child_rows(connection: &Connection) -> Vec<(String, String)> {
@@ -2086,55 +2115,90 @@ mod wf5_r12_migration {
             .unwrap_or_default()
     }
 
-    #[test]
-    fn s9_multi_producer_integrate_daemon_e2e_core_spawns_children() {
-        let mut fixture = RepoFixture::init(false);
-        let connection = open_in_memory().unwrap();
-        let (parent, lane) = wf5_seed(&fixture, &connection);
-        let config = m4_fixture_config(&fixture, &parent);
-        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
-        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
-        let mut tips = TargetTipWatch::default();
-        let children = wf5_producers().map(|name| wf5_child_id(&parent.claim.id, name));
-
-        // 主 agent 不提交任何子 claim：Core tick 之前沒有子 claim、spawn 列或 hold。
-        assert!(wf5_child_rows(&connection).is_empty());
-        assert!(wf5_hold_rows(&connection).is_empty());
-
-        // (1) 一次 Core tick：依父授權 allowance 自動建立兩個 producer 子 claim。
-        super::tick(&connection, &config, &mut fixture, &mut tips);
+    fn wf5_assert_child_waiting(connection: &Connection, parent: &ClaimId, child: &ClaimId) {
+        let child_facts = facts::load_claim_facts(connection, child).unwrap();
+        assert!(child_facts.claim.closure.is_none(), "{child} 已結案");
+        assert!(
+            thala_domain::child_claim::child_output_ready(&child_facts).is_some(),
+            "{child} 必須有可交父整合的 candidate: refs={:?}, operations={:?}, evidence={:?}, plan={:?}",
+            child_facts.candidate_refs,
+            child_facts.git_operations,
+            child_facts.evidence,
+            child_facts.plan.as_ref().map(|plan| &plan.required_closing_operations)
+        );
+        let step = match thala_domain::next_step::derive_next_step(
+            &child_facts,
+            &thala_testkit::builders::facts_git_for_test(&child_facts),
+            &thala_domain::ports::DeterministicFallback,
+        ) {
+            Derivation::Continue(step) => step,
+            Derivation::Close(closure) => panic!("{child} 不得自行結案：{closure:?}"),
+        };
         assert_eq!(
-            wf5_child_rows(&connection),
+            step.actions(),
+            [NextAction::Waiting(
+                thala_domain::next_step::WaitingCondition::ParentIntegration(parent.clone())
+            )]
+        );
+        assert!(child_facts.merge_queue.position.is_none());
+        assert!(!child_facts.git_operations.iter().any(|operation| matches!(
+            operation.kind,
+            GitOperationKind::FormShipCandidate | GitOperationKind::Merge
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::RejectOrAdjustAuthorization(_))
+        )));
+        assert!(!wf5_questions(connection, child)
+            .iter()
+            .any(|question| matches!(question, Question::RejectOrAdjustAuthorization(_))));
+    }
+
+    fn wf5_prepare_integrator(
+        fixture: &mut RepoFixture,
+        connection: &Connection,
+        config: &DaemonConfig,
+        tips: &mut TargetTipWatch,
+        parent: &ClaimFacts,
+        lane: &str,
+    ) -> (Vec<ClaimId>, Job, BTreeMap<ChildName, CandidateId>) {
+        let children = wf5_producers().map(|name| wf5_child_id(&parent.claim.id, name));
+        assert!(wf5_child_rows(connection).is_empty());
+        assert!(wf5_hold_rows(connection).is_empty());
+
+        // Core 依父 allowance 建立 producer 子 claim，並原子寫 spawn、decision 與 hold。
+        super::tick(connection, config, fixture, tips);
+        assert_eq!(
+            wf5_child_rows(connection),
             WF5_PRODUCERS.map(|name| (
                 wf5_child_id(&parent.claim.id, name).to_string(),
                 name.to_owned()
             )),
             "Core 必須自動建立兩個子 claim：{:?}",
-            wf5_questions(&connection, &parent.claim.id)
+            wf5_questions(connection, &parent.claim.id)
         );
         assert_eq!(
-            wf5_spawn_decisions(&connection),
+            wf5_spawn_decisions(connection),
             WF5_PRODUCERS.map(|name| (
                 wf5_child_id(&parent.claim.id, name).to_string(),
                 "core".into()
             ))
         );
         assert_eq!(
-            facts::load_child_spawns(&connection, &parent.claim.id)
+            facts::load_child_spawns(connection, &parent.claim.id)
                 .unwrap()
                 .len(),
             2
         );
         assert_eq!(
-            wf5_hold_rows(&connection),
+            wf5_hold_rows(connection),
             WF5_PRODUCERS.map(|name| (
                 wf5_child_id(&parent.claim.id, name).to_string(),
                 "hold".into(),
                 30
             ))
         );
-        let after_spawn = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
-        // 父 budget 的 remaining 計入兩筆 hold（另扣父自己已派 job 的 reserve）。
+        let after_spawn = facts::load_claim_facts(connection, &parent.claim.id).unwrap();
         let job_reserved: u64 = after_spawn
             .ledger
             .iter()
@@ -2145,16 +2209,12 @@ mod wf5_r12_migration {
             balance(&after_spawn.budgets[0], &after_spawn.ledger).remaining,
             Units(100 - 60 - job_reserved)
         );
-        assert!(
-            !wf5_questions(&connection, &parent.claim.id)
-                .iter()
-                .any(|question| matches!(question, Question::ApproveChildClaim(_))),
-            "allowance 涵蓋的子名稱不得再問主 agent"
-        );
+        assert!(!wf5_questions(connection, &parent.claim.id)
+            .iter()
+            .any(|question| matches!(question, Question::ApproveChildClaim(_))));
         for child in &children {
-            assert_eq!(wf5_lane_of(&connection, child).as_ref(), Some(&lane));
-            // 子授權不寬於父且不含 ship 類 git 操作（§11.2 第 3 點）：本測試不得以放寬子授權取得 done。
-            let authorization = facts::load_claim_facts(&connection, child)
+            assert_eq!(wf5_lane_of(connection, child).as_deref(), Some(lane));
+            let authorization = facts::load_claim_facts(connection, child)
                 .unwrap()
                 .authorization;
             assert!(authorization_within(
@@ -2167,80 +2227,182 @@ mod wf5_r12_migration {
                 GitOperationKind::CreatePullRequest,
                 GitOperationKind::CloseIssue,
             ] {
-                assert!(
-                    !authorization.allowed_git_operations.contains(&kind),
-                    "{child} 的授權含 {kind:?}"
-                );
+                assert!(!authorization.allowed_git_operations.contains(&kind));
             }
         }
 
-        // (2) 兩個子 claim 經 fake harness：planner → builder（Git candidate）→ unit gate。
-        super::tick(&connection, &config, &mut fixture, &mut tips);
+        // Fake planner → builder → unit gate。子 plan 明列 CreateCandidateRef，且父授權容許該操作。
+        super::tick(connection, config, fixture, tips);
         for child in &children {
-            let job = wf5_ready(&connection, child, "planning");
-            let facts = facts::load_claim_facts(&connection, child).unwrap();
-            let plan = wf5_child_plan(&facts, &parent);
-            wf5_harvest(
-                &connection,
-                &job,
-                serde_json::to_value(&plan).unwrap(),
-                None,
-                None,
+            let job = wf5_ready(connection, child, "planning");
+            let child_facts = facts::load_claim_facts(connection, child).unwrap();
+            let plan = wf5_child_plan(&child_facts, parent);
+            assert_eq!(
+                plan.required_closing_operations,
+                [GitOperationKind::CreateCandidateRef].into_iter().collect()
             );
+            wf5_harvest(connection, &job, serde_json::to_value(plan).unwrap(), None);
         }
-        super::tick(&connection, &config, &mut fixture, &mut tips);
+        super::tick(connection, config, fixture, tips);
         for (child, name) in children.iter().zip(wf5_producers()) {
-            let job = wf5_ready(&connection, child, "build");
-            let candidate = wf5_git_candidate(&connection, &fixture, &job, &format!("{name}.md"));
+            let job = wf5_ready(connection, child, "build");
+            let candidate = wf5_git_candidate(connection, fixture, &job, &format!("{name}.md"));
             wf5_harvest(
-                &connection,
+                connection,
                 &job,
                 serde_json::json!({"status": "ok"}),
                 Some(candidate),
-                None,
             );
         }
-        super::tick(&connection, &config, &mut fixture, &mut tips);
+        super::tick(connection, config, fixture, tips);
         for child in &children {
-            let job = wf5_ready(&connection, child, "unit-gate");
-            let evidence = wf5_gate_evidence(&connection, &job, "unit");
-            wf5_harvest(
-                &connection,
-                &job,
-                serde_json::json!({"status": "ok"}),
-                None,
-                Some(evidence),
-            );
+            let job = wf5_ready(connection, child, "unit-gate");
+            wf5_harvest(connection, &job, serde_json::json!({"status": "ok"}), None);
         }
-        // 子 claim 未結案：hold 不得結算。
-        super::tick(&connection, &config, &mut fixture, &mut tips);
-        assert!(wf5_hold_rows(&connection)
+        for _ in 0..4 {
+            super::tick(connection, config, fixture, tips);
+        }
+        for child in &children {
+            wf5_assert_child_waiting(connection, &parent.claim.id, child);
+        }
+        assert!(wf5_hold_rows(connection)
             .iter()
             .all(|(_, kind, _)| kind == "hold"));
 
-        // (3) §11.2 第 8 點：非 SatisfyUntilDone 子 claim 的結案不得需要 Merge（子授權不含 ship 類操作）。
-        for _ in 0..3 {
-            super::tick(&connection, &config, &mut fixture, &mut tips);
-        }
-        let pending: Vec<_> = children
+        let parent_facts = facts::load_claim_facts(connection, &parent.claim.id).unwrap();
+        let ready_integrators = parent_facts
+            .jobs
             .iter()
-            .filter_map(|child| {
-                let facts = facts::load_claim_facts(&connection, child).unwrap();
-                (!matches!(facts.claim.closure, Some(Closure::Done(_)))).then(|| {
-                    (
-                        child.clone(),
-                        facts::load_derived_view(&connection, child)
-                            .unwrap()
-                            .map(|view| view.rendered.actions),
-                        wf5_questions(&connection, child),
-                    )
-                })
+            .filter(|job| {
+                job.current && job.stage.as_ref() == "build" && matches!(job.state, JobState::Ready)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ready_integrators.len(),
+            1,
+            "只能派一個 integrator Ready job"
+        );
+        let integrator = ready_integrators[0].clone();
+        assert!(integrator.input.candidate_input.is_none());
+        let inputs: BTreeMap<_, _> = wf5_producers()
+            .into_iter()
+            .map(|name| {
+                (
+                    ChildName::from(name),
+                    parent_facts.child_outputs[&wf5_child_id(&parent.claim.id, name)].clone(),
+                )
             })
             .collect();
-        assert!(
-            pending.is_empty(),
-            "§11.2 第 8 點：子 claim 未以 done 結案，結案路徑仍需 FormShipCandidate／Merge，\
-         而子授權不含（不得放寬，記 §14.6 交編排者裁決）：{pending:?}"
+        assert_eq!(integrator.input.child_inputs, inputs);
+        (children.to_vec(), integrator, inputs)
+    }
+
+    fn wf5_collect_integrator(
+        fixture: &mut RepoFixture,
+        connection: &Connection,
+        integrator: &Job,
+        expected_inputs: &BTreeMap<ChildName, CandidateId>,
+    ) {
+        let candidate = wf5_integrator_candidate(connection, fixture, integrator);
+        let candidate_id = candidate.id.clone();
+        assert!(matches!(
+            candidate.lineage.origin,
+            CandidateOrigin::JobOutput(ref job) if job == &integrator.r#ref
+        ));
+        wf5_harvest(
+            connection,
+            integrator,
+            serde_json::json!({"status": "ok"}),
+            Some(candidate),
         );
+
+        let integrated_commit = fixture
+            .cli
+            .resolve_ref(&format!("refs/heads/thala/{}", integrator.r#ref.job))
+            .unwrap()
+            .unwrap();
+        let tracked = String::from_utf8(
+            fixture
+                .cli
+                .run_with_timeout(
+                    ["ls-tree", "-r", "--name-only", integrated_commit.as_ref()],
+                    Duration::from_secs(10),
+                )
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        for name in wf5_producers() {
+            assert!(tracked.lines().any(|path| path == format!("{name}.md")));
+        }
+
+        let edges: Vec<(String, String)> = connection
+            .prepare(
+                "SELECT parent_candidate_id, kind FROM candidate_edges
+                 WHERE child_candidate_id = ?1 ORDER BY parent_candidate_id, kind",
+            )
+            .unwrap()
+            .query_map([candidate_id.as_ref()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut expected_edges: Vec<_> = expected_inputs
+            .values()
+            .map(|candidate| (candidate.to_string(), "child_output".into()))
+            .collect();
+        expected_edges.sort();
+        assert_eq!(
+            edges, expected_edges,
+            "每個子輸入恰有 child_output edge，且無 chain_input"
+        );
+    }
+
+    #[test]
+    fn s9_multi_producer_integrate_daemon_e2e_core_spawns_children() {
+        let mut fixture = RepoFixture::init(false);
+        let connection = open_in_memory().unwrap();
+        let (parent, lane) = wf5_seed(&fixture, &connection);
+        let config = m4_fixture_config(&fixture, &parent);
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        let mut tips = TargetTipWatch::default();
+        let (children, integrator, expected_inputs) = wf5_prepare_integrator(
+            &mut fixture,
+            &connection,
+            &config,
+            &mut tips,
+            &parent,
+            &lane,
+        );
+        for child in &children {
+            wf5_assert_child_waiting(&connection, &parent.claim.id, child);
+        }
+        wf5_collect_integrator(&mut fixture, &connection, &integrator, &expected_inputs);
+    }
+
+    #[test]
+    fn s9_multi_producer_integrate_daemon_children_wait_for_parent_and_integrator_has_all_inputs() {
+        let mut fixture = RepoFixture::init(false);
+        let connection = open_in_memory().unwrap();
+        let (parent, _) = wf5_seed(&fixture, &connection);
+        let lane = wf5_lane_of(&connection, &parent.claim.id).unwrap();
+        let config = m4_fixture_config(&fixture, &parent);
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        let mut tips = TargetTipWatch::default();
+        let (children, integrator, expected_inputs) = wf5_prepare_integrator(
+            &mut fixture,
+            &connection,
+            &config,
+            &mut tips,
+            &parent,
+            &lane,
+        );
+        for child in &children {
+            wf5_assert_child_waiting(&connection, &parent.claim.id, child);
+        }
+        wf5_collect_integrator(&mut fixture, &connection, &integrator, &expected_inputs);
     }
 }

@@ -331,6 +331,69 @@ thala_ctl_m5_pair_run "$@""#,
             .collect()
     }
 
+    /// F-BM6（純判定；接線待 WP4-04）：不足兩臂就拒絕，不能啟動任何容器。
+    #[test]
+    fn m5_bm6_pair_run_refuses_when_envelope_cannot_cover_two_arms() {
+        let root = tempfile::tempdir().unwrap();
+        let docker_log = root.path().join("docker.log");
+        for (remaining, thala, control, expected) in [
+            ("19", "10", "10", 3),
+            ("20", "10", "10", 0),
+            ("21", "10", "10", 0),
+            ("0", "1", "1", 3),
+            ("18446744073709551615", "18446744073709551615", "1", 3),
+            ("invalid", "1", "1", 3),
+            ("1", "-1", "1", 3),
+        ] {
+            let output = Command::new("bash")
+                .args([
+                    "-c",
+                    r#"set -euo pipefail
+source "$1/m5-pair-run.sh"
+docker() { printf 'called\n' >> "$DOCKER_LOG"; }
+thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
+"#,
+                    "bm6",
+                ])
+                .arg(scripts_dir())
+                .args([remaining, thala, control])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path())
+                .env("DOCKER_LOG", &docker_log)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "{remaining}/{thala}/{control}: {output:?}"
+            );
+            if expected == 3 {
+                assert!(String::from_utf8_lossy(&output.stdout).contains("REFUSED"));
+            }
+        }
+        assert!(!docker_log.exists(), "純判定不得呼叫 docker");
+    }
+
+    #[test]
+    fn m5_pair_run_dispatch_stays_unimplemented_until_wp4_04() {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new("bash")
+            .args([
+                "-c",
+                "source \"$1/m5.sh\"; thala_ctl_m5 pair-run",
+                "dispatch",
+            ])
+            .arg(scripts_dir())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("尚未實作"));
+    }
+
     fn first_line(run: &Run) -> &str {
         run.stdout.lines().next().unwrap_or_default()
     }

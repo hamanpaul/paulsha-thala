@@ -1,7 +1,23 @@
 # M5 pair-run 對照臂主體（規格 §7.4 第 1～4 點；r7 m5-owner-42：對照臂做配對表中的相鄰 issue）。
 # 對照臂不經 Thala、不入 SQLite、不吃 UID 租約：一次性容器以 RC image id 起，只掛 scratch；容器內從凍結
 # base_commit clone、跑 subagent、跑 base 釘住的同一整合 gate、在 scratch clone 本機 merge。scratch clone
-# 不留 remote，對受管 repo 與 GitHub 零寫入。m5.sh 的分派與兩臂包絡檢查由 WP6-20 接上。
+# 不留 remote，對受管 repo 與 GitHub 零寫入。自動化與 m5.sh 分派待 WP4-04；不得直接接上。
+
+# F-BM6：純判定（同一包絡單位的剩餘、Thala 臂估計、對照臂估計）。接線待 WP4-04。
+# Python 整數避免 shell 有號加法溢位；不讀狀態、不呼叫 docker、不啟動任一臂。
+thala_ctl_m5_pair_run_check_envelope() {
+  python3 -I - "$@" <<'PY'
+import re, sys
+args = sys.argv[1:]
+if len(args) != 3 or any(not re.fullmatch(r"[0-9]{1,20}", value) for value in args):
+    print("REFUSED：包絡剩餘與兩臂估計必須為非負整數")
+    sys.exit(3)
+remaining, thala, control = map(int, args)
+if max(remaining, thala, control) > 2**64 - 1 or remaining < thala + control:
+    print("REFUSED：包絡剩餘不足兩臂估計")
+    sys.exit(3)
+PY
+}
 
 # 凍結路由的 builder（同 cli_m5::trial_preflight::route_roster）；pi 只有 Vertex 的 gemini-4-argon。
 thala_ctl_m5_pair_run_route_ok() {

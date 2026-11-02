@@ -272,6 +272,7 @@ fn install_freeze(connection: &Connection, claim: &ClaimFacts, rc_fixture: &str)
         tier_set_digest: Digest([3; 32]),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
+            claude_kilo_tokens_per_basis_point: Default::default(),
             per_harness: Vec::new(),
             per_claim_job_max: 24,
             warn_basis_points: 8_000,

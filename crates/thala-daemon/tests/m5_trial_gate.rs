@@ -3948,6 +3948,7 @@ fn trial_job_with_usage_source(
     let stage_digest = Digest::of("stage");
     let skill_digest = Digest::of("skills");
     let input = thala_domain::job::InputManifest {
+        child_inputs: Default::default(),
         skill_list_digest: skill_digest,
         required_skill_digests: BTreeSet::new(),
         seed_inputs: BTreeMap::new(),

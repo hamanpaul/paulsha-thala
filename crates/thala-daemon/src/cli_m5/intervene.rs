@@ -1042,26 +1042,7 @@ fn parse_actions(raw: &[String]) -> Result<BTreeSet<InterventionActionKind>, Cli
 
 /// 校驗並解析 `--claim`（沿用 cli.rs 的格式守則）。
 fn validate_claim(raw: &str) -> Result<ClaimId, CliError> {
-    let safe_component = |value: &str| {
-        !value.is_empty()
-            && !value.starts_with('.')
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    };
-    let valid_root = !raw.contains('+') && safe_component(raw);
-    let valid_child = raw.split_once('+').is_some_and(|(parent, name)| {
-        !name.contains('+')
-            && safe_component(parent)
-            && !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    });
-    if raw.len() > 128 || (!valid_root && !valid_child) {
-        return Err(CliError::Input("claim id 格式不安全"));
-    }
+    crate::cli::validate_claim_id(raw)?;
     Ok(ClaimId::from(raw))
 }
 

@@ -1887,7 +1887,13 @@ mod wf5_r12_migration {
             }),
             quota: None,
         };
-        let outcome = write::harvest_job_result_with_usage(connection, &record, None, 13).unwrap();
+        let outcome = write::harvest_job_result_with_usage(connection, &record, None, 13)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "harvest {}@{} stage={} candidate={:?}: {error}",
+                    job.r#ref.job, job.r#ref.attempt, job.stage, record.candidate
+                )
+            });
         assert!(
             matches!(outcome, write::HarvestOutcome::Collected(_)),
             "{outcome:?}"
@@ -2371,6 +2377,151 @@ mod wf5_r12_migration {
         );
     }
 
+    fn wf5_facts_seq(connection: &Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn wf5_closure_columns(connection: &Connection, claim: &ClaimId) -> (String, i64, i64) {
+        connection
+            .query_row(
+                "SELECT closure_kind, closure_seq, closure_unix FROM claims WHERE claim_id = ?1",
+                [claim.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn wf5_hold_snapshot(
+        connection: &Connection,
+    ) -> Vec<(String, String, u64, Option<String>, u64)> {
+        connection
+            .prepare(
+                "SELECT child_claim_id, kind, amount, settlement_key, seq
+                 FROM budget_holds ORDER BY child_claim_id, seq",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn wf5_drive_parent_to_done(
+        fixture: &mut RepoFixture,
+        connection: &Connection,
+        config: &DaemonConfig,
+        tips: &mut TargetTipWatch,
+        parent: &ClaimFacts,
+    ) -> (i64, i64) {
+        let mut closure_window = None;
+        let mut log = Vec::new();
+        for round in 1..=TICK_LIMIT {
+            let before = wf5_facts_seq(connection);
+            super::tick(connection, config, fixture, tips);
+            let after = wf5_facts_seq(connection);
+            let facts = facts::load_claim_facts(connection, &parent.claim.id).unwrap();
+            let derived = facts::load_derived_view(connection, &parent.claim.id)
+                .unwrap()
+                .map(|view| (view.rendered.actions, view.questions));
+            let job_summary = facts
+                .jobs
+                .iter()
+                .filter(|job| job.current)
+                .map(|job| {
+                    (
+                        job.stage.clone(),
+                        job.r#ref.attempt,
+                        job.state.clone(),
+                        job.input.candidate_input.clone(),
+                        job.input.child_inputs.len(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if round <= 3 {
+                let current_source = match thala_domain::next_step::derive_next_step(
+                    &facts,
+                    &thala_testkit::builders::facts_git_for_test(&facts),
+                    &thala_domain::ports::DeterministicFallback,
+                ) {
+                    Derivation::Continue(step) => step.trace.reconciled.current_source,
+                    Derivation::Close(_) => None,
+                };
+                log.push((
+                    round,
+                    facts.claim.closure.clone(),
+                    facts.merge_queue.position,
+                    derived,
+                    current_source,
+                    job_summary,
+                    facts
+                        .candidates
+                        .iter()
+                        .map(|candidate| (candidate.id.clone(), candidate.accepted.is_some()))
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            if matches!(facts.claim.closure, Some(Closure::Done(_))) {
+                closure_window = Some((before, after));
+                break;
+            }
+
+            let ready_jobs = facts
+                .jobs
+                .iter()
+                .filter(|job| job.current && matches!(job.state, JobState::Ready))
+                .cloned()
+                .collect::<Vec<_>>();
+            for job in ready_jobs {
+                // F-WF5 has already harvested the sole integrator output above. While it is
+                // waiting for production review/gate evidence, another Ready builder could
+                // replace the source before those jobs are collected and make their evidence
+                // stale. Leave that job for Core to supersede once the current candidate passes.
+                if job.persona == Persona::Builder {
+                    continue;
+                }
+                wf5_harvest(
+                    connection,
+                    &job,
+                    serde_json::json!({"status": "ok", "findings": []}),
+                    None,
+                );
+            }
+
+            // This sample has no selector decision. Only answer the parent's final approval.
+            for question in wf5_questions(connection, &parent.claim.id) {
+                if matches!(question, Question::FinalApproval(_)) {
+                    write::request_answer(
+                        connection,
+                        &AnswerRequest {
+                            claim: parent.claim.id.clone(),
+                            question,
+                            answer: AnswerRecord::Approve,
+                            origin: DecisionOrigin::MainAgentCli,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        closure_window.unwrap_or_else(|| {
+            panic!("父 claim 在 {TICK_LIMIT} 次有界 production tick 內未經正式路徑 Done：{log:#?}")
+        })
+    }
+
     /// 建立僅宣告 p1 輸入的歷史 JobOutput candidate；不修改 Core 已派出的 integrator job。
     fn wf5_insert_partial_integrator_candidate(
         fixture: &mut RepoFixture,
@@ -2600,6 +2751,168 @@ mod wf5_r12_migration {
             wf5_assert_child_waiting(&connection, &parent.claim.id, child);
         }
         wf5_collect_integrator(&mut fixture, &connection, &integrator, &expected_inputs);
+
+        // The production integrator candidate exists, but children remain open until parent
+        // integration is accepted and the parent's real merge completes.
+        assert!(facts::load_claim_facts(&connection, &parent.claim.id)
+            .unwrap()
+            .claim
+            .closure
+            .is_none());
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        for child in &children {
+            wf5_assert_child_waiting(&connection, &parent.claim.id, child);
+        }
+        assert!(
+            wf5_hold_rows(&connection)
+                .iter()
+                .all(|(_, kind, _)| kind == "hold"),
+            "父未 merge 前不得結算任何子 hold"
+        );
+
+        let spawn_decisions = wf5_spawn_decisions(&connection);
+        let child_rows = wf5_child_rows(&connection);
+        let (closure_before, closure_after) =
+            wf5_drive_parent_to_done(&mut fixture, &connection, &config, &mut tips, &parent);
+        let parent_facts = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
+        let Some(Closure::Done(parent_done)) = &parent_facts.claim.closure else {
+            panic!(
+                "父 claim 必須由正式 merge 路徑 Done：{:?}",
+                parent_facts.claim.closure
+            );
+        };
+        let merge = parent_facts
+            .git_operations
+            .iter()
+            .find(|operation| operation.id == parent_done.merge_operation)
+            .expect("父 DoneRecord.merge_operation");
+        assert_eq!(merge.kind, GitOperationKind::Merge);
+        assert!(matches!(
+            merge.result,
+            Some(GitOperationResult::Succeeded { .. })
+        ));
+        let tip = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+        assert_eq!(
+            tip, parent_done.merge_commit,
+            "target tip 必須等於父 DoneRecord.merge_commit"
+        );
+
+        let (parent_kind, parent_seq, parent_unix) =
+            wf5_closure_columns(&connection, &parent.claim.id);
+        assert_eq!(parent_kind, "done");
+        let parent_seq = parent_seq as u64;
+        assert!(closure_before < parent_seq as i64 && parent_seq as i64 <= closure_after);
+        for (name, child) in WF5_PRODUCERS.into_iter().zip(&children) {
+            let child_facts = facts::load_claim_facts(&connection, child).unwrap();
+            let Some(Closure::Done(child_done)) = &child_facts.claim.closure else {
+                panic!(
+                    "父 merge tick 後 {child} 必須 Done：{:?}",
+                    child_facts.claim.closure
+                );
+            };
+            assert_eq!(child_done.ship_candidate, parent_done.ship_candidate);
+            assert_eq!(child_done.merge_operation, parent_done.merge_operation);
+            assert_eq!(child_done.merge_commit, parent_done.merge_commit);
+            let output = &expected_inputs[&ChildName::from(name)];
+            let child_ref = child_facts
+                .git_operations
+                .iter()
+                .find(|operation| {
+                    operation.kind == GitOperationKind::CreateCandidateRef
+                        && operation.candidate.as_ref() == Some(output)
+                        && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+                })
+                .expect("子就緒 candidate 上成功的 CreateCandidateRef");
+            assert_eq!(
+                child_done.closing_operations.as_slice(),
+                std::slice::from_ref(&child_ref.id)
+            );
+            assert_ne!(
+                child_done.closing_operations,
+                parent_done.closing_operations
+            );
+
+            let (kind, seq, unix) = wf5_closure_columns(&connection, child);
+            assert_eq!(kind, "done");
+            assert!(closure_before < seq && seq <= closure_after,
+                "父子 closure_seq 須落在同一結案 tick 的序號範圍，無須相等：{closure_before} < {seq} ≤ {closure_after}");
+            assert_eq!(unix, parent_unix, "同一交易的父子 closure_unix");
+        }
+        assert_eq!(
+            wf5_child_rows(&connection),
+            child_rows,
+            "正式結案不得重生子 claim"
+        );
+        assert_eq!(wf5_spawn_decisions(&connection), spawn_decisions);
+        assert!(
+            wf5_hold_rows(&connection)
+                .iter()
+                .all(|(_, kind, _)| kind == "hold"),
+            "父結案 tick 內的預檢查點不能提前結算尚未結案的子 claim"
+        );
+
+        // The next production tick runs the same Core hold checkpoint. It may settle only after
+        // the children and every child reservation are terminal/released.
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        let settled_holds = wf5_hold_snapshot(&connection);
+        assert_eq!(
+            settled_holds.len(),
+            6,
+            "每個 child 各一筆 hold／hold_settle／hold_release"
+        );
+        for child in &children {
+            let spent: u64 = facts::load_ledger(&connection, child)
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.kind == LedgerKind::Settle)
+                .map(|entry| entry.amount.0)
+                .sum();
+            let rows = settled_holds
+                .iter()
+                .filter(|(id, _, _, _, _)| id == child.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 3, "{child}: hold 轉移列數");
+            assert_eq!(rows[0].1, "hold");
+            assert!(spent <= 30, "{child}: 子 budget 花費不得超過 hold");
+            let hold_settle = rows.iter().find(|row| row.1 == "hold_settle").unwrap();
+            let hold_release = rows.iter().find(|row| row.1 == "hold_release").unwrap();
+            assert_eq!(
+                hold_settle.2, spent,
+                "{child}: hold_settle 應等於子樹 settle 合計"
+            );
+            assert_eq!(
+                hold_release.2,
+                30 - spent,
+                "{child}: hold_release 應退回剩餘額度"
+            );
+            assert_eq!(
+                hold_settle.3.as_deref(),
+                Some(thala_domain::budget::hold_settlement_key(child).as_str())
+            );
+            assert_eq!(hold_release.3, None);
+        }
+
+        // Repeating both checkpoint and tick is idempotent: no duplicate spawn, closure, or hold rows.
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        assert_eq!(wf5_hold_snapshot(&connection), settled_holds);
+        assert_eq!(wf5_child_rows(&connection), child_rows);
+        assert_eq!(wf5_spawn_decisions(&connection), spawn_decisions);
+        assert!(matches!(
+            facts::load_claim_facts(&connection, &parent.claim.id)
+                .unwrap()
+                .claim
+                .closure,
+            Some(Closure::Done(_))
+        ));
+        for child in &children {
+            assert!(matches!(
+                facts::load_claim_facts(&connection, child)
+                    .unwrap()
+                    .claim
+                    .closure,
+                Some(Closure::Done(_))
+            ));
+        }
     }
 
     #[test]

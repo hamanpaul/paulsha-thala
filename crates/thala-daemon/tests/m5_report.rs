@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::child_claim::{child_spawn_evaluation, ChildClaimAllowanceRecord};
-use thala_domain::closure::Closure;
+use thala_domain::closure::{Closure, DoneRecord};
 use thala_domain::digest::Digest;
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshVerdict, ForgeResponseKind};
 use thala_domain::ids::{
@@ -947,6 +947,153 @@ fn workflow() -> Workflow {
         "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
     ))
     .unwrap()
+}
+
+/// F-RPT5: Unmeasurable work items remain in the zero-intervention-rate denominator.
+#[test]
+fn x2_zero_intervention_pct_denominator_is_all_items() {
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    for (id, issue) in [("measured", "12"), ("unmeasurable", "13")] {
+        fixture.submit(&fixture.submission(id, issue, &workflow), &workflow);
+        let submitted: i64 = fixture
+            .store
+            .query_row(
+                "SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        write::close_claim(
+            &fixture.store,
+            &ClaimId::from(id),
+            &Closure::Done(DoneRecord {
+                ship_candidate: thala_domain::ids::ShipCandidateId::from("ship"),
+                merge_operation: thala_domain::ids::OperationId::from("merge"),
+                merge_commit: thala_domain::ids::CommitId::from("commit"),
+                closing_operations: Vec::new(),
+            }),
+            submitted + 10,
+            0,
+        )
+        .unwrap();
+    }
+
+    // Model a cohort row whose closure timestamp is missing while retaining its M5 claim clock.
+    let direct = rusqlite::Connection::open(fixture.root.path().join("state.sqlite")).unwrap();
+    assert_eq!(
+        direct
+            .execute(
+                "UPDATE claims SET closure_unix = NULL WHERE claim_id = 'unmeasurable'",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+
+    let report = fixture.report();
+    assert_eq!(report.denominator, 2);
+    assert_eq!(
+        report.items[1].outcome,
+        thala_domain::measurement::CohortOutcomeKind::Unmeasurable
+    );
+    assert_eq!(report.zero_intervention_milli, 500);
+}
+
+/// F-RPT11: only Merged items with zero counted interventions enter the numerator.
+#[test]
+fn x2_zero_intervention_numerator_merged_only() {
+    use thala_domain::measurement::CohortOutcomeKind;
+
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    for issue in 17..=19 {
+        issue_event(
+            &fixture,
+            &issue.to_string(),
+            thala_domain::measurement::CohortIssueEventKind::RcDefectAdded,
+        );
+    }
+
+    for issue in 12..=19 {
+        let id = format!("rpt11-{issue}");
+        fixture.submit(
+            &fixture.submission(&id, &issue.to_string(), &workflow),
+            &workflow,
+        );
+        let submitted: i64 = fixture
+            .store
+            .query_row(
+                "SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let closure = if issue == 15 {
+            Closure::Reject {
+                reason: NonEmptyString::new("rejected").unwrap(),
+                decided_by: DecisionId::from(format!("reject-{issue}")),
+            }
+        } else if issue == 16 {
+            Closure::Reject {
+                reason: NonEmptyString::new("timed out").unwrap(),
+                decided_by: DecisionId::from(format!("timeout-{issue}")),
+            }
+        } else {
+            Closure::Done(DoneRecord {
+                ship_candidate: thala_domain::ids::ShipCandidateId::from(format!("ship-{issue}")),
+                merge_operation: thala_domain::ids::OperationId::from(format!("merge-{issue}")),
+                merge_commit: thala_domain::ids::CommitId::from(format!("commit-{issue}")),
+                closing_operations: Vec::new(),
+            })
+        };
+        if issue >= 17 {
+            fixture.intervene(&id);
+        }
+        let closed = if issue == 16 {
+            submitted + fixture.freeze.wall_limit_secs as i64 + 1
+        } else {
+            now() as i64 + 10
+        };
+        write::close_claim(
+            &fixture.store,
+            &ClaimId::from(id.as_str()),
+            &closure,
+            closed,
+            0,
+        )
+        .unwrap();
+    }
+
+    let report = fixture.report();
+    assert_eq!(report.denominator, 8);
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(
+                |item| item.outcome == CohortOutcomeKind::Merged && item.counted_interventions == 0
+            )
+            .count(),
+        3
+    );
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(|item| item.outcome == CohortOutcomeKind::Rejected)
+            .count(),
+        1
+    );
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(|item| item.outcome == CohortOutcomeKind::Timeout)
+            .count(),
+        1
+    );
+    assert_eq!(report.zero_intervention_milli, 375);
 }
 
 /// F-LNE7 report half: losing issue normalization would double the denominator.

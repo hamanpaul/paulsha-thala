@@ -361,7 +361,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::release::startup(&config, &connection)?;
     thala_daemon::cred::sync_config(&config)?;
     thala_daemon::discovery::clear_stale_temporary_homes(Path::new(&config.paths.job_tmp_root))?;
-    thala_daemon::uid_lease::reconcile(&connection, &config)?;
+    startup_doctor_entries.extend(thala_daemon::uid_lease::reconcile(&connection, &config)?);
     thala_daemon::gates::load(&connection)?;
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
@@ -541,9 +541,10 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
-        if let Some(connection) = owned_connection.as_ref() {
-            thala_daemon::schedule::tick_runtime(connection, &config);
-        }
+        let mut runtime_doctor_entries = owned_connection
+            .as_ref()
+            .map(|connection| thala_daemon::schedule::tick_runtime(connection, &config))
+            .unwrap_or_default();
         if !thala_daemon::storage_fault::writes_allowed(&config) {
             thread::sleep(deadlines.loop_interval);
             continue;
@@ -563,7 +564,7 @@ fn run_daemon() -> io::Result<()> {
             if !thala_daemon::gates::git_effects_open(connection)? {
                 return Ok(());
             }
-            let mut doctor_entries = Vec::new();
+            let mut doctor_entries = std::mem::take(&mut runtime_doctor_entries);
             if let Some((records, doctor)) = periodic_discovery.poll()? {
                 discovery_records = records;
                 discovery_doctor = doctor;

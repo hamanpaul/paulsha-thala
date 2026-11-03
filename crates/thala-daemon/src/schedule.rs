@@ -154,13 +154,16 @@ struct TickContext<'a> {
 
 /// Keep the other work packages' runtime hooks on the daemon loop, including the forge drain
 /// before release request processing. WP5's I/O runs separately in its periodic worker.
-pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
+pub fn tick_runtime(
+    connection: &Connection,
+    config: &DaemonConfig,
+) -> Vec<thala_domain::projection::DoctorEntry> {
     if let Err(error) = crate::storage_fault::probe_tick(connection, config) {
         eprintln!("periodic storage probe failed: {error}");
         let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
     if !crate::storage_fault::writes_allowed(config) {
-        return;
+        return Vec::new();
     }
     if let Err(error) = crate::github::tick_background(config) {
         eprintln!("periodic GitHub refresh failed: {error}");
@@ -178,9 +181,13 @@ pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
         eprintln!("periodic container probe failed: {error}");
         let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
-    if let Err(error) = crate::uid_lease::tick(connection, config) {
-        eprintln!("periodic UID lease reconciliation failed: {error}");
-        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
+    match crate::uid_lease::tick(connection, config) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("periodic UID lease reconciliation failed: {error}");
+            let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
+            Vec::new()
+        }
     }
 }
 

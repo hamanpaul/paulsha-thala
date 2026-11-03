@@ -3551,6 +3551,14 @@ mod signoff_fixture_tests {
         fn signoff_report(&self, signoffs: Option<&serde_json::Value>) -> CohortReportView {
             serde_json::from_str(&self.signoff_output("json", signoffs)).unwrap()
         }
+
+        fn set_owner_git_identities(&self, identities: &[&str]) {
+            let path = self.root.path().join("config.json");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config["owner_git_identities"] = serde_json::json!(identities);
+            fs::write(path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        }
     }
 
     fn facts_seq(fixture: &Fixture) -> u64 {
@@ -3669,6 +3677,81 @@ mod signoff_fixture_tests {
         );
         assert_eq!(summary.pairs_used, 1);
         assert_eq!(summary.completion, X7DirectionKind::Worse);
+    }
+
+    /// WP6 review1 #2: a configured owner author validates a batched signoff for lock (o);
+    /// an empty identity list leaves the same row unverified and blocks finalization.
+    #[test]
+    fn m5_report_owner_identity_controls_withdrawal_signoff_lock() {
+        let fixture = Fixture::for_finalize();
+        let workflow = workflow();
+        fixture.submit(
+            &fixture.submission("withdrawn-owner", "12", &workflow),
+            &workflow,
+        );
+        write::cancel_claim(
+            &fixture.store,
+            &ClaimId::from("withdrawn-owner"),
+            "operator withdrew",
+            i64::try_from(now()).unwrap(),
+            60,
+        )
+        .unwrap();
+
+        let evidence = serde_json::json!([
+            signoff("so-withdrawal", "withdrawal", "owner/repo#12"),
+            signoff("so-branch", "branch_protection", "m5-trial"),
+            signoff("so-credential", "credential_scope", "vertex"),
+        ]);
+        fs::write(fixture.root.path().join("empty-gitconfig"), b"").unwrap();
+        git(fixture.root.path(), fixture.root.path(), OWNER, &["init"]);
+        fs::write(
+            fixture.root.path().join("signoffs.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+        git(
+            fixture.root.path(),
+            fixture.root.path(),
+            OWNER,
+            &["add", "signoffs.json"],
+        );
+        git(
+            fixture.root.path(),
+            fixture.root.path(),
+            OWNER,
+            &["commit", "-m", "owner signoff batch"],
+        );
+
+        fixture.set_owner_git_identities(&[OWNER]);
+        let report = fixture.signoff_report(Some(&evidence));
+        assert!(!report
+            .signoff_gaps
+            .iter()
+            .any(|gap| gap.starts_with("author_unverified:")));
+        assert!(
+            !finalize_blockers(&report, &fixture.freeze, now())
+                .iter()
+                .any(|blocker| blocker.starts_with("(o)")),
+            "signoff gaps: {:?}; blockers: {:?}",
+            report.signoff_gaps,
+            report.blockers
+        );
+
+        fixture.set_owner_git_identities(&[]);
+        let report = fixture.signoff_report(Some(&evidence));
+        assert_eq!(
+            report.signoff_gaps,
+            [
+                "author_unverified:so-branch",
+                "author_unverified:so-credential",
+                "author_unverified:so-withdrawal"
+            ]
+        );
+        assert!(finalize_blockers(&report, &fixture.freeze, now())
+            .iter()
+            .any(|blocker| blocker.starts_with("(o)")
+                && blocker.contains("author_unverified:so-withdrawal")));
     }
 
     /// m5-owner-51：缺簽只記待簽（pending_batch），--cohort 照常退出 0。CLI 帶的 signoff_id 只驗存在與

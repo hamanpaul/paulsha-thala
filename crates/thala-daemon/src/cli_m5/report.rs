@@ -104,12 +104,13 @@ pub(crate) fn run(
     if let Some(out) = out {
         finalize::refuse_protected_checkout(out, &active)?;
     }
-    // owner 身分來源（DaemonConfig.owner_git_identities，編排者已授權）尚未接上：傳 None，每列都
-    // author_unverified（fail-closed）。git 讀取在快照交易外完成。
+    // 空清單仍 fail-closed：每列 author_unverified。git 讀取在快照交易外完成。
     let (signoff_records, signoff_author_gaps) = match &args.signoffs {
         Some(path) => {
             let records = signoffs::load_signoffs(path)?;
-            signoffs::verify_authors(path, &records, None)
+            let owner_identities = (!config.owner_git_identities.is_empty())
+                .then_some(config.owner_git_identities.as_slice());
+            signoffs::verify_authors(path, &records, owner_identities)
         }
         None => (Vec::new(), Vec::new()),
     };

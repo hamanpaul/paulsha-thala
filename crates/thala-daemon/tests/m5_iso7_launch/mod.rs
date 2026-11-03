@@ -140,6 +140,18 @@ impl Iso7 {
         )
     }
 
+    /// 非 root 的 test-support fixture 只能 chown 到目前的 namespace UID；root fixture 保持真實 pool。
+    fn use_test_uid_pool(&mut self) {
+        let (uid, gid) = thala_daemon::platform::unix::current_uid_gid();
+        if uid != 0 {
+            self.config.uid_pools = BTreeMap::from([(UidPoolKind::Planner, vec![(uid, gid)])]);
+            if let Some((core_uid, _)) = self.config.core_uid {
+                // 此 namespace 僅能 chown 到已映射的 group；保留不同於 worker 的 Core UID。
+                self.config.core_uid = Some((core_uid, gid));
+            }
+        }
+    }
+
     fn install(&self, claim: &str) -> Job {
         let suffix = claim.trim_start_matches("claim-iso7-");
         let mut facts = ClaimFactsBuilder::new(claim).build();
@@ -501,11 +513,17 @@ impl Iso7 {
     /// runtime。`before` 是 launch 前置寫入的 BeforeAgent 列（`None`＝缺列）。
     fn launched_and_exited(&self, job: &Job, before: Option<(u32, u32, &[&str], u32)>) {
         let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+        let pool = self
+            .config
+            .uid_pools
+            .get(&UidPoolKind::Planner)
+            .expect("planner UID pool")
+            .clone();
         assert!(thala_store::write::begin_launch_with_uid_pool(
             &self.connection,
             &job.r#ref,
             JobIsolation::UidSeparated,
-            &POOL
+            &pool
         )
         .unwrap());
         let uid = self.lease(&job.r#ref).expect("launch takes a UID lease");
@@ -602,6 +620,90 @@ impl Iso7 {
             ])
             .output()
             .unwrap()
+    }
+
+    /// 與操作者相同的 `thala trial envelope resume` CLI；失敗前不得改動事故 span 或包絡閘門。
+    fn cli_envelope_resume(&self) -> std::process::Output {
+        let root = self.runtime.root.path();
+        let config = root.join("iso12-cli-config.json");
+        fs::write(&config, serde_json::to_vec(&self.config).unwrap()).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_thala"))
+            .env_clear()
+            .env("HOME", root)
+            .env("THALA_OP_ID", "1700000000000-0")
+            .current_dir(root)
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "trial",
+                "envelope",
+                "resume",
+                "--note",
+                "check incident span does not close envelope gate",
+            ])
+            .output()
+            .unwrap()
+    }
+
+    fn install_incident_test_freeze(&self) -> thala_domain::digest::Digest {
+        let mut freeze = window_freeze();
+        freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+        thala_store::write::install_measurement_freeze(&self.connection, &freeze, now()).unwrap();
+        freeze.freeze_digest
+    }
+
+    fn record_within_control_report(&mut self, observed_unix: u64) {
+        thala_store::write::record_control_group_report(
+            &mut self.connection,
+            0,
+            thala_domain::trial::EnvelopeCondition::Within,
+            observed_unix,
+        )
+        .unwrap();
+    }
+
+    fn active_trial_envelope_gates(&self) -> Vec<String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT reason FROM dispatch_gates
+                 WHERE origin = 'trial_envelope' AND closed_seq IS NULL
+                 ORDER BY reason",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn trial_observation_count(&self) -> i64 {
+        self.connection
+            .query_row(
+                "SELECT count(*) FROM envelope_observations WHERE harness <> 'control_group'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn within_pi_observation_count(&self) -> i64 {
+        self.connection
+            .query_row(
+                "SELECT count(*) FROM envelope_observations
+                 WHERE harness = 'pi' AND condition = 'within' AND account_exhausted = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn uid_tick_with_no_live_pids(&self) {
+        thala_daemon::uid_lease::test_set_live_pids(Some(Vec::new()));
+        let result = thala_daemon::uid_lease::tick(&self.connection, &self.config);
+        thala_daemon::uid_lease::test_set_live_pids(None);
+        result.unwrap();
     }
 
     fn window(&self) -> thala_domain::measurement::ParallelWindowView {
@@ -1348,4 +1450,173 @@ fn m5_iso10_agent_exited_verdict_records_incident_blocks_claim_and_halts_launch(
         fixture.tick(&after_resolve).unwrap();
         assert_eq!(after_resolve.spawn_count(), 1, "{label}：裁決後停派解除");
     }
+}
+
+/// ISO-12 回歸：隔離事故持有 suspension span 時，凍結包絡仍正常取樣；retry 結束事故 span 後不留下包絡閘門。
+fn assert_frozen_sampler_incident_retry_recovers(agent_exited: bool) {
+    use thala_domain::trial::SuspensionCauseKind;
+
+    let mut fixture = Iso7::new(DeploymentKind::Container, &[CLAIM_A, CLAIM_B]);
+    fixture.use_test_uid_pool();
+    let freeze_digest = fixture.install_incident_test_freeze();
+    let _guards = fixture.guards();
+    let first = fixture.job(CLAIM_A, 1);
+
+    if agent_exited {
+        fixture.launched_and_exited(&first, Some((0, 0, &[], 0)));
+        fixture.set_probe(&[(&first.r#ref, Probe::Leak)], Probe::Clean);
+        fixture.uid_tick_with_no_live_pids();
+    } else {
+        fixture.set_probe(&[(&first.r#ref, Probe::Leak)], Probe::Clean);
+        let first_tick = StopLineProcessTree::new();
+        fixture.tick(&first_tick).unwrap();
+        assert_eq!(
+            first_tick.spawn_count(),
+            0,
+            "BeforeAgent leak must prevent spawn"
+        );
+        fixture.uid_tick_with_no_live_pids();
+    }
+
+    let incidents = fixture.incidents();
+    assert_eq!(
+        incidents.len(),
+        1,
+        "exactly one real isolation incident: {incidents:?}"
+    );
+    let incident = incidents[0].0.clone();
+    assert_eq!(
+        (incidents[0].3.as_str(), incidents[0].4.as_str()),
+        if agent_exited {
+            ("agent_exited", "diverged")
+        } else {
+            ("before_agent", "leak")
+        },
+        "the injected non-clean probe is the incident source: {incidents:?}"
+    );
+    assert_eq!(fixture.unresolved(), vec![incident.clone()]);
+    let spans =
+        thala_store::facts::load_suspension_spans(&fixture.connection, &freeze_digest).unwrap();
+    assert_eq!(spans.len(), 1, "one incident suspension span: {spans:?}");
+    let (span_id, cause, started_unix, ended_unix) = spans[0].clone();
+    assert_eq!(cause, SuspensionCauseKind::IsolationIncident);
+    assert!(ended_unix.is_none());
+
+    let stopped = StopLineProcessTree::new();
+    fixture.tick(&stopped).unwrap();
+    assert_eq!(
+        stopped.spawn_count(),
+        0,
+        "unresolved incident globally blocks spawn"
+    );
+
+    let before_observations = fixture.trial_observation_count();
+    let before_within_pi = fixture.within_pi_observation_count();
+    let observed_unix = now();
+    fixture.record_within_control_report(observed_unix);
+    thala_daemon::trial_sampler::sampler_tick(&fixture.connection, &fixture.config, observed_unix);
+    assert!(
+        fixture.trial_observation_count() > before_observations,
+        "sampler records a new envelope observation"
+    );
+    assert!(
+        fixture.within_pi_observation_count() > before_within_pi,
+        "sampler keeps normal in-envelope Pi usage"
+    );
+    assert!(
+        fixture.active_trial_envelope_gates().is_empty(),
+        "incident span alone must not open trial_envelope IntakeClosed/Drain gates"
+    );
+
+    let resume = fixture.cli_envelope_resume();
+    let resume_stderr = String::from_utf8_lossy(&resume.stderr);
+    assert_eq!(
+        resume.status.code(),
+        Some(3),
+        "resume must refuse incident span: {resume_stderr}"
+    );
+    assert!(resume_stderr.contains("REFUSED"), "{resume_stderr}");
+    assert!(
+        resume_stderr.contains("isolation_incident"),
+        "{resume_stderr}"
+    );
+    assert!(
+        resume_stderr.contains("trial isolation resolve"),
+        "{resume_stderr}"
+    );
+    let after_resume =
+        thala_store::facts::load_suspension_spans(&fixture.connection, &freeze_digest).unwrap();
+    assert_eq!(
+        after_resume,
+        vec![(span_id.clone(), cause, started_unix, ended_unix)],
+        "CLI resume keeps the incident span identity and open interval"
+    );
+
+    fixture.uid_tick_with_no_live_pids();
+    assert_eq!(
+        fixture.incidents().len(),
+        1,
+        "uid tick must not duplicate the incident"
+    );
+    assert_eq!(fixture.unresolved(), vec![incident.clone()]);
+    assert_eq!(
+        thala_store::facts::load_suspension_spans(&fixture.connection, &freeze_digest).unwrap(),
+        after_resume,
+        "another uid tick keeps one open incident span"
+    );
+
+    let resolution = fixture.cli_resolve(&incident);
+    assert_eq!(
+        resolution.status.code(),
+        Some(0),
+        "retry resolves incident: {resolution:?}"
+    );
+    assert!(fixture.unresolved().is_empty());
+    fixture.uid_tick_with_no_live_pids();
+    let resolved_spans =
+        thala_store::facts::load_suspension_spans(&fixture.connection, &freeze_digest).unwrap();
+    assert_eq!(
+        resolved_spans.len(),
+        1,
+        "resolved incident span remains in history"
+    );
+    assert_eq!(resolved_spans[0].0, span_id);
+    assert_eq!(resolved_spans[0].1, SuspensionCauseKind::IsolationIncident);
+    assert_eq!(resolved_spans[0].2, started_unix);
+    assert!(
+        resolved_spans[0].3.is_some(),
+        "uid tick ends the incident span"
+    );
+
+    let observed_unix = now();
+    fixture.record_within_control_report(observed_unix);
+    thala_daemon::trial_sampler::sampler_tick(&fixture.connection, &fixture.config, observed_unix);
+    assert!(fixture.active_trial_envelope_gates().is_empty());
+
+    let retry = fixture.dispatch_next_attempt(&first);
+    fixture.set_probe(&[(&retry.r#ref, Probe::Clean)], Probe::Clean);
+    let resumed = StopLineProcessTree::new();
+    fixture.tick(&resumed).unwrap();
+    assert_eq!(
+        resumed.spawn_count(),
+        1,
+        "clean owner retry attempt actually spawns"
+    );
+    assert!(
+        fixture
+            .probes(&retry.r#ref)
+            .iter()
+            .any(|probe| probe.checkpoint == JobCheckpointKind::BeforeAgent),
+        "retry attempt retains its new clean probe evidence"
+    );
+}
+
+#[test]
+fn m5_iso12_frozen_before_agent_retry_recovers_after_sampler() {
+    assert_frozen_sampler_incident_retry_recovers(false);
+}
+
+#[test]
+fn m5_iso12_frozen_agent_exited_retry_recovers_after_sampler() {
+    assert_frozen_sampler_incident_retry_recovers(true);
 }

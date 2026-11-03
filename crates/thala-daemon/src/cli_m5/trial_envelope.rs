@@ -549,9 +549,11 @@ fn observe_frozen(
         }
     } else if thala_store::facts::load_suspension_spans(conn, &freeze.freeze_digest)?
         .iter()
-        .any(|(_, _, _, ended)| ended.is_none())
+        .any(|(_, cause, _, ended)| {
+            ended.is_none() && *cause != SuspensionCauseKind::IsolationIncident
+        })
     {
-        // 尚有未結束的暫停時段（如手動暫停或外部耗盡尚未 resume），持續維持 intake 關閉與派工阻擋。
+        // 尚有包絡暫停時段（如手動暫停或外部耗盡尚未 resume）時維持包絡閘門；隔離事故 span 只計時。
         ensure_gates_closed(conn, "試跑暫停中")?;
     }
 

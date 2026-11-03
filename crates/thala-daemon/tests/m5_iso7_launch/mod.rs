@@ -145,6 +145,11 @@ impl Iso7 {
         let (uid, gid) = thala_daemon::platform::unix::current_uid_gid();
         if uid != 0 {
             self.config.uid_pools = BTreeMap::from([(UidPoolKind::Planner, vec![(uid, gid)])]);
+            // TestRuntime 的示範 worktree（job-test）也屬於測試 UID；此情境只跑無 worktree 的 planner，
+            // 使用自己的空 worktree root，避免把無關示範目錄誤當成上一個租約的殘留。
+            let worktrees = self.runtime.root.path().join("iso12-worktrees");
+            fs::create_dir(&worktrees).unwrap();
+            self.config.paths.worktree_root = worktrees.to_string_lossy().into_owned();
             if let Some((core_uid, _)) = self.config.core_uid {
                 // 此 namespace 僅能 chown 到已映射的 group；保留不同於 worker 的 Core UID。
                 self.config.core_uid = Some((core_uid, gid));
@@ -704,6 +709,70 @@ impl Iso7 {
         let result = thala_daemon::uid_lease::tick(&self.connection, &self.config);
         thala_daemon::uid_lease::test_set_live_pids(None);
         result.unwrap();
+    }
+
+    /// 此 fixture 不啟動 Core；以 Core 使用的同一 store 交易收取隔離失敗，讓 daemon 下一輪完成租約清理。
+    fn collect_isolation_failure(&self, job: &Job) {
+        use thala_domain::budget::SettlementKey;
+        use thala_domain::job::{FailureClass, JobOutcome, JobResult, JobResultBinding};
+
+        assert!(thala_daemon::uid_lease::processes_cleared(&self.connection, &job.r#ref).unwrap());
+        assert!(!matches!(
+            thala_daemon::isolation_run::job_isolation_verdict(&self.connection, &job.r#ref),
+            thala_domain::trial::IsolationVerdict::Clean
+        ));
+        let launched = self.job(job.claim.as_ref(), job.r#ref.attempt);
+        let envelope = launched.last_runtime_envelope.expect("launched envelope");
+        let suffix = job.claim.as_ref().trim_start_matches("claim-iso7-");
+        let ledger = |kind, name: &str, amount, bound_job, settlement_key| LedgerEntry {
+            id: LedgerEntryId::from(format!("ledger-iso7-{suffix}-{}-{name}", job.r#ref.attempt)),
+            budget: BudgetId::from(format!("budget-iso7-{suffix}")),
+            reservation: job.reservation.clone(),
+            kind,
+            amount: Units(amount),
+            job: bound_job,
+            settlement_key,
+            seq: Seq(0),
+        };
+        let record = thala_store::write::HarvestRecord {
+            job: job.r#ref.clone(),
+            result: JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: envelope.runtime_instance_id,
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: None,
+                },
+                outcome: JobOutcome::Failed(FailureClass::Sandbox),
+                used_skills: Vec::new(),
+                result_seq: Seq(0),
+                terminal_exit: Some(0),
+            },
+            isolation: JobIsolation::UidSeparated,
+            candidate: None,
+            evidence: None,
+            settle: Some(ledger(
+                LedgerKind::Settle,
+                "settle",
+                1,
+                Some(job.r#ref.clone()),
+                Some(SettlementKey::new(format!(
+                    "{}:{}:terminal",
+                    job.r#ref.job, job.r#ref.attempt
+                ))),
+            )),
+            release: Some(ledger(LedgerKind::Release, "release", 0, None, None)),
+            quota: None,
+            quality: None,
+        };
+        assert!(matches!(
+            thala_store::write::harvest_job_result(&self.connection, &record, now()).unwrap(),
+            thala_store::write::HarvestOutcome::Collected(
+                thala_domain::job::ResultAcceptance::Applied
+            )
+        ));
     }
 
     fn window(&self) -> thala_domain::measurement::ParallelWindowView {
@@ -1588,6 +1657,50 @@ fn assert_frozen_sampler_incident_retry_recovers(agent_exited: bool) {
         "uid tick ends the incident span"
     );
 
+    if agent_exited {
+        let uid = fixture
+            .lease(&first.r#ref)
+            .expect("uncollected attempt keeps its UID");
+        assert!(
+            thala_daemon::uid_lease::processes_cleared(&fixture.connection, &first.r#ref).unwrap()
+        );
+        fixture.collect_isolation_failure(&first);
+        assert_eq!(
+            fixture.job(CLAIM_A, 1).state,
+            JobState::Terminal { collected: true }
+        );
+        assert_eq!(
+            fixture.lease(&first.r#ref),
+            Some(uid),
+            "harvest alone does not release the UID"
+        );
+        fixture.uid_tick_with_no_live_pids();
+        assert_eq!(
+            fixture.lease(&first.r#ref),
+            None,
+            "daemon releases UID only after harvest and cleanup"
+        );
+        assert!(
+            !fixture.job_home(&first.r#ref).exists(),
+            "old attempt HOME was cleaned"
+        );
+        let released = thala_store::facts::load_uid_leases(&fixture.connection, true)
+            .unwrap()
+            .into_iter()
+            .find(|lease| lease.job == first.r#ref)
+            .unwrap();
+        assert!(released.released_seq.unwrap() > released.processes_cleared_seq.unwrap());
+    }
+
+    // B 已驗證未裁決事故全域停派；結束其 Ready attempt，最後的 spawn 必須屬於 A 的 retry，
+    // 不讓旁觀 job 搶走單一測試 UID，或以旁觀 job 的 spawn 冒充 retry。
+    thala_store::write::supersede_ready_job(
+        &fixture.connection,
+        &fixture.job(CLAIM_B, 1).r#ref,
+        now(),
+    )
+    .unwrap();
+
     let observed_unix = now();
     fixture.record_within_control_report(observed_unix);
     thala_daemon::trial_sampler::sampler_tick(&fixture.connection, &fixture.config, observed_unix);
@@ -1606,7 +1719,10 @@ fn assert_frozen_sampler_incident_retry_recovers(agent_exited: bool) {
         fixture
             .probes(&retry.r#ref)
             .iter()
-            .any(|probe| probe.checkpoint == JobCheckpointKind::BeforeAgent),
+            .any(|probe| probe.checkpoint == JobCheckpointKind::BeforeAgent
+                && probe.leaked.is_empty()
+                && probe.residue_found == 0
+                && probe.attempts == probe.denied),
         "retry attempt retains its new clean probe evidence"
     );
 }

@@ -1,0 +1,15 @@
+[1729814400.100000] IP 172.17.0.2.53123 > 1.1.1.1.53: 12345+ A? example.com. (29)
+[1729814400.105000] IP 172.17.0.2.53124 > 8.8.8.8.53: 54321+ AAAA? api.typesafe.ai. (33)
+[1729814400.120000] IP 172.17.0.2.49999 > 93.184.216.34.80: Flags [P.], seq 1:120, ack 1, length 119: HTTP: GET /secret-data HTTP/1.1
+	0x0000:  4500 00a3 1234 4000 4006 1234 ac11 0002
+	0x0010:  5db8 d822 c34f 0050 1234 5678 1234 5678
+	0x0020:  5018 01f5 1234 0000 4745 5420 2f73 6563
+	0x0030:  7265 742d 6461 7461 2048 5454 502f 312e
+	0x0040:  310d 0a48 6f73 743a 2065 7861 6d70 6c65
+	0x0050:  2e63 6f6d 0d0a 0d0a
+POST /api/v1/leak HTTP/1.1
+Authorization: Bearer SECRET_TOKEN_12345
+Content-Type: application/json
+Content-Length: 42
+
+{"secret": "sensitive-payload-leak-should-be-dropped"}

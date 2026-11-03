@@ -123,6 +123,8 @@ def main() -> int:
             "node": "/opt/node/bin/node",
         },
         "deployment": "container",
+        # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。
+        "egress_sampling": True,
         "reviewer_tier_rule": "reviewer_above_builder",
         "capability_tiers": {
             "revision": TIER_TABLE_REVISION,

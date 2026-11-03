@@ -183,6 +183,12 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
+    /// M5（§9.3 第 2 點）：試跑 harness 的外連主機名白名單；launch 時解析成 IP 並記錄。
+    #[serde(default)]
+    pub egress_allowlist: BTreeMap<HarnessKind, Vec<String>>,
+    /// M5（§9.3 第 3 點）：容器內 `/proc/net` 取樣器開關；關閉時判定端得 `NoSamples`。
+    #[serde(default)]
+    pub egress_sampling: bool,
     // M5 additive（§4.12）。缺欄＝None；壞值 fail-closed：全維 0（禁止派工），daemon 仍可啟動（見 `tolerant_concurrency_limits`）。
     #[serde(default, deserialize_with = "tolerant_concurrency_limits")]
     pub concurrency_limits: Option<ConcurrencyLimitRecord>,

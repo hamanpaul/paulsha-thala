@@ -1,6 +1,759 @@
-# M5 host 外連紀錄骨架（規格 §11.2、§4.14：thala-ctl m5 egress-capture start|stop|status）。
-# WP0 只定義函式；實作（conntrack、SNI、audit/egress 輸出）由 WP8（m5-isolation-egress）交付。
+# M5 host 外連紀錄（規格 §9.3 第 1、5 點、SP5）。
+# 由 WP8（m5-isolation-egress）交付。
+# thala-ctl m5 egress-capture start|stop|status|transform。
+# 事件轉換屬 WP8-11：將擷取工具文字輸出轉換為 EgressHostEventRecord JSONL。
+# 不寫 payload，也不改容器 capability。
+
+thala_ctl_egress_capture_help() {
+  cat <<'EOF'
+OK thala-ctl m5 egress-capture start|stop|status|transform
+子命令：
+  start      啟動 host 端 conntrack 與 tshark（TLS SNI／DNS）擷取
+  stop       優雅終止外連擷取並確認無殘留程序
+  status     查詢外連擷取狀態、活躍 session 與最近 60 秒事件/SNI 摘要
+  transform  將 conntrack/tcpdump 文字輸出轉換為 EgressHostEventRecord JSONL
+EOF
+}
+
 thala_ctl_egress_capture() {
-  printf 'FAILED egress-capture（尚未實作；見規格 §11.2）\n'
-  return 2
+  local sub="${1:-}"
+  shift || true
+
+  case "$sub" in
+    help|-h|--help)
+      thala_ctl_egress_capture_help
+      return 0
+      ;;
+    start)
+      thala_ctl_egress_capture_start "$@"
+      ;;
+    stop)
+      thala_ctl_egress_capture_stop "$@"
+      ;;
+    status)
+      thala_ctl_egress_capture_status "$@"
+      ;;
+    transform)
+      thala_ctl_egress_capture_transform "$@"
+      ;;
+    "")
+      thala_ctl_usage "egress-capture 需要 start|stop|status|transform"
+      ;;
+    *)
+      thala_ctl_usage "未知 egress-capture 子命令：$sub"
+      ;;
+  esac
+}
+
+# root 擷取行程對一般使用者 kill -0 會 EPERM；用 /proc 判斷是否還在。
+thala_ctl_egress_pid_alive() {
+  local pid="$1" stat=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  IFS= read -r stat 2>/dev/null <"/proc/$pid/stat" || return 1
+  stat="${stat##*) }"
+  [[ "$stat" != Z\ * && "$stat" != X\ * ]]
+}
+
+# 兩個來源都是必要證據。沿用既有 stderr 保存失效紀錄，不增加事件或 stdin 契約。
+# 已停止的 session 沒有 .state，仍必須保留兩份空 stderr 才能用於判定。
+thala_ctl_egress_capture_complete() {
+  local jsonl="$1" session="$2" state_file="${1%/*}/.state"
+  local active="" pids="" index source stderr incomplete=0
+  local -a capture_pids=()
+  if [[ -f "$state_file" ]]; then
+    active="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    if [[ "$active" == "$session" ]]; then
+      # IPv6 在 session 期間才出現也必須留下失效紀錄，stop 後仍判 NoHostEvidence。
+      if [[ ! -f "$jsonl.docker0.stderr" ]] \
+          || ! thala_ctl_egress_capture_ipv4_only 2>>"$jsonl.docker0.stderr"; then
+        incomplete=1
+      fi
+      pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+      read -r -a capture_pids <<<"$pids"
+      for index in 0 1; do
+        source=conntrack
+        [[ "$index" -eq 0 ]] || source=docker0
+        if ! thala_ctl_egress_pid_alive "${capture_pids[$index]:-}"; then
+          printf 'capture pipeline is not running\n' >>"$jsonl.$source.stderr" || return 1
+          incomplete=1
+        fi
+      done
+      if [[ "${#capture_pids[@]}" -ne 2 ]]; then
+        printf 'capture pipeline PID list is incomplete\n' >>"$jsonl.conntrack.stderr" || return 1
+        incomplete=1
+      fi
+    fi
+  fi
+  for source in conntrack docker0; do
+    stderr="$jsonl.$source.stderr"
+    [[ -f "$stderr" && -r "$stderr" && ! -s "$stderr" ]] || incomplete=1
+  done
+  [[ "$incomplete" -eq 0 ]]
+}
+
+thala_ctl_egress_capture_signal() {
+  local sig="$1" pid="$2"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+  # setsid 之後 pid 就是程序群組。sudo -n 避免停在密碼提示。
+  sudo -n kill "-$sig" -- "-$pid" 2>/dev/null \
+    || sudo -n kill "-$sig" -- "$pid" 2>/dev/null \
+    || true
+}
+
+# finding #10 owner 裁決：目前只擷取 IPv4；任一網路可見 IPv6 目標時拒絕部分證據。
+# 沿用 stderr 完整性契約，不新增 session／事件欄位；無法確認也不得當作沒有 IPv6。
+thala_ctl_egress_capture_ipv4_only() {
+  local addr6=""
+  if ! addr6="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$THALA_CONTAINER" 2>/dev/null)"; then
+    printf '無法確認目標容器 IPv6 位址，拒絕不完整擷取\n' >&2
+    return 1
+  fi
+  if [[ -n "$addr6" ]]; then
+    printf '目標容器可見 IPv6 位址，拒絕僅 IPv4 的不完整擷取\n' >&2
+    return 1
+  fi
+}
+
+# 目標容器在 docker0（bridge）上的 IPv4 位址。擷取範圍只限這個來源（§9.3(1)）：
+# 容器未執行、未接在 bridge、或位址不是 IPv4 → 失敗，不退回全機擷取。
+thala_ctl_egress_capture_container_addr() {
+  local running="" addr=""
+  running="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null || true)"
+  if [[ "$running" != true ]]; then
+    printf '目標容器未執行或不存在：%s\n' "$THALA_CONTAINER" >&2
+    return 1
+  fi
+  thala_ctl_egress_capture_ipv4_only || return 1
+  addr="$(docker inspect --format '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}' "$THALA_CONTAINER" 2>/dev/null || true)"
+  if ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$addr" >/dev/null 2>&1; then
+    printf '目標容器未接在 docker0（bridge）或沒有 IPv4 位址：%s\n' "$THALA_CONTAINER" >&2
+    return 1
+  fi
+  printf '%s\n' "$addr"
+}
+
+thala_ctl_egress_capture_check_tools() {
+  local -a missing=()
+  if ! command -v docker >/dev/null 2>&1; then
+    missing+=("docker (Docker CLI)")
+  fi
+  if ! command -v conntrack >/dev/null 2>&1; then
+    missing+=("conntrack (conntrack-tools)")
+  fi
+  if ! command -v tshark >/dev/null 2>&1; then
+    missing+=("tshark (Wireshark)")
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    missing+=("python3")
+  fi
+  if ! command -v setsid >/dev/null 2>&1; then
+    missing+=("setsid (util-linux)")
+  fi
+  if ! sudo -n true >/dev/null 2>&1; then
+    missing+=("sudo")
+  fi
+
+  if ((${#missing[@]} > 0)); then
+    printf '缺少必要外連擷取工具或權限：%s\n' "${missing[*]}" >&2
+    printf '提示：請在 host 安裝 conntrack tshark python3 並確認免密 sudo（sudo -n true）\n' >&2
+    thala_ctl_failed "缺少必要工具或 sudo 權限"
+  fi
+}
+
+# 啟動失敗時清掉已拉起的行程與尚未交付的 jsonl。
+thala_ctl_egress_capture_abort() {
+  local jsonl="$1"
+  shift
+  local pid
+  for pid in "$@"; do
+    thala_ctl_egress_capture_signal TERM "$pid"
+    thala_ctl_egress_capture_signal KILL "$pid"
+  done
+  rm -f -- "$jsonl"
+}
+
+# 正式 start 的串流轉換器。conntrack 必須有 -o timestamp；tshark 只輸出白名單欄位，
+# 不依賴 tcpdump 摘要猜測 SNI、不以轉換時鐘補事件時間，也不等 EOF 才交付證據。
+# conntrack 列恆為無名（sni／dns_qname 皆 null）、ClientHello／DNS 另列一筆；每條 flow 以 NEW
+# 作起點，已有 NEW 的 DESTROY 不輸出，避免以 TCP TIME_WAIT 清理時間重新計入工作時窗。
+# 擷取期間沒有對應 NEW 時保留 DESTROY 作為首次可見事件。同五元組的名稱關聯在判定端完成
+# （thala-daemon trial_sampler::join_connection_names，finding #4）。
+# argv: session source container_addr。只保留來源位址等於目標容器的列（finding #5）：
+# host、其他容器與 dockerd 的流量在這裡丟棄，不進入 JSONL。
+thala_ctl_egress_capture_decode() {
+  local py_script
+  read -r -d '' py_script <<'PY' || true
+import ipaddress, json, os, re, sys
+from decimal import Decimal
+
+session, source, target_text = sys.argv[1:4]
+target = ipaddress.IPv4Address(target_text)
+active_conntrack_flows = set()
+
+def is_target(ip):
+    try:
+        return ipaddress.ip_address(ip) == target
+    except ValueError:
+        return False
+
+def address(ip, port):
+    ip = str(ipaddress.ip_address(ip))
+    port = int(port)
+    if not 0 <= port <= 65535:
+        raise ValueError("invalid capture port")
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+for line in sys.stdin:
+    sni = qname = None
+    if source == "conntrack":
+        flow = re.search(r'\[(NEW|DESTROY)\]\s+(tcp|udp)\b.*?\bsrc=(\S+)\s+dst=(\S+)\s+sport=(\d+)\s+dport=(\d+)', line)
+        if not flow:
+            continue  # conntrack also reports protocols without TCP/UDP ports.
+        stamp = re.match(r'^\s*\[(\d+\.\d+)\]', line)
+        if not stamp:
+            raise ValueError("conntrack event has no original timestamp")
+        timestamp = stamp.group(1)
+        event_type, proto, src, dst, sport, dport = flow.groups()
+    else:
+        # https://www.wireshark.org/docs/man-pages/tshark.html (-T fields, -e, -E)
+        fields = line.rstrip("\r\n").split("\t")
+        if len(fields) != 11:
+            raise ValueError("invalid tshark capture fields")
+        timestamp, src4, src6, tcp_src, udp_src, dst4, dst6, tcp_dst, udp_dst, sni, qname = fields
+        src, dst = src4 or src6, dst4 or dst6
+        proto, sport, dport = ("tcp", tcp_src, tcp_dst) if tcp_src else ("udp", udp_src, udp_dst)
+        sni, qname = sni.rstrip(".") or None, qname.rstrip(".") or None
+    if not is_target(src):
+        continue
+    if source == "conntrack":
+        flow_key = (proto, address(src, sport), address(dst, dport))
+        if event_type == "NEW":
+            if flow_key in active_conntrack_flows:
+                continue
+            active_conntrack_flows.add(flow_key)
+        elif flow_key in active_conntrack_flows:
+            active_conntrack_flows.remove(flow_key)
+            continue
+    if not re.fullmatch(r'\d+(?:\.\d+)?', timestamp):
+        raise ValueError("capture event has no original timestamp")
+    observed = int(Decimal(timestamp) * 1000)
+    record = dict(observed_unix_ms=observed, container_addr=address(src, sport),
+                  remote_addr=address(dst, dport), proto=proto, sni=sni,
+                  dns_qname=qname, session=session)
+    # One O_APPEND write per line: concurrent sources cannot interleave JSON fragments.
+    os.write(1, (json.dumps(record, ensure_ascii=True) + "\n").encode("ascii"))
+PY
+  python3 -u -c "$py_script" "$1" "$2" "$3"
+}
+
+# 在新 session 啟動一條擷取管線並印出 pid；stderr 永不進 jsonl。
+# 父 setsid 立刻結束，所以 thala-ctl 的命令替換不會等擷取結束。
+thala_ctl_egress_capture_spawn() {
+  local jsonl="$1" token="$2" session="$3" source="$4" container="$5"
+  shift 5
+  local pid_file="$jsonl.$token.pid" pid="" i=0
+  rm -f -- "$pid_file"
+  (umask 077; : >"$jsonl.$token.stderr") || return 1
+  export -f thala_ctl_egress_capture_decode
+  if ! setsid -f bash -c '
+    set -o pipefail
+    pid_file="$1"; jsonl="$2"; token="$3"; session="$4"; source="$5"; container="$6"; shift 6
+    exec 2>>"$jsonl.$token.stderr"
+    trap "wait; exit 0" TERM INT
+    printf "%s\n" "$$" >"$pid_file"
+    "$@" </dev/null | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl"
+    status=$?
+    # 正常 stop 經 TERM/INT trap 收尾；自行結束（即使 rc=0）代表擷取已中斷。
+    printf "capture pipeline exited unexpectedly (status=%s)\n" "$status" >&2
+    exit "$status"
+    ' _ "$pid_file" "$jsonl" "$token" "$session" "$source" "$container" "$@" \
+    </dev/null >/dev/null 2>&1; then
+    rm -f -- "$pid_file"
+    return 1
+  fi
+  while ((i < 50)); do
+    if [[ -s "$pid_file" ]]; then
+      pid="$(<"$pid_file")"
+      pid="${pid//[[:space:]]/}"
+      break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  rm -f -- "$pid_file"
+  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || [[ ! -d "/proc/$pid" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$pid"
+}
+
+thala_ctl_egress_capture_start() {
+  thala_ctl_require THALA_HOST_ROOT
+  thala_ctl_egress_capture_check_tools
+
+  local egress_dir="$THALA_HOST_ROOT/audit/egress"
+  local state_file="$egress_dir/.state"
+  mkdir -p -- "$egress_dir"
+
+  if [[ -f "$state_file" ]]; then
+    local existing_session=""
+    existing_session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    if thala_ctl_egress_capture_complete "$egress_dir/$existing_session.jsonl" "$existing_session"; then
+      thala_ctl_ok "egress-capture 已在執行中 session=${existing_session}"
+      return 0
+    fi
+    thala_ctl_failed "egress-capture session=${existing_session} 不完整；請先 stop 再 start"
+  fi
+
+  local count="" seq session
+  count="$(find "$egress_dir" -maxdepth 1 -name '*.jsonl' 2>/dev/null | wc -l || true)"
+  count="${count//[[:space:]]/}"
+  seq=$((${count:-0} + 1))
+  printf -v session '%s-%04d' "$(date -u +%Y%m%d%H%M%S)" "$seq"
+
+  # 先凍結目標容器位址；解析失敗時尚未建立 session、jsonl 或任何擷取行程。
+  local container_addr=""
+  container_addr="$(thala_ctl_egress_capture_container_addr)" \
+    || thala_ctl_failed "無法解析目標容器位址，拒絕擷取全機流量"
+
+  local jsonl_file="$egress_dir/${session}.jsonl"
+  : >"$jsonl_file"
+  chmod 0600 -- "$jsonl_file" || thala_ctl_failed "無法設定外連紀錄權限"
+
+  local conntrack_ver="" tshark_ver="" kernel_ver=""
+  conntrack_ver="$(conntrack --version 2>&1 | head -n 1 || true)"
+  tshark_ver="$(tshark --version 2>&1 | head -n 1 || true)"
+  kernel_ver="$(uname -r 2>/dev/null || true)"
+
+  # TLS 需完整 TCP stream 才能重組跨封包的 ClientHello；僅輸出 ClientHello／DNS 查詢欄位。
+  # -n 禁止擷取工具自身發 DNS，-l 與 python -u 保證 live 交付，不寫 pcap 或 payload。
+  # 來源限定目標容器（finding #5）：docker0 只收目標容器發出的 TLS ClientHello 與 DNS 查詢。
+  # 不擷取 eth0：dockerd 上游 DNS 的來源是 host，無法歸到目標容器，也不得成為它的證據。
+  local docker0_bpf="host ${container_addr} and (tcp port 443 or tcp port 53 or udp port 53)"
+  local -a fields=(-n -l -Y 'tls.handshake.type == 1 or dns.flags.response == 0'
+    -T fields -E separator=/t -E occurrence=f
+    -e frame.time_epoch -e ip.src -e ipv6.src -e tcp.srcport -e udp.srcport
+    -e ip.dst -e ipv6.dst -e tcp.dstport -e udp.dstport
+    -e tls.handshake.extensions_server_name -e dns.qry.name)
+  local -a started_pids=()
+  local pid=""
+
+  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" conntrack "$session" conntrack "$container_addr" \
+    sudo -n conntrack -E -e NEW,DESTROY -o timestamp)"; then
+    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
+    thala_ctl_failed "無法啟動 conntrack 擷取"
+  fi
+  started_pids+=("$pid")
+
+  if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" docker0 "$session" tshark "$container_addr" \
+    sudo -n tshark -i docker0 -f "$docker0_bpf" "${fields[@]}")"; then
+    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
+    thala_ctl_failed "無法啟動 docker0 擷取"
+  fi
+  started_pids+=("$pid")
+
+  local state_tmp="$egress_dir/.state.new"
+  {
+    printf 'version: %s; %s; Linux %s\n' \
+      "${conntrack_ver:-conntrack unknown}" \
+      "${tshark_ver:-tshark unknown}" \
+      "${kernel_ver:-unknown}"
+    printf 'session=%s\n' "$session"
+    printf 'container_addr=%s\n' "$container_addr"
+    printf 'pids=%s\n' "${started_pids[*]}"
+    printf 'started_unix=%s\n' "$(date +%s)"
+  } >"$state_tmp"
+  chmod 0600 -- "$state_tmp" || {
+    rm -f -- "$state_tmp"
+    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
+    thala_ctl_failed "無法設定外連紀錄權限"
+  }
+  mv -f -- "$state_tmp" "$state_file"
+
+  thala_ctl_ok "egress-capture 已啟動 session=${session}"
+}
+
+thala_ctl_egress_capture_stop() {
+  thala_ctl_require THALA_HOST_ROOT
+
+  local egress_dir="$THALA_HOST_ROOT/audit/egress"
+  local state_file="$egress_dir/.state"
+  if [[ ! -f "$state_file" ]]; then
+    thala_ctl_ok "egress-capture 未在執行中"
+    return 0
+  fi
+
+  local session="" pids="" pid i=0 alive=0
+  session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+  pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+
+  # 在送出預期的終止訊號前保存失效狀態，不能因移除 .state 而把部分證據當完整。
+  thala_ctl_egress_capture_complete "$egress_dir/$session.jsonl" "$session" || true
+
+  for pid in $pids; do
+    thala_ctl_egress_capture_signal TERM "$pid"
+  done
+
+  while ((i < 30)); do
+    alive=0
+    for pid in $pids; do
+      if thala_ctl_egress_pid_alive "$pid"; then
+        alive=1
+        break
+      fi
+    done
+    [[ "$alive" -eq 0 ]] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  for pid in $pids; do
+    if thala_ctl_egress_pid_alive "$pid"; then
+      thala_ctl_egress_capture_signal KILL "$pid"
+    fi
+  done
+  sleep 0.1
+  for pid in $pids; do
+    if thala_ctl_egress_pid_alive "$pid"; then
+      printf '外連擷取程序停止後仍在執行：%s\n' "$pid" >&2
+      thala_ctl_failed "外連擷取程序停止後仍有殘留"
+    fi
+  done
+
+  rm -f -- "$state_file"
+  thala_ctl_ok "egress-capture 已停止 session=${session:-none}"
+}
+
+thala_ctl_egress_capture_status() {
+  thala_ctl_require THALA_HOST_ROOT
+
+  local egress_dir="$THALA_HOST_ROOT/audit/egress"
+  local state_file="$egress_dir/.state"
+  local session="none" running=false
+
+  if [[ -f "$state_file" ]]; then
+    session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    [[ -n "$session" ]] || session="none"
+    if thala_ctl_egress_capture_complete "$egress_dir/$session.jsonl" "$session"; then
+      running=true
+    fi
+  fi
+
+  local jsonl_file="$egress_dir/${session}.jsonl"
+  local events_last_60s=0 sni_last_60s=0
+  if [[ -f "$jsonl_file" && -s "$jsonl_file" ]]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      printf '缺少 python3，無法統計最近 60 秒外連事件\n' >&2
+      thala_ctl_failed "缺少 python3"
+    fi
+    read -r events_last_60s sni_last_60s < <(python3 - "$jsonl_file" <<'PY'
+import sys, json, time
+
+jsonl_path = sys.argv[1]
+now_ms = int(time.time() * 1000)
+threshold_ms = now_ms - 60000
+total_events = 0
+total_sni = 0
+try:
+    with open(jsonl_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            observed = rec.get("observed_unix_ms")
+            if isinstance(observed, bool) or not isinstance(observed, (int, float)):
+                continue
+            if observed < threshold_ms:
+                continue
+            total_events += 1
+            sni = rec.get("sni")
+            if isinstance(sni, str) and sni:
+                total_sni += 1
+except Exception:
+    pass
+print(f"{total_events} {total_sni}")
+PY
+)
+  fi
+
+  thala_ctl_ok "session=${session} running=${running} events_last_60s=${events_last_60s:-0} sni_last_60s=${sni_last_60s:-0}"
+}
+
+thala_ctl_egress_capture_transform() {
+  local session="default" input_path="-"
+  while (($# > 0)); do
+    case "$1" in
+      --session=*)
+        session="${1#--session=}"
+        shift
+        ;;
+      --session)
+        session="${2:-default}"
+        shift 2 || true
+        ;;
+      *)
+        if [[ "$session" == "default" && "$1" =~ ^[0-9]{14}-[0-9]{4}$ ]]; then
+          session="$1"
+        elif [[ "$input_path" == "-" ]]; then
+          input_path="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ "$session" == "default" && -n "${THALA_HOST_ROOT:-}" ]]; then
+    local state_file="$THALA_HOST_ROOT/audit/egress/.state"
+    if [[ -f "$state_file" ]]; then
+      local active_session
+      active_session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+      if [[ -n "$active_session" ]]; then
+        session="$active_session"
+      fi
+    fi
+  fi
+
+  if [[ "$input_path" != "-" && ! -f "$input_path" ]]; then
+    printf '找不到外連擷取原始檔：%s\n' "$input_path" >&2
+    thala_ctl_failed "外連原始檔不存在"
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf '缺少 python3，無法執行外連事件轉換\n' >&2
+    thala_ctl_failed "缺少 python3"
+  fi
+
+  local py_script
+  read -r -d '' py_script <<'PY' || true
+import sys, re, json
+
+session = sys.argv[1] if len(sys.argv) > 1 else "default"
+input_path = sys.argv[2] if len(sys.argv) > 2 else "-"
+
+if input_path == "-" or not input_path:
+    handle = sys.stdin
+else:
+    try:
+        handle = open(input_path, "r", encoding="utf-8", errors="replace")
+    except Exception as e:
+        sys.stderr.write(f"無法讀取輸入檔: {e}\n")
+        sys.exit(1)
+
+def parse_ts(line):
+    m = re.match(r'^\s*\[?(\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]?\s*', line)
+    if not m:
+        return None, line
+    raw = m.group(1)
+    rest = line[m.end():]
+    try:
+        if '-' in raw and 'T' in raw:
+            from datetime import datetime
+            dt = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+            return int(dt.timestamp() * 1000), rest
+        val = float(raw)
+        if val < 10000000000:
+            return int(val * 1000), rest
+        elif val > 10000000000000:
+            return int(val / 1000), rest
+        return int(val), rest
+    except Exception:
+        return None, rest
+
+def require_ts(ts_ms):
+    if ts_ms is None:
+        sys.stderr.write("外連事件缺少有效的原始時間戳\n")
+        sys.exit(1)
+
+def format_addr(ip, port):
+    if ":" in ip and not (ip.startswith("[") and ip.endswith("]")):
+        return f"[{ip}]:{port}"
+    return f"{ip}:{port}"
+
+active_flows = {}
+completed_flows = []
+dns_records = []
+pending_snis = {}
+last_tcp_key = None
+
+for line in handle:
+    line_clean = line.strip()
+    if not line_clean:
+        continue
+    ts_ms, rest = parse_ts(line_clean)
+
+    # 1. DNS 查詢
+    dns_m = re.search(
+        r'IP[6]?\s+([0-9a-fA-F:.]+)\.([0-9]+)\s+>\s+([0-9a-fA-F:.]+)\.([0-9]+):\s+.*?(\d+\+?\s+)?(?:A|AAAA|HTTPS|TXT|MX|CNAME|PTR|SRV)\?\s+([a-zA-Z0-9_.-]+)',
+        rest
+    )
+    if dns_m:
+        require_ts(ts_ms)
+        src_ip, sport, dst_ip, dport = dns_m.group(1), dns_m.group(2), dns_m.group(3), dns_m.group(4)
+        qname = dns_m.group(6).rstrip('.')
+        dns_records.append({
+            "observed_unix_ms": ts_ms,
+            "container_addr": format_addr(src_ip, sport),
+            "remote_addr": format_addr(dst_ip, dport),
+            "proto": "udp",
+            "sni": None,
+            "dns_qname": qname,
+            "session": session,
+        })
+        continue
+
+    # 2. ClientHello / SNI
+    sni_m = re.search(r'(?:Server Name|server_name|SNI)[:=\s]+([a-zA-Z0-9_.-]+)', rest, re.IGNORECASE)
+    ip_m = re.search(r'IP[6]?\s+([0-9a-fA-F:.]+)\.([0-9]+)\s+>\s+([0-9a-fA-F:.]+)\.([0-9]+)', rest)
+    if ip_m and "53" not in (ip_m.group(2), ip_m.group(4)):
+        require_ts(ts_ms)
+        src_ip, sport, dst_ip, dport = ip_m.group(1), ip_m.group(2), ip_m.group(3), ip_m.group(4)
+        last_tcp_key = ("tcp", format_addr(src_ip, sport), format_addr(dst_ip, dport))
+
+    if sni_m:
+        # 無時間戳的 SNI 附加行只補前一個封包的名稱，不建立事件或補時間。
+        sni_val = sni_m.group(1).rstrip('.')
+        key = last_tcp_key
+        if key:
+            if key in active_flows:
+                active_flows[key]["sni"] = sni_val
+            else:
+                pending_snis[key] = sni_val
+
+    # 3. conntrack NEW / DESTROY
+    ct_m = re.search(
+        r'\[(NEW|DESTROY|UPDATE)\]\s+([a-zA-Z0-9]+)?.*?\bsrc=([0-9a-fA-F:.]+)\s+dst=([0-9a-fA-F:.]+)\s+sport=(\d+)\s+dport=(\d+)',
+        rest
+    )
+    if ct_m:
+        require_ts(ts_ms)
+        ev_type = ct_m.group(1)
+        p_cand = (ct_m.group(2) or "").lower()
+        if p_cand in ("tcp", "udp"):
+            proto = p_cand
+        else:
+            proto = "udp" if "udp" in rest.lower() else "tcp"
+        src_ip, dst_ip, sport, dport = ct_m.group(3), ct_m.group(4), ct_m.group(5), ct_m.group(6)
+        c_addr = format_addr(src_ip, sport)
+        r_addr = format_addr(dst_ip, dport)
+        key = (proto, c_addr, r_addr)
+
+        if ev_type == "NEW":
+            if key in active_flows:
+                prev = active_flows[key]
+                if prev.get("has_destroy") or (ts_ms - prev["observed_unix_ms"] > 1000):
+                    completed_flows.append(active_flows.pop(key))
+            flow = active_flows.get(key)
+            if not flow:
+                flow = {
+                    "observed_unix_ms": ts_ms,
+                    "container_addr": c_addr,
+                    "remote_addr": r_addr,
+                    "proto": proto,
+                    "sni": pending_snis.get(key),
+                    "dns_qname": None,
+                    "session": session,
+                    "has_new": True,
+                    "has_destroy": False,
+                }
+                active_flows[key] = flow
+            else:
+                flow["has_new"] = True
+                if flow["sni"] is None and key in pending_snis:
+                    flow["sni"] = pending_snis[key]
+        elif ev_type == "DESTROY":
+            if key in active_flows:
+                active_flows[key]["has_destroy"] = True
+            else:
+                flow = {
+                    "observed_unix_ms": ts_ms,
+                    "container_addr": c_addr,
+                    "remote_addr": r_addr,
+                    "proto": proto,
+                    "sni": pending_snis.get(key),
+                    "dns_qname": None,
+                    "session": session,
+                    "has_new": False,
+                    "has_destroy": True,
+                }
+                active_flows[key] = flow
+
+all_records = list(completed_flows) + list(active_flows.values()) + dns_records
+all_records.sort(key=lambda r: r["observed_unix_ms"])
+
+for r in all_records:
+    out = {
+        "observed_unix_ms": r["observed_unix_ms"],
+        "container_addr": r["container_addr"],
+        "remote_addr": r["remote_addr"],
+        "proto": r["proto"],
+        "sni": r["sni"],
+        "dns_qname": r["dns_qname"],
+        "session": r["session"],
+    }
+    print(json.dumps(out))
+PY
+  python3 -c "$py_script" "$session" "$input_path"
+}
+
+# 判定入口：host 只讀指定 session 的 JSONL；證據經 stdin 交付，不新增容器掛載。
+thala_ctl_egress_verdict() {
+  if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    thala_ctl_ok 'm5 egress-verdict --session <id>：讀取 host 紀錄並在容器內判定'
+    return 0
+  fi
+  [[ $# -eq 2 && "${1:-}" == --session ]] || thala_ctl_usage 'egress-verdict 需要 --session <id>'
+  local session="$2" input out='' status=0 complete=true
+  [[ "$session" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] || thala_ctl_usage 'session 格式不安全'
+  thala_ctl_require THALA_HOST_ROOT
+  thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" || complete=false
+  input="$(python3 - "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" "$complete" <<'PY'
+import json, sys
+from pathlib import Path
+path, session = Path(sys.argv[1]), sys.argv[2]
+try:
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        text = ''
+    events = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if any(not isinstance(event, dict) or event.get('session') != session for event in events):
+        raise ValueError('session mismatch')
+    # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
+    if sys.argv[3] != 'true':
+        events = []
+    print(json.dumps({'session': session, 'events': events}))
+except (OSError, UnicodeError, ValueError) as error:
+    print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
+    sys.exit(4)
+PY
+)" || thala_ctl_failed 'host 外連證據無法讀取或 JSON 格式錯誤'
+  # common.sh 的 exec helper 未開 -i；此入口只增加 stdin，沿用相同退出收據。
+  out="$(docker exec -i --user thala-core "$THALA_CONTAINER" sh -c '
+    if [ -f /etc/thala/daemon.json ]; then
+      THALA_CONFIG=/etc/thala/daemon.json
+    else
+      THALA_CONFIG=/opt/thala/daemon.default.json
+    fi
+    export THALA_CONFIG
+    "$@"
+    status=$?
+    case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
+  ' thala-ctl thala trial egress-verdict <<<"$input" 2>&1)" || status=$?
+  if (( status >= 100 && status <= 105 )); then
+    status=$((status - 100))
+  else
+    status=4
+  fi
+  case "$status" in
+    0) printf 'OK 外連判定完成\n%s\n' "$out" ;;
+    3) printf 'REFUSED 外連判定非 Clean\n%s\n' "$out" ;;
+    *) printf 'FAILED 外連判定失敗\n%s\n' "$out" ;;
+  esac
+  return "$status"
 }

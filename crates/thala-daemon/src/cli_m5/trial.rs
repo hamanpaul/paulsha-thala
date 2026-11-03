@@ -1,5 +1,4 @@
-//! M5 CLI 子命令 `trial`（規格 §4.14）：preflight、freeze、lane、issue、envelope、throttle、
-//! parallel-window、reservation。
+//! M5 CLI 子命令 `trial`（規格 §4.14）：WP4 trial commands 加上 WP8 egress-verdict 與 isolation。
 //!
 //! WP4 已實作 trial 參數樹與 handler；首層幫助文字與 CLI 行為需與實際狀態一致。
 //! `envelope status` 兼容 `--control-group`（§4.14 未列此旗標，見回報 spec_gap）。
@@ -41,6 +40,10 @@ enum TrialCommand {
     ParallelWindow(ParallelWindowArgs),
     #[command(about = "預留對帳稽核")]
     Reservation(ReservationArgs),
+    #[command(about = "判定 host 外連證據（由 stdin 傳入）")]
+    EgressVerdict,
+    #[command(about = "隔離事故裁決與列表")]
+    Isolation(super::isolation::IsolationArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -265,6 +268,8 @@ pub(crate) fn run(
         TrialCommand::Reservation(reservation) => match &reservation.command {
             ReservationCommand::Audit => reservation_audit(config),
         },
+        TrialCommand::EgressVerdict => super::egress::run(config),
+        TrialCommand::Isolation(isolation) => super::isolation::run(isolation, config),
     }
 }
 

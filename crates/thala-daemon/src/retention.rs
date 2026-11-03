@@ -8,8 +8,8 @@
 //! `/state/backups`、release 目錄、通知 compaction 與 `--log-file` 的寫入與輪替。通知 compaction 在
 //! daemon 端執行（m4-g4-r1-rulings (d)）：monitor server 以 [`SubscriptionCursor`] 在記憶體登錄目前連線
 //! 訂閱的 cursor（不持久化），其最小值即保護起點。容器模式的 job HOME、TMPDIR、candidate-test 目錄由
-//! UID 租約釋放前清理（WP8，§8.1），不在此處理；candidate ref 不回收（I4）；ship ref 由 worktree 對帳
-//! 回收（§10.4）。
+//! UID 租約釋放前清理（WP8，§8.1），不在此處理；容器模式另回收已清理完畢的未啟動隔離事故封存（ISO-4，
+//! 事故列本身永不刪）；candidate ref 不回收（I4）；ship ref 由 worktree 對帳回收（§10.4）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -63,6 +63,7 @@ pub(crate) enum Category {
     SkillCache,
     Backup,
     Release,
+    IsolationArchive,
 }
 
 impl Category {
@@ -74,6 +75,7 @@ impl Category {
             Self::SkillCache => "skill cache entry",
             Self::Backup => "備份",
             Self::Release => "release 目錄",
+            Self::IsolationArchive => "隔離事故封存",
         }
     }
 }
@@ -132,7 +134,115 @@ pub(crate) fn run_pass(
     skill_cache(&mut pass);
     backups(&mut pass);
     releases(&mut pass);
+    if config.deployment == DeploymentKind::Container {
+        isolation_archives(&mut pass);
+    }
     pass.failures
+}
+
+/// ISO-4：未啟動、事故全部已有 owner 裁決與 cleanup 紀錄、且 UID 租約已釋放的 attempt，其封存
+/// （`isolation_root` 下的 `launch-abandoned-<job>@<attempt>-<序>-<pid>-<nonce>`）在最後一筆 cleanup 後超過
+/// `retention_secs` 才刪。事故列、裁決與清理紀錄 append-only，永不刪；封存只由本規則回收，與 root daemon 對
+/// 可寫目錄（HOME／TMP／attempt objects／candidate，見 `uid_lease`）的清理分開。只有 resolution、或只有
+/// runtime 為 NULL 都不構成回收條件：仍有未裁決或未清理的事故、launch 中登記、已有 runtime 紀錄或程序樹退出列者
+/// 一律保留。
+fn isolation_archives(pass: &mut Pass<'_, '_>) {
+    let root = PathBuf::from(&pass.config.paths.isolation_root);
+    let attempts = match reclaimable_incident_attempts(pass.connection) {
+        Ok(attempts) => attempts,
+        Err(error) => {
+            pass.fail(Category::IsolationArchive, &root, None, error);
+            return;
+        }
+    };
+    let due = attempts
+        .into_iter()
+        .filter(|(_, cleaned)| cleaned.saturating_add(pass.config.retention_secs) <= pass.now_unix)
+        .map(|(job, _)| job)
+        .collect::<Vec<_>>();
+    if due.is_empty() {
+        return;
+    }
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            pass.fail(Category::IsolationArchive, &root, None, error);
+            return;
+        }
+    };
+    let mut archives = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                pass.fail(Category::IsolationArchive, &root, None, error);
+                return;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(job) = due.iter().find(|job| is_launch_archive_of(&name, job)) {
+            archives.push((job.clone(), entry.path()));
+        }
+    }
+    archives.sort_by(|left, right| left.1.cmp(&right.1));
+    for (job, path) in archives {
+        pass.delete(Category::IsolationArchive, &path, Some(job));
+    }
+}
+
+/// 回收條件成立的 attempt 與其最後一筆 cleanup 的時間（unix 秒）。
+fn reclaimable_incident_attempts(connection: &Connection) -> rusqlite::Result<Vec<(JobRef, u64)>> {
+    let mut statement = connection.prepare(
+        "SELECT j.job_id, j.attempt, MAX(c.cleaned_unix)
+         FROM jobs j
+         JOIN isolation_incidents i ON i.job_id = j.job_id AND i.attempt = j.attempt
+         LEFT JOIN isolation_incident_resolutions r ON r.incident_id = i.incident_id
+         LEFT JOIN isolation_incident_cleanups c ON c.incident_id = i.incident_id
+         WHERE j.state = 'ready' AND j.launch_pending_seq IS NULL
+           AND j.runtime_instance_id IS NULL AND j.pid IS NULL AND j.process_start_time IS NULL
+           AND j.process_group_id IS NULL AND j.nonce IS NULL AND j.launched_unix IS NULL
+           AND NOT EXISTS (SELECT 1 FROM process_tree_exits e
+                           WHERE e.job_id = j.job_id AND e.attempt = j.attempt)
+           AND NOT EXISTS (SELECT 1 FROM uid_leases l
+                           WHERE l.job_id = j.job_id AND l.attempt = j.attempt
+                             AND l.released_seq IS NULL)
+         GROUP BY j.job_id, j.attempt
+         HAVING COUNT(r.incident_id) = COUNT(*) AND COUNT(c.incident_id) = COUNT(*)
+         ORDER BY j.job_id, j.attempt",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            JobRef {
+                job: JobId::from(row.get::<_, String>(0)?),
+                attempt: row.get(1)?,
+            },
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    rows.map(|row| row.map(|(job, cleaned)| (job, u64::try_from(cleaned).unwrap_or(u64::MAX))))
+        .collect()
+}
+
+/// `name` 是否為 `job` 的放棄 launch 封存（`launch::isolate_paths` 的命名）。其餘名稱一律不碰。
+fn is_launch_archive_of(name: &str, job: &JobRef) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("launch-abandoned-{}@{}-", job.job, job.attempt))
+    else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '-');
+    let (Some(index), Some(pid), Some(nonce)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits(index)
+        && digits(pid)
+        && nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// `runtime/job-<id>@<attempt>/`：job 已收取、有退出列、收取後超過 `retention_secs` 才刪（C8 需要
@@ -997,6 +1107,78 @@ mod tests {
             path
         }
 
+        /// ISO-4：從未 launch 的 current Ready attempt（runtime 欄位全 NULL；stage 以 job 名區分）。
+        fn unlaunched(&self, job: &str) -> JobRef {
+            self.connection
+                .execute(
+                    "INSERT INTO jobs(
+                       job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model,
+                       shell, stage_contract_digest, input_manifest_digest, input_manifest_json,
+                       skill_list_digest, reservation_id, generation, state, is_current,
+                       terminal_collected, created_seq
+                     ) VALUES (?1, 1, ?2, ?1, 'builder', 'codex', 'model', 'bash', 'stage-digest',
+                       'input-digest', '{\"expected_build\":null}', ?3, ?4, 1, 'ready', 1, 0, 100)",
+                    params![
+                        job,
+                        self.claim,
+                        self.skill_list.to_string(),
+                        format!("reservation-{job}"),
+                    ],
+                )
+                .unwrap();
+            JobRef {
+                job: JobId::from(job.to_owned()),
+                attempt: 1,
+            }
+        }
+
+        fn incident(&self, job: &JobRef, phase: &str) -> String {
+            thala_store::write::record_isolation_incident(
+                &self.connection,
+                job,
+                &thala_domain::ids::ClaimId::from(self.claim.clone()),
+                phase,
+                "leak",
+                "peer readable",
+                10,
+            )
+            .unwrap()
+        }
+
+        fn resolve(&self, incident: &str) {
+            thala_store::write::resolve_isolation_incident(
+                &self.connection,
+                incident,
+                "retry",
+                "owner retry",
+                20,
+                0,
+            )
+            .unwrap();
+        }
+
+        fn clean(&self, incident: &str, cleaned_unix: u64) {
+            thala_store::write::record_isolation_cleanup(
+                &self.connection,
+                incident,
+                "attempt cleaned",
+                cleaned_unix,
+            )
+            .unwrap();
+        }
+
+        fn incident_rows(&self) -> i64 {
+            self.connection
+                .query_row(
+                    "SELECT (SELECT count(*) FROM isolation_incidents)
+                          + (SELECT count(*) FROM isolation_incident_resolutions)
+                          + (SELECT count(*) FROM isolation_incident_cleanups)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
         fn run(&self, now_unix: u64) -> (Vec<DoctorEntry>, Vec<(Category, PathBuf)>) {
             let mut removed = Vec::new();
             let failures = run_pass(
@@ -1217,6 +1399,146 @@ mod tests {
         assert!(failures.is_empty(), "{failures:?}");
         assert!(!collected_home.exists());
         assert!(running_home.exists());
+    }
+
+    /// `launch::isolate_paths` 對放棄 launch 的命名：`launch-abandoned-<job>@<attempt>-<序>-<pid>-<nonce>`。
+    fn archive_name(job: &str, attempt: u32, index: u32) -> String {
+        format!(
+            "launch-abandoned-{job}@{attempt}-{index}-4242-{}",
+            "0123456789abcdef".repeat(2)
+        )
+    }
+
+    fn archive_removals(removed: &[(Category, PathBuf)]) -> Vec<PathBuf> {
+        removed
+            .iter()
+            .filter(|(category, _)| *category == Category::IsolationArchive)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn m5_iso4_retention_reclaims_unlaunched_incident_archive_after_cleanup_and_retention() {
+        let mut fixture = Fixture::new();
+        let job = fixture.unlaunched("job-iso");
+        let first = fixture.incident(&job, "launch_prepare");
+        let second = fixture.incident(&job, "before_agent");
+        fixture.resolve(&first);
+        fixture.resolve(&second);
+        let cleaned = unix_now();
+        fixture.clean(&first, cleaned - DAY);
+        fixture.clean(&second, cleaned);
+        let archives = [
+            fixture.directory(&format!("isolation/{}", archive_name("job-iso", 1, 0))),
+            fixture.directory(&format!("isolation/{}", archive_name("job-iso", 1, 1))),
+        ];
+        let kept = [
+            fixture.directory(&format!("isolation/{}", archive_name("job-other", 1, 0))),
+            fixture.directory(&format!("isolation/{}", archive_name("job-iso", 2, 0))),
+            fixture.directory(&format!("isolation/{}", archive_name("job-iso@1-x", 1, 0))),
+            fixture.directory("isolation/launch-abandoned-job-iso@1-not-an-archive"),
+            fixture.directory(&format!(
+                "isolation/runtime-orphan-job-iso@1-0-4242-{}",
+                "0123456789abcdef".repeat(2)
+            )),
+        ];
+        let rows = fixture.incident_rows();
+        let due = cleaned + fixture.config.retention_secs;
+
+        // Local 部署維持原路徑：不回收隔離事故封存。
+        let (failures, removed) = fixture.run(due + DAY);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(archive_removals(&removed).is_empty(), "{removed:?}");
+
+        fixture.config.deployment = DeploymentKind::Container;
+        let (failures, removed) = fixture.run(due - 1);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(
+            archive_removals(&removed).is_empty(),
+            "最後一筆 cleanup 後未滿 retention：{removed:?}"
+        );
+
+        let (failures, removed) = fixture.run(due);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(archive_removals(&removed), archives.to_vec());
+        for archive in &archives {
+            assert!(!archive.exists(), "{}", archive.display());
+        }
+        for path in &kept {
+            assert!(
+                path.exists(),
+                "不屬於該 attempt 的封存不得刪：{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fixture.incident_rows(),
+            rows,
+            "事故列、裁決與清理紀錄永不刪"
+        );
+    }
+
+    #[test]
+    fn m5_iso4_retention_keeps_archive_unless_unlaunched_resolved_cleaned_and_released() {
+        let mut fixture = Fixture::new();
+        fixture.config.deployment = DeploymentKind::Container;
+        let past = unix_now() - 60 * DAY;
+        let mut names = Vec::new();
+
+        // 只有 resolution，尚無 cleanup。
+        let job = fixture.unlaunched("job-resolved-only");
+        fixture.resolve(&fixture.incident(&job, "before_agent"));
+        names.push("job-resolved-only");
+        // 只有 cleanup，尚未裁決。
+        let job = fixture.unlaunched("job-cleaned-only");
+        fixture.clean(&fixture.incident(&job, "before_agent"), past);
+        names.push("job-cleaned-only");
+        // 同 attempt 兩筆事故都已裁決，只清了一筆。
+        let job = fixture.unlaunched("job-partial");
+        let first = fixture.incident(&job, "launch_prepare");
+        let second = fixture.incident(&job, "before_agent");
+        fixture.resolve(&first);
+        fixture.resolve(&second);
+        fixture.clean(&first, past);
+        names.push("job-partial");
+        // 已 launch（runtime 非 NULL）：resolution 與 cleanup 都在仍不回收。
+        fixture.job("job-launched", false, false);
+        let launched = JobRef {
+            job: JobId::from("job-launched"),
+            attempt: 1,
+        };
+        let id = fixture.incident(&launched, "before_agent");
+        fixture.resolve(&id);
+        fixture.clean(&id, past);
+        names.push("job-launched");
+        // launch 中登記未清除、UID 租約仍持有（cleanup 紀錄存在但 store 未釋放 UID）。
+        let job = fixture.unlaunched("job-held");
+        fixture
+            .connection
+            .execute_batch(
+                "UPDATE jobs SET launch_pending_seq = 9000 WHERE job_id = 'job-held';
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-held:1', 'builder', 23001, 23001, 'job-held', 1, 9001);",
+            )
+            .unwrap();
+        let id = fixture.incident(&job, "before_agent");
+        fixture.resolve(&id);
+        fixture.clean(&id, past);
+        names.push("job-held");
+        // 沒有事故的一般放棄 launch（runtime 為 NULL 本身不構成回收條件）。
+        fixture.unlaunched("job-plain");
+        names.push("job-plain");
+
+        let archives = names
+            .iter()
+            .map(|name| fixture.directory(&format!("isolation/{}", archive_name(name, 1, 0))))
+            .collect::<Vec<_>>();
+        let (failures, removed) = fixture.run(unix_now() + 365 * DAY);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(archive_removals(&removed).is_empty(), "{removed:?}");
+        for archive in &archives {
+            assert!(archive.exists(), "{}", archive.display());
+        }
     }
 
     #[test]

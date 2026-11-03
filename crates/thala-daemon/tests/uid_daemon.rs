@@ -51,6 +51,212 @@ fn wait_for_ready(daemon: &mut std::process::Child, runtime: &common::TestRuntim
     }
 }
 
+/// ISO-4：真正的 Container daemon 每輪發布本輪 UID cleanup hold，清理成功後移除該 hold。
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the isolated Linux Container root fixture and CI core persona UID 23003"]
+fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
+    use std::os::unix::fs::MetadataExt;
+    use thala_domain::ids::{ClaimId, JobId};
+    use thala_domain::job::JobRef;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    assert!(
+        thala_daemon::platform::unix::is_root(),
+        "run in the isolated Linux Container root fixture"
+    );
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    config.same_uid_execution_enabled = false;
+    config.tick_interval_ms = 100;
+
+    common::initialize_test_store(&config).unwrap();
+    let database = Path::new(&config.paths.state_db);
+    let connection = thala_store::connection::open_path(database).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-iso4-daemon', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-iso4-daemon', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('claim-iso4-daemon', 'claim-iso4-daemon', NULL, NULL, 'org/repo', 'main',
+                       'spec-iso4-daemon', 1, 'wf-iso4-daemon', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                              agent_model, shell, stage_contract_digest, input_manifest_digest,
+                              input_manifest_json, skill_list_digest, reservation_id,
+                              generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-iso4-daemon', 1, 'claim-iso4-daemon', 'stage-1', 'builder',
+                       'codex', 'model-x', 'bash', 'd-stage', 'd-manifest', '{}', 'd-skills',
+                       'res-iso4-daemon', 0, 'ready', 1, 0, 3);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+               VALUES ('job-iso4-daemon:1', 'builder', 39999, 39999, 'job-iso4-daemon', 1, 4);",
+        )
+        .unwrap();
+    let job = JobRef {
+        job: JobId::from("job-iso4-daemon"),
+        attempt: 1,
+    };
+    let incident_id = thala_store::write::record_isolation_incident(
+        &connection,
+        &job,
+        &ClaimId::from("claim-iso4-daemon"),
+        "before_agent",
+        "leak",
+        "peer readable",
+        20,
+    )
+    .unwrap();
+    thala_store::write::resolve_isolation_incident(
+        &connection,
+        &incident_id,
+        "retry",
+        "owner retry",
+        30,
+        60,
+    )
+    .unwrap();
+    drop(connection);
+
+    // A regular file at the attempt path makes remove_child call remove_dir_all on a non-directory.
+    let obstacle = Path::new(&config.paths.job_tmp_root).join("job-iso4-daemon@1");
+    fs::write(&obstacle, b"ordinary file obstacle").unwrap();
+    let doctor_path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready_of(&mut daemon.0, &runtime);
+
+    fn matching_holds<'a>(entries: &'a [DoctorEntry], job: &JobRef) -> Vec<&'a DoctorEntry> {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == DoctorKind::UidLeaseHeld && entry.job.as_ref() == Some(job)
+            })
+            .collect()
+    }
+    fn wait_for_next_snapshot(
+        path: &Path,
+        previous_inode: u64,
+        previous_modified: std::time::SystemTime,
+        deadline: Instant,
+    ) -> (Vec<DoctorEntry>, u64, std::time::SystemTime) {
+        loop {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(entries) = serde_json::from_slice::<Vec<DoctorEntry>>(&bytes) {
+                    let metadata = fs::metadata(path).expect("doctor metadata");
+                    let inode = metadata.ino();
+                    let modified = metadata.modified().expect("doctor modification time");
+                    if inode != previous_inode || modified != previous_modified {
+                        return (entries, inode, modified);
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not publish a new doctor file"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // Follow actual atomic file replacements. The first periodic publication must already contain
+    // the hold; before the wiring this fails with a specific missing-entry assertion.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let initial_metadata = fs::metadata(&doctor_path).expect("startup doctor");
+    let mut previous_inode = initial_metadata.ino();
+    let mut previous_modified = initial_metadata.modified().expect("startup doctor mtime");
+    for _ in 0..2 {
+        let (entries, inode, modified) =
+            wait_for_next_snapshot(&doctor_path, previous_inode, previous_modified, deadline);
+        let holds = matching_holds(&entries, &job);
+        assert_eq!(
+            holds.len(),
+            1,
+            "formal daemon doctor publication lacks exactly one UidLeaseHeld for the failed cleanup: {entries:?}"
+        );
+        let detail = &holds[0].detail;
+        assert!(
+            detail.contains("清理 HOME／TMP／attempt objects／candidate失敗"),
+            "{detail}"
+        );
+        assert!(detail.contains("Not a directory"), "{detail}");
+        assert!(detail.contains(&incident_id), "{detail}");
+        assert!(detail.contains("已持有 "), "{detail}");
+        previous_inode = inode;
+        previous_modified = modified;
+        let connection = thala_store::connection::open_path(database).unwrap();
+        let lease_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM uid_leases WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let cleanup_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM isolation_incident_cleanups WHERE incident_id = ?1",
+                [&incident_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lease_count, 1, "failed cleanup must retain the UID lease");
+        assert_eq!(cleanup_count, 0, "failed cleanup must not record success");
+    }
+
+    fs::remove_file(&obstacle).unwrap();
+    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let connection = thala_store::connection::open_path(database).unwrap();
+        let cleanup_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM isolation_incident_cleanups WHERE incident_id = ?1",
+                [&incident_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let lease_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM uid_leases WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if cleanup_count == 1 && lease_count == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "daemon did not finish cleanup"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let clean_deadline = Instant::now() + Duration::from_secs(10);
+    let mut clean_publications = 0;
+    let mut last_clean_inode = previous_inode;
+    let mut last_clean_modified = previous_modified;
+    while clean_publications < 2 {
+        let (entries, inode, modified) = wait_for_next_snapshot(
+            &doctor_path,
+            last_clean_inode,
+            last_clean_modified,
+            clean_deadline,
+        );
+        if matching_holds(&entries, &job).is_empty() {
+            clean_publications += 1;
+        } else {
+            clean_publications = 0;
+        }
+        last_clean_inode = inode;
+        last_clean_modified = modified;
+        // Do not require the whole doctor report to be empty; unrelated entries remain valid.
+        assert!(matching_holds(&entries, &job).is_empty());
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires root and CI core persona UID 23003"]

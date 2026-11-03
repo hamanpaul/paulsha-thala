@@ -365,6 +365,9 @@ pub enum InspectView {
         usage: Option<crate::budget::UsageRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<crate::resource::FallbackTrace>,
+        /// ISO-3：此 attempt 有任何隔離事故（不論是否已裁決）即為 true；與 claim 受阻（未裁決事故）分開推導。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        isolation_suspect: bool,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),
@@ -846,6 +849,10 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
         BlockedReason::RequiredSkillMissing { name } => format!("缺少必要 skill {name}"),
         BlockedReason::NoLegalPath { .. } => "目前找不到合法的下一步".into(),
         BlockedReason::ChildClaim { name, .. } => format!("子 claim {name} 無法建立或未完成"),
+        BlockedReason::IsolationIncident { job, kind } => format!(
+            "job {}@{} 有未裁決的隔離事故（{kind}），等 owner 裁決",
+            job.job, job.attempt
+        ),
     }
 }
 

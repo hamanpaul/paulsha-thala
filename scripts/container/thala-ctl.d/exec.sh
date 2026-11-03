@@ -24,6 +24,9 @@ thala_ctl_exec_root() {
   if [[ "${1:-}" == "m5" && "${2:-}" == "gc-readback" && $# -eq 2 ]]; then
     allowed=1
   fi
+  if [[ "${1:-}" == "m5" && "${2:-}" == "uid-probe" && $# -eq 2 ]]; then
+    allowed=1
+  fi
   if (( allowed == 0 )); then
     thala_ctl_refused "不在 exec-root 白名單"
   fi

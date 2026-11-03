@@ -5,6 +5,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 
 use common::m3::{dispatch_record, seeded_m3};
 use rusqlite::{params, Connection};
@@ -59,7 +60,7 @@ use thala_domain::worktree::{
     worktree_cleanup, worktree_condition, WorktreeEvent, WorktreeIntent, WorktreeOutcome,
     WorktreeReason,
 };
-use thala_store::connection::{open_in_memory, StoreError};
+use thala_store::connection::{open_in_memory, StoreConnectionReceipt, StoreError};
 use thala_store::facts;
 use thala_store::write;
 use thala_testkit::builders::{facts_git_for_test, reviewer_model, ClaimFactsBuilder};
@@ -1971,8 +1972,24 @@ fn allowance(names: &[&str], per: u64, total: u64, max: u32) -> ChildClaimAllowa
 }
 
 struct Parent {
-    conn: Connection,
+    conn: TestConnection,
     facts: ClaimFacts,
+}
+
+enum TestConnection {
+    InMemory(Connection),
+    Path(StoreConnectionReceipt),
+}
+
+impl Deref for TestConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::InMemory(connection) => connection,
+            Self::Path(receipt) => receipt,
+        }
+    }
 }
 
 /// 父 claim：research workflow 宣告三個 producer 子名稱；父授權帶 allowance；claim budget 100。
@@ -1996,7 +2013,22 @@ fn parent_declaring(
     lane: bool,
     children: Vec<ChildClaimDeclaration>,
 ) -> Parent {
-    let conn = open_in_memory().unwrap();
+    parent_declaring_with_connection(
+        TestConnection::InMemory(open_in_memory().unwrap()),
+        id,
+        allowance,
+        lane,
+        children,
+    )
+}
+
+fn parent_declaring_with_connection(
+    conn: TestConnection,
+    id: &str,
+    allowance: Option<ChildClaimAllowanceRecord>,
+    lane: bool,
+    children: Vec<ChildClaimDeclaration>,
+) -> Parent {
     let research = workflow_fixture("multi_producer_integrate");
     write::insert_workflow(&conn, &research).unwrap();
     let mut workflow = research.clone();
@@ -2742,6 +2774,14 @@ impl Family {
 }
 
 fn family(id: &str, names: &[&'static str]) -> Family {
+    family_with_connection(
+        TestConnection::InMemory(open_in_memory().unwrap()),
+        id,
+        names,
+    )
+}
+
+fn family_with_connection(conn: TestConnection, id: &str, names: &[&'static str]) -> Family {
     let children: BTreeMap<_, _> = names
         .iter()
         .map(|name| (*name, child_content(id, name)))
@@ -2754,7 +2794,13 @@ fn family(id: &str, names: &[&'static str]) -> Family {
             spec_template: serde_json::to_string(&content.facts.spec).unwrap(),
         })
         .collect();
-    let mut parent = parent_declaring(id, Some(allowance(names, 30, 100, 3)), false, declarations);
+    let mut parent = parent_declaring_with_connection(
+        conn,
+        id,
+        Some(allowance(names, 30, 100, 3)),
+        false,
+        declarations,
+    );
     let (sample, gates) = ClaimFactsBuilder::new(id).build_with_gate_records();
     let workflow = &children.values().next().unwrap().facts.workflow;
     write::insert_workflow(&parent.conn, workflow).unwrap();
@@ -2850,6 +2896,41 @@ fn borrowed_done(done: &DoneRecord, child: &ClaimId) -> Closure {
         closing_operations: vec![OperationId::from(format!("ref-{child}"))],
         ..done.clone()
     })
+}
+
+fn cascade_rollback_state(conn: &Connection, claims: &[ClaimId]) -> Vec<String> {
+    let mut state = Vec::new();
+    let mut sequence = conn
+        .prepare("SELECT name, next FROM sequence ORDER BY name")
+        .unwrap();
+    let rows = sequence
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    for row in rows {
+        let (name, next) = row.unwrap();
+        state.push(format!("sequence:{name}:{next}"));
+    }
+    for claim in claims {
+        state.push(format!(
+            "closure:{claim}:{:?}",
+            closure_columns(conn, claim)
+        ));
+    }
+    for (name, sql) in [
+        ("decisions", "SELECT count(*) FROM decisions"),
+        ("decision_clock", "SELECT count(*) FROM decision_clock"),
+        (
+            "retained_refs",
+            "SELECT count(*) FROM candidate_refs WHERE retain_until_unix IS NOT NULL",
+        ),
+        ("budget_holds", "SELECT count(*) FROM budget_holds"),
+        ("budget_ledger", "SELECT count(*) FROM budget_ledger"),
+    ] {
+        state.push(format!("{name}:{}", count(conn, sql)));
+    }
+    state
 }
 
 #[test]
@@ -3019,6 +3100,160 @@ fn m5_wp16_parent_done_never_rolls_back_after_merge() {
         (format!("parent_closed:{parent}"), "core".to_owned())
     );
     assert_eq!(closure_columns(conn, &research), research_before);
+}
+
+#[test]
+fn m5_wp16_parent_done_cascade_store_error_rolls_back_all_children() {
+    // CC9-2 / F-CHD28: both children begin open and ready. The name order writes research Done
+    // before third's parent_closed reject, so either injected UPDATE proves atomic rollback.
+    for (case, failed_child_name) in [("research", "research"), ("third", "third")] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let receipt = thala_store::connection::open_path(&path).unwrap();
+        let family = family_with_connection(
+            TestConnection::Path(receipt),
+            &format!("cc9-{case}"),
+            &["research", "third"],
+        );
+        let parent = family.parent.facts.claim.id.clone();
+        let research = family.child("research");
+        let third = family.child("third");
+        let claims = [parent.clone(), research.clone(), third.clone()];
+        for name in ["research", "third"] {
+            let child = family.child(name);
+            let loaded = facts::load_claim_facts(family.conn(), &child).unwrap();
+            assert!(loaded.spawn_record.is_some(), "{name} 缺 spawn_record");
+            assert_eq!(
+                child_output_ready(&loaded),
+                Some(family.output(name)),
+                "{name}"
+            );
+            assert_eq!(closure_columns(family.conn(), &child), (None, None, None));
+        }
+        let done = integrate(&family, &["research"]);
+        let before = cascade_rollback_state(family.conn(), &claims);
+        let holds_before = count(family.conn(), "SELECT count(*) FROM budget_holds");
+        // Test-local faulty snapshots prove that both a parent-only check and a missed later
+        // child failure are distinguishable by the full rollback assertion below.
+        let mut parent_only_leak = before.clone();
+        let parent_closure = parent_only_leak
+            .iter_mut()
+            .find(|row| row.starts_with(&format!("closure:{parent}:")))
+            .unwrap();
+        *parent_closure = format!("closure:{parent}:(Some(\"done\"), Some(1), Some(5000))");
+        assert_ne!(
+            parent_only_leak, before,
+            "control: parent-only closure leak must be detected"
+        );
+        let mut earlier_child_leak = before.clone();
+        let child_closure = earlier_child_leak
+            .iter_mut()
+            .find(|row| row.starts_with(&format!("closure:{research}:")))
+            .unwrap();
+        *child_closure = format!("closure:{research}:(Some(\"done\"), Some(2), Some(5000))");
+        assert_ne!(
+            earlier_child_leak, before,
+            "control: a later reject fault must expose an earlier integrated-child Done leak"
+        );
+        family
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER inject_cc9_{case} BEFORE UPDATE OF closure_kind ON main.claims
+                   WHEN NEW.claim_id = 'cc9-{case}+{failed_child_name}'
+                   BEGIN SELECT RAISE(ABORT, 'cc9-injected-{failed_child_name}'); END;"
+            ))
+            .unwrap();
+        let error = write::close_claim_with_retention(
+            family.conn(),
+            &parent,
+            &Closure::Done(done.clone()),
+            5_000,
+            60,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cc9-injected-{failed_child_name}")),
+            "必須保留注入錯誤標記，實際錯誤：{error}"
+        );
+        assert_eq!(
+            cascade_rollback_state(family.conn(), &claims),
+            before,
+            "{failed_child_name} closure UPDATE 失敗後不得留下父、前序子 Done、decision、sequence、ref retention 或 hold 的部分寫入"
+        );
+        drop(family);
+
+        // Reopen through the production path: TEMP trigger vanished and the failed transaction
+        // left no durable partial state. The same parent Done can then be retried.
+        let receipt = thala_store::connection::open_path(&path).unwrap();
+        assert_eq!(
+            count(
+                &receipt,
+                &format!(
+                    "SELECT count(*) FROM sqlite_temp_master WHERE name = 'inject_cc9_{case}'"
+                )
+            ),
+            0,
+            "TEMP fault trigger must not survive reopening"
+        );
+        assert_eq!(
+            cascade_rollback_state(&receipt, &claims),
+            before,
+            "reopened database must retain the full rollback state"
+        );
+        write::close_claim_with_retention(
+            &receipt,
+            &parent,
+            &Closure::Done(done.clone()),
+            5_000,
+            60,
+        )
+        .unwrap();
+        assert_eq!(
+            closure_columns(&receipt, &parent).0.as_deref(),
+            Some("done")
+        );
+        assert_eq!(
+            facts::load_claim_facts(&receipt, &research)
+                .unwrap()
+                .claim
+                .closure,
+            Some(borrowed_done(&done, &research)),
+            "integrated child must borrow parent ship/merge and close on its own ready candidate"
+        );
+        assert_eq!(
+            parent_closed_reject(&receipt, &third),
+            (format!("parent_closed:{parent}"), "core".to_owned())
+        );
+        for child in [&research, &third] {
+            assert_eq!(
+                count(
+                    &receipt,
+                    &format!(
+                        "SELECT retain_until_unix FROM candidate_refs WHERE claim_id = '{child}'"
+                    )
+                ),
+                5_060,
+                "child candidate refs must be retained through parent closure"
+            );
+        }
+        assert_eq!(
+            count(
+                &receipt,
+                &format!(
+                    "SELECT count(*) FROM decisions WHERE claim_id = '{third}' AND kind = 'reject'"
+                )
+            ),
+            1,
+            "retry must write exactly one parent_closed reject decision"
+        );
+        assert_eq!(
+            count(&receipt, "SELECT count(*) FROM budget_holds"),
+            holds_before,
+            "cascade must not create or settle budget holds"
+        );
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 use common::m3::{dispatch_record, seeded_m3};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::{
     Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
@@ -69,6 +69,20 @@ use thala_testkit::builders::{facts_git_for_test, reviewer_model, ClaimFactsBuil
 
 fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn m5_iso5_incident_schema_is_available_on_fresh_database() {
+    // 0006 尚未發布：只支援新建與 v5→v6；不升級已是 v6 的開發 DB。
+    let conn = open_in_memory().unwrap();
+    for table in [
+        "isolation_incidents",
+        "isolation_incident_resolutions",
+        "isolation_incident_cleanups",
+    ] {
+        assert_eq!(count(&conn, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
 }
 
 fn is_refused<T: std::fmt::Debug>(result: Result<T, StoreError>) -> bool {
@@ -1182,7 +1196,7 @@ fn witness_intervention_with_key(conn: &Connection, key: String) -> Intervention
 #[test]
 fn m5_mut8_attest_helper_covers_every_writable_open_path() {
     let expected = thala_store::immutability::MUTATION_ATTEST_TABLES.len() as i64 * 3;
-    assert_eq!(expected, 84);
+    assert_eq!(expected, 93);
     let temp_triggers = |conn: &Connection| {
         count(
             conn,
@@ -4248,6 +4262,445 @@ fn suspension_span_count(conn: &Connection) -> i64 {
     count(conn, "SELECT COUNT(*) FROM suspension_spans")
 }
 
+fn m5_i0_installed_with_clock(
+    conn: &Connection,
+    suspension_clock: SuspensionClockKind,
+) -> MeasurementFreezeRecord {
+    let mut freeze = sample_freeze(&repo());
+    freeze.suspension_clock = suspension_clock;
+    freeze.freeze_digest = freeze_digest(&freeze);
+    write::install_measurement_freeze(conn, &freeze, 500).unwrap();
+    freeze
+}
+
+#[test]
+fn m5_iso12_store_resume_refuses_incident_without_mutation() {
+    use std::cell::Cell;
+    use thala_domain::trial::{EnvelopeCondition, EnvelopeUsageView};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("resume-isolation-incident.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let freeze = installed(&conn);
+    write::set_dispatch_gate(
+        &conn,
+        thala_domain::release::DispatchGateReason::Drain,
+        "m5_iso12_test",
+        "existing gate",
+        true,
+    )
+    .unwrap();
+    write::record_envelope_observation(
+        &conn,
+        &EnvelopeUsageView {
+            harness: thala_domain::agent::HarnessKind::Pi,
+            profile: Some("vertex".into()),
+            model: Some("gemini-4-argon".into()),
+            trial_used_basis_points: 100,
+            account_exhausted: false,
+            condition: EnvelopeCondition::Within,
+            observed_unix: 900,
+        },
+    )
+    .unwrap();
+    let span = write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::IsolationIncident,
+        "isolation incident",
+        1_000,
+    )
+    .unwrap();
+    let expected_seq =
+        Seq(count(&conn, "SELECT next - 1 FROM sequence WHERE name = 'facts'") as u64);
+
+    #[derive(Debug, PartialEq)]
+    struct SuspensionSpanState {
+        span_id: String,
+        cause: String,
+        started_unix: i64,
+        ended_unix: Option<i64>,
+        start_reason: String,
+        resume_note: Option<String>,
+        signoff: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct EnvelopeObservationState {
+        observation_id: String,
+        harness: String,
+        profile: Option<String>,
+        model: Option<String>,
+        trial_used_basis_points: i64,
+        account_exhausted: bool,
+        condition: String,
+        observed_unix: i64,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PersistedState {
+        spans: Vec<SuspensionSpanState>,
+        observations: Vec<EnvelopeObservationState>,
+        gates: Vec<thala_domain::release::DispatchGateRecord>,
+        witness: Vec<thala_domain::intervention::StateWitnessRecord>,
+        facts_seq: i64,
+    }
+
+    fn persisted_state(conn: &Connection) -> PersistedState {
+        let spans = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT span_id, cause, started_unix, ended_unix, start_reason, resume_note, signoff
+                     FROM suspension_spans ORDER BY span_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok(SuspensionSpanState {
+                        span_id: row.get(0)?,
+                        cause: row.get(1)?,
+                        started_unix: row.get(2)?,
+                        ended_unix: row.get(3)?,
+                        start_reason: row.get(4)?,
+                        resume_note: row.get(5)?,
+                        signoff: row.get(6)?,
+                    })
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let observations = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT observation_id, harness, profile, model, trial_used_basis_points,
+                            account_exhausted, condition, observed_unix
+                     FROM envelope_observations ORDER BY observation_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok(EnvelopeObservationState {
+                        observation_id: row.get(0)?,
+                        harness: row.get(1)?,
+                        profile: row.get(2)?,
+                        model: row.get(3)?,
+                        trial_used_basis_points: row.get(4)?,
+                        account_exhausted: row.get(5)?,
+                        condition: row.get(6)?,
+                        observed_unix: row.get(7)?,
+                    })
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        PersistedState {
+            spans,
+            observations,
+            gates: facts::load_dispatch_gates(conn).unwrap(),
+            witness: facts::load_state_witness(conn).unwrap(),
+            facts_seq: count(conn, "SELECT next - 1 FROM sequence WHERE name = 'facts'"),
+        }
+    }
+
+    let before = persisted_state(&conn);
+    drop(conn);
+
+    let measure_called = Cell::new(false);
+    let reopened = thala_store::connection::open_path(&path).unwrap();
+    let result = write::resume_suspension(
+        &reopened,
+        (&freeze.freeze_digest, &span, expected_seq),
+        "resume after incident",
+        Some("owner signoff"),
+        1_200,
+        |_, _| {
+            measure_called.set(true);
+            Ok(Vec::new())
+        },
+    );
+
+    assert!(
+        matches!(result, Err(StoreError::InvalidData(ref message))
+            if message.starts_with("REFUSED") && message.contains("隔離事故必須經 isolation resolve 裁決")),
+        "expected isolation-resolution refusal, got {result:?}"
+    );
+    assert!(
+        !measure_called.get(),
+        "measure must not run for an incident span"
+    );
+    assert_eq!(persisted_state(&reopened), before);
+}
+
+fn m5_i0_submit_cohort_claim(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    id: &str,
+) -> ClaimId {
+    let submission = frozen(
+        submission(id, workflow_fixture("sud"), Some("#1"), "m5-trial"),
+        freeze,
+    );
+    submit(
+        conn,
+        &submission,
+        &SubmitPlacementRecord::default(),
+        &registry(&[1]),
+    )
+    .unwrap()
+}
+
+fn m5_i0_assert_clock_and_cohort(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    claim: &ClaimId,
+    now_unix: u64,
+    expected_adjusted: u64,
+    expected_suspended: u64,
+) {
+    let clock = facts::load_claim_clock_view(conn, claim, freeze, now_unix).unwrap();
+    assert_eq!(clock.raw_wall_secs, Some(2_000));
+    assert_eq!(clock.adjusted_wall_secs, Some(expected_adjusted));
+    assert_eq!(clock.suspended_secs, expected_suspended);
+
+    let table = thala_domain::measurement::PriceTableRecord {
+        revision: "p".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let items = facts::load_cohort_items(conn, freeze, 500, &table, now_unix).unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.clocks, vec![clock]);
+    assert_eq!(item.raw_wall_secs, Some(2_000));
+    assert_eq!(item.adjusted_wall_secs, Some(expected_adjusted));
+}
+
+#[test]
+fn m5_i0_clock_and_cohort_preserve_isolation_incident_time() {
+    for (index, cause, expected_adjusted, expected_suspended) in [
+        (0, SuspensionCauseKind::IsolationIncident, 2_000, 0),
+        (1, SuspensionCauseKind::EnvelopeTrialUsage, 1_800, 200),
+        (2, SuspensionCauseKind::ExternalExhaustion, 2_000, 0),
+        (3, SuspensionCauseKind::ProviderThrottle, 2_000, 0),
+        (4, SuspensionCauseKind::Manual, 2_000, 0),
+    ] {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join(format!("clock-{index}.db"));
+        let conn = thala_store::connection::open_path(&path).unwrap();
+        let freeze = m5_i0_installed_with_clock(&conn, SuspensionClockKind::ExcludeSuspended);
+        let claim = m5_i0_submit_cohort_claim(&conn, &freeze, &format!("i0-clock-{index}"));
+        let span = write::start_suspension_if_none(&conn, cause, "clock test", 1_100).unwrap();
+        write::end_suspension(&conn, &span, "clock test complete", None, 1_300).unwrap();
+
+        m5_i0_assert_clock_and_cohort(
+            &conn,
+            &freeze,
+            &claim,
+            3_000,
+            expected_adjusted,
+            expected_suspended,
+        );
+    }
+}
+
+#[test]
+fn m5_i0_open_isolation_incident_span_does_not_deduct() {
+    for (index, suspension_clock, cause, expected_adjusted, expected_suspended) in [
+        (
+            0,
+            SuspensionClockKind::ExcludeSuspended,
+            SuspensionCauseKind::IsolationIncident,
+            2_000,
+            0,
+        ),
+        (
+            1,
+            SuspensionClockKind::ExcludeSuspended,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            100,
+            1_900,
+        ),
+        (
+            2,
+            SuspensionClockKind::CountSuspended,
+            SuspensionCauseKind::IsolationIncident,
+            2_000,
+            0,
+        ),
+        (
+            3,
+            SuspensionClockKind::CountSuspended,
+            SuspensionCauseKind::EnvelopeTrialUsage,
+            2_000,
+            1_900,
+        ),
+    ] {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join(format!("open-clock-{index}.db"));
+        let conn = thala_store::connection::open_path(&path).unwrap();
+        let freeze = m5_i0_installed_with_clock(&conn, suspension_clock);
+        let claim = m5_i0_submit_cohort_claim(&conn, &freeze, &format!("i0-open-{index}"));
+        write::start_suspension_if_none(&conn, cause, "open clock test", 1_100).unwrap();
+
+        m5_i0_assert_clock_and_cohort(
+            &conn,
+            &freeze,
+            &claim,
+            3_000,
+            expected_adjusted,
+            expected_suspended,
+        );
+    }
+}
+
+#[test]
+fn m5_i0_store_isolation_incident_span_roundtrip() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("isolation-incident.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let freeze = installed(&conn);
+
+    let span = write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::IsolationIncident,
+        "isolation incident",
+        1_000,
+    )
+    .unwrap();
+    let raw_cause: String = conn
+        .query_row(
+            "SELECT cause FROM suspension_spans WHERE span_id = ?1",
+            [&span],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_cause, "isolation_incident");
+    assert_eq!(
+        facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
+        vec![(
+            span.clone(),
+            SuspensionCauseKind::IsolationIncident,
+            1_000,
+            None,
+        )]
+    );
+
+    write::end_suspension(&conn, &span, "resolved", None, 1_300).unwrap();
+    assert!(is_refused(write::end_suspension(
+        &conn,
+        &span,
+        "duplicate close",
+        None,
+        1_400,
+    )));
+    assert_eq!(
+        facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
+        vec![(
+            span,
+            SuspensionCauseKind::IsolationIncident,
+            1_000,
+            Some(1_300),
+        )]
+    );
+}
+
+#[test]
+fn m5_i0_store_isolation_incident_respects_existing_open_span() {
+    for cause in [
+        SuspensionCauseKind::EnvelopeTrialUsage,
+        SuspensionCauseKind::ExternalExhaustion,
+        SuspensionCauseKind::ProviderThrottle,
+        SuspensionCauseKind::Manual,
+    ] {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("existing-suspension.db");
+        let conn = thala_store::connection::open_path(&path).unwrap();
+        let freeze = installed(&conn);
+        let span = write::start_suspension_if_none(&conn, cause, "existing", 1_000).unwrap();
+
+        assert!(is_refused(write::start_suspension_if_none(
+            &conn,
+            SuspensionCauseKind::IsolationIncident,
+            "isolation incident",
+            1_100,
+        )));
+        let raw: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT cause, ended_unix FROM suspension_spans WHERE span_id = ?1",
+                [&span],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            raw.0,
+            match cause {
+                SuspensionCauseKind::EnvelopeTrialUsage => "envelope_trial_usage",
+                SuspensionCauseKind::ExternalExhaustion => "external_exhaustion",
+                SuspensionCauseKind::ProviderThrottle => "provider_throttle",
+                SuspensionCauseKind::Manual => "manual",
+                SuspensionCauseKind::IsolationIncident => unreachable!(),
+            }
+        );
+        assert_eq!(raw.1, None);
+        assert_eq!(
+            facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
+            vec![(span.clone(), cause, 1_000, None)]
+        );
+
+        write::end_suspension(&conn, &span, "resolved", None, 1_200).unwrap();
+        let isolation_span = write::start_suspension_if_none(
+            &conn,
+            SuspensionCauseKind::IsolationIncident,
+            "isolation incident",
+            1_300,
+        )
+        .unwrap();
+        let spans = facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+        assert_eq!(
+            spans.last(),
+            Some(&(
+                isolation_span,
+                SuspensionCauseKind::IsolationIncident,
+                1_300,
+                None,
+            ))
+        );
+    }
+}
+
+#[test]
+fn m5_i0_store_suspension_unknown_cause_fails_closed() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("unknown-suspension-cause.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let freeze = installed(&conn);
+
+    let insert = conn.execute(
+        "INSERT INTO suspension_spans(
+             span_id, freeze_digest, cause, started_unix, start_reason
+         ) VALUES ('unknown-cause', ?1, 'unknown', 1000, 'injected for fail-closed test')",
+        [freeze.freeze_digest.to_string()],
+    );
+    let error = insert.expect_err("unknown cause must fail the SQL CHECK");
+    assert!(format!("{error:?}").contains("CHECK constraint failed: cause IN"));
+
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO suspension_spans(
+             span_id, freeze_digest, cause, started_unix, start_reason
+         ) VALUES ('unknown-cause', ?1, 'unknown', 1000, 'injected for fail-closed test')",
+        [freeze.freeze_digest.to_string()],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")
+        .unwrap();
+
+    assert!(facts::load_suspension_spans(&conn, &freeze.freeze_digest).is_err());
+}
+
 #[test]
 fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
     let conn = open_in_memory().unwrap();
@@ -4356,4 +4809,1179 @@ fn m5_wit_key_epoch_and_unpaired_u_unaffected_by_auto_rows() {
     }
     write::retract_intervention(&store, &auto.id, "so-2", "false positive", 310).unwrap();
     assert_eq!(write::witness_epoch(&store, table).unwrap(), 1);
+}
+
+// ---------------------------------------------------------------- rv5 #2：harvest 前摘要請求／答覆
+
+#[test]
+fn rv5_2_harvest_digest_request_answer_consume_state_machine() {
+    let connection = open_in_memory().unwrap();
+    par_seed(&connection, &["hd-claim"]);
+    par_job(&connection, "hd-claim", "hd-job", 1, 2);
+    let job = thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from("hd-job"),
+        attempt: 1,
+    };
+    use thala_store::facts::{
+        harvest_digest_answer, harvest_digest_consumed, latest_harvest_digest_request,
+        pending_harvest_digest_requests,
+    };
+    use thala_store::write::{
+        answer_harvest_digest, consume_harvest_digest, request_harvest_digest,
+    };
+
+    assert_eq!(
+        latest_harvest_digest_request(&connection, &job).unwrap(),
+        None
+    );
+    assert_eq!(request_harvest_digest(&connection, &job, 1).unwrap(), 1);
+    assert_eq!(
+        request_harvest_digest(&connection, &job, 2).unwrap(),
+        1,
+        "未採用前冪等"
+    );
+    assert_eq!(
+        pending_harvest_digest_requests(&connection).unwrap(),
+        vec![(job.clone(), 1)]
+    );
+    assert!(
+        consume_harvest_digest(&connection, &job, 1, 3).is_err(),
+        "尚無答覆不可採用"
+    );
+    assert!(
+        answer_harvest_digest(&connection, &job, 9, Err("x"), 3).is_err(),
+        "請求不存在"
+    );
+
+    assert!(answer_harvest_digest(
+        &connection,
+        &job,
+        1,
+        Ok((&"a".repeat(40), &"b".repeat(64))),
+        4
+    )
+    .unwrap());
+    assert!(
+        !answer_harvest_digest(&connection, &job, 1, Err("late"), 5).unwrap(),
+        "不覆寫既有答覆"
+    );
+    assert_eq!(
+        harvest_digest_answer(&connection, &job, 1).unwrap(),
+        Some(Ok(("a".repeat(40), "b".repeat(64))))
+    );
+    assert!(pending_harvest_digest_requests(&connection)
+        .unwrap()
+        .is_empty());
+    assert!(consume_harvest_digest(&connection, &job, 1, 6).unwrap());
+    assert!(!consume_harvest_digest(&connection, &job, 1, 7).unwrap());
+    assert!(harvest_digest_consumed(&connection, &job, 1).unwrap());
+
+    assert_eq!(
+        request_harvest_digest(&connection, &job, 8).unwrap(),
+        2,
+        "採用後須新序號"
+    );
+    assert!(answer_harvest_digest(&connection, &job, 2, Err("EACCES"), 9).unwrap());
+    assert_eq!(
+        harvest_digest_answer(&connection, &job, 2).unwrap(),
+        Some(Err("EACCES".to_owned())),
+        "計算失敗持久化"
+    );
+    // append-only：直接改寫／刪除被觸發器擋下。
+    assert!(connection
+        .execute("UPDATE harvest_digest_events SET detail = 'x'", [])
+        .is_err());
+    assert!(connection
+        .execute("DELETE FROM harvest_digest_events", [])
+        .is_err());
+}
+
+// ISO-1：僅 store 測試，不啟動程序、不需 root；資料全在記憶體或暫存 DB。
+fn iso5_job() -> (Connection, ClaimId, JobRef) {
+    let (conn, claim_facts, budget) = seeded_m3(4);
+    let dispatch = dispatch_record(&claim_facts, &budget, "iso5-job", 1);
+    write::dispatch_job(&conn, &dispatch, 8, 10).unwrap();
+    (conn, claim_facts.claim.id, dispatch.job.r#ref)
+}
+
+fn iso5_incident(conn: &Connection, claim: &ClaimId, job: &JobRef, phase: &str) -> String {
+    write::record_isolation_incident(conn, job, claim, phase, "leak", "peer readable", 20).unwrap()
+}
+
+// ISO-1 守衛測試刻意繞過 ISO-2 裁決／清理 API（不帶 supersede／釋放），直接以 transaction 與 witness 寫入 API 建立旁表前置。
+fn iso5_resolution(conn: &Connection, incident: &str, resolution: &str) {
+    let tx = conn.unchecked_transaction().unwrap();
+    let n = tx
+        .execute(
+            "INSERT INTO isolation_incident_resolutions VALUES (?1, ?2, 'owner decision', 30, 300)",
+            params![incident, resolution],
+        )
+        .unwrap();
+    write::witness_bump(&tx, "isolation_incident_resolutions", n).unwrap();
+    tx.commit().unwrap();
+}
+
+fn iso5_cleanup(conn: &Connection, incident: &str) {
+    let tx = conn.unchecked_transaction().unwrap();
+    let n = tx
+        .execute(
+            "INSERT INTO isolation_incident_cleanups VALUES (?1, 40, 400, 'attempt removed')",
+            [incident],
+        )
+        .unwrap();
+    write::witness_bump(&tx, "isolation_incident_cleanups", n).unwrap();
+    tx.commit().unwrap();
+}
+
+fn iso5_lease_held(conn: &Connection) -> bool {
+    count(
+        conn,
+        "SELECT count(*) FROM uid_leases WHERE released_seq IS NULL",
+    ) == 1
+}
+
+#[test]
+fn m5_iso5_incident_retry_is_idempotent_and_preserves_first_detection() {
+    let (conn, claim, job) = iso5_job();
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let original = facts::load_isolation_incidents(&conn).unwrap();
+    let audit_before = count(&conn, "SELECT count(*) FROM mutation_audit");
+    assert_eq!(
+        write::record_isolation_incident(
+            &conn,
+            &job,
+            &claim,
+            "before_agent",
+            "residue",
+            "later observation",
+            99
+        )
+        .unwrap(),
+        incident
+    );
+    assert_eq!(facts::load_isolation_incidents(&conn).unwrap(), original);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM mutation_audit"),
+        audit_before
+    );
+    assert_eq!(original.len(), 1);
+    let row = &original[0];
+    assert_eq!((&row.0, &row.1, &row.2), (&incident, &job, &claim));
+    assert_eq!(
+        (&*row.3, &*row.4, &*row.5, row.6),
+        ("before_agent", "leak", "peer readable", 20)
+    );
+    assert!(row.7 .0 > 0);
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_incident_phases_and_history_are_independent_of_resolution_and_cleanup() {
+    let (conn, claim, job) = iso5_job();
+    let phases = [
+        "before_agent",
+        "agent_exited",
+        "before_harvest",
+        "launch_prepare",
+    ];
+    let incidents: Vec<_> = phases
+        .iter()
+        .map(|phase| iso5_incident(&conn, &claim, &job, phase))
+        .collect();
+    assert_eq!(incidents.iter().collect::<BTreeSet<_>>().len(), 4);
+    iso5_resolution(&conn, &incidents[0], "retry");
+    iso5_resolution(&conn, &incidents[1], "withdraw");
+    iso5_cleanup(&conn, &incidents[1]);
+    iso5_cleanup(&conn, &incidents[2]); // 清理證據不等於 owner 已裁決。
+    let all = facts::load_isolation_incidents(&conn).unwrap();
+    assert_eq!(all.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), phases);
+    assert!(all.windows(2).all(|r| r[0].7 < r[1].7));
+    assert_eq!(
+        facts::load_unresolved_isolation_incidents(&conn).unwrap(),
+        all[2..]
+    );
+    assert_eq!(
+        facts::load_isolation_incidents_pending_cleanup(&conn).unwrap(),
+        vec![all[0].clone(), all[3].clone()]
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    // 同 key 在裁決／清理後重送仍是同一筆事故。
+    assert_eq!(iso5_incident(&conn, &claim, &job, phases[1]), incidents[1]);
+    assert_eq!(facts::load_isolation_incidents(&conn).unwrap().len(), 4);
+}
+
+#[test]
+fn m5_iso5_incident_fk_checks_and_invalid_inputs_leave_no_partial_writes() {
+    let (conn, claim, job) = iso5_job();
+    let missing = JobRef {
+        job: JobId::from("missing-job"),
+        attempt: 1,
+    };
+    let wrong_attempt = JobRef {
+        attempt: 2,
+        ..job.clone()
+    };
+    for absent in [&missing, &wrong_attempt] {
+        assert!(write::record_isolation_incident(
+            &conn,
+            absent,
+            &claim,
+            "before_agent",
+            "leak",
+            "failure",
+            20
+        )
+        .is_err());
+        let error = conn.execute(
+            "INSERT INTO isolation_incidents VALUES ('invalid', ?1, ?2, ?3, 'before_agent', 'leak', 'failure', 20, 200)",
+            params![absent.job.as_ref(), absent.attempt, claim.as_ref()],
+        ).unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    }
+    for (phase, kind, reason) in [
+        ("unknown", "leak", "failure"),
+        ("before_agent", "unknown", "failure"),
+        ("before_agent", "leak", ""),
+    ] {
+        assert!(
+            write::record_isolation_incident(&conn, &job, &claim, phase, kind, reason, 20).is_err()
+        );
+    }
+    assert!(write::record_isolation_incident(
+        &conn,
+        &job,
+        &claim,
+        "before_agent",
+        "leak",
+        "failure",
+        u64::MAX
+    )
+    .is_err());
+    assert!(write::record_isolation_incident(
+        &conn,
+        &job,
+        &ClaimId::from("other-claim"),
+        "before_agent",
+        "leak",
+        "failure",
+        20
+    )
+    .is_err());
+    for table in [
+        "isolation_incident_resolutions",
+        "isolation_incident_cleanups",
+    ] {
+        let values = if table.ends_with("resolutions") {
+            "'missing', 'retry', 'note', 30, 300"
+        } else {
+            "'missing', 40, 400, 'cleaned'"
+        };
+        let error = conn
+            .execute(&format!("INSERT INTO {table} VALUES ({values})"), [])
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    }
+    assert!(facts::load_isolation_incidents(&conn).unwrap().is_empty());
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_incident_all_kinds_are_recordable() {
+    for kind in [
+        "leak",
+        "residue",
+        "missing",
+        "diverged",
+        "probe_error",
+        "probe_rejected",
+        "lease_unsafe",
+        "credential_failed",
+    ] {
+        let (conn, claim, job) = iso5_job();
+        write::record_isolation_incident(
+            &conn,
+            &job,
+            &claim,
+            "launch_prepare",
+            kind,
+            "failure",
+            20,
+        )
+        .unwrap();
+        assert_eq!(facts::load_isolation_incidents(&conn).unwrap()[0].4, kind);
+        assert!(facts::witness_check(&conn).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn m5_iso5_incident_tables_are_append_only_and_audit_pairs_match() {
+    let (conn, claim, job) = iso5_job();
+    let incident = iso5_incident(&conn, &claim, &job, "launch_prepare");
+    for (resolution, note) in [("unknown", "note"), ("retry", "")] {
+        assert!(conn
+            .execute(
+                "INSERT INTO isolation_incident_resolutions VALUES (?1, ?2, ?3, 30, 300)",
+                params![incident, resolution, note]
+            )
+            .is_err());
+    }
+    iso5_resolution(&conn, &incident, "retry");
+    iso5_cleanup(&conn, &incident);
+    for table in [
+        "isolation_incidents",
+        "isolation_incident_resolutions",
+        "isolation_incident_cleanups",
+    ] {
+        let before = count(&conn, "SELECT count(*) FROM mutation_audit");
+        for sql in [
+            format!("UPDATE {table} SET incident_id = incident_id"),
+            format!("DELETE FROM {table}"),
+            format!("INSERT OR REPLACE INTO {table} SELECT * FROM {table}"),
+        ] {
+            assert!(conn.execute(&sql, []).is_err(), "{sql}");
+        }
+        assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), before);
+        assert_eq!(count(&conn, &format!("SELECT count(*) FROM {table}")), 1);
+        let paired: (i64, i64) = conn.query_row(
+            "SELECT sum(kind='observed'), sum(kind='attested') FROM mutation_audit WHERE table_name=?1 AND op='insert'",
+            [table], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(paired, (1, 1), "{table}");
+    }
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_incident_uncleaned_holds_uid_through_supersede_cancel_and_clear_pending() {
+    for action in ["supersede", "cancel", "clear_pending"] {
+        for resolution in [None, Some("retry"), Some("withdraw")] {
+            let (conn, claim, job) = iso5_job();
+            assert!(write::begin_launch_with_uid_pool(
+                &conn,
+                &job,
+                JobIsolation::UidSeparated,
+                &[(23001, 23001)]
+            )
+            .unwrap());
+            let first = iso5_incident(&conn, &claim, &job, "before_agent");
+            let second = iso5_incident(&conn, &claim, &job, "launch_prepare");
+            iso5_cleanup(&conn, &first); // 有一筆清理仍不夠；另一 phase 必須繼續持有。
+            if let Some(resolution) = resolution {
+                iso5_resolution(&conn, &second, resolution);
+            }
+            if action != "clear_pending" {
+                write::clear_launch_pending(&conn, &job).unwrap();
+            }
+            if action == "supersede" {
+                write::supersede_ready_job(&conn, &job, 50).unwrap();
+            } else {
+                write::cancel_claim(&conn, &claim, "operator withdraw", 50, 60).unwrap();
+            }
+            if action == "clear_pending" {
+                write::clear_launch_pending(&conn, &job).unwrap();
+            }
+            assert!(
+                iso5_lease_held(&conn),
+                "{action} / {resolution:?}: uncleaned incident must hold UID"
+            );
+            let current: bool = conn
+                .query_row(
+                    "SELECT is_current FROM jobs WHERE job_id=?1 AND attempt=?2",
+                    params![job.job.as_ref(), job.attempt],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!current, "supersede/cancel must still commit");
+            if action != "supersede" {
+                assert!(facts::load_claim_facts(&conn, &claim)
+                    .unwrap()
+                    .claim
+                    .closure
+                    .is_some());
+            }
+            assert!(facts::witness_check(&conn).unwrap().is_empty());
+            // 全部清理後，既有釋放入口可重試；不依賴是否已裁決。
+            iso5_cleanup(&conn, &second);
+            write::supersede_ready_job(&conn, &job, 60).unwrap();
+            assert!(!iso5_lease_held(&conn));
+        }
+    }
+}
+
+#[test]
+fn m5_iso5_incident_absent_keeps_existing_unlaunched_release_behavior() {
+    for action in ["supersede", "cancel", "clear_pending"] {
+        let (conn, claim, job) = iso5_job();
+        assert!(write::begin_launch_with_uid_pool(
+            &conn,
+            &job,
+            JobIsolation::UidSeparated,
+            &[(23001, 23001)]
+        )
+        .unwrap());
+        if action != "clear_pending" {
+            write::clear_launch_pending(&conn, &job).unwrap();
+        }
+        if action == "supersede" {
+            write::supersede_ready_job(&conn, &job, 50).unwrap();
+        } else {
+            write::cancel_claim(&conn, &claim, "operator withdraw", 50, 60).unwrap();
+        }
+        if action == "clear_pending" {
+            write::clear_launch_pending(&conn, &job).unwrap();
+        }
+        assert!(!iso5_lease_held(&conn), "{action}");
+        assert!(facts::witness_check(&conn).unwrap().is_empty());
+    }
+}
+
+// ISO-2：owner 裁決（retry／withdraw）與 root daemon 清理紀錄的原子 store 操作；只用記憶體 DB。
+const ISO5_UID_POOL: &[(u32, u32)] = &[(23001, 23001)];
+const ISO5_RELEASED: [&str; 5] = ["estimate", "reserve", "bind", "settle", "release"];
+
+// daemon 偵測事故後已清除 launch 中登記（B3）；attempt 仍為 Ready、UID 仍持有。
+fn iso5_unlaunched(conn: &Connection, job: &JobRef) {
+    assert!(write::begin_launch_with_uid_pool(
+        conn,
+        job,
+        JobIsolation::UidSeparated,
+        ISO5_UID_POOL
+    )
+    .unwrap());
+    write::clear_launch_pending(conn, job).unwrap();
+}
+
+fn iso5_pi_job() -> (Connection, ClaimId, JobRef) {
+    let (conn, claim_facts, budget) = seeded_m3(4);
+    let api = Budget::new(
+        BudgetId::from("api:pi:p:v1"),
+        BudgetScope::Api,
+        BudgetOwner::Api {
+            provider: "pi:p".into(),
+        },
+        Units(200),
+    )
+    .unwrap();
+    write::insert_budget(&conn, &api).unwrap();
+    let mut dispatch = dispatch_record(&claim_facts, &budget, "iso5-pi", 1);
+    dispatch.job.agent_model = thala_domain::authorization::AgentModel {
+        harness: "pi".into(),
+        model: "test-model".into(),
+    };
+    let mapping = common::m3::pi_provider_mapping(&dispatch.job.agent_model);
+    assert_eq!(
+        write::dispatch_job_with_api_budget(
+            &conn,
+            &dispatch,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &mapping
+        )
+        .unwrap(),
+        write::DispatchOutcome::Dispatched
+    );
+    (conn, claim_facts.claim.id, dispatch.job.r#ref)
+}
+
+fn iso5_ledger_kinds(conn: &Connection, reservation: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare("SELECT kind FROM budget_ledger WHERE reservation_id = ?1 ORDER BY seq")
+        .unwrap();
+    let kinds = statement
+        .query_map([reservation], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    kinds
+}
+
+fn iso5_job_current(conn: &Connection, job: &JobRef) -> bool {
+    conn.query_row(
+        "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn iso5_claim_open(conn: &Connection, claim: &ClaimId) -> bool {
+    conn.query_row(
+        "SELECT closure_kind IS NULL FROM claims WHERE claim_id = ?1",
+        [claim.as_ref()],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn iso5_resolution_row(conn: &Connection, incident: &str) -> Option<(String, String, i64, i64)> {
+    conn.query_row(
+        "SELECT resolution, note, resolved_unix, resolved_seq
+         FROM isolation_incident_resolutions WHERE incident_id = ?1",
+        [incident],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()
+    .unwrap()
+}
+
+fn iso5_cleanup_row(conn: &Connection, incident: &str) -> Option<(i64, i64, String)> {
+    conn.query_row(
+        "SELECT cleaned_unix, cleaned_seq, detail FROM isolation_incident_cleanups
+         WHERE incident_id = ?1",
+        [incident],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .unwrap()
+}
+
+fn iso5_next_seq(conn: &Connection) -> i64 {
+    count(conn, "SELECT next FROM sequence WHERE name = 'facts'")
+}
+
+fn iso5_active_subscriptions(conn: &Connection) -> i64 {
+    count(
+        conn,
+        "SELECT count(*) FROM subscription_reservations WHERE released_seq IS NULL",
+    )
+}
+
+#[test]
+fn m5_iso5_resolve_retry_supersedes_attempt_and_recovers_reservations_while_holding_uid() {
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    assert_eq!(
+        iso5_ledger_kinds(&conn, "reservation-iso5-job-1"),
+        ["estimate", "reserve"]
+    );
+    assert_eq!(iso5_active_subscriptions(&conn), 1);
+
+    let seq =
+        write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+
+    assert_eq!(
+        iso5_resolution_row(&conn, &incident),
+        Some(("retry".into(), "owner retry".into(), 30, seq.0 as i64))
+    );
+    assert!(
+        !iso5_job_current(&conn, &job),
+        "舊 Ready attempt 不得再是 current"
+    );
+    assert!(iso5_claim_open(&conn, &claim), "retry 不結案");
+    assert_eq!(
+        iso5_ledger_kinds(&conn, "reservation-iso5-job-1"),
+        ISO5_RELEASED
+    );
+    assert_eq!(iso5_active_subscriptions(&conn), 0);
+    assert!(iso5_lease_held(&conn), "未清理前 UID 必須保持持有");
+    assert!(facts::load_unresolved_isolation_incidents(&conn)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        facts::load_isolation_incidents_pending_cleanup(&conn)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_retry_recovers_api_reservation_while_holding_uid() {
+    let (conn, claim, job) = iso5_pi_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "launch_prepare");
+    assert_eq!(
+        iso5_ledger_kinds(&conn, "api:iso5-pi:1"),
+        ["estimate", "reserve"]
+    );
+
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+
+    assert_eq!(iso5_ledger_kinds(&conn, "api:iso5-pi:1"), ISO5_RELEASED);
+    assert_eq!(
+        iso5_ledger_kinds(&conn, "reservation-iso5-pi-1"),
+        ISO5_RELEASED
+    );
+    assert!(!iso5_job_current(&conn, &job));
+    assert!(iso5_lease_held(&conn));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_cleanup_after_retry_releases_uid_and_replays_idempotently() {
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+    assert!(iso5_lease_held(&conn));
+
+    let cleaned =
+        write::record_isolation_cleanup(&conn, &incident, "attempt home removed", 40).unwrap();
+
+    assert_eq!(
+        iso5_cleanup_row(&conn, &incident),
+        Some((40, cleaned.0 as i64, "attempt home removed".into()))
+    );
+    assert!(!iso5_lease_held(&conn), "清理完成後釋放 UID");
+    // 同一交易：UID 釋放序號緊接在 cleanup 之後。
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT released_seq FROM uid_leases WHERE released_seq IS NOT NULL"
+        ),
+        cleaned.0 as i64 + 1
+    );
+    assert!(facts::load_isolation_incidents_pending_cleanup(&conn)
+        .unwrap()
+        .is_empty());
+
+    let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+    let next = iso5_next_seq(&conn);
+    assert_eq!(
+        write::record_isolation_cleanup(&conn, &incident, "later detail", 99).unwrap(),
+        cleaned
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+    assert_eq!(iso5_next_seq(&conn), next);
+    assert_eq!(
+        iso5_cleanup_row(&conn, &incident),
+        Some((40, cleaned.0 as i64, "attempt home removed".into()))
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_cleanup_before_retry_keeps_uid_until_attempt_superseded() {
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+
+    write::record_isolation_cleanup(&conn, &incident, "attempt home removed", 40).unwrap();
+    // attempt 仍是開放 claim 的 current Ready：清理證據已在，UID 留待裁決後由 supersede 釋放。
+    assert!(iso5_job_current(&conn, &job));
+    assert!(iso5_lease_held(&conn));
+
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 50, 0).unwrap();
+    assert!(!iso5_job_current(&conn, &job));
+    assert!(!iso5_lease_held(&conn));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_withdraw_closes_claim_and_holds_uid_until_cleanup() {
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+
+    let seq =
+        write::resolve_isolation_incident(&conn, &incident, "withdraw", "owner withdraw", 30, 60)
+            .unwrap();
+
+    assert_eq!(
+        iso5_resolution_row(&conn, &incident),
+        Some(("withdraw".into(), "owner withdraw".into(), 30, seq.0 as i64))
+    );
+    let closure = facts::load_claim_facts(&conn, &claim)
+        .unwrap()
+        .claim
+        .closure
+        .expect("withdraw 必須結案");
+    let Closure::Reject { reason, decided_by } = closure else {
+        panic!("withdraw 走既有撤回語意（Reject）：{closure:?}");
+    };
+    assert!(decided_by.as_ref().starts_with("cancel-"), "{decided_by}");
+    assert!(reason.as_str().contains(&incident), "{reason}");
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM decisions WHERE origin = 'main_agent_cli'"
+        ),
+        1
+    );
+    assert!(!iso5_job_current(&conn, &job));
+    assert_eq!(
+        iso5_ledger_kinds(&conn, "reservation-iso5-job-1"),
+        ISO5_RELEASED
+    );
+    assert_eq!(iso5_active_subscriptions(&conn), 0);
+    assert!(iso5_lease_held(&conn), "withdraw 不代表已清理");
+
+    write::record_isolation_cleanup(&conn, &incident, "attempt home removed", 40).unwrap();
+    assert!(!iso5_lease_held(&conn));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_replay_returns_existing_resolution_without_writes() {
+    for resolution in ["retry", "withdraw"] {
+        let (conn, claim, job) = iso5_job();
+        iso5_unlaunched(&conn, &job);
+        let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+        let first =
+            write::resolve_isolation_incident(&conn, &incident, resolution, "first note", 30, 0)
+                .unwrap();
+        let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+        let next = iso5_next_seq(&conn);
+
+        assert_eq!(
+            write::resolve_isolation_incident(&conn, &incident, resolution, "second note", 99, 0)
+                .unwrap(),
+            first,
+            "{resolution}"
+        );
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM mutation_audit"),
+            audit,
+            "{resolution}"
+        );
+        assert_eq!(iso5_next_seq(&conn), next, "{resolution}");
+        assert_eq!(
+            iso5_resolution_row(&conn, &incident),
+            Some((resolution.into(), "first note".into(), 30, first.0 as i64))
+        );
+        assert!(facts::witness_check(&conn).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn m5_iso5_resolve_opposite_resolution_is_refused() {
+    for (first, second) in [("retry", "withdraw"), ("withdraw", "retry")] {
+        let (conn, claim, job) = iso5_job();
+        iso5_unlaunched(&conn, &job);
+        let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+        let seq =
+            write::resolve_isolation_incident(&conn, &incident, first, "first", 30, 0).unwrap();
+        let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+
+        assert!(
+            is_refused(write::resolve_isolation_incident(
+                &conn, &incident, second, "second", 40, 0
+            )),
+            "{first}→{second}"
+        );
+        assert_eq!(
+            iso5_resolution_row(&conn, &incident),
+            Some((first.into(), "first".into(), 30, seq.0 as i64))
+        );
+        assert_eq!(iso5_claim_open(&conn, &claim), first == "retry");
+        assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+        assert!(facts::witness_check(&conn).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn m5_iso5_resolve_claim_closed_by_cancel_refuses_retry_and_withdraw_only_records() {
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    write::cancel_claim(&conn, &claim, "operator withdraw", 50, 60).unwrap();
+    let closure_seq = count(&conn, "SELECT closure_seq FROM claims");
+    let decisions = count(&conn, "SELECT count(*) FROM decisions");
+    let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+
+    assert!(is_refused(write::resolve_isolation_incident(
+        &conn,
+        &incident,
+        "retry",
+        "owner retry",
+        60,
+        0
+    )));
+    assert_eq!(iso5_resolution_row(&conn, &incident), None);
+    assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+
+    let seq =
+        write::resolve_isolation_incident(&conn, &incident, "withdraw", "owner withdraw", 70, 60)
+            .unwrap();
+    assert_eq!(
+        iso5_resolution_row(&conn, &incident),
+        Some(("withdraw".into(), "owner withdraw".into(), 70, seq.0 as i64))
+    );
+    assert_eq!(count(&conn, "SELECT closure_seq FROM claims"), closure_seq);
+    assert_eq!(count(&conn, "SELECT count(*) FROM decisions"), decisions);
+    assert!(iso5_lease_held(&conn));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_launched_attempt_retry_marks_claim_facts_and_keeps_uid_held() {
+    let (conn, claim, job) = iso5_job();
+    assert!(write::begin_launch_with_uid_pool(
+        &conn,
+        &job,
+        JobIsolation::UidSeparated,
+        ISO5_UID_POOL
+    )
+    .unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "runtime-iso5".into(),
+        pid: 401,
+        process_start_time: 402,
+        process_group_id: 403,
+        nonce: "nonce-iso5".into(),
+    };
+    write::launch_job(&conn, &job, &envelope, 12).unwrap();
+    let incident = iso5_incident(&conn, &claim, &job, "agent_exited");
+    let ledger = iso5_ledger_kinds(&conn, "reservation-iso5-job-1");
+
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+    // 已啟動的 attempt 沒有 Ready attempt 可 supersede；facts 仍標記 owner retry 裁決。
+    assert!(iso5_job_current(&conn, &job));
+    assert_eq!(iso5_ledger_kinds(&conn, "reservation-iso5-job-1"), ledger);
+    assert!(iso5_claim_open(&conn, &claim));
+    assert_eq!(
+        facts::load_claim_facts(&conn, &claim)
+            .unwrap()
+            .isolation_retried_attempts,
+        [job.clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "Core needs the retry-resolved attempt while retaining the full result history"
+    );
+
+    // 已啟動 attempt 的 UID 由既有 process 回收路徑釋放；清理紀錄不得繞過。
+    write::record_isolation_cleanup(&conn, &incident, "attempt home removed", 40).unwrap();
+    assert!(iso5_lease_held(&conn));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn m5_iso5_resolve_invalid_inputs_are_refused_without_writes() {
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+    let next = iso5_next_seq(&conn);
+
+    assert!(is_refused(write::resolve_isolation_incident(
+        &conn, "missing", "retry", "note", 30, 0
+    )));
+    for (resolution, note) in [("unknown", "note"), ("retry", ""), ("withdraw", "  ")] {
+        assert!(
+            is_refused(write::resolve_isolation_incident(
+                &conn, &incident, resolution, note, 30, 0
+            )),
+            "{resolution:?} {note:?}"
+        );
+    }
+    assert!(
+        write::resolve_isolation_incident(&conn, &incident, "retry", "note", u64::MAX, 0).is_err()
+    );
+    assert!(
+        write::resolve_isolation_incident(&conn, &incident, "withdraw", "note", 30, u64::MAX)
+            .is_err()
+    );
+    assert!(is_refused(write::record_isolation_cleanup(
+        &conn, "missing", "detail", 40
+    )));
+    assert!(write::record_isolation_cleanup(&conn, &incident, "detail", u64::MAX).is_err());
+
+    assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+    assert_eq!(iso5_next_seq(&conn), next);
+    assert_eq!(iso5_resolution_row(&conn, &incident), None);
+    assert_eq!(iso5_cleanup_row(&conn, &incident), None);
+    assert!(iso5_job_current(&conn, &job));
+    assert!(iso5_claim_open(&conn, &claim));
+    assert!(iso5_lease_held(&conn));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+// 兩交易實作的反例：後半段失敗時前半段已提交。以 TEMP trigger 在後半段注入失敗，
+// 斷言裁決／清理紀錄一併回滾；成功時後半段的序號緊接裁決序號（中間沒有別的交易）。
+#[test]
+fn m5_iso5_resolve_retry_withdraw_and_cleanup_commit_in_single_transaction() {
+    let inject = |conn: &Connection, on: &str| {
+        conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER iso5_inject BEFORE UPDATE OF {on}
+             BEGIN SELECT RAISE(ABORT, 'iso5 injected'); END;"
+        ))
+        .unwrap();
+    };
+    let lift = |conn: &Connection| conn.execute_batch("DROP TRIGGER temp.iso5_inject").unwrap();
+
+    // retry：supersede 的 jobs 更新失敗 → resolution 不得留下。
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+    inject(&conn, "is_current ON jobs");
+    assert!(
+        write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).is_err()
+    );
+    lift(&conn);
+    assert_eq!(iso5_resolution_row(&conn, &incident), None);
+    assert!(iso5_job_current(&conn, &job));
+    assert_eq!(
+        iso5_ledger_kinds(&conn, "reservation-iso5-job-1"),
+        ["estimate", "reserve"]
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+    let seq =
+        write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+    let mut written: Vec<i64> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT seq FROM budget_ledger WHERE reservation_id = 'reservation-iso5-job-1'
+                   AND kind IN ('bind','settle','release')
+                 UNION ALL SELECT released_seq FROM subscription_reservations",
+            )
+            .unwrap();
+        let seqs = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        seqs
+    };
+    written.sort_unstable();
+    let expected: Vec<i64> = (1..=written.len() as i64)
+        .map(|n| seq.0 as i64 + n)
+        .collect();
+    assert_eq!(written, expected, "supersede 與 resolution 同一交易");
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+
+    // cleanup：UID 釋放失敗 → cleanup 不得留下。
+    let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+    inject(&conn, "released_seq ON uid_leases");
+    assert!(write::record_isolation_cleanup(&conn, &incident, "removed", 40).is_err());
+    lift(&conn);
+    assert_eq!(iso5_cleanup_row(&conn, &incident), None);
+    assert!(iso5_lease_held(&conn));
+    assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+
+    // withdraw：結案更新失敗 → resolution 與 decision 都不得留下。
+    let (conn, claim, job) = iso5_job();
+    iso5_unlaunched(&conn, &job);
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let audit = count(&conn, "SELECT count(*) FROM mutation_audit");
+    inject(&conn, "closure_kind ON claims");
+    assert!(write::resolve_isolation_incident(
+        &conn,
+        &incident,
+        "withdraw",
+        "owner withdraw",
+        30,
+        60
+    )
+    .is_err());
+    lift(&conn);
+    assert_eq!(iso5_resolution_row(&conn, &incident), None);
+    assert!(iso5_claim_open(&conn, &claim));
+    assert!(iso5_job_current(&conn, &job));
+    assert_eq!(count(&conn, "SELECT count(*) FROM decisions"), 0);
+    assert_eq!(count(&conn, "SELECT count(*) FROM mutation_audit"), audit);
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+}
+
+// ISO-3：ClaimFacts 共同載入器只帶本 claim 尚未裁決的事故；清理證據不等於裁決，裁決後歷史仍保留。
+fn iso5_other_claim_job(conn: &Connection, claim: &ClaimId) -> (ClaimId, JobRef) {
+    let loaded = facts::load_claim_facts(conn, claim).unwrap();
+    let mut other = loaded.claim.clone();
+    other.id = ClaimId::from("claim-iso5-other");
+    other.root = other.id.clone();
+    write::insert_claim(conn, &other).unwrap();
+    write::insert_authorization_version(
+        conn,
+        &other.id,
+        other.authorization_version,
+        &loaded.authorization,
+    )
+    .unwrap();
+    let mut job = loaded.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from("iso5-other-job"),
+        attempt: 1,
+    };
+    job.claim = other.id.clone();
+    job.reservation = ReservationId::from("reservation-iso5-other");
+    job.current = false;
+    write::insert_job(conn, &job).unwrap();
+    (other.id, job.r#ref)
+}
+
+fn iso5_facts_incident(
+    id: &str,
+    job: &JobRef,
+    kind: &str,
+) -> thala_domain::facts::IsolationIncidentRecord {
+    thala_domain::facts::IsolationIncidentRecord {
+        incident_id: id.to_owned(),
+        job: job.job.clone(),
+        attempt: job.attempt,
+        kind: kind.to_owned(),
+    }
+}
+
+#[test]
+fn m5_iso5_facts_loader_lists_only_unresolved_incidents_of_this_claim() {
+    let (conn, claim, job) = iso5_job();
+    assert!(facts::load_claim_facts(&conn, &claim)
+        .unwrap()
+        .unresolved_isolation_incidents
+        .is_empty());
+    let (other_claim, other_job) = iso5_other_claim_job(&conn, &claim);
+    let resolved = iso5_incident(&conn, &claim, &job, "before_agent");
+    let other = write::record_isolation_incident(
+        &conn,
+        &other_job,
+        &other_claim,
+        "before_agent",
+        "residue",
+        "foreign residue",
+        21,
+    )
+    .unwrap();
+    let cleaned = write::record_isolation_incident(
+        &conn,
+        &job,
+        &claim,
+        "agent_exited",
+        "diverged",
+        "peer mode changed",
+        22,
+    )
+    .unwrap();
+    let pending = write::record_isolation_incident(
+        &conn,
+        &job,
+        &claim,
+        "before_harvest",
+        "missing",
+        "no before_harvest digest",
+        23,
+    )
+    .unwrap();
+    iso5_resolution(&conn, &resolved, "retry");
+    iso5_cleanup(&conn, &cleaned); // 清理證據不等於 owner 已裁決。
+
+    let loaded = facts::load_claim_facts(&conn, &claim).unwrap();
+    assert_eq!(
+        loaded.unresolved_isolation_incidents,
+        vec![
+            iso5_facts_incident(&cleaned, &job, "diverged"),
+            iso5_facts_incident(&pending, &job, "missing"),
+        ],
+        "本 claim 未裁決者依 detected_seq；已裁決與他 claim 的事故不在其中"
+    );
+    assert_eq!(
+        facts::load_claim_facts(&conn, &other_claim)
+            .unwrap()
+            .unresolved_isolation_incidents,
+        vec![iso5_facts_incident(&other, &other_job, "residue")]
+    );
+    // 歷史（suspect 的來源）不因裁決或清理而隱藏。
+    assert_eq!(facts::load_isolation_incidents(&conn).unwrap().len(), 4);
+}
+
+#[test]
+fn m5_iso5_facts_loader_tracks_retry_attempts_without_changing_history() {
+    use thala_domain::job::JobRef;
+
+    let (conn, claim, job) = iso5_job();
+    let loaded_before = facts::load_claim_facts(&conn, &claim).unwrap();
+    let add_job = |id: &str| {
+        let mut record = loaded_before.jobs[0].clone();
+        record.r#ref = JobRef {
+            job: JobId::from(id),
+            attempt: 1,
+        };
+        record.reservation = ReservationId::from(format!("reservation-{id}"));
+        write::insert_job(&conn, &record).unwrap();
+        record.r#ref
+    };
+    let withdrawn_job = add_job("iso5-withdraw-job");
+    let unresolved_job = add_job("iso5-unresolved-job");
+    let retry_incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let withdraw_incident = iso5_incident(&conn, &claim, &withdrawn_job, "before_agent");
+    let pending_incident = iso5_incident(&conn, &claim, &unresolved_job, "before_agent");
+
+    iso5_resolution(&conn, &retry_incident, "retry");
+    iso5_resolution(&conn, &withdraw_incident, "withdraw");
+
+    let loaded = facts::load_claim_facts(&conn, &claim).unwrap();
+    assert_eq!(
+        loaded.isolation_retried_attempts,
+        [job.clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<JobRef>>()
+    );
+    assert!(loaded
+        .unresolved_isolation_incidents
+        .iter()
+        .all(|incident| {
+            incident.incident_id != retry_incident && incident.incident_id != withdraw_incident
+        }));
+    assert!(loaded
+        .unresolved_isolation_incidents
+        .iter()
+        .any(|incident| incident.incident_id == pending_incident));
+
+    let encoded = serde_json::to_value(&loaded).unwrap();
+    assert!(encoded["isolation_retried_attempts"].is_array());
+    let decoded: ClaimFacts = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        decoded.isolation_retried_attempts,
+        loaded.isolation_retried_attempts
+    );
+
+    let mut empty_facts = loaded.clone();
+    empty_facts.isolation_retried_attempts.clear();
+    let empty_json = serde_json::to_value(&empty_facts).unwrap();
+    assert!(empty_json.get("isolation_retried_attempts").is_none());
+    let mut legacy_json = serde_json::to_value(&loaded).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("isolation_retried_attempts");
+    let empty: ClaimFacts = serde_json::from_value(legacy_json).unwrap();
+    assert!(empty.isolation_retried_attempts.is_empty());
+    assert!(serde_json::to_value(empty)
+        .unwrap()
+        .get("isolation_retried_attempts")
+        .is_none());
+}
+
+#[test]
+fn m5_iso5_facts_loaded_incident_blocks_claim_until_owner_resolution() {
+    use thala_domain::next_step::{derive_next_step, BlockedReason, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+
+    let derive = |loaded: &ClaimFacts| {
+        let git = facts_git_for_test(loaded);
+        match derive_next_step(loaded, &git, &DeterministicFallback) {
+            Derivation::Continue(step) => step.actions().to_vec(),
+            Derivation::Close(closure) => panic!("open claim closed: {closure:?}"),
+        }
+    };
+    let (conn, claim, job) = iso5_job();
+    let incident = iso5_incident(&conn, &claim, &job, "before_agent");
+    let blocked = derive(&facts::load_claim_facts(&conn, &claim).unwrap());
+    assert_eq!(
+        blocked,
+        vec![NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident {
+                job: job.clone(),
+                kind: "leak".into(),
+            },
+        }]
+    );
+
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner retry", 30, 0).unwrap();
+    let loaded = facts::load_claim_facts(&conn, &claim).unwrap();
+    assert!(loaded.unresolved_isolation_incidents.is_empty());
+    assert!(!derive(&loaded).iter().any(|action| matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident { .. }
+        }
+    )));
+    let history = facts::load_isolation_incidents(&conn).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!((&history[0].0, &history[0].1), (&incident, &job));
 }

@@ -7,7 +7,7 @@ use crate::decision::Decision;
 use crate::evidence::Evidence;
 use crate::gate::{Gate, GateIdentity};
 use crate::git_operation::GitOperation;
-use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, Seq};
+use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, JobId, Seq};
 use crate::job::{Job, JobResult};
 use crate::judgment::Judgment;
 use crate::merge_queue::MergeQueueView;
@@ -90,6 +90,25 @@ pub struct ClaimFacts {
     /// M5 additive（WP16 CC1b）：子 claim 的父 plan 是否宣告其 ChildOutput；非 spawned claim 為 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_declares_child_output: Option<bool>,
+    /// ISO-3 additive：store 由 isolation_incidents 讀出本 claim 尚無 resolution 的事故（依 detected_seq）。
+    /// 非空時 Core 推導整張開放 claim 受阻；已裁決的歷史事故不在此列。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_isolation_incidents: Vec<IsolationIncidentRecord>,
+    /// M5 實作期修訂（WP8 review6 #4）：本 claim 中由 owner 以 retry 裁決的隔離事故 attempt。
+    /// store 從 isolation_incident_resolutions 載入；withdraw 與未裁決事故不列入。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub isolation_retried_attempts: BTreeSet<crate::job::JobRef>,
+}
+
+/// ISO-3：未裁決隔離事故的推導所需欄位（phase、reason、時間留在 store）。
+/// `kind` 為 isolation_incidents.kind 的字串（leak、residue、missing、diverged…）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationIncidentRecord {
+    pub incident_id: String,
+    pub job: JobId,
+    pub attempt: u32,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +330,8 @@ pub(crate) mod tests {
             spawn_record: None,
             child_outputs: BTreeMap::new(),
             parent_declares_child_output: None,
+            unresolved_isolation_incidents: Vec::new(),
+            isolation_retried_attempts: BTreeSet::new(),
         }
     }
 

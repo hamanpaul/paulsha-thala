@@ -4,7 +4,7 @@
 
 use crate::agent::HarnessKind;
 use crate::authorization::AgentModel;
-use crate::ids::{BuildId, ClaimId};
+use crate::ids::{BuildId, ClaimId, Seq};
 use crate::intervention::JobCheckpointKind;
 use crate::job::JobRef;
 use crate::judgment_provider::JudgmentProxyEventRecord;
@@ -102,6 +102,7 @@ pub enum SuspensionCauseKind {
     ExternalExhaustion, // 帳號層級耗盡但試跑自身未達上限（自動）
     ProviderThrottle,   // 限流冷卻累計觸發（自動）
     Manual,             // 主 agent 手動；需 owner 簽註，缺則阻擋定稿
+    IsolationIncident,  // 隔離事故暫停區間（stop-the-line，不扣時）；實作期修訂，WP8 整合 I-0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -240,6 +241,36 @@ pub struct EgressSampleRecord {
     /// m5-contract-plus（§4 additive）：/proc/net 的 uid 欄；None 時序列化省略（既有 digest 不變）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
+    /// WP8 再審 #3 owner 裁決：容器端 IP:port；舊樣本缺欄時保守歸因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_addr: Option<String>,
+}
+
+/// WP8 第四次審查裁決：launch 時解析的外連白名單（root daemon 寫入 store，Core 只讀）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressResolutionRecord {
+    pub job: JobRef,
+    pub harness: HarnessKind,
+    pub hosts: BTreeSet<String>,
+    pub ips: BTreeSet<String>,
+    pub unresolved: Vec<String>,
+    pub recorded_unix: u64,
+    /// store 指派；寫入時傳入的值被忽略。
+    pub recorded_seq: Seq,
+}
+
+/// WP8 第四次審查裁決：一次外連判定（job 為 None → 容器層）；每次判定追加一列，讀取端取同 session 最新。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressVerdictRecord {
+    pub session: String,
+    pub job: Option<JobRef>,
+    pub egress_suspect: bool,
+    pub verdict: EgressVerdict,
+    pub recorded_unix: u64,
+    /// store 指派；寫入時傳入的值被忽略。
+    pub recorded_seq: Seq,
 }
 
 /// r2（finding 12）：host 端、與 job 無關的連線紀錄一行（audit/egress/<session>.jsonl；不入 DB）。
@@ -743,6 +774,7 @@ mod tests {
             observed_unix_ms: at,
             remote_addr: remote.into(),
             uid: None,
+            local_addr: None,
         }
     }
 
@@ -931,6 +963,23 @@ mod tests {
     }
 
     #[test]
+    fn egress_sample_local_addr_is_additive_and_omitted_when_none() {
+        let legacy = sample(None, 5, "192.0.2.1:443");
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("local_addr").is_none());
+        value["local_addr"] = serde_json::json!("10.89.0.2:40000");
+        let parsed: EgressSampleRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        value["local_addr"] = serde_json::Value::Null;
+        let parsed: EgressSampleRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, legacy);
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(legacy).unwrap()
+        );
+    }
+
+    #[test]
     fn egress_sample_uid_is_additive_and_omitted_when_none() {
         let legacy = r#"{"job":null,"proto":"tcp","socket_state":"01","observed_unix_ms":5,"remote_addr":"192.0.2.1:443"}"#;
         let parsed: EgressSampleRecord = serde_json::from_str(legacy).unwrap();
@@ -955,6 +1004,31 @@ mod tests {
             .is_err(),
             "deny_unknown_fields 仍生效"
         );
+    }
+
+    #[test]
+    fn m5_i0_isolation_incident_serde_roundtrip() {
+        let parsed: SuspensionCauseKind = serde_json::from_str("\"isolation_incident\"").unwrap();
+        assert_eq!(parsed, SuspensionCauseKind::IsolationIncident);
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            "\"isolation_incident\""
+        );
+    }
+
+    #[test]
+    fn m5_i0_suspension_legacy_tags_and_unknown_rejected() {
+        for tag in [
+            "envelope_trial_usage",
+            "external_exhaustion",
+            "provider_throttle",
+            "manual",
+        ] {
+            let text = format!("\"{tag}\"");
+            let parsed: SuspensionCauseKind = serde_json::from_str(&text).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
+        }
+        assert!(serde_json::from_str::<SuspensionCauseKind>("\"unknown\"").is_err());
     }
 
     fn container_run(

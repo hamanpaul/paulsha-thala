@@ -881,12 +881,18 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                     .collect(),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
+            // ISO-3：suspect 取自全部事故歷史（含已裁決），不取 ClaimFacts 的未裁決清單。
+            let isolation_suspect = match facts::load_isolation_incidents(connection) {
+                Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            };
             InspectView::Job {
                 job,
                 runtime: None,
                 results,
                 usage: None,
                 trace: None,
+                isolation_suspect,
             }
         }
         InspectTarget::Candidate(candidate_id) => {
@@ -1656,5 +1662,117 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::TimedOut
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}
+
+// ISO-3：inspect 的 job 檢視以全部事故歷史（不論是否已裁決）推導 isolation_suspect；
+// 未裁決事故另經 ClaimFacts 驅動 claim 受阻，兩者不混用。只用暫存 DB 與 store 既有寫入 API。
+#[cfg(test)]
+mod iso5_inspect_tests {
+    use super::query;
+    use std::path::Path;
+
+    use thala_domain::ids::ClaimId;
+    use thala_domain::job::JobRef;
+    use thala_domain::projection::{InspectTarget, InspectView, MonitorQuery, MonitorReply};
+    use thala_store::connection::open_in_memory;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    fn inspect(
+        connection: &rusqlite::Connection,
+        root: &Path,
+        claim: &ClaimId,
+        job: &JobRef,
+    ) -> (bool, serde_json::Value) {
+        let reply = query(
+            connection,
+            &MonitorQuery::Inspect {
+                claim: claim.clone(),
+                target: InspectTarget::Job(job.clone()),
+            },
+            root,
+            &root.join("runtime"),
+        );
+        let MonitorReply::Inspect(view) = reply else {
+            panic!("inspect job must answer: {reply:?}");
+        };
+        let InspectView::Job {
+            isolation_suspect, ..
+        } = &view
+        else {
+            panic!("job target must yield the job view: {view:?}");
+        };
+        (*isolation_suspect, serde_json::to_value(&view).unwrap())
+    }
+
+    #[test]
+    fn m5_iso5_suspect_inspect_keeps_mark_after_resolution_while_block_lifts() {
+        let root = tempfile::tempdir().expect("create inspect test state root");
+        let database = open_in_memory().expect("create test database");
+        let facts = ClaimFactsBuilder::new("claim-iso5-inspect")
+            .accepted_candidate("tree-iso5-inspect", "T0")
+            .build();
+        let persisted = write_claim_facts_fixture(&database, &facts).expect("write store fixture");
+        let claim = persisted.claim.id.clone();
+        let suspect = persisted
+            .jobs
+            .iter()
+            .find(|job| job.stage.as_ref() == "build")
+            .map(|job| job.r#ref.clone())
+            .expect("fixture persists the build job");
+        let bystander = persisted
+            .jobs
+            .iter()
+            .map(|job| job.r#ref.clone())
+            .find(|job| job != &suspect)
+            .expect("fixture persists evidence origin jobs");
+
+        let (marked, value) = inspect(&database, root.path(), &claim, &suspect);
+        assert!(!marked);
+        assert!(
+            value["job"].get("isolation_suspect").is_none(),
+            "a clean attempt keeps the pre-ISO-3 wire shape: {value}"
+        );
+
+        let incident = thala_store::write::record_isolation_incident(
+            &database,
+            &suspect,
+            &claim,
+            "before_agent",
+            "leak",
+            "peer readable",
+            20,
+        )
+        .expect("record isolation incident");
+        let (marked, value) = inspect(&database, root.path(), &claim, &suspect);
+        assert!(marked, "an incident marks its attempt suspect");
+        assert_eq!(value["job"]["isolation_suspect"], true);
+        assert!(!inspect(&database, root.path(), &claim, &bystander).0);
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&database, &claim)
+                .unwrap()
+                .unresolved_isolation_incidents
+                .len(),
+            1
+        );
+
+        thala_store::write::resolve_isolation_incident(
+            &database,
+            &incident,
+            "retry",
+            "owner retry",
+            30,
+            0,
+        )
+        .expect("owner resolves the incident");
+        assert!(thala_store::facts::load_claim_facts(&database, &claim)
+            .unwrap()
+            .unresolved_isolation_incidents
+            .is_empty());
+        assert!(
+            inspect(&database, root.path(), &claim, &suspect).0,
+            "resolution lifts the claim block but the attempt stays suspect"
+        );
+        assert!(!inspect(&database, root.path(), &claim, &bystander).0);
     }
 }

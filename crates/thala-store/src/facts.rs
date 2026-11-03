@@ -2289,6 +2289,9 @@ pub(crate) fn load_claim_facts_without_child_outputs(
         }
         None => None,
     };
+    let unresolved_isolation_incidents =
+        m5::load_claim_unresolved_isolation_incidents(connection, id)?;
+    let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2354,6 +2357,8 @@ pub(crate) fn load_claim_facts_without_child_outputs(
         spawn_record,
         child_outputs: BTreeMap::new(),
         parent_declares_child_output,
+        unresolved_isolation_incidents,
+        isolation_retried_attempts,
     })
 }
 

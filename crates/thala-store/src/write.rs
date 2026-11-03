@@ -5990,6 +5990,23 @@ fn supersede_ready_job_tx(
 }
 
 fn release_unlaunched_uid_lease_tx(tx: &Transaction<'_>, job: &JobRef) -> Result<(), StoreError> {
+    // ISO-1：owner 裁決不代表已清理；每個 phase 的事故都必須有 cleanup 證據。
+    // 保持 UID 持有並回報，讓 supersede／cancel／clear_launch_pending 的交易照常完成。
+    let cleanup_pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM isolation_incidents i
+         WHERE i.job_id = ?1 AND i.attempt = ?2
+           AND NOT EXISTS (SELECT 1 FROM isolation_incident_cleanups c
+                           WHERE c.incident_id = i.incident_id))",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get(0),
+    )?;
+    if cleanup_pending {
+        eprintln!(
+            "UID lease 保持持有：job {} attempt {} 仍有未清理的隔離事故",
+            job.job, job.attempt
+        );
+        return Ok(());
+    }
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM uid_leases
          WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL)",

@@ -226,6 +226,29 @@ fn harvest_job_with_throttle_fence(
     if !crate::uid_lease::collection_allowed(connection, config, &job.r#ref)? {
         return Ok(());
     }
+    // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
+    // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
+    // 容器部署：Core 非 root，不讀 worktree；AgentExited 摘要由 root daemon 在程序樹結束點寫入。
+    let core_reads_worktree = config.deployment != crate::config::DeploymentKind::Container;
+    if let Some(worktree) = launch
+        .worktree_path
+        .as_deref()
+        .filter(|_| core_reads_worktree)
+    {
+        if let Err(error) = crate::worktree_digest::record_checkpoint(
+            connection,
+            &job.r#ref,
+            thala_domain::intervention::JobCheckpointKind::AgentExited,
+            Path::new(worktree),
+            Path::new(&config.paths.state_dir),
+            now,
+        ) {
+            eprintln!(
+                "[thala] agent-exited worktree digest failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
     if terminal_malformed {
         terminal = None;
     }
@@ -353,7 +376,8 @@ fn harvest_job_with_throttle_fence(
     // M5 first-review quality（§10.4 第 2～3 點）：每份 reviewer evidence 配一列 review_quality，
     // 與 evidence 同一 harvest 交易寫入（HarvestRecord.quality）。quality 解析永不失敗（parse_quality_block
     // 一律回 Missing），不影響 verdict；重放（AlreadyCollected）時 store 不寫列，避免 F-RQ5 多出列。
-    let quality_record = evidence.as_ref().and_then(|evidence| {
+    #[allow(unused_mut)]
+    let mut quality_record = evidence.as_ref().and_then(|evidence| {
         build_reviewer_quality_record(
             &facts.jobs,
             job,
@@ -370,7 +394,68 @@ fn harvest_job_with_throttle_fence(
     {
         return Ok(());
     }
-    let (candidate, candidate_touched_paths) = builder_candidate_at_harvest(
+    // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
+    // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
+    // 容器部署只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
+    // 本輪提前返回稍後重試（比照 processes_cleared 為 false）。
+    if launch.worktree_path.is_some() {
+        let verdicts = if core_reads_worktree {
+            let worktree = launch.worktree_path.as_deref().unwrap_or_default();
+            crate::worktree_digest::before_harvest(
+                connection,
+                &job.r#ref,
+                &job.claim,
+                Path::new(worktree),
+                Path::new(&config.paths.state_dir),
+                now,
+            )?
+        } else {
+            match m5_worktree_harvest::stored_verdicts(connection, &job.r#ref, &job.claim, now)? {
+                Some(verdicts) => verdicts,
+                None => return Ok(()),
+            }
+        };
+        for verdict in &verdicts {
+            eprintln!(
+                "[thala] worktree verdict for {}@{}: {verdict:?}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+        if verdicts.iter().any(|verdict| {
+            matches!(
+                verdict,
+                thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
+            )
+        }) {
+            // I-WSD：以既有 Sandbox recovery 持久化 suspect、阻擋 claim；在 candidate
+            // 匯入或 builder ref 更新前拒絕成果，並撤去先前組好的 reviewer/gate evidence。
+            result.outcome = JobOutcome::Failed(FailureClass::Sandbox);
+            evidence = None;
+            quality_record = None;
+        }
+    }
+    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、candidate 匯入前，只讀 store 的
+    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果。
+    // job suspect、claim 整張受阻與全域停派由 root daemon 在程序樹結束點依同一判定寫入的 `agent_exited` 隔離事故
+    // 承擔（review6 #1；容器收取以清除標記為前提，而清除標記只在事故落地後寫入），IsolationLeak doctor 由 store
+    // 重建（§9.1 第 6 點、F-ISO5、F-ISO10）。判定必須先於 builder_candidate_at_harvest：失敗結果不會被接受，
+    // 故不匯入物件、不移動 builder ref。
+    #[allow(unused_mut)]
+    let mut isolation_blocked = false;
+    #[cfg(unix)]
+    if config.deployment == crate::config::DeploymentKind::Container {
+        let verdict =
+            crate::harvest::m5_probe_harvest::run_agent_exited_isolation(connection, &job.r#ref);
+        if !matches!(verdict, thala_domain::trial::IsolationVerdict::Clean) {
+            result.outcome =
+                thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Sandbox);
+            isolation_blocked = true;
+            evidence = None;
+            quality_record = None;
+        }
+    }
+    #[allow(unused_mut)]
+    let (mut candidate, mut candidate_touched_paths) = builder_candidate_at_harvest(
         connection,
         git,
         &config.paths,
@@ -381,7 +466,8 @@ fn harvest_job_with_throttle_fence(
         terminal.as_ref(),
         &mut result,
     )?;
-    let planner_plan = planner_plan_output(&facts.claim.id, job, &result);
+    #[allow(unused_mut)]
+    let mut planner_plan = planner_plan_output(&facts.claim.id, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
     // Core must never traverse job HOME (0700, owned by a different UID).
     // Optional telemetry errors must not hold terminal collection or settlement hostage.
@@ -406,7 +492,8 @@ fn harvest_job_with_throttle_fence(
         config.weekly_quota_ttl_secs,
         runtime.launched_unix,
     );
-    let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+    #[allow(unused_mut)]
+    let mut capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         .then(|| {
             let current = facts.snapshots.get(&SnapshotKind::AgentCapability);
             capability_after_job(
@@ -417,6 +504,14 @@ fn harvest_job_with_throttle_fence(
             )
         })
         .flatten();
+    if isolation_blocked {
+        candidate = None;
+        candidate_touched_paths = None;
+        evidence = None;
+        quality_record = None;
+        planner_plan = Ok(None);
+        capability = None;
+    }
     let outcome = result.outcome.clone();
     let terminal_markers = terminal
         .as_ref()
@@ -4235,6 +4330,32 @@ mod tests {
             },
             events: vec![(Seq(1), WorktreeEvent::Intended)],
         });
+        // 反例（隔離判定前移）：harvest 在 Leak／Diverged／Missing 時先把結果改為 Failed(Sandbox)，
+        // 之後的匯入不得產生 candidate，也不得在 Core repo 建立 builder ref。
+        let mut blocked = JobResult {
+            outcome: JobOutcome::Failed(FailureClass::Sandbox),
+            ..result.clone()
+        };
+        let (blocked_candidate, blocked_touched) = builder_candidate_at_harvest(
+            &connection,
+            &git_cli,
+            &config.paths,
+            30,
+            &facts,
+            &job,
+            &launch,
+            Some(&terminal),
+            &mut blocked,
+        )
+        .unwrap();
+        assert!(blocked_candidate.is_none() && blocked_touched.is_none());
+        assert!(
+            git_cli
+                .for_each_ref("refs/heads/thala/iso19")
+                .unwrap()
+                .is_empty(),
+            "失敗結果不得移動 builder ref"
+        );
         let (candidate, touched) = builder_candidate_at_harvest(
             &connection,
             &git_cli,
@@ -5690,6 +5811,619 @@ mod tests {
             BTreeSet::from([Surface::WorkDiff, Surface::Spec]),
             "candidate gate evidence 只記 gate 宣告的面"
         );
+    }
+}
+
+/// M5 WP8：I-WSD 的 store 判定（§6.6 第 6 點）；doctor 條目由 `isolation_run::store_derived_doctor_entries` 每輪從 store 推導，不再讀改寫共用 `daemon-doctor.json`。
+mod m5_worktree_harvest {
+    use std::collections::BTreeSet;
+    use std::io;
+
+    use thala_domain::ids::{ClaimId, NonEmptyString, Seq};
+    use thala_domain::intervention::{
+        detection_key_for, worktree_digest_verdict, InterventionActionKind, InterventionKind,
+        InterventionRecord, InterventionSourceKind, JobCheckpointKind, WitnessVerdict,
+    };
+    use thala_domain::job::JobRef;
+    use thala_domain::measurement::TAXONOMY_REVISION;
+
+    /// 本 Core 行程發出（或在答覆前接手）的 harvest 前摘要請求 `(job, attempt, request_seq)`。
+    static OWN_REQUESTS: std::sync::Mutex<BTreeSet<(String, u32, u32)>> =
+        std::sync::Mutex::new(BTreeSet::new());
+
+    /// rv5 #2：容器部署的 harvest 前 worktree 判定（Core 不讀 worktree）。
+    ///
+    /// 每次實際 harvest（含重試）都要一筆新的摘要答覆：最新請求已被採用或尚無請求 → 寫新請求並回 `None`（本輪提前返回，
+    /// 等 root daemon 重算）；請求尚待計算 → `None`；答覆 `done` → 與 `AgentExited` 基線比對；答覆 `failed` → 直接判
+    /// `WorktreeChanged`（拒收成果，不再等待）。判定後寫 `consumed`，下一次 harvest 需要新序號。
+    /// `WorktreeChanged` 並寫 `BreakGlass(DirectWorkspace)` 偵測列（`detection_key` 去重）。
+    pub(super) fn stored_verdicts(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+        claim: &ClaimId,
+        now: u64,
+    ) -> io::Result<Option<Vec<WitnessVerdict>>> {
+        let store =
+            |error: thala_store::connection::StoreError| io::Error::other(error.to_string());
+        let own = |seq: u32| (job.job.to_string(), job.attempt, seq);
+        let open = match thala_store::facts::latest_harvest_digest_request(connection, job)
+            .map_err(store)?
+        {
+            Some(seq)
+                if !thala_store::facts::harvest_digest_consumed(connection, job, seq)
+                    .map_err(store)? =>
+            {
+                Some(seq)
+            }
+            _ => None,
+        };
+        // 只接受本 Core 行程自己發出（或在答覆前接手）的請求：Core 暫停／重啟前留下、已被答覆卻未採用的答覆是舊摘要，
+        // 不得沿用——標記已採用（作廢）並改發新請求。
+        let adopted = open.filter(|seq| {
+            let mut mine = OWN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if mine.contains(&own(*seq)) {
+                return true;
+            }
+            let answered = thala_store::facts::harvest_digest_answer(connection, job, *seq)
+                .ok()
+                .flatten()
+                .is_some();
+            if !answered {
+                mine.insert(own(*seq));
+            }
+            !answered
+        });
+        let Some(request) = adopted else {
+            if let Some(stale) = open {
+                eprintln!(
+                    "[thala] discarding stale harvest digest answer {stale} for {}@{}",
+                    job.job, job.attempt
+                );
+                thala_store::write::consume_harvest_digest(connection, job, stale, now)
+                    .map_err(store)?;
+            }
+            let fresh =
+                thala_store::write::request_harvest_digest(connection, job, now).map_err(store)?;
+            OWN_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(own(fresh));
+            return Ok(None);
+        };
+        let Some(answer) =
+            thala_store::facts::harvest_digest_answer(connection, job, request).map_err(store)?
+        else {
+            return Ok(None);
+        };
+        let mut rows: Vec<_> = thala_store::facts::load_worktree_digests(connection, Some(job))
+            .map_err(store)?
+            .into_iter()
+            .filter(|row| row.checkpoint == JobCheckpointKind::AgentExited)
+            .collect();
+        let verdicts = match answer {
+            Ok((head_commit, tree_digest)) => {
+                rows.push(thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.clone(),
+                    checkpoint: JobCheckpointKind::BeforeHarvest,
+                    head_commit,
+                    tree_digest,
+                    recorded_unix: now,
+                    recorded_seq: Seq(0),
+                });
+                worktree_digest_verdict(&rows)
+            }
+            Err(detail) => {
+                eprintln!(
+                    "[thala] harvest digest request {request} failed for {}@{}: {detail}",
+                    job.job, job.attempt
+                );
+                vec![WitnessVerdict::WorktreeChanged {
+                    job: job.clone(),
+                    from: JobCheckpointKind::AgentExited,
+                    to: JobCheckpointKind::BeforeHarvest,
+                }]
+            }
+        };
+        for verdict in &verdicts {
+            if matches!(verdict, WitnessVerdict::WorktreeChanged { .. }) {
+                let record = InterventionRecord {
+                    id: String::new(),
+                    claim: Some(claim.clone()),
+                    freeze: None,
+                    taxonomy_revision: TAXONOMY_REVISION.into(),
+                    kind: InterventionKind::BreakGlass,
+                    source: InterventionSourceKind::DetectedByWitness,
+                    actions: BTreeSet::from([InterventionActionKind::DirectWorkspace]),
+                    detail: NonEmptyString::new(
+                        "worktree 摘要不一致：AgentExited 與 BeforeHarvest 不同或缺列（M5 §6.6 第 6 點）",
+                    )
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                    decision: None,
+                    op_id: None,
+                    signoff: None,
+                    detection_key: detection_key_for(verdict, 0, None), // WorktreeChanged 的鍵不含 witness epoch
+                    occurred_unix: now,
+                    recorded_unix: now,
+                    recorded_seq: Seq(0),
+                };
+                thala_store::write::record_intervention(connection, &record, None)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+            }
+        }
+        thala_store::write::consume_harvest_digest(connection, job, request, now).map_err(store)?;
+        Ok(Some(verdicts))
+    }
+}
+
+/// M5 WP8-3c：harvest 端 `AgentExited` 探針與隔離判定（規格 §9.1 第 2 點、§13.4「agent 結束後檢查點」）。
+///
+/// Core 在 harvest 交易開始前只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；
+/// Core 非 root，讀不到 0700 job HOME，故不執行探針），呼叫
+/// [`crate::isolation_run::job_isolation_verdict`] 比對：缺列 → `Missing`、不一致 → `Diverged`、兩側都
+/// 洩漏 → `Leak`、一致 → `Clean`。非 Clean 標記失敗、清除成果、衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
+///
+/// 探針接沿用 `isolation_run`（unix-only 的 fork＋setuid＋pipe 模型），故整個子模組為 `#[cfg(unix)]`。
+#[cfg(unix)]
+pub(crate) mod m5_probe_harvest {
+    #[cfg(any(test, feature = "test-support"))]
+    use std::io;
+    #[cfg(any(test, feature = "test-support"))]
+    use std::path::Path;
+    #[cfg(test)]
+    use std::path::PathBuf;
+
+    #[cfg(any(test, feature = "test-support"))]
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::JobRef;
+    #[cfg(any(test, feature = "test-support"))]
+    use thala_domain::trial::IsolationProbeRecord;
+    use thala_domain::trial::IsolationVerdict;
+
+    #[cfg(any(test, feature = "test-support"))]
+    use crate::config::DaemonConfig;
+    #[cfg(any(test, feature = "test-support"))]
+    use crate::isolation_run::{self, record_probe, ProbeError, ProbeSpec};
+
+    /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
+    ///
+    /// 只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；Core 非 root，不執行探針、
+    /// 不遍歷 job HOME，缺列→`Missing`），呼叫 [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 只記
+    /// stderr。rv5 #5：Core 不讀改寫共用 `daemon-doctor.json`；`IsolationLeak` 由 daemon 每輪以
+    /// `isolation_run::store_derived_doctor_entries` 從同一批 store 事實重建（§9.1 第 6 點、F-ISO5）。
+    pub(crate) fn run_agent_exited_isolation(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+    ) -> IsolationVerdict {
+        let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
+        if !matches!(verdict, IsolationVerdict::Clean) {
+            eprintln!(
+                "[thala] agent-exited isolation verdict for {}@{}: {verdict:?}",
+                job.job, job.attempt
+            );
+        }
+        verdict
+    }
+
+    /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（共用可信 manifest，並以 BeforeAgent 列歸因新成果）。
+    /// 無有效租約 UID（非容器模式）是輸入錯誤：返回 `Input`，harvest 不對它跑探針、不留下 Missing 噪音。
+    #[cfg(any(test, feature = "test-support"))]
+    fn agent_exited_spec(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+    ) -> Result<ProbeSpec, ProbeError> {
+        isolation_run::checkpoint_spec(connection, config, job, JobCheckpointKind::AgentExited)
+    }
+
+    /// 測試用接線（WP8-3c F-ISO10 端到端 fixture）：與 [`record_agent_exited_probe`] 同路徑，但可注入
+    /// 假探針的二進位且 `drop_privileges=false`（非 root 測試環境無法 setuid）；錯誤以 `io::Error` 回傳。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_agent_exited_probe_for_test(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+        binary: &Path,
+    ) -> io::Result<IsolationProbeRecord> {
+        let mut spec = agent_exited_spec(connection, config, job)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        spec.binary = binary.to_path_buf();
+        spec.drop_privileges = false;
+        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec)
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        use thala_domain::ids::JobId;
+
+        use crate::isolation_run::job_isolation_verdict;
+
+        /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
+        static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+
+        fn job_of(id: &str) -> JobRef {
+            JobRef {
+                job: JobId::from(id),
+                attempt: 1,
+            }
+        }
+
+        fn fake_probe(dir: &Path, body: &str) -> PathBuf {
+            let path = dir.join("fake-probe");
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        }
+
+        /// 建一個含單一 job 列與對應租約的 in-memory store（`isolation_probes` 外鍵需要 jobs 列）。
+        fn seeded_connection() -> rusqlite::Connection {
+            let connection = thala_store::connection::open_in_memory().expect("store");
+            connection
+                .execute_batch(
+                    "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0,
+                           3);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1, 0,
+                           4);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4, 8, NULL);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+                   VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 4, 8, NULL);",
+                )
+                .expect("seed");
+            connection
+        }
+
+        fn probe_row(
+            connection: &rusqlite::Connection,
+            job: &JobRef,
+            checkpoint: JobCheckpointKind,
+            denied: u32,
+        ) {
+            thala_store::write::record_isolation_probe(
+                connection,
+                &IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    uid: 39999,
+                    attempts: 2,
+                    denied,
+                    leaked: Vec::new(),
+                    residue_found: 0,
+                },
+            )
+            .expect("probe row");
+        }
+
+        fn peer_config(root: &Path) -> DaemonConfig {
+            let mut paths = crate::config::runtime_paths_from(root, root);
+            paths.state_dir = root.join("state").display().to_string();
+            paths.job_home_root = root.join("homes").display().to_string();
+            paths.worktree_root = root.join("worktrees").display().to_string();
+            serde_json::from_value::<DaemonConfig>(serde_json::json!({
+                "paths": paths,
+                "repo_dir": root.join("repo"),
+                "harness_tables": [],
+                "persona_uids": {},
+                "core_uid": null,
+                "same_uid_execution_enabled": false,
+                "discovery_concurrency": 1,
+                "launch_quota_max_age_secs": 60,
+                "job_timeout_secs": {},
+                "gate_timeout_secs": 60,
+                "straggler_grace_secs": 0,
+                "kill_grace_secs": 1,
+                "retention_secs": 60,
+                "tick_interval_ms": 10,
+                "worktree_capacity": 2,
+                "job_git_identity": ["thala", "thala@example.invalid"],
+                "powershell_bin": "pwsh",
+                "inherited_env": {},
+                "toolchain_executables": {},
+                "deployment": "container"
+            }))
+            .expect("config")
+        }
+
+        fn digest_row(
+            connection: &rusqlite::Connection,
+            job: &JobRef,
+            checkpoint: JobCheckpointKind,
+            tree: &str,
+        ) {
+            thala_store::write::record_worktree_digest(
+                connection,
+                &thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    head_commit: "a".repeat(40),
+                    tree_digest: tree.into(),
+                    recorded_unix: 10,
+                    recorded_seq: thala_domain::ids::Seq(0),
+                },
+            )
+            .expect("digest row");
+        }
+
+        fn changed(verdicts: &[thala_domain::intervention::WitnessVerdict]) -> bool {
+            verdicts.iter().any(|v| {
+                matches!(
+                    v,
+                    thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
+                )
+            })
+        }
+
+        fn answer_ok(connection: &rusqlite::Connection, job: &JobRef, seq: u32, tree: &str) {
+            assert!(thala_store::write::answer_harvest_digest(
+                connection,
+                job,
+                seq,
+                Ok((&"a".repeat(40), tree)),
+                30
+            )
+            .expect("answer"));
+        }
+
+        /// rv5 #2：容器部署下 Core 只讀 store，且每次實際 harvest 都要新的答覆：
+        /// 無請求 → 寫請求並回 None（冪等）；答覆一致 → 空判定並標記已採用；重試 → 新序號、重算；答覆不同 → WorktreeChanged。
+        #[test]
+        fn m5_ws2b2_core_harvest_requests_fresh_digest_per_attempt() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let job = job_of("job-1");
+            let now = 20;
+            let gate = || {
+                super::super::m5_worktree_harvest::stored_verdicts(&connection, &job, &claim, now)
+                    .expect("gate")
+            };
+            digest_row(
+                &connection,
+                &job,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+
+            assert!(gate().is_none(), "尚無請求：寫請求並等待");
+            assert!(gate().is_none(), "請求尚待計算：繼續等待");
+            let requests = |c: &rusqlite::Connection| {
+                thala_store::facts::latest_harvest_digest_request(c, &job).unwrap()
+            };
+            assert_eq!(requests(&connection), Some(1), "等待期間不重複寫請求");
+
+            answer_ok(&connection, &job, 1, &"1".repeat(64));
+            let verdicts = gate().expect("答覆已到");
+            assert!(verdicts.is_empty(), "{verdicts:?}");
+            assert!(thala_store::facts::harvest_digest_consumed(&connection, &job, 1).unwrap());
+
+            // harvest 交易失敗後重試：舊答覆不得重用，須新序號。
+            assert!(gate().is_none(), "重試須等新的摘要");
+            assert_eq!(requests(&connection), Some(2));
+            answer_ok(&connection, &job, 2, &"2".repeat(64));
+            let verdicts = gate().expect("重試答覆已到");
+            assert!(changed(&verdicts), "摘要完成後改檔：{verdicts:?}");
+            let detections: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM interventions WHERE claim_id = 'claim-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(detections, 1, "WorktreeChanged 須寫一列偵測列");
+        }
+
+        /// rv5 #2：Core 暫停／重啟前留下、已答覆卻未採用的答覆是舊摘要——不得沿用，須作廢並改發新請求。
+        #[test]
+        fn m5_ws2b2_stale_unconsumed_answer_from_previous_core_is_discarded() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let job = job_of("job-2");
+            digest_row(
+                &connection,
+                &job,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+            // 不經本行程的 gate 發出（模擬前一個 Core 行程的請求），答覆與基線相同。
+            // 行程內的 OWN_REQUESTS 以 (job, attempt, seq) 為鍵、跨測試共用：先燒掉前幾個序號，避開其他測試用過的 1～2。
+            for _ in 0..5 {
+                let seq = thala_store::write::request_harvest_digest(&connection, &job, 4).unwrap();
+                answer_ok(&connection, &job, seq, &"1".repeat(64));
+                thala_store::write::consume_harvest_digest(&connection, &job, seq, 4).unwrap();
+            }
+            let stale = thala_store::write::request_harvest_digest(&connection, &job, 5).unwrap();
+            answer_ok(&connection, &job, stale, &"1".repeat(64));
+
+            let gate = || {
+                super::super::m5_worktree_harvest::stored_verdicts(&connection, &job, &claim, 20)
+                    .expect("gate")
+            };
+            assert!(gate().is_none(), "舊答覆不得放行");
+            assert!(thala_store::facts::harvest_digest_consumed(&connection, &job, stale).unwrap());
+            assert_eq!(
+                thala_store::facts::latest_harvest_digest_request(&connection, &job).unwrap(),
+                Some(stale + 1)
+            );
+            answer_ok(&connection, &job, stale + 1, &"3".repeat(64));
+            assert!(
+                changed(&gate().expect("新答覆")),
+                "新答覆反映摘要完成後的改動"
+            );
+        }
+
+        /// rv5 #2：摘要計算失敗為持久化的明確狀態——直接判 WorktreeChanged（拒收成果），不再等待；缺 AgentExited 同判。
+        #[test]
+        fn m5_ws2b2_failed_digest_answer_is_worktree_changed_not_a_wait() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let (failed, no_baseline) = (job_of("job-1"), job_of("job-2"));
+            let gate = |job: &JobRef| {
+                super::super::m5_worktree_harvest::stored_verdicts(&connection, job, &claim, 20)
+                    .expect("gate")
+            };
+            digest_row(
+                &connection,
+                &failed,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+            assert!(gate(&failed).is_none());
+            assert!(thala_store::write::answer_harvest_digest(
+                &connection,
+                &failed,
+                1,
+                Err("I/O 錯誤：EACCES"),
+                30
+            )
+            .unwrap());
+            let verdicts = gate(&failed).expect("失敗答覆須立即判定");
+            assert!(changed(&verdicts), "{verdicts:?}");
+
+            assert!(gate(&no_baseline).is_none());
+            answer_ok(&connection, &no_baseline, 1, &"1".repeat(64));
+            let verdicts = gate(&no_baseline).expect("缺 AgentExited 基線");
+            assert!(changed(&verdicts), "{verdicts:?}");
+        }
+
+        /// Core 只讀 store：沒有 root daemon 寫的 AgentExited 列時判 Missing，且不自行執行探針補列。
+        /// rv5 #5：Core 不建立或改寫共用 `daemon-doctor.json`；同一個 Missing 由 store 推導的 doctor 呈現
+        /// （租約已寫 processes_cleared）。
+        #[test]
+        fn m5_iso10_core_harvest_reads_rows_only_missing_without_agent_exited() {
+            use thala_domain::projection::DoctorKind;
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+            probe_row(
+                &connection,
+                &job_of("job-1"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+            let verdict = super::run_agent_exited_isolation(&connection, &job_of("job-1"));
+            assert!(
+                matches!(verdict, IsolationVerdict::Missing { .. }),
+                "{verdict:?}"
+            );
+            let rows: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM isolation_probes WHERE checkpoint = 'agent_exited'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(rows, 0);
+            assert!(
+                !Path::new(&config.paths.state_dir)
+                    .join("daemon-doctor.json")
+                    .exists(),
+                "Core 不得讀改寫共用 daemon-doctor.json"
+            );
+            let doctor = crate::isolation_run::store_derived_doctor_entries(&connection);
+            assert!(
+                doctor
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::IsolationLeak
+                        && entry.job.as_ref() == Some(&job_of("job-1"))
+                        && entry.detail.contains("缺少隔離探針檢查點紀錄")),
+                "{doctor:?}"
+            );
+        }
+
+        /// F-ISO10（daemon 層，WP8-3c 的 harvest 前置接線）：agent 結束後經 harvest 接線 `run_agent_exited_probe_for_test`
+        /// 跑 AgentExited 探針（注入假探針、drop_privileges=false），與 BeforeAgent 列 `denied` 不同 → `Diverged`、
+        /// 一致 → `Clean`。
+        #[test]
+        fn m5_iso10_harvest_agent_exited_probe_runs_and_verdicts() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+            for id in ["job-1", "job-2"] {
+                crate::isolation_run::tests::write_probe_launch(&config, &job_of(id));
+                // launch 前也保存探針目標；結束後不得用當下 peer 重建基線。
+                crate::isolation_run::before_agent_spec(&connection, &config, &job_of(id))
+                    .expect("before-agent targets");
+            }
+
+            // BeforeAgent 列由 launch 接線負責；本處以 store 直接寫入，模擬 agent 啟動前的基線。
+            // `isolation_probes` 是 append-only，故用兩筆獨立 job 分別驗證 Clean／Diverged。
+            probe_row(
+                &connection,
+                &job_of("job-1"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+            probe_row(
+                &connection,
+                &job_of("job-2"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+
+            // job-1：AgentExited（denied=2）與 BeforeAgent 一致 → Clean。
+            {
+                let body = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{body}'"));
+                let after = super::run_agent_exited_probe_for_test(
+                    &connection,
+                    &config,
+                    &job_of("job-1"),
+                    &binary,
+                )
+                .expect("agent-exited row");
+                assert_eq!(after.checkpoint, JobCheckpointKind::AgentExited);
+                assert_eq!(
+                    job_isolation_verdict(&connection, &job_of("job-1")),
+                    IsolationVerdict::Clean
+                );
+            }
+
+            // job-2：AgentExited（denied=1）與 BeforeAgent 不同 → Diverged（agent 期間 peer／自身權限被改）。
+            {
+                let body = r#"{"attempts":2,"denied":1,"leaked":[],"residue_found":0}"#;
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{body}'"));
+                let _after = super::run_agent_exited_probe_for_test(
+                    &connection,
+                    &config,
+                    &job_of("job-2"),
+                    &binary,
+                )
+                .expect("agent-exited row");
+                assert_eq!(
+                    job_isolation_verdict(&connection, &job_of("job-2")),
+                    IsolationVerdict::Diverged {
+                        job: job_of("job-2")
+                    }
+                );
+            }
+        }
     }
 }
 

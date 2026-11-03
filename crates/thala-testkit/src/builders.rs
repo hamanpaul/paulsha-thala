@@ -673,6 +673,8 @@ fn scaffold(claim: &str) -> ClaimFacts {
         spawn_record: None,
         child_outputs: BTreeMap::new(),
         parent_declares_child_output: None,
+        unresolved_isolation_incidents: Vec::new(),
+        isolation_retried_attempts: BTreeSet::new(),
     }
 }
 

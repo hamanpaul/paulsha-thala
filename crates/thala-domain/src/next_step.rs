@@ -1795,6 +1795,11 @@ pub enum BlockedReason {
         name: ChildName,
         reason: crate::child_claim::ChildClaimRefusalReason,
     },
+    // ISO-3 additive（比照 ChildClaim）：claim 有未裁決的隔離事故；kind 為 isolation_incidents.kind 字串。
+    IsolationIncident {
+        job: JobRef,
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2129,6 +2134,9 @@ pub fn derive_next_step(
             definitions.low_confidence.clone(),
         ));
     }
+    if !facts.unresolved_isolation_incidents.is_empty() {
+        return isolation_incident_blocked(facts, reconciled, definitions, criteria, diagnostics);
+    }
     let mut effective_facts = current_facts.clone();
     if facts.authorization_latest_version > facts.claim.authorization_version {
         if let Some(latest) = facts
@@ -2230,6 +2238,47 @@ pub fn derive_next_step(
         step.selection_traces = selection_traces;
     }
     derivation
+}
+
+// ISO-3：未裁決的隔離事故是 stop-the-line。開放 claim 整張受阻，不跑 producer、授權、排程與 close
+// 推導（不派任何 stage 的 ReadyJob、不發 judgment）；trace 只留 reconcile 與 criteria。只有 owner 裁決
+// 能解除，ResolveBlocked 的回答清不掉事故，所以截止後也不轉成提問。同 job＋kind 只留一個，依偵測序。
+fn isolation_incident_blocked(
+    facts: &ClaimFacts,
+    reconciled: Reconciled,
+    definitions: DefinitionStatus,
+    criteria: Vec<AcceptanceCriterionEvaluation>,
+    diagnostics: Vec<Diagnostic>,
+) -> Derivation {
+    let mut actions = Vec::new();
+    for incident in &facts.unresolved_isolation_incidents {
+        let action = NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident {
+                job: JobRef {
+                    job: incident.job.clone(),
+                    attempt: incident.attempt,
+                },
+                kind: incident.kind.clone(),
+            },
+        };
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    let trace = DerivationTrace {
+        reconciled,
+        definitions,
+        criteria,
+        producers: Vec::new(),
+        authorized: Vec::new(),
+        removed: Vec::new(),
+        scheduled: Vec::new(),
+        judgments: Vec::new(),
+        queue_event: None,
+        derived_approval: None,
+    };
+    let first = actions.remove(0);
+    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
 }
 
 // Project the authorization and scheduling decisions already made in this derivation.
@@ -2487,7 +2536,12 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     let mut retry_counted_jobs = BTreeSet::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
-            if matches!(class.recovery(), Recovery::Retry | Recovery::Semantic) {
+            if matches!(class.recovery(), Recovery::Retry | Recovery::Semantic)
+                || (class == FailureClass::Sandbox
+                    && facts
+                        .isolation_retried_attempts
+                        .contains(&result.binding.job))
+            {
                 if let Some(job) = facts
                     .jobs
                     .iter()
@@ -4958,11 +5012,11 @@ pub(crate) fn apply_authorization(
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }
-                if let Some((class, _)) = latest_stage_failure(facts, &stage)
-                    .filter(|(class, _)| class.recovery() == Recovery::Blocked)
-                {
-                    removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
-                    continue;
+                if let Some((class, failed_attempt)) = latest_stage_failure(facts, &stage) {
+                    if stage_failure_recovery(facts, &class, &failed_attempt) == Recovery::Blocked {
+                        removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
+                        continue;
+                    }
                 }
                 if stage_definition.persona == Persona::Reviewer
                     && reconciled.adversarial_rounds >= facts.authorization.adversarial_review_limit
@@ -6831,7 +6885,11 @@ fn stage_reason_for_facts(
         return ProduceReason::AlreadyRunning;
     }
     let fallback = match latest_stage_failure(facts, stage) {
-        Some((class, _)) if class.recovery() == Recovery::Retry => ProduceReason::Retry,
+        Some((class, failed_attempt))
+            if stage_failure_recovery(facts, &class, &failed_attempt) == Recovery::Retry =>
+        {
+            ProduceReason::Retry
+        }
         Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
             ProduceReason::SemanticRepair { failed_attempt }
         }
@@ -6925,6 +6983,19 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
         })
         .max_by_key(|(attempt, seq, job, _)| (*attempt, *seq, job.clone()))?;
     latest.3.map(|failure| (failure, latest.2))
+}
+
+fn stage_failure_recovery(
+    facts: &ClaimFacts,
+    class: &FailureClass,
+    failed_attempt: &JobRef,
+) -> Recovery {
+    if *class == FailureClass::Sandbox && facts.isolation_retried_attempts.contains(failed_attempt)
+    {
+        Recovery::Retry
+    } else {
+        class.recovery()
+    }
 }
 
 fn planner_stage(facts: &ClaimFacts) -> Stage {
@@ -7879,6 +7950,7 @@ mod wp7_tests {
                 BlockedReason::RequiredSkillMissing { .. } => "required_skill_missing",
                 BlockedReason::NoLegalPath { .. } => "no_legal_path",
                 BlockedReason::ChildClaim { .. } => "child_claim",
+                BlockedReason::IsolationIncident { .. } => "isolation_incident",
             }
         }
 
@@ -12447,6 +12519,158 @@ mod wp5_domain_rule_tests {
                 "fresh {kind:?} claim must not dispatch gate or review first: {step:#?}"
             );
         }
+    }
+
+    fn sandbox_failure_facts() -> (ClaimFacts, crate::job::Job) {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        add_claim_budget(&mut facts);
+        facts.candidates.clear();
+        facts.evidence.clear();
+        facts.candidate_refs.clear();
+        facts.candidate_touched_paths.clear();
+        facts.pending_results.clear();
+        let mut job = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .expect("accepted candidate fixture has its builder job")
+            .clone();
+        facts.jobs.retain(|candidate| candidate.r#ref == job.r#ref);
+        let runtime = crate::job::RuntimeEnvelope {
+            runtime_instance_id: "m5-sandbox-retry-runtime".into(),
+            pid: 31,
+            process_start_time: 32,
+            process_group_id: 31,
+            nonce: "m5-sandbox-retry-nonce".into(),
+        };
+        job.state = JobState::Terminal { collected: true };
+        job.last_runtime_envelope = Some(runtime.clone());
+        facts.jobs[0] = job.clone();
+        facts.pending_results.push(JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Failed(FailureClass::Sandbox),
+            used_skills: Vec::new(),
+            result_seq: Seq(500),
+            terminal_exit: None,
+        });
+        (facts, job)
+    }
+
+    #[test]
+    fn m5_wp8_retry_resolved_sandbox_failure_dispatches_next_stage_attempt() {
+        let (mut facts, job) = sandbox_failure_facts();
+        facts.isolation_retried_attempts.insert(job.r#ref.clone());
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("retry-resolved sandbox failure should remain open");
+        };
+        assert!(
+            step.trace.producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage { stage, reason: ProduceReason::Retry, .. }
+                    if stage == &job.stage
+            )),
+            "sandbox retry should retain its stage and Retry reason: {step:#?}"
+        );
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready)
+                    if ready.stage == job.stage && ready.attempt == job.r#ref.attempt + 1
+            )),
+            "sandbox retry should dispatch the next same-stage attempt: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::AskMainAgent(Question::ResolveBlocked(_))
+            )),
+            "retry-resolved sandbox failure must not ask ResolveBlocked: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m5_wp8_unresolved_sandbox_failure_remains_blocked() {
+        let (facts, job) = sandbox_failure_facts();
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("unresolved sandbox failure should remain open");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::JobRecoveryBlocked(FailureClass::Sandbox)
+                }
+            )),
+            "unresolved sandbox failure must remain blocked: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready) if ready.stage == job.stage
+            )),
+            "unresolved sandbox failure must not dispatch another attempt: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m5_wp8_retry_resolved_sandbox_failure_obeys_attempt_limit() {
+        let (mut facts, job) = sandbox_failure_facts();
+        facts.isolation_retried_attempts.insert(job.r#ref.clone());
+        facts.authorization.retry_limit = 1;
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("retry-exhausted sandbox failure should remain open");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::RetryExhausted(stage)
+                } if stage == &job.stage
+            )),
+            "retry limit must retain the existing RetryExhausted behavior: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready) if ready.stage == job.stage
+            )),
+            "retry-exhausted sandbox failure must not dispatch another attempt: {step:#?}"
+        );
     }
 
     #[test]

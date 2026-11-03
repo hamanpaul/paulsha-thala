@@ -1459,6 +1459,14 @@ pub(super) fn daemon_config(
         quality_prompt_revision: "test".to_owned(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        shadow_recording: false,
+        judgment_providers: Vec::new(),
+        shadow_routes: BTreeMap::new(),
+        shadow_poll_secs: 30,
+        shadow_result_deadline_secs: 21_600,
+        judgment_proxy_port: 39_443,
+        shadow_queue_capacity: 1024,
+        price_table_path: None,
     })
 }
 

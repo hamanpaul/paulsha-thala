@@ -2075,6 +2075,16 @@ mod wf5_r12_migration {
         .unwrap()
     }
 
+    fn wf5_authorization_rows(connection: &Connection, child: &ClaimId) -> (i64, u32, String) {
+        connection
+            .query_row(
+                "SELECT count(*), max(version), (SELECT content_digest FROM authorization WHERE claim_id = ?1 ORDER BY version DESC LIMIT 1) FROM authorization WHERE claim_id = ?1",
+                [child.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
     fn wf5_spawn_decisions(connection: &Connection) -> Vec<(String, String)> {
         connection
         .prepare(
@@ -2595,5 +2605,122 @@ mod wf5_r12_migration {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn s9_multi_producer_integrate_daemon_cli_refuses_child_authorization_widening() {
+        use std::ffi::OsString;
+        use thala_domain::authorization::Authorization;
+        use thala_domain::git_operation::GitOperationKind;
+        use thala_store::connection::open_path;
+
+        let mut fixture = RepoFixture::init(false);
+        let config_facts = target_tip_claim(&fixture);
+        let mut config = super::super::tests::m4_fixture_config(&fixture, &config_facts);
+        config.paths.state_db = fixture
+            .dir
+            .path()
+            .join("wf5-state.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let config_path = fixture.dir.path().join("wf5-config.json");
+        let authorization_path = fixture.dir.path().join("wf5-authorization.json");
+        let config_paths = serde_json::to_value(&config).unwrap()["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|value| std::path::PathBuf::from(value.as_str().unwrap()))
+            .collect::<Vec<_>>();
+        for path in config_paths {
+            assert!(
+                path.starts_with(fixture.dir.path()),
+                "路徑必須位於 WF5 暫存根：{path:?}"
+            );
+            if path == std::path::Path::new(&config.paths.state_db)
+                || path == std::path::Path::new(&config.paths.monitor_endpoint)
+            {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            } else {
+                std::fs::create_dir_all(path).unwrap();
+            }
+        }
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+        let connection = open_path(std::path::Path::new(&config.paths.state_db)).unwrap();
+        let (parent, lane) = wf5_seed(&fixture, &connection);
+        let mut tips = TargetTipWatch::default();
+        let (children, _, _) = wf5_prepare_integrator(
+            &mut fixture,
+            &connection,
+            &config,
+            &mut tips,
+            &parent,
+            &lane,
+        );
+        let child = &children[0];
+        let current = facts::load_claim_facts(&connection, child)
+            .unwrap()
+            .authorization;
+        assert!(!current
+            .allowed_git_operations
+            .contains(&GitOperationKind::FormShipCandidate));
+        assert!(!current
+            .allowed_git_operations
+            .contains(&GitOperationKind::Merge));
+        let before = wf5_authorization_rows(&connection, child);
+
+        for operation in [GitOperationKind::FormShipCandidate, GitOperationKind::Merge] {
+            let mut widened: Authorization = facts::load_claim_facts(&connection, child)
+                .unwrap()
+                .authorization;
+            widened.version += 1;
+            widened.allowed_git_operations.insert(operation);
+            std::fs::write(
+                &authorization_path,
+                serde_json::to_vec_pretty(&widened).unwrap(),
+            )
+            .unwrap();
+            let exit = crate::cli::run(
+                [
+                    OsString::from("--config"),
+                    config_path.as_os_str().to_owned(),
+                    OsString::from("submit"),
+                    OsString::from("--revise-authorization"),
+                    OsString::from(child.as_ref()),
+                    OsString::from("--file"),
+                    authorization_path.as_os_str().to_owned(),
+                ],
+                None,
+                BTreeMap::new(),
+            );
+            // The store guard rejects the write, though revise_authorization currently maps
+            // StoreError::InvalidData to the generic store-failure exit code.
+            assert_ne!(exit, 0, "CLI 不得接受放寬子授權：{operation:?}");
+            assert_eq!(wf5_authorization_rows(&connection, child), before);
+        }
+
+        let latest = facts::load_claim_facts(&connection, child)
+            .unwrap()
+            .authorization;
+        assert_eq!(latest.version, before.1);
+        assert_eq!(latest.content_digest().to_string(), before.2);
+        assert!(!latest
+            .allowed_git_operations
+            .contains(&GitOperationKind::FormShipCandidate));
+        assert!(!latest
+            .allowed_git_operations
+            .contains(&GitOperationKind::Merge));
+
+        super::tick(&connection, &config, &mut fixture, &mut tips);
+        wf5_assert_child_waiting(&connection, &parent.claim.id, child);
+        let child_facts = facts::load_claim_facts(&connection, child).unwrap();
+        assert!(!child_facts.git_operations.iter().any(|operation| {
+            matches!(
+                operation.kind,
+                GitOperationKind::FormShipCandidate | GitOperationKind::Merge
+            )
+        }));
     }
 }

@@ -2371,6 +2371,214 @@ mod wf5_r12_migration {
         );
     }
 
+    /// 建立僅宣告 p1 輸入的歷史 JobOutput candidate；不修改 Core 已派出的 integrator job。
+    fn wf5_insert_partial_integrator_candidate(
+        fixture: &mut RepoFixture,
+        connection: &Connection,
+        parent: &ClaimFacts,
+        integrator: &Job,
+        p1_output: &CandidateId,
+    ) -> Candidate {
+        let mut job = integrator.clone();
+        job.r#ref = JobRef {
+            job: JobId::from("wf5-partial-integrator-origin"),
+            attempt: 1,
+        };
+        job.reservation = ReservationId::from("wf5-partial-integrator-reservation");
+        job.current = false;
+        job.state = JobState::Terminal { collected: true };
+        job.input.candidate_input = None;
+        job.input.child_inputs = [(ChildName::from("p1"), p1_output.clone())]
+            .into_iter()
+            .collect();
+        write::insert_job(connection, &job).unwrap();
+
+        let candidate = wf5_integrator_candidate(connection, fixture, &job);
+        assert!(matches!(
+            candidate.lineage.origin,
+            CandidateOrigin::JobOutput(ref origin) if origin == &job.r#ref
+        ));
+        write::insert_candidate_with_touched_paths(connection, &candidate, None).unwrap();
+
+        // Register the candidate's real Git commit with the existing candidate-ref write API.
+        let commit = fixture
+            .cli
+            .resolve_ref(&format!("refs/heads/thala/{}", job.r#ref.job))
+            .unwrap()
+            .unwrap();
+        let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+            panic!("WF5 partial integrator candidate must be Git-backed")
+        };
+        let operation_id = thala_domain::ids::OperationId::from("wf5-partial-candidate-ref");
+        let observed = facts::load_claim_facts(connection, &parent.claim.id)
+            .unwrap()
+            .observed_seq
+            .0;
+        let requested_seq = Seq(observed + 10);
+        let operation = thala_domain::git_operation::GitOperation {
+            id: operation_id.clone(),
+            claim: parent.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(commit.clone()),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(thala_domain::git_operation::ExpectedResult::ResultTree(
+                tree.clone(),
+            )),
+            ship_candidate: None,
+            candidate: Some(candidate.id.clone()),
+            child_candidate: None,
+            requested_seq,
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(requested_seq.0 + 1),
+            }),
+        };
+        let ref_name = format!("refs/thala/candidates/{}/{}", parent.claim.id, candidate.id);
+        fixture
+            .cli
+            .run_with_timeout(
+                ["update-ref", &ref_name, commit.as_ref()],
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        write::insert_git_operation(connection, &operation).unwrap();
+        write::insert_candidate_ref(
+            connection,
+            &thala_domain::candidate::CandidateRefRecord {
+                claim: parent.claim.id.clone(),
+                candidate: candidate.id.clone(),
+                ref_name,
+                created_by: operation_id,
+                recycled_by: None,
+                retain_until_unix: None,
+            },
+        )
+        .unwrap();
+        candidate
+    }
+
+    fn wf5_insert_partial_candidate_evidence(
+        connection: &Connection,
+        parent: &ClaimFacts,
+        integrator: &Job,
+        candidate: &Candidate,
+    ) {
+        let required_surfaces = candidate.surfaces(parent.spec.content_digest()).surfaces;
+        let provenance = thala_domain::evidence::Provenance {
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "haiku".into(),
+            },
+            persona: thala_domain::persona::Persona::Reviewer,
+            workflow_kind: parent.workflow.kind,
+            candidate_origin: Some(candidate.lineage.origin.clone()),
+        };
+        let unit_gate = parent
+            .gates
+            .iter()
+            .find(|gate| gate.id.as_ref() == "unit")
+            .expect("WF5 fixture has a unit gate")
+            .identity();
+        for (id, stage_id, producer, criteria) in [
+            (
+                "wf5-partial-unit-evidence",
+                "unit-gate",
+                EvidenceProducer::Gate {
+                    identity: unit_gate,
+                },
+                ["AC-p1", "AC-p2"]
+                    .into_iter()
+                    .map(AcceptanceCriterionId::from)
+                    .collect::<BTreeSet<_>>(),
+            ),
+            (
+                "wf5-partial-review-evidence",
+                "review",
+                EvidenceProducer::Reviewer { round: 1 },
+                ["AC-2"]
+                    .into_iter()
+                    .map(AcceptanceCriterionId::from)
+                    .collect::<BTreeSet<_>>(),
+            ),
+        ] {
+            let stage = parent
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.id.as_ref() == stage_id)
+                .unwrap();
+            let mut job = integrator.clone();
+            job.r#ref = JobRef {
+                job: JobId::from(format!("{id}-origin")),
+                attempt: 1,
+            };
+            job.claim = parent.claim.id.clone();
+            job.stage = stage.id.clone();
+            job.persona = thala_domain::persona::Persona::Reviewer;
+            job.agent_model = provenance.agent_model.clone();
+            job.stage_contract_digest = stage.contract_digest();
+            job.input.candidate_input = Some(candidate.id.clone());
+            job.input.child_inputs.clear();
+            job.reservation = ReservationId::from(format!("{id}-reservation"));
+            job.current = false;
+            let envelope = RuntimeEnvelope {
+                runtime_instance_id: format!("{id}-runtime"),
+                pid: 901,
+                process_start_time: 902,
+                process_group_id: 903,
+                nonce: format!("{id}-nonce"),
+            };
+            job.last_runtime_envelope = Some(envelope.clone());
+            job.state = JobState::Terminal { collected: true };
+            let result = JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: envelope.runtime_instance_id,
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: job.input.expected_build,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::json!({}),
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(0),
+                terminal_exit: Some(0),
+            };
+            write::insert_job(connection, &job).unwrap();
+            assert_eq!(
+                write::accept_job_result(connection, &job, &result).unwrap(),
+                thala_domain::job::ResultAcceptance::Applied
+            );
+            let evidence = Evidence::new(
+                Evidence {
+                    id: thala_domain::ids::EvidenceId::from(id),
+                    claim: parent.claim.id.clone(),
+                    subject: EvidenceSubject::Candidate(candidate.id.clone()),
+                    producer,
+                    criteria,
+                    required_surfaces: required_surfaces.clone(),
+                    verdict: EvidenceVerdict::Pass,
+                    origin: job.r#ref.clone(),
+                    provenance: provenance.clone(),
+                    freshness: None,
+                    accepted: true,
+                },
+                thala_domain::persona::Persona::Reviewer,
+            )
+            .unwrap();
+            write::insert_evidence_fixture_accepted(connection, &evidence).unwrap();
+        }
+    }
+
     #[test]
     fn s9_multi_producer_integrate_daemon_e2e_core_spawns_children() {
         let mut fixture = RepoFixture::init(false);
@@ -2416,6 +2624,186 @@ mod wf5_r12_migration {
             wf5_assert_child_waiting(&connection, &parent.claim.id, child);
         }
         wf5_collect_integrator(&mut fixture, &connection, &integrator, &expected_inputs);
+    }
+
+    #[test]
+    fn s9_multi_producer_integrate_daemon_partial_child_input_blocks_parent_merge() {
+        let mut fixture = RepoFixture::init(false);
+        let connection = open_in_memory().unwrap();
+        let (parent, _) = wf5_seed(&fixture, &connection);
+        let lane = wf5_lane_of(&connection, &parent.claim.id).unwrap();
+        let config = m4_fixture_config(&fixture, &parent);
+        std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+        std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+        let mut tips = TargetTipWatch::default();
+        let (children, integrator, expected_inputs) = wf5_prepare_integrator(
+            &mut fixture,
+            &connection,
+            &config,
+            &mut tips,
+            &parent,
+            &lane,
+        );
+        assert_eq!(
+            parent
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.id.as_ref() == "build")
+                .unwrap()
+                .inputs,
+            [
+                StageInput::ChildOutput(ChildName::from("p1")),
+                StageInput::ChildOutput(ChildName::from("p2"))
+            ]
+        );
+
+        let p1_output = &expected_inputs[&ChildName::from("p1")];
+        let p2_output = &expected_inputs[&ChildName::from("p2")];
+        let partial = wf5_insert_partial_integrator_candidate(
+            &mut fixture,
+            &connection,
+            &parent,
+            &integrator,
+            p1_output,
+        );
+        let facts = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
+        let edges: Vec<(String, String)> = connection
+            .prepare(
+                "SELECT parent_candidate_id, kind FROM candidate_edges
+                 WHERE child_candidate_id = ?1 ORDER BY parent_candidate_id, kind",
+            )
+            .unwrap()
+            .query_map([partial.id.as_ref()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            edges,
+            [(p1_output.to_string(), "child_output".to_owned())],
+            "反例 candidate 必須真的只有 p1 lineage"
+        );
+        assert!(thala_domain::child_claim::child_output_integrated(
+            &facts,
+            &partial.id,
+            p1_output
+        ));
+        assert!(!thala_domain::child_claim::child_output_integrated(
+            &facts,
+            &partial.id,
+            p2_output
+        ));
+        wf5_insert_partial_candidate_evidence(&connection, &parent, &integrator, &partial);
+
+        for _ in 0..4 {
+            super::tick(&connection, &config, &mut fixture, &mut tips);
+        }
+        let facts = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
+        let source_evidence = facts.evidence.iter().filter(|evidence| {
+            evidence.subject == EvidenceSubject::Candidate(partial.id.clone())
+                && evidence.accepted
+                && matches!(evidence.verdict, EvidenceVerdict::Pass)
+        });
+        let mut gate_criteria = BTreeSet::new();
+        let mut has_review = false;
+        let unit_gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id.as_ref() == "unit")
+            .unwrap()
+            .identity();
+        for evidence in source_evidence {
+            match evidence.producer {
+                EvidenceProducer::Gate { identity } if identity == unit_gate => {
+                    gate_criteria.extend(evidence.criteria.iter().cloned());
+                }
+                EvidenceProducer::Reviewer { .. } => {
+                    has_review |= evidence
+                        .criteria
+                        .contains(&AcceptanceCriterionId::from("AC-2"));
+                }
+                _ => {}
+            }
+        }
+        assert!(gate_criteria.contains(&AcceptanceCriterionId::from("AC-p1")));
+        assert!(gate_criteria.contains(&AcceptanceCriterionId::from("AC-p2")));
+        assert!(
+            has_review,
+            "partial candidate 必須有 accepted review evidence"
+        );
+        let derived = match thala_domain::next_step::derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &thala_domain::ports::DeterministicFallback,
+        ) {
+            Derivation::Continue(step) => step,
+            Derivation::Close(closure) => panic!("partial candidate 不得結案：{closure:?}"),
+        };
+        assert_eq!(
+            derived.trace.reconciled.current_source.as_ref(),
+            Some(&partial.id),
+            "守衛必須針對這個只有 p1 lineage 的 current source"
+        );
+        for criterion in ["AC-p1", "AC-p2"] {
+            assert!(
+                derived.trace.criteria.iter().any(|evaluation| {
+                    evaluation.id.as_ref() == criterion
+                        && matches!(
+                            evaluation.verdict,
+                            thala_domain::next_step::CriterionVerdict::Satisfied { .. }
+                        )
+                }),
+                "{criterion} 必須已滿足，不能靠缺 gate evidence 假綠"
+            );
+        }
+        assert!(!derived.trace.producers.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::Producer::EnqueueMergeQueue
+        )));
+
+        for _ in 0..8 {
+            super::tick(&connection, &config, &mut fixture, &mut tips);
+        }
+        let facts = facts::load_claim_facts(&connection, &parent.claim.id).unwrap();
+        assert!(facts.claim.closure.is_none(), "父不可因只整合 p1 而 Done");
+        assert!(facts.merge_queue.position.is_none(), "父不可進 merge queue");
+        assert!(
+            facts.ship_candidates.is_empty(),
+            "不得為缺 p2 lineage 的 source 建 ship candidate"
+        );
+        assert!(!facts.git_operations.iter().any(|operation| {
+            matches!(
+                operation.kind,
+                GitOperationKind::FormShipCandidate | GitOperationKind::Merge
+            ) && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+        }));
+        for child in &children {
+            assert!(
+                facts::load_claim_facts(&connection, child)
+                    .unwrap()
+                    .claim
+                    .closure
+                    .is_none(),
+                "兩個 child claim 都必須保持未結案"
+            );
+        }
+        let build_jobs = facts
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.current
+                    && job.stage.as_ref() == "build"
+                    && matches!(job.state, JobState::Ready | JobState::Launched(_))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            build_jobs
+                .iter()
+                .all(|job| job.input.child_inputs == expected_inputs),
+            "若 Core 重派 integrator，必須重新帶齊兩個 child_inputs: {build_jobs:?}"
+        );
     }
 
     #[test]

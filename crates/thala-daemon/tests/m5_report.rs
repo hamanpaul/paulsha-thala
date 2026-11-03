@@ -3052,6 +3052,21 @@ mod bypass_audit_fixture_tests {
         fn audit_refs(&self) -> String {
             self.git(&self.managed(), &["for-each-ref", "refs/thala/audit/"])
         }
+
+        /// Simulate the authorized host step: copy the fetched trial tip into its audit ref.
+        fn host_audit_ref(&self, sequence: u64) -> String {
+            let reference = format!("refs/thala/audit/{sequence}");
+            self.git(
+                &self.managed(),
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    &format!("{TRIAL}:{reference}"),
+                ],
+            );
+            reference
+        }
     }
 
     fn path_text(path: &Path) -> &str {
@@ -3227,8 +3242,12 @@ mod bypass_audit_fixture_tests {
         }
 
         fn bypass_report(&self) -> CohortReportView {
+            self.bypass_report_for("m5-trial")
+        }
+
+        fn bypass_report_for(&self, target_ref: &str) -> CohortReportView {
             let before = facts_seq(self);
-            let output = self.bypass_run(Some("m5-trial"));
+            let output = self.bypass_run(Some(target_ref));
             assert!(
                 output.status.success(),
                 "{}",
@@ -3272,8 +3291,7 @@ mod bypass_audit_fixture_tests {
         assert!(blocks_on_bypass(&fixture, &report));
     }
 
-    /// F-BYP2：GitHub 上 trial 被手動推了一個非 Thala merge 的 commit → Bypassed{[c]}；
-    /// 該 commit 只在 origin，受管 repo 的本地分支沒有，證明稽核讀的是 fetch 下來的 trial。
+    /// F-BYP2：host 將 trial tip 放入 audit ref 後，report 能偵測非 Thala first-parent commit。
     #[test]
     fn x3_merge_bypass_verdict_rejects_foreign_first_parent() {
         let repos = TrialRepos::new();
@@ -3286,7 +3304,8 @@ mod bypass_audit_fixture_tests {
         repos.git(&origin, &["update-ref", TRIAL, &manual, &merged]);
         assert_eq!(repos.tip(&repos.managed(), TRIAL), merged);
 
-        let report = fixture.bypass_report();
+        let audit_ref = repos.host_audit_ref(1);
+        let report = fixture.bypass_report_for(&audit_ref);
         assert_eq!(
             report.bypass,
             Some(MergeBypassVerdict::Bypassed {
@@ -3298,16 +3317,16 @@ mod bypass_audit_fixture_tests {
         let next = repos.commit(&origin, &[&manual], "Thala merge second");
         fixture.record_thala_merge("trial-a", "second", &manual, &next);
         repos.git(&origin, &["update-ref", TRIAL, &next, &manual]);
+        repos.host_audit_ref(1);
         assert_eq!(
-            fixture.bypass_report().bypass,
+            fixture.bypass_report_for(&audit_ref).bypass,
             Some(MergeBypassVerdict::Bypassed {
                 foreign_commits: vec![manual]
             })
         );
     }
 
-    /// F-BYP3（本包部分）：Clean、Bypassed、讀不到三種結局之後 `refs/thala/audit/` 皆為空。
-    /// 殘留被 exit-gate 計入由 WP17 的 ref 分類表測試，本測試不涵蓋。
+    /// F-BYP3（host 邊界）：report 不建立或刪除 audit ref；host 負責清理暫存 ref。
     #[test]
     fn m5_byp3_audit_ref_deleted_and_counted_in_cleanup() {
         let repos = TrialRepos::new();
@@ -3324,13 +3343,16 @@ mod bypass_audit_fixture_tests {
         let origin = repos.origin();
         let manual = repos.commit(&origin, &[&merged], "manual push");
         repos.git(&origin, &["update-ref", TRIAL, &manual, &merged]);
+        let audit_ref = repos.host_audit_ref(1);
         assert!(matches!(
-            fixture.bypass_report().bypass,
+            fixture.bypass_report_for(&audit_ref).bypass,
             Some(MergeBypassVerdict::Bypassed { .. })
         ));
+        assert!(repos.audit_refs().contains(&audit_ref));
+        repos.git(&repos.managed(), &["update-ref", "-d", &audit_ref]);
         assert_eq!(repos.audit_refs(), "");
 
-        repos.git(&origin, &["update-ref", "-d", TRIAL]);
+        repos.git(&repos.managed(), &["update-ref", "-d", TRIAL]);
         assert_eq!(
             fixture.bypass_report().bypass,
             Some(MergeBypassVerdict::TargetUnreadable)
@@ -3338,7 +3360,7 @@ mod bypass_audit_fixture_tests {
         assert_eq!(repos.audit_refs(), "");
     }
 
-    /// F-BYP4：fetch 失敗（origin 移除）或 trial 分支不存在 → TargetUnreadable，定稿鎖 (m) 阻擋。
+    /// F-BYP4：local trial ref 或 host audit ref 不存在 → TargetUnreadable，定稿鎖 (m) 阻擋。
     #[test]
     fn m5_byp4_target_unreadable_is_not_clean() {
         let repos = TrialRepos::new();
@@ -3346,17 +3368,57 @@ mod bypass_audit_fixture_tests {
         let (old, merged) = repos.thala_merge("first");
         fixture.record_thala_merge("trial-a", "first", &old, &merged);
         repos.push(TRIAL);
-        repos.git(&repos.origin(), &["update-ref", "-d", TRIAL]);
+        repos.git(&repos.managed(), &["update-ref", "-d", TRIAL]);
         let report = fixture.bypass_report();
         assert_eq!(report.bypass, Some(MergeBypassVerdict::TargetUnreadable));
         assert!(blocks_on_bypass(&fixture, &report));
 
-        repos.push(TRIAL);
         repos.git(&repos.managed(), &["remote", "remove", "origin"]);
-        let report = fixture.bypass_report();
+        let report = fixture.bypass_report_for("refs/thala/audit/1");
         assert_eq!(report.bypass, Some(MergeBypassVerdict::TargetUnreadable));
         assert!(blocks_on_bypass(&fixture, &report));
         assert_eq!(repos.audit_refs(), "");
+    }
+
+    /// Host-fetched audit refs are the container's only input for bypass history; report must not
+    /// depend on an origin remote being configured or reachable.
+    #[test]
+    fn m5_bypass_audit_reads_host_fetched_ref_without_remote_access() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+        let (old, merged) = repos.thala_merge("first");
+        fixture.record_thala_merge("trial-a", "first", &old, &merged);
+        let managed = repos.managed();
+        repos.git(&managed, &["update-ref", "refs/thala/audit/1", &merged]);
+        repos.git(&managed, &["remote", "remove", "origin"]);
+
+        let output = fixture.bypass_run(Some("refs/thala/audit/1"));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: CohortReportView = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report.bypass,
+            Some(MergeBypassVerdict::Clean { checked_commits: 1 })
+        );
+    }
+
+    /// An allowed but absent host audit ref is unreadable, even when the frozen local trial ref exists.
+    #[test]
+    fn m5_bypass_audit_missing_host_ref_fails_closed() {
+        let repos = TrialRepos::new();
+        let fixture = Fixture::for_trial(&repos);
+
+        let output = fixture.bypass_run(Some("refs/thala/audit/2"));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: CohortReportView = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report.bypass, Some(MergeBypassVerdict::TargetUnreadable));
     }
 
     /// F-BYP6：證據 commit 在獨立的 evidence 分支 → trial 鏈全為 merge 結果、Clean；
@@ -3392,7 +3454,7 @@ mod bypass_audit_fixture_tests {
         assert!(blocks_on_bypass(&fixture, &report));
     }
 
-    /// 暫存 ref 刪除失敗：輸出錯誤、verdict 維持原值，殘留留給 exit-gate 的 ref 分類計入（WP17）。
+    /// report 對 host audit ref 只讀；即使 git wrapper 拒絕刪除，稽核仍成功且 ref 保留。
     #[cfg(unix)]
     #[test]
     fn m5_report_bypass_delete_failure_keeps_verdict_and_reports() {
@@ -3402,6 +3464,7 @@ mod bypass_audit_fixture_tests {
         let (old, merged) = repos.thala_merge("first");
         fixture.record_thala_merge("trial-a", "first", &old, &merged);
         repos.push(TRIAL);
+        let audit_ref = repos.host_audit_ref(1);
         let git = Command::new("sh")
             .args(["-c", "command -v git"])
             .output()
@@ -3418,12 +3481,11 @@ mod bypass_audit_fixture_tests {
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
         let output = fixture
-            .bypass_command(Some("m5-trial"))
+            .bypass_command(Some(&audit_ref))
             .env("THALA_GIT_BIN", &wrapper)
             .output()
             .unwrap();
         assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("刪除失敗"));
         let report: CohortReportView = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             report.bypass,
@@ -3431,7 +3493,7 @@ mod bypass_audit_fixture_tests {
         );
         let residual = repos.audit_refs();
         assert!(
-            residual.starts_with(&merged) && residual.contains("refs/thala/audit/"),
+            residual.starts_with(&merged) && residual.contains(&audit_ref),
             "{residual}"
         );
     }

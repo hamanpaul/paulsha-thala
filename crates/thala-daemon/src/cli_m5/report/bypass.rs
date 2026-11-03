@@ -1,14 +1,13 @@
 //! §7.5 第二列、§8.5：merge bypass 稽核（F-BYP1～F-BYP4、F-BYP6）。
 //!
-//! 把受管 repo 的 origin `refs/heads/<trial_branch>` fetch 到暫存 ref `refs/thala/audit/<seq>`，取
-//! `base_commit` 之後的 first-parent 鏈，逐 commit 比對全部 `merge_intents` 的結果 commit。證據分支
-//! 的 commit 不是任何 merge 結果，出現在鏈上即 `Bypassed`。git 走 thala-git 的隔離指令（空的全域
-//! 設定、不提示認證），report 不讀 forge token；不推送、不改遠端、不 gc。
+//! 使用 host 預先 fetch 到受管 repo 的 audit ref（或凍結的本機 trial branch），取 `base_commit`
+//! 之後的 first-parent 鏈，逐 commit 比對全部 `merge_intents` 的結果 commit。證據分支的 commit
+//! 不是任何 merge 結果，出現在鏈上即 `Bypassed`。report 只用 thala-git 的隔離指令讀本機 ref，
+//! 不連網、不讀 forge token、不建立或刪除 ref。
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use thala_domain::ids::ClaimId;
@@ -23,94 +22,54 @@ use crate::cli::CliError;
 /// 單一 git 子程序的期限；逾時即讀不到 target。
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `--target-ref` 只接受凍結的 `trial_branch`（§4.14、I-TGT）；未給或不符都在任何寫入前拒絕。
+/// `--target-ref` 只接受凍結的 `trial_branch` 或 host fetch 的 audit ref。
+/// report 本身不讀認證、不連遠端；未給或格式不符都在任何寫入前拒絕。
 pub(super) fn check_target_ref(
     target_ref: Option<&str>,
     freeze: &MeasurementFreezeRecord,
 ) -> Result<(), CliError> {
     match target_ref {
         None => Err(CliError::Input("--bypass-audit 必須搭配 --target-ref")),
-        Some(target_ref) if target_ref == freeze.trial_branch => Ok(()),
+        Some(target_ref) if target_ref == freeze.trial_branch || is_audit_ref(target_ref) => Ok(()),
         Some(_) => Err(CliError::Rejected(
-            "REFUSED：--target-ref 只接受凍結的 trial_branch",
+            "REFUSED：--target-ref 只接受凍結的 trial_branch 或 refs/thala/audit/<seq>",
         )),
     }
 }
 
-/// fetch → first-parent 鏈（由舊到新）→ 刪除暫存 ref。fetch 失敗、ref 不存在或鏈讀不到 → None。
-/// 暫存 ref 不論成敗都刪；刪除失敗只輸出錯誤，不改變鏈的結果（殘留由 exit-gate 的 ref 分類計入）。
+fn is_audit_ref(reference: &str) -> bool {
+    let Some(sequence) = reference.strip_prefix("refs/thala/audit/") else {
+        return false;
+    };
+    !sequence.is_empty()
+        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+        && sequence.parse::<u64>().is_ok_and(|sequence| sequence > 0)
+}
+
+/// 對 host 預先放入受管 repo 的本機 ref 讀 first-parent 鏈（由舊到新）。
+/// 不存在、無法解析或走訪失敗一律回 None；report 不 fetch、不建立或刪除 ref。
 pub(super) fn first_parent_chain(
     repo_dir: &Path,
-    connection: &Connection,
     freeze: &MeasurementFreezeRecord,
+    target_ref: &str,
 ) -> Result<Option<Vec<String>>, CliError> {
-    let audit_ref = audit_ref(connection, freeze)?;
     let Ok(git) = GitCli::open(repo_dir) else {
         return Ok(None);
     };
-    let chain = fetch_and_walk(&git, freeze, &audit_ref);
-    let deleted = git.run_with_timeout_env(
-        [
-            OsString::from("update-ref"),
-            OsString::from("-d"),
-            OsString::from(&audit_ref),
-        ],
-        GIT_TIMEOUT,
-        &[],
-        true,
-    );
-    if let Err(error) = deleted {
-        eprintln!("bypass audit 暫存 ref {audit_ref} 刪除失敗：{error}");
-    }
-    Ok(chain)
+    let local_ref = if target_ref == freeze.trial_branch {
+        format!("refs/heads/{target_ref}")
+    } else {
+        target_ref.to_owned()
+    };
+    Ok(walk_local_ref(&git, freeze, &local_ref))
 }
 
-/// report 只開唯讀連線、不配置序號：以凍結安裝序號＋現在 unix 組成確定性的暫存 ref 名。
-fn audit_ref(
-    connection: &Connection,
-    freeze: &MeasurementFreezeRecord,
-) -> Result<String, CliError> {
-    let installed_seq = facts::load_measurement_freezes(connection)
-        .map_err(|_| CliError::Store)?
-        .into_iter()
-        .find(|(record, _, _, _)| record.freeze_digest == freeze.freeze_digest)
-        .map(|(_, _, seq, _)| seq)
-        .ok_or(CliError::Store)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| CliError::Store)?
-        .as_secs();
-    Ok(format!("refs/thala/audit/{}-{now}", installed_seq.0))
-}
-
-fn fetch_and_walk(
+fn walk_local_ref(
     git: &GitCli,
     freeze: &MeasurementFreezeRecord,
-    audit_ref: &str,
+    target_ref: &str,
 ) -> Option<Vec<String>> {
-    // `--refmap=` 只寫命令列的目的 ref，不順手更新 refs/remotes/origin/*。
-    let fetched = git
-        .run_with_timeout_env(
-            [
-                "fetch",
-                "--no-tags",
-                "--no-prune",
-                "--no-recurse-submodules",
-                "--no-write-fetch-head",
-                "--no-auto-maintenance",
-                "--refmap=",
-                "origin",
-                &format!("refs/heads/{}:{audit_ref}", freeze.trial_branch),
-            ],
-            GIT_TIMEOUT,
-            &[],
-            false,
-        )
-        .ok()?;
-    if !fetched.status.success() {
-        return None;
-    }
-    let tip = git.resolve_ref(audit_ref).ok()??;
+    let tip = git.resolve_ref(target_ref).ok()??;
     let walked = git
         .run_with_timeout_env(
             [
@@ -183,7 +142,16 @@ pub(super) fn text_line(verdict: &MergeBypassVerdict) -> String {
 mod tests {
     use thala_domain::measurement::MergeBypassVerdict;
 
-    use super::text_line;
+    use super::{is_audit_ref, text_line};
+
+    #[test]
+    fn m5_report_bypass_accepts_only_sequence_audit_refs() {
+        assert!(is_audit_ref("refs/thala/audit/1"));
+        assert!(is_audit_ref("refs/thala/audit/999"));
+        assert!(!is_audit_ref("refs/thala/audit/0"));
+        assert!(!is_audit_ref("refs/thala/audit/1/extra"));
+        assert!(!is_audit_ref("refs/thala/audit/not-a-sequence"));
+    }
 
     #[test]
     fn m5_report_bypass_text_line_marks_non_clean_undelivered() {

@@ -122,12 +122,14 @@ pub(crate) fn run(
         || started.elapsed(),
         std::thread::sleep,
     )?;
-    // Fetch before the report snapshot: a pushed commit's merge intent is recorded before its CAS.
+    // Read the host-supplied local ref before the report snapshot.
     let chain = if args.bypass_audit {
         Some(bypass::first_parent_chain(
             Path::new(&config.repo_dir),
-            &connection,
             &active,
+            args.target_ref
+                .as_deref()
+                .ok_or(CliError::Input("--bypass-audit 必須搭配 --target-ref"))?,
         )?)
     } else {
         None

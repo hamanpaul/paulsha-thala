@@ -27,7 +27,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::measurement::{CohortReportView, PriceTableRecord};
 use thala_store::facts::{
-    load_active_measurement_freeze, load_cohort_items, load_follow_up_issue_checks,
+    judgment_provider_cost_total, load_active_measurement_freeze, load_cohort_items,
+    load_follow_up_issue_checks,
 };
 
 use crate::cli::CliError;
@@ -147,6 +148,8 @@ pub(crate) fn run(
     let (freeze, installed_unix) = load_active_measurement_freeze(&transaction)
         .map_err(|_| CliError::Store)?
         .ok_or(CliError::Input("REFUSED：缺少 active 量測凍結"))?;
+    let judgment_provider_cost_micros =
+        judgment_provider_cost_total(&transaction).map_err(|_| CliError::Store)?;
     let missing_ops_input = Err(crate::cli_m5::ops::OpsLoadError::Missing);
     let operator_audit = audit::audit_operator_actions(
         ops_input.as_ref().unwrap_or(&missing_ops_input),
@@ -231,7 +234,7 @@ pub(crate) fn run(
             .map(|(sample, _)| sample.clone())
             .collect(),
         cost_ratio_milli: None,
-        judgment_provider_cost_micros: 0,
+        judgment_provider_cost_micros,
         cost_ratio_with_judgment_milli: None,
         parallel_windows: Vec::new(),
         reservation_audit: Vec::new(),
@@ -296,6 +299,8 @@ pub(crate) fn run(
         &freeze,
         report.judgment_provider_cost_micros,
     );
+    report.cost_ratio_milli = x7.cost_ratio_milli;
+    report.cost_ratio_with_judgment_milli = x7.cost_ratio_with_judgment_milli;
     if let Some(out) = out {
         report.blockers = finalize::lock_blockers(out, &freeze, &mut report, now);
         report.finalizable = report.blockers.is_empty();

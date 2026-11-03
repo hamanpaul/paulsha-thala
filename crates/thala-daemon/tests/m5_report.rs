@@ -4734,6 +4734,151 @@ mod finalize_fixture_tests {
         assert!(!output.status.success(), "指定目錄讀取失敗必須拒絕");
     }
 
+    /// WP6 review2 #1: report JSON and Markdown use snapshot judgment cost and the same X7 ratios.
+    #[test]
+    fn m5_report_x7_cost_ratios_match_markdown_and_include_judgment_cost() {
+        use thala_domain::judgment::{JudgmentInput, JudgmentPoint, JudgmentRequest};
+        use thala_domain::judgment_provider::{
+            JudgmentCallOutcomeKind, JudgmentProviderCallRecord, JudgmentProviderKind,
+        };
+        use thala_domain::persona::Persona;
+
+        let fixture = Fixture::for_finalize();
+        let workflow = workflow();
+        let record = fixture.submission("report-cost-pair", "12", &workflow);
+        fixture.submit(&record, &workflow);
+        write::close_claim(
+            &fixture.store,
+            &record.claim,
+            &Closure::Reject {
+                reason: NonEmptyString::new("fixture close").unwrap(),
+                decided_by: DecisionId::from("report-cost-pair-reject"),
+            },
+            (now() - 1) as i64,
+            0,
+        )
+        .unwrap();
+
+        let request = JudgmentRequest {
+            point: JudgmentPoint::AgentModelSelection,
+            claim: Some(record.claim.clone()),
+            input: JudgmentInput::AgentSelection {
+                persona: Persona::Builder,
+                eligible: vec![thala_domain::authorization::AgentModel {
+                    harness: "claude".into(),
+                    model: "haiku".into(),
+                }],
+            },
+        };
+        let shadow = write::record_shadow_input(
+            &fixture.store,
+            &thala_domain::capability::ShadowInputRecord {
+                id: String::new(),
+                claim: record.claim.clone(),
+                job: None,
+                request_digest: Digest::of(&request),
+                request,
+                actual: serde_json::json!("claude/haiku"),
+                feature_schema_revision: "f1".into(),
+                recorded_unix: now(),
+                recorded_seq: Seq(0),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        write::record_judgment_provider_call(
+            &fixture.store,
+            &JudgmentProviderCallRecord {
+                call_id: String::new(),
+                provider_id: "jev".into(),
+                kind: JudgmentProviderKind::Jev,
+                shadow: shadow.id,
+                attempt: 1,
+                outcome: JudgmentCallOutcomeKind::Timeout,
+                http_status: None,
+                started_unix_ms: 1_000,
+                finished_unix_ms: 1_001,
+                local_addr: None,
+                proxy_event: None,
+                endpoint_host: "api.typesafe.ai".into(),
+                model: "jev-latest".into(),
+                input_tokens: None,
+                output_tokens: None,
+                cost_micros: 250,
+                cost_estimated: true,
+                deferral: None,
+                recorded_seq: Seq(0),
+            },
+        )
+        .unwrap();
+
+        let input_root = fixture.root.path().join("control-input");
+        let control_dir = input_root.join("control-group");
+        let raw_dir = control_dir.join("raw");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::write(
+            input_root.join("issues.json"),
+            serde_json::to_vec(&registry(&fixture.freeze.target_repo)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            control_dir.join("12.json"),
+            serde_json::to_vec(&control_sample()).unwrap(),
+        )
+        .unwrap();
+        fs::write(raw_dir.join("owner#repo#12.direct-subagent.jsonl"), RAW).unwrap();
+
+        let control_path = control_dir.to_str().unwrap();
+        let json = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "json",
+                "--control-group",
+                control_path,
+            ],
+            true,
+            None,
+        );
+        assert!(
+            json.status.success(),
+            "{}",
+            String::from_utf8_lossy(&json.stderr)
+        );
+        let report: CohortReportView = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(report.judgment_provider_cost_micros, 250);
+        assert_eq!(report.cost_ratio_milli, Some(0));
+        assert_eq!(report.cost_ratio_with_judgment_milli, Some(250_000));
+
+        let markdown = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "text",
+                "--control-group",
+                control_path,
+            ],
+            true,
+            None,
+        );
+        assert!(
+            markdown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&markdown.stderr)
+        );
+        let markdown = String::from_utf8(markdown.stdout).unwrap();
+        assert!(
+            markdown.contains("成本比值（不含 judgment）：0.000×"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("judgment provider 成本（只報不判，不進 X7 判定比值）：250 micros；含 judgment 的比值 250.000×"),
+            "{markdown}"
+        );
+    }
+
     /// WP6 review1 #1: finalize loads its snapshot control-group directory before lock (u).
     #[test]
     fn m5_report_finalize_loads_control_group_snapshot_for_lock_u() {

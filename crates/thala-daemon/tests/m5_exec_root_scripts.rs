@@ -40,6 +40,7 @@ fn m5_aud11_exec_root_m5_items_fixed_argv_no_free_params() {
         vec!["m5", "uid-probe", "/etc/shadow"],
         vec!["m5", "uid-probe", "--uid", "0"],
         vec!["m5", "uid-probe", ""],
+        vec!["m5", "gc-readback", "--x"],
     ] {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(3), "{output:?}");
@@ -56,4 +57,25 @@ fn m5_aud11_exec_root_m5_items_fixed_argv_no_free_params() {
         &["exec", "--user", "root", "fixture-container", "sh", "-c"]
     );
     assert_eq!(&argv[7..], &["thala-ctl", "thala", "m5", "uid-probe"]);
+
+    fs::remove_file(&log).unwrap();
+    let output = run(&["m5", "gc-readback"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let argv = fs::read_to_string(&log).unwrap();
+    let argv: Vec<_> = argv.trim_end_matches('\0').split('\0').collect();
+    assert_eq!(argv.len(), 11, "只能轉送固定的 Docker 與 thala argv");
+    assert_eq!(&argv[7..], &["thala-ctl", "thala", "m5", "gc-readback"]);
+
+    let cli = Command::new(env!("CARGO_BIN_EXE_thala"))
+        .env_clear()
+        .env("HOME", tmp.path())
+        .current_dir(tmp.path())
+        .args(["m5", "gc-readback", "--x"])
+        .output()
+        .unwrap();
+    assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+    assert!(
+        String::from_utf8_lossy(&cli.stderr).contains("參數格式錯誤"),
+        "{cli:?}"
+    );
 }

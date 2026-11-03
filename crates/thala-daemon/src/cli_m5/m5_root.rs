@@ -7,8 +7,8 @@ use crate::config::DaemonConfig;
 pub(crate) enum Command {
     /// 以當下有效租約 UID 檢查 daemon 產生的隔離路徑。
     UidProbe,
-    #[command(about = "GC 讀回（尚未實作）", hide = true)]
-    GcReadback(super::StubArgs),
+    #[command(about = "GC 讀回")]
+    GcReadback,
 }
 
 impl Command {
@@ -23,7 +23,7 @@ impl Command {
                     Err(CliError::Rejected("uid-probe 需要容器內 root"))
                 }
             }
-            Self::GcReadback(_) => Err(CliError::Input(super::NOT_IMPLEMENTED)),
+            Self::GcReadback => super::gc_readback::run(config),
         }
     }
 }
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_aud11_uid_probe_requires_root_before_opening_store_and_gc_stays_stub() {
+    fn m5_aud11_uid_probe_requires_root_before_opening_store_and_gc_requires_root() {
         let tmp = tempfile::tempdir().unwrap();
         let config = config(tmp.path());
         assert!(matches!(
@@ -377,8 +377,8 @@ mod tests {
         assert!(!Path::new(&config.paths.state_dir).exists());
         assert!(matches!(uid_probe(&config, true), Err(CliError::Store)));
         assert!(matches!(
-            Command::GcReadback(super::super::StubArgs { rest: Vec::new() }).run(&config),
-            Err(CliError::Input(super::super::NOT_IMPLEMENTED))
+            Command::GcReadback.run(&config),
+            Err(CliError::Rejected("root_required"))
         ));
     }
 }

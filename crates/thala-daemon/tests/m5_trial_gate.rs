@@ -5945,6 +5945,86 @@ fn resume_seq(conn: &Connection) -> thala_domain::ids::Seq {
     )
 }
 
+#[test]
+fn m5_iso12_cli_resume_refuses_incident_before_report_or_gate_writes() {
+    for provide_control_group_report in [false, true] {
+        let site = Site::new(true);
+        let bundle = FreezeBundle::valid(&site);
+        install_freeze_direct(&site, &bundle.freeze);
+        let conn = site_connection(&site);
+        let incident_span = thala_store::write::start_suspension(
+            &conn,
+            SuspensionCauseKind::IsolationIncident,
+            "fixture isolation incident",
+            unix_now(),
+        )
+        .expect("open isolation incident suspension span");
+        let before_spans = suspension_rows(&conn);
+        let before_observations: i64 = conn
+            .query_row("SELECT count(*) FROM envelope_observations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let before_gates = serde_json::to_value(
+            thala_store::facts::load_dispatch_gates(&conn).expect("load gates"),
+        )
+        .unwrap();
+        let before_seq = resume_seq(&conn);
+        drop(conn);
+
+        let output = if provide_control_group_report {
+            run_envelope_report(
+                &site,
+                &["envelope", "resume", "--note", "retry after incident"],
+                &[],
+            )
+        } else {
+            run_envelope(
+                &site,
+                &["envelope", "resume", "--note", "retry after incident"],
+            )
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("REFUSED"), "{stderr}");
+        assert!(stderr.contains("isolation_incident"), "{stderr}");
+        assert!(stderr.contains("trial isolation resolve"), "{stderr}");
+
+        let conn = site_connection(&site);
+        assert_eq!(suspension_rows(&conn), before_spans);
+        assert_eq!(
+            suspension_rows(&conn)
+                .iter()
+                .filter(|(span, _, _, ended)| span == &incident_span && ended.is_none())
+                .count(),
+            1,
+            "incident span must remain open"
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM envelope_observations", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            before_observations,
+            "resume must not write envelope observations or a control group report"
+        );
+        assert_eq!(
+            serde_json::to_value(
+                thala_store::facts::load_dispatch_gates(&conn).expect("reload gates"),
+            )
+            .unwrap(),
+            before_gates,
+            "resume must not change either trial_envelope gate"
+        );
+        assert_eq!(
+            resume_seq(&conn),
+            before_seq,
+            "resume must not bump facts seq"
+        );
+    }
+}
+
 /// 退化：省略版本／freeze／span 任一覆核，過期 resume 便可結束別人的手動暫停。
 #[test]
 fn m5_env3_resume_rejects_stale_version_freeze_and_replaced_manual_span() {

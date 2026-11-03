@@ -365,7 +365,12 @@ pub(crate) fn resume(
     if open.len() != 1 {
         return Err(refuse("REFUSED：必須恰好有一筆未結束的暫停"));
     }
-    let (span_id, _, _, _) = open[0].clone();
+    let (span_id, cause, _, _) = open[0].clone();
+    if cause == SuspensionCauseKind::IsolationIncident {
+        return Err(refuse(
+            "REFUSED：isolation_incident 暫停只能透過 trial isolation resolve 結束",
+        ));
+    }
 
     if !control_group_stdin {
         ensure_gates_closed(&connection, "恢復必須經 stdin 提供對照臂回報").map_err(map_store)?;

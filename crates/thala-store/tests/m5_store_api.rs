@@ -2760,6 +2760,165 @@ fn m5_i0_installed_with_clock(
     freeze
 }
 
+#[test]
+fn m5_iso12_store_resume_refuses_incident_without_mutation() {
+    use std::cell::Cell;
+    use thala_domain::trial::{EnvelopeCondition, EnvelopeUsageView};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let path = directory.path().join("resume-isolation-incident.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let freeze = installed(&conn);
+    write::set_dispatch_gate(
+        &conn,
+        thala_domain::release::DispatchGateReason::Drain,
+        "m5_iso12_test",
+        "existing gate",
+        true,
+    )
+    .unwrap();
+    write::record_envelope_observation(
+        &conn,
+        &EnvelopeUsageView {
+            harness: thala_domain::agent::HarnessKind::Pi,
+            profile: Some("vertex".into()),
+            model: Some("gemini-4-argon".into()),
+            trial_used_basis_points: 100,
+            account_exhausted: false,
+            condition: EnvelopeCondition::Within,
+            observed_unix: 900,
+        },
+    )
+    .unwrap();
+    let span = write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::IsolationIncident,
+        "isolation incident",
+        1_000,
+    )
+    .unwrap();
+    let expected_seq =
+        Seq(count(&conn, "SELECT next - 1 FROM sequence WHERE name = 'facts'") as u64);
+
+    #[derive(Debug, PartialEq)]
+    struct SuspensionSpanState {
+        span_id: String,
+        cause: String,
+        started_unix: i64,
+        ended_unix: Option<i64>,
+        start_reason: String,
+        resume_note: Option<String>,
+        signoff: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct EnvelopeObservationState {
+        observation_id: String,
+        harness: String,
+        profile: Option<String>,
+        model: Option<String>,
+        trial_used_basis_points: i64,
+        account_exhausted: bool,
+        condition: String,
+        observed_unix: i64,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PersistedState {
+        spans: Vec<SuspensionSpanState>,
+        observations: Vec<EnvelopeObservationState>,
+        gates: Vec<thala_domain::release::DispatchGateRecord>,
+        witness: Vec<thala_domain::intervention::StateWitnessRecord>,
+        facts_seq: i64,
+    }
+
+    fn persisted_state(conn: &Connection) -> PersistedState {
+        let spans = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT span_id, cause, started_unix, ended_unix, start_reason, resume_note, signoff
+                     FROM suspension_spans ORDER BY span_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok(SuspensionSpanState {
+                        span_id: row.get(0)?,
+                        cause: row.get(1)?,
+                        started_unix: row.get(2)?,
+                        ended_unix: row.get(3)?,
+                        start_reason: row.get(4)?,
+                        resume_note: row.get(5)?,
+                        signoff: row.get(6)?,
+                    })
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let observations = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT observation_id, harness, profile, model, trial_used_basis_points,
+                            account_exhausted, condition, observed_unix
+                     FROM envelope_observations ORDER BY observation_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok(EnvelopeObservationState {
+                        observation_id: row.get(0)?,
+                        harness: row.get(1)?,
+                        profile: row.get(2)?,
+                        model: row.get(3)?,
+                        trial_used_basis_points: row.get(4)?,
+                        account_exhausted: row.get(5)?,
+                        condition: row.get(6)?,
+                        observed_unix: row.get(7)?,
+                    })
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        PersistedState {
+            spans,
+            observations,
+            gates: facts::load_dispatch_gates(conn).unwrap(),
+            witness: facts::load_state_witness(conn).unwrap(),
+            facts_seq: count(conn, "SELECT next - 1 FROM sequence WHERE name = 'facts'"),
+        }
+    }
+
+    let before = persisted_state(&conn);
+    drop(conn);
+
+    let measure_called = Cell::new(false);
+    let reopened = thala_store::connection::open_path(&path).unwrap();
+    let result = write::resume_suspension(
+        &reopened,
+        (&freeze.freeze_digest, &span, expected_seq),
+        "resume after incident",
+        Some("owner signoff"),
+        1_200,
+        |_, _| {
+            measure_called.set(true);
+            Ok(Vec::new())
+        },
+    );
+
+    assert!(
+        matches!(result, Err(StoreError::InvalidData(ref message))
+            if message.starts_with("REFUSED") && message.contains("隔離事故必須經 isolation resolve 裁決")),
+        "expected isolation-resolution refusal, got {result:?}"
+    );
+    assert!(
+        !measure_called.get(),
+        "measure must not run for an incident span"
+    );
+    assert_eq!(persisted_state(&reopened), before);
+}
+
 fn m5_i0_submit_cohort_claim(
     conn: &Connection,
     freeze: &MeasurementFreezeRecord,

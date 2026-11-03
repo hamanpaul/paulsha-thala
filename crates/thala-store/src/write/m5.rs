@@ -540,6 +540,9 @@ pub fn resume_suspension(
         if span_id != expected.1 || now_unix < *started_unix {
             return Err(refused("暫停時段已改變或恢復時刻早於暫停"));
         }
+        if *old_cause == SuspensionCauseKind::IsolationIncident {
+            return Err(refused("隔離事故必須經 isolation resolve 裁決"));
+        }
 
         let views = measure(tx, &freeze)?;
         // NoCopilot 路由不含 copilot 列（與 daemon calculate_rows 一致），覆核只比對適用列。

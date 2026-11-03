@@ -1445,6 +1445,7 @@ mod tests {
         );
         assert_eq!(
             mutate(&|s| s.egress_samples.push(EgressSampleRecord {
+                local_addr: None,
                 job: None,
                 proto: "tcp".into(),
                 socket_state: "ESTABLISHED".into(),
@@ -1464,6 +1465,7 @@ mod tests {
                     NOW - 25 * 3_600_000,
                 ));
                 s.egress_samples.push(EgressSampleRecord {
+                    local_addr: None,
                     job: None,
                     proto: "tcp".into(),
                     socket_state: "ESTABLISHED".into(),

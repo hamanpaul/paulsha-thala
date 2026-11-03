@@ -1872,6 +1872,7 @@ pub(super) mod tests {
             None,
             Some(SuspensionCauseKind::ExternalExhaustion),
             Some(SuspensionCauseKind::Manual),
+            Some(SuspensionCauseKind::IsolationIncident),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let (connection, config, launch) = throttle_fixture(temp.path());

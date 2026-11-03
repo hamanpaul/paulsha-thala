@@ -1137,6 +1137,14 @@ pub(super) fn cascade_parent_done_tx(tx: &Transaction<'_>, parent: &ClaimId, don
 
 說明：`DecisionKind::ChildClaimAuthorized`（`decision.rs:57`）與 `Question::ApproveChildClaim`（`next_step.rs:1778`）沿用，不新增 decision 種類（r5：approve 時補 allowance 用既有 `DecisionKind::AuthorizationChanged`，`decision.rs:54`）；`decision.rs:224` 對核准回答仍產生 `child: ClaimId::from(name)`（M1 形式，不改），`producers_for_criterion` 的授權判定同時承認 M1 形式與確定性 id（§13.5 第 3 列）。推導條件、交易順序與 fail-closed 規則見 §11.2。r7c（m5-owner-64）：子 claim 結案 (c′)、等待分支與父 merge 前守衛的位置、分區級聯、多子輸入 (i)、子授權寫入守衛 (d7) 與 `--spec-input` 根 claim 規則見 §11.2 第 3、5a、6、8～10 點；naming lint 只檢 `pub struct|enum|trait` 的型別名，上段重述的 `ClaimFacts`、`InputManifest`、`WaitingCondition`、`Producer`、`AuthorizedProducer` 都已在 `EXACT_WHITELIST`，變體、欄位與 fn 不受檢，所以本追補不改 `EXACT_WHITELIST`；實作若需要任何新 pub 型別，仍須停工回報（§4.0 第 7 點）。
 
+**實作期修訂（WP8 review6 #4；編排者裁決 2026-11-02）**：保留完整 job 結果，另由 `ClaimFacts` 傳遞本 claim 中被 owner 以 retry 裁決的 attempt；不得把該 attempt 的結果藏在 store 的 `pending_results`。新增欄位為 `BTreeSet<JobRef>`，store 依 `isolation_incidents` 與 `isolation_incident_resolutions.resolution = 'retry'` 載入；同 attempt 多筆事故只列一次，withdraw 與未裁決事故不列。欄位採 serde default，空集合不序列化，維持既有 M1～M4 JSON 相容。
+
+```rust
+// facts.rs: ClaimFacts additive 欄位（實作期修訂，WP8 review6 #4）
+#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+pub isolation_retried_attempts: BTreeSet<JobRef>,
+```
+
 ### 4.3b budget.rs 的 hold 類 reservation（r5，m5-owner-23；`crates/thala-domain/src/budget.rs` additive；§13.5 第 19 列）
 
 **為何要動 `budget.rs`**（finding 1、2）：r4 稱子 claim 預留「沿用 `ledger_apply`」，但既有轉移表（`budget.rs:230`～`:239`）規定新 reservation 必須 `Estimate`→`Reserve`→`Bind`（需 job）→`Usage`／`Settle`（需 job 與 settlement_key）→`Release`，無 job 的 `reserve child:<c>`、`release` 緊接 `reserve`、無 job 的 `reserve child-spent:<c>` 全是 `InvalidTransition`；且 r4 在子 claim 結案當下以「當下已 settle」換算，結案後才 terminal 的 job 再 settle 會讓父的總支出超過 limit。r5 依 m5-owner-23 新增獨立的 hold 類 reservation，並把退回時點延到子樹全部終態之後。
@@ -2015,6 +2023,7 @@ pub enum SuspensionCauseKind {
     ExternalExhaustion, // 帳號層級耗盡但試跑自身未達上限（自動）；m5-owner-39：copilot 單點不可用不觸發（實作期修訂，見 §4.15a WP4）
     ProviderThrottle,   // 限流冷卻累計觸發（自動，§9.7）
     Manual,             // 主 agent 手動；需 owner 簽註，缺則阻擋定稿
+    IsolationIncident,  // 隔離事故暫停區間（stop-the-line，不扣時）；（實作期修訂，WP8 整合 I-0）
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2925,11 +2934,11 @@ CREATE TRIGGER approval_waits_immutable BEFORE UPDATE ON approval_waits
   BEGIN SELECT RAISE(ABORT, 'M5: 等待紀錄不可改寫'); END;
 CREATE TRIGGER approval_waits_no_delete BEFORE DELETE ON approval_waits
   BEGIN SELECT RAISE(ABORT, 'M5: 等待紀錄 append-only'); END;
--- r2（finding 8、19）：cause 區分試跑自身用量、外部耗盡、限流、手動；只有 envelope_trial_usage 可進 adjusted 扣除
+-- r2（finding 8、19）：cause 區分試跑自身用量、外部耗盡、限流、手動、隔離事故（實作期修訂，WP8 整合 I-0）；只有 envelope_trial_usage 可進 adjusted 扣除
 CREATE TABLE suspension_spans (
   span_id TEXT PRIMARY KEY,
   freeze_digest TEXT NOT NULL REFERENCES measurement_freezes(freeze_digest),
-  cause TEXT NOT NULL CHECK (cause IN ('envelope_trial_usage','external_exhaustion','provider_throttle','manual')),
+  cause TEXT NOT NULL CHECK (cause IN ('envelope_trial_usage','external_exhaustion','provider_throttle','manual','isolation_incident')),
   started_unix INTEGER NOT NULL,
   ended_unix INTEGER,
   start_reason TEXT NOT NULL,

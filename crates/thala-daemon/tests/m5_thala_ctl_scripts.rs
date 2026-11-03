@@ -567,8 +567,8 @@ fn m5_ctl_pair_run_reports_not_implemented() {
 fn m5_ctl_egress_capture_forwards_without_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let run = run_m5(dir.path(), &["m5", "egress-capture", "status"]);
-    assert_eq!(run.code, 2, "stdout={} stderr={}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("egress-capture"), "{}", run.stdout);
+    assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("session="), "{}", run.stdout);
     assert_clean("stdout", &run.stdout);
     assert_clean("stderr", &run.stderr);
 }

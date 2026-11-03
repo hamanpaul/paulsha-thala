@@ -59,16 +59,27 @@ pub(crate) fn load_price_table(
 pub(crate) fn load_control_samples(
     dir: &Path,
     freeze: &MeasurementFreezeRecord,
-    table: &PriceTableRecord,
+    table: Option<&PriceTableRecord>,
     profiles: &[ApiProfileRecord],
 ) -> Result<Vec<(ControlSampleRecord, NormalizedCostRecord)>, ReportInputError> {
     if freeze.control_group_schema_revision != "m5-control-1" {
         return Err(ReportInputError::Refused("control_group_schema_revision"));
     }
-    validate_price_table(table)?;
-    if Digest::of(table) != freeze.price_table_digest {
-        return Err(ReportInputError::Refused("price_table_digest"));
-    }
+    let unpriced_table = PriceTableRecord {
+        revision: String::new(),
+        effective_date: String::new(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let table = if let Some(table) = table {
+        validate_price_table(table)?;
+        if Digest::of(table) != freeze.price_table_digest {
+            return Err(ReportInputError::Refused("price_table_digest"));
+        }
+        table
+    } else {
+        &unpriced_table
+    };
     if !fs::symlink_metadata(dir)
         .map_err(|_| ReportInputError::Read)?
         .is_dir()
@@ -153,6 +164,17 @@ pub(crate) fn load_control_samples(
         samples.push((sample, cost));
     }
     Ok(samples)
+}
+
+/// Finalize defers unreadable or invalid control evidence to lock (u), which reports the blocker
+/// with the rest of the assembled report and preserves the REFUSED exit code.
+pub(crate) fn load_finalize_control_samples(
+    dir: &Path,
+    freeze: &MeasurementFreezeRecord,
+    table: Option<&PriceTableRecord>,
+    profiles: &[ApiProfileRecord],
+) -> Vec<(ControlSampleRecord, NormalizedCostRecord)> {
+    load_control_samples(dir, freeze, table, profiles).unwrap_or_default()
 }
 
 fn read_control_input(path: &Path) -> Result<Vec<u8>, ReportInputError> {
@@ -271,7 +293,7 @@ mod tests {
     use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 
     #[cfg(unix)]
-    use super::load_control_samples;
+    use super::{load_control_samples, load_finalize_control_samples};
     use super::{load_price_table, ReportInputError};
 
     const VALID_TABLE: &str = r#"{
@@ -627,14 +649,14 @@ mod tests {
                 &serde_json::to_vec(&malformed).unwrap(),
             );
             assert_eq!(
-                load_control_samples(&dir, &freeze, &table, &[]),
+                load_control_samples(&dir, &freeze, Some(&table), &[]),
                 Err(ReportInputError::Parse)
             );
         }
 
         sample["control_issue"] = serde_json::json!(15);
         write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
-        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        let loaded = load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap();
         assert_eq!(loaded.len(), 1);
         let (record, cost) = &loaded[0];
         assert_eq!(serde_json::to_value(record).unwrap()["control_issue"], 15);
@@ -657,9 +679,41 @@ mod tests {
 
         sample["agent_model"]["model"] = serde_json::json!("unknown");
         write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
-        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        let loaded = load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap();
         assert_eq!(loaded[0].1.micros, 0);
         assert_eq!(loaded[0].1.unpriced_jobs, 1);
+    }
+
+    /// Review2: cohort reports must keep valid control samples when pricing was not requested.
+    #[cfg(unix)]
+    #[test]
+    fn x7_control_sample_without_price_table_remains_loaded_and_unpriced() {
+        let (_root, dir, freeze, _table) = control_fixture();
+        write_input(
+            &dir,
+            "sample.json",
+            &serde_json::to_vec(&control_sample_json()).unwrap(),
+        );
+
+        let loaded = load_control_samples(&dir, &freeze, None, &[])
+            .expect("unpriced report still loads control samples");
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.micros, 0);
+        assert_eq!(loaded[0].1.estimated_jobs, 0);
+        assert_eq!(loaded[0].1.unpriced_jobs, 1);
+    }
+
+    /// Review2: an invalid finalize input is deferred to the finalize lock as a missing-sample blocker.
+    #[cfg(unix)]
+    #[test]
+    fn x7_finalize_control_input_failure_is_deferred_to_lock() {
+        let (_root, dir, freeze, table) = control_fixture();
+        write_input(&dir, "sample.json", b"not-json");
+
+        let loaded = load_finalize_control_samples(&dir, &freeze, Some(&table), &[]);
+
+        assert!(loaded.is_empty());
     }
 
     #[cfg(unix)]
@@ -669,11 +723,11 @@ mod tests {
         let sample = control_sample_json();
         write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
         freeze.control_group_schema_revision = "m5-control-2".into();
-        assert!(load_control_samples(&dir, &freeze, &table, &[]).is_err());
+        assert!(load_control_samples(&dir, &freeze, Some(&table), &[]).is_err());
         freeze.control_group_schema_revision = "m5-control-1".into();
         let mut other_table = table.clone();
         other_table.entries[0].output_micros_per_mtok *= 2;
-        assert!(load_control_samples(&dir, &freeze, &other_table, &[]).is_err());
+        assert!(load_control_samples(&dir, &freeze, Some(&other_table), &[]).is_err());
         for (field, value) in [
             ("arm", serde_json::json!("thala")),
             (
@@ -684,17 +738,17 @@ mod tests {
             let mut invalid = sample.clone();
             invalid[field] = value;
             write_input(&dir, "sample.json", &serde_json::to_vec(&invalid).unwrap());
-            assert!(load_control_samples(&dir, &freeze, &table, &[]).is_err());
+            assert!(load_control_samples(&dir, &freeze, Some(&table), &[]).is_err());
         }
         write_input(&dir, "sample.json", &serde_json::to_vec(&sample).unwrap());
-        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        let loaded = load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap();
         assert_eq!(
             serde_json::to_value(&loaded[0].0).unwrap()["control_issue"],
             serde_json::Value::Null
         );
         fs::write(root.path().join("issues.json"), b"[]").unwrap();
         assert_eq!(
-            load_control_samples(&dir, &freeze, &table, &[]),
+            load_control_samples(&dir, &freeze, Some(&table), &[]),
             Err(ReportInputError::Refused("issue_registry_digest"))
         );
     }
@@ -714,7 +768,7 @@ mod tests {
         fs::create_dir(dir.join("directory.json")).unwrap();
         let outside = write_input(root.path(), "outside.json", b"invalid");
         std::os::unix::fs::symlink(outside, dir.join("link.json")).unwrap();
-        let loaded = load_control_samples(&dir, &freeze, &table, &[]).unwrap();
+        let loaded = load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap();
         assert_eq!(
             loaded
                 .iter()
@@ -724,7 +778,7 @@ mod tests {
         );
         let linked_dir = root.path().join("linked");
         std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
-        assert!(load_control_samples(&linked_dir, &freeze, &table, &[]).is_err());
+        assert!(load_control_samples(&linked_dir, &freeze, Some(&table), &[]).is_err());
     }
 
     /// F-BM4 input half: an absent/ambiguous profile must remain unpriced for the later finalize lock.
@@ -750,7 +804,8 @@ mod tests {
             provider_env: BTreeMap::new(),
         };
         let loaded =
-            load_control_samples(&dir, &freeze, &table, std::slice::from_ref(&profile)).unwrap();
+            load_control_samples(&dir, &freeze, Some(&table), std::slice::from_ref(&profile))
+                .unwrap();
         assert_eq!(loaded[0].1.micros, 128_000);
         assert_eq!(loaded[0].1.estimated_jobs, 1);
         assert_eq!(loaded[0].1.unpriced_jobs, 0);
@@ -762,7 +817,7 @@ mod tests {
         assert!(!note.contains("vertex.json"));
         assert!(!note.contains("https://"));
         for profiles in [vec![], vec![profile.clone(), profile]] {
-            let loaded = load_control_samples(&dir, &freeze, &table, &profiles).unwrap();
+            let loaded = load_control_samples(&dir, &freeze, Some(&table), &profiles).unwrap();
             assert_eq!(loaded[0].1.unpriced_jobs, 1);
             assert_eq!(loaded[0].1.micros, 0);
             assert_eq!(loaded[0].1.estimated_jobs, 0);

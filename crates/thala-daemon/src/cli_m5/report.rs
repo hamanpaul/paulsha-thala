@@ -167,25 +167,45 @@ pub(crate) fn run(
         currency: "USD".into(),
         entries: Vec::new(),
     };
+    let mut price_table_available = false;
     let price_table = match (out, &args.price_table) {
         // 定稿固定讀 <out>/price-table.json；不符凍結由定稿鎖 (l) 阻擋，報表照常組裝。
-        (Some(out), _) => inputs::load_price_table(&out.join("price-table.json"), &freeze)
-            .unwrap_or_else(|_| unpriced()),
-        (None, Some(path)) => inputs::load_price_table(path, &freeze)
-            .map_err(|_| CliError::Input("REFUSED：價格表無法讀取或不符合凍結"))?,
+        (Some(out), _) => match inputs::load_price_table(&out.join("price-table.json"), &freeze) {
+            Ok(table) => {
+                price_table_available = true;
+                table
+            }
+            Err(_) => unpriced(),
+        },
+        (None, Some(path)) => {
+            let table = inputs::load_price_table(path, &freeze)
+                .map_err(|_| CliError::Input("REFUSED：價格表無法讀取或不符合凍結"))?;
+            price_table_available = true;
+            table
+        }
         (None, None) => unpriced(),
     };
+    let control_price_table = price_table_available.then_some(&price_table);
     let control_samples = if let Some(out) = out {
         let control_dir = out.join("control-group");
         if control_dir.is_dir() {
-            inputs::load_control_samples(&control_dir, &freeze, &price_table, &config.api_profiles)
-                .map_err(|_| CliError::Input("REFUSED：對照組無法讀取或不符合凍結"))?
+            inputs::load_finalize_control_samples(
+                &control_dir,
+                &freeze,
+                control_price_table,
+                &config.api_profiles,
+            )
         } else {
             Vec::new()
         }
     } else if let Some(control_dir) = args.control_group.as_deref() {
-        inputs::load_control_samples(control_dir, &freeze, &price_table, &config.api_profiles)
-            .map_err(|_| CliError::Input("REFUSED：對照組無法讀取或不符合凍結"))?
+        inputs::load_control_samples(
+            control_dir,
+            &freeze,
+            control_price_table,
+            &config.api_profiles,
+        )
+        .map_err(|_| CliError::Input("REFUSED：對照組無法讀取或不符合凍結"))?
     } else {
         Vec::new()
     };

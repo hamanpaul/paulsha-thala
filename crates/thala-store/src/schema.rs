@@ -3,7 +3,7 @@
 //! `TABLES`／`TRIGGERS` 與 migrations 0001～0006 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// M1～M3 的 34 張表、M4 0005 的 20 張表與 M5 0006 的 32 張表。`sqlite_sequence` 不在此列。
+/// M1～M3 的 34 張表、M4 0005 的 20 張表與 M5 0006 的 38 張表。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -78,9 +78,12 @@ pub const TABLES: &[&str] = &[
     "mutation_audit_rollups",
     "mutation_audit_retractions",
     "worktree_digests",
+    "harvest_digest_events",
     "ops_chain_receipts",
     "isolation_probes",
     "egress_samples",
+    "egress_resolutions",
+    "egress_verdicts",
     "provider_throttle_events",
     "envelope_observations",
     "capability_tier_sets",
@@ -91,6 +94,9 @@ pub const TABLES: &[&str] = &[
     "budget_holds",
     "child_claim_spawns",
     "review_quality",
+    "isolation_incidents",
+    "isolation_incident_resolutions",
+    "isolation_incident_cleanups",
 ];
 
 /// migrations 0001～0006 所有 `CREATE TRIGGER` 名稱。
@@ -253,12 +259,18 @@ pub const TRIGGERS: &[&str] = &[
     "mutation_audit_retractions_no_delete",
     "worktree_digests_immutable",
     "worktree_digests_no_delete",
+    "harvest_digest_events_immutable",
+    "harvest_digest_events_no_delete",
     "ops_chain_receipts_immutable",
     "ops_chain_receipts_no_delete",
     "isolation_probes_immutable",
     "isolation_probes_no_delete",
     "egress_samples_immutable",
     "egress_samples_no_delete",
+    "egress_resolutions_immutable",
+    "egress_resolutions_no_delete",
+    "egress_verdicts_immutable",
+    "egress_verdicts_no_delete",
     "provider_throttle_events_immutable",
     "provider_throttle_events_no_delete",
     "envelope_observations_immutable",
@@ -287,6 +299,12 @@ pub const TRIGGERS: &[&str] = &[
     "review_quality_reviewer_evidence_only",
     "review_quality_immutable",
     "review_quality_no_delete",
+    "isolation_incidents_immutable",
+    "isolation_incidents_no_delete",
+    "isolation_incident_resolutions_immutable",
+    "isolation_incident_resolutions_no_delete",
+    "isolation_incident_cleanups_immutable",
+    "isolation_incident_cleanups_no_delete",
     "answer_requests_mutation_audit_insert",
     "answer_requests_mutation_audit_update",
     "answer_requests_mutation_audit_delete",
@@ -371,4 +389,13 @@ pub const TRIGGERS: &[&str] = &[
     "state_witness_mutation_audit_insert",
     "state_witness_mutation_audit_update",
     "state_witness_mutation_audit_delete",
+    "isolation_incidents_mutation_audit_insert",
+    "isolation_incidents_mutation_audit_update",
+    "isolation_incidents_mutation_audit_delete",
+    "isolation_incident_resolutions_mutation_audit_insert",
+    "isolation_incident_resolutions_mutation_audit_update",
+    "isolation_incident_resolutions_mutation_audit_delete",
+    "isolation_incident_cleanups_mutation_audit_insert",
+    "isolation_incident_cleanups_mutation_audit_update",
+    "isolation_incident_cleanups_mutation_audit_delete",
 ];

@@ -1,5 +1,6 @@
 //! M5 WP2 `0006_m5.sql` 的 migration fixture（規格 §12 F-MIG1～F-MIG10 與 SQL 層 fixture）。
 //!
+//! 0006 尚未發布：只支援新建與 v5→v6；已是 v6 的開發 DB 不支援原地升級。
 //! 只驗 SQL 層（schema、觸發器、CHECK、基線）；store API 與 verdict 由 WP3／WP5 負責。
 //! 「store 連線」以 TEMP 稽核觸發器＋`recursive_triggers=ON` 模擬，「直連」則移除之；
 //! TEMP helper 本身（`install_mutation_attest`）是 WP3 的交付，這裡只在測試內鏡射其 SQL。
@@ -333,7 +334,7 @@ fn new_table_names(sql: &str) -> BTreeSet<String> {
 #[test]
 fn s17c_9_migration_0006_additive_only_lint() {
     let tables = new_table_names(M6_SQL);
-    assert_eq!(tables.len(), 32);
+    assert_eq!(tables.len(), 38);
     additive_lint(M6_SQL, &tables).expect("0006 must be additive only");
 
     // 反例：每一種違規都要被抓到。
@@ -629,13 +630,13 @@ fn s17c_9_immutable_triggers_cover_all_append_only_tables() {
             .collect::<BTreeSet<_>>(),
         TABLES.iter().copied().collect::<BTreeSet<_>>()
     );
-    // 0006 的規模（規格 §4.13 r5）。
-    assert_eq!(new_table_names(M6_SQL).len(), 32);
-    assert_eq!(MUTATION_AUDIT_TRIGGERS.len(), 84);
-    assert_eq!(MUTATION_ATTEST_TABLES.len(), 28);
+    // 0006 的規模（規格 §4.13 r5＋ISO-1 三張事故表）。
+    assert_eq!(new_table_names(M6_SQL).len(), 38);
+    assert_eq!(MUTATION_AUDIT_TRIGGERS.len(), 93);
+    assert_eq!(MUTATION_ATTEST_TABLES.len(), 31);
     assert_eq!(
         IMMUTABLE_TRIGGERS.len() + INSERT_GUARD_TRIGGERS.len() + MUTATION_AUDIT_TRIGGERS.len(),
-        111 + 165
+        111 + 186
     );
     assert_eq!(INSERT_GUARD_TRIGGERS.len(), 18 + 19);
 }
@@ -694,15 +695,15 @@ fn m5_wit5_migration_0006_baseline_counts() {
     migrate(&mut conn).unwrap();
     assert_eq!(
         count(&conn, "SELECT count(*) FROM state_witness"),
-        74,
-        "既有表 44＋新 append-only 表 30"
+        80,
+        "既有表 44＋新 append-only 表 36"
     );
     assert_eq!(
         count(
             &conn,
             "SELECT count(*) FROM state_witness WHERE rowid_gap IS NULL"
         ),
-        13
+        14
     );
     assert!(
         witness_drift(&conn).is_empty(),
@@ -1398,13 +1399,13 @@ fn m5_mut2_audit_triggers_do_not_break_existing_write_paths() {
         before,
         "被既有 BEFORE 觸發器擋下的 UPDATE 不留稽核列"
     );
-    // sqlite_master 觸發器清單只多 0006 的 165 個。
+    // sqlite_master 觸發器清單多 0006 的 186 個（含 ISO-1 的 15 個）。
     assert_eq!(
         count(
             &conn,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        111 + 165
+        111 + 186
     );
     // 全新 DB 與新 volume 初始化後 mutation_audit 無未成對列。
     let fresh = open_in_memory().unwrap();

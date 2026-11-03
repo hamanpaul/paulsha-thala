@@ -2334,6 +2334,9 @@ pub(crate) fn load_claim_facts_in_transaction(
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
     let child_spawns = m5::load_child_spawns(connection, id)?;
+    let unresolved_isolation_incidents =
+        m5::load_claim_unresolved_isolation_incidents(connection, id)?;
+    let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2396,6 +2399,8 @@ pub(crate) fn load_claim_facts_in_transaction(
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
+        unresolved_isolation_incidents,
+        isolation_retried_attempts,
     })
 }
 

@@ -670,6 +670,8 @@ fn scaffold(claim: &str) -> ClaimFacts {
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns: Vec::new(),
+        unresolved_isolation_incidents: Vec::new(),
+        isolation_retried_attempts: BTreeSet::new(),
     }
 }
 

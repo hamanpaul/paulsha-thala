@@ -572,6 +572,12 @@ impl CoreHarvestFixture {
     }
 
     pub fn collect_with_real_core_capturing_stderr(&self) -> String {
+        self.collect_with_real_core_as(None)
+    }
+
+    /// Like [`Self::collect_with_real_core_capturing_stderr`], but Core runs as `run_as` (uid, gid)
+    /// with supplementary groups cleared. Used by root-only fixtures that need a non-root Core.
+    pub fn collect_with_real_core_as(&self, run_as: Option<(u32, u32)>) -> String {
         super::initialize_test_store(&self.config)
             .expect("initialize isolated test store before starting Core");
         let config_path = self
@@ -606,9 +612,19 @@ impl CoreHarvestFixture {
             .stderr(Stdio::from(stderr_file));
         // Core runs `git --version` at startup; see `core_loop::spawn_core` for the Windows PATH rule.
         super::add_git_to_command_path(&mut command);
+        #[cfg(unix)]
+        if let Some((uid, gid)) = run_as {
+            thala_daemon::platform::unix::apply_container_job_credentials(&mut command, uid, gid);
+        }
+        #[cfg(not(unix))]
+        let _ = run_as;
         let mut child = command
             .spawn()
             .expect("spawn real Core with captured diagnostics");
+        // 容器部署的 Core 讀不到 worktree：harvest 前摘要由 root daemon 答覆（rv5 #2）。測試以同進程的執行緒扮演。
+        let _responder = (self.config.deployment
+            == thala_daemon::config::DeploymentKind::Container)
+            .then(|| DigestResponder::spawn(&self.config, &self.job.r#ref));
         let state_dir = PathBuf::from(&self.config.paths.state_dir);
         let identity_path = state_dir.join("core-runtime.json");
         let stderr_text = || fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -797,4 +813,42 @@ fn assert_safe_fixture_job_id(value: &str) {
     assert!(value
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)));
+}
+
+/// 測試用的 root daemon 替身：週期性對該 job 尚待答覆的 harvest 前摘要請求重新計算並答覆（與 `uid_lease::tick` 同函式）。
+pub struct DigestResponder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DigestResponder {
+    pub fn spawn(config: &DaemonConfig, job: &thala_domain::job::JobRef) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let (config, job) = (config.clone(), job.clone());
+        let handle = thread::spawn(move || {
+            let Ok(connection) =
+                thala_store::connection::open_path(Path::new(&config.paths.state_db))
+            else {
+                return;
+            };
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                thala_daemon::uid_lease::answer_harvest_digest_requests(&connection, &config, &job);
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for DigestResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }

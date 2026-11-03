@@ -365,7 +365,12 @@ pub(crate) fn resume(
     if open.len() != 1 {
         return Err(refuse("REFUSED：必須恰好有一筆未結束的暫停"));
     }
-    let (span_id, _, _, _) = open[0].clone();
+    let (span_id, cause, _, _) = open[0].clone();
+    if cause == SuspensionCauseKind::IsolationIncident {
+        return Err(refuse(
+            "REFUSED：isolation_incident 暫停只能透過 trial isolation resolve 結束",
+        ));
+    }
 
     if !control_group_stdin {
         ensure_gates_closed(&connection, "恢復必須經 stdin 提供對照臂回報").map_err(map_store)?;
@@ -544,9 +549,11 @@ fn observe_frozen(
         }
     } else if thala_store::facts::load_suspension_spans(conn, &freeze.freeze_digest)?
         .iter()
-        .any(|(_, _, _, ended)| ended.is_none())
+        .any(|(_, cause, _, ended)| {
+            ended.is_none() && *cause != SuspensionCauseKind::IsolationIncident
+        })
     {
-        // 尚有未結束的暫停時段（如手動暫停或外部耗盡尚未 resume），持續維持 intake 關閉與派工阻擋。
+        // 尚有包絡暫停時段（如手動暫停或外部耗盡尚未 resume）時維持包絡閘門；隔離事故 span 只計時。
         ensure_gates_closed(conn, "試跑暫停中")?;
     }
 
@@ -1044,7 +1051,9 @@ fn format_status(
 fn active_span_label(spans: &[(String, SuspensionCauseKind, u64, Option<u64>)]) -> String {
     let open: Vec<_> = spans
         .iter()
-        .filter(|(_, _, _, ended)| ended.is_none())
+        .filter(|(_, cause, _, ended)| {
+            ended.is_none() && *cause != SuspensionCauseKind::IsolationIncident
+        })
         .map(|(id, cause, _, _)| format!("{id}:{}", cause_label(*cause)))
         .collect();
     if open.is_empty() {
@@ -1068,6 +1077,7 @@ fn cause_label(cause: SuspensionCauseKind) -> &'static str {
         SuspensionCauseKind::ExternalExhaustion => "external_exhaustion",
         SuspensionCauseKind::ProviderThrottle => "provider_throttle",
         SuspensionCauseKind::Manual => "manual",
+        SuspensionCauseKind::IsolationIncident => "isolation_incident",
     }
 }
 
@@ -1375,5 +1385,85 @@ mod usage_attribution_tests {
             Ok(records) => assert_eq!(records.len(), 2),
             Err(error) => panic!("共用列應接受同 harness 的所有模型：{error:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod active_span_label_tests {
+    use super::*;
+
+    #[test]
+    fn m5_iso12_active_span_label_excludes_isolation_incident() {
+        let spans = [(
+            "incident-1".to_string(),
+            SuspensionCauseKind::IsolationIncident,
+            10,
+            None,
+        )];
+
+        assert_eq!(active_span_label(&spans), "none");
+    }
+
+    #[test]
+    fn m5_iso12_active_span_label_preserves_envelope_causes() {
+        let cases = [
+            (SuspensionCauseKind::Manual, "manual"),
+            (SuspensionCauseKind::ProviderThrottle, "provider_throttle"),
+            (
+                SuspensionCauseKind::ExternalExhaustion,
+                "external_exhaustion",
+            ),
+            (
+                SuspensionCauseKind::EnvelopeTrialUsage,
+                "envelope_trial_usage",
+            ),
+        ];
+
+        for (index, (cause, label)) in cases.into_iter().enumerate() {
+            let id = format!("span-{index}");
+            let open = [(id.clone(), cause, 10, None)];
+            assert_eq!(active_span_label(&open), format!("{id}:{label}"));
+
+            let ended = [(id, cause, 10, Some(11))];
+            assert_eq!(active_span_label(&ended), "none");
+        }
+
+        let mixed = [
+            (
+                "incident".to_string(),
+                SuspensionCauseKind::IsolationIncident,
+                10,
+                None,
+            ),
+            ("manual".to_string(), SuspensionCauseKind::Manual, 10, None),
+            (
+                "provider".to_string(),
+                SuspensionCauseKind::ProviderThrottle,
+                10,
+                None,
+            ),
+            (
+                "external".to_string(),
+                SuspensionCauseKind::ExternalExhaustion,
+                10,
+                None,
+            ),
+            (
+                "envelope".to_string(),
+                SuspensionCauseKind::EnvelopeTrialUsage,
+                10,
+                None,
+            ),
+            (
+                "ended".to_string(),
+                SuspensionCauseKind::ProviderThrottle,
+                10,
+                Some(11),
+            ),
+        ];
+        assert_eq!(
+            active_span_label(&mixed),
+            "manual:manual,provider:provider_throttle,external:external_exhaustion,envelope:envelope_trial_usage"
+        );
     }
 }

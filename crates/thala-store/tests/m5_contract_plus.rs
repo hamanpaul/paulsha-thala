@@ -293,7 +293,56 @@ fn egress_sample(job: Option<&str>, uid: Option<u32>, remote: &str) -> EgressSam
         observed_unix_ms: 1_000,
         remote_addr: remote.into(),
         uid,
+        local_addr: None,
     }
+}
+
+#[test]
+fn egress_samples_local_addr_nullable_text_round_trip_and_witness() {
+    let conn = common::seeded();
+    let column: (String, i64) = conn.query_row(
+        "SELECT type, \"notnull\" FROM pragma_table_info('egress_samples') WHERE name = 'local_addr'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(column, ("TEXT".into(), 0));
+    let before: i64 = conn
+        .query_row(
+            "SELECT expected_rows FROM state_witness WHERE table_name = 'egress_samples'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let legacy = egress_sample(Some("job-1"), Some(24100), "203.0.113.9:443");
+    let mut samples = vec![legacy.clone()];
+    for local in ["10.89.0.2:40000", "[2001:db8::1]:40001"] {
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        value["local_addr"] = serde_json::json!(local);
+        samples.push(serde_json::from_value(value).unwrap());
+    }
+    assert_eq!(record_egress_samples(&conn, &samples).unwrap(), 3);
+    assert_eq!(load_egress_samples(&conn).unwrap(), samples);
+    // 既有 INSERT 省略新欄位仍合法；舊樣本保留為 None，不能捏造來源 port。
+    conn.execute(
+        "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid)
+         VALUES ('job-1', 1, 'tcp', '01', 1000, '203.0.113.9:443', 24100)", [],
+    ).unwrap();
+    assert_eq!(load_egress_samples(&conn).unwrap().last(), Some(&legacy));
+    let after: i64 = conn
+        .query_row(
+            "SELECT expected_rows FROM state_witness WHERE table_name = 'egress_samples'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after,
+        before + 3,
+        "store 批次寫入維持 witness 計數；直連不自動簽收"
+    );
+    assert!(conn
+        .execute("UPDATE egress_samples SET local_addr = NULL", [])
+        .is_err());
+    assert!(conn.execute("DELETE FROM egress_samples", []).is_err());
 }
 
 #[test]

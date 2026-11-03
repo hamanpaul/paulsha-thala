@@ -156,7 +156,7 @@ fn run_loop(
             eprintln!("Core discovery scheduling failed: {error}");
         }
         periodic_skill_scan::tick(&connection, &config, unix_now())?;
-        m5_trial_sampler_tick();
+        m5_trial_sampler_tick(&connection, &config, unix_now());
         witness_scan_tick(&connection, &mut witness_pacer);
         let tick = run_tick(
             &connection,
@@ -937,7 +937,9 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
 
 /// §13.4「取樣器」：daemon 主迴圈每 tick 單行呼叫（WP8 實作）。
-fn m5_trial_sampler_tick() {}
+fn m5_trial_sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) {
+    crate::trial_sampler::sampler_tick(connection, config, now_unix);
+}
 
 /// §13.4「hold 檢查點」：每 tick 的 reconcile 段（WP16 實作）。
 fn m5_hold_checkpoint() {}

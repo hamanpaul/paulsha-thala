@@ -3256,6 +3256,182 @@ fn m5_wp16_parent_done_cascade_store_error_rolls_back_all_children() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn m5_wp16_parent_done_cascade_abort_before_after() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for mode in ["before", "after"] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let receipt = thala_store::connection::open_path(&path).unwrap();
+        let family = family_with_connection(
+            TestConnection::Path(receipt),
+            &format!("cc9-abort-{mode}"),
+            &["research", "third"],
+        );
+        let parent = family.parent.facts.claim.id.clone();
+        let research = family.child("research");
+        let third = family.child("third");
+        let claims = [parent.clone(), research.clone(), third.clone()];
+        for name in ["research", "third"] {
+            let child = family.child(name);
+            let loaded = facts::load_claim_facts(family.conn(), &child).unwrap();
+            assert!(loaded.spawn_record.is_some(), "{name} 缺 spawn_record");
+            assert_eq!(
+                child_output_ready(&loaded),
+                Some(family.output(name)),
+                "{name}"
+            );
+            assert_eq!(closure_columns(family.conn(), &child), (None, None, None));
+        }
+        let done = integrate(&family, &["research"]);
+        let before = cascade_rollback_state(family.conn(), &claims);
+        let holds_before = count(family.conn(), "SELECT count(*) FROM budget_holds");
+        assert_eq!(closure_columns(family.conn(), &parent), (None, None, None));
+        assert_eq!(
+            count(
+                family.conn(),
+                "SELECT count(*) FROM decisions WHERE kind = 'reject'"
+            ),
+            0
+        );
+        drop(family);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "m5_wp16_parent_done_cascade_abort_helper",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("THALA_TEST_WP16_CLOSE_DB", &path)
+            .env("THALA_TEST_WP16_CLOSE_PARENT", parent.as_ref())
+            .env(
+                "THALA_TEST_WP16_CLOSE_DONE",
+                serde_json::to_string(&done).unwrap(),
+            )
+            .env("THALA_TEST_WP16_CLOSE_MODE", mode)
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGABRT),
+            "{mode}: 子行程必須由指定結案點 SIGABRT；status={:?}, stdout={}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let receipt = thala_store::connection::open_path(&path).unwrap();
+        if mode == "before" {
+            assert_eq!(
+                cascade_rollback_state(&receipt, &claims),
+                before,
+                "close 呼叫前 abort 不得改動持久狀態"
+            );
+            assert_eq!(closure_columns(&receipt, &parent), (None, None, None));
+            assert_eq!(closure_columns(&receipt, &research), (None, None, None));
+            assert_eq!(closure_columns(&receipt, &third), (None, None, None));
+            write::close_claim_with_retention(
+                &receipt,
+                &parent,
+                &Closure::Done(done.clone()),
+                5_000,
+                60,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            facts::load_claim_facts(&receipt, &parent)
+                .unwrap()
+                .claim
+                .closure,
+            Some(Closure::Done(done.clone())),
+            "父 claim 必須以傳入的 ship／merge closing 操作完成 Done"
+        );
+        assert_eq!(
+            facts::load_claim_facts(&receipt, &research)
+                .unwrap()
+                .claim
+                .closure,
+            Some(borrowed_done(&done, &research)),
+            "已整合子 claim 必須借用父 ship/merge 並使用自己的成功 closing 操作"
+        );
+        assert_eq!(
+            parent_closed_reject(&receipt, &third),
+            (format!("parent_closed:{parent}"), "core".to_owned())
+        );
+        assert_eq!(
+            count(
+                &receipt,
+                &format!(
+                    "SELECT retain_until_unix FROM candidate_refs WHERE claim_id = '{research}'"
+                )
+            ),
+            5_060
+        );
+        assert_eq!(
+            count(
+                &receipt,
+                &format!("SELECT retain_until_unix FROM candidate_refs WHERE claim_id = '{third}'")
+            ),
+            5_060
+        );
+        assert_eq!(
+            count(
+                &receipt,
+                &format!(
+                    "SELECT count(*) FROM decisions WHERE claim_id = '{third}' AND kind = 'reject'"
+                )
+            ),
+            1,
+            "未整合子應恰有一筆 parent_closed reject"
+        );
+        assert_eq!(
+            count(&receipt, "SELECT count(*) FROM budget_holds"),
+            holds_before,
+            "父結案級聯不得新增或結算 hold"
+        );
+
+        let closed = cascade_rollback_state(&receipt, &claims);
+        let retry =
+            write::close_claim_with_retention(&receipt, &parent, &Closure::Done(done), 5_000, 60)
+                .unwrap_err();
+        assert!(
+            retry.to_string().contains("已結案"),
+            "重送必須遵循 AlreadyClosed 契約：{retry}"
+        );
+        assert_eq!(
+            cascade_rollback_state(&receipt, &claims),
+            closed,
+            "AlreadyClosed 重送不得新增 closure、reject、sequence、retention 或 hold 列"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_wp16_parent_done_cascade_abort_helper() {
+    let Some(path) = std::env::var_os("THALA_TEST_WP16_CLOSE_DB") else {
+        return;
+    };
+    let parent = ClaimId::from(std::env::var("THALA_TEST_WP16_CLOSE_PARENT").unwrap());
+    let done: DoneRecord =
+        serde_json::from_str(&std::env::var("THALA_TEST_WP16_CLOSE_DONE").unwrap()).unwrap();
+    let mode = std::env::var("THALA_TEST_WP16_CLOSE_MODE").unwrap();
+    assert!(matches!(mode.as_str(), "before" | "after"));
+    let connection = thala_store::connection::open_path(std::path::Path::new(&path)).unwrap();
+    if mode == "before" {
+        std::process::abort();
+    }
+    write::close_claim_with_retention(&connection, &parent, &Closure::Done(done), 5_000, 60)
+        .unwrap();
+    std::process::abort();
+}
+
 #[test]
 fn m5_wp16_cleanup_protects_child_inputs() {
     // F-CHD30：父 integrator 的 current job 以 child_inputs 引用子 candidate → 子 claim 的 cleanup 保護；收取後解除。

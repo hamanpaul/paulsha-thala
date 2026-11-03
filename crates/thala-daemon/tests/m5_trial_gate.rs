@@ -2368,6 +2368,7 @@ fn record_egress_sample(site: &Site, observed_unix_ms: u64) {
     thala_store::write::record_egress_samples(
         &connection,
         &[EgressSampleRecord {
+            local_addr: None,
             job: None,
             proto: "tcp".into(),
             socket_state: "ESTABLISHED".into(),
@@ -3387,6 +3388,7 @@ fn m5_pre1_judgment_provider_rejects_proxy_bypass_sample() {
     thala_store::write::record_egress_samples(
         &connection,
         &[EgressSampleRecord {
+            local_addr: None,
             job: None,
             proto: "tcp".into(),
             socket_state: "ESTABLISHED".into(),
@@ -5943,6 +5945,86 @@ fn resume_seq(conn: &Connection) -> thala_domain::ids::Seq {
     )
 }
 
+#[test]
+fn m5_iso12_cli_resume_refuses_incident_before_report_or_gate_writes() {
+    for provide_control_group_report in [false, true] {
+        let site = Site::new(true);
+        let bundle = FreezeBundle::valid(&site);
+        install_freeze_direct(&site, &bundle.freeze);
+        let conn = site_connection(&site);
+        let incident_span = thala_store::write::start_suspension(
+            &conn,
+            SuspensionCauseKind::IsolationIncident,
+            "fixture isolation incident",
+            unix_now(),
+        )
+        .expect("open isolation incident suspension span");
+        let before_spans = suspension_rows(&conn);
+        let before_observations: i64 = conn
+            .query_row("SELECT count(*) FROM envelope_observations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let before_gates = serde_json::to_value(
+            thala_store::facts::load_dispatch_gates(&conn).expect("load gates"),
+        )
+        .unwrap();
+        let before_seq = resume_seq(&conn);
+        drop(conn);
+
+        let output = if provide_control_group_report {
+            run_envelope_report(
+                &site,
+                &["envelope", "resume", "--note", "retry after incident"],
+                &[],
+            )
+        } else {
+            run_envelope(
+                &site,
+                &["envelope", "resume", "--note", "retry after incident"],
+            )
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("REFUSED"), "{stderr}");
+        assert!(stderr.contains("isolation_incident"), "{stderr}");
+        assert!(stderr.contains("trial isolation resolve"), "{stderr}");
+
+        let conn = site_connection(&site);
+        assert_eq!(suspension_rows(&conn), before_spans);
+        assert_eq!(
+            suspension_rows(&conn)
+                .iter()
+                .filter(|(span, _, _, ended)| span == &incident_span && ended.is_none())
+                .count(),
+            1,
+            "incident span must remain open"
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM envelope_observations", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            before_observations,
+            "resume must not write envelope observations or a control group report"
+        );
+        assert_eq!(
+            serde_json::to_value(
+                thala_store::facts::load_dispatch_gates(&conn).expect("reload gates"),
+            )
+            .unwrap(),
+            before_gates,
+            "resume must not change either trial_envelope gate"
+        );
+        assert_eq!(
+            resume_seq(&conn),
+            before_seq,
+            "resume must not bump facts seq"
+        );
+    }
+}
+
 /// 退化：省略版本／freeze／span 任一覆核，過期 resume 便可結束別人的手動暫停。
 #[test]
 fn m5_env3_resume_rejects_stale_version_freeze_and_replaced_manual_span() {
@@ -6824,23 +6906,30 @@ fn m5_env5_sampler_scheduled_observation_and_auto_suspend() {
     let conn = site_connection(&site);
 
     seed_control_report(&site, 20_000);
-    // 透過 trial_sampler / daemon_envelope_tick 週期性驅動
-    let views = thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_000)
-        .expect("tick");
-    assert!(!views.is_empty());
+    // 透過正式 daemon sampler tick 驅動 envelope observer。
+    thala_daemon::trial_sampler::sampler_tick(&conn, &site.config, 20_000);
 
     let rows = harness_observations(&conn).expect("load observations");
-    assert_eq!(rows.len(), views.len(), "首次排程 tick 應寫入觀測列");
+    let expected_views = thala_store::facts::load_active_measurement_freeze(&conn)
+        .expect("load active freeze")
+        .expect("active freeze")
+        .0
+        .envelope
+        .per_harness
+        .len();
+    assert_eq!(
+        rows.len(),
+        expected_views,
+        "首次 sampler tick 應寫入全部觀測列"
+    );
 
     // 間隔未滿 300 秒，排程 tick 不寫入多餘列
-    thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_100)
-        .expect("tick 2");
+    thala_daemon::trial_sampler::sampler_tick(&conn, &site.config, 20_100);
     let rows2 = harness_observations(&conn).expect("load observations 2");
     assert_eq!(rows2.len(), rows.len(), "未滿 300 秒不應重複寫入");
 
     // 滿 300 秒後再次寫入
-    thala_daemon::trial_sampler::observe_envelope_tick(&conn, &site.config, 20_300)
-        .expect("tick 3");
+    thala_daemon::trial_sampler::sampler_tick(&conn, &site.config, 20_300);
     let rows3 = harness_observations(&conn).expect("load observations 3");
     assert_eq!(rows3.len(), rows.len() * 2, "滿 300 秒應寫入第二輪觀測列");
 }

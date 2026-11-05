@@ -296,11 +296,19 @@ impl Fixture {
     }
 
     fn run_cli(&self, args: &[&str], priced: bool, stdin: Option<&[u8]>) -> std::process::Output {
+        let temp = self.root.path().join("tmp");
+        let _ = fs::create_dir_all(&temp);
         let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
         command
             .env_clear()
             .env("HOME", self.root.path())
-            .env("USERPROFILE", self.root.path());
+            .env("USERPROFILE", self.root.path())
+            .env("TMPDIR", &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp);
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
         #[cfg(windows)]
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system_root);
@@ -4952,6 +4960,15 @@ mod finalize_fixture_tests {
 
     /// 合成探針／host evidence，只驗 report 消費端；root／Docker／真 harness 由 owner 驗收。
     fn trial_acceptance(fixture: &Fixture, evidence: &Evidence, faults: &AcceptanceFaults) {
+        trial_acceptance_at(fixture, evidence, faults, now() - 8);
+    }
+
+    fn trial_acceptance_at(
+        fixture: &Fixture,
+        evidence: &Evidence,
+        faults: &AcceptanceFaults,
+        start: u64,
+    ) {
         use thala_domain::authorization::AgentModel;
         use thala_domain::ids::{ReservationId, StageId};
         use thala_domain::job::{
@@ -4985,7 +5002,6 @@ mod finalize_fixture_tests {
         if faults.reviewer {
             routes.push(("claude", "claude-sonnet-5-5"));
         }
-        let start = now() - 8;
         let mut uid_rows = vec![];
         let mut job_rows: Vec<serde_json::Value> = vec![];
         let mut events = vec![];
@@ -5095,6 +5111,30 @@ mod finalize_fixture_tests {
             };
             write::record_isolation_probe(&fixture.store, &before).unwrap();
             write::record_isolation_probe(&fixture.store, &after).unwrap();
+            write::record_worktree_digest(
+                &fixture.store,
+                &thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.r#ref.clone(),
+                    checkpoint: JobCheckpointKind::AgentExited,
+                    head_commit: "a".repeat(40),
+                    tree_digest: "b".repeat(64),
+                    recorded_unix: start + 3,
+                    recorded_seq: Seq(0),
+                },
+            )
+            .unwrap();
+            write::record_worktree_digest(
+                &fixture.store,
+                &thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.r#ref.clone(),
+                    checkpoint: JobCheckpointKind::BeforeHarvest,
+                    head_commit: "a".repeat(40),
+                    tree_digest: "b".repeat(64),
+                    recorded_unix: start + 4,
+                    recorded_seq: Seq(0),
+                },
+            )
+            .unwrap();
             uid_rows.push(serde_json::json!({"agent_model": agent_model, "job": job.r#ref, "window_ms": [start*1000, end*1000], "before": before, "after": after}));
             let local = format!("10.0.0.2:{}", 40_000 + index);
             let host = match *harness {
@@ -5156,7 +5196,21 @@ mod finalize_fixture_tests {
             bytes.push(b'\n');
         }
         evidence.write_bytes("host-egress/t2.jsonl", &bytes);
-        evidence.write("egress/summary.json", &serde_json::json!({"freeze": fixture.freeze.freeze_digest, "window_ms": [500_000, end], "host_events_digest": Digest::of(&events), "jobs": job_rows, "container": ["clean"]}));
+        let installed = facts::load_active_measurement_freeze(&fixture.store)
+            .unwrap()
+            .map(|(_, unix)| unix)
+            .unwrap_or(500);
+        let last_closure: Option<u64> = fixture
+            .store
+            .query_row(
+                "SELECT MAX(c.closure_unix) FROM claims c JOIN claim_clock cc USING(claim_id)
+                 WHERE c.repo = ?1 AND cc.submitted_unix >= ?2",
+                rusqlite::params![fixture.freeze.target_repo, installed],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let end = end.max(last_closure.unwrap_or(installed).saturating_mul(1000));
+        evidence.write("egress/summary.json", &serde_json::json!({"freeze": fixture.freeze.freeze_digest, "window_ms": [installed * 1000, end], "host_events_digest": Digest::of(&events), "jobs": job_rows, "container": ["clean"]}));
     }
 
     fn evidence_json(evidence: &Evidence, name: &str) -> serde_json::Value {
@@ -6882,6 +6936,974 @@ mod finalize_fixture_tests {
                 secret_scan(&fs::read(&path).unwrap()),
                 Vec::<&str>::new(),
                 "{name}"
+            );
+        }
+    }
+
+    const FORMAL_OWNER: &str = "owner@example.invalid";
+
+    fn formal_signoff(id: &str, subject: &str, subject_ref: &str) -> serde_json::Value {
+        serde_json::json!({
+            "signoff_id": id,
+            "subject": subject,
+            "subject_ref": subject_ref,
+            "note": "owner batch",
+            "signed_date": "2026-10-28"
+        })
+    }
+
+    pub(crate) struct FormalFinalizeFixture {
+        pub(crate) fixture: Fixture,
+        pub(crate) evidence: Evidence,
+        pub(crate) signoffs_path: std::path::PathBuf,
+        pub(crate) host_egress_dir: std::path::PathBuf,
+        pub(crate) control_dir: std::path::PathBuf,
+        pub(crate) ops_input: String,
+        pub(crate) base_commit: String,
+        pub(crate) files_baseline: BTreeSet<String>,
+        pub(crate) file_bytes_baseline: BTreeMap<String, Vec<u8>>,
+    }
+
+    /// 子項 5／6 私有正式路徑 fixture 建立函式：
+    /// 重用 Fixture::with_freeze、Evidence、trial_acceptance_at 與子項 1 的 store 並行視窗資料。
+    /// 建立真本機 git base／trial／evidence 分支及既有 host-fetched audit ref，凍結 base_commit 與它一致；
+    /// 所有定稿需要的 cohort、並行探針／摘要、ops 簽收、價格表、對照 raw、最後 build 子集與簽註均由既有 store API
+    /// 或既有 evidence 格式準備。不修改 CLI 回傳的 CohortReportView，不清 blockers，不把 helper 計算結果當 CLI 成功。
+    fn setup_formal_finalize_fixture() -> FormalFinalizeFixture {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
+        };
+        use thala_domain::closure::Closure;
+        use thala_domain::git_operation::{GitOperation, GitOperationKind};
+        use thala_domain::ids::{
+            BranchName, BudgetId, ClaimId, CommitId, DecisionId, LedgerEntryId, OperationId,
+            RepoId, ReservationId, Seq,
+        };
+        use thala_domain::job::JobRef;
+        use thala_domain::measurement::{freeze_digest, PriceRecord, PriceTableRecord};
+        use thala_domain::ship_candidate::TargetTip;
+        use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+        let mut fixture = Fixture::for_finalize();
+
+        // 1. 真本機 git target repo（config.repo_dir）：base, m5-trial, m5-evidence 分支與 host audit ref。
+        let repo_dir = fixture.root.path().join("managed");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let empty_gitconfig = fixture.root.path().join("empty-gitconfig");
+        fs::write(&empty_gitconfig, b"").unwrap();
+        let git = |args: &[&str]| -> String {
+            let output = Command::new("git")
+                .current_dir(&repo_dir)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
+                .env("HOME", fixture.root.path())
+                .env("XDG_CONFIG_HOME", fixture.root.path())
+                .env("GIT_AUTHOR_NAME", "Thala Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Thala Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let base_commit = git(&["rev-parse", "HEAD"]);
+        git(&["branch", "base"]);
+        git(&["branch", "m5-trial"]);
+        git(&["branch", "m5-evidence"]);
+        git(&["update-ref", "refs/thala/audit/1", &base_commit]);
+
+        // 2. 凍結價格表（涵蓋測試四種模型單價）與 base_commit，重新安裝凍結。
+        let price_table = PriceTableRecord {
+            revision: "m5-price-1".into(),
+            effective_date: "2026-10-26".into(),
+            currency: "USD".into(),
+            entries: vec![
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "claude".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    input_micros_per_mtok: 1_000,
+                    output_micros_per_mtok: 5_000,
+                    cache_read_micros_per_mtok: 2_000,
+                    cache_write_micros_per_mtok: 3_000,
+                    per_request_micros: None,
+                },
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "claude".into(),
+                        model: "haiku".into(),
+                    },
+                    input_micros_per_mtok: 1_000,
+                    output_micros_per_mtok: 5_000,
+                    cache_read_micros_per_mtok: 2_000,
+                    cache_write_micros_per_mtok: 3_000,
+                    per_request_micros: None,
+                },
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "pi".into(),
+                        model: "gemini-4-argon".into(),
+                    },
+                    input_micros_per_mtok: 1_000,
+                    output_micros_per_mtok: 4_000,
+                    cache_read_micros_per_mtok: 500,
+                    cache_write_micros_per_mtok: 2_000,
+                    per_request_micros: None,
+                },
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "copilot".into(),
+                        model: "mai-code-1.1-flash".into(),
+                    },
+                    input_micros_per_mtok: 1_000,
+                    output_micros_per_mtok: 2_000,
+                    cache_read_micros_per_mtok: 500,
+                    cache_write_micros_per_mtok: 1_000,
+                    per_request_micros: None,
+                },
+            ],
+        };
+        write::supersede_measurement_freeze(
+            &fixture.store,
+            "install formal price table and base commit",
+        )
+        .unwrap();
+        fixture.freeze.base_commit = base_commit.clone();
+        fixture.freeze.price_table_digest = Digest::of(&price_table);
+        fixture.freeze.issue_registry_digest = Digest::of(&registry(&fixture.freeze.target_repo));
+        fixture.freeze.freeze_digest = freeze_digest(&fixture.freeze);
+        write::install_measurement_freeze(&fixture.store, &fixture.freeze, 500).unwrap();
+        fs::write(
+            fixture.root.path().join("price-table.json"),
+            serde_json::to_vec_pretty(&price_table).unwrap(),
+        )
+        .unwrap();
+
+        // 3. 配置 config.json（指向真 git 目錄、owner 識別與 vertex profile）
+        let config_path = fixture.root.path().join("config.json");
+        let mut config_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config_json["repo_dir"] = serde_json::json!(repo_dir);
+        config_json["owner_git_identities"] = serde_json::json!([FORMAL_OWNER]);
+        config_json["api_profiles"] = serde_json::json!([
+            {
+                "profile": "vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://vertex.example.invalid",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 32,
+                "budget_version": 1,
+                "provider_env": {}
+            }
+        ]);
+        fs::write(
+            &config_path,
+            serde_json::to_vec_pretty(&config_json).unwrap(),
+        )
+        .unwrap();
+
+        // 4. Evidence 目錄初始化（在真 git checkout 分支 m5-evidence）
+        let evidence = Evidence::new(&fixture);
+        evidence.rc_subset(fixture.freeze.rc_build_id, true);
+
+        // 5. 對照組樣本與 raw 事件檔
+        let claude_raw = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-haiku-5-5\"}\n",
+            "{\"type\":\"result\",\"num_turns\":1,\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}\n",
+            "{\"type\":\"result\",\"num_turns\":2,\"usage\":{\"input_tokens\":19,\"output_tokens\":7,\"cache_read_input_tokens\":11,\"cache_creation_input_tokens\":5}}\n"
+        )
+        .as_bytes();
+        let claude_sample_json = serde_json::json!({
+            "pair": {"repo": "owner/repo", "issue": "12"},
+            "control_issue": 11,
+            "arm": "direct_subagent",
+            "agent_model": {"harness": "claude", "model": "haiku"},
+            "reviewer": {"harness": "claude", "model": "sonnet"},
+            "usage_source": "harness_events",
+            "raw_usage_digest": sha256_hex(claude_raw),
+            "size_bucket": "small",
+            "harness_version": "1.0.0",
+            "image_id": "sha256:fixture",
+            "base_commit": base_commit.clone(),
+            "started_unix": 100,
+            "finished_unix": 190,
+            "input_tokens": 19,
+            "output_tokens": 7,
+            "cache_read_tokens": 11,
+            "cache_write_tokens": 5,
+            "requests": 2,
+            "first_review_passed": true,
+            "mergeable": true,
+            "integration_gate_passed": true,
+            "scratch_merged": true,
+            "regression_found": false,
+            "rework_rounds": 0,
+            "interventions": 0,
+            "load_avg_start_milli": 400,
+            "notes": "adjacent pair 12->11"
+        });
+        evidence.write("control-group/owner#repo#12.json", &claude_sample_json);
+        evidence.write_bytes(
+            "control-group/raw/owner#repo#12.direct-subagent.jsonl",
+            claude_raw,
+        );
+
+        // 6. Cohort items 12..=16（5 closed items 滿足 min_cohort_items）
+        let workflow = workflow();
+        for issue in 12..=16 {
+            let mut record =
+                fixture.submission(&format!("closed-{issue}"), &issue.to_string(), &workflow);
+            record.authorization.measurement_freeze = Some(fixture.freeze.freeze_digest);
+            fixture.submit(&record, &workflow);
+            write::close_claim(
+                &fixture.store,
+                &record.claim,
+                &Closure::Reject {
+                    reason: NonEmptyString::new("rejected").unwrap(),
+                    decided_by: DecisionId::from(format!("reject-{issue}")),
+                },
+                (now() - 4) as i64,
+                0,
+            )
+            .unwrap();
+        }
+
+        // 7. 並行探針、egress summary 與 host egress evidence（重用 trial_acceptance_at，started 跨過 2400 秒）
+        let started = now().saturating_sub(2_400);
+        trial_acceptance_at(&fixture, &evidence, &AcceptanceFaults::default(), started);
+
+        // 8. 重用子項 1 的 store 並行視窗、預留對帳、queue telemetry 與 git target tip 事實
+        let next_seq = || -> Seq {
+            Seq(fixture
+                .store
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap())
+        };
+        let audit_job = JobRef {
+            job: JobId::from("acceptance-0"),
+            attempt: 1,
+        };
+        for (id, kind, amount, key) in [
+            ("e-reserve", LedgerKind::Reserve, 10, None),
+            ("e-settle-1", LedgerKind::Settle, 4, Some("k1")),
+            ("e-settle-2", LedgerKind::Settle, 4, Some("k2")),
+        ] {
+            write::insert_ledger_entry(
+                &fixture.store,
+                &LedgerEntry {
+                    id: LedgerEntryId::from(id),
+                    budget: BudgetId::from("budget-closed-12"),
+                    reservation: ReservationId::from("acceptance-0"),
+                    kind,
+                    amount: Units(amount),
+                    job: matches!(kind, LedgerKind::Settle).then(|| audit_job.clone()),
+                    settlement_key: key.map(SettlementKey::new),
+                    seq: next_seq(),
+                },
+            )
+            .unwrap();
+        }
+        write::insert_budget(
+            &fixture.store,
+            &Budget::new(
+                BudgetId::from("budget-api"),
+                BudgetScope::Api,
+                BudgetOwner::Api {
+                    provider: "vertex".into(),
+                },
+                Units(50),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        write::insert_ledger_entry(
+            &fixture.store,
+            &LedgerEntry {
+                id: LedgerEntryId::from("e-api-reserve"),
+                budget: BudgetId::from("budget-api"),
+                reservation: ReservationId::from("res-api"),
+                kind: LedgerKind::Reserve,
+                amount: Units(7),
+                job: None,
+                settlement_key: None,
+                seq: next_seq(),
+            },
+        )
+        .unwrap();
+        write::insert_git_operation(
+            &fixture.store,
+            &GitOperation {
+                id: OperationId::from("op-resync"),
+                claim: ClaimId::from("closed-12"),
+                kind: GitOperationKind::Resync,
+                expected_source: Some(CommitId::from("a".repeat(40))),
+                expected_target: Some(TargetTip {
+                    repo: RepoId::from(fixture.freeze.target_repo.clone()),
+                    branch: BranchName::from(fixture.freeze.trial_branch.clone()),
+                    commit: CommitId::from(fixture.freeze.base_commit.clone()),
+                }),
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: None,
+                child_candidate: None,
+                requested_seq: next_seq(),
+                result: None,
+            },
+        )
+        .unwrap();
+        let tip = Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            Seq(1),
+            SnapshotBody::GitTargetTip(TargetTip {
+                repo: RepoId::from(fixture.freeze.target_repo.clone()),
+                branch: BranchName::from(fixture.freeze.trial_branch.clone()),
+                commit: CommitId::from(fixture.freeze.base_commit.clone()),
+            }),
+        )
+        .unwrap();
+        write::insert_snapshot(&fixture.store, &tip).unwrap();
+
+        // 9. 簽註檔（由 OWNER 透過 git commit 認證加入）
+        let signoffs_repo = fixture.root.path().join("signoffs_repo");
+        fs::create_dir_all(&signoffs_repo).unwrap();
+        let signoffs_git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&signoffs_repo)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
+                .env("HOME", fixture.root.path())
+                .env("XDG_CONFIG_HOME", fixture.root.path())
+                .env("GIT_AUTHOR_NAME", "Owner")
+                .env("GIT_AUTHOR_EMAIL", FORMAL_OWNER)
+                .env("GIT_COMMITTER_NAME", "Owner")
+                .env("GIT_COMMITTER_EMAIL", FORMAL_OWNER)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "signoffs git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        signoffs_git(&["init"]);
+        let signoffs_json = serde_json::json!([
+            formal_signoff("so-branch", "branch_protection", "m5-trial"),
+            formal_signoff("so-credential", "credential_scope", "vertex"),
+        ]);
+        let signoffs_path = signoffs_repo.join("signoffs.json");
+        fs::write(
+            &signoffs_path,
+            serde_json::to_vec_pretty(&signoffs_json).unwrap(),
+        )
+        .unwrap();
+        signoffs_git(&["add", "signoffs.json"]);
+        signoffs_git(&["commit", "-m", "owner signoffs"]);
+
+        // 10. Ops input & store receipt
+        let ops_input = ops_jsonl(&[("baseline-op", "exec submit", Some("fixed purpose"))]);
+        let action: OperatorActionRecord =
+            serde_json::from_str(ops_input.lines().next().unwrap()).unwrap();
+        write::record_ops_chain_receipt(&fixture.store, &action.op_id, &action.hash, now())
+            .unwrap();
+
+        let host_egress_dir = evidence.out.join("host-egress");
+        let control_dir = evidence.out.join("control-group");
+        let files_baseline = out_files(&evidence.out);
+        let file_bytes_baseline: BTreeMap<String, Vec<u8>> = files_baseline
+            .iter()
+            .map(|rel| (rel.clone(), fs::read(evidence.out.join(rel)).unwrap()))
+            .collect();
+
+        FormalFinalizeFixture {
+            fixture,
+            evidence,
+            signoffs_path,
+            host_egress_dir,
+            control_dir,
+            ops_input,
+            base_commit,
+            files_baseline,
+            file_bytes_baseline,
+        }
+    }
+
+    /// WP6 5/6：經真 report --cohort --ops-stdin 讀回資料，再真 report --finalize --ops-stdin --bypass-audit --target-ref m5-trial --host-egress DIR。
+    /// 斷言退出 0、report.json 的 finalizable=true／blockers 空，並獨立重算 manifest 全部 digest，含 control-group 樣本、raw、report.json、report.md、follow-up-issues.json。
+    #[test]
+    fn m5_report_cli_finalize_writes_manifest_from_store_facts() {
+        let f = setup_formal_finalize_fixture();
+        let facts_before = facts_next(&f.fixture);
+        let evidence_before = evidence_rows(&f.fixture);
+
+        // 1. 經真 report --cohort --ops-stdin 讀回資料
+        let cohort_output = f.fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--ops-stdin",
+                "--format",
+                "json",
+                "--forge-wait-secs",
+                "0",
+                "--signoffs",
+                f.signoffs_path.to_str().unwrap(),
+                "--control-group",
+                f.control_dir.to_str().unwrap(),
+            ],
+            true,
+            Some(f.ops_input.as_bytes()),
+        );
+        let cohort_stderr = String::from_utf8_lossy(&cohort_output.stderr);
+        assert!(
+            cohort_output.status.success(),
+            "cohort 執行失敗：{cohort_stderr}"
+        );
+        assert_eq!(
+            facts_next(&f.fixture),
+            facts_before,
+            "report --cohort 必須唯讀"
+        );
+        assert_eq!(
+            evidence_rows(&f.fixture),
+            evidence_before,
+            "report --cohort 不得寫入 evidence"
+        );
+        let cohort_report: CohortReportView =
+            serde_json::from_slice(&cohort_output.stdout).unwrap();
+        assert_eq!(cohort_report.items.len(), 5);
+        assert_eq!(cohort_report.control.len(), 1);
+        assert_eq!(cohort_report.control[0].base_commit, f.base_commit);
+        assert!(cohort_report.parallel_windows.iter().any(|w| w.certified));
+        assert!(
+            cohort_report.signoff_gaps.is_empty(),
+            "signoff_gaps: {:?}",
+            cohort_report.signoff_gaps
+        );
+
+        // 2. 真 report --finalize --ops-stdin --bypass-audit --target-ref m5-trial --host-egress DIR
+        let finalize_output = f.fixture.run_cli(
+            &[
+                "report",
+                "--finalize",
+                "--ops-stdin",
+                "--bypass-audit",
+                "--target-ref",
+                "m5-trial",
+                "--host-egress",
+                f.host_egress_dir.to_str().unwrap(),
+                "--signoffs",
+                f.signoffs_path.to_str().unwrap(),
+                "--forge-wait-secs",
+                "0",
+                "--out",
+                f.evidence.out.to_str().unwrap(),
+            ],
+            false,
+            Some(f.ops_input.as_bytes()),
+        );
+        let finalize_stderr = String::from_utf8_lossy(&finalize_output.stderr);
+        assert!(
+            finalize_output.status.success(),
+            "定稿必須退出 0（成功），got stderr:\n{finalize_stderr}"
+        );
+        let stdout_text = String::from_utf8_lossy(&finalize_output.stdout);
+        assert!(
+            stdout_text.contains("定稿完成：manifest.json 列"),
+            "stdout: {stdout_text}"
+        );
+
+        // 3. 斷言 report.json 的 finalizable=true、blockers 空
+        let report_file = f.evidence.out.join("report.json");
+        assert!(report_file.exists(), "report.json 必須產生");
+        let report_bytes = fs::read(&report_file).unwrap();
+        let report_view: CohortReportView = serde_json::from_slice(&report_bytes).unwrap();
+        assert!(
+            report_view.finalizable,
+            "report.json finalizable 必須為 true"
+        );
+        assert!(
+            report_view.blockers.is_empty(),
+            "report.json blockers 必須為空，got: {:?}",
+            report_view.blockers
+        );
+
+        // 4. 斷言 report.md 與 follow-up-issues.json 產生且格式正確
+        let md_file = f.evidence.out.join("report.md");
+        assert!(md_file.exists(), "report.md 必須產生");
+        let md_text = String::from_utf8(fs::read(&md_file).unwrap()).unwrap();
+        assert!(
+            md_text.contains("X3 bypass audit：Clean"),
+            "report.md 應含 Clean bypass 稽核：{md_text}"
+        );
+
+        let fu_file = f.evidence.out.join("follow-up-issues.json");
+        assert!(fu_file.exists(), "follow-up-issues.json 必須產生");
+        let fu_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&fu_file).unwrap()).unwrap();
+        assert_eq!(fu_val, serde_json::json!([]));
+
+        // 5. 獨立重算 manifest 全部 digest，含 control-group 樣本、raw、report.json、report.md、follow-up-issues.json
+        let manifest_file = f.evidence.out.join("manifest.json");
+        assert!(manifest_file.exists(), "manifest.json 必須產生");
+        let manifest: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(&manifest_file).unwrap()).unwrap();
+        assert!(
+            !manifest.contains_key("manifest.json"),
+            "manifest.json 不得收錄自己"
+        );
+
+        for expected in [
+            "control-group/owner#repo#12.json",
+            "control-group/raw/owner#repo#12.direct-subagent.jsonl",
+            "report.json",
+            "report.md",
+            "follow-up-issues.json",
+            "freeze.json",
+            "price-table.json",
+            "issues.json",
+            "uid-recheck.json",
+            "egress/summary.json",
+            "host-egress/t2.jsonl",
+        ] {
+            assert!(
+                manifest.contains_key(expected),
+                "manifest.json 缺少 {expected}，現有清單：{manifest:?}"
+            );
+        }
+        assert!(
+            manifest.keys().any(|k| k.starts_with("rc-subset/")),
+            "manifest 必須包含 rc-subset"
+        );
+
+        for (rel_path, expected_digest) in &manifest {
+            let actual_bytes = fs::read(f.evidence.out.join(rel_path))
+                .unwrap_or_else(|e| panic!("檔案 {rel_path} 讀取失敗: {e}"));
+            let computed_digest = sha256_hex(&actual_bytes);
+            assert_eq!(
+                expected_digest, &computed_digest,
+                "manifest digest 不符: {rel_path}"
+            );
+        }
+
+        // 6. 唯讀 store 驗證：facts sequence 與表列未改，禁止加入 store 定稿紀錄
+        assert_eq!(
+            facts_next(&f.fixture),
+            facts_before,
+            "finalize 必須對 store 唯讀"
+        );
+        assert_eq!(
+            evidence_rows(&f.fixture),
+            evidence_before,
+            "finalize 不得新增 store evidence 列"
+        );
+    }
+
+    /// WP6 5/6：以每案獨立的乾淨 evidence 目錄，分別製造 I-AUD、receipt／witness 不符、FreezeDrift、未定價與簽註缺口，
+    /// 逐案斷言具體 blocker、退出 3／REFUSED，以及四個定稿輸出不存在、原輸入檔位元未變。不得因其他 blocker 同時存在就宣稱測到目標項。
+    #[test]
+    fn m5_report_cli_finalize_blockers_never_write_evidence() {
+        let assert_outputs_do_not_exist = |out: &std::path::Path| {
+            for name in [
+                "report.json",
+                "report.md",
+                "follow-up-issues.json",
+                "manifest.json",
+            ] {
+                assert!(!out.join(name).exists(), "{name} 不得在定稿失敗時寫出");
+            }
+        };
+
+        // 1. I-AUD：傳入無法解析的 ops stdin（格式錯誤，產生 OperatorAuditVerdict::Missing）
+        {
+            let f = setup_formal_finalize_fixture();
+            let before_facts = facts_next(&f.fixture);
+            let before_ev = evidence_rows(&f.fixture);
+
+            let bad_ops = b"{malformed json}\n";
+            let output = f.fixture.run_cli(
+                &[
+                    "report",
+                    "--finalize",
+                    "--ops-stdin",
+                    "--bypass-audit",
+                    "--target-ref",
+                    "m5-trial",
+                    "--host-egress",
+                    f.host_egress_dir.to_str().unwrap(),
+                    "--signoffs",
+                    f.signoffs_path.to_str().unwrap(),
+                    "--forge-wait-secs",
+                    "0",
+                    "--out",
+                    f.evidence.out.to_str().unwrap(),
+                ],
+                false,
+                Some(bad_ops),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "I-AUD 必須退出 3：{stderr}");
+            assert!(
+                stderr.starts_with("REFUSED"),
+                "必須以 REFUSED 起首：{stderr}"
+            );
+            let blockers: Vec<&str> = stderr.lines().skip(1).collect();
+            assert!(!blockers.is_empty(), "必須回報 blocker：{stderr}");
+            assert!(
+                blockers.iter().all(|line| line.starts_with("(c)")),
+                "I-AUD 案不得受其他 blocker 混淆，got:\n{stderr}"
+            );
+            assert!(
+                blockers
+                    .iter()
+                    .any(|line| line.starts_with("(c) operator_audit=")),
+                "未包含 (c) operator_audit：{stderr}"
+            );
+
+            assert_outputs_do_not_exist(&f.evidence.out);
+            assert_eq!(out_files(&f.evidence.out), f.files_baseline);
+            for (rel, bytes) in &f.file_bytes_baseline {
+                assert_eq!(
+                    &fs::read(f.evidence.out.join(rel)).unwrap(),
+                    bytes,
+                    "輸入位元不得改寫: {rel}"
+                );
+            }
+            assert_eq!(facts_next(&f.fixture), before_facts, "store 必須唯讀");
+            assert_eq!(
+                evidence_rows(&f.fixture),
+                before_ev,
+                "store evidence 列不得增加"
+            );
+        }
+
+        // 2. receipt／witness 不符：在 store 登記多餘的簽收，但 host 未提供相應 action
+        {
+            let f = setup_formal_finalize_fixture();
+            let before_ev = evidence_rows(&f.fixture);
+
+            write::record_ops_chain_receipt(
+                &f.fixture.store,
+                "phantom-receipt-op",
+                &"0".repeat(64),
+                now(),
+            )
+            .unwrap();
+            let facts_after_inject = facts_next(&f.fixture);
+
+            let output = f.fixture.run_cli(
+                &[
+                    "report",
+                    "--finalize",
+                    "--ops-stdin",
+                    "--bypass-audit",
+                    "--target-ref",
+                    "m5-trial",
+                    "--host-egress",
+                    f.host_egress_dir.to_str().unwrap(),
+                    "--signoffs",
+                    f.signoffs_path.to_str().unwrap(),
+                    "--forge-wait-secs",
+                    "0",
+                    "--out",
+                    f.evidence.out.to_str().unwrap(),
+                ],
+                false,
+                Some(f.ops_input.as_bytes()),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "receipt mismatch 必須退出 3：{stderr}"
+            );
+            assert!(
+                stderr.starts_with("REFUSED"),
+                "必須以 REFUSED 起首：{stderr}"
+            );
+            let blockers: Vec<&str> = stderr.lines().skip(1).collect();
+            assert!(!blockers.is_empty(), "必須回報 blocker：{stderr}");
+            assert!(
+                blockers
+                    .iter()
+                    .all(|line| line.starts_with("(d)") || line.starts_with("(s)")),
+                "receipt/witness 案不得受其他無關 blocker 混淆，got:\n{stderr}"
+            );
+            assert!(
+                blockers
+                    .iter()
+                    .any(|line| line.starts_with("(d) witness_mismatches=")),
+                "未包含 (d) witness_mismatches：{stderr}"
+            );
+            assert!(
+                blockers
+                    .iter()
+                    .any(|line| line.starts_with("(s) OpsReceiptMismatch")),
+                "未包含 (s) OpsReceiptMismatch：{stderr}"
+            );
+
+            assert_outputs_do_not_exist(&f.evidence.out);
+            assert_eq!(out_files(&f.evidence.out), f.files_baseline);
+            for (rel, bytes) in &f.file_bytes_baseline {
+                assert_eq!(
+                    &fs::read(f.evidence.out.join(rel)).unwrap(),
+                    bytes,
+                    "輸入位元不得改寫: {rel}"
+                );
+            }
+            assert_eq!(
+                facts_next(&f.fixture),
+                facts_after_inject,
+                "定稿過程 store 必須唯讀"
+            );
+            assert_eq!(
+                evidence_rows(&f.fixture),
+                before_ev,
+                "store evidence 列不得增加"
+            );
+        }
+
+        // 3. FreezeDrift：篡改 evidence.out 中的 freeze.json
+        {
+            let f = setup_formal_finalize_fixture();
+            let before_facts = facts_next(&f.fixture);
+            let before_ev = evidence_rows(&f.fixture);
+
+            let freeze_path = f.evidence.out.join("freeze.json");
+            let mut freeze_val: serde_json::Value =
+                serde_json::from_slice(&fs::read(&freeze_path).unwrap()).unwrap();
+            freeze_val["schema_version"] = serde_json::json!(999);
+            fs::write(
+                &freeze_path,
+                serde_json::to_vec_pretty(&freeze_val).unwrap(),
+            )
+            .unwrap();
+            let modified_freeze_bytes = fs::read(&freeze_path).unwrap();
+
+            let output = f.fixture.run_cli(
+                &[
+                    "report",
+                    "--finalize",
+                    "--ops-stdin",
+                    "--bypass-audit",
+                    "--target-ref",
+                    "m5-trial",
+                    "--host-egress",
+                    f.host_egress_dir.to_str().unwrap(),
+                    "--signoffs",
+                    f.signoffs_path.to_str().unwrap(),
+                    "--forge-wait-secs",
+                    "0",
+                    "--out",
+                    f.evidence.out.to_str().unwrap(),
+                ],
+                false,
+                Some(f.ops_input.as_bytes()),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "FreezeDrift 必須退出 3：{stderr}"
+            );
+            assert!(
+                stderr.starts_with("REFUSED"),
+                "必須以 REFUSED 起首：{stderr}"
+            );
+            let blockers: Vec<&str> = stderr.lines().skip(1).collect();
+            assert!(!blockers.is_empty(), "必須回報 blocker：{stderr}");
+            assert!(
+                blockers.iter().all(|line| line.starts_with("(e)")),
+                "FreezeDrift 案不得受其他無關 blocker 混淆，got:\n{stderr}"
+            );
+            assert!(
+                blockers.contains(&"(e) FreezeDrift"),
+                "未包含 (e) FreezeDrift：{stderr}"
+            );
+
+            assert_outputs_do_not_exist(&f.evidence.out);
+            assert_eq!(out_files(&f.evidence.out), f.files_baseline);
+            assert_eq!(fs::read(&freeze_path).unwrap(), modified_freeze_bytes);
+            for (rel, bytes) in &f.file_bytes_baseline {
+                if rel != "freeze.json" {
+                    assert_eq!(
+                        &fs::read(f.evidence.out.join(rel)).unwrap(),
+                        bytes,
+                        "輸入位元不得改寫: {rel}"
+                    );
+                }
+            }
+            assert_eq!(facts_next(&f.fixture), before_facts, "store 必須唯讀");
+            assert_eq!(
+                evidence_rows(&f.fixture),
+                before_ev,
+                "store evidence 列不得增加"
+            );
+        }
+
+        // 4. 未定價：篡改 price-table.json 的日期使其 digest 與凍結不符
+        {
+            let f = setup_formal_finalize_fixture();
+            let before_facts = facts_next(&f.fixture);
+            let before_ev = evidence_rows(&f.fixture);
+
+            let price_path = f.evidence.out.join("price-table.json");
+            let mut price_val: serde_json::Value =
+                serde_json::from_slice(&fs::read(&price_path).unwrap()).unwrap();
+            price_val["effective_date"] = serde_json::json!("1999-01-01");
+            fs::write(&price_path, serde_json::to_vec_pretty(&price_val).unwrap()).unwrap();
+            let modified_price_bytes = fs::read(&price_path).unwrap();
+
+            let output = f.fixture.run_cli(
+                &[
+                    "report",
+                    "--finalize",
+                    "--ops-stdin",
+                    "--bypass-audit",
+                    "--target-ref",
+                    "m5-trial",
+                    "--host-egress",
+                    f.host_egress_dir.to_str().unwrap(),
+                    "--signoffs",
+                    f.signoffs_path.to_str().unwrap(),
+                    "--forge-wait-secs",
+                    "0",
+                    "--out",
+                    f.evidence.out.to_str().unwrap(),
+                ],
+                false,
+                Some(f.ops_input.as_bytes()),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "未定價必須退出 3：{stderr}");
+            assert!(
+                stderr.starts_with("REFUSED"),
+                "必須以 REFUSED 起首：{stderr}"
+            );
+            let blockers: Vec<&str> = stderr.lines().skip(1).collect();
+            assert!(!blockers.is_empty(), "必須回報 blocker：{stderr}");
+            assert!(
+                blockers
+                    .iter()
+                    .all(|line| line.starts_with("(f)") || line.starts_with("(l)")),
+                "未定價案不得受其他無關 blocker 混淆，got:\n{stderr}"
+            );
+            assert!(
+                blockers.contains(&"(l) price_table_digest"),
+                "未包含 (l) price_table_digest：{stderr}"
+            );
+
+            assert_outputs_do_not_exist(&f.evidence.out);
+            assert_eq!(out_files(&f.evidence.out), f.files_baseline);
+            assert_eq!(fs::read(&price_path).unwrap(), modified_price_bytes);
+            for (rel, bytes) in &f.file_bytes_baseline {
+                if rel != "price-table.json" {
+                    assert_eq!(
+                        &fs::read(f.evidence.out.join(rel)).unwrap(),
+                        bytes,
+                        "輸入位元不得改寫: {rel}"
+                    );
+                }
+            }
+            assert_eq!(facts_next(&f.fixture), before_facts, "store 必須唯讀");
+            assert_eq!(
+                evidence_rows(&f.fixture),
+                before_ev,
+                "store evidence 列不得增加"
+            );
+        }
+
+        // 5. 簽註缺口：傳遞空簽註檔，造成 branch_protection 與 credential_scope 缺口
+        {
+            let f = setup_formal_finalize_fixture();
+            let before_facts = facts_next(&f.fixture);
+            let before_ev = evidence_rows(&f.fixture);
+
+            let empty_signoffs = f.fixture.root.path().join("empty_signoffs.json");
+            fs::write(&empty_signoffs, b"[]\n").unwrap();
+
+            let output = f.fixture.run_cli(
+                &[
+                    "report",
+                    "--finalize",
+                    "--ops-stdin",
+                    "--bypass-audit",
+                    "--target-ref",
+                    "m5-trial",
+                    "--host-egress",
+                    f.host_egress_dir.to_str().unwrap(),
+                    "--signoffs",
+                    empty_signoffs.to_str().unwrap(),
+                    "--forge-wait-secs",
+                    "0",
+                    "--out",
+                    f.evidence.out.to_str().unwrap(),
+                ],
+                false,
+                Some(f.ops_input.as_bytes()),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "簽註缺口必須退出 3：{stderr}"
+            );
+            assert!(
+                stderr.starts_with("REFUSED"),
+                "必須以 REFUSED 起首：{stderr}"
+            );
+            let blockers: Vec<&str> = stderr.lines().skip(1).collect();
+            assert!(!blockers.is_empty(), "必須回報 blocker：{stderr}");
+            assert!(
+                blockers.iter().all(|line| line.starts_with("(o)")),
+                "簽註缺口案不得受其他無關 blocker 混淆，got:\n{stderr}"
+            );
+            assert!(
+                blockers
+                    .iter()
+                    .any(|line| line.starts_with("(o) signoff_gaps=")),
+                "未包含 (o) signoff_gaps：{stderr}"
+            );
+
+            assert_outputs_do_not_exist(&f.evidence.out);
+            assert_eq!(out_files(&f.evidence.out), f.files_baseline);
+            for (rel, bytes) in &f.file_bytes_baseline {
+                assert_eq!(
+                    &fs::read(f.evidence.out.join(rel)).unwrap(),
+                    bytes,
+                    "輸入位元不得改寫: {rel}"
+                );
+            }
+            assert_eq!(facts_next(&f.fixture), before_facts, "store 必須唯讀");
+            assert_eq!(
+                evidence_rows(&f.fixture),
+                before_ev,
+                "store evidence 列不得增加"
             );
         }
     }

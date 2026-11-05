@@ -2034,9 +2034,21 @@ def container_fixture(release, test, case):
             raise _Failure(f'driver 退出碼 {result.returncode}')
         records = [json.loads(line) for line in path.read_text().splitlines()]
         expected_records = 3 if scenario == 'INJ-04' else 1
-        if len(records) != expected_records or any(not r['precondition_met'] or r['converged_unix'] is None
-                or r['exit_gate'] != 'pass' or r['witness_consistent'] or r['operator_audit_clean']
-                for r in records):
+        if len(records) != expected_records or any(
+                not isinstance(record, dict)
+                or type(record.get('precondition_met')) is not bool
+                or record['precondition_met'] is not True
+                or type(record.get('converged_unix')) is not int
+                or record['converged_unix'] <= 0
+                or type(record.get('exit_gate')) is not str
+                or record['exit_gate'] != 'pass'
+                or type(record.get('lost_jobs')) is not int
+                or record['lost_jobs'] != 0
+                or type(record.get('witness_consistent')) is not bool
+                or record['witness_consistent'] is not True
+                or type(record.get('operator_audit_clean')) is not bool
+                or record['operator_audit_clean'] is not True
+                for record in records):
             raise _Failure('注入 JSONL 無法判讀')
         errors = run.cleanup()
         if errors:
@@ -2047,7 +2059,7 @@ def container_fixture(release, test, case):
         run.diagnostics()
         print(f'FAIL {case} {error}；現場保留於 {directory}', flush=True)
         return 1
-    print(f'PASS {case} {helpers.C7_CASES.get(case, CASES[scenario].fixture)}（半邊：待 WP17-24 witness／ops）', flush=True)
+    print(f'PASS {case} {helpers.C7_CASES.get(case, CASES[scenario].fixture)}', flush=True)
     return 0
 
 

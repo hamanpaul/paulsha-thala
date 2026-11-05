@@ -398,6 +398,46 @@ def target_advance(ctl, container, host_root, commit, *, branch='m5-inject', rac
         raise _Failure('advance-target 缺本次 c7_injection ops 紀錄')
     return result
 
+
+def _ops_lists_op_id(output: str, op_id: str) -> bool:
+    """Return whether an unclassified-action row names this op_id."""
+    return any(line.strip().split(None, 1)[0].split('\t', 1)[0] == op_id
+               for line in output.splitlines() if line.strip())
+
+
+def aud6_gc_not_counted(record, unclassified_output, classify_rc, classify_output):
+    """Validate the observed gc-readback ops classification without claiming execution state."""
+    if not isinstance(record, dict):
+        return False
+    op_id = record.get('op_id')
+    if not isinstance(op_id, str) or not op_id:
+        return False
+    if record.get('command') != 'exec-root m5 gc-readback' \
+            or record.get('declared_purpose') != 'gc_readback':
+        return False
+    if not isinstance(unclassified_output, str) or _ops_lists_op_id(unclassified_output, op_id):
+        return False
+    if type(classify_rc) is not int or classify_rc != 3 or not isinstance(classify_output, str):
+        return False
+    return ('已分類、不是變更動作，或依映射自動不計入' in classify_output
+            and '此動作不需人工歸類（REFUSED）' in classify_output
+            and 'idle 營運動作' not in classify_output)
+
+
+def aud6_foreign_refused(before, after, command_rc, command_output):
+    """Validate unchanged prior ops plus one recorded whitelist refusal; execution is unproven."""
+    if not isinstance(before, list) or not isinstance(after, list):
+        return False
+    if len(after) != len(before) + 1 or after[:len(before)] != before:
+        return False
+    added = after[-1]
+    if not isinstance(added, dict) or added.get('command') != 'exec-root admin':
+        return False
+    if type(command_rc) is not int or command_rc != 3 or not isinstance(command_output, str):
+        return False
+    return 'REFUSED 不在 exec-root 白名單' in command_output
+
+
 class _Failure(Exception):
     pass
 

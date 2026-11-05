@@ -515,7 +515,9 @@ class TrialDriverTests(unittest.TestCase):
         self.env = {"PATH": os.defpath, "HOME": str(home), "THALA_HOST_ROOT": str(self.host_root),
                     "FAKE_CTL_LOG": str(self.log), "FAKE_CTL_RESPONSES": str(self.responses)}
         self.answers = {" ".join(STATUS): self.ok({"claims": [], "active_jobs": 0}),
-                        " ".join(DOCTOR): self.ok({"verdict": "pass"})}
+                        " ".join(DOCTOR): self.ok({"verdict": "pass"}),
+                        "exec doctor --json": self.ok({"entries": []}),
+                        "exec intervene unclassified": ok_text("未分類的營運動作：無")}
         self.write_bundle(fake=False)
         spec = importlib.util.spec_from_file_location("m5_trial_driver", DRIVER)
         self.module = importlib.util.module_from_spec(spec)
@@ -2375,16 +2377,15 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertNotIn("PASS", result.stdout)
 
     def test_m5_sh_inj11_and_aud6_fail_closed_on_the_wrong_image(self):
-        # Fake docker answers every image as ci-release. A wired case pins ci-test,
-        # prints FAIL, and never PASS or not_implemented. Unwired cases stay exit 4.
+        # These two WP17 cases are deliberately not wired yet. Keep the dispatch
+        # progress guard until the separate shell-wiring task owns m5.sh.
         for case in ("F-INJ-11", "F-AUD6"):
             with self.subTest(case=case):
                 result = self.run_m5("--case", case)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("FAIL " + case, result.stdout)
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertIn(f"FAILED {case} not_implemented", result.stdout)
                 self.assertNotIn("PASS", result.stdout)
-                self.assertNotIn("not_implemented", result.stdout)
-                self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+                self.assertEqual(self.docker.steps(), ["image inspect"] * 4)
                 self.assertEqual(self.docker.live(), {})
 
 
@@ -2469,8 +2470,8 @@ sys.exit(value.get('rc', 0))
         record, = self.records()
         self.assertTrue(record['precondition_met'])
         self.assertIsNotNone(record['converged_unix'])
-        self.assertFalse(record['witness_consistent'])
-        self.assertFalse(record['operator_audit_clean'])
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
         self.assertIn(DOCTOR, self.calls())
         calls = self.docker_calls()
         self.assertEqual([c['argv'][-1] for c in calls[1:]],
@@ -2483,7 +2484,7 @@ sys.exit(value.get('rc', 0))
         self.prepare('INJ-07')
         rc, output = self.execute('INJ-07')
         self.assertEqual(rc, 0, output)
-        self.assertFalse(self.records()[0]['operator_audit_clean'])
+        self.assertTrue(self.records()[0]['operator_audit_clean'])
         self.assertIn(DOCTOR, self.calls())
 
     def test_injections_reject_wrong_claim_job_and_false_green(self):
@@ -3194,7 +3195,7 @@ class RecoveryDriverTests(unittest.TestCase):
         operations = [r['argv'][-1] for r in self.docker_calls()]
         self.assertLess(operations.index('kill-daemon'), operations.index('release'))
         self.assertIn('restore', operations)
-        self.assertFalse(self.records()[0]['witness_consistent'])
+        self.assertTrue(self.records()[0]['witness_consistent'])
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
         self.prepare('INJ-03')
@@ -3338,7 +3339,7 @@ class CoreKillDriverTests(unittest.TestCase):
         self.assertLess(ops.index('kill-core'),ops.index('release'))
         self.assertEqual(ops[ops.index('kill-core')+1:ops.index('release')], ['readback'])
         self.assertEqual(self.calls().count(['exec','trial','reservation','audit']),2)
-        self.assertFalse(record['witness_consistent'])
+        self.assertTrue(record['witness_consistent'])
 
     def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
         self.prepare_core()
@@ -3849,7 +3850,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.driver_rc = 0
         self.driver_calls = []
         self.jsonl_row = dict(precondition_met=True, converged_unix=123, exit_gate='pass',
-                              lost_jobs=0, witness_consistent=False, operator_audit_clean=False)
+                              lost_jobs=0, witness_consistent=True, operator_audit_clean=True)
 
     def run_command(self, argv, **kwargs):
         if argv[:3] == [sys.executable, '-I', str(DRIVER)]:
@@ -3936,6 +3937,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
     def test_jsonl_that_failed_witness_or_ops_never_passes_and_keeps_the_scene(self):
         # The driver stub exits 0 and the JSONL still says witness and ops failed.
         # Counting that as PASS is the F-INJ-11 red condition.
+        self.jsonl_row.update(witness_consistent=False, operator_audit_clean=False)
         self.assertFalse(self.jsonl_row['witness_consistent'])
         self.assertFalse(self.jsonl_row['operator_audit_clean'])
         rc, output = self.run_case('F-INJ-07')
@@ -3950,7 +3952,36 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertNotIn('PASS', output)
         self.assertTrue(self.docker.live())
 
-
+    def test_container_records_require_all_four_convergence_facts(self):
+        valid = dict(self.jsonl_row)
+        rc, output = self.run_case('F-INJ-07')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('PASS F-INJ-07', output)
+        for field, invalid in (
+            ('precondition_met', False), ('converged_unix', None), ('converged_unix', '123'),
+            ('exit_gate', 'fail'), ('lost_jobs', 1), ('lost_jobs', True),
+            ('witness_consistent', False), ('operator_audit_clean', False),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                self.setUp()
+                self.jsonl_row[field] = invalid
+                rc, output = self.run_case('F-INJ-07')
+                self.assertEqual(rc, 1, output)
+                self.assertIn('FAIL F-INJ-07', output)
+                self.assertNotIn('PASS', output)
+                self.assertTrue(self.docker.live())
+                self.assertTrue(self.docker.volumes())
+        for missing in ('precondition_met', 'converged_unix', 'exit_gate', 'lost_jobs',
+                        'witness_consistent', 'operator_audit_clean'):
+            with self.subTest(missing=missing):
+                self.setUp()
+                del self.jsonl_row[missing]
+                rc, output = self.run_case('F-INJ-07')
+                self.assertEqual(rc, 1, output)
+                self.assertNotIn('PASS', output)
+                self.assertTrue(self.docker.live())
+                self.assertTrue(self.docker.volumes())
+        self.assertEqual(valid['lost_jobs'], 0)
     def test_provider_case_uses_disposable_ci_test_and_propagates_driver_failure(self):
         for driver_rc in (0,4):
             with self.subTest(driver_rc=driver_rc):
@@ -4830,7 +4861,7 @@ class Aud6DecisionTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
 
-    def test_gc_readback_not_counted_and_foreign_exec_root_refused(self):
+    def test_aud6_decisions_reject_missing_purpose_and_unlogged_refusal(self):
         gc = {"op_id": "op-gc", "command": "exec-root m5 gc-readback",
               "declared_purpose": "gc_readback", "mutating": True}
         listed = "未分類的營運動作：無"
@@ -4847,6 +4878,12 @@ class Aud6DecisionTests(unittest.TestCase):
         self.assertFalse(self.module.aud6_foreign_refused(
             before, before + [nope], 0, "OK thala 命令完成\nadmin nope\n"))
         self.assertFalse(self.module.aud6_foreign_refused(before, before, 3, refused))
+        self.assertFalse(self.module.aud6_gc_not_counted(
+            gc, listed, 3, 'idle 營運動作不需人工歸類（REFUSED）'))
+        self.assertFalse(self.module.aud6_gc_not_counted(
+            gc, listed, 0, 'op-gc 已分類、不是變更動作，或依映射自動不計入'))
+        self.assertFalse(self.module.aud6_foreign_refused(
+            before, before + [nope, dict(nope, op_id='op-extra')], 3, refused))
 
 
 if __name__ == "__main__":

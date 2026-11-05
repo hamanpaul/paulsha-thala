@@ -155,13 +155,14 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
         StoreFacts::default()
     };
     finish(
-        readiness_with_egress(&host, schema_ok, &facts, unix_now_ms()),
+        readiness_with_egress(config, &host, schema_ok, &facts, unix_now_ms()),
         format,
     )
 }
 
 #[cfg(test)]
 fn readiness(
+    config: &DaemonConfig,
     host: &HostFacts,
     schema_ok: bool,
     freeze: Option<&MeasurementFreezeRecord>,
@@ -170,10 +171,11 @@ fn readiness(
         freeze: freeze.cloned(),
         ..StoreFacts::default()
     };
-    readiness_with_egress(host, schema_ok, &facts, unix_now_ms())
+    readiness_with_egress(config, host, schema_ok, &facts, unix_now_ms())
 }
 
 fn readiness_with_egress(
+    config: &DaemonConfig,
     host: &HostFacts,
     schema_ok: bool,
     facts: &StoreFacts,
@@ -319,7 +321,7 @@ fn readiness_with_egress(
     ));
     checks.push((
         HarnessDiscovery,
-        harness_discovery_readiness(host, planned, &facts.discovery),
+        harness_discovery_readiness(host, planned, &facts.discovery, config),
     ));
     checks.push((
         CredentialScope,
@@ -795,17 +797,21 @@ fn copilot_state_readiness(
 }
 
 /// §1.7 第 5 項：harness discovery：claude、pi 兩個 profile、copilot（依 4）為 available；
-/// agy dispatch_enabled=false 屬預期；codex 在 M6 的 codex 驗收通過前 dispatch_enabled=false 屬預期。
+/// agy dispatch_enabled=false 屬預期；容器 codex 停派時保留 discovery 判定並附註，啟用則 Fail。
 fn harness_discovery_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
     discovery: &[DiscoveryRecord],
+    config: &DaemonConfig,
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
     if freeze.is_none() {
-        return (
-            Fail,
-            "harness discovery 缺少 active 凍結與凍結草稿（route_version）".into(),
+        return with_codex_container_dispatch_readiness(
+            (
+                Fail,
+                "harness discovery 缺少 active 凍結與凍結草稿（route_version）".into(),
+            ),
+            config,
         );
     }
     let claude_ok = discovery.iter().any(|r| {
@@ -815,7 +821,10 @@ fn harness_discovery_readiness(
             && !r.available_models.is_empty()
     });
     if !claude_ok {
-        return (Fail, "缺少 claude 可用 discovery".into());
+        return with_codex_container_dispatch_readiness(
+            (Fail, "缺少 claude 可用 discovery".into()),
+            config,
+        );
     }
     let pi_ok = discovery.iter().any(|r| {
         r.harness == HarnessKind::Pi
@@ -824,7 +833,10 @@ fn harness_discovery_readiness(
             && !r.available_models.is_empty()
     });
     if !pi_ok {
-        return (Fail, "缺少 pi 可用 discovery".into());
+        return with_codex_container_dispatch_readiness(
+            (Fail, "缺少 pi 可用 discovery".into()),
+            config,
+        );
     }
 
     let is_no_copilot = freeze
@@ -845,11 +857,31 @@ fn harness_discovery_readiness(
                 && r.signals.contains(&DiscoverySignalKind::RealJobResult)
         });
         if !copilot_ok {
-            return (Fail, "缺少 copilot 可用 discovery".into());
+            return with_codex_container_dispatch_readiness(
+                (Fail, "缺少 copilot 可用 discovery".into()),
+                config,
+            );
         }
     }
 
-    (Pass, "claude、pi、copilot harness discovery 皆合格".into())
+    with_codex_container_dispatch_readiness(
+        (Pass, "claude、pi、copilot harness discovery 皆合格".into()),
+        config,
+    )
+}
+
+/// 將容器 codex 派工閘併入既有 HarnessDiscovery 列，不改 readiness view 契約。
+fn with_codex_container_dispatch_readiness(
+    discovery: (ReadinessOutcomeKind, String),
+    config: &DaemonConfig,
+) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::Fail;
+    let (outcome, detail) = discovery;
+    let (codex_outcome, codex_detail) =
+        crate::harness_config::codex_container_dispatch_readiness(config);
+    let outcome = if codex_outcome == Fail { Fail } else { outcome };
+    let detail = format!("{detail}；{codex_detail}");
+    (outcome, detail)
 }
 
 /// §1.7 第 3 項：憑證存在性（只報存在與否）：claude、pi Anthropic key、pi Vertex 憑證、
@@ -1234,7 +1266,9 @@ mod tests {
             }))
             .collect::<Vec<_>>());
         let host: HostFacts = serde_json::from_value(facts).unwrap();
-        let mut checks = readiness(&host, true, None).checks;
+        let temp = tempfile::tempdir().unwrap();
+        let config = codex_dispatch_config(temp.path().to_str().unwrap(), false);
+        let mut checks = readiness(&config, &host, true, None).checks;
         // 18 項檢查已全部具備具體實作，不應再有任何一項回「尚未實作」。
         assert_eq!(
             checks
@@ -1285,7 +1319,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            readiness(&host, false, None).checks[1].1,
+            readiness(&config, &host, false, None).checks[1].1,
             ReadinessOutcomeKind::Fail
         );
     }
@@ -1563,9 +1597,86 @@ mod tests {
         );
     }
 
+    fn codex_dispatch_config(runtime_root: &str, dispatch_enabled: bool) -> DaemonConfig {
+        let mut codex = crate::agents::load_harness_command_table(format!(
+            "{}/harness/codex.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("shipped codex table");
+        codex.dispatch_enabled = dispatch_enabled;
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": runtime_root,
+                "state_db": format!("{runtime_root}/state.db"),
+                "runtime_root": runtime_root,
+                "worktree_root": runtime_root,
+                "isolation_root": runtime_root,
+                "job_home_root": runtime_root,
+                "skill_mount_root": runtime_root,
+                "skills_root": runtime_root,
+                "skill_cache_root": runtime_root,
+                "credential_source_home": runtime_root,
+                "monitor_endpoint": format!("{runtime_root}/monitor.sock")
+            },
+            "repo_dir": runtime_root,
+            "harness_tables": [codex],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 1,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 1,
+            "worktree_capacity": 1,
+            "job_git_identity": ["test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .expect("test daemon config")
+    }
+
+    #[test]
+    fn m5_preflight_harness_discovery_mentions_codex_container_dispatch_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = codex_dispatch_config(temp.path().to_str().unwrap(), false);
+
+        let (outcome, detail) = with_codex_container_dispatch_readiness(
+            (ReadinessOutcomeKind::Pass, "既有 discovery 通過".into()),
+            &config,
+        );
+
+        assert_eq!(outcome, ReadinessOutcomeKind::Pass);
+        assert!(detail.contains("既有 discovery 通過"));
+        assert!(detail.contains("codex"));
+        assert!(detail.contains("停派"));
+    }
+
+    #[test]
+    fn m5_preflight_harness_discovery_fails_when_container_codex_dispatch_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = codex_dispatch_config(temp.path().to_str().unwrap(), true);
+
+        let (outcome, detail) = with_codex_container_dispatch_readiness(
+            (ReadinessOutcomeKind::Pass, "既有 discovery 通過".into()),
+            &config,
+        );
+
+        assert_eq!(outcome, ReadinessOutcomeKind::Fail);
+        assert!(detail.contains("既有 discovery 通過"));
+        assert!(detail.contains("容器 codex"));
+    }
+
     #[test]
     fn m5_pre4_redaction_changes_otherwise_ready_to_failed() {
-        let mut view = readiness(&HostFacts::default(), true, None);
+        let temp = tempfile::tempdir().unwrap();
+        let config = codex_dispatch_config(temp.path().to_str().unwrap(), false);
+        let mut view = readiness(&config, &HostFacts::default(), true, None);
         for (_, outcome, detail) in &mut view.checks {
             *outcome = ReadinessOutcomeKind::Pass;
             *detail = "ok".into();

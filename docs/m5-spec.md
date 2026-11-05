@@ -436,7 +436,7 @@
   - N2：不做 remote host（M8）。
   - N3：JEV shadow 只記錄與稽核；shadow 結果不寫 `judgements` 表、不進 `auto_adopt_judgment`，Core 與 `next_step.rs` 不讀 shadow 表（I-SH1～I-SH4）。r4（m5-owner-14）：結果改由 daemon 內的 judgment provider client 取得，仍只寫 `judgment_shadow_results`；`derive_next_step` 照舊收 `DeterministicFallback`（I-JP1）。
 - **owner 裁決下不做**（m5-owner-2）：`CreatePullRequest`、遠端 push、`CloseIssue`、PR merge API；`GitOperationKind` 不新增變體（`operation.rs:28`～`:32` 維持 `m2-not-implemented`）。
-- **不新增**：`Persona` 變體；`SnapshotKind` 變體（`snapshots.kind` CHECK 重建不是 additive）；`BlockedReason` 變體（tier 無解用既有 `NoEligibleAgentModel`，`next_step.rs:1756`；r4 唯一例外：m5-owner-13 的 `BlockedReason::ChildClaim`，§4.3a）；`DecisionOrigin` 變體（`ManualRecovery` 已存在）；`DecisionKind` 變體（子 claim 授權用既有 `ChildClaimAuthorized`）；r4：`NextAction` 只加 `CreateChildClaim`、`Producer` 只加 `CreateChild`（m5-owner-13、-18，§13.5 逐處列出）；r7c（m5-owner-64）：`Producer`／`AuthorizedProducer` 另加 `WaitParentIntegration`、`WaitingCondition` 加 `ParentIntegration`，`ScheduledProducer` 不加變體（沿用既有 `Waiting`），仍不新增 `Closure` 變體、其他 `BlockedReason` 變體與 DDL（§4.3a、§13.5 第 29 列）；WP16 工作分支 `74664095` 另為 §13.5 第 5 列的轉換加了 `AuthorizedProducer::CreateChildClaim`／`ScheduledProducer::CreateChildClaim`，尚未在 §4.3a 宣告，列 §14.6 WP16-07 待編排者追認。
+- **不新增**：`Persona` 變體；`SnapshotKind` 變體（`snapshots.kind` CHECK 重建不是 additive）；`BlockedReason` 變體（tier 無解用既有 `NoEligibleAgentModel`，`next_step.rs:1756`；r4 例外：m5-owner-13 的 `BlockedReason::ChildClaim`，§4.3a；隔離事故另依 2026-10-29 編排者裁決加入 `BlockedReason::IsolationIncident`（實作期修訂，見 §4.15a WP8））；`DecisionOrigin` 變體（`ManualRecovery` 已存在）；`DecisionKind` 變體（子 claim 授權用既有 `ChildClaimAuthorized`）；r4：`NextAction` 只加 `CreateChildClaim`、`Producer` 只加 `CreateChild`（m5-owner-13、-18，§13.5 逐處列出）；r7c（m5-owner-64）：`Producer`／`AuthorizedProducer` 另加 `WaitParentIntegration`、`WaitingCondition` 加 `ParentIntegration`，`ScheduledProducer` 不加變體（沿用既有 `Waiting`），仍不新增 `Closure` 變體、其他 `BlockedReason` 變體與 DDL（§4.3a、§13.5 第 29 列）；WP16 工作分支 `74664095` 另為 §13.5 第 5 列的轉換加了 `AuthorizedProducer::CreateChildClaim`／`ScheduledProducer::CreateChildClaim`，尚未在 §4.3a 宣告，列 §14.6 WP16-07 待編排者追認。
 - **不改既有表結構**：0006 不 ALTER、不 DROP、不重建（§4.13）；不改 `SubmitRecord`。對既有表只新增 INSERT 守衛 1 個與 AFTER INSERT／UPDATE／DELETE 稽核觸發器 72 個（24 張表 × 3；只 INSERT `mutation_audit`、不 RAISE，不改既有寫入語意，r2／r3）。
 - **推送範圍**（r2，§5.9）：主 agent 只推 `m5-trial`（Thala 的 merge commit 原樣）與 `m5-evidence`（證據）；`m5-inject` 永不推送；證據 commit 永不進 `m5-trial`；M5 期間不推 main。
 - **不放寬 M4 容器安全政策**：見檔頭；egress 驗收不給容器任何額外 capability；`danger-full-access` 只加驗、不擴大。
@@ -1142,13 +1142,33 @@ pub(super) fn cascade_parent_done_tx(tx: &Transaction<'_>, parent: &ClaimId, don
 
 說明：`DecisionKind::ChildClaimAuthorized`（`decision.rs:57`）與 `Question::ApproveChildClaim`（`next_step.rs:1778`）沿用，不新增 decision 種類（r5：approve 時補 allowance 用既有 `DecisionKind::AuthorizationChanged`，`decision.rs:54`）；`decision.rs:224` 對核准回答仍產生 `child: ClaimId::from(name)`（M1 形式，不改），`producers_for_criterion` 的授權判定同時承認 M1 形式與確定性 id（§13.5 第 3 列）。推導條件、交易順序與 fail-closed 規則見 §11.2。r7c（m5-owner-64）：子 claim 結案 (c′)、等待分支與父 merge 前守衛的位置、分區級聯、多子輸入 (i)、子授權寫入守衛 (d7) 與 `--spec-input` 根 claim 規則見 §11.2 第 3、5a、6、8～10 點；naming lint 只檢 `pub struct|enum|trait` 的型別名，上段重述的 `ClaimFacts`、`InputManifest`、`WaitingCondition`、`Producer`、`AuthorizedProducer` 都已在 `EXACT_WHITELIST`，變體、欄位與 fn 不受檢，所以本追補不改 `EXACT_WHITELIST`；實作若需要任何新 pub 型別，仍須停工回報（§4.0 第 7 點）。
 
-**實作期修訂（WP8 review6 #4；編排者裁決 2026-11-02）**：保留完整 job 結果，另由 `ClaimFacts` 傳遞本 claim 中被 owner 以 retry 裁決的 attempt；不得把該 attempt 的結果藏在 store 的 `pending_results`。新增欄位為 `BTreeSet<JobRef>`，store 依 `isolation_incidents` 與 `isolation_incident_resolutions.resolution = 'retry'` 載入；同 attempt 多筆事故只列一次，withdraw 與未裁決事故不列。欄位採 serde default，空集合不序列化，維持既有 M1～M4 JSON 相容。
+**實作期修訂（編排者裁決 2026-11-02，見 §4.15a WP8）**：保留完整 job 結果，另由 `ClaimFacts` 傳遞本 claim 中被 owner 以 retry 裁決的 attempt；不得把該 attempt 的結果藏在 store 的 `pending_results`。新增欄位為 `BTreeSet<JobRef>`，store 依 `isolation_incidents` 與 `isolation_incident_resolutions.resolution = 'retry'` 載入；同 attempt 多筆事故只列一次，withdraw 與未裁決事故不列。欄位採 serde default，空集合不序列化，維持既有 M1～M4 JSON 相容。
 
 ```rust
-// facts.rs: ClaimFacts additive 欄位（實作期修訂，WP8 review6 #4）
+// facts.rs: ClaimFacts additive 欄位（實作期修訂，見 §4.15a WP8）
 #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 pub isolation_retried_attempts: BTreeSet<JobRef>,
 ```
+
+**隔離事故契約**（實作期修訂，見 §4.15a WP8）：`ClaimFacts` 另加下列未裁決事故事實；只載入本 claim 尚無 resolution 的事故，依 detected_seq 排序，清理是否完成不影響「未裁決」判定。開放 claim 有此事實即推導 `BlockedReason::IsolationIncident`；`isolation_suspect` 是歷史事故的推導值，不新增 jobs 欄位。`JobResultBinding` 與 `accept_job_result` 維持 M1／M2 綁定契約，未啟動事故不得偽造 runtime envelope 或以空 runtime id 接受結果。
+
+`IsolationIncidentRecord`（`thala-domain/src/facts.rs`）為已合併的公開型別，derive 為 Debug／Clone／PartialEq／Eq／Serialize／Deserialize，serde deny_unknown_fields；契約欄位如下（均為 pub）：
+
+| 欄位 | 型別 |
+|---|---|
+| incident_id | String |
+| job | JobId |
+| attempt | u32 |
+| kind | String |
+
+```rust
+// ClaimFacts additive：
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub unresolved_isolation_incidents: Vec<IsolationIncidentRecord>,
+// thala-domain next_step.rs，BlockedReason additive：
+IsolationIncident { job: JobRef, kind: String },
+```
+
 
 ### 4.3b budget.rs 的 hold 類 reservation（r5，m5-owner-23；`crates/thala-domain/src/budget.rs` additive；§13.5 第 19 列）
 
@@ -2028,7 +2048,7 @@ pub enum SuspensionCauseKind {
     ExternalExhaustion, // 帳號層級耗盡但試跑自身未達上限（自動）；m5-owner-39：copilot 單點不可用不觸發（實作期修訂，見 §4.15a WP4）
     ProviderThrottle,   // 限流冷卻累計觸發（自動，§9.7）
     Manual,             // 主 agent 手動；需 owner 簽註，缺則阻擋定稿
-    IsolationIncident,  // 隔離事故暫停區間（stop-the-line，不扣時）；（實作期修訂，WP8 整合 I-0）
+    IsolationIncident,  // 隔離事故暫停區間（stop-the-line，不扣時）；（實作期修訂，見 §4.15a WP8）
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2142,8 +2162,24 @@ pub struct EgressSampleRecord {
     pub socket_state: String, // r2：/proc/net 的 st 欄（含 TIME_WAIT）
     pub observed_unix_ms: u64,
     pub remote_addr: String,  // "ip:port"；不含 payload
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>, // /proc/net 的 uid；無值不序列化（實作期修訂，見 §4.15a WP8）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_addr: Option<String>, // 容器端 IP:port；舊樣本缺欄時保守歸因（實作期修訂，見 §4.15a WP8）
 }
 
+```
+
+`EgressResolutionRecord`、`EgressVerdictRecord` 是 `thala-domain/src/trial.rs` 已合併的公開型別（實作期修訂，見 §4.15a WP8），皆 derive Debug／Clone／PartialEq／Eq／Serialize／Deserialize、serde deny_unknown_fields。以欄位表回寫契約；三個新增記錄型別尚未收進凍結的 EXACT_WHITELIST，差異列 §14.6 WP8-07，本包不改 naming.rs 或其測試。
+
+| 型別 | 欄位（均為 pub） |
+|---|---|
+| EgressResolutionRecord | job: JobRef；harness: HarnessKind；hosts: BTreeSet<String>；ips: BTreeSet<String>；unresolved: Vec<String>；recorded_unix: u64；recorded_seq: Seq |
+| EgressVerdictRecord | session: String；job: Option<JobRef>（None 為容器層）；egress_suspect: bool；verdict: EgressVerdict；recorded_unix: u64；recorded_seq: Seq |
+
+兩者的 recorded_seq 由 store 指派、忽略傳入值。
+
+```rust
 /// r2（finding 12）：host 端、與 job 無關的連線紀錄一行（audit/egress/<session>.jsonl；不入 DB）。
 /// 由 owner 在 host 以 `thala-ctl m5 egress-capture` 收集（conntrack 事件＋TLS ClientHello SNI＋DNS 查詢名摘要）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2939,7 +2975,7 @@ CREATE TRIGGER approval_waits_immutable BEFORE UPDATE ON approval_waits
   BEGIN SELECT RAISE(ABORT, 'M5: 等待紀錄不可改寫'); END;
 CREATE TRIGGER approval_waits_no_delete BEFORE DELETE ON approval_waits
   BEGIN SELECT RAISE(ABORT, 'M5: 等待紀錄 append-only'); END;
--- r2（finding 8、19）：cause 區分試跑自身用量、外部耗盡、限流、手動、隔離事故（實作期修訂，WP8 整合 I-0）；只有 envelope_trial_usage 可進 adjusted 扣除
+-- r2（finding 8、19）：cause 區分試跑自身用量、外部耗盡、限流、手動、隔離事故（實作期修訂，見 §4.15a WP8）；只有 envelope_trial_usage 可進 adjusted 扣除
 CREATE TABLE suspension_spans (
   span_id TEXT PRIMARY KEY,
   freeze_digest TEXT NOT NULL REFERENCES measurement_freezes(freeze_digest),
@@ -3180,6 +3216,29 @@ CREATE TRIGGER worktree_digests_immutable BEFORE UPDATE ON worktree_digests
   BEGIN SELECT RAISE(ABORT, 'M5: worktree 摘要不可改寫'); END;
 CREATE TRIGGER worktree_digests_no_delete BEFORE DELETE ON worktree_digests
   BEGIN SELECT RAISE(ABORT, 'M5: worktree 摘要 append-only'); END;
+-- 每次 harvest 的 root 摘要請求／答覆（實作期修訂，見 §4.15a WP8）
+CREATE TABLE harvest_digest_events (
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  request_seq INTEGER NOT NULL CHECK (request_seq >= 1),
+  event TEXT NOT NULL CHECK (event IN ('requested','done','failed','consumed')),
+  head_commit TEXT,
+  tree_digest TEXT,
+  detail TEXT,
+  recorded_unix INTEGER NOT NULL,
+  recorded_seq INTEGER NOT NULL,
+  PRIMARY KEY (job_id, attempt, request_seq, event),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt),
+  CHECK (
+    (event = 'done' AND length(head_commit) = 40 AND length(tree_digest) = 64)
+    OR (event = 'failed' AND head_commit IS NULL AND tree_digest IS NULL AND detail IS NOT NULL)
+    OR (event IN ('requested','consumed') AND head_commit IS NULL AND tree_digest IS NULL)
+  )
+);
+CREATE TRIGGER harvest_digest_events_immutable BEFORE UPDATE ON harvest_digest_events
+  BEGIN SELECT RAISE(ABORT, 'M5: harvest 摘要事件不可改寫'); END;
+CREATE TRIGGER harvest_digest_events_no_delete BEFORE DELETE ON harvest_digest_events
+  BEGIN SELECT RAISE(ABORT, 'M5: harvest 摘要事件 append-only'); END;
 CREATE TABLE ops_chain_receipts (
   op_id TEXT PRIMARY KEY,
   head_hash TEXT NOT NULL CHECK (length(head_hash) = 64),
@@ -3211,6 +3270,7 @@ CREATE TRIGGER isolation_probes_immutable BEFORE UPDATE ON isolation_probes
 CREATE TRIGGER isolation_probes_no_delete BEFORE DELETE ON isolation_probes
   BEGIN SELECT RAISE(ABORT, 'M5: 探針紀錄 append-only'); END;
 -- r2（finding 12）：含 UDP 與 TIME_WAIT；uid 欄為 0（TIME_WAIT 等）者 job 為 NULL，以時窗歸到容器層
+-- 外連樣本、解析與判定（實作期修訂，見 §4.15a WP8）
 CREATE TABLE egress_samples (
   sample_id INTEGER PRIMARY KEY,
   job_id TEXT,
@@ -3219,6 +3279,8 @@ CREATE TABLE egress_samples (
   socket_state TEXT NOT NULL,
   observed_unix_ms INTEGER NOT NULL,
   remote_addr TEXT NOT NULL,
+  uid INTEGER CHECK (uid IS NULL OR uid >= 0),
+  local_addr TEXT,
   CHECK ((job_id IS NULL) = (attempt IS NULL)),
   FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
 );
@@ -3227,6 +3289,41 @@ CREATE TRIGGER egress_samples_immutable BEFORE UPDATE ON egress_samples
   BEGIN SELECT RAISE(ABORT, 'M5: 外連樣本不可改寫'); END;
 CREATE TRIGGER egress_samples_no_delete BEFORE DELETE ON egress_samples
   BEGIN SELECT RAISE(ABORT, 'M5: 外連樣本 append-only'); END;
+-- WP8 裁決（2026-10-27）：白名單解析由 root daemon 寫 store；外連判定由 stdin CLI 寫 store，Core 只讀（實作期修訂，見 §4.15a WP8）。
+-- egress_resolutions：launch 時解析的白名單（每個 job attempt 一列）；egress_verdicts：每次判定追加一列（讀取端取同 session 最新）。
+CREATE TABLE egress_resolutions (
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  harness TEXT NOT NULL,
+  hosts_json TEXT NOT NULL CHECK (json_valid(hosts_json) AND json_type(hosts_json) = 'array'),
+  ips_json TEXT NOT NULL CHECK (json_valid(ips_json) AND json_type(ips_json) = 'array'),
+  unresolved_json TEXT NOT NULL CHECK (json_valid(unresolved_json) AND json_type(unresolved_json) = 'array'),
+  recorded_unix INTEGER NOT NULL,
+  recorded_seq INTEGER NOT NULL,
+  PRIMARY KEY (job_id, attempt),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);
+CREATE TRIGGER egress_resolutions_immutable BEFORE UPDATE ON egress_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連白名單解析不可改寫'); END;
+CREATE TRIGGER egress_resolutions_no_delete BEFORE DELETE ON egress_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連白名單解析 append-only'); END;
+CREATE TABLE egress_verdicts (
+  verdict_id INTEGER PRIMARY KEY,
+  session TEXT NOT NULL CHECK (length(session) BETWEEN 1 AND 128),
+  job_id TEXT,
+  attempt INTEGER,
+  egress_suspect INTEGER NOT NULL CHECK (egress_suspect IN (0, 1)),
+  verdict_json TEXT NOT NULL CHECK (json_valid(verdict_json) AND json_type(verdict_json) IN ('object','text')),
+  recorded_unix INTEGER NOT NULL,
+  recorded_seq INTEGER NOT NULL,
+  CHECK ((job_id IS NULL) = (attempt IS NULL)),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);
+CREATE INDEX egress_verdicts_session ON egress_verdicts(session, recorded_seq);
+CREATE TRIGGER egress_verdicts_immutable BEFORE UPDATE ON egress_verdicts
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連判定不可改寫'); END;
+CREATE TRIGGER egress_verdicts_no_delete BEFORE DELETE ON egress_verdicts
+  BEGIN SELECT RAISE(ABORT, 'M5: 外連判定 append-only'); END;
 CREATE TABLE provider_throttle_events (
   throttle_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL CHECK (provider IN ('anthropic','google_vertex','open_ai','copilot','github')),
@@ -3512,10 +3609,58 @@ CREATE TRIGGER review_quality_immutable BEFORE UPDATE ON review_quality
 CREATE TRIGGER review_quality_no_delete BEFORE DELETE ON review_quality
   BEGIN SELECT RAISE(ABORT, 'M5: quality 紀錄 append-only'); END;
 
+-- 隔離事故、owner 裁決與 root 清理證據（實作期修訂，見 §4.15a WP8）
+CREATE TABLE isolation_incidents (
+  incident_id TEXT PRIMARY KEY NOT NULL,
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+  phase TEXT NOT NULL CHECK (phase IN ('before_agent','agent_exited','before_harvest','launch_prepare')),
+  kind TEXT NOT NULL CHECK (kind IN ('leak','residue','missing','diverged','probe_error','probe_rejected','lease_unsafe','credential_failed')),
+  reason TEXT NOT NULL CHECK (length(reason) > 0),
+  detected_unix INTEGER NOT NULL,
+  detected_seq INTEGER NOT NULL,
+  UNIQUE (job_id, attempt, phase),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);
+CREATE TABLE isolation_incident_resolutions (
+  incident_id TEXT PRIMARY KEY NOT NULL REFERENCES isolation_incidents(incident_id),
+  resolution TEXT NOT NULL CHECK (resolution IN ('retry','withdraw')),
+  note TEXT NOT NULL CHECK (length(note) > 0),
+  resolved_unix INTEGER NOT NULL,
+  resolved_seq INTEGER NOT NULL
+);
+CREATE TABLE isolation_incident_cleanups (
+  incident_id TEXT PRIMARY KEY NOT NULL REFERENCES isolation_incidents(incident_id),
+  cleaned_unix INTEGER NOT NULL,
+  cleaned_seq INTEGER NOT NULL,
+  detail TEXT NOT NULL
+);
+CREATE TRIGGER isolation_incidents_immutable BEFORE UPDATE ON isolation_incidents
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incidents_no_delete BEFORE DELETE ON isolation_incidents
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_resolutions_immutable BEFORE UPDATE ON isolation_incident_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_resolutions_no_delete BEFORE DELETE ON isolation_incident_resolutions
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_cleanups_immutable BEFORE UPDATE ON isolation_incident_cleanups
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+CREATE TRIGGER isolation_incident_cleanups_no_delete BEFORE DELETE ON isolation_incident_cleanups
+  BEGIN SELECT RAISE(ABORT, 'M5: 隔離事故紀錄 append-only'); END;
+
 -- 9. witness 基線（r3：必須在第 10 節稽核觸發器之前執行，否則基線 INSERT 本身會在 state_witness 留下未成對的 observed 列）。
 -- WP2 依 immutability.rs:8 IMMUTABLE_TRIGGERS 涵蓋的表＋本 migration 的 append-only 新表（不含 mutation_audit：其列由觸發器寫入，改以成對規則與觸發器集合比對守護）機械產生；
 -- rowid_gap 只對有無條件 BEFORE DELETE 守衛且非 INTEGER PRIMARY KEY 的表計算，其餘寫 NULL。
 -- INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT '<表名>', count(*), coalesce(max(rowid), 0) - count(*) FROM <表名>;（逐表一行；不檢查者 rowid_gap 寫 NULL）
+
+-- WP8 追補表 witness 基線（實作期修訂，見 §4.15a WP8）
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'egress_resolutions', count(*), coalesce(max(rowid), 0) - count(*) FROM egress_resolutions;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'egress_verdicts', count(*), NULL FROM egress_verdicts;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'harvest_digest_events', count(*), coalesce(max(rowid), 0) - count(*) FROM harvest_digest_events;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'isolation_incidents', count(*), coalesce(max(rowid), 0) - count(*) FROM isolation_incidents;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'isolation_incident_resolutions', count(*), coalesce(max(rowid), 0) - count(*) FROM isolation_incident_resolutions;
+INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'isolation_incident_cleanups', count(*), coalesce(max(rowid), 0) - count(*) FROM isolation_incident_cleanups;
 
 -- 10. 可變表變更稽核觸發器（§4b；84 個＝28 張表 × INSERT／UPDATE／DELETE：既有可變表 24＋本 migration 的可變表 4）。
 -- 不涵蓋：sequence、derived_views、forge_etags、notifications、refresh_freshness、scan_freshness、schema_compat（序號、快取與投遞簿記，可重算；理由見 §6.6）。
@@ -3691,7 +3836,29 @@ CREATE TRIGGER state_witness_mutation_audit_update AFTER UPDATE ON state_witness
   BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('state_witness', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
 CREATE TRIGGER state_witness_mutation_audit_delete AFTER DELETE ON state_witness
   BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('state_witness', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+-- WP8 事故變更稽核（實作期修訂，見 §4.15a WP8）
+CREATE TRIGGER isolation_incidents_mutation_audit_insert AFTER INSERT ON isolation_incidents
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incidents', NEW.rowid, 'insert', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incidents_mutation_audit_update AFTER UPDATE ON isolation_incidents
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incidents', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incidents_mutation_audit_delete AFTER DELETE ON isolation_incidents
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incidents', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_resolutions_mutation_audit_insert AFTER INSERT ON isolation_incident_resolutions
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_resolutions', NEW.rowid, 'insert', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_resolutions_mutation_audit_update AFTER UPDATE ON isolation_incident_resolutions
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_resolutions', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_resolutions_mutation_audit_delete AFTER DELETE ON isolation_incident_resolutions
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_resolutions', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_cleanups_mutation_audit_insert AFTER INSERT ON isolation_incident_cleanups
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_cleanups', NEW.rowid, 'insert', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_cleanups_mutation_audit_update AFTER UPDATE ON isolation_incident_cleanups
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_cleanups', NEW.rowid, 'update', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+CREATE TRIGGER isolation_incident_cleanups_mutation_audit_delete AFTER DELETE ON isolation_incident_cleanups
+  BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('isolation_incident_cleanups', OLD.rowid, 'delete', 'observed', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;
+
 ```
+
+**WP8 DDL 核對**（實作期修訂，見 §4.15a WP8）：以上追補段與已合併 `0006_m5.sql` 同形：外連樣本加 `uid`／`local_addr`，新增 `egress_resolutions`、`egress_verdicts`、`harvest_digest_events` 與三張 `isolation_incident*` 表，均有 append-only 守衛、witness 基線；事故三表另有 mutation_audit 觸發器。外連兩表目前沒有各自的 mutation_audit 觸發器，與 2026-10-27 裁決的要求有差異（§14.6 WP8-02）；不得宣稱已涵蓋。下列 r3 規模保留為歷史快照，不代表 WP8 合併後現值。
 
 **0006 規模**（r3；已在暫存 SQLite 實測，§0.9 末段）：新表 27 張（r2 的 25 張：`measurement_freezes`、`measurement_lanes`、`claim_clock`、`claim_lanes`、`cohort_issue_events`、`claim_spec_inputs`、`job_result_clock`、`decision_clock`、`approval_waits`、`suspension_spans`、`interventions`、`intervention_follow_ups`、`intervention_retractions`、`state_witness`、`mutation_audit`、`worktree_digests`、`ops_chain_receipts`、`isolation_probes`、`egress_samples`、`provider_throttle_events`、`envelope_observations`、`capability_tier_sets`、`judgment_shadow_inputs`、`judgment_shadow_results`、`review_quality`；r3 新增 `mutation_audit_rollups`、`mutation_audit_retractions`；新表合計 182 欄，r3 欄位變更：`interventions`＋`detection_key`、`state_witness`＋`rowid_gap`、`mutation_audit` 去 `observed_unix`＋`op`＋`facts_seq_hint`）；**既有表新增欄位 0**；新觸發器 146 個＝append-only／更新守護 52（26 張新表各 2：`*_immutable`／`*_end_once`＋`*_no_delete`，`mutation_audit` 的刪除守護為條件式 `mutation_audit_delete_rolled_up_only`）＋INSERT 守衛 10（r2 的 8 個：`claims_parent_open_same_target`、`claim_lanes_only_at_submit`、`claim_lanes_target_branch_rule`、`claim_clock_target_branch_rule`、`claim_spec_inputs_only_at_submit`、`intervention_follow_ups_break_glass_only`、`intervention_retractions_witness_only`、`review_quality_reviewer_evidence_only`；r3：`mutation_audit_rollups_balanced_only`、`mutation_audit_retractions_counts_match`）＋變更稽核 84（28 張表 × INSERT／UPDATE／DELETE）；其中掛在既有表上的 73 個（INSERT 守衛 1＋稽核 72）；新索引 9 個（r3＋`interventions_detection_once`）；`schema_compat` 一列；witness 基線 69 列（第 9 節口徑；`rowid_gap` 檢查 56 張、不檢查 13 張：無 DELETE 守衛的 `credential_grants`、`dispatch_gates`、`forge_api_windows`、`forge_refresh_requests`、`release_promotions`、`release_requests`、`ship_refs`、`subscription_reservations`、`uid_leases` 與 INTEGER PRIMARY KEY 的 `image_adoptions`、`volume_identity`、`egress_samples`、`mutation_audit_rollups`）。r2 稿記的 58 列是未寫明的導出口徑；r3 把口徑寫死為「`immutability.rs:8 IMMUTABLE_TRIGGERS` 任一觸發器所掛的既有表（44）＋0006 有 `*_no_delete` 的新表（25）」。`review_quality_reviewer_evidence_only` 引用的 `evidence.producer_kind` 已核對（`0002_m2.sql:104`）。
 
@@ -3752,7 +3919,9 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 | `thala trial freeze install --file F`／`status`／`supersede --reason R` | `measurement_freezes` | install 驗 digest、`counted_kinds`、`TAXONOMY_REVISION`、價格表與 issues digest、RC build-id、`route_version` 與 copilot 狀態、無其他 active；r2：`base_commit`＝RC source commit、兩分支存在且 tip＝base、`tier_set_digest`＝已載入、`command_map` 涵蓋 §6.4 的全部變更型命令；supersede 只改 active 1→0 一次 |
 | `thala trial lane open --kind K --reason R --signoff S [--scenario INJ-nn]`／`lane close --lane L` | `measurement_lanes` | 超 `lane_caps` → `REFUSED`；r2：`--signoff` 必填 |
 | `thala trial issue skip --issue N --reason-kind upstream_closed\|duplicate\|not_reproducible_at_base --evidence E --signoff S --reason R`／`issue add-rc-defect --issue N --reason R` | `cohort_issue_events` | r2：skip 三參數必填（SQL CHECK）；超 `skip_cap`（1）仍寫入但阻擋定稿 |
-| `thala trial envelope status [--control-group DIR\|--control-group-stdin]`／`suspend --reason R`／`resume --note N [--signoff S] --control-group-stdin` | `suspension_spans`（r2：`cause`）、`envelope_observations`（含 `control_group` 保留列）、`trial_envelope` 來源的 `IntakeClosed`／`Drain` 閘門 | resume 不得放寬包絡；r2：手動 suspend 記 `cause=manual`、不扣時間，resume 時未附簽註者阻擋定稿。實作期修訂，見 §4.15a WP4：`--control-group-stdin` 從 stdin 讀對照臂樣本 JSON 陣列，驗證後先寫回報列；resume 未帶此旗標 → 關閘並 `REFUSED`；suspend 先關閘再以 `start_suspension_if_none` 開 span；resume 以 store `resume_suspension` 單一交易覆核與重算；凍結有效時用量讀取／驗證失敗或對照臂回報逾 1200 秒 → 先關閘再回錯誤（`REFUSED` 類退出 3；Claude 換算基準缺漏等其他 store 錯誤退出 4） |
+| `thala trial envelope status [--control-group DIR\|--control-group-stdin]`／`suspend --reason R`／`resume --note N [--signoff S] --control-group-stdin` | `suspension_spans`（r2：`cause`）、`envelope_observations`（含 `control_group` 保留列）、`trial_envelope` 來源的 `IntakeClosed`／`Drain` 閘門 | resume 不得放寬包絡；r2：手動 suspend 記 `cause=manual`、不扣時間，resume 時未附簽註者阻擋定稿。實作期修訂，見 §4.15a WP4：`--control-group-stdin` 從 stdin 讀對照臂樣本 JSON 陣列，驗證後先寫回報列；resume 未帶此旗標 → 關閘並 `REFUSED`；suspend 先關閘再以 `start_suspension_if_none` 開 span；resume 以 store `resume_suspension` 單一交易覆核與重算；凍結有效時用量讀取／驗證失敗或對照臂回報逾 1200 秒 → 先關閘再回錯誤（`REFUSED` 類退出 3；Claude 換算基準缺漏等其他 store 錯誤退出 4）。單獨的 `isolation_incident` open span 不維持 `trial_envelope` 關閘；resume 遇到該 cause 直接 `REFUSED`（退出 3，stderr 為「isolation_incident 暫停只能透過 trial isolation resolve 結束」），不讀對照臂、不跑用量覆核、不結束 span（實作期修訂，見 §4.15a WP8） |
+| `thala exec trial egress-verdict`；host `thala-ctl m5 egress-verdict --session ID` | `egress_verdicts`（append-only） | host 讀 JSONL 經 stdin `{session, events}`；DB 同 snapshot 讀取、判定未變冪等；無效輸入不寫 Clean，非 Clean 退出 3（實作期修訂，見 §4.15a WP8） |
+| `thala exec trial isolation list`／`resolve --incident I --resolution retry\|withdraw --note N` | resolution 與 retry／withdraw 收尾同交易；list 唯讀 | 相同裁決冪等、相反裁決拒絕；不執行 root 清理、不直接釋放 UID。resolve 傳 `config.retention_secs`，僅開放 claim 的 withdraw 用於 `retain_until`；理由字面為 `隔離事故 {incident} 撤回：{note}`；retry 不插入新 attempt 列（實作期修訂，見 §4.15a WP8） |
 | `thala trial throttle status` | 無 | 各 provider `ThrottleCondition` |
 | `thala trial parallel-window certify` | 無 | 輸出 `ParallelWindowView` 清單 |
 | `thala trial reservation audit` | 無 | 輸出 `ReservationAuditView` 清單 |
@@ -3935,7 +4104,7 @@ pub fn retract_intervention(connection: &rusqlite::Connection, intervention: &st
 5. **2026-10-27，編排者（WP12 開工前）**。(5) WP12-11 待 WP4 合併後再派，見第 11 條。(1)～(4) 與第一波 WP12-1～9 不屬 WP4，見 §4.15a WP12。
 6. **2026-10-27，編排者（WP4 第四次審查）**。#4 授權 additive `EnvelopeUsageView.model: Option<String>`（serde default）與 0006 `envelope_observations.model TEXT`（可空）：觀測依包絡列的 (harness, profile, model) 分列寫入，凍結後的歷史最大比例（高水位）也依此三鍵查詢，本 tick 占比不得低於同列高水位，不借用同 harness／profile 的其他 model 列；比照 `egress_samples.local_addr` 先例。#5 J13 在 J14 之前：preflight 不需 active 凍結即可讀驗凍結草稿 `docs/m5-exit/freeze.json`（載體依第 10 條 #2）。#2 所有用量讀取／驗證失敗一律 fail-closed：有 active 凍結（或凍結狀態本身讀不到）時，先以來源 `trial_envelope` 設 `IntakeClosed` 與 `Drain` 閘門，再回原錯誤，不寫低估的觀測列；涵蓋 job 用量不可觀測或無法歸屬包絡列、對照臂樣本不可觀測／無法唯一歸屬／目錄或 stdin 讀不到、換算基準缺漏、帳號訊號讀取失敗、對照臂回報逾期（第 17 條）與狀態讀寫失敗。`REFUSED` 類錯誤退出 3，其他 store 錯誤退出 4。
 7. **2026-10-27，編排者（WP16 開工前 G7）：`thala submit` 的 M5 路徑**。G7 原把 `thala submit` 接到 `submit_claim_m5` 指派給 WP16（WP16-10 待 WP4 合併後派）；實際已由 WP4 依第 2 條 (1) 交付，WP16-10 是否仍有剩餘範圍由編排者另定。`Commands::Submit` 加 `--lane L` 與可重複的 `--spec-input B`，兩者與 `--smoke`、`--revise-spec`、`--revise-authorization` 互斥（clap 用法錯，退出 2）；spec input 須為合法 claim id 且不重複（否則用法錯，退出 2）；非 smoke 的新提交一律經 store `submit_claim_m5`，無凍結、無 lane、無 spec input 時行為同 M4；M5 規則拒絕（凍結 digest、lane、登記順序、spec input、凍結中 smoke）→ stderr 細節＋`REFUSED`（退出 3），不寫 claim。登記清單與裁決原文不同：不從 store facts 讀，而是在凍結有效、提交不帶 lane 且授權綁該凍結時讀 J14 凍結包 `/etc/thala/m5-exit/issues.json`，內容須等於凍結 `issue_registry_digest`，讀不到或不符時印警告並以空清單提交（store 只接受已有 `rc_defect_added` 事件的 issue；§14.6 WP4-02）。檔案授權見 §13.5 第 39 列。G1、G2、G4 不屬 WP4。
-8. **2026-10-27，編排者（WP8 第四次審查）：與 WP4 的交界**。#7 `thala exec trial egress-verdict` 是 WP8 的入口（2026-10-26 WP8 再審 #2），與 WP4 的 `trial` 分派衝突在合併時機械解決（處置見第 19 條）。#8 撤掉 launch 解析 IP 的 daemon 專屬檔，改 0006 append-only 表 `egress_verdicts`、`egress_resolutions`（取代第 2 條 (8) 的檔案）。其餘子項（#1～#6、#9～#15：root daemon 端探針與摘要、doctor 推導、§14.6／§9.3 補正等）不屬 WP4，由 WP8／WP19 處理。本基準未合併 WP8，`trial` 參數樹沒有 egress 子命令。
+8. **2026-10-27，編排者（WP8 第四次審查）：與 WP4 的交界**。#7 `thala exec trial egress-verdict` 是 WP8 的入口（2026-10-26 WP8 再審 #2），與 WP4 的 `trial` 分派衝突在合併時機械解決（處置見第 19 條）。#8 撤掉 launch 解析 IP 的 daemon 專屬檔，改 0006 append-only 表 `egress_verdicts`、`egress_resolutions`（取代第 2 條 (8) 的檔案）。其餘子項（#1～#6、#9～#15：root daemon 端探針與摘要、doctor 推導、§14.6／§9.3 補正等）不屬 WP4，由 WP8／WP19 處理。此為 WP4 合併時的紀錄；現已合併 WP8，`TrialCommand::EgressVerdict` 轉交 `egress::run`（實作期修訂，見 §4.15a WP8）。
 9. **2026-10-27，編排者（WP9 第七次審查）**。#5 中「凍結驗證拒絕 `max_consecutive_429`＝0」屬 WP4：`freeze install`（§5.1 第 3 點 (n)）與 J13 第 6 項以同一函式 `route_envelope_violation` 拒絕；daemon 端對齊 domain `throttle_condition` 的 `>=` 與 0＝永遠冷卻屬 WP9。#1～#4、#6、#7 不屬 WP4。
 10. **2026-10-27，編排者（WP4 第五次審查）**。
     - #2：host 把凍結草稿內容放進 `HostFacts.freeze_draft`（host 讀 `docs/m5-exit/freeze.json`，symlink 不讀；讀得到但無法解析、不是物件或含憑證形狀時改送非物件標記，daemon 判 Invalid）。沒有 active 凍結時第 4、5、6、13、15、16 項（及第 10 項）以草稿判定，草稿缺漏或無效即 Fail；容器內不讀工作目錄相對路徑或 state_dir 的檔案。第 1、3 項只對 active 凍結比對（§5.2）。
@@ -3955,9 +4124,9 @@ pub fn retract_intervention(connection: &rusqlite::Connection, intervention: &st
 16. **2026-10-28，編排者（WP4 r54）**。#6a 嚴格歸屬不撤回：凍結後任一筆試跑 job 用量對不到任何包絡列（harness、api profile，列有 model 時含 model）→ `REFUSED` 並關閘，不靜默丟棄。#6b 包絡必須涵蓋路由 roster：roster（builder 與 reviewer）的每個模型須恰對到一列包絡，`model` 為空的列是該 harness 的共用列，同時有共用列與模型列即不唯一；缺列或不唯一 → `freeze install` `REFUSED`、J13 第 6 項 Fail（roster 比 `per_harness` 寬屬無效設定）。四個 `m5_trial_gate` fixture 改對齊包絡列（env2 改派 Pi；env6／env7 補 Claude 列），只調整由列數直接推得的斷言。`NoCopilot` 路由下若出現 copilot 試跑 job 用量，原以 `continue` 丟棄，改為 `REFUSED`＋關閘；`NoCopilot` 的 copilot 包絡列本身略過，limit 0 合法。lib `s17f_6_cleanup_existing_m3_ship_ref_after_upgrade_and_reject` 單獨重跑 2/2 通過，屬負載偶發，不修。
 17. **2026-10-28，編排者（WP4 r57）：對照組回報時刻**。不改 DDL：對照組最近回報存於 `envelope_observations` 的保留列 `harness='control_group'`（profile／model 為 NULL、`account_exhausted`＝0；`trial_used_basis_points` 取各包絡列對照臂占比的最大值、condition 依同一門檻）。授權 store additive 唯讀 `facts::latest_control_group_report_unix`，只取 active 凍結 `installed_seq` 之後的保留列；凍結有效且回傳 None 或距今超過 1200 秒 → 關閘，daemon 自寫的觀測列不刷新此時刻。既有 `MAX(observed_unix)` 節流與依 harness 的高水位讀取排除保留列（store `load_envelope_observations` 尚未排除，§14.6 WP4-05）。`resume` 須在同次呼叫經 stdin 回報。
 18. **2026-10-28，編排者（WP4 r58）**。授權 thala-store additive `write::record_control_group_report`（獨立 IMMEDIATE 交易，沿用既有序號配置與 `witness_bump`）。stdin 樣本先驗證（可觀測、唯一歸屬）再寫保留列，無效輸入不刷新回報時刻；`resume` 的 measure callback 維持唯讀，stdin 回報在 resume 交易之前另行提交，resume 失敗時回報列仍保留。
-19. **2026-10-29，編排者（WP8×WP5 合併紀錄）**。(3) WP8 把 egress 掛在 `M5Command::Trial(StubArgs)` 的 rest（`egress::run`），WP4 已把 `Trial` 實作為 `trial::TrialArgs`；WP4／WP8 合併時須由 WP4 的 `trial` 分派把 egress 子命令轉交 `egress::run`，不得任一邊覆蓋。本基準尚未合併 WP8，待合併時處理。(1)(2) 不屬 WP4。
+19. **2026-10-29，編排者（WP8×WP5 合併紀錄）**。(3) WP8 把 egress 掛在 `M5Command::Trial(StubArgs)` 的 rest（`egress::run`），WP4 已把 `Trial` 實作為 `trial::TrialArgs`；WP4／WP8 合併時須由 WP4 的 `trial` 分派把 egress 子命令轉交 `egress::run`，不得任一邊覆蓋。現已合併 WP8，typed trial 分派同時保留 WP4 與 WP8 命令（實作期修訂，見 §4.15a WP8）。(1)(2) 不屬 WP4。
 
-20. **2026-10-29，編排者（WP8 隔離事故裁決）：隔離事故契約**。採隔離事故方案 ISO-1～7：以 additive `isolation_incidents`、`isolation_resolutions`、`isolation_cleanups` 記錄事故、處置與清理；未啟動 job 的 UID 不得提前釋放；owner retry（新 attempt）與 withdraw 原子處理；加入 `BlockedReason::IsolationIncident` 與 `ClaimFacts` 事故事實，`job.isolation_suspect` 由歷史事故推導；root daemon 完成清理後才釋放 UID；doctor 與並行視窗依事故資料判定；容器 CLI 提供 `thala exec trial isolation resolve|list`；launch 型別化拒絕並在隔離模式中全域停派（含 gate job；一般資源池已滿不算事故）。這是 WP8／WP1／WP2／WP3 的追補契約，當前 WP4 合併基準未含這些表、欄位或命令，必須 WP8 落地並與 WP4 合併後才能視為實施；T2 暫停計時需接上 `suspension_spans`。WP19 前補 §4、§9.1、§9.3、§13.5、§14.6、§16（不宣稱 WP4 已交付）。
+20. **2026-10-29，編排者（WP8 隔離事故裁決）：隔離事故契約**。採隔離事故方案 ISO-1～7：以 additive `isolation_incidents`、`isolation_incident_resolutions`、`isolation_incident_cleanups` 記錄事故、處置與清理（實作期修訂，見 §4.15a WP8）；未啟動 job 的 UID 不得提前釋放；owner retry（新 attempt）與 withdraw 原子處理；加入 `BlockedReason::IsolationIncident` 與 `ClaimFacts` 事故事實，`job.isolation_suspect` 由歷史事故推導；root daemon 完成清理後才釋放 UID；doctor 與並行視窗依事故資料判定；容器 CLI 提供 `thala exec trial isolation resolve|list`；launch 型別化拒絕並在隔離模式中全域停派（含 gate job；一般資源池已滿不算事故）。這是 WP8／WP1／WP2／WP3 的追補契約，WP4 合併當時未含這些表、欄位或命令；現已由 WP8 合併落地，並以 `cause=isolation_incident` 接上 `suspension_spans`（不扣 adjusted 時間）（實作期修訂，見 §4.15a WP8）。WP19 前補 §4、§9.1、§9.3、§13.5、§14.6、§16（不宣稱 WP4 已交付）。
 21. **2026-10-29，編排者（WP4 裁決）**。同一時間最多一筆未結束 suspension span；`harvest/throttle.rs::suspend_after_throttle` 呼叫 `start_suspension_if_none`，已有任何 cause 的未結束 span 即視為已暫停、不另開；原 span resume 後若仍冷卻，後續 tick 才可開新 span。授權的 throttle 呼叫點與測試依此更新，並補 external exhaustion／throttle／resume 端到端覆蓋，fixture `m5_env3_open_suspension_absorbs_provider_throttle_until_resume`。測試隔離修正只屬測試環境，不新增產品契約。
 22. **2026-10-29 23:15，編排者（WP17 依賴裁決）**。`submit --lane`／`--spec-input` CLI 接線歸 WP4；`ClaimStatusView.lane` 採 `Option<String>`（lane id 全面為 String，沒有 `LaneId` 型別）。ci-test image 的 test-support 凍結產生器與 `host()` 未執行卻回 PASS 的修正歸 WP17；此處僅記責任，不表示後兩項屬 WP4。
 23. **2026-10-30 01:35，編排者（WP4-L1）**。`ClaimStatusView.lane` 採 `Option<String>`。曾選用受管 repo `refs/heads/m5-evidence` 凍結 evidence 作登記清單並驗 `issue_registry_digest`，且要求 T0 前同步 repo；05:50 改裁使用唯讀 bind `/etc/thala/m5-exit/issues.json`，撤銷 repo 同步要求。`--smoke` 與 `--lane`／`--spec-input` 互斥，用法錯退出 2；submit 的 M5 `REFUSED` 和凍結期 `--smoke` 均退出 3。monitor wire 版本由 WP19 統一決定，不逐工作包升版。
@@ -3981,7 +4150,43 @@ pub fn record_control_group_report(connection: &mut rusqlite::Connection, used_b
 pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Result<Option<u64>>;
 ```
 
+#### WP8 實作期裁決（2026-10-22～11-03）
+
+本節第 1～15 條為第 1 部分；第 16～29 條為第 2 部分（2026-10-29～11-03），接在第 15 條之後，不改寫前條。WP8 行為依已合併 `c9c226c`（本工作樹基準 `24856d4`）核對。日期與編排者／owner 標記保留，其他工作包的責任與待交付事項只在此記錄。後續裁決接續本節，不重複本批條目；歷史方案被取代時明示失效，不刪既有 owner 裁決編號。核對入口為 `uid_lease.rs`、`isolation_run.rs`、`trial_sampler.rs`、`harvest.rs`、`cli_m5/{egress,isolation,trial,trial_envelope}.rs`、store `write/m5.rs`／`facts/m5.rs`、0006 與 host `egress-capture.sh`。
+
+1. **2026-10-22，編排者（WP1 契約與責任）**。F-RPT5、F-RPT11 歸 WP6；F-PAR5、F-PAR10 歸 WP3（ParallelWindowView 為 store 唯讀查詢）；F-CLK3／F-CLK4／F-CLK7 的 Timeout／Unmeasurable 推導半邊歸 WP6。SlotUsage 的 per-provider 欄位由 WP7 接線時 additive 補上；job.rs 容量委派由 WP7 擁有。`validate_submit_m5`／`child_spawn_evaluation`／`container_egress_verdict` 未承載的 smoke、lane、uid 判定，由 WP4／WP16／WP8 在 store／daemon 層補足。`pi_provider_flag`／`provider_env_allowed` 由 WP9 依 SP2 修改 agent.rs。接受 `outbound_payload_for` 的既定輸入形狀與 `normalize_provider_reply` 的暫行 schema，WP14／SP6 如需改變須回報。只列不符項的結果為空即一致；子授權 version 採現值＋1；WP16 取代 Producer::CreateChild 骨架；readiness 的 18 項缺任一即不就緒；F-JPV5 只含純函式半邊。當時 DoctorKind 增補實為 19 變體，工作包表的「13」是舊數字（後續 additive 仍依各包裁決）。本條為跨包分工紀錄，不擴張 WP8。
+2. **2026-10-22，編排者（WP4／WP5／WP8 拆分契約）**。submit 的 `--lane` 與登記清單接線歸 WP4；preflight 的 host→容器介面採 stdin JSON。包絡觀測與 witness 掃描原規劃由 WP8 的 `m5_trial_sampler_tick` 接線，判定分別由 WP4／WP5 提供；合併實作中包絡經 sampler 接線，witness 仍由 WP5 的 Core tick 每 60 秒掃描，不在 sampler 重複執行。decision_clock.op_id→decisions.kind、凍結後 job 用量 facts 與 `EgressSampleRecord.uid` 由 WP1／WP3 追補契約包交付。suspect／blocked 落地與 DoctorKind 衍生原列 WP17 前收斂，隔離部分以第 15 條為準。launch 解析 IP 集合原准存 daemon 專屬檔，已由第 6 條改為 store。`--control-group DIR`、follow-up `--repo`、`THALA_OPS_LOG` 採用；additive `lib.rs` 的 `mod probe_wire;` 保留授權，但本基準未採用（既有 §14.6 WP5-04），不得宣稱已交付。
+3. **2026-10-26，編排者（WP8 正式外連判定入口）**。§2.2 的 daemon 不可讀 host `audit/egress/*.jsonl` 與不新增掛載維持。host `thala-ctl m5 egress-verdict --session ID` 讀 JSONL，以 stdin 交容器 `thala exec trial egress-verdict`；CLI 讀 store launch 解析、egress_samples 與 judgment_proxy_events，呼叫 job／container verdict 並持久化判定，job `egress_suspect` 與 doctor UnexpectedEgress 從歷史事實推導。重跑未變的判定冪等；stdin 缺／空／壞或 DB 讀取失敗非 0、不得寫 Clean；合法空事件陣列照實記 NoHostEvidence。T2 由編排者定期及報表前執行，WP6 只讀持久結果，daemon tick 只取樣。
+4. **2026-10-26，編排者（WP5 host ops 邊界；非 WP8）**。ops.jsonl 維持 host owner 可讀、0600，不掛 `/audit`；host thala-ctl 讀檔後經 stdin 交 unclassified／匯入命令，缺／空／壞輸入拒絕。原授權對 claim=None 的營運動作以可重複 `--claim` 綁定各個 occurred_unix 當下 active claim（含 cohort／lane）、註明 owner 指定來源，不得以 BreakGlass 替代；本基準 WP5 實作只接單一 `--claim`，既有 §4.15a WP5／§14.6 WP5-01 已記此差異，本條不覆寫為已支援多 claim。ops hash 依實際內容重算。
+5. **2026-10-26，編排者（WP8 socket 歸因追補）**。0006 未發布，授權 additive `EgressSampleRecord.local_addr: Option<String>`（serde default、None 省略）與可空 `egress_samples.local_addr TEXT`，store 寫讀均保留、sampler 從 `/proc/net/*` local_address 填入；uid additive 先例維持。事件 container_addr 與樣本 local_addr 相符才可能唯一歸因，實作另核對協定、remote_addr、同 job 時窗與 ±2000 ms；缺欄、無 owner、歧義或無匹配樣本保守記給所有 active job（§4.8／§4.13／§9.3）。
+6. **2026-10-27，編排者（WP8 root 探針、摘要、doctor 與 store 權威）**。UidSeparated 下 Core 非 root，AgentExited 探針與 worktree 摘要移由 root daemon 在程序樹結束、記 processes_cleared 前執行；授權 rediscover 與 monitor 結束記錄點 additive 接線並追認既有 rediscover 改動。實際合併把共用處理集中在 `uid_lease::recover_one`，由 daemon UID tick 執行。BeforeHarvest 摘要同樣由 root helper 寫 store，Core harvest 只讀、不遍歷 job HOME。補非 root Core＋root daemon fixture：需 root 的測試明示 ignore、顯式執行缺條件即 fail，另有經 harvest_job 的端到端反例。BeforeAgent 同 attempt 已有 clean 列即沿用；當時提出的既有 recovery 寫 Failed(Sandbox) 路徑，以第 15 條事故方案取代。doctor、store 權威與 DNS 同屬本則裁決：授權 bin/thala-daemon.rs additive 從 store 事實每輪推導 IsolationLeak、WorktreeChangedBeforeHarvest、UnexpectedEgress、ProbeResultRejected，移除 Core／CLI 對共用 daemon-doctor.json 的讀改寫；拒收／缺證據不得只留記憶體告警。追認 10-26 local_addr 與 egress-verdict 入口，trial 分派衝突採 typed tree 保留兩邊命令。撤銷 state/egress-verdicts 與 state/m5/egress-resolved 檔案，授權 append-only `egress_verdicts`／`egress_resolutions` 加 witness 與 mutation_audit；實作實名與欄位以 §4.8／§4.13 為準，判定由 CLI 寫、解析由 root daemon 寫，兩表已有 witness／append-only 守衛，但尚無各自 mutation_audit 觸發器（§14.6 WP8-02）。capture 只支援 IPv4 的偏差列 §14.6，目標可見 IPv6 時該 session fail-closed NoHostEvidence。DNS 特例：無 SNI、qname 命中任一 launch resolution 的 hosts 且距 recorded_unix ≤5 秒，歸 daemon、不歸 job、不算 Violation；其餘寧誤報，TLS 不因同名而豁免。
+7. **2026-10-27，編排者（WP14 開工契約；非 WP8，列 WP19 對齊）**。需 root 的 shadow worker、judgment 代理與 JEV 金鑰物化全置 root daemon 主迴圈，授權 additive 執行緒／子程序啟停；Core lifecycle 與 m5_shadow_after_dispatch 維持空函式。取消 Core→worker 記憶體佇列：worker 由 store facts 推導 selection／cost control 的 selection trace、sizing 的提交與 job terminal、capability 的 review_quality，以 `(point, claim, job/attempt, revision)` 冪等寫輸入；Core shadow 交易為 0，inputs_dropped 恆 0、audit 標 derive，pending_by_deferral 從有輸入無收斂結果的 store 列分組，缺 facts 記 unavailable／missing_results。provider cap 字串 `unlimited` 在反序列化前映成 Some(u64::MAX)，預設 cap 0 不啟用。原生回覆先轉 JudgmentReply（qualification 用 provider 宣告值）再 normalize，後者只驗形狀，列已知偏差；Choice→id 字串、Score→最高機率等級整數、Noul→p≥0.5 布林，actual 同形狀、JSON 全等算一致，原始機率保留。授權 DaemonConfig.price_table_path: Option<PathBuf>（None 預設），與 active 凍結 digest 不符或無表則 ModelNotPriced、不連網；jev／jev-latest 價格 input 42000 micros/Mtok、output 0。judgment／proxy UID 23013／23014 用 pub(crate) 常數並核對 uids.env；新增 hardening.rs，unsafe 限檔內且逐處 SAFETY（setrlimit／prctl／金鑰 write_volatile 歸零）。outbound_secret_scan 可加 pub(crate) SecretScanContext，偏差列 WP19。WP18 RC 實測 `/proc/net/tcp` 對 23014 可讀、prod curl --version、CONNECT http_connect=200，失敗不得放寬。WP14 依賴 WP8，config／cred_grant／sync-creds／default config 子任務另依賴 WP9／WP11。owner T1 前簽核金鑰單檔 `$THALA_CREDENTIAL_SOURCE/jev/key`（替代 `.jev/key`），builder 只用 fake key；本基準不據此宣稱 WP14 已交付。
+8. **2026-10-27，編排者（WP6 開工契約；非 WP8，列 WP19 對齊）**。report `--price-table FILE` 在 cohort 選用、未給所有 job unpriced／成本不可判，不當 0；finalize 固定讀 `<out>/price-table.json` 並核 digest。host ops 經 stdin，授權 `--ops-stdin`，未給或壞輸入 OperatorAuditVerdict 非 Clean。StatSummaryView JSON 保留 p90，Markdown 不輸出 p90／median；授權 ControlSampleRecord.control_issue: Option<u64>（serde default），不解析 notes 首行，pair 仍為 Thala 臂 CohortItemKey。M5 regression_window_secs=0 時非 Open item regression_found=Some(false)，無資料源的已揭露回歸由 WP19 文字揭露。X7 配對數用 freeze.min_cohort_items，不加欄。授權 store 唯讀 build/promote/runtime/generation 時刻查詢並附測試，report 不自寫 SQL。bypass fetch 只由 host 用 owner 既有 git／gh 認證抓 refs/thala/audit/<seq>，容器 report 不連網／不讀 token。授權 owner_git_identities: Vec<String>（預設空），空清單時作者驗證失敗、finalize (o) 阻擋／cohort 列 pending_batch，由 owner T1 填寫；WP17 rc-subset 格式為 `<out>/rc-subset/<build>.json` 的 `{build, passed}`。`claude:claude-sonnet-5-5` 只當 reviewer，只要派工也須 F-ISO8／F-EGR9；RouteVersionKind 過期註解可修正。授權隱藏 `thala exec m5 parse-usage --harness H`（raw stdin→token JSON stdout），pair-run 共用解析，§4.14 偏差待 WP19。本條為責任紀錄。
+9. **2026-10-27，編排者（WP4 preflight／包絡交界；非 WP8 的原文不再改寫）**。拒絕 max_consecutive_429=0；HostFacts 傳凍結草稿內容，無 active 凍結時第 4／5／6／13／15／16 項用草稿、不讀 cwd 相對路徑。授權 store `start_suspension_if_none` 同一 IMMEDIATE 交易檢查無 open span、關閘並插 span，不改 0006。路由鍵用 JudgmentPoint 序列化名，第 17 項 DB 事實由 daemon 推導；endpoint strict check／UID／代理／上游／JudgmentProxyBypass 由 WP14 交付，WP4 先加 HostFacts 欄，缺值 Fail。daemon 不讀 host m5-evidence、不計對照臂；host watch 每 600 秒以 stdin 交 envelope（`--control-group-stdin`），resume 同樣必帶，active 凍結且最後回報逾 1200 秒即關閘。build_id 讀既有 revision label，不加 label。Core sampler 接線歸 WP8，合併實況見第 2 條；其餘已記 §4.15a WP4。
+10. **2026-10-28，編排者（WP8 並行憑證 fixture）**。WP11 合併後 Copilot 出貨表 credential_files 為 `copilot/token`；WP8 m5_isolation_parallel 不得另造 `.copilot/credentials.json` 的憑證表，fixture 以出貨表與 CREDS[2]=`copilot/token` 驗證 F-PAR9。
+11. **2026-10-29，編排者（WP8×WP5 合併）**。WorktreeChanged 的 `detection_key_for` 採三參數，epoch 傳 0（此鍵不含 epoch）；uid_leases witness mismatch 必須依來源修正產品漏 bump 或測試直改，不放寬 witness。WP4 typed TrialArgs 必須同時轉交 egress::run，不得覆蓋任何一邊命令；合併後 EgressVerdict／Isolation 與 WP4 命令均由同一 TrialCommand 分派。
+12. **2026-10-29，編排者（WP8 harvest／gate／持久化）**。每次 harvest 帶新 request_seq，root daemon 逐請求重算 BeforeHarvest；失敗持久化並拒收，不能沿用前次成功摘要。local gate launch 寫空白名單解析，時窗有外連 Violation、無則 Clean。拒收／失敗寫 store，Missing 依程序樹結束或終態推導，Core／CLI 不讀改寫共用 doctor JSON；0006 additive 授權沿用。當時重申 recovery Failed(Sandbox) 的方案已由第 15 條定案取代，不作現行未啟動事故契約。
+13. **2026-10-29，編排者（未啟動事故歷史方案一，已撤銷）**。曾授權 store `fail_unlaunched_job`（Ready→terminal＋Failed(Sandbox)、Release 預留、清 pending／UID lease，runtime 保持 NULL），不偽造 envelope、isolation_suspect 不加欄；本方案由第 15 條明確作廢，現行程式無此 API，不寫入有效契約。
+14. **2026-10-29，編排者（未啟動事故歷史方案二，已撤銷）**。曾授權 domain `accept_job_result` 對 envelope=None＋空 runtime id＋Failed(Sandbox) 排除 RuntimeInstance mismatch，JobResultBinding 不改、另補四測試；本方案由第 15 條作廢，現行 M1／M2 runtime 綁定不放寬，不把當時要求的四測試列為現行驗收。
+15. **2026-10-29，編排者（ISO-1～7 定案）**。撤銷第 13／14 條，改以事故、裁決、清理分表：實名為 isolation_incidents／isolation_incident_resolutions／isolation_incident_cleanups（非早期簡稱 isolation_resolutions／isolation_cleanups），0006 additive；事故未有 cleanup 證據不准釋放未啟動 UID，owner retry／withdraw 同交易，BlockedReason::IsolationIncident＋ClaimFacts 事實阻擋 claim，isolation_suspect 從歷史推導；root daemon 清理成功才釋放、doctor／並行視窗讀事故；CLI isolation resolve／list，隔離模式 launch 型別化拒絕與全域停派含 gate，一般池滿不是事故。與 WP4 合併後 T2 暫停接 suspension_spans、cause isolation_incident，不扣 adjusted 時間。有效行為見 §4.3a／§4.8／§4.13／§9.1／§9.3／§9.6／§13.5／§14.6。本批裁決到此；後續子任務在本節接續。
+16. **2026-10-29，編排者（WP8 ISO-2 裁量追認）**。resolve、cleanup、withdraw 的五項裁量，追認 (1)(3)(4)(5)，(2) 不採。(1) `resolve_isolation_incident` 增加 `retention_secs`：store 沒有 daemon 設定，語意同 `cancel_claim`；CLI `isolation resolve` 傳 `DaemonConfig.retention_secs`。函式先算出候選 `retain_until`，只有開放 claim 的 withdraw 真正使用。已結案 claim 的 withdraw 只寫裁決、不結案；已結案 claim 的 retry 在寫入前拒絕。開放 claim 的 retry：仍為 Ready 則同交易 supersede，已啟動則只寫裁決。(3) `record_isolation_cleanup` 釋放 UID 僅當該 attempt 的 `jobs.state` 為 ready、`launch_pending_seq` 為空，且已不是 current 或 claim 已結案；已啟動 attempt 不由此釋放，走程序回收。(4) withdraw 以私有 `withdraw_isolation_claim_tx` 複製 cancel 語意（`DecisionKind::Reject`、origin `main_agent_cli`、decision id 以 `cancel-` 起頭，再 `close_claim_tx`），不從 `cancel_claim` 抽出共用 helper；不規定行數。(5) 理由字面為 `隔離事故 {incident} 撤回：{note}`。(2) 曾提議已啟動 attempt（agent_exited／before_harvest）的 retry 只寫裁決並沿收取路徑收尾、到此不再產生新 attempt；2026-10-30 不採。現行仍是 resolve 不插入新 attempt 列，同 stage 新 attempt 由 Core 依 `isolation_retried_attempts` 推導（第 19、23 條，§9.1 第 6 點）。
+17. **2026-10-29，編排者（WP17 停工與分段；非 WP8，只記錄）**。WP17 剩餘工作分兩段：A 為 WP17-15～20、22、23（不依賴 WP8）先派；B 為 WP17-13、14、21、24、實機清單、接線與整包收尾，待 WP8 合併後再派。准許 B 段派工時改 WP8 測試 `m5_aud11_uid_probe_requires_root_before_opening_store_and_gc_stays_stub` 的 gc 半邊為非 root 即退出 3，uid-probe 半邊不動。本基準該測試仍是非 root uid-probe → `CliError::Rejected`、root 無 store → `CliError::Store`、`GcReadback` → `CliError::Input`（NOT_IMPLEMENTED）；不得宣稱 WP17 已改。本條不改 WP17 條文。
+18. **2026-10-29，編排者（WP17 另停與 WP4 缺口；非 WP8，只記錄）**。WP17 A 段整段等 WP4 合併。`submit --lane`／`--spec-input` 的 CLI 接線是 WP4 交付缺口（2026-10-22 歸 WP4），另立 WP4-L1，不歸 WP8。狀態檢視的 lane 採可空欄：裁決用語為 `Option<LaneId>`，已合併程式是 `ClaimStatusView.lane: Option<String>`（serde default，None 省略；repo 無 `LaneId` 型別），以程式為準。§13.5 第 42 列已記 WP4-L1，本條不改 WP4 條文。ci-test image 內的 test-support 凍結產生器歸 WP17-15。`host()` 未執行即 PASS 的缺口另立即處理（WP17-11b）。以上均不在本文件包實作。
+19. **2026-10-30，編排者（WP8 全審必修）**。高：`AgentExited` 非 Clean 必須寫隔離事故。探針失敗不寫 probe 列，改記 phase `agent_exited`、kind `probe_rejected`（schema 外）或 `probe_error`（其餘失敗）；探針列已寫且判定為 Leak／Residue／Missing／Diverged 時依判定記 `agent_exited` 事故。寫入在標 `processes_cleared` 之前（`uid_lease::recover_one`）；事故寫入失敗回錯，呼叫者不標清除，下一個 tick 重試。中：(2) root fixture 建庫必敗已修，F-PAR9、F-ISO2、F-ISO3 與 F-PAR2 的環境及替代證據依當時修正保留，本文件包不改測試。(3) 審查用語「live 只輸出 NEW」不採用。capture 以 `conntrack -E -e NEW,DESTROY` 收集兩種事件；解碼時，擷取期間已見同 `(proto, container_addr, remote_addr)` NEW 的 DESTROY 丟棄，未見 NEW 的 DESTROY 保留為首次可見證據。契約維持 §9.3 第 9 點。(4) 不採第 16 條裁量 (2)；resolve 本身仍不插入 attempt 列，新 attempt 的產生方式見第 23 條。(5) 未啟動清理失敗不得由清理路徑覆寫 doctor：該路徑回傳 `DoctorKind::UidLeaseHeld`、不寫 `daemon-doctor.json`（`m5_iso4_unlaunched_cleanup_returns_holds_without_writing_doctor`）。這些條目經 `uid_lease::tick` 回主迴圈，與 `isolation_run::store_derived_doctor_entries` 的 IsolationLeak／WorktreeChangedBeforeHarvest／UnexpectedEgress／ProbeResultRejected 一併整檔寫入。已啟動回收的 `record_lease_held` 仍會附加共用 JSON，且不在 tick 回傳值內；隨後整檔覆寫若未含同一條目即不再保留。不得宣稱所有 UID hold 都由 store 推導，也不得宣稱共用 JSON 永不寫入。低優先 15 項入既有 low backlog，本節不列舉、不另開契約。
+20. **2026-10-30，編排者（WP8 無 checkout baseline 的 worktree 探針）**。一般 builder 的 worktree job 常無 `checkout_baseline_digest`；若因此一律 `probe_error` 拒 launch，與隔離契約不符。採由 `isolation_run` 推導預期名稱，不改 worktree 結帳，也不放寬隔離判定。有 worktree 時預期名稱固定含 `.git`：有 baseline 摘要則讀該 job runtime 的 `baseline.json`，摘要必須相符，再取各路徑第一段；沒有 baseline 則必須有 `launch_commit`，以唯讀 `git ls-tree -r --name-only -z`（`--no-replace-objects`，不讀 agent 可改的 index）取追蹤路徑第一段。缺 `launch_commit`、git 打不開或 ls-tree 失敗 → 拒絕探針、不寫 probe 列。樹外未追蹤名稱仍算殘留。守護為 `m5_iso_baseline_free_worktree_uses_launch_commit_tree`、`m5_iso_baseline_free_worktree_residue_is_outside_launch_commit_tree`、`m5_iso_baseline_free_worktree_git_read_failure_is_probe_error`。當時報告分支上的 fixture 修正以 salvage 取回；本文件包不改測試（§9.1 第 2 點）。
+21. **2026-10-30，編排者（WP8 與 WP4 合併後的整合）**。合併當下 trial 分派暫沿 WP4 參數樹並保留 WP8 的 M5 root 分派，`trial_sampler.rs`／`trial.rs` 取聯集（`observe_envelope_tick` 放在測試模組之前）。測試機械補 `EgressSampleRecord.local_addr = None` 與 `claude_kilo_tokens_per_basis_point = Default`，不斷言。其後排定的整合現已交付：egress-verdict 與 isolation 進入同一 trial 樹、隔離停派接到 `suspension_spans`、`sampler_tick` 呼叫 `observe_envelope_tick`（§4.14、§9.6 第 4 點 (e)、第 11 條）。本條不重述第 11 條的分派契約。
+22. **2026-11-02，編排者（WP8 隔離暫停 cause）**。停派需要 `isolation_incident` 契約：`SuspensionCauseKind::IsolationIncident` 與 0006 cause CHECK 的該值均為 additive；WP8 以 WP1／WP2 追補身分實作（ISO-1 改 0006 已有先例）。計時不變：§9.6 第 5 點只扣 `envelope_trial_usage`，isolation_incident span 只記錄區間。開關維持至多一筆未結束 span。交付切成契約（變體與 CHECK）、CLI 與 sampler、停派 span 三段，本基準均已落地。本回寫對齊 §4.8、§4.13、§9.1 第 6 點、§9.6 與既有 §14.6，不另宣告公開型別、不新增 migration。
+23. **2026-11-02，編排者（WP8 retry 事實與檢查順序）**。契約變體先落地而 0006 CHECK 尚未寫入時，閘門失敗主因是 egress CLI 尚未接線；順序改為 CLI 與 sampler 先於 CHECK 續作。現行 0006 已含 `isolation_incident`（第 22、24 條）。「retry 不產生新 attempt」的契約是保留完整結果，並以 `ClaimFacts.isolation_retried_attempts`（`BTreeSet<JobRef>`，serde default，空集合省略）傳遞已 retry 的 attempt。store 以本 claim 連接 `isolation_incidents` 與 `resolution = 'retry'` 的列，DISTINCT 後載入；withdraw 與未裁決不列。既有 `latest_stage_failure` 選出的失敗若為 `FailureClass::Sandbox` 且該 attempt 在此集合內，`stage_failure_recovery` 改走 `Recovery::Retry`，否則沿用該類別既有 recovery。resolve 交易只 supersede 仍為 Ready 的 attempt；已啟動者只寫裁決並走既有收取，不在 resolve 插入新 attempt 列。事實與 loader、next_step、端到端三塊均已落地（§4.3a、§9.1 第 6 點）。
+24. **2026-11-02，編排者（WP8 整合後的測試預期與 0006 原地修改）**。`m5_ctl_egress_capture_forwards_without_credentials` 在整合前期望 stub 退出 2；整合後實作退出 0 且 stdout 含 `session=`。准許把該 WP4 測試預期改成與實作一致，本文件包不改測試。既有 schema 6 的開發庫：依 m2-adv-25 的未出貨 migration 可原地改先例，0006 尚未出貨，cause CHECK 可原地加入 `isolation_incident`，不新增 migration，既有開發 DB 重建。0006 隨 M5 出貨後即凍結。不得把 mutation_audit 說成已涵蓋 `egress_resolutions`／`egress_verdicts`（§14.6 WP8-02）。
+25. **2026-11-03，編排者（WP8 機械補欄通則）**。新增 pub 欄位時，testkit、測試與 fixture 的全部建構點只機械補該欄位或 `..` 預設，一律准許，不得藉此改既有斷言。本通則補進 §13.5 的 m5-owner-18，不擴張該表的檔案清單，也不授權規格外的新 pub 型別。
+26. **2026-11-03，編排者（WP6 停工與定稿寫入更正；非 WP8，只記錄）**。WP6 在 WP8 未合併時停工為正確。計畫把定稿鎖寫成寫入 store 是計畫錯誤；依 §4.14／§7.2，`thala report --finalize` 只寫證據目錄，store 維持唯讀。等待期間的審查與其餘 WP6 子項不在本文件包改寫 WP6 條文。
+27. **2026-11-03，編排者（審查鏈配額；非 WP8，只記錄）**。兩次付費審查無結論：上游每分鐘配額耗盡（429 Resource exhausted）與擷取失敗，不是抵免額用盡。遇此配額時審查鏈寫 30 分鐘冷卻並自動跳過；本 repo 未核對該冷卻檔，不宣稱路徑。WP17 A 段全審可合併，low 6 入 backlog；B 段待 WP8 合併後再派。不在本條擴張產品契約。
+28. **2026-11-03，編排者（WP8 isolation_incident 不關包絡閘、resume 不得結束該 span）**。單獨的 isolation_incident open span 不得使 `trial_envelope` 關閘永不解除，也不得讓 resume 結束它。包絡觀測在決定是否維持 IntakeClosed／Drain 時排除 `SuspensionCauseKind::IsolationIncident`；尚有其他 cause 的 open span 時閘門照舊。CLI `trial envelope resume` 見該 cause 即 stderr `REFUSED：isolation_incident 暫停只能透過 trial isolation resolve 結束`（退出 3），不讀對照臂、不呼叫 store resume。store `resume_suspension` 在跑用量覆核前拒絕，訊息含「隔離事故必須經 isolation resolve 裁決」，不改 span、閘門、觀測或 facts。該 span 只由 `uid_lease` 同步：無 active 凍結則不開；有未裁決事故且沒有其他 open span 才開（理由「存在尚未裁決的隔離事故」）；已有其他 cause 則吸收、不開第二筆；未裁決清空後只結束 isolation cause 的 open span（理由「所有隔離事故均已裁決」）。`start_suspension_if_none` 仍拒絕任何既有 open span。adjusted 時間仍只扣 `envelope_trial_usage`（§9.6 第 4 點 (f)、第 5 點）。
+29. **2026-11-03，編排者（WP8 AgentExited retry 的 fixture 同形收取）**。`m5_iso12_frozen_agent_exited_retry_recovers_after_sampler` 在非 root 下穩定失敗，BeforeAgent 變體通過。根因是 fixture 沒有模擬 Core 的 harvest 交易，舊 UID 一直被持有；產品無此缺陷。fixture 改以與 production 同形的 `harvest_job_result`（`JobOutcome::Failed(Sandbox)`、`ResultAcceptance::Applied`）收取，其後的 UID tick 才釋放。spawn、乾淨探針、harvest 與清理前 UID 仍持有、resume 被拒等斷言保留，不得放寬。store／CLI 的 resume 拒絕與 span 開關另由 §12 所列 `m5_iso12_*` 守護。本文件包不改測試。
+
 ### 4.16 定稿清單
+
+WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 116 個是原定稿的機械抽取清單，不代表本次合併後公開型別總數。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
 
 **新 pub 型別（116 個：thala-domain 114、thala-daemon 2；r5 +11、r6 +1 皆在 thala-domain；WP1 交付，`JudgmentProviderPort` 由 WP14 交付；`EXACT_WHITELIST` 由規格抽取重生）**：
 - `measurement.rs`（35）：`MeasurementFreezeRecord`、`WallClockPolicyKind`、`StatDefinitionKind`、`RouteVersionKind`、`SuspensionClockKind`、`CohortItemKey`、`LaneKind`、`MeasurementLaneRecord`、`CohortMembershipView`、`CohortIssueEventKind`、`CohortIssueEventRecord`、`ApprovalWaitRecord`、`ClaimClockView`、`CohortOutcomeKind`、`CohortItemView`、`StatSummaryView`、`PriceRecord`、`PriceTableRecord`、`NormalizedCostRecord`、`ArmKind`、`ControlSampleRecord`、`MergeBypassVerdict`、`CleanupGateView`、`ExitGateVerdict`、`CohortReportView`、`ParallelWindowView`、`ReservationAuditView`、`QueueTelemetryView`；r2：`OwnerSignoffRecord`、`SignoffSubjectKind`、`IssueSkipReason`、`RegisteredIssueRecord`、`BuildCohortView`；r4：`UnattributedBreakGlassView`；`projection.rs`：`SubmitPlacementRecord`；`resource.rs`：`ConcurrencyLimitRecord`（r4：measurement.rs 計 36）
@@ -4234,8 +4439,8 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 2. **維護**：store API 每個 INSERT 路徑在**同一交易**呼叫 `witness_bump(tx, table, n)`（r3：同一交易同一張表合併為一次；`INSERT OR IGNORE` 只在實際插入時計數）；0006 建立基線列（`count(*)`；r3 另記 `rowid_gap`）。直接 SQL INSERT／DELETE 不會更新計數。r3（finding 1）：直連 `INSERT OR REPLACE` 在 `recursive_triggers=OFF`（sqlite3 預設）時不觸發 `*_no_delete`，筆數不變但新列取得 `max(rowid)+1`——`max(rowid)−count(*)` 大於基線 → `RowidGapGrew`（F-WIT8）；只對有無條件 BEFORE DELETE 守衛且非 INTEGER PRIMARY KEY 的表檢查（56 張；其餘見 §16 第 1 點）。
 3. **檢查**（r2，finding 23）：daemon 每 60 秒，以及 `report`、`doctor --exit-gate` 時，在**同一個 read transaction**（`BEGIN DEFERRED` 後讀 `state_witness`、各表 `count(*)` 與 `max(rowid)`（r3）、`mutation_audit` 彙總與 `mutation_audit_retractions`（r3），WAL 快照一致）比對；同時讀 `sqlite_master` 觸發器集合與 `TRIGGERS` 比對（`TriggerSetDrift`）。daemon 的正式路徑由 WP5 在 `core_loop.rs::run_loop` 每 tick 呼叫 `witness_scan_tick`，首次即掃、之後每 60 秒最多一次；失敗同樣占該次節流，只寫 stderr、下次到期再掃，不中止 Core。report／exit-gate 的重掃由各自負責包接線（實作期修訂，見 §4.15a WP5）。
 4. **處置**：不符依種類推導 doctor `StateWitnessMismatch`／`MutationUnattested`／`TriggerSetDrift`，receipt 比對推導 `OpsReceiptMismatch`，未登記 follow-up 的未沖銷 BreakGlass 推導 `BreakGlassRecorded`；witness 掃描自動寫 `InterventionRecord(source=DetectedByWitness, kind=BreakGlass, actions={DirectDb})`（r3，finding 2：`detection_key` 唯一索引去重）。鍵格式為 `witness:<表>:e<epoch>:d<actual-expected>`、`rowid:<表>:e<epoch>:<gap>`、`mutation:<表>:<row_id>:<u>`；epoch 為該表已沖銷或已 confirm 的 witness／rowid 自動列數，u 為最後未成對 observed 的 audit_id（§4.13 第 4 節）。自動列造成的合法計數增長不得改變同一偵測鍵；新直連事件或基線重設後的新不符另寫一列。主 agent 以 `intervene confirm-witness --intervention I --note …` 確認時，只接受未沖銷且鍵仍符合當下不符的 `witness:`／`rowid:` 自動列，只重設該表，並另記一列 `BreakGlass(DirectDb)`；舊格式或過時鍵、其他鍵類均拒絕。確認是誤報時（例如 store 漏掉 `witness_bump`），由 owner 簽註（`WitnessRetraction`）以 `intervene retract` 沖銷，不用 confirm-witness：同交易先驗當下鍵、只重設該表基線，再寫沖銷旁表，不另寫介入列或新增 DirectDb 動作。原列保留、報表另列「已沖銷」，沖銷者不計入 X3 的 `direct_rescue_violations`（F-WIT7），也不需要 follow-up；漏掉的路徑另開 bug issue（r4，與 §6.5 第 3 點一致）。未沖銷的自動列為 claim=None 的 break-glass，列 `unattributed_break_glass`、需要 follow-up。confirm 目標為 interventions 時，重設已含本交易介入 INSERT 的實際筆數，須丟棄暫存 witness 差額，避免 commit 再加一次；其他表仍保留正常 bump（實作期修訂，見 §4.15a WP5）。
-5. **可變表變更稽核**（r2 finding 7；r3 finding 1、2）：0006 對 28 張可變表各建 `<t>_mutation_audit_{insert,update,delete}`（AFTER，記 `observed`）；store API 連線經 `install_mutation_attest` 對同 28 張表建 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`（記 `attested`；開檔點與 seed 前安裝見 §4.13）。`mutation_audit_verdict`：每個 (table, row_id) 的 observed 數−attested 數，再扣除該列 `through_audit_id` 最大一筆沖銷的 `observed_count − attested_count`，殘差 ≠ 0 → `UnattestedMutation` → doctor `MutationUnattested`、自動寫 `BreakGlass(DirectDb)` 介入列（`detection_key`＝`mutation:<表>:<row_id>:<最後未成對 observed audit_id>`；實作期修訂，見 §4.15a WP5）、阻擋定稿（F-MUT1、F-MUT4、F-MUT5）。直連 `INSERT OR REPLACE` 至少留下一筆未成對的 INSERT observed（`recursive_triggers=ON` 時另有 DELETE observed），DELETE＋INSERT 留下兩筆；rowid 可能被重用，所以只看差額總和。**誤報沖銷**（finding 2）：owner 以 `intervene retract --intervention I --signoff S --reason R` 沖銷該 mutation 偵測列時，store 在同一交易寫 `intervention_retractions` 與 `mutation_audit_retractions`（先驗偵測鍵內 u 仍是該列最新未成對 observed，過時即 `REFUSED`；through 與計數只取 audit_id ≤ u 的範圍，觸發器核對計數、through 遞增及已沖銷介入綁定；實作期修訂，見 §4.15a WP5）；原列保留，報表另列「已沖銷」；沖銷後同列若再出現未成對事件，殘差重新 ≠ 0（F-MUT6）。合法運維直連、漏建 TEMP 觸發器、migration／還原視窗造成的誤報都走這條路，不需重置歷史。不涵蓋的 7 張表：`sequence`（序號配置）、`derived_views`／`forge_etags`／`refresh_freshness`／`scan_freshness`（可重算快取）、`notifications`（投遞簿記）、`schema_compat`（只由 migration 寫）；理由：直接改它們不構成 claim 狀態救援，且 `sequence` 每次配置都 UPDATE，納入只增噪音。
-6. **worktree 摘要**（r2，finding 7；X3 的 workspace 面）：daemon 在 `BeforeAgent`、`AgentExited`、`BeforeHarvest` 三個檢查點以 root 視角對該 job 的 worktree 記 HEAD 與 `tree_digest`（以暫存 index 對整個工作樹 `git add -A`＋`write-tree`，不動 job 的 index），寫 `worktree_digests`。`AgentExited` 與 `BeforeHarvest` 不同（或缺任一）→ `WorktreeChanged`、doctor `WorktreeChangedBeforeHarvest`、自動寫 `BreakGlass(DirectWorkspace)`、job 標 suspect（F-WSD1）。agent 執行期間（BeforeAgent→AgentExited）的改變是 agent 的正常工作，不判定。
+5. **可變表變更稽核**（r2 finding 7；r3 finding 1、2）：0006 原對 28 張表各建 `<t>_mutation_audit_{insert,update,delete}`（AFTER，記 `observed`）；WP8 additive 加入事故三表後共 31 張（實作期修訂，見 §4.15a WP8）。store API 連線經 `install_mutation_attest` 對同 31 張表建 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`（記 `attested`；開檔點與 seed 前安裝見 §4.13）。`mutation_audit_verdict`：每個 (table, row_id) 的 observed 數−attested 數，再扣除該列 `through_audit_id` 最大一筆沖銷的 `observed_count − attested_count`，殘差 ≠ 0 → `UnattestedMutation` → doctor `MutationUnattested`、自動寫 `BreakGlass(DirectDb)` 介入列（`detection_key`＝`mutation:<表>:<row_id>:<最後未成對 observed audit_id>`；實作期修訂，見 §4.15a WP5）、阻擋定稿（F-MUT1、F-MUT4、F-MUT5）。直連 `INSERT OR REPLACE` 至少留下一筆未成對的 INSERT observed（`recursive_triggers=ON` 時另有 DELETE observed），DELETE＋INSERT 留下兩筆；rowid 可能被重用，所以只看差額總和。**誤報沖銷**（finding 2）：owner 以 `intervene retract --intervention I --signoff S --reason R` 沖銷該 mutation 偵測列時，store 在同一交易寫 `intervention_retractions` 與 `mutation_audit_retractions`（先驗偵測鍵內 u 仍是該列最新未成對 observed，過時即 `REFUSED`；through 與計數只取 audit_id ≤ u 的範圍，觸發器核對計數、through 遞增及已沖銷介入綁定；實作期修訂，見 §4.15a WP5）；原列保留，報表另列「已沖銷」；沖銷後同列若再出現未成對事件，殘差重新 ≠ 0（F-MUT6）。合法運維直連、漏建 TEMP 觸發器、migration／還原視窗造成的誤報都走這條路，不需重置歷史。不涵蓋的 7 張表：`sequence`（序號配置）、`derived_views`／`forge_etags`／`refresh_freshness`／`scan_freshness`（可重算快取）、`notifications`（投遞簿記）、`schema_compat`（只由 migration 寫）；理由：直接改它們不構成 claim 狀態救援，且 `sequence` 每次配置都 UPDATE，納入只增噪音。
+6. **worktree 摘要**（r2，finding 7；X3 的 workspace 面）：daemon 在 `BeforeAgent`、`AgentExited`、`BeforeHarvest` 三個檢查點以 root 視角對該 job 的 worktree 記 HEAD 與 `tree_digest`（以暫存 index 對整個工作樹 `git add -A`＋`write-tree`，不動 job 的 index），寫 `worktree_digests`。`AgentExited` 與 `BeforeHarvest` 不同（或缺任一）→ `WorktreeChanged`、doctor `WorktreeChangedBeforeHarvest`、自動寫 `BreakGlass(DirectWorkspace)`、job 標 suspect（F-WSD1）。agent 執行期間（BeforeAgent→AgentExited）的改變是 agent 的正常工作，不判定。（實作期修訂，見 §4.15a WP8）：容器內 Core 只讀 store；AgentExited 與 BeforeHarvest 由 root daemon 計算。BeforeHarvest 採 `harvest_digest_events` 的 requested／done／failed／consumed 事件，每次消費後需新請求；failed 或缺基線拒收，不以舊摘要通過。WorktreeChanged 的 detection key 呼叫 epoch=0。
 7. **偵測不是預防**：witness 只計 append-only 表筆數與 rowid 跳號；變更稽核靠 store 連線的 TEMP 觸發器作「來源證明」，同帳號操作者若在直連上自建同名 TEMP 觸發器或手寫 `attested` 列即可偽造；先 DROP 觸發器、改完再重建，只有在 DROP 期間被檢查才會被 `TriggerSetDrift` 抓到（§16）。**成本與保留**（r3，finding 5）：每次可變表寫入多兩筆 `mutation_audit`；`witness_bump` 每交易每表一次，對應 `state_witness` 一次 UPDATE＝兩筆稽核列。粗估（WP3 以 T0 實測校正）：每個 job 生命週期約數十次可變表寫入＋每個含 append-only 寫入的交易各一次 bump；取樣器每 2 秒一個交易（多個樣本合併 bump）＝每 job 每小時約 3600 筆；以 3 路並行、數百個 job 計，試跑期間在 10⁶ 列量級（數十 MiB），SQLite 可承受。**凍結 active 期間不壓縮**，保住 cohort 期間全部原始證據；試跑結束（凍結 supersede）後才能以 `doctor compact-audit` 把全部成對且遠離最新列的範圍彙總成 `mutation_audit_rollups`（含 rows digest）並刪除明細；未成對（含已沖銷）的差額證據永不可刪（§4.13 同步清單 8、F-MUT9）。M6 若要在凍結期間壓縮，另定規則（§15）。`count(*)` 與 `max(rowid)` 於 cohort 規模可忽略。
 
 ---
@@ -4339,14 +4544,15 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 2. **每 job 層（真 job 證據）**：`thala-isolation-probe` 在每個 job launch 時**以該 job 的租約 UID、在 agent 程序啟動之前**執行：
    - peer 路徑清單由 daemon 於 launch 前以 root 視角寫入（其他 worktree、其他 job HOME、`/state`、其他 attempt 的 input／object 目錄）；
    - 對每個路徑 `opendir`／`open(O_RDONLY)`／`stat`，記 errno；`ENOENT` 只在該路徑存在於 root 視角清單時才算「被擋」（避免以「看不到」冒充「不可讀」）；
-   - **UID 重用殘留**：檢查自己 HOME、worktree、input 中不屬於本 attempt 的檔案（同 UID 前一個 attempt 遺留），`residue_found` 必須 0；
+   - **UID 重用殘留**：檢查自己 HOME、worktree、input 中不屬於本 attempt 的檔案（同 UID 前一個 attempt 遺留），`residue_found` 必須 0。有 worktree 時預期名稱固定含 `.git`：有 `checkout_baseline_digest` 則讀該 job runtime 的 `baseline.json`（摘要必須相符），取各路徑第一段；沒有 baseline 則必須有 `launch_commit`，以唯讀 `git ls-tree -r --name-only -z`（`--no-replace-objects`，不讀可改寫的 index）取追蹤路徑第一段。缺 commit、git 無法開啟或 ls-tree 失敗 → 拒絕探針且不寫 probe 列；樹外名稱仍算殘留。不改 worktree 結帳（實作期修訂，見 §4.15a WP8）；
    - r2（finding 14）：**daemon 以 fork＋setuid 直接啟動探針，結果經 stdout pipe 回 daemon**（固定 schema、長度上限 64 KiB、逾時 2 秒），daemon 寫 `isolation_probes(checkpoint=before_agent)`；不寫任何 job 可寫檔案，agent 無從改寫；schema 外內容拒收並記 doctor `ProbeResultRejected`（F-ISO4、F-ISO9）。
    - r2：**agent 程序樹結束後、harvest 交易開始前**，daemon 以同一租約 UID 再跑一次（`checkpoint=agent_exited`），並比對兩次的 `attempts`／`denied`／`leaked`；不一致 → `IsolationVerdict::Diverged`（agent 期間 peer 權限或自身權限被改，F-ISO10）。
 3. **codex danger-full-access 的等價論證**：danger-full-access 的意義＝agent 擁有該 UID 能做的一切，因此隔離強度取決於 UID 租約與檔案權限、與 agent 是誰無關。fake 版（`thala-fake-harness` 新模式 `probe_peers`）以與真 codex 相同的 argv 形態（含 `--sandbox danger-full-access`）、相同租約路徑，主動嘗試讀寫 peer、`ptrace`、讀 `/proc/<peer>/environ`、跨 UID signal，4 路同時並含 UID 釋放後重用序列（F-ISO2、F-ISO3）。
 4. **四個隔離面各一反例**：worktree、job HOME、input snapshot、`/proc` 他 UID 的 `environ`／`fd`（M4 SP1 已知不可讀）（F-ISO1）。
 5. **實機**（r3，m5-owner-5）：T2 每個真 job 都有兩個 checkpoint 的探針列且 0 違規（F-ISO6；結果彙整 `docs/m5-exit/uid-recheck.json`）。**F-ISO8（M5 出關條件）**：凍結路由實際使用的每個 harness＋model（`Full`＝pi＋gemini-4-argon、Claude Haiku、Copilot mai-code-1.1-flash；依 Q-D13 豁免的 `NoCopilot`＝前兩者）至少一次在同一並行時段內同時 active（真並行），各自兩個 checkpoint 探針 0 違規、與 fake 結果一致；`uid-recheck.json` 逐組合列出 job、時段與探針結果，缺任一組合 → 定稿 blocker (q)（F-RPT15）。可由 T2 的 cohort／coverage job 取證，不另耗額度、不改試跑路由。codex 參與的並行重驗（r2 F-ISO8 的 codex 部分）依 m5-owner-5 移 M6（§15）；第 3 點的 fake 同 argv 等價論證仍在 M5 交付，作為 M6 前的縱深證據。
-6. **失敗處置**：任一 `Leak`／`Residue`／`Missing`／`Diverged` → 該 job 標 `isolation_suspect`、claim 進 blocked、doctor `IsolationLeak`、所在並行視窗失效；這是 stop-the-line 事件，T2 暫停等 owner 裁決（F-ISO5）。
-7. **不放寬 M4**：探針只做 M4 已允許的系統呼叫；不新增 capability、不改 `/proc` 掛載、不掛 docker socket。
+6. **失敗處置**（實作期修訂，見 §4.15a WP8）：任一 `Leak`／`Residue`／`Missing`／`Diverged` 或隔離準備／探針拒收失敗 → 持久化 `isolation_incidents`（同 job／attempt／phase 保留首次事故），由歷史事故推導 `isolation_suspect`；開放 claim 有未裁決事故 → `BlockedReason::IsolationIncident`、doctor `IsolationLeak`，所在並行視窗失效。容器隔離模式下全域停派（含 local gate job；事故讀取失敗也停派）；一般 UID 池滿只延後、不記事故。owner 透過 `thala exec trial isolation resolve --incident I --resolution retry|withdraw --note N` 裁決；`list` 唯讀列出事故、裁決與清理。retry 在同一 store 交易寫 resolution 並 supersede 尚未啟動的 Ready attempt；已啟動者沿既有收取路徑收尾，完整結果保留，以 `ClaimFacts.isolation_retried_attempts` 讓 Core 推導同 stage 的新 attempt。withdraw 在同一交易按 cancel 語意結案。相同裁決冪等、相反裁決拒絕，已結案 claim 不收 retry。未啟動事故不得用 `fail_unlaunched_job` 或空 runtime id 特例收尾；裁決本身不釋放 UID，root daemon 撤銷憑證、清除程序與可寫路徑後才記 cleanup 並依既有條件釋放，失敗保持租約。T2 等待裁決期間由 daemon 同步 `cause=isolation_incident` 暫停列，已有其他 cause 的 open span 則沿用；無未裁決事故後只結束 isolation cause 的 open span，其他閘門照既有 resume 規則（F-ISO5；§9.6）。`resolve` 的 `retention_secs` 由 CLI 傳 `DaemonConfig.retention_secs`，只供開放 claim 的 withdraw 計算 `retain_until`；理由字面為 `隔離事故 {incident} 撤回：{note}`，由私有 withdraw 交易複製 cancel 的 Reject 與結案，不抽出共用 helper。cleanup 釋放 UID 僅限 Ready、無 `launch_pending`，且非 current 或 claim 已結案；已啟動不由此釋放。`AgentExited` 非 Clean 在標 `processes_cleared` 前記事故（探針失敗為 `probe_rejected` 或 `probe_error` 且不寫 probe 列；已寫列的 Leak／Residue／Missing／Diverged 依判定），寫入失敗則不標清除。resolve 不插入新 attempt 列；既有 `latest_stage_failure` 選出的失敗若為 Sandbox，且該 attempt 屬於 `isolation_retried_attempts`，`stage_failure_recovery` 改走 `Recovery::Retry`，否則沿用該類別既有 recovery（不採「retry 不再產生新 attempt」）。未啟動清理失敗回傳 `UidLeaseHeld` 且不改寫 doctor 檔。包絡與 resume 對 isolation_incident span 的排除見 §9.6 第 4 點 (f)（實作期修訂，見 §4.15a WP8）。
+7. **root／Core 邊界**（實作期修訂，見 §4.15a WP8）：`BeforeAgent` 同 attempt 已有 clean 列即沿用；`AgentExited` 探針與 worktree 摘要由 root daemon 在程序樹結束、寫 `processes_cleared` 前完成（實際掛在 `uid_lease::recover_one`）；Core 只讀 store，不遍歷 job HOME。每次 harvest 透過 `harvest_digest_events` 取得新的 BeforeHarvest 摘要，等待同一請求時沿用序號、消費後下一次重新請求；daemon 逐請求重算，失敗持久化，Core 拒收。doctor 由 daemon 每輪從 store 推導 IsolationLeak／WorktreeChangedBeforeHarvest／UnexpectedEgress／ProbeResultRejected，Core 與 CLI 不再讀改寫共用 doctor JSON。未啟動清理失敗的 `UidLeaseHeld` 由 `uid_lease::tick` 每輪回傳、該清理路徑不寫 doctor 檔，主迴圈把回傳條目與上述推導一併整檔寫入；已啟動回收仍可能附加共用 JSON，且該附加不在 tick 回傳值內，隨後整檔覆寫未含同一條目即不再保留（實作期修訂，見 §4.15a WP8）。
+8. **不放寬 M4**：探針只做 M4 已允許的系統呼叫；不新增 capability、不改 `/proc` 掛載、不掛 docker socket。
 
 ### 9.2 codex 遠端 plugin／第三方 MCP 停用（m5-owner-4；契約：`HarnessConfigFileRecord`；I-CX1；S-31）
 
@@ -4359,12 +4565,15 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 ### 9.3 外連驗收（m5-owner-4「驗收 job 期間無第三方連線」；r3：m5-owner-5 限定為試跑 harness；契約：`EgressHostEventRecord`、`EgressSampleRecord`、`EgressVerdict`；I-EGR；S-07；r2：finding 12、Q-E6）
 
 1. **host 端紀錄（必要證據，r2）**：owner 在 host 以 sudo 執行 `thala-ctl m5 egress-capture start`（`thala-ctl.d/egress-capture.sh`，新檔），在容器 network namespace 的對外介面（bridge／veth，SP5 決定）收集：(a) conntrack 事件（`NEW`／`DESTROY`，TCP 與 UDP 全部，涵蓋短連線、QUIC 的 UDP 443、DNS）；(b) TLS ClientHello 的 SNI；(c) 經 dockerd 往上游的 DNS 查詢名。只寫五元組、SNI、查詢名與時間（`EgressHostEventRecord`），不存 payload，輸出 `$THALA_HOST_ROOT/audit/egress/<session>.jsonl`；與 job 無關、容器內任何 UID 無法影響。工具（`conntrack -E`、`tcpdump` 擷取 ClientHello 與 DNS 的過濾式，或同等）、WSL2 核心是否載入 `nf_conntrack`、以及權限需求由 **SP5**（WP8 首步，只在 host 觀察、不改容器）確認並寫 `docs/m5-spikes.md`。**不給容器任何 capability**（M4 政策不變）。
-2. **判定**（`egress_verdict`）：以 job 的租約 UID 時窗（launch→terminal）與容器端位址把 host 事件對到 job；**以 SNI／DNS 名比對主機名白名單**（`DaemonConfig.egress_allowlist`：codex＝OpenAI API 端點、claude＝Anthropic API 端點、pi＝依 profile 為 Anthropic 或 Vertex 端點、copilot＝依 SP3、forge UID＝`api.github.com`）；沒有 SNI 的連線（含 QUIC 抓不到 SNI 者）以 launch 時解析的 IP 集合比對並標註「僅 IP」。任一白名單外 → `Violation`、doctor `UnexpectedEgress`、job 標 `egress_suspect`；該 job 時窗內沒有 host 紀錄 → `NoHostEvidence`，**不得當 `Clean`**。多個 job 同時段時，無法以 UID 區分的事件同時記在所有 active job 上（寧誤報）。
-3. **容器內取樣器（歸因輔助）**：daemon 內任務（`egress_sampling=true`）每 2 秒讀 `/proc/net/{tcp,tcp6,udp,udp6}`，含 `TIME_WAIT` 等狀態；uid 欄可對到租約 UID 者寫 `egress_samples.job`，uid 為 0（`TIME_WAIT` 等）者 `job=NULL` 以時窗歸到容器層；用途是把 host 事件對到 job、交叉檢查，不再是唯一必要證據。取樣器未運作 → `NoSamples`（不是 `Clean`）（F-EGR3、F-EGR7）。
+2. **判定**（實作期修訂，見 §4.15a WP8）（`egress_verdict`）：以 job 的租約 UID 時窗（launch→terminal）與容器端位址把 host 事件對到 job；**以 SNI／DNS 名比對主機名白名單**（`DaemonConfig.egress_allowlist`：codex＝OpenAI API 端點、claude＝Anthropic API 端點、pi＝依 profile 為 Anthropic 或 Vertex 端點、copilot＝依 SP3、forge UID＝`api.github.com`）；沒有 SNI 的連線（含 QUIC 抓不到 SNI 者）以 launch 時解析的 IP 集合比對並標註「僅 IP」。任一白名單外 → `Violation`、doctor `UnexpectedEgress`、job 標 `egress_suspect`；該 job 時窗內沒有 host 紀錄 → `NoHostEvidence`，**不得當 `Clean`**。樣本協定與事件相容、local_addr＝container_addr、remote_addr 相等、樣本在該 job 時窗內且距事件 ≤2000 ms，且 owner 唯一時才唯一歸因；缺 local_addr／無 owner／歧義／無匹配樣本（含短連線）皆保守記到時窗內所有 active job。conntrack 無名列依同五元組關聯 SNI／DNS 名稱（名稱最多晚 60 秒、既有名稱不限制回溯時間），多名稱逐一保留、全部必須放行。
+3. **容器內取樣器（歸因輔助）**（實作期修訂，見 §4.15a WP8）：daemon 內任務（`egress_sampling=true`）每 2 秒讀 `/proc/net/{tcp,tcp6,udp,udp6}`，含 `TIME_WAIT` 等狀態；樣本保留 uid 與容器端 local_addr；uid 欄可對到 active 租約 UID 者寫 `egress_samples.job`，uid 為 0（`TIME_WAIT` 等）者 `job=NULL` 以時窗歸到容器層；用途是把 host 事件對到 job、交叉檢查，不再是唯一必要證據。取樣器未運作 → `NoSamples`（不是 `Clean`）（F-EGR3、F-EGR7）。
 4. **驗收場次**：F-EGR1（fake 連白名單外 → 被抓到，驗取樣器有效）；F-EGR8（fake 發一個 <100 ms 的短連線與一個 UDP 443 封包 → 取樣器可能漏、host 紀錄必抓到，驗 host 層有效）；F-EGR6（T2 全部真 job 的 host 紀錄 `Clean`）；F-EGR5（T2 取樣與 host 紀錄一致）；r3：**F-EGR9（M5 出關條件）**——凍結路由實際使用的每個 harness＋model 至少一個真 job 的 host 紀錄 `Clean`（SNI／DNS 名全在該 harness 白名單：claude＝Anthropic、pi＝依 profile 為 Anthropic 或 Vertex、copilot＝依 SP3），逐組合列於 `docs/m5-exit/egress/summary.json`；缺組合或任一 `Violation`／`NoHostEvidence` → 定稿 blocker (q)。F-CDX4（真 codex 最小 job）依 m5-owner-5 移 M6。
 5. **誠實限制**：host 紀錄需 owner 在 host 執行 sudo；是驗收證據，不是封鎖。長遠的 host 層 egress allowlist（以 nftables 對容器出口做主機名或 IP 白名單）列 M6（§15）。
 6. **daemon 主體的外連**（r4，m5-owner-14；r5 改，m5-owner-22）：JEV 流量經容器內代理（§10.6）出去，host 端看到的是代理（UID 23014）的上游 socket，因此以代理事件歸因：host 事件的 SNI／DNS 名是 `JEV_ENDPOINT_HOST`，且 `container_addr` 等於某筆放行的 `judgment_proxy_events.upstream_local_addr`（時間落在該事件 `[opened−500ms, closed+500ms]`）→ 歸 daemon、合法，**不記到同時段的 job 上**（`egress_verdict` 先排除這些事件，F-EGR10）；呼叫紀錄經 `proxy_event` 再對到代理事件，形成「呼叫 → 代理事件 → host 事件」的鏈。SNI 是 provider 端點卻對不到任何放行的代理事件 → job 時窗內記到所有 active job（`Violation`，涵蓋 job 冒用端點），時窗外記 `JudgmentProxyBypass`（涵蓋 judgment UID 繞過代理與 daemon 未記錄的連線，F-EGR11、F-JPX3）。容器內取樣器 uid 欄為 23013 且遠端非 loopback 者 → `JudgmentProxyBypass`；uid 為 23014 者寫 `job=NULL`（容器層）作交叉。
 7. **容器層判定**（r4；r5：歸因改為代理事件）：`container_egress_verdict` 涵蓋試跑全期（不只 job 時窗）：daemon 白名單＝`JEV_ENDPOINT_HOST` ∪ forge 的 `api.github.com`；對得上放行代理事件的 provider 事件與 forge 事件合法；不在任何 job 時窗、也不在 daemon 白名單的事件 → `Violation{job: None}`（F-EGR12）；整段無 host 紀錄 → `NoHostEvidence`。T2 全期 `container_egress_verdict` 全 `Clean` 是 F-EGR13 的出關證據，併入定稿 blocker (t)；逐筆寫 `docs/m5-exit/egress/summary.json` 的 daemon 區。
+
+8. **正式判定入口**（實作期修訂，見 §4.15a WP8）：host `thala-ctl m5 egress-verdict --session ID` 讀 host JSONL，經 stdin `{session, events}` 交給容器 `thala exec trial egress-verdict`。CLI 在同一唯讀 DB snapshot 讀 launch 解析、樣本與 proxy 事件，呼叫 job／container 判定，再用 store 批次持久化 `egress_verdicts`；同 session／job 判定未變不重寫，job suspect 由歷史推導、不因後來 Clean 清除。缺／空／壞 stdin 或 DB 讀失敗 → 非 0 且不寫 Clean；合法 JSON 的空 events 會記 NoHostEvidence。launch 缺解析或可信時窗也記 NoHostEvidence。T2 由編排者定期及報表前執行，WP6 只讀持久結果；daemon tick 只取樣，不讀 host audit、無新增掛載。local gate launch 寫空 hosts／ips 解析列（harness 以 Codex 佔位），可信時窗內有歸因外連即 Violation、無則 Clean；這是 gate 專用規則，不套用一般 agent 的無 host 證據即 Clean。
+9. **daemon DNS 與 conntrack 生命週期**（實作期修訂，見 §4.15a WP8）：無 SNI 的 DNS 事件，若 qname 等於任一 `egress_resolutions.hosts` 且距 `recorded_unix` ≤5 秒 → 歸 daemon、不記到 job、不算 Violation；不豁免同主機的 TLS 外連。只有此類 DNS 的 session 可有容器證據，job 仍需自己的 host 證據。live capture 已見同 `(proto, container_addr, remote_addr)` NEW 時，不再輸出其 DESTROY（避免 TIME_WAIT 清理延後造成假外連／代理繞過）；未見 NEW 的 DESTROY 保留為首次可見證據。capture 目前只支援 IPv4，目標可見 IPv6 或無法確認位址時拒絕部分證據；執行中出現 IPv6 也留下失效標記，host 判定以空 events 交付 NoHostEvidence（§14.6 WP8-01）。
 
 ### 9.4 pi＋Google Vertex（gemini-4-argon）（m5-owner-3；契約：`ApiEndpointKind::GoogleVertex`、`provider_env`、`pi_provider_flag`、`api_profile_for_model`；I-AG1、I-AG2；S-33）
 
@@ -4403,8 +4612,8 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
    | 每張 claim job 數上限 | 次數 | 24 | `jobs` | — |
 
 3. **可行性閘**（J13 `QuotaSnapshot`）：估計需求＝`(8＋備援 4) × jobs_per_item_p90 × tokens_per_job_p90 × 2（含對照臂）× 1.3`，`*_p90` 取 M4 模型等級統計（`$HOME/prj_pri/thala-model-eval/v1`，唯讀）與 WP14c 實跑紀錄；任一包絡項不足 → `FAIL envelope`，不得開跑（F-PRE3）。Claude 週額度列以估計千 token ÷ 凍結換算基準（向上取整）比對上限；換算基準缺漏或為 0、包絡參數不合法（§5.1 第 3 點 (n)）也是 `FAIL envelope`（實作期修訂，見 §4.15a WP4）。
-4. **預警與暫停**：daemon 每 5 分鐘取一次 `EnvelopeUsageView` 寫 `envelope_observations`（F-ENV5）。r2（finding 19）：`trial_used_basis_points` 只計**試跑自身**（凍結後的 cohort、lane、對照臂 job）的 `job_usage`，帳號層級 `rate_limit_event` 混有主 agent 與其他專案用量，只當硬停止訊號（`account_exhausted`）。≥80% → `Warn`（報表標註）；≥100% → `Suspended(cause=envelope_trial_usage)`；試跑自身未達 100% 但 `account_exhausted` → `Suspended(cause=external_exhaustion)`。兩者都自動關 intake、不派新 job（已在跑者跑完）、寫 `suspension_spans`、doctor `TrialSuspended`（F-ENV2、F-ENV6、F-ENV7）。恢復 `trial resume --note …`（ops 紀錄必有註記）；**只能補額度，不能放寬包絡**（放寬＝改凍結＝作廢；F-ENV3）。實作期修訂（見 §4.15a WP4）：(a) 觀測依包絡列的 (harness, profile, model) 分列，本 tick 占比不得低於同列凍結後已寫觀測的最高值；(b) m5-owner-39：`account_exhausted` 只在凍結路由 roster 的全部 builder 候選（reviewer-only 的 sonnet 不算；`NoCopilot` 不含 copilot）同時有帳號耗盡訊號時才標記，單一 builder 耗盡交由選模降級；(c) 任何用量讀取／驗證失敗（job 用量不可觀測或無法歸屬包絡列、`NoCopilot` 下出現 copilot 用量、對照臂樣本無法讀取／歸屬、換算基準缺漏、凍結有效而對照臂回報缺少或逾 1200 秒）一律先關 `IntakeClosed` 與 `Drain` 閘門（來源 `trial_envelope`）再回錯誤，不寫低估的觀測列；(d) 同一時間至多一筆未結束 span，以 store `start_suspension_if_none` 開立；恢復由 store `resume_suspension` 在單一交易內覆核凍結、span 與 facts 版本並重算完整包絡，仍越線則續開暫停；(e) daemon 主迴圈的 5 分鐘觀測待 WP8 接線，本基準只在 `trial envelope status`／`resume`（含 host `m5 watch` 每輪呼叫）時觀測（§14.6 WP4-01）。
-5. **時鐘**（r2，finding 8、19）：Timeout 一律看 raw，任何暫停都不影響逾時判定；`adjusted_wall_secs` 只扣 `cause=envelope_trial_usage` 的暫停（依 `suspension_clock`），**`external_exhaustion`、`provider_throttle`、`manual` 一律不扣**（外部耗盡不是試跑本身的成本，也不是 Thala 的功勞，F-ENV8）；報表另列各 cause 的暫停總時數與次數。兩者皆不得讓 claim 消失。對照臂、cohort、覆蓋樣本、注入 claim 共用同一包絡（F-ENV4）。對照臂用量只由 host 經 stdin 交付（daemon tick 不計對照臂、容器不掛 host 的 m5-evidence）；每次成功回報寫一列 `harness='control_group'` 保留列作為回報時刻（實作期修訂，見 §4.15a WP4）。
+4. **預警與暫停**：daemon 每 5 分鐘取一次 `EnvelopeUsageView` 寫 `envelope_observations`（F-ENV5）。r2（finding 19）：`trial_used_basis_points` 只計**試跑自身**（凍結後的 cohort、lane、對照臂 job）的 `job_usage`，帳號層級 `rate_limit_event` 混有主 agent 與其他專案用量，只當硬停止訊號（`account_exhausted`）。≥80% → `Warn`（報表標註）；≥100% → `Suspended(cause=envelope_trial_usage)`；試跑自身未達 100% 但 `account_exhausted` → `Suspended(cause=external_exhaustion)`。兩者都自動關 intake、不派新 job（已在跑者跑完）、寫 `suspension_spans`、doctor `TrialSuspended`（F-ENV2、F-ENV6、F-ENV7）。恢復 `trial resume --note …`（ops 紀錄必有註記）；**只能補額度，不能放寬包絡**（放寬＝改凍結＝作廢；F-ENV3）。實作期修訂（見 §4.15a WP4）：(a) 觀測依包絡列的 (harness, profile, model) 分列，本 tick 占比不得低於同列凍結後已寫觀測的最高值；(b) m5-owner-39：`account_exhausted` 只在凍結路由 roster 的全部 builder 候選（reviewer-only 的 sonnet 不算；`NoCopilot` 不含 copilot）同時有帳號耗盡訊號時才標記，單一 builder 耗盡交由選模降級；(c) 任何用量讀取／驗證失敗（job 用量不可觀測或無法歸屬包絡列、`NoCopilot` 下出現 copilot 用量、對照臂樣本無法讀取／歸屬、換算基準缺漏、凍結有效而對照臂回報缺少或逾 1200 秒）一律先關 `IntakeClosed` 與 `Drain` 閘門（來源 `trial_envelope`）再回錯誤，不寫低估的觀測列；(d) 同一時間至多一筆未結束 span，以 store `start_suspension_if_none` 開立；恢復由 store `resume_suspension` 在單一交易內覆核凍結、span 與 facts 版本並重算完整包絡，仍越線則續開暫停；(e) WP8 已接上 `core_loop.rs::m5_trial_sampler_tick` → `trial_sampler::sampler_tick` → `observe_envelope_tick`；每 5 分鐘節流，觀測失敗不阻斷 egress 取樣；witness 60 秒掃描仍走 §6.6 的 WP5 Core 掛點，不重複接入取樣器（實作期修訂，見 §4.15a WP8）。(f) 單獨的 `isolation_incident` open span 不使包絡觀測維持 `trial_envelope` 關閘，也不阻止用量取樣；尚有其他 cause 的 open span 時閘門照舊。`trial envelope resume`（CLI 與 store `resume_suspension`）不得結束該 span：CLI 回 `REFUSED：isolation_incident 暫停只能透過 trial isolation resolve 結束`（退出 3），store 回含「隔離事故必須經 isolation resolve 裁決」的拒絕；兩者都不跑用量覆核、不改 span／閘門／觀測。該 span 只在有 active 凍結時由 `uid_lease` 同步：尚有未裁決事故且無其他 open span 才開啟（理由「存在尚未裁決的隔離事故」），已有其他 cause 則吸收、不開第二筆；全部裁決後只結束 isolation cause 的 open span（理由「所有隔離事故均已裁決」），其他 cause 不動。無 active 凍結不開此 span。`adjusted_wall_secs` 仍只扣 `envelope_trial_usage`（第 5 點）（實作期修訂，見 §4.15a WP8）。
+5. **時鐘**（r2，finding 8、19）：Timeout 一律看 raw，任何暫停都不影響逾時判定；`adjusted_wall_secs` 只扣 `cause=envelope_trial_usage` 的暫停（依 `suspension_clock`），**`external_exhaustion`、`provider_throttle`、`manual`、`isolation_incident` 一律不扣**（實作期修訂，見 §4.15a WP8）（外部耗盡不是試跑本身的成本，也不是 Thala 的功勞，F-ENV8）；報表另列各 cause 的暫停總時數與次數。兩者皆不得讓 claim 消失。對照臂、cohort、覆蓋樣本、注入 claim 共用同一包絡（F-ENV4）。對照臂用量只由 host 經 stdin 交付（daemon tick 不計對照臂、容器不掛 host 的 m5-evidence）；每次成功回報寫一列 `harness='control_group'` 保留列作為回報時刻（實作期修訂，見 §4.15a WP4）。
 
 ### 9.7 provider 限流（RK-4；契約：`ProviderKind`、`ProviderThrottleRecord`、`ThrottleCondition`；J19；S-08）
 
@@ -5026,6 +5235,25 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 
 **總數**：具名 fixture 290 個（綜合稿 236＋r2 新增 46＋r3 淨增 8；含注入 13 個）；平台分布：共同 167、Linux 48、Linux root 2、容器 30、容器＋RC 實機 13、RC 實機 30；平台含「RC 實機」者合計 43 個。r3 新增 10：F-WIT8、F-MUT4～F-MUT10、F-EGR9、F-RPT15；r3 移出 2：F-CDX4（移 M6，§15）、F-WVR1（m5-owner-5 後無豁免機制，由 F-RPT15 取代）；r3 改寫期望：F-WIT1、F-MUT1～F-MUT3、F-ISO8（改為試跑 harness 版，函式名改 `m5_iso8_real_trial_harness_parallel_uid_isolation`）、F-CDX5、F-MIG1。r2 新增：F-FRZ7、F-TGT1、F-TGT2、F-ISS5、F-ISS6、F-LNE8、F-PRE6、F-CLK7、F-CLK8、F-INT11、F-AUD8～F-AUD11、F-OPS1、F-WIT6、F-WIT7、F-MUT1～F-MUT3、F-WSD1、F-RPT11～F-RPT14、F-WVR1（r3 移出）、F-BM8、F-BM9、F-BYP6、F-BYP7、F-PAR10、F-LIM7、F-ENV7、F-ENV8、F-C7R7、F-ISO9、F-ISO10、F-EGR6～F-EGR8、F-VTX10、F-COP9、F-CRD1、F-TIER10、F-GC4、F-RC4；r2 改寫期望：F-LNE1、F-ISS3、F-PRE1、F-CLK2、F-AUD4、F-WIT1、F-PAR5、F-ISO4、F-EGR5、F-CDX2、F-MIG6。計數由 §12.2 表格機械彙整（WP0 以腳本核對，與本行不符時以表格為準修正本行）。
 
+**WP8 實作期新增／補充驗收**（實作期修訂，見 §4.15a WP8；沿既有 F-ISO5／F-WSD1／F-EGR4／F-EGR7 歸屬，不占用後續裁決的 fixture 編號）：
+
+| 歸屬 | 已合併 fixture | 輸入 → 期望（反例） | 平台／WP |
+|---|---|---|---|
+| F-ISO5 | `m5_iso5_resolve_retry_withdraw_and_cleanup_commit_in_single_transaction`、`m5_iso5_resolve_opposite_resolution_is_refused` | 裁決／收尾原子；相反重送拒絕，未清理 UID 保留（提早釋放） | 共同／WP8 store |
+| F-ISO5 | `m5_iso5_facts_loader_tracks_retry_attempts_without_changing_history`、`m5_iso5_agent_exited_retry_dispatches_same_stage_attempt_on_next_core_tick`、`m5_iso5_agent_exited_withdraw_closes_claim` | retry 事實與完整結果並存、同 stage 新 attempt；withdraw 結案（HistoryOnly 或永遠 blocked） | Linux／WP8 |
+| F-ISO5 | `m5_iso4_unlaunched_cleanup_failure_holds_uid_records_doctor_and_retries`、`m5_iso12_other_suspension_absorbs_incident_until_next_tick` | 清理失敗保持 UID 並告警；其他 open cause 吸收事故、不重開 span（早釋放／雙 span） | Linux／WP8 |
+| F-ISO5 | `m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon` | 非 root Core 只讀 root daemon 證據仍可 harvest；顯式執行時缺 root／固定探針必 fail | root 容器／WP8（明示 ignore，由 WP18 顯式跑） |
+| F-WSD1 | `m5_ws2b2_core_harvest_requests_fresh_digest_per_attempt` | 消費摘要後下一次請求序號遞增、等待時不重複（沿用舊成功摘要） | Linux／WP8 |
+| F-EGR4 | `m5_egr4_legacy_sample_without_local_addr_is_kept_for_all_active_jobs`、`m5_egr4_sampler_persists_local_addr_for_all_protocols` | 舊樣本保守歸因、四協定 local_addr 寫讀保留（錯誤排除 job） | Linux／WP8 |
+| F-EGR7 | `live_conntrack_destroy_after_job_terminal_does_not_become_container_egress`、`live_conntrack_destroy_after_proxy_close_does_not_become_proxy_bypass`、`live_conntrack_destroy_without_observed_new_is_retained` | 已見 NEW 的 DESTROY 不重算外連；未見 NEW 保留（假 Violation／漏證據） | Linux／WP8 |
+| F-ISO5 | `m5_iso_baseline_free_worktree_uses_launch_commit_tree`、`m5_iso_baseline_free_worktree_residue_is_outside_launch_commit_tree`、`m5_iso_baseline_free_worktree_git_read_failure_is_probe_error` | 無 checkout baseline 時以 launch_commit tracked tree 第一段為預期名稱；樹外殘留仍計入；缺 commit 或 git 失敗拒絕探針且不寫列（略過殘留比對） | Linux／WP8 |
+| F-ISO5 | `m5_iso4_unlaunched_cleanup_returns_holds_without_writing_doctor` | 未啟動清理失敗回傳 `UidLeaseHeld`，不改寫既有 `daemon-doctor.json`（清理路徑覆寫 doctor） | Linux／WP8 |
+| F-ISO5 | `m5_iso12_frozen_before_agent_retry_recovers_after_sampler`、`m5_iso12_frozen_agent_exited_retry_recovers_after_sampler` | 凍結下 BeforeAgent／AgentExited 的 retry，經同形 harvest（`Failed(Sandbox)`、Applied）與後續 UID tick 後可 spawn；斷言含乾淨探針、收取前 UID 仍持有、resume 被拒（放寬斷言） | Linux／WP8 |
+| F-ISO5 | `m5_iso12_store_resume_refuses_incident_without_mutation`、`m5_iso12_cli_resume_refuses_incident_before_report_or_gate_writes`、`m5_iso12_active_span_label_excludes_isolation_incident`、`m5_iso12_active_span_label_preserves_envelope_causes`、`m5_iso12_unresolved_incidents_open_and_close_only_their_suspension_span`、`m5_iso12_no_active_freeze_does_not_open_an_incident_span` | store／CLI resume 拒結束 isolation_incident 且不改狀態；包絡標籤排除該 cause、其他 cause 仍關閘；未裁決事故只開關自己的 span；無 active 凍結不開 span（結束其他 cause／雙 span／事故 span 維持關閘） | 共同與 Linux／WP8 |
+| WP4 腳本（預期補正，不新編號） | `m5_ctl_egress_capture_forwards_without_credentials` | `thala-ctl m5 egress-capture status` 無憑證時退出 0 且 stdout 含 `session=`（舊 stub 退出 2 不再採用） | 共同／WP4 測試、WP8 整合補正 |
+
+上述為程式中存在的具名案例清單，普通 cargo test 的綠燈不代替 root／RC 驗收。本節既有 r3 總數仍為歷史快照；新增列不改既有 owner 驗收編號。
+
 ### 12.3 出關條件 → fixture（全部列出；判定依 §1.2）
 
 | X／斷言 | fixture |
@@ -5148,7 +5376,7 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 | prompt 段 | `launch.rs:1450 build_prompt` 檔尾 | WP13 |
 | `{provider}` | `agents/mod.rs:194` 白名單、launch argv 展開處 | WP9 |
 | 設定檔寫入、探針前置 | launch 中 `cred_grant` 授予之後、wrapper 啟動之前（設定檔先、探針與 `BeforeAgent` 摘要後） | WP10、WP8 |
-| agent 結束後檢查點（r2） | 程序樹結束、harvest 交易開始前：`AgentExited` 探針與摘要；harvest 讀 worktree 前一刻：`BeforeHarvest` 摘要 | WP8 |
+| agent 結束後檢查點（r2） | root daemon 在 `uid_lease::recover_one` 的 processes_cleared 前寫 AgentExited；Core 每次 harvest 經 harvest_digest_events 請求 root 重算 BeforeHarvest，Core 只讀 store、失敗拒收（實作期修訂，見 §4.15a WP8） | WP8 |
 | TEMP 稽核觸發器（r2；r3 收斂為單一 helper `install_mutation_attest`） | `thala-store/src/connection.rs`：`open_in_memory`（`:141` migrate 後）、`open_checked` 寫入模式（`:187` 設 WAL 後）、`open_migration`（`migrate.rs:85 apply_migrations` 內 `:107` 迴圈後、`:122` seed 前；`before ≥ 6` 時另於 `:104` prelude 前；`connection.rs:334` 返回後再確認）、`open_path`（`:402` 後）；`open_for_restore`（`:362`）不裝且禁資料 DML | WP3 |
 | op_id 傳遞與簽收（r2） | `thala-ctl:38 main()` hook → `exec` 環境變數；store decision 寫入點；簽收前能力握手、pending 依序補簽（實作期修訂，見 §4.15a WP5） | WP5、WP3 |
 | witness 週期掃描 | `core_loop.rs::run_loop` 每 tick additive 呼叫 `witness_scan_tick`，60 秒節流 → `cli_m5/witness.rs::witness_scan_once`（實作期修訂，見 §4.15a WP5） | WP5；編排者以 WP7 追補授權 |
@@ -5173,7 +5401,9 @@ WP16 的 m5-owner-64 追補列在第 29～38 列，並追加第 3、13 列（實
 
 WP4 的實作期授權例外列在第 39～41 列（實作期修訂，見 §4.15a WP4）：`cli.rs` 的 submit 接線依編排者 2026-10-22 拆分裁決與 2026-10-27 WP16 開工前 G7；store 的 additive API 與 0006 可空欄依編排者的 WP2／WP3 追補身分授權；不授權新 pub 型別或其他 DDL。行號以本回寫基準 `3349ca7` grep 核對；同小節後續回寫的 WP4 列由其接續編號。
 
-m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有守護 fixture，且**不得改變 M1～M4 既有測試的期望**（既有測試只允許機械補新欄位，F-CHD12 以 diff 掃描守護）；本表未列的既有檔維持凍結，實作需要新增時停工回報編排者（§4.0 第 7 點），由編排者追補本表後才可動。行號以 `e5a90d9` grep 核對（crates 與 `9fab022` 相同）；r6 新增或改寫的第 11、16、20 列以 `76e7843` grep 核對。
+WP8 的實作期授權追補列在第 43～46 列（實作期修訂，見 §4.15a WP8）；第 42 列保留既有 WP4 授權。僅追認已合併的指定契約與掛點，不授權在本文件包改程式、測試、白名單或 changelog。
+
+m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有守護 fixture，且**不得改變 M1～M4 既有測試的期望**（既有測試只允許機械補新欄位，F-CHD12 以 diff 掃描守護）；本表未列的既有檔維持凍結，實作需要新增時停工回報編排者（§4.0 第 7 點），由編排者追補本表後才可動。行號以 `e5a90d9` grep 核對（crates 與 `9fab022` 相同）；r6 新增或改寫的第 11、16、20 列以 `76e7843` grep 核對。實作期修訂（見 §4.15a WP8）：新增 pub 欄位時，testkit、測試與 fixture 的全部建構點一律准許只機械補該欄位或 `..` 預設，不得改既有斷言。
 
 | # | 檔案 | 位置（函式／行號） | 變更 | 理由 | 守護 fixture | WP |
 |---|---|---|---|---|---|---|
@@ -5217,9 +5447,12 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 38 | `thala-daemon/src/launch.rs`、`thala-daemon/src/harvest.rs` | `checkout_for_job`（`:1655`～`:1675`）旁、`build_prompt`（`:1761`）檔尾；`harvest.rs` 的 builder base 判定（`:598`～`:619`） | integrator job 帶 `child_inputs` 時：launch 以 store 唯讀讀出各子 claim 的 live candidate ref 並解析為 commit，任一無法解析 → 與既有「candidate ref 無法解析」同處置（job 留 Ready、doctor detail）；worktree 仍 checkout 父 current tip（`candidate_input`＝None 的既有路徑）；prompt 在 WP13 quality 段之後追加子產出段（子 claim id、子 candidate id、commit，依名稱排序）；harvest 在 `candidate_input`＝None 時 base 取 launch commit（既有），預期不需改碼，若需改只限 base 判定 | m5-owner-64；P0-E | F-CHD41、F-CHD42、F-WF5 | WP16（`build_prompt` 主體歸 WP13） |
 | 39 | `thala-daemon/src/cli.rs` | `Commands::Submit`（`:88`；`lane` `:112`、`spec_input` `:119`）、`handle_command` 的 Submit 分派（`:392`）、`submit`（`:666`）、`submit_builtin_smoke` 的錯誤對應；新增私有 `submit_placement`（`:744`）、`submit_issue_registry`（`:769`）、`freeze_bundle_dir`（`:803`）、`map_submit_write_error`（`:818`） | +`--lane`、可重複 `--spec-input`（皆與 `--smoke`／`--revise-spec`／`--revise-authorization` 互斥）；非 smoke 新提交改呼叫 store `submit_claim_m5`（無凍結、無 lane、無 spec input 時同 M4）；凍結有效、不帶 lane 且授權綁該凍結時讀凍結包 `issues.json`，digest 不符或讀不到 → 印警告、以空清單提交；`InvalidData("REFUSED…")` → stderr＋退出 3，其餘沿用 `map_business_write_error`；test-support 建置可用 `THALA_TEST_M5_EXIT_DIR` 改指暫存目錄（實作期修訂，見 §4.15a WP4） | 編排者 2026-10-22 拆分 (1)、2026-10-27 WP16 開工前 G7 | `m5_wp4_l1_submit_lane_writes_claim_lane_and_status_lists_lane`、`m5_wp4_l1_submit_lane_unknown_closed_or_over_cap_refused`、`m5_wp4_l1_submit_spec_input_writes_claim_spec_inputs`、`m5_wp4_l1_smoke_submit_refused_while_freeze_active`、`m5_wp4_l1_cli_submit_applies_registry_order_under_freeze`、`m5_wp4_l1_submit_without_freeze_matches_m4_and_status_omits_lane`、F-ISS1 | WP4 |
 | 40 | `thala-store/src/write/m5.rs`、`thala-store/src/facts/m5.rs`、`thala-store/migrations/0006_m5.sql` | `start_suspension`（`:417`；改呼叫新私有 `insert_suspension_span_tx` `:457`）旁新增 `start_suspension_if_none`（`:436`）、`resume_suspension`（`:508`）；`record_control_group_report`（`:1245`）；`record_envelope_observation`（`:1273`）寫 model；`facts/m5.rs` 新增 `latest_control_group_report_unix`（`:1169`），`load_envelope_observations`（`:1181`）讀 model；0006 `envelope_observations`（`:488`）+`model TEXT`（`:492`） | additive store API 與可空欄（0006 未發布，就地 additive）；既有 `start_suspension` 的寫入不變；新 API 簽章見 §4.15a WP4（實作期修訂，見 §4.15a WP4） | 編排者 2026-10-27 WP4 再審第 2 輪 #1、第四次審查 #4、第五次審查 #4；2026-10-28 r57、r58 | `m5_sus1_start_if_none_refuses_second_open_span_without_writing`～`m5_sus3_start_if_none_two_connections_admit_exactly_one_open_span`；F-ENV2～F-ENV5 的 WP4 補充 fixture | WP4（編排者以 WP2／WP3 追補授權） |
-| 41 | `thala-daemon/src/harvest/throttle.rs`、`thala-daemon/src/trial_sampler.rs`；`TrialEnvelopeRecord` struct literal 所在檔（`harvest/throttle.rs`、`thala-domain/src/measurement.rs` 測試、`thala-store/tests/{m5_store_api,m5_concurrency_queue}.rs`、`thala-daemon/tests/m5_interventions_audit.rs`） | `suspend_after_throttle`（`:283`；`start_suspension_if_none` 呼叫 `:347`）、新私有 `has_open_suspension`（`:364`）；`trial_sampler.rs` 的 `observe_envelope_tick`（`:17`）、`tick`（`:26`） | 限流暫停改用 `start_suspension_if_none`，任何 cause 已有未結束 span 即不另開；`trial_sampler.rs` 只提供包絡觀測的跨包入口，主迴圈 `core_loop.rs::m5_trial_sampler_tick`（`:940`）的接線仍歸 WP8、本基準為空；既有 literal 只機械補 `claude_kilo_tokens_per_basis_point: Default::default()`（實作期修訂，見 §4.15a WP4） | 編排者 2026-10-27 第五次審查 #4、2026-10-22 拆分 (3)、2026-10-26 再審 #7 | F-THR4、`m5_env3_open_suspension_absorbs_provider_throttle_until_resume`、`m5_env5_sampler_scheduled_observation_and_auto_suspend` | WP4 |
-
-| 42 | `thala-domain/src/{projection,trial,intervention}.rs`、`thala-daemon/src/cli_m5/{ops,trial_freeze,trial_preflight}.rs`、`scripts/container/thala-ctl`、`scripts/container/thala-ctl.d/{m5,ops-log}.sh`、`thala-daemon/tests/{m5_trial_gate,m5_ops_hook_scripts,m5_thala_ctl_scripts}.rs` | `ClaimStatusView.lane: Option<String>`；`ReadinessView.build_id: Option<BuildId>`；`OperatorActionRecord.preflight_digest: Option<String>`；HostFacts `vertex_key_shape_ok: Option<bool>`／`build_id`；preflight bind 副本與 install ops digest | additive 欄位與已合併接線；`THALA_TEST_M5_EXIT_DIR` 僅在 test-support 替代 `/etc/thala/m5-exit/`。不新增 pub 型別或 DDL；行為及 fixture 見 §4.15a WP4 | 編排者 2026-10-30 WP4-L1 | `m5_pre1_issue_supply_owner43_registry_matches_cohort_and_excludes_control`、`m5_pre4_host_facts_carry_vertex_shape_bool_not_raw_key`、`m5_frz_install_requires_ready_preflight_matching_build`、`m5_ops_hook_freeze_install_records_preflight_digest`、WP4 submit fixtures | WP4（已合併跨包欄位追補）
+| 41 | `thala-daemon/src/harvest/throttle.rs`、`thala-daemon/src/trial_sampler.rs`；`TrialEnvelopeRecord` struct literal 所在檔（`harvest/throttle.rs`、`thala-domain/src/measurement.rs` 測試、`thala-store/tests/{m5_store_api,m5_concurrency_queue}.rs`、`thala-daemon/tests/m5_interventions_audit.rs`） | `suspend_after_throttle`（`:283`；`start_suspension_if_none` 呼叫 `:347`）、新私有 `has_open_suspension`（`:364`）；`trial_sampler.rs` 的 `observe_envelope_tick`（`:17`）、`tick`（`:26`） | 限流暫停改用 `start_suspension_if_none`，任何 cause 已有未結束 span 即不另開；`trial_sampler.rs` 只提供包絡觀測的跨包入口，主迴圈 `core_loop.rs::m5_trial_sampler_tick` 的接線由 WP8 完成（實作期修訂，見 §4.15a WP8）；既有 literal 只機械補 `claude_kilo_tokens_per_basis_point: Default::default()`（實作期修訂，見 §4.15a WP4） | 編排者 2026-10-27 第五次審查 #4、2026-10-22 拆分 (3)、2026-10-26 再審 #7 | F-THR4、`m5_env3_open_suspension_absorbs_provider_throttle_until_resume`、`m5_env5_sampler_scheduled_observation_and_auto_suspend` | WP4 |
+| 42 | `thala-domain/src/{projection,trial,intervention}.rs`、`thala-daemon/src/cli_m5/{ops,trial_freeze,trial_preflight}.rs`、`scripts/container/thala-ctl`、`scripts/container/thala-ctl.d/{m5,ops-log}.sh`、`thala-daemon/tests/{m5_trial_gate,m5_ops_hook_scripts,m5_thala_ctl_scripts}.rs` | `ClaimStatusView.lane: Option<String>`；`ReadinessView.build_id: Option<BuildId>`；`OperatorActionRecord.preflight_digest: Option<String>`；HostFacts `vertex_key_shape_ok: Option<bool>`／`build_id`；preflight bind 副本與 install ops digest | additive 欄位與已合併接線；`THALA_TEST_M5_EXIT_DIR` 僅在 test-support 替代 `/etc/thala/m5-exit/`。不新增 pub 型別或 DDL；行為及 fixture 見 §4.15a WP4 | 編排者 2026-10-30 WP4-L1 | `m5_pre1_issue_supply_owner43_registry_matches_cohort_and_excludes_control`、`m5_pre4_host_facts_carry_vertex_shape_bool_not_raw_key`、`m5_frz_install_requires_ready_preflight_matching_build`、`m5_ops_hook_freeze_install_records_preflight_digest`、WP4 submit fixtures | WP4（已合併跨包欄位追補） |
+| 43 | `thala-domain/src/{facts,next_step,trial}.rs`、`thala-store/src/{facts.rs,facts/m5.rs,write.rs,write/m5.rs}` | ClaimFacts、BlockedReason、結果／failure 推導；事故寫讀、裁決、UID 釋放守衛 | §4.3a 的 IsolationIncidentRecord／未裁決與 retry 事實、§4.8 的 egress 記錄型別與 local_addr；ISO-1～7 原子裁決、未清理 UID 保留，保留完整歷史結果；不採 fail_unlaunched_job／accept_job_result 空 runtime 特例（實作期修訂，見 §4.15a WP8） | 2026-10-26～10-29 編排者追補 WP1／WP3 授權 | `m5_iso5_facts_loader_tracks_retry_attempts_without_changing_history`、`m5_iso5_resolve_retry_withdraw_and_cleanup_commit_in_single_transaction` | WP8（WP1／WP3 追補） |
+| 44 | `thala-store/migrations/0006_m5.sql`、`thala-store/src/{schema,immutability}.rs` 與對應 store 測試 | §4.13 WP8 additive 段、表／觸發器／witness 清單 | local_addr、外連兩表、harvest_digest_events、事故三表、suspension cause CHECK；schema 常數／witness 基線同步，不改其他表語意（實作期修訂，見 §4.15a WP8） | 0006 未發布，2026-10-26／27／29 additive 追補授權 | naming_lint、`m5_iso5_resolve_cleanup_after_retry_releases_uid_and_replays_idempotently`、事故暫停 roundtrip | WP8（WP2 追補） |
+| 45 | `thala-daemon/src/{launch,uid_lease,isolation_run,rediscover,harvest,trial_sampler}.rs`、`monitor/server.rs` 的結束記錄點、`bin/thala-daemon.rs` | root checkpoint、launch 拒絕／recovery、harvest 請求、doctor builder | root daemon 計算 AgentExited／BeforeHarvest（共用處理實際集中 uid_lease），Core 只讀；每請求重算、失敗持久化；doctor 每輪 store 推導，ISO-4 清理後釋放；隔離模式全域停派含 gate（實作期修訂，見 §4.15a WP8） | 2026-10-27 root 邊界與 doctor、10-29 ISO-1～7 | F-ISO5、F-WSD1、`m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon`（需 root）、`m5_iso4_unlaunched_cleanup_failure_holds_uid_records_doctor_and_retries` | WP8 |
+| 46 | `thala-daemon/src/core_loop.rs`、`cli_m5/{trial,egress,isolation,trial_envelope}.rs`、`scripts/container/thala-ctl.d/{m5,egress-capture}.sh` | m5_trial_sampler_tick、typed trial 分派、host stdin | sampler 保留五分鐘包絡觀測，witness 沿用 WP5 的 Core 60 秒掛點；typed trial 轉交 egress／isolation；host 判定與無效 IPv6 證據 fail-closed，live NEW／DESTROY 正規化（實作期修訂，見 §4.15a WP8） | 2026-10-22 拆分、10-26 CLI 入口、10-29 合併紀錄 | F-EGR4、F-EGR7、`live_conntrack_destroy_after_job_terminal_does_not_become_container_egress`、事故 span 與時鐘反例 | WP8（WP4／WP7 掛點追補） |
 
 **明確不改**（r4 核對）：`thala-domain/src/ports.rs`（`:114` 測試鎖定三個 trait；provider 介面放 thala-daemon）、`decision.rs`（`:224` 對 `ApproveChildClaim` 的回答照舊產生 `ClaimId::from(name)`）、`workflow.rs`（`ChildClaimDeclaration` 不改；`spec_template` 格式由 `child_claim.rs` 解讀）、`plan.rs`、`judgment.rs`、`thala-store/migrations/0001～0005`、`crates/thala-daemon/Cargo.toml`（r5：`thala-judgment-proxy` 依 `src/bin/` 自動探索；金鑰歸零以 `write_volatile` 手寫，不新增 `zeroize` 依賴）；r6（N2）：`thala-domain/src/forge.rs`（`ForgeResponseKind` 不加變體，issue 的 410 映到既有 `NotFound`）、`thala-domain/src/snapshot.rs`（issue 不進 `SnapshotBody`）、`thala-store/src/facts.rs:3536 forge_etag_has_valid_snapshot`、`thala-store/src/write.rs:4906 record_forge_response`（新入口另立，不改既有函式）。r5：`budget.rs` 由「明確不改」移到第 19 列（m5-owner-23）。
 
@@ -5487,7 +5720,7 @@ WP4 的實作期回寫以 WP4 合併提交 `f1681bf`（本回寫基準 `3349ca7`
 
 | ID | 偏差／缺口 | 處置（編排者裁決與程式核對） |
 |---|---|---|
-| WP4-01 | daemon 的 5 分鐘包絡觀測尚未接上主迴圈 | 2026-10-22 拆分 (3) 與第五次審查定判定函式由 WP4 提供、主迴圈接線屬 WP8。本基準 `trial_sampler.rs::{observe_envelope_tick,tick}` 已備，`core_loop.rs::m5_trial_sampler_tick` 仍為空函式；只有 `trial envelope status`／`resume`（含 host `m5 watch` 每 600 秒一次）會觀測、寫列、自動暫停與維持閘門。§9.6 第 4 點的 daemon 週期觀測待 WP8 接線後才成立，不視為已驗收。 |
+| WP4-01 | daemon 的 5 分鐘包絡觀測尚未接上主迴圈 | 2026-10-22 拆分 (3) 定判定函式由 WP4 提供、主迴圈接線屬 WP8；現 WP8 已接上 `m5_trial_sampler_tick` → `sampler_tick` → `observe_envelope_tick`，保留五分鐘節流。host watch 仍提供對照臂 stdin，不能由 daemon 取代；接線已交付不等於 RC 實跑已完成（實作期修訂，見 §4.15a WP8）。 |
 | WP4-02 | submit 登記清單的來源 | WP16 開工前 G7 寫「registry 由 store 既有 m5 facts 讀取」；實際 `cli.rs::submit_issue_registry` 讀 J14 凍結包 `/etc/thala/m5-exit/issues.json`（`$THALA_HOST_ROOT/config` 的唯讀 bind），核對凍結 `issue_registry_digest`；讀不到或不符時只印警告、以空清單提交，store 僅接受已有 `rc_defect_added` 事件的 issue（fail-closed，但拒絕訊息不指出凍結包缺失）。依程式記錄，未改為 store facts。 |
 | WP4-03 | resume 經 stdin 回報對照臂的 host 入口 | 第五次審查 #7 要求 resume 同樣經 stdin 回報；容器 CLI 已要求 `--control-group-stdin`。host 端只有 `m5 watch` 以 `docker exec -i` 送樣本；`thala-ctl exec` 只對 `intervene unclassified` 附 `-i`，`thala-ctl m5` 也沒有 resume 子命令，故經 thala-ctl 的 resume 讀不到 stdin，依讀取失敗路徑關閘並 `REFUSED`。另 `ops-log.sh` 的布林旗標清單未含 `--control-group-stdin`，此旗標不在命令列末尾時，下一個 token 會被當成旗標值，紀錄的旗標名與位置參數可能失真。待編排者指定 host 入口。 |
 | WP4-04 | pair-run 的用量解析未交付 | 2026-10-28 WP11 缺口 3 裁決 pair-run 的 copilot 用量解析屬 WP4／SP3；本基準 `thala-ctl m5 pair-run` 仍印「尚未實作」並退出 2，對照臂樣本由 owner 置於 host `docs/m5-exit/control-group/`。依程式記錄，不宣稱已交付。 |
@@ -5497,6 +5730,18 @@ WP4 的實作期回寫以 WP4 合併提交 `f1681bf`（本回寫基準 `3349ca7`
 | WP4-08 | Claude 週額度的 `trial_used_basis_points` 口徑 | 2026-10-26 再審 #7 寫「`trial_used_basis_points`＝token 合計 ÷ 換算值，向上取整」；程式先以千 token ÷ 換算值向上取整得週額度 basis point 用量，再依 §4.8 欄位語意除以包絡列上限換算為占比（萬分比），可行性閘同樣以前者比對上限。依程式記錄，兩者對上限的判定一致。 |
 | WP4-09 | report／exit-gate 未驗 `preflight_digest` | r80 裁決接受 low-backlog：digest 只在 freeze install 的 ops 列記錄；report 與 exit-gate 不驗證該 digest。ops hook 僅在 `--file` 位於 `/etc/thala/` bind 路徑時取證，其他路徑不帶 digest。未擴張為定稿阻擋條件。 |
 | WP4-10 | preflight 證據未綁凍結 digest | r80 裁決接受此已知限制並列 low-backlog。install 驗最新證據 `ready`、`evaluate_readiness(checks)` 一致及 `build_id == rc_build_id`；ops install 列記錄該證據 bytes 的 digest，但凍結紀錄本身沒有該 digest 欄位，report／exit-gate 也不驗證。 |
+
+WP8 合併後核對（實作期修訂，見 §4.15a WP8）：
+
+| ID | 偏差／缺口 | 處置（編排者裁決與程式實況） |
+|---|---|---|
+| WP8-01 | host capture 目前只擷取 IPv4 | 2026-10-27 編排者接受為已知限制；目標可見 IPv6、位址無法確認或執行中出現 IPv6 時拒絕部分證據，該 session 以 NoHostEvidence fail-closed。完整 IPv6 不在本文件包實作。 |
+| WP8-02 | 2026-10-27 裁決要求外連兩表各加 mutation_audit，已合併 migration 沒有這些觸發器 | `egress_resolutions`／`egress_verdicts` 有 append-only 守衛、schema 清單與 witness_bump／基線；只有事故三表另有 mutation_audit 觸發器。本規格按程式記錄差異、不假稱完整，後續處置由編排者決定，不改程式。 |
+| WP8-03 | 原裁決的表／欄名稱與現行 DDL 不同 | 實名採 isolation_incident_resolutions／isolation_incident_cleanups；egress_resolutions 是每 job attempt 一列的 hosts_json／ips_json／unresolved_json＋recorded_unix/seq，egress_verdicts 用 verdict_json／egress_suspect＋recorded_unix/seq，沒有原摘錄的單欄 host／addrs／resolved_unix 或 reason／evaluated_unix。§4.8／§4.13 已對齊，不改既有程式。 |
+| WP8-04 | root checkpoint 掛點與原規劃不同；需 root fixture 非普通 gates 證據 | 實際共用路徑集中 uid_lease::recover_one，在 processes_cleared 前寫 AgentExited；BeforeHarvest 用 harvest_digest_events 逐請求重算。root fixture 明示 ignore 且缺條件 fail，由 WP18／CI 顯式執行，未在本文件回寫宣稱實機通過。 |
+| WP8-05 | 未啟動事故的兩個 Failed(Sandbox) 歷史方案已撤銷 | 10-29 ISO-1～7 取代 fail_unlaunched_job 與 accept_job_result 空 runtime 特例；不加 isolation_suspect SQL 欄，job suspect 依事故歷史推導，清理失敗 UID 保持。 |
+| WP8-06 | witness 掃描未掛入 sampler，與 10-22 拆分規劃不同 | 沿已合併 WP5 Core tick 的 60 秒掃描，不重複取樣器掃描；WP8 sampler 只接包絡觀測與 egress 取樣。host audit 仍只能經 stdin，不因保留的 load_host_events 輔助函式而授權 daemon 讀 host 檔。 |
+| WP8-07 | 已合併公開型別 IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 尚未列入 EXACT_WHITELIST | 現有 Rust naming lint 依 Record 後綴接受這些型別，但將 pub struct 宣告加入規格 code block 會破壞「抽取集合＝白名單」檢查。此包以 §4.3a／§4.8 欄位表記錄精確契約，保留凍結的 naming.rs／naming_lint.rs；機械抽取白名單的同步由編排者另行授權，不把命名通過視為該同步已完成。 |
 
 其他待記項仍由各負責包與編排者後續追加，格式沿 m4 §14.6：ID｜偏差／缺口｜處置（編排者裁決）。SP1～SP5 結論、WP0 的行號重 grep 報告、input 逐 attempt 複製點核對（N-6）、Blob 降級與否、各包合併偏差各記一列；r2 追加待記：`connection.rs` 全部可寫連線開啟點清單（WP3）、`resource_capacity_wait` 取得 active 授權最小值的方式（WP7）、`volume adopt` 參數形狀（WP17）；r3 改為：F-ISO8／F-EGR9 逐組合實機證據登記（WP18、T2），codex 驗收（F-CDX4 等）不在 M5 登記範圍（m5-owner-5）。`evidence.producer_kind` 欄名已於 r2 核對為 `0002_m2.sql:104`，不再待記。r4 追加待記：SP6 結論（curl 是否在執行期 stage、旗標支援、JEV schema 與 usage 形狀、`question_revision`）、`spec_template` 的 Spec JSON 佔位符格式定稿（WP16；r7c：已記入 WP16-06）、非 `SatisfyUntilDone` 子 claim 結案是否需要 `Merge`（WP16，§11.2 第 8 點；r7c：已由 m5-owner-64 裁決，見 WP16-01）、host 紀錄與 `local_addr` 的對應實測（WP8＋WP14）。
 

@@ -1186,6 +1186,597 @@ fn m5_chd12_guard_preserves_existing_fields_assertions_and_collection_attributes
     }
 }
 
+#[test]
+fn m5_chd12_allowance_rejects_unlisted_removed_and_stale_entries() {
+    let baseline_units =
+        allowance_fixture_units("#[test]\nfn legacy_case() { assert_eq!(1, 1); }\n");
+    let baseline_line = baseline_units[0].line;
+    let delta = allowance_delta(
+        "crates/demo/tests/sample.rs",
+        "",
+        "legacy_case",
+        "crates/demo/tests/sample.rs",
+        "legacy_case",
+        &["expectation"],
+        "#[test] fn legacy_case() { assert_eq!(1, 1); }",
+        "#[test] fn legacy_case() { assert_eq!(1, 2); }",
+        baseline_line,
+        19,
+    );
+
+    let empty = r#"{"baseline":"e5a90d9","entries":[]}"#;
+    let error = compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&delta),
+        &baseline_units,
+        empty,
+    )
+    .expect_err("an unlisted expectation change must fail");
+    assert!(error.contains("unlisted"), "{error}");
+    assert!(error.contains("crates/demo/tests/sample.rs"), "{error}");
+    assert!(error.contains("legacy_case"), "{error}");
+    assert!(
+        error.contains(&format!("baseline line {baseline_line}")),
+        "{error}"
+    );
+    assert!(error.contains("candidate line 19"), "{error}");
+
+    let listed = allowance_json(
+        "crates/demo/tests/sample.rs",
+        "legacy_case",
+        "crates/demo/tests/sample.rs",
+        "legacy_case",
+        &["expectation"],
+        "#[test] fn legacy_case() { assert_eq!(1, 1); }",
+        "#[test] fn legacy_case() { assert_eq!(1, 2); }",
+    );
+    let removed = compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&delta),
+        &baseline_units,
+        empty,
+    )
+    .expect_err("removing the allowance for a still-present deviation must fail");
+    assert!(removed.contains("unlisted"), "{removed}");
+    assert!(removed.contains("legacy_case"), "{removed}");
+
+    let stale = compare_allowance_json("e5a90d9", &[], &baseline_units, &listed)
+        .expect_err("an allowance whose candidate returned to baseline must be stale");
+    assert!(stale.contains("stale"), "{stale}");
+    assert!(stale.contains("legacy_case"), "{stale}");
+    assert!(
+        stale.contains(&format!("baseline line {baseline_line}")),
+        "{stale}"
+    );
+
+    let missing_unit = allowance_json(
+        "crates/demo/tests/sample.rs",
+        "missing_case",
+        "crates/demo/tests/sample.rs",
+        "missing_case",
+        &["expectation"],
+        "#[test] fn missing_case() { assert_eq!(1, 1); }",
+        "#[test] fn missing_case() { assert_eq!(1, 2); }",
+    );
+    assert!(
+        compare_allowance_json("e5a90d9", &[], &baseline_units, &missing_unit)
+            .expect_err("a list entry for a missing baseline unit must fail")
+            .contains("baseline unit does not exist")
+    );
+
+    let mut wrong_baseline_tokens: serde_json::Value =
+        serde_json::from_str(&listed).expect("valid allowance fixture");
+    wrong_baseline_tokens["entries"][0]["before_tokens"] =
+        serde_json::Value::String("fn legacy_case () { assert_eq ! ( 99 , 99 ) ; }".to_owned());
+    assert!(compare_allowance_json(
+        "e5a90d9",
+        &[],
+        &baseline_units,
+        &wrong_baseline_tokens.to_string()
+    )
+    .expect_err("the allowance cannot replace actual baseline tokens")
+    .contains("baseline tokens do not match"));
+}
+
+#[test]
+fn m5_chd12_allowance_binds_exact_delta_and_explicit_rename() {
+    let before = "#[test] fn old_case() { assert_eq!(api::old_call(), 1); }";
+    let after = "#[test] fn new_case() { assert_eq!(api::new_call(), 1); }";
+    let baseline_units = allowance_fixture_units(before);
+    let baseline_line = baseline_units[0].line;
+    let allowed = allowance_json(
+        "crates/demo/tests/sample.rs",
+        "old_case",
+        "crates/demo/tests/sample.rs",
+        "new_case",
+        &["rename", "call_interface"],
+        before,
+        after,
+    );
+    let accepted = allowance_delta(
+        "crates/demo/tests/sample.rs",
+        "",
+        "old_case",
+        "crates/demo/tests/sample.rs",
+        "new_case",
+        &["rename", "call_interface"],
+        before,
+        after,
+        baseline_line,
+        37,
+    );
+    assert!(compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&accepted),
+        &baseline_units,
+        &allowed,
+    )
+    .is_ok());
+
+    let extra_expectation = allowance_delta(
+        "crates/demo/tests/sample.rs",
+        "",
+        "old_case",
+        "crates/demo/tests/sample.rs",
+        "new_case",
+        &["rename", "call_interface", "expectation"],
+        before,
+        "#[test] fn new_case() { assert_eq!(api::new_call(), 2); }",
+        baseline_line,
+        37,
+    );
+    assert!(
+        compare_allowance_json("e5a90d9", &[extra_expectation], &baseline_units, &allowed)
+            .expect_err("an unrelated changed expectation must remain unapproved")
+            .contains("does not exactly match")
+    );
+
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let list_path = temp.path().join("m5_chd12_allowed.json");
+    std::fs::write(&list_path, &allowed).expect("write temporary allowlist");
+    let loaded = read_allowance_json(&list_path).expect("read temporary allowlist");
+    assert_eq!(loaded, allowed);
+    assert!(compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&accepted),
+        &baseline_units,
+        &loaded,
+    )
+    .is_ok());
+
+    let malformed = [
+        r#"{"baseline":"e5a90d9","entries":[{"path":"x.rs"}]}"#,
+        r#"{"baseline":"e5a90d9","entries":[],"extra":true}"#,
+        r#"{"baseline":"e5a90d9","entries":[{"path":"x.rs","unit":"x","candidate_path":"x.rs","candidate_unit":"x","kinds":["wildcard"],"authorization":{"source":"ruling","locator":"WP16"},"before_tokens":"before","after_tokens":"after"}]}"#,
+        r#"{"baseline":"other","entries":[]}"#,
+    ];
+    for document in malformed {
+        assert!(
+            compare_allowance_json("e5a90d9", &[], &baseline_units, document).is_err(),
+            "{document}"
+        );
+    }
+    let duplicate = allowance_json(
+        "crates/demo/tests/sample.rs",
+        "old_case",
+        "crates/demo/tests/sample.rs",
+        "new_case",
+        &["rename", "call_interface"],
+        before,
+        after,
+    );
+    let mut duplicate_value: serde_json::Value =
+        serde_json::from_str(&duplicate).expect("valid duplicate fixture source");
+    let duplicate_entry = duplicate_value["entries"][0].clone();
+    duplicate_value["entries"]
+        .as_array_mut()
+        .expect("entries array")
+        .push(duplicate_entry);
+    let duplicate_entry = duplicate_value.to_string();
+    assert!(compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&accepted),
+        &baseline_units,
+        &duplicate_entry
+    )
+    .expect_err("duplicate entries must fail")
+    .contains("duplicate"));
+
+    let mut unknown_field: serde_json::Value =
+        serde_json::from_str(&allowed).expect("valid allowance fixture");
+    unknown_field["entries"][0]["unexpected"] = serde_json::Value::Bool(true);
+    assert!(compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&accepted),
+        &baseline_units,
+        &unknown_field.to_string()
+    )
+    .expect_err("unknown entry fields must fail")
+    .contains("unknown field"));
+
+    let mut invalid_path: serde_json::Value =
+        serde_json::from_str(&allowed).expect("valid allowance fixture");
+    invalid_path["entries"][0]["path"] = serde_json::Value::String("../sample.rs".to_owned());
+    assert!(compare_allowance_json(
+        "e5a90d9",
+        std::slice::from_ref(&accepted),
+        &baseline_units,
+        &invalid_path.to_string()
+    )
+    .expect_err("unsafe paths must fail")
+    .contains("valid crates Rust path"));
+}
+
+#[derive(Clone, Debug)]
+struct AllowanceDelta {
+    path: String,
+    module_path: String,
+    unit: String,
+    candidate_path: String,
+    candidate_unit: String,
+    kinds: BTreeSet<String>,
+    before_tokens: String,
+    after_tokens: String,
+    baseline_line: usize,
+    candidate_line: usize,
+}
+
+fn compare_allowance_json(
+    baseline: &str,
+    observed: &[AllowanceDelta],
+    baseline_units: &[TestUnit],
+    document: &str,
+) -> Result<(), String> {
+    if baseline != F_CHD12_BASELINE_REVISION {
+        return Err(format!(
+            "F-CHD12 baseline must be {F_CHD12_BASELINE_REVISION}, got {baseline:?}"
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|error| format!("invalid allowance JSON: {error}"))?;
+    let document_object = exact_object(&value, &["baseline", "entries"], "document")?;
+    let document_baseline = string_field(document_object, "baseline", "document")?;
+    if document_baseline != baseline {
+        return Err(format!(
+            "allowance baseline {document_baseline:?} does not match actual baseline {baseline:?}"
+        ));
+    }
+    let entries_value = document_object
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "allowance document field entries must be an array".to_owned())?;
+    let mut entries = Vec::with_capacity(entries_value.len());
+    let mut baseline_ids = BTreeSet::new();
+    let mut candidate_ids = BTreeSet::new();
+    for (index, value) in entries_value.iter().enumerate() {
+        let context = format!("entries[{index}]");
+        let object = exact_object(
+            value,
+            &[
+                "path",
+                "unit",
+                "candidate_path",
+                "candidate_unit",
+                "kinds",
+                "authorization",
+                "before_tokens",
+                "after_tokens",
+            ],
+            &context,
+        )?;
+        let path = string_field(object, "path", &context)?.to_owned();
+        let unit = string_field(object, "unit", &context)?.to_owned();
+        let candidate_path = string_field(object, "candidate_path", &context)?.to_owned();
+        let candidate_unit = string_field(object, "candidate_unit", &context)?.to_owned();
+        let before_tokens = string_field(object, "before_tokens", &context)?.to_owned();
+        let after_tokens = string_field(object, "after_tokens", &context)?.to_owned();
+        for (field, value) in [("path", &path), ("candidate_path", &candidate_path)] {
+            if !is_safe_relative_path(value)
+                || !value.starts_with("crates/")
+                || !value.ends_with(".rs")
+            {
+                return Err(format!(
+                    "{context}.{field} is not a valid crates Rust path: {value:?}"
+                ));
+            }
+        }
+        for (field, value) in [("unit", &unit), ("candidate_unit", &candidate_unit)] {
+            if value.trim().is_empty()
+                || value.starts_with(':')
+                || value.ends_with(':')
+                || value.contains(":::")
+                || value.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "{context}.{field} is not a complete unit identity: {value:?}"
+                ));
+            }
+        }
+        if before_tokens.is_empty() || after_tokens.is_empty() {
+            return Err(format!(
+                "{context} before_tokens and after_tokens must be complete nonempty units"
+            ));
+        }
+        let kinds_value = object
+            .get("kinds")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| format!("{context}.kinds must be an array"))?;
+        let mut kinds = BTreeSet::new();
+        for kind in kinds_value {
+            let kind = kind
+                .as_str()
+                .ok_or_else(|| format!("{context}.kinds entries must be strings"))?;
+            if !matches!(kind, "rename" | "expectation" | "call_interface") {
+                return Err(format!("{context} has unknown allowance kind {kind:?}"));
+            }
+            if !kinds.insert(kind.to_owned()) {
+                return Err(format!("{context} has duplicate allowance kind {kind:?}"));
+            }
+        }
+        if kinds.is_empty() {
+            return Err(format!("{context}.kinds must not be empty"));
+        }
+        let authorization = object
+            .get("authorization")
+            .ok_or_else(|| format!("{context}.authorization is required"))?;
+        let authorization_context = format!("{context}.authorization");
+        let authorization = exact_object(
+            authorization,
+            &["source", "locator"],
+            &authorization_context,
+        )?;
+        let source = string_field(authorization, "source", &authorization_context)?;
+        let locator = string_field(authorization, "locator", &authorization_context)?;
+        let locator_is_concrete = match source {
+            "spec" => locator.contains("§13.5"),
+            "spec_gap" => locator.contains("spec-gap") || locator.contains("spec_gaps"),
+            "ruling" => {
+                locator.contains("m5-owner-")
+                    || locator.contains("WP16-")
+                    || (locator.chars().any(|character| character.is_ascii_digit())
+                        && locator.contains('-'))
+            }
+            _ => false,
+        };
+        if !locator_is_concrete {
+            return Err(format!(
+                "{authorization_context} must identify a concrete §13.5 row, spec-gap decision, or ruling number/date"
+            ));
+        }
+        if !baseline_ids.insert((path.clone(), unit.clone())) {
+            return Err(format!(
+                "duplicate allowance baseline identity {path} [{unit}]"
+            ));
+        }
+        if !candidate_ids.insert((candidate_path.clone(), candidate_unit.clone())) {
+            return Err(format!(
+                "duplicate allowance candidate identity {candidate_path} [{candidate_unit}]"
+            ));
+        }
+        let baseline_unit = baseline_units.iter().find(|baseline_unit| {
+            baseline_unit.physical_path == path
+                && qualified_unit(&baseline_unit.module_path, &baseline_unit.name) == unit
+        });
+        let Some(baseline_unit) = baseline_unit else {
+            return Err(format!("baseline unit does not exist: {path} [{unit}]"));
+        };
+        if complete_unit_tokens(baseline_unit) != before_tokens {
+            return Err(format!(
+                "baseline tokens do not match {} [{}] line {}",
+                path, unit, baseline_unit.line
+            ));
+        }
+        entries.push(AllowanceEntry {
+            path,
+            unit,
+            baseline_line: baseline_unit.line,
+            candidate_path,
+            candidate_unit,
+            kinds,
+            before_tokens,
+            after_tokens,
+        });
+    }
+
+    let mut used = BTreeSet::new();
+    let mut observed_ids = BTreeSet::new();
+    for delta in observed {
+        let baseline_unit = qualified_unit(&delta.module_path, &delta.unit);
+        let diagnostic = format!(
+            "{} [{}] {}: baseline line {}, candidate {} [{}] {}: candidate line {}",
+            delta.path,
+            delta.module_path,
+            delta.unit,
+            delta.baseline_line,
+            delta.candidate_path,
+            delta.module_path,
+            delta.candidate_unit,
+            delta.candidate_line
+        );
+        if !observed_ids.insert((delta.path.clone(), baseline_unit.clone())) {
+            return Err(format!("duplicate observed deviation at {diagnostic}"));
+        }
+        let actual_baseline = baseline_units.iter().find(|unit| {
+            unit.physical_path == delta.path
+                && qualified_unit(&unit.module_path, &unit.name) == baseline_unit
+        });
+        let Some(actual_baseline) = actual_baseline else {
+            return Err(format!("baseline unit missing at {diagnostic}"));
+        };
+        if actual_baseline.line != delta.baseline_line
+            || complete_unit_tokens(actual_baseline) != delta.before_tokens
+        {
+            return Err(format!(
+                "baseline tokens or line do not match at {diagnostic}"
+            ));
+        }
+        let Some((index, entry)) = entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.path == delta.path && entry.unit == baseline_unit)
+        else {
+            return Err(format!("unlisted deviation at {diagnostic}"));
+        };
+        let candidate_unit = qualified_unit(&delta.module_path, &delta.candidate_unit);
+        if entry.candidate_path != delta.candidate_path
+            || entry.candidate_unit != candidate_unit
+            || entry.kinds != delta.kinds
+            || entry.before_tokens != delta.before_tokens
+            || entry.after_tokens != delta.after_tokens
+        {
+            return Err(format!(
+                "allowance does not exactly match deviation at {diagnostic}"
+            ));
+        }
+        if !used.insert(index) {
+            return Err(format!("duplicate allowance match at {diagnostic}"));
+        }
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if !used.contains(&index) {
+            return Err(format!(
+                "stale allowance for {} [{}] baseline line {} -> {} [{}]",
+                entry.path,
+                entry.unit,
+                entry.baseline_line,
+                entry.candidate_path,
+                entry.candidate_unit
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct AllowanceEntry {
+    path: String,
+    unit: String,
+    baseline_line: usize,
+    candidate_path: String,
+    candidate_unit: String,
+    kinds: BTreeSet<String>,
+    before_tokens: String,
+    after_tokens: String,
+}
+
+fn exact_object<'a>(
+    value: &'a serde_json::Value,
+    expected: &[&str],
+    context: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{context} must be a JSON object"))?;
+    for key in object.keys() {
+        if !expected.contains(&key.as_str()) {
+            return Err(format!("{context} has unknown field {key:?}"));
+        }
+    }
+    for key in expected {
+        if !object.contains_key(*key) {
+            return Err(format!("{context} is missing required field {key:?}"));
+        }
+    }
+    Ok(object)
+}
+
+fn string_field<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    context: &str,
+) -> Result<&'a str, String> {
+    object
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("{context}.{field} must be a nonempty string"))
+}
+
+fn qualified_unit(module_path: &str, unit: &str) -> String {
+    if module_path.is_empty() {
+        unit.to_owned()
+    } else {
+        format!("{module_path}::{unit}")
+    }
+}
+
+fn canonical_unit_tokens(source: &str) -> String {
+    let tokens = lex(source).expect("allowance fixture token source must lex");
+    normalized_token_stream(&tokens, 0..tokens.len())
+}
+
+fn complete_unit_tokens(unit: &TestUnit) -> String {
+    canonical_unit_tokens(&format!(
+        "{} {}",
+        unit.attributes.join(" "),
+        unit.normalized_tokens
+    ))
+}
+
+fn allowance_fixture_units(source: &str) -> Vec<TestUnit> {
+    inventory_files(&[("crates/demo/tests/sample.rs", source)])
+        .expect("valid baseline allowance fixture")
+}
+
+fn read_allowance_json(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn allowance_json(
+    path: &str,
+    unit: &str,
+    candidate_path: &str,
+    candidate_unit: &str,
+    kinds: &[&str],
+    before_tokens: &str,
+    after_tokens: &str,
+) -> String {
+    let kinds = kinds
+        .iter()
+        .map(|kind| serde_json::Value::String((*kind).to_owned()))
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "baseline": "e5a90d9",
+        "entries": [{
+            "path": path,
+            "unit": unit,
+            "candidate_path": candidate_path,
+            "candidate_unit": candidate_unit,
+            "kinds": kinds,
+            "authorization": { "source": "spec", "locator": "§13.5 test fixture" },
+            "before_tokens": canonical_unit_tokens(before_tokens),
+            "after_tokens": canonical_unit_tokens(after_tokens)
+        }]
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allowance_delta(
+    path: &str,
+    module_path: &str,
+    unit: &str,
+    candidate_path: &str,
+    candidate_unit: &str,
+    kinds: &[&str],
+    before_tokens: &str,
+    after_tokens: &str,
+    baseline_line: usize,
+    candidate_line: usize,
+) -> AllowanceDelta {
+    AllowanceDelta {
+        path: path.to_owned(),
+        module_path: module_path.to_owned(),
+        unit: unit.to_owned(),
+        candidate_path: candidate_path.to_owned(),
+        candidate_unit: candidate_unit.to_owned(),
+        kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+        before_tokens: canonical_unit_tokens(before_tokens),
+        after_tokens: canonical_unit_tokens(after_tokens),
+        baseline_line,
+        candidate_line,
+    }
+}
+
 /// Fixed F-CHD12 baseline. Absence fails; callers do not substitute `HEAD`.
 const F_CHD12_BASELINE_REVISION: &str = "e5a90d9";
 

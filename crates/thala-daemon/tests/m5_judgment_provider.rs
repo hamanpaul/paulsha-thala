@@ -5,11 +5,23 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use thala_daemon::config::{runtime_paths_from, DaemonConfig};
+#[cfg(unix)]
+use thala_daemon::judgment_provider::JudgmentProviderPort;
 use thala_daemon::judgment_provider::{
     build_provider_table_doctors_for_test, build_provider_table_route_for_test,
 };
+#[cfg(unix)]
+use thala_domain::agent::HarnessKind;
 use thala_domain::judgment::JudgmentPoint;
+#[cfg(unix)]
+use thala_domain::judgment::JudgmentReply;
 use thala_domain::judgment_provider::{provider_call_allowed, JudgmentCallDeferralReason};
+#[cfg(unix)]
+use thala_domain::judgment_provider::{
+    JudgmentModelRef, JudgmentOutboundRecord, JudgmentProviderRecord,
+};
+#[cfg(unix)]
+use thala_domain::persona::Persona;
 use thala_domain::projection::DoctorKind;
 
 fn daemon_config(root: &Path, providers: Vec<Value>, routes: Value) -> DaemonConfig {
@@ -254,4 +266,152 @@ fn m5_jpv13_strict_endpoint_and_config_tolerance() {
     five_row_case(root);
     unlimited_case(root);
     shape_rejections(root);
+}
+
+#[cfg(unix)]
+fn jev_record(timeout_ms: u32) -> JudgmentProviderRecord {
+    serde_json::from_value({
+        let mut row = provider_row("jev-test");
+        row["timeout_ms"] = json!(timeout_ms);
+        row["question_revision"] = json!("m5-q-1");
+        row
+    })
+    .expect("valid JEV record")
+}
+
+#[cfg(unix)]
+fn selection_body() -> JudgmentOutboundRecord {
+    JudgmentOutboundRecord::AgentModelSelection {
+        persona: Persona::Builder,
+        eligible: vec![JudgmentModelRef {
+            harness: HarnessKind::Codex,
+            model: "gpt-6.1-sol".to_owned(),
+        }],
+    }
+}
+
+#[cfg(unix)]
+fn write_fake_curl(directory: &Path, script_body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory.join("fake-curl");
+    std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{script_body}\n")).expect("write fake curl");
+    let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&path, permissions).expect("chmod fake curl");
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_wp14_jev_fake_curl_answer_and_cleanup() {
+    use thala_daemon::judgment_provider::JevProvider;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let root = root.path();
+    let body_dir = root.join("body");
+    std::fs::create_dir(&body_dir).expect("body dir");
+    let key_path = root.join("key");
+    std::fs::write(&key_path, "SENTINELabcdefgh1234\n").expect("fake key");
+    let env_path = root.join("environment");
+    let stdin_path = root.join("stdin");
+    let captured_body = root.join("request-body");
+    let script = format!(
+        "unset PWD\nenv | sed 's/=.*//' | sort > '{}'\ncat > '{}'\nbody=\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-binary ]; then body=${{2#@}}; fi\n  shift\ndone\ncat \"$body\" > '{}'\nprintf '%s\\n' '{{\"model\":\"jev-1.14.0\",\"usage\":{{\"input_tokens\":433,\"output_tokens\":75}},\"answers\":{{\"pick\":{{\"type\":\"choice\",\"choice\":\"codex:gpt-6.1-sol\",\"confidence\":0.88,\"probabilities\":{{}}}},\"usage_over_budget\":{{\"type\":\"noul\",\"noul\":0.49}}}}}}'\nprintf '127.0.0.1:43210 200 200'",
+        env_path.display(), stdin_path.display(), captured_body.display()
+    );
+    let curl_path = write_fake_curl(root, &script);
+    let provider = JevProvider::for_test(
+        jev_record(2_000),
+        curl_path,
+        body_dir.clone(),
+        key_path,
+        Vec::new(),
+        None,
+    );
+
+    let (reply, call) = provider.ask("shadow-42", &selection_body(), 1, 2_000);
+    assert!(matches!(reply, JudgmentReply::Answer { .. }), "{reply:?}");
+    assert_eq!(
+        call.outcome,
+        thala_domain::judgment_provider::JudgmentCallOutcomeKind::Answer
+    );
+    assert_eq!(call.shadow, "shadow-42");
+    assert_eq!(call.provider_id, "jev-test");
+    assert_eq!(call.attempt, 1);
+    assert_eq!(call.local_addr.as_deref(), Some("127.0.0.1:43210"));
+    assert_eq!(
+        (call.input_tokens, call.output_tokens),
+        (Some(433), Some(75))
+    );
+    assert_eq!(call.cost_micros, 0);
+    assert!(call.proxy_event.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&stdin_path).unwrap(),
+        "header = \"Authorization: Bearer SENTINELabcdefgh1234\"\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env_path).unwrap(),
+        "LANG\nPATH\n",
+        "curl env must contain only PATH and LANG"
+    );
+    let request: Value = serde_json::from_slice(&std::fs::read(&captured_body).unwrap()).unwrap();
+    assert_eq!(request["model"], "jev-latest");
+    assert_eq!(
+        std::fs::read_dir(&body_dir).unwrap().count(),
+        0,
+        "request body must be removed after curl exits"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
+    use std::time::{Duration, Instant};
+
+    use thala_daemon::judgment_provider::JevProvider;
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let root = root.path();
+    let body_dir = root.join("body");
+    std::fs::create_dir(&body_dir).expect("body dir");
+    let key_path = root.join("key");
+    std::fs::write(&key_path, "SENTINELabcdefgh1234").expect("fake key");
+    let child_pid_path = root.join("child.pid");
+    let script = format!(
+        "sleep 600 &\necho $! > '{}'\nwait",
+        child_pid_path.display()
+    );
+    let curl_path = write_fake_curl(root, &script);
+    let provider = JevProvider::for_test(
+        jev_record(500),
+        curl_path,
+        body_dir.clone(),
+        key_path,
+        Vec::new(),
+        None,
+    );
+
+    let start = Instant::now();
+    let (reply, call) = provider.ask("shadow-timeout", &selection_body(), 1, 500);
+    assert_eq!(reply, JudgmentReply::Unavailable);
+    assert_eq!(call.outcome, JudgmentCallOutcomeKind::Timeout);
+    assert!(start.elapsed() < Duration::from_millis(2_500));
+    let child_pid: u32 = std::fs::read_to_string(&child_pid_path)
+        .expect("fake curl started child")
+        .trim()
+        .parse()
+        .expect("child pid");
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    while std::path::Path::new(&format!("/proc/{child_pid}")).exists()
+        && Instant::now() < reap_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        "curl descendant {child_pid} remains after timeout"
+    );
+    assert_eq!(std::fs::read_dir(&body_dir).unwrap().count(), 0);
 }

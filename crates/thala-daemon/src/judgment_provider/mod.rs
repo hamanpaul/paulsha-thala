@@ -10,12 +10,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
-use thala_domain::ids::Seq;
 use thala_domain::judgment::{JudgmentPoint, JudgmentReply, QualificationKey};
 use thala_domain::judgment_provider::{
-    strict_endpoint_check, JudgmentCallDeferralReason, JudgmentCallOutcomeKind,
-    JudgmentOutboundRecord, JudgmentProviderCallRecord, JudgmentProviderKind,
-    JudgmentProviderRecord, JEV_ENDPOINT_HOST,
+    strict_endpoint_check, JudgmentCallDeferralReason, JudgmentOutboundRecord,
+    JudgmentProviderCallRecord, JudgmentProviderKind, JudgmentProviderRecord,
 };
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 
@@ -24,6 +22,7 @@ use crate::config::DaemonConfig;
 mod hardening;
 #[allow(dead_code)]
 mod jev;
+pub use jev::JevProvider;
 mod key;
 mod scan;
 
@@ -128,8 +127,6 @@ impl ProviderTable {
 /// 字串 `unlimited` 在反序列化前映成 `Some(u64::MAX)`（裁決 3）。kind→實作的 match 只在這裡。
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 pub(crate) fn build_provider_table(config: &DaemonConfig) -> ProviderTable {
-    let jev_ctor: fn(JudgmentProviderRecord, &DaemonConfig) -> Arc<dyn JudgmentProviderPort> =
-        configured_jev_port;
     let mut seen = BTreeSet::new();
     let mut ports = BTreeMap::new();
     let mut records = BTreeMap::new();
@@ -145,7 +142,8 @@ pub(crate) fn build_provider_table(config: &DaemonConfig) -> ProviderTable {
                 // WP14-9 只改這條臂，改指 `JevProvider::new`。
                 #[allow(clippy::single_match)]
                 let port = match record.kind {
-                    JudgmentProviderKind::Jev => jev_ctor(record.clone(), config),
+                    JudgmentProviderKind::Jev => Arc::new(JevProvider::new(record.clone(), config))
+                        as Arc<dyn JudgmentProviderPort>,
                 };
                 let id = record.provider_id.clone();
                 ports.insert(id.clone(), port);
@@ -255,70 +253,6 @@ fn credential_file_allowed(path: &str) -> bool {
         && !path.contains(':')
         && !Path::new(path).is_absolute()
         && !path.contains("..")
-}
-
-/// Jev 實作尚未落地（WP14-9）。此函式只把已通過檢查的列包成 trait 物件。
-fn configured_jev_port(
-    record: JudgmentProviderRecord,
-    _config: &DaemonConfig,
-) -> Arc<dyn JudgmentProviderPort> {
-    Arc::new(ConfiguredJevPort { record })
-}
-
-struct ConfiguredJevPort {
-    record: JudgmentProviderRecord,
-}
-
-impl JudgmentProviderPort for ConfiguredJevPort {
-    fn provider_id(&self) -> &str {
-        &self.record.provider_id
-    }
-
-    fn kind(&self) -> JudgmentProviderKind {
-        self.record.kind
-    }
-
-    fn supports(&self, point: JudgmentPoint) -> bool {
-        self.record.points.contains(&point)
-    }
-
-    fn declared_qualification(&self, point: JudgmentPoint) -> Option<QualificationKey> {
-        self.supports(point)
-            .then(|| self.record.qualification.clone())
-    }
-
-    fn ask(
-        &self,
-        shadow: &str,
-        _body: &JudgmentOutboundRecord,
-        attempt: u32,
-        _deadline_ms: u32,
-    ) -> (JudgmentReply, JudgmentProviderCallRecord) {
-        (
-            JudgmentReply::Unavailable,
-            JudgmentProviderCallRecord {
-                call_id: format!("jpc-{attempt}"),
-                provider_id: self.record.provider_id.clone(),
-                kind: self.kind(),
-                shadow: shadow.to_owned(),
-                attempt,
-                outcome: JudgmentCallOutcomeKind::Unavailable,
-                http_status: None,
-                started_unix_ms: 0,
-                finished_unix_ms: 0,
-                local_addr: None,
-                proxy_event: None,
-                endpoint_host: JEV_ENDPOINT_HOST.to_owned(),
-                model: self.record.model.clone(),
-                input_tokens: None,
-                output_tokens: None,
-                cost_micros: 0,
-                cost_estimated: false,
-                deferral: None,
-                recorded_seq: Seq(0),
-            },
-        )
-    }
 }
 
 #[cfg(test)]

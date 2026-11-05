@@ -1,16 +1,611 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
+use thala_domain::judgment_provider::JudgmentProviderKind;
 use thala_domain::judgment_provider::{
     normalize_provider_reply, strict_endpoint_check, JudgmentCallOutcomeKind,
     JudgmentEndpointRefusalReason, JudgmentModelRef, JudgmentOutboundRecord,
     JudgmentPayloadRefusalReason, JudgmentProviderRecord, JEV_ENDPOINT_HOST, JEV_ENDPOINT_PATHS,
 };
 
+#[cfg(unix)]
+use super::key::JudgmentApiKey;
+use super::JudgmentProviderPort;
+use crate::config::DaemonConfig;
+use thala_domain::ids::Seq;
+
 const QUESTION_REVISION: &str = "m5-q-1";
 const MAX_OUTBOUND_BYTES: usize = 8 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
+const JUDGMENT_UID: u32 = 23_013;
+const JUDGMENT_GID: u32 = 23_013;
+const JUDGMENT_BODY_DIR: &str = "/run/thala/judgment";
+const JUDGMENT_KEY_PATH: &str = "/run/thala/cred/jev/key";
+const JUDGMENT_CURL_PATH: &str = "curl";
+const JUDGMENT_CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(feature = "test-support")]
+const DEFAULT_JUDGMENT_PROXY_PORT: u16 = 39_443;
+
+/// JEV transport. Production paths and credentials are fixed by `new`; tests
+/// may inject only a fake executable, private temporary paths, and TLS flags.
+pub struct JevProvider {
+    record: JudgmentProviderRecord,
+    proxy_port: u16,
+    uid: Option<(u32, u32)>,
+    body_dir: PathBuf,
+    key_path: PathBuf,
+    curl_path: PathBuf,
+    extra_args: Vec<String>,
+}
+
+impl JevProvider {
+    pub(crate) fn new(record: JudgmentProviderRecord, config: &DaemonConfig) -> Self {
+        Self {
+            record,
+            proxy_port: config.judgment_proxy_port,
+            uid: Some((JUDGMENT_UID, JUDGMENT_GID)),
+            body_dir: PathBuf::from(JUDGMENT_BODY_DIR),
+            key_path: PathBuf::from(JUDGMENT_KEY_PATH),
+            curl_path: PathBuf::from(JUDGMENT_CURL_PATH),
+            extra_args: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn for_test(
+        record: JudgmentProviderRecord,
+        curl_path: impl Into<PathBuf>,
+        body_dir: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+        extra_args: Vec<String>,
+        run_as: Option<(u32, u32)>,
+    ) -> Self {
+        Self {
+            record,
+            proxy_port: DEFAULT_JUDGMENT_PROXY_PORT,
+            uid: run_as,
+            body_dir: body_dir.into(),
+            key_path: key_path.into(),
+            curl_path: curl_path.into(),
+            extra_args,
+        }
+    }
+}
+
+impl JudgmentProviderPort for JevProvider {
+    fn provider_id(&self) -> &str {
+        &self.record.provider_id
+    }
+
+    fn kind(&self) -> JudgmentProviderKind {
+        self.record.kind
+    }
+
+    fn supports(&self, point: JudgmentPoint) -> bool {
+        self.record.points.contains(&point)
+    }
+
+    fn declared_qualification(
+        &self,
+        point: JudgmentPoint,
+    ) -> Option<thala_domain::judgment::QualificationKey> {
+        self.supports(point)
+            .then(|| self.record.qualification.clone())
+    }
+
+    fn ask(
+        &self,
+        shadow: &str,
+        #[cfg(unix)] body: &JudgmentOutboundRecord,
+        #[cfg(not(unix))] _body: &JudgmentOutboundRecord,
+        attempt: u32,
+        #[cfg(unix)] deadline_ms: u32,
+        #[cfg(not(unix))] _deadline_ms: u32,
+    ) -> (
+        JudgmentReply,
+        thala_domain::judgment_provider::JudgmentProviderCallRecord,
+    ) {
+        #[cfg(unix)]
+        {
+            self.ask_unix(shadow, body, attempt, deadline_ms)
+        }
+        #[cfg(not(unix))]
+        {
+            let started = unix_millis();
+            let call = self.call_record(
+                shadow,
+                attempt,
+                CallFields {
+                    outcome: JudgmentCallOutcomeKind::TransportError,
+                    started_unix_ms: started,
+                    finished_unix_ms: unix_millis(),
+                    http_status: None,
+                    local_addr: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                },
+            );
+            (JudgmentReply::Unavailable, call)
+        }
+    }
+}
+
+struct CallFields {
+    outcome: JudgmentCallOutcomeKind,
+    started_unix_ms: u64,
+    finished_unix_ms: u64,
+    http_status: Option<u16>,
+    local_addr: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    model: Option<String>,
+}
+
+impl JevProvider {
+    #[cfg(unix)]
+    fn ask_unix(
+        &self,
+        shadow: &str,
+        body: &JudgmentOutboundRecord,
+        attempt: u32,
+        deadline_ms: u32,
+    ) -> (
+        JudgmentReply,
+        thala_domain::judgment_provider::JudgmentProviderCallRecord,
+    ) {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::process::{Command, Stdio};
+
+        let started = unix_millis();
+        let unavailable = |outcome, http_status, local_addr, input, output, model| {
+            let call = self.call_record(
+                shadow,
+                attempt,
+                CallFields {
+                    outcome,
+                    started_unix_ms: started,
+                    finished_unix_ms: unix_millis(),
+                    http_status,
+                    local_addr,
+                    input_tokens: input,
+                    output_tokens: output,
+                    model,
+                },
+            );
+            (JudgmentReply::Unavailable, call)
+        };
+
+        let key = match std::fs::read(&self.key_path)
+            .ok()
+            .and_then(|bytes| JudgmentApiKey::parse(&bytes))
+        {
+            Some(key) => key,
+            None => {
+                return unavailable(
+                    JudgmentCallOutcomeKind::Unavailable,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+        let Ok(endpoint) = endpoint_url(&self.record) else {
+            return unavailable(
+                JudgmentCallOutcomeKind::TransportError,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        };
+        let Ok(request_body) = request_body(&self.record, body) else {
+            return unavailable(
+                JudgmentCallOutcomeKind::PayloadRefused,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        };
+        if !safe_shadow_id(shadow) {
+            return unavailable(
+                JudgmentCallOutcomeKind::TransportError,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+
+        let body_path = self.body_dir.join(format!("{shadow}-{attempt}.json"));
+        let mut body_file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&body_path)
+        {
+            Ok(file) => file,
+            Err(_) => {
+                return unavailable(
+                    JudgmentCallOutcomeKind::TransportError,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+        let _body_cleanup = RemoveFile(body_path.clone());
+        if let Some((uid, gid)) = self.uid {
+            if std::os::unix::fs::chown(&body_path, Some(uid), Some(gid)).is_err() {
+                return unavailable(
+                    JudgmentCallOutcomeKind::TransportError,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        let mut permissions = match body_file.metadata() {
+            Ok(metadata) => metadata.permissions(),
+            Err(_) => {
+                return unavailable(
+                    JudgmentCallOutcomeKind::TransportError,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+        permissions.set_mode(0o600);
+        if body_file.set_permissions(permissions).is_err()
+            || body_file.write_all(&request_body).is_err()
+        {
+            return unavailable(
+                JudgmentCallOutcomeKind::TransportError,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        drop(body_file);
+
+        let mut command = Command::new(&self.curl_path);
+        command
+            .args(curl_argv_with_extra(
+                self.proxy_port,
+                self.record.timeout_ms,
+                self.record.connect_timeout_ms,
+                &body_path.to_string_lossy(),
+                &endpoint,
+                &self.extra_args,
+            ))
+            .env_clear()
+            .env("PATH", JUDGMENT_CHILD_PATH)
+            .env("LANG", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some((uid, gid)) = self.uid {
+            crate::platform::unix::apply_container_job_credentials(&mut command, uid, gid);
+        }
+        crate::platform::unix::install_session_leader(&mut command);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                return unavailable(
+                    JudgmentCallOutcomeKind::TransportError,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return unavailable(
+                JudgmentCallOutcomeKind::TransportError,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        };
+        if key.write_curl_header(&mut stdin).is_err() {
+            let _ = kill_process_group(child.id());
+            let _ = child.wait();
+            return unavailable(
+                JudgmentCallOutcomeKind::TransportError,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        drop(stdin);
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = kill_process_group(child.id());
+            let _ = child.wait();
+            return unavailable(
+                JudgmentCallOutcomeKind::TransportError,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        };
+        let output_reader = std::thread::spawn(move || read_bounded(stdout));
+        // Reserve the final 100 ms of the timeout_ms + 2 s allowance for
+        // terminating and reaping the isolated curl process group.
+        let timeout = Duration::from_millis(u64::from(deadline_ms.max(1)) + 1_900);
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(Ok(status)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(None) => {
+                    timed_out = true;
+                    let _ = kill_process_group(child.id());
+                    let _ = child.wait();
+                    break None;
+                }
+                Err(_) => {
+                    let _ = kill_process_group(child.id());
+                    break Some(child.wait());
+                }
+            }
+        };
+        let output = output_reader.join().unwrap_or_default();
+        let Some(status) = status else {
+            return unavailable(
+                JudgmentCallOutcomeKind::Timeout,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        };
+        let Ok(status) = status else {
+            let outcome = if timed_out {
+                JudgmentCallOutcomeKind::Timeout
+            } else {
+                JudgmentCallOutcomeKind::TransportError
+            };
+            return unavailable(outcome, None, None, None, None, None);
+        };
+        let (body_bytes, write_out) = split_write_out(&output);
+        let (outcome, reply, http_status, local_addr, input_tokens, output_tokens, reply_model) =
+            classify(
+                status.code().unwrap_or(1),
+                write_out,
+                body_bytes,
+                false,
+                body_point(body),
+                &self.record,
+            );
+        let call = self.call_record(
+            shadow,
+            attempt,
+            CallFields {
+                outcome,
+                started_unix_ms: started,
+                finished_unix_ms: unix_millis(),
+                http_status,
+                local_addr,
+                input_tokens,
+                output_tokens,
+                model: reply_model,
+            },
+        );
+        (reply, call)
+    }
+
+    fn call_record(
+        &self,
+        shadow: &str,
+        attempt: u32,
+        fields: CallFields,
+    ) -> thala_domain::judgment_provider::JudgmentProviderCallRecord {
+        thala_domain::judgment_provider::JudgmentProviderCallRecord {
+            call_id: format!("jpc-{attempt}"),
+            provider_id: self.record.provider_id.clone(),
+            kind: self.record.kind,
+            shadow: shadow.to_owned(),
+            attempt,
+            outcome: fields.outcome,
+            http_status: fields.http_status,
+            started_unix_ms: fields.started_unix_ms,
+            finished_unix_ms: fields.finished_unix_ms,
+            local_addr: fields.local_addr,
+            proxy_event: None,
+            endpoint_host: JEV_ENDPOINT_HOST.to_owned(),
+            model: fields.model.unwrap_or_else(|| self.record.model.clone()),
+            input_tokens: fields.input_tokens,
+            output_tokens: fields.output_tokens,
+            cost_micros: 0,
+            cost_estimated: false,
+            deferral: None,
+            recorded_seq: Seq(0),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn body_point(body: &JudgmentOutboundRecord) -> JudgmentPoint {
+    match body {
+        JudgmentOutboundRecord::AgentModelSelection { .. } => JudgmentPoint::AgentModelSelection,
+        JudgmentOutboundRecord::SizingAndUsageForecast { .. } => {
+            JudgmentPoint::SizingAndUsageForecast
+        }
+        JudgmentOutboundRecord::CostControlOptionEvaluation { .. } => {
+            JudgmentPoint::CostControlOptionEvaluation
+        }
+        JudgmentOutboundRecord::ModelCapabilityEvidence { .. } => {
+            JudgmentPoint::ModelCapabilityEvidence
+        }
+    }
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn safe_shadow_id(shadow: &str) -> bool {
+    !shadow.is_empty()
+        && shadow
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+#[cfg(unix)]
+struct RemoveFile(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RemoveFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn read_bounded(mut reader: impl std::io::Read) -> Vec<u8> {
+    let prefix_limit = MAX_REPLY_BYTES + 1;
+    let suffix_limit = 2_048;
+    let mut prefix = Vec::with_capacity(prefix_limit);
+    let mut suffix = VecDeque::with_capacity(suffix_limit);
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                for byte in &chunk[..read] {
+                    if prefix.len() < prefix_limit {
+                        prefix.push(*byte);
+                    } else {
+                        if suffix.len() == suffix_limit {
+                            suffix.pop_front();
+                        }
+                        suffix.push_back(*byte);
+                    }
+                }
+            }
+        }
+    }
+    prefix.extend(suffix);
+    prefix
+}
+
+#[cfg(unix)]
+fn split_write_out(output: &[u8]) -> (&[u8], &str) {
+    let Some(separator) = output.iter().rposition(|byte| *byte == b'\n') else {
+        return (&[], "");
+    };
+    (
+        &output[..separator],
+        std::str::from_utf8(&output[separator + 1..]).unwrap_or(""),
+    )
+}
+
+#[cfg(unix)]
+fn curl_argv_with_extra(
+    proxy_port: u16,
+    timeout_ms: u32,
+    connect_timeout_ms: u32,
+    body_path: &str,
+    url: &str,
+    extra_args: &[String],
+) -> Vec<String> {
+    let omit_proxy = extra_args.iter().any(|arg| arg == "omit_proxy");
+    let mut argv = curl_argv(proxy_port, timeout_ms, connect_timeout_ms, body_path, url);
+    if omit_proxy {
+        argv.drain(1..4);
+    }
+    let mut safe_args = Vec::new();
+    let mut index = 0;
+    while index < extra_args.len() {
+        match extra_args[index].as_str() {
+            "omit_proxy" => index += 1,
+            flag @ ("--cacert" | "--resolve") if index + 1 < extra_args.len() => {
+                let value = &extra_args[index + 1];
+                if !value.is_empty()
+                    && !value.starts_with('-')
+                    && !value
+                        .bytes()
+                        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                {
+                    safe_args.push(flag.to_owned());
+                    safe_args.push(value.clone());
+                }
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    let insertion = argv
+        .iter()
+        .position(|arg| arg == "--data-binary")
+        .unwrap_or(argv.len());
+    argv.splice(insertion..insertion, safe_args);
+    argv
+}
+
+#[cfg(unix)]
+fn kill_process_group(process_id: u32) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = std::process::Command::new("/bin/kill");
+    command
+        .args(["-KILL", "--", &format!("-{process_id}")])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let status = command.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "failed to terminate curl process group",
+        ))
+    }
+}
 
 fn parse_write_out(s: &str) -> (Option<String>, Option<u16>, Option<u16>) {
     let mut fields = s.split_ascii_whitespace();
@@ -238,7 +833,7 @@ fn curl_argv(
         "-K".to_owned(),
         "-".to_owned(),
         "-w".to_owned(),
-        "%{local_ip}:%{local_port} %{http_connect} %{http_code}".to_owned(),
+        "\\n%{local_ip}:%{local_port} %{http_connect} %{http_code}".to_owned(),
         "--data-binary".to_owned(),
         format!("@{body_path}"),
         url.to_owned(),
@@ -580,7 +1175,7 @@ mod tests {
                 "-K",
                 "-",
                 "-w",
-                "%{local_ip}:%{local_port} %{http_connect} %{http_code}",
+                "\\n%{local_ip}:%{local_port} %{http_connect} %{http_code}",
                 "--data-binary",
                 "@/tmp/body.json",
                 "https://api.typesafe.ai/v1/systemone",

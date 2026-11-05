@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use thala_domain::job::JobRef;
+use thala_domain::{agent::HarnessKind, trial::ReadinessOutcomeKind};
 
 use crate::agents::{HarnessCommandTable, HarnessConfigFileRecord};
 use crate::config::{DaemonConfig, DeploymentKind};
@@ -21,6 +22,32 @@ const AUTH_LINK_NAME: &str = "auth.json";
 const PARENT_MODE: u32 = 0o711;
 #[cfg(unix)]
 const ROOT_MODE: u32 = 0o1770;
+
+/// 判定容器 codex 的 M5 派工閘；local 部署不受此閘約束。
+pub fn codex_container_dispatch_readiness(config: &DaemonConfig) -> (ReadinessOutcomeKind, String) {
+    use ReadinessOutcomeKind::{Fail, Note};
+
+    if config.deployment != DeploymentKind::Container {
+        return (Note, "Local 部署不適用".to_owned());
+    }
+
+    let codex_enabled = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .is_some_and(|table| table.dispatch_enabled);
+    if codex_enabled {
+        (
+            Fail,
+            "容器 codex 在 M6 codex 驗收前不得派工（I-CX2）".to_owned(),
+        )
+    } else {
+        (
+            Note,
+            "容器 codex 停派至 M6 codex 驗收（m5-owner-5、m5-owner-62）".to_owned(),
+        )
+    }
+}
 
 /// 版面 L 的每 job 根目錄。只計算路徑，不碰檔案系統。
 pub fn config_root_for(config: &DaemonConfig, job: &JobRef) -> PathBuf {
@@ -288,7 +315,7 @@ mod tests {
     use thala_domain::ids::JobId;
     use thala_domain::job::JobRef;
 
-    use super::{config_root_for, write_job_config_files};
+    use super::{codex_container_dispatch_readiness, config_root_for, write_job_config_files};
     use crate::agents::{load_harness_command_table, HarnessCommandTable};
     use crate::config::{DaemonConfig, DeploymentKind};
 
@@ -342,6 +369,20 @@ mod tests {
     fn codex_table() -> HarnessCommandTable {
         load_harness_command_table(format!("{}/harness/codex.json", env!("CARGO_MANIFEST_DIR")))
             .expect("shipped codex table")
+    }
+
+    #[test]
+    fn m5_codex_dispatch_readiness_local_is_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path(), DeploymentKind::Local);
+
+        assert_eq!(
+            codex_container_dispatch_readiness(&config),
+            (
+                thala_domain::trial::ReadinessOutcomeKind::Note,
+                "Local 部署不適用".to_owned()
+            )
+        );
     }
 
     fn prepare_runtime(config: &DaemonConfig) -> PathBuf {

@@ -163,12 +163,56 @@ fn m5_cdx3_container_codex_argv_still_danger_full_access_no_other_relaxation() {
 #[test]
 fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
     let (_temp, config) = generated_container_config();
-    let codex = config
+    let mut config = config;
+    let codex_config_files = config
         .harness_tables
         .iter()
         .find(|table| table.harness == HarnessKind::Codex)
-        .expect("container codex harness table");
-    assert!(!codex.dispatch_enabled, "container codex must ship stopped");
+        .expect("container codex harness table")
+        .config_files
+        .clone();
+    assert!(
+        !config
+            .harness_tables
+            .iter()
+            .find(|table| table.harness == HarnessKind::Codex)
+            .expect("container codex harness table")
+            .dispatch_enabled,
+        "container codex must ship stopped"
+    );
+    assert_eq!(
+        thala_daemon::harness_config::codex_container_dispatch_readiness(&config),
+        (
+            thala_domain::trial::ReadinessOutcomeKind::Note,
+            "容器 codex 停派至 M6 codex 驗收（m5-owner-5、m5-owner-62）".to_owned()
+        )
+    );
+
+    config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .expect("container codex harness table")
+        .dispatch_enabled = true;
+    assert_eq!(
+        thala_daemon::harness_config::codex_container_dispatch_readiness(&config),
+        (
+            thala_domain::trial::ReadinessOutcomeKind::Fail,
+            "容器 codex 在 M6 codex 驗收前不得派工（I-CX2）".to_owned()
+        ),
+        "enabled codex must fail closed before the evidence gate"
+    );
+    config
+        .harness_tables
+        .retain(|table| table.harness != HarnessKind::Codex);
+    assert_eq!(
+        thala_daemon::harness_config::codex_container_dispatch_readiness(&config),
+        (
+            thala_domain::trial::ReadinessOutcomeKind::Note,
+            "容器 codex 停派至 M6 codex 驗收（m5-owner-5、m5-owner-62）".to_owned()
+        ),
+        "missing codex table must remain stopped"
+    );
 
     let shipped_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("harness");
     let shipped = load_harness_command_tables(&shipped_dir).expect("load shipped tables");
@@ -181,7 +225,7 @@ fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
         "Local codex remains enabled"
     );
     assert_eq!(
-        codex.config_files, shipped_codex.config_files,
+        codex_config_files, shipped_codex.config_files,
         "container transform preserves codex config_files"
     );
 }

@@ -1,5 +1,8 @@
 //! M5 WP6-5 report fixtures: real store writes through the real CLI, all state in tempdir.
 
+#[cfg(all(unix, feature = "test-support"))]
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -133,6 +136,19 @@ impl Fixture {
     fn for_finalize() -> Self {
         Self::with_freeze(|freeze| {
             freeze.issue_registry_digest = Digest::of(&registry(&freeze.target_repo));
+        })
+    }
+
+    fn for_formal_host_finalize() -> Self {
+        Self::with_freeze(|freeze| {
+            freeze.issue_registry_digest = Digest::of(&registry(&freeze.target_repo));
+            freeze
+                .command_map
+                .push(thala_domain::intervention::CommandClassRecord {
+                    command: "exec report".into(),
+                    flag_names: vec!["--finalize".into()],
+                    kinds: BTreeSet::new(),
+                });
         })
     }
 
@@ -4969,6 +4985,16 @@ mod finalize_fixture_tests {
         faults: &AcceptanceFaults,
         start: u64,
     ) {
+        trial_acceptance_at_runtime(fixture, evidence, faults, start, "acceptance");
+    }
+
+    fn trial_acceptance_at_runtime(
+        fixture: &Fixture,
+        evidence: &Evidence,
+        faults: &AcceptanceFaults,
+        start: u64,
+        runtime_instance_id: &str,
+    ) {
         use thala_domain::authorization::AgentModel;
         use thala_domain::ids::{ReservationId, StageId};
         use thala_domain::job::{
@@ -5047,7 +5073,7 @@ mod finalize_fixture_tests {
             };
             write::insert_job(&fixture.store, &job).unwrap();
             let runtime = RuntimeEnvelope {
-                runtime_instance_id: "acceptance".into(),
+                runtime_instance_id: runtime_instance_id.into(),
                 pid: 100 + index as u64,
                 process_start_time: 1,
                 process_group_id: 100 + index as u64,
@@ -6970,6 +6996,81 @@ mod finalize_fixture_tests {
     /// 所有定稿需要的 cohort、並行探針／摘要、ops 簽收、價格表、對照 raw、最後 build 子集與簽註均由既有 store API
     /// 或既有 evidence 格式準備。不修改 CLI 回傳的 CohortReportView，不清 blockers，不把 helper 計算結果當 CLI 成功。
     fn setup_formal_finalize_fixture() -> FormalFinalizeFixture {
+        setup_formal_finalize_fixture_with_preflight(|_| {})
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    fn observe_daemon_witness_scan(fixture: &Fixture) -> Result<(), String> {
+        use std::thread;
+        use std::time::{Duration, Instant};
+        use thala_domain::intervention::InterventionSourceKind;
+
+        // Run before synthetic launched jobs are installed. The daemon uses this report's actual
+        // store, and the intact runtime epoch guard remains part of the acceptance.
+        let runtime = common::TestRuntime::new().map_err(|error| error.to_string())?;
+        let mut config = common::daemon_config(&runtime).map_err(|error| error.to_string())?;
+        let state_db = fixture.root.path().join("state.sqlite");
+        config.paths.state_db = state_db.to_string_lossy().into_owned();
+        let state_dir = std::path::PathBuf::from(&config.paths.state_dir);
+        let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
+            .map_err(|error| format!("spawn real daemon and Core: {error}"))?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let doctor_path = state_dir.join("daemon-doctor.json");
+        let mut first_doctor_write = None;
+        loop {
+            if let Some(status) = daemon.try_wait().map_err(|error| error.to_string())? {
+                return Err(format!(
+                    "daemon exited before a tick: {status}; {}",
+                    common::daemon::stderr_text(&daemon)
+                ));
+            }
+            let ready = state_dir.join("daemon-ready.json").is_file();
+            let core = state_dir.join("core-runtime.json").is_file();
+            let doctor_modified = fs::metadata(&doctor_path)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            if ready && core {
+                if let Some(modified) = doctor_modified {
+                    match first_doctor_write {
+                        None => first_doctor_write = Some(modified),
+                        Some(first) if modified > first => break,
+                        _ => {}
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "daemon tick/Core readiness timed out: {}",
+                    common::daemon::core_restart_diagnostic(&mut daemon, &runtime)
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let witness_conn = open_path(&state_db).map_err(|error| error.to_string())?;
+        let verdicts = facts::witness_check(&witness_conn).map_err(|error| error.to_string())?;
+        if !verdicts.is_empty() {
+            return Err(format!(
+                "daemon witness result must be consistent: {verdicts:?}"
+            ));
+        }
+        let interventions =
+            facts::load_interventions(&witness_conn).map_err(|error| error.to_string())?;
+        if interventions
+            .iter()
+            .any(|row| row.source == InterventionSourceKind::DetectedByWitness)
+        {
+            return Err(
+                "consistent daemon witness scan wrote a detected-by-witness intervention".into(),
+            );
+        }
+        drop(witness_conn);
+        drop(daemon);
+        Ok(())
+    }
+
+    fn setup_formal_finalize_fixture_with_preflight(
+        preflight: impl FnOnce(&Fixture),
+    ) -> FormalFinalizeFixture {
         use thala_domain::authorization::AgentModel;
         use thala_domain::budget::{
             Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, SettlementKey, Units,
@@ -6985,7 +7086,8 @@ mod finalize_fixture_tests {
         use thala_domain::ship_candidate::TargetTip;
         use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
-        let mut fixture = Fixture::for_finalize();
+        let mut fixture = Fixture::for_formal_host_finalize();
+        preflight(&fixture);
 
         // 1. 真本機 git target repo（config.repo_dir）：base, m5-trial, m5-evidence 分支與 host audit ref。
         let repo_dir = fixture.root.path().join("managed");
@@ -7186,7 +7288,21 @@ mod finalize_fixture_tests {
 
         // 7. 並行探針、egress summary 與 host egress evidence（重用 trial_acceptance_at，started 跨過 2400 秒）
         let started = now().saturating_sub(2_400);
-        trial_acceptance_at(&fixture, &evidence, &AcceptanceFaults::default(), started);
+        let runtime_instance_id: String = fixture
+            .store
+            .query_row(
+                "SELECT coalesce((SELECT runtime_instance_id FROM runtime_instances ORDER BY created_seq DESC LIMIT 1), 'acceptance')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        trial_acceptance_at_runtime(
+            &fixture,
+            &evidence,
+            &AcceptanceFaults::default(),
+            started,
+            &runtime_instance_id,
+        );
 
         // 8. 重用子項 1 的 store 並行視窗、預留對帳、queue telemetry 與 git target tip 事實
         let next_seq = || -> Seq {
@@ -7522,6 +7638,328 @@ mod finalize_fixture_tests {
             evidence_before,
             "finalize 不得新增 store evidence 列"
         );
+    }
+
+    /// WP6 子項 13/14：正式 host `thala-ctl exec report`→stdin→候選 binary→finalize 全鏈。
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn m5_report_host_ops_to_daemon_finalize_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::process::Stdio;
+        let mut daemon_scan = None;
+        let f = setup_formal_finalize_fixture_with_preflight(|fixture| {
+            daemon_scan = Some(observe_daemon_witness_scan(fixture));
+        });
+
+        // Docker adapter 僅在 tempdir；它保留 Docker argv/stdin/exit contract，並把呼叫交給真候選 thala。
+        let host_temp = tempfile::tempdir().expect("host transport tempdir");
+        let root = host_temp.path();
+        let bin = root.join("host-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let docker_log = root.join("docker-argv.log");
+        let stdin_capture = root.join("report-stdin.jsonl");
+        let docker = bin.join("docker");
+        fs::write(
+            &docker,
+            r##"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${DOCKER_LOG:?}"
+[[ "${1:-}" == exec ]] || exit 125
+shift
+interactive=0
+while (($#)); do
+  case "$1" in
+    -i) interactive=1; shift ;;
+    -e|--user) shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+[[ "${1:-}" == "$THALA_CONTAINER" ]] || exit 125
+shift
+[[ "${1:-}" == sh ]] || exit 125
+shift
+[[ "${1:-}" == -c ]] || exit 125
+shift 2
+shift # shell $0 (thala-ctl)
+[[ "${1:-}" == thala ]] || exit 125
+shift
+if [[ " $* " == *" report "* ]]; then
+  if (( interactive )); then
+    if tee "$THALA_STDIN_CAPTURE" | env -u THALA_OPS_LOG "$THALA_TEST_BIN" --config "$THALA_TEST_CONFIG" "$@"; then status=0; else status=$?; fi
+  else
+    if env -u THALA_OPS_LOG "$THALA_TEST_BIN" --config "$THALA_TEST_CONFIG" "$@" </dev/null; then status=0; else status=$?; fi
+  fi
+else
+  if env -u THALA_OPS_LOG "$THALA_TEST_BIN" --config "$THALA_TEST_CONFIG" "$@" </dev/null; then status=0; else status=$?; fi
+fi
+case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host_root = root.join("host");
+        let audit_dir = host_root.join("audit");
+        fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join("ops.jsonl");
+        fs::write(&audit_path, &f.ops_input).unwrap();
+        fs::set_permissions(&audit_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let ctl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/container/thala-ctl");
+        let test_bin = PathBuf::from(env!("CARGO_BIN_EXE_thala"));
+        let test_config = f.fixture.root.path().join("config.json");
+
+        let run_host_report = |arguments: &[&str], caller_stdin: &[u8]| {
+            let mut child = Command::new("bash")
+                .arg("-c")
+                .arg("thala_disk_free_bytes() { printf '%s\\n' 100000000000; }; export -f thala_disk_free_bytes; exec \"$THALA_TEST_CTL\" \"$@\"")
+                .arg("thala-ctl")
+                .args(arguments)
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", root)
+                .env("THALA_TEST_CTL", &ctl)
+                .env("THALA_TEST_BIN", &test_bin)
+                .env("THALA_TEST_CONFIG", &test_config)
+                .env("THALA_STDIN_CAPTURE", &stdin_capture)
+                .env("THALA_HOST_ROOT", &host_root)
+                .env("THALA_IMAGE", "thala-test:local")
+                .env("THALA_CONTAINER", "thala-runtime")
+                .env("THALA_HOST_ROOT_FSTYPE", "ext4")
+                .env("THALA_HOST_DISK_PATHS", "/var/lib/docker")
+                .env("THALA_HOST_DISK_CRITICAL_GIB", "100")
+                .env("THALA_HOST_DISK_HYSTERESIS_GIB", "20")
+                .env("DOCKER_LOG", &docker_log)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn actual thala-ctl script");
+            child.stdin.take().unwrap().write_all(caller_stdin).unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let before_evidence = evidence_rows(&f.fixture);
+        let caller_data = b"CALLER-STDIN-MUST-NOT-REPLACE-HOST-AUDIT\n";
+        let cohort = run_host_report(
+            &[
+                "exec",
+                "report",
+                "--cohort",
+                "--format",
+                "json",
+                "--forge-wait-secs",
+                "0",
+                "--signoffs",
+                f.signoffs_path.to_str().unwrap(),
+                "--control-group",
+                f.control_dir.to_str().unwrap(),
+            ],
+            caller_data,
+        );
+        let cohort_stdout = String::from_utf8_lossy(&cohort.stdout);
+        assert!(
+            cohort.status.success(),
+            "host cohort report failed: {cohort_stdout} {}",
+            String::from_utf8_lossy(&cohort.stderr)
+        );
+        let cohort_json = cohort_stdout
+            .lines()
+            .skip(1)
+            .map(|line| line.strip_prefix("  ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cohort_report: CohortReportView =
+            serde_json::from_str(&cohort_json).unwrap_or_else(|error| {
+                panic!("host cohort output must contain report JSON: {error}: {cohort_stdout}")
+            });
+        assert_eq!(cohort_report.operator_audit, OperatorAuditVerdict::Clean);
+        assert_eq!(cohort_report.items.len(), 5);
+        assert_eq!(cohort_report.control.len(), 1);
+        assert!(cohort_report.signoff_gaps.is_empty());
+        assert_eq!(
+            fs::read(&stdin_capture).unwrap(),
+            fs::read(&audit_path).unwrap(),
+            "report must consume host audit file via stdin"
+        );
+        assert!(
+            !fs::read(&stdin_capture)
+                .unwrap()
+                .windows(caller_data.len())
+                .any(|w| w == caller_data),
+            "caller stdin must not replace host audit"
+        );
+
+        let finalize = run_host_report(
+            &[
+                "exec",
+                "report",
+                "--finalize",
+                "--bypass-audit",
+                "--target-ref",
+                "m5-trial",
+                "--host-egress",
+                f.host_egress_dir.to_str().unwrap(),
+                "--signoffs",
+                f.signoffs_path.to_str().unwrap(),
+                "--forge-wait-secs",
+                "0",
+                "--out",
+                f.evidence.out.to_str().unwrap(),
+            ],
+            caller_data,
+        );
+        let finalize_stdout = String::from_utf8_lossy(&finalize.stdout);
+        assert!(
+            finalize.status.success(),
+            "host finalize failed: {finalize_stdout} {}",
+            String::from_utf8_lossy(&finalize.stderr)
+        );
+        assert!(
+            finalize_stdout.contains("定稿完成：manifest.json 列"),
+            "host finalize must expose success: {finalize_stdout}"
+        );
+        let host_ops = fs::read(&audit_path).unwrap();
+        assert_eq!(
+            fs::read(&stdin_capture).unwrap(),
+            host_ops,
+            "finalize must consume the current host audit file"
+        );
+        assert!(host_ops.starts_with(f.ops_input.as_bytes()));
+        let transport = fs::read_to_string(&docker_log).unwrap();
+        assert!(
+            transport.contains("--ops-stdin"),
+            "selector must append --ops-stdin: {transport}"
+        );
+        assert!(
+            transport.contains("THALA_OPS_LOG="),
+            "transport must clear container-side audit path: {transport}"
+        );
+        assert!(
+            !transport.contains(host_root.to_string_lossy().as_ref()),
+            "host audit path must not be mounted or passed into container: {transport}"
+        );
+        assert!(
+            !transport.contains("-v ") && !transport.contains("--mount"),
+            "host audit must not be mounted: {transport}"
+        );
+
+        let report_path = f.evidence.out.join("report.json");
+        let report_bytes = fs::read(&report_path).unwrap();
+        let report_view: CohortReportView = serde_json::from_slice(&report_bytes).unwrap();
+        assert!(
+            report_view.finalizable,
+            "the real report must pass its lock"
+        );
+        assert!(
+            report_view.blockers.is_empty(),
+            "unexpected blockers: {:?}",
+            report_view.blockers
+        );
+        assert_eq!(
+            report_view.items.len(),
+            5,
+            "the frozen cohort is loaded from store"
+        );
+        assert_eq!(
+            report_view.control.len(),
+            1,
+            "the control sample is preserved"
+        );
+        assert!(
+            report_view.signoff_gaps.is_empty(),
+            "batch signoffs must validate"
+        );
+        for required in [
+            "control-group/owner#repo#12.json",
+            "control-group/raw/owner#repo#12.direct-subagent.jsonl",
+            "price-table.json",
+            "report.json",
+            "report.md",
+            "follow-up-issues.json",
+        ] {
+            assert!(
+                f.evidence.out.join(required).is_file(),
+                "missing finalized report input/output {required}"
+            );
+        }
+        let manifest: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(f.evidence.out.join("manifest.json")).unwrap())
+                .unwrap();
+        for (relative, digest) in manifest {
+            assert_eq!(
+                digest,
+                sha256_hex(&fs::read(f.evidence.out.join(&relative)).unwrap()),
+                "manifest digest mismatch for {relative}"
+            );
+        }
+        assert_eq!(
+            evidence_rows(&f.fixture),
+            before_evidence,
+            "host report/finalize must not add store evidence or a finalize record"
+        );
+
+        // 同一 host entry 的負例沿用此成功 fixture：移除批次簽註後，真 report 必須拒絕且不落定稿輸出。
+        for name in [
+            "report.json",
+            "report.md",
+            "follow-up-issues.json",
+            "manifest.json",
+        ] {
+            fs::remove_file(f.evidence.out.join(name)).unwrap();
+        }
+        fs::write(&f.signoffs_path, b"[]\n").unwrap();
+        let refused = run_host_report(
+            &[
+                "exec",
+                "report",
+                "--finalize",
+                "--bypass-audit",
+                "--target-ref",
+                "m5-trial",
+                "--host-egress",
+                f.host_egress_dir.to_str().unwrap(),
+                "--signoffs",
+                f.signoffs_path.to_str().unwrap(),
+                "--forge-wait-secs",
+                "0",
+                "--out",
+                f.evidence.out.to_str().unwrap(),
+            ],
+            caller_data,
+        );
+        let refused_stdout = String::from_utf8_lossy(&refused.stdout);
+        assert_eq!(
+            refused.status.code(),
+            Some(3),
+            "blocker must map to host REFUSED: {refused_stdout}"
+        );
+        assert!(
+            refused_stdout.contains("REFUSED"),
+            "host must report REFUSED: {refused_stdout}"
+        );
+        for name in [
+            "report.json",
+            "report.md",
+            "follow-up-issues.json",
+            "manifest.json",
+        ] {
+            assert!(
+                !f.evidence.out.join(name).exists(),
+                "blocker must not write {name}"
+            );
+        }
+        assert_eq!(
+            evidence_rows(&f.fixture),
+            before_evidence,
+            "refused finalize must not add evidence"
+        );
+        if let Err(error) = daemon_scan.expect("daemon witness result") {
+            panic!("real daemon/Core tick and witness scan are required: {error}");
+        }
     }
 
     /// WP6 5/6：以每案獨立的乾淨 evidence 目錄，分別製造 I-AUD、receipt／witness 不符、FreezeDrift、未定價與簽註缺口，

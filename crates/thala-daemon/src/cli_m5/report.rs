@@ -28,8 +28,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thala_domain::measurement::{CohortReportView, PriceTableRecord};
 use thala_store::facts::{
     judgment_provider_cost_total, load_active_measurement_freeze, load_cohort_items,
-    load_follow_up_issue_checks, load_parallel_windows, load_queue_telemetry,
-    load_reservation_audit,
+    load_follow_up_issue_checks, load_model_evidence, load_parallel_windows, load_queue_telemetry,
+    load_reservation_audit, load_shadow_audit,
 };
 
 use crate::cli::CliError;
@@ -273,8 +273,8 @@ pub(crate) fn run(
         parallel_windows,
         reservation_audit,
         queue,
-        shadow: Vec::new(),
-        model_evidence: Vec::new(),
+        shadow: load_shadow_audit(&transaction).map_err(|_| CliError::Store)?,
+        model_evidence: load_model_evidence(&transaction).map_err(|_| CliError::Store)?,
         operator_audit: operator_audit.verdict,
         witness: Vec::new(),
         direct_rescue_violations: Vec::new(),

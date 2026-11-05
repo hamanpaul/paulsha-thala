@@ -6139,3 +6139,383 @@ mod finalize_fixture_tests {
         }
     }
 }
+
+fn qualification_key() -> thala_domain::judgment::QualificationKey {
+    thala_domain::judgment::QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "d".into(),
+        dataset_rev: "x".into(),
+    }
+}
+
+fn shadow_selection_input(
+    claim: &ClaimId,
+    index: usize,
+) -> thala_domain::capability::ShadowInputRecord {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::judgment::{JudgmentInput, JudgmentPoint, JudgmentRequest};
+    use thala_domain::persona::Persona;
+
+    let request = JudgmentRequest {
+        point: JudgmentPoint::AgentModelSelection,
+        claim: Some(claim.clone()),
+        input: JudgmentInput::AgentSelection {
+            persona: Persona::Builder,
+            eligible: vec![AgentModel {
+                harness: "claude".into(),
+                model: format!("haiku-{index}"),
+            }],
+        },
+    };
+    thala_domain::capability::ShadowInputRecord {
+        id: String::new(),
+        claim: claim.clone(),
+        job: None,
+        request_digest: Digest::of(&request),
+        request,
+        actual: serde_json::json!("haiku"),
+        feature_schema_revision: "f1".into(),
+        recorded_unix: 100,
+        recorded_seq: Seq(0),
+    }
+}
+
+fn record_converged_answer(store: &rusqlite::Connection, shadow: &str, index: usize) {
+    use thala_domain::capability::ShadowResultRecord;
+    use thala_domain::judgment::JudgmentReply;
+    use thala_domain::judgment_provider::{
+        JudgmentCallOutcomeKind, JudgmentProviderCallRecord, JudgmentProviderKind,
+        JudgmentProxyEventRecord,
+    };
+
+    let event = write::record_judgment_proxy_event(
+        store,
+        &JudgmentProxyEventRecord {
+            event_id: String::new(),
+            peer_addr: format!("127.0.0.1:{}", 40_000 + index),
+            peer_uid: Some(23_013),
+            target: Some("api.typesafe.ai:443".into()),
+            refusal: None,
+            upstream_local_addr: Some("172.17.0.2:5000".into()),
+            upstream_remote_addr: Some("1.2.3.4:443".into()),
+            opened_unix_ms: 1_000,
+            closed_unix_ms: 1_200,
+            bytes_up: 1,
+            bytes_down: 1,
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap();
+    let qualification = qualification_key();
+    write::record_judgment_shadow_result(
+        store,
+        &JudgmentProviderCallRecord {
+            call_id: String::new(),
+            provider_id: "jev".into(),
+            kind: JudgmentProviderKind::Jev,
+            shadow: shadow.into(),
+            attempt: 1,
+            outcome: JudgmentCallOutcomeKind::Answer,
+            http_status: Some(200),
+            started_unix_ms: 1_000,
+            finished_unix_ms: 1_100,
+            local_addr: Some(event.peer_addr.clone()),
+            proxy_event: Some(event.event_id),
+            endpoint_host: "api.typesafe.ai".into(),
+            model: "jev-latest".into(),
+            input_tokens: None,
+            output_tokens: None,
+            cost_micros: 5,
+            cost_estimated: true,
+            deferral: None,
+            recorded_seq: Seq(0),
+        },
+        &ShadowResultRecord {
+            shadow: shadow.into(),
+            provider_id: "jev".into(),
+            final_call: String::new(),
+            requested: qualification.clone(),
+            reply: JudgmentReply::Answer {
+                value: serde_json::json!("haiku"),
+                qualification,
+            },
+            agrees: None,
+            evaluated_unix: 200,
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap();
+}
+
+/// `total` 個選模輸入，前 `converged` 個寫入結果；其餘維持 pending。
+fn record_shadow_inputs(fixture: &Fixture, claim: &ClaimId, total: usize, converged: usize) {
+    let mut ids = Vec::new();
+    for index in 0..total {
+        let input =
+            write::record_shadow_input(&fixture.store, &shadow_selection_input(claim, index))
+                .unwrap()
+                .unwrap();
+        ids.push(input.id);
+    }
+    for (index, shadow) in ids.iter().take(converged).enumerate() {
+        record_converged_answer(&fixture.store, shadow, index);
+    }
+}
+
+fn insert_origin_job(fixture: &Fixture, claim: &str) {
+    // 來源 job 只滿足 evidence 外鍵。它不屬於 cohort，報表不會解析這份最小 manifest。
+    fixture
+        .store
+        .execute(
+            "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch,
+               spec_id, spec_version, workflow_identity, authorization_version, created_seq)
+             SELECT 'origin-claim', 'origin-claim', NULL, NULL, 'other/repo', 'main',
+               spec_id, spec_version, workflow_identity, authorization_version, 40
+             FROM claims WHERE claim_id = ?1",
+            [claim],
+        )
+        .unwrap();
+    fixture
+        .store
+        .execute(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+               stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest,
+               reservation_id, generation, state, is_current, terminal_collected, created_seq)
+             VALUES ('job-review', 1, 'origin-claim', 'review', 'reviewer', 'copilot', 'mai-code-1.1-flash', 'bash',
+               'd-stage', 'd-manifest', '{}', 'd-skills', 'res-review', 0, 'ready', 1, 0, 50)",
+            [],
+        )
+        .unwrap();
+}
+
+fn insert_reviewer_evidence(
+    fixture: &Fixture,
+    id: &str,
+    claim: &str,
+    accepted_seq: i64,
+    verdict: &str,
+) {
+    fixture
+        .store
+        .execute(
+            "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, review_round,
+               origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, provenance_json,
+               accepted, created_seq, accepted_seq)
+             VALUES (?1, ?2, 'candidate', 'cand-1', 'reviewer', 1, 'job-review', 1, '[]', '{}', ?3, '{}', 1, ?4, ?5)",
+            rusqlite::params![id, claim, verdict, accepted_seq - 1, accepted_seq],
+        )
+        .unwrap();
+}
+
+fn record_reported_quality(fixture: &Fixture, evidence: &str, claim: &str, builder_model: &str) {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::evidence::{QualityCaptureKind, QualityDimensionKind, ReviewQualityRecord};
+    use thala_domain::ids::{EvidenceId, StageId};
+
+    write::record_review_quality(
+        &fixture.store,
+        &ReviewQualityRecord {
+            evidence: EvidenceId::from(evidence),
+            claim: ClaimId::from(claim),
+            stage: StageId::from("review"),
+            reviewer: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            builder: Some(AgentModel {
+                harness: "claude".into(),
+                model: builder_model.into(),
+            }),
+            capture: QualityCaptureKind::Reported {
+                scores: BTreeMap::from([
+                    (QualityDimensionKind::Correctness, 4),
+                    (QualityDimensionKind::Maintainability, 3),
+                    (QualityDimensionKind::ScopeDiscipline, 5),
+                    (QualityDimensionKind::TestChangeQuality, 2),
+                ]),
+            },
+            prompt_revision: "q1".into(),
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap();
+}
+
+fn facts_next(fixture: &Fixture) -> u64 {
+    fixture
+        .store
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn evidence_rows(fixture: &Fixture) -> i64 {
+    fixture
+        .store
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn out_files(dir: &std::path::Path) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((path, prefix)) = stack.pop() {
+        for entry in fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if entry.file_type().unwrap().is_dir() {
+                stack.push((entry.path(), relative));
+            } else {
+                files.insert(relative);
+            }
+        }
+    }
+    files
+}
+
+/// 真 CLI 必須載入 store 的 shadow pending 與依 builder 分組的第一份被接受 review。
+#[test]
+fn m5_report_loads_shadow_and_model_evidence_from_store() {
+    use thala_domain::evidence::QualityDimensionKind;
+    use thala_domain::judgment::JudgmentPoint;
+
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let haiku = fixture.submission("me-haiku", "12", &workflow);
+    let sonnet = fixture.submission("me-sonnet", "13", &workflow);
+    fixture.submit(&haiku, &workflow);
+    fixture.submit(&sonnet, &workflow);
+    insert_origin_job(&fixture, "me-haiku");
+    insert_reviewer_evidence(&fixture, "rv-1a", "me-haiku", 20, "fail");
+    insert_reviewer_evidence(&fixture, "rv-1b", "me-haiku", 30, "pass");
+    insert_reviewer_evidence(&fixture, "rv-2a", "me-sonnet", 21, "pass");
+    insert_reviewer_evidence(&fixture, "rv-2b", "me-sonnet", 31, "pass");
+    record_reported_quality(&fixture, "rv-1a", "me-haiku", "haiku");
+    record_reported_quality(&fixture, "rv-1b", "me-haiku", "haiku");
+    record_reported_quality(&fixture, "rv-2a", "me-sonnet", "sonnet");
+    record_reported_quality(&fixture, "rv-2b", "me-sonnet", "sonnet");
+    record_shadow_inputs(&fixture, &haiku.claim, 3, 1);
+
+    let report = fixture.report();
+    let selection = report
+        .shadow
+        .iter()
+        .find(|view| view.point == JudgmentPoint::AgentModelSelection)
+        .expect("選模 shadow 稽核必須出現在報表");
+    assert_eq!(selection.inputs_recorded, 3);
+    assert_eq!(selection.results_recorded, 1);
+    assert_eq!(selection.pending_results, 2);
+    assert!(report
+        .shadow
+        .iter()
+        .filter(|view| view.point != JudgmentPoint::AgentModelSelection)
+        .all(|view| view.pending_results == 0));
+
+    assert_eq!(
+        report.model_evidence.len(),
+        2,
+        "{:?}",
+        report.model_evidence
+    );
+    let haiku_view = report
+        .model_evidence
+        .iter()
+        .find(|view| view.builder.model == "haiku")
+        .expect("haiku builder 分組");
+    assert_eq!(haiku_view.builder.harness, "claude");
+    assert_eq!(
+        (
+            haiku_view.first_reviews,
+            haiku_view.reported,
+            haiku_view.missing,
+            haiku_view.first_review_pass
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(
+        haiku_view
+            .score_sums
+            .get(&QualityDimensionKind::Correctness),
+        Some(&4),
+        "同 claim 的第二份 review 不得再計入分數"
+    );
+    let sonnet_view = report
+        .model_evidence
+        .iter()
+        .find(|view| view.builder.model == "sonnet")
+        .expect("sonnet builder 分組");
+    assert_eq!(sonnet_view.builder.harness, "claude");
+    assert_eq!(
+        (
+            sonnet_view.first_reviews,
+            sonnet_view.first_review_pass,
+            sonnet_view
+                .score_sums
+                .get(&QualityDimensionKind::Correctness)
+        ),
+        (1, 1, Some(&4))
+    );
+}
+
+/// pending shadow 必須讓 `--finalize` 以 (v) 拒絕，且不寫定稿 evidence。
+#[test]
+fn m5_report_finalize_pending_shadow_is_blocker_v() {
+    let fixture = Fixture::for_finalize();
+    let workflow = workflow();
+    let record = fixture.submission("pending-shadow", "12", &workflow);
+    fixture.submit(&record, &workflow);
+    record_shadow_inputs(&fixture, &record.claim, 1, 0);
+    let evidence = Evidence::new(&fixture);
+    let files_before = out_files(&evidence.out);
+    let facts_before = facts_next(&fixture);
+    let evidence_before = evidence_rows(&fixture);
+    let ops = ops_jsonl(&[("pending-shadow-op", "exec submit", Some("fixed purpose"))]);
+    let out = evidence.out.to_str().unwrap().to_owned();
+
+    let output = fixture.run_cli(
+        &[
+            "report",
+            "--finalize",
+            "--forge-wait-secs",
+            "0",
+            "--ops-stdin",
+            "--out",
+            &out,
+        ],
+        false,
+        Some(ops.as_bytes()),
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.starts_with("REFUSED"), "{stderr}");
+    assert!(stderr.contains("(v) shadow_pending_results=1"), "{stderr}");
+    assert_eq!(
+        out_files(&evidence.out),
+        files_before,
+        "定稿拒絕不得新增 evidence 檔"
+    );
+    for name in [
+        "report.json",
+        "report.md",
+        "follow-up-issues.json",
+        "manifest.json",
+    ] {
+        assert!(!evidence.out.join(name).exists(), "{name}");
+    }
+    assert_eq!(facts_next(&fixture), facts_before, "finalize 不得寫 facts");
+    assert_eq!(
+        evidence_rows(&fixture),
+        evidence_before,
+        "finalize 不得新增 evidence 列"
+    );
+}

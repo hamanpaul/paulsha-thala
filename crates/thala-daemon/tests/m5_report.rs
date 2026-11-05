@@ -6050,6 +6050,513 @@ mod finalize_fixture_tests {
         );
     }
 
+    /// WP6 4/6：owner 對照樣本與 raw 事件檔進入正式 report（--cohort --control-group）與定稿驗證（--finalize）。
+    #[test]
+    fn m5_report_owner_control_raw_reaches_finalize_validation() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::budget::{
+            LedgerEntry, LedgerKind, UsageRecord, UsageSourceKind,
+        };
+        use thala_domain::ids::{LedgerEntryId, ReservationId, StageId};
+        use thala_domain::job::{InputManifest, Job, JobState, Shell};
+        use thala_domain::measurement::PriceRecord;
+        use thala_domain::skill::SkillListSnapshot;
+        use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+        let mut fixture = Fixture::for_finalize();
+        // 設定含三種模型單價的凍結價格表，使四類 token 與 Unobservable 預留上限的計價皆可精確驗證。
+        let price_table = PriceTableRecord {
+            revision: "m5-price-1".into(),
+            effective_date: "2026-10-26".into(),
+            currency: "USD".into(),
+            entries: vec![
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "claude".into(),
+                        model: "haiku".into(),
+                    },
+                    input_micros_per_mtok: 1_000_000,
+                    output_micros_per_mtok: 5_000_000,
+                    cache_read_micros_per_mtok: 2_000_000,
+                    cache_write_micros_per_mtok: 3_000_000,
+                    per_request_micros: None,
+                },
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "pi".into(),
+                        model: "gemini-4-argon".into(),
+                    },
+                    input_micros_per_mtok: 1_000,
+                    output_micros_per_mtok: 4_000,
+                    cache_read_micros_per_mtok: 500,
+                    cache_write_micros_per_mtok: 2_000,
+                    per_request_micros: None,
+                },
+                PriceRecord {
+                    agent_model: AgentModel {
+                        harness: "copilot".into(),
+                        model: "mai-code-1.1-flash".into(),
+                    },
+                    input_micros_per_mtok: 1_000,
+                    output_micros_per_mtok: 2_000,
+                    cache_read_micros_per_mtok: 500,
+                    cache_write_micros_per_mtok: 1_000,
+                    per_request_micros: None,
+                },
+            ],
+        };
+        write::supersede_measurement_freeze(&fixture.store, "install control price table").unwrap();
+        fixture.freeze.price_table_digest = Digest::of(&price_table);
+        fixture.freeze.freeze_digest = freeze_digest(&fixture.freeze);
+        write::install_measurement_freeze(&fixture.store, &fixture.freeze, 501).unwrap();
+        let freeze = fixture.freeze.clone();
+        fs::write(
+            fixture.root.path().join("price-table.json"),
+            serde_json::to_vec_pretty(&price_table).unwrap(),
+        )
+        .unwrap();
+
+        // 在 config.json 配置 vertex API profile（reserve_units_per_job = 32），供 Unobservable 對照樣本以既有預留上限計價。
+        let config_path = fixture.root.path().join("config.json");
+        let mut config_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config_json["api_profiles"] = serde_json::json!([
+            {
+                "profile": "vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://vertex.example.invalid",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 32,
+                "budget_version": 1,
+                "provider_env": {}
+            }
+        ]);
+        fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+
+        // 建立 cohort item owner/repo#12 與其 job_usage（成本 = 38*1 + 14*5 + 22*2 + 10*3 = 182 micros）。
+        let workflow = workflow();
+        let mut sub_12 = fixture.submission("owner-ctrl-12", "12", &workflow);
+        sub_12.authorization.measurement_freeze = Some(freeze.freeze_digest);
+        fixture.submit(&sub_12, &workflow);
+        let skills = SkillListSnapshot {
+            entries: vec![],
+            scanned_seq: Seq(1),
+            source: None,
+        };
+        write::insert_snapshot(
+            &fixture.store,
+            &Snapshot::new(
+                SnapshotKind::SkillList,
+                Seq(1),
+                SnapshotBody::SkillList(skills.clone()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let job_12 = Job {
+            r#ref: JobRef {
+                job: JobId::from("job-owner-ctrl-12"),
+                attempt: 1,
+            },
+            claim: sub_12.claim.clone(),
+            stage: StageId::from("build"),
+            persona: thala_domain::persona::Persona::Builder,
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "haiku".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: Digest([6; 32]),
+            input: InputManifest {
+                skill_list_digest: skills.list_digest(),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("res-owner-ctrl-12"),
+            generation: 0,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        write::insert_job(&fixture.store, &job_12).unwrap();
+        let reserve_seq = Seq(facts_next(&fixture));
+        write::insert_ledger_entry(
+            &fixture.store,
+            &LedgerEntry {
+                id: LedgerEntryId::from("ledger-reserve-12"),
+                budget: BudgetId::from("budget-owner-ctrl-12"),
+                reservation: job_12.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: Some(job_12.r#ref.clone()),
+                settlement_key: None,
+                seq: reserve_seq,
+            },
+        )
+        .unwrap();
+        write::record_job_usage(
+            &fixture.store,
+            &UsageRecord {
+                job: job_12.r#ref.clone(),
+                agent_model: job_12.agent_model.clone(),
+                source: UsageSourceKind::HarnessEvents,
+                input_tokens: 38,
+                output_tokens: 14,
+                cache_read_tokens: 22,
+                cache_write_tokens: 10,
+                cost_micros: None,
+            },
+            Units(1),
+            Units(0),
+        )
+        .unwrap();
+        write::close_claim(
+            &fixture.store,
+            &sub_12.claim,
+            &Closure::Reject {
+                reason: NonEmptyString::new("closed for control validation").unwrap(),
+                decided_by: DecisionId::from("decide-owner-ctrl-12"),
+            },
+            (now() - 2) as i64,
+            0,
+        )
+        .unwrap();
+
+        // 在 tempdir 建立與 owner 交付相同目錄形狀（docs/m5-exit/{freeze.json,price-table.json,issues.json,control-group/{*.json,raw/*.direct-subagent.jsonl}}）。
+        let evidence = Evidence::new(&fixture);
+        evidence.write("freeze.json", &freeze);
+        evidence.write("price-table.json", &price_table);
+        evidence.write("issues.json", &registry(&freeze.target_repo));
+
+        let claude_raw = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-haiku-5-5\"}\n",
+            "{\"type\":\"result\",\"num_turns\":1,\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}\n",
+            "{\"type\":\"result\",\"num_turns\":2,\"usage\":{\"input_tokens\":19,\"output_tokens\":7,\"cache_read_input_tokens\":11,\"cache_creation_input_tokens\":5}}\n"
+        )
+        .as_bytes();
+        let claude_raw_rel = "control-group/raw/owner#repo#12.direct-subagent.jsonl";
+        let claude_sample_rel = "control-group/owner#repo#12.json";
+        let claude_sample_json = serde_json::json!({
+            "pair": {"repo": "owner/repo", "issue": "12"},
+            "control_issue": 11,
+            "arm": "direct_subagent",
+            "agent_model": {"harness": "claude", "model": "haiku"},
+            "reviewer": {"harness": "claude", "model": "sonnet"},
+            "usage_source": "harness_events",
+            "raw_usage_digest": sha256_hex(claude_raw),
+            "size_bucket": "small",
+            "harness_version": "1.0.0",
+            "image_id": "sha256:fixture",
+            "base_commit": "a".repeat(40),
+            "started_unix": 100,
+            "finished_unix": 190,
+            "input_tokens": 19,
+            "output_tokens": 7,
+            "cache_read_tokens": 11,
+            "cache_write_tokens": 5,
+            "requests": 2,
+            "first_review_passed": true,
+            "mergeable": true,
+            "integration_gate_passed": true,
+            "scratch_merged": true,
+            "regression_found": false,
+            "rework_rounds": 0,
+            "interventions": 0,
+            "load_avg_start_milli": 400,
+            "notes": "adjacent pair 12->11"
+        });
+        // 核對樣本符合 docs/m5-control-group.schema.json (m5-control-1)。
+        let schema: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs/m5-control-group.schema.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(schema["$id"].as_str().unwrap().contains("m5-control-1"));
+        assert_eq!(
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<BTreeSet<_>>(),
+            claude_sample_json
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<BTreeSet<_>>()
+        );
+
+        evidence.write(claude_sample_rel, &claude_sample_json);
+        evidence.write_bytes(claude_raw_rel, claude_raw);
+
+        // 1. 經真 report --cohort --control-group 斷言樣本、四類 token、價格成本與相鄰 issue pair 進 JSON（且唯讀不寫 store）。
+        let control_dir = evidence.out.join("control-group");
+        let facts_before_cohort = facts_next(&fixture);
+        let evidence_before_cohort = evidence_rows(&fixture);
+        let cohort_out = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "json",
+                "--forge-wait-secs",
+                "0",
+                "--control-group",
+                control_dir.to_str().unwrap(),
+            ],
+            true,
+            None,
+        );
+        assert!(
+            cohort_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cohort_out.stderr)
+        );
+        assert_eq!(facts_next(&fixture), facts_before_cohort, "report 必須唯讀");
+        assert_eq!(
+            evidence_rows(&fixture),
+            evidence_before_cohort,
+            "report 不得寫 evidence"
+        );
+        let cohort_val: serde_json::Value = serde_json::from_slice(&cohort_out.stdout).unwrap();
+        assert_eq!(
+            cohort_val["control"][0]["pair"],
+            serde_json::json!({"repo": "owner/repo", "issue": "12"})
+        );
+        assert_eq!(cohort_val["control"][0]["control_issue"], 11);
+        let cohort_report: CohortReportView = serde_json::from_slice(&cohort_out.stdout).unwrap();
+        assert_eq!(cohort_report.control.len(), 1);
+        let loaded_claude = &cohort_report.control[0];
+        assert_eq!(
+            loaded_claude.pair,
+            CohortItemKey {
+                repo: "owner/repo".into(),
+                issue: "12".into(),
+            }
+        );
+        assert_eq!(loaded_claude.control_issue, Some(11));
+        assert_eq!(loaded_claude.raw_usage_digest, sha256_hex(claude_raw));
+        assert_eq!(
+            (
+                loaded_claude.input_tokens,
+                loaded_claude.output_tokens,
+                loaded_claude.cache_read_tokens,
+                loaded_claude.cache_write_tokens,
+                loaded_claude.requests,
+            ),
+            (19, 7, 11, 5, 2)
+        );
+        // Thala 臂成本 = 182 micros；對照臂成本 = 19*1 + 7*5 + 11*2 + 5*3 = 91 micros → 比值 = 2000 milli (2.000x)。
+        assert_eq!(cohort_report.items.len(), 1);
+        assert_eq!(cohort_report.items[0].cost.micros, 182);
+        assert_eq!(cohort_report.cost_ratio_milli, Some(2_000));
+        assert_eq!(cohort_report.cost_ratio_with_judgment_milli, Some(2_000));
+
+        // 2. 從 finalize 固定快照路徑讀取：正常狀態不觸發 (u)；分別破壞 raw 位元、raw_usage_digest、樣本 token → 退出 3、對應 (u)、不新增定稿 evidence。
+        let assert_no_evidence_written =
+            |files_before: &BTreeSet<String>, facts_before: u64, ev_before: i64| {
+                assert_eq!(&out_files(&evidence.out), files_before);
+                for generated in [
+                    "report.json",
+                    "report.md",
+                    "follow-up-issues.json",
+                    "manifest.json",
+                ] {
+                    assert!(
+                        !evidence.out.join(generated).exists(),
+                        "定稿拒絕不得寫出 {generated}"
+                    );
+                }
+                assert_eq!(facts_next(&fixture), facts_before);
+                assert_eq!(evidence_rows(&fixture), ev_before);
+            };
+
+        let files_baseline = out_files(&evidence.out);
+        let valid_finalize = fixture.finalize_output(&evidence.out);
+        let valid_stderr = String::from_utf8_lossy(&valid_finalize.stderr);
+        assert_eq!(valid_finalize.status.code(), Some(3), "{valid_stderr}");
+        assert!(
+            !valid_stderr.lines().any(|line| line.starts_with("(u)")),
+            "合法樣本與 raw 不得觸發 (u)：{valid_stderr}"
+        );
+        assert_no_evidence_written(&files_baseline, facts_before_cohort, evidence_before_cohort);
+
+        // (2a) 破壞 raw 位元
+        let mut corrupted_raw = claude_raw.to_vec();
+        corrupted_raw[0] ^= 0x01;
+        evidence.write_bytes(claude_raw_rel, &corrupted_raw);
+        let raw_tampered = fixture.finalize_refused(&evidence.out);
+        assert!(
+            raw_tampered
+                .iter()
+                .any(|line| line == "(u) control owner/repo#12: raw_usage_digest"),
+            "破壞 raw 位元必須報 (u) raw_usage_digest：{raw_tampered:?}"
+        );
+        assert_no_evidence_written(&files_baseline, facts_before_cohort, evidence_before_cohort);
+        evidence.write_bytes(claude_raw_rel, claude_raw);
+
+        // (2b) 破壞 raw_usage_digest
+        let mut bad_digest_sample = claude_sample_json.clone();
+        bad_digest_sample["raw_usage_digest"] = serde_json::json!("0".repeat(64));
+        evidence.write(claude_sample_rel, &bad_digest_sample);
+        let digest_tampered = fixture.finalize_refused(&evidence.out);
+        assert!(
+            digest_tampered
+                .iter()
+                .any(|line| line == "(u) control owner/repo#12: raw_usage_digest"),
+            "破壞 raw_usage_digest 必須報 (u) raw_usage_digest：{digest_tampered:?}"
+        );
+        assert_no_evidence_written(&files_baseline, facts_before_cohort, evidence_before_cohort);
+        evidence.write(claude_sample_rel, &claude_sample_json);
+
+        // (2c) 破壞樣本四類 token（raw 與 digest 維持一致，但樣本 token 與 stream-json 解析結果不符）
+        for (token_field, tampered_val) in [
+            ("input_tokens", 20_u64),
+            ("output_tokens", 8_u64),
+            ("cache_read_tokens", 12_u64),
+            ("cache_write_tokens", 6_u64),
+        ] {
+            let mut bad_token_sample = claude_sample_json.clone();
+            bad_token_sample[token_field] = serde_json::json!(tampered_val);
+            evidence.write(claude_sample_rel, &bad_token_sample);
+            let token_tampered = fixture.finalize_refused(&evidence.out);
+            assert!(
+                token_tampered
+                    .iter()
+                    .any(|line| line == "(u) control owner/repo#12: control usage mismatch"),
+                "破壞 {token_field} 必須報 (u) control usage mismatch：{token_tampered:?}"
+            );
+            assert_no_evidence_written(
+                &files_baseline,
+                facts_before_cohort,
+                evidence_before_cohort,
+            );
+        }
+        evidence.write(claude_sample_rel, &claude_sample_json);
+
+        // 3. 未知 harness 格式（Pi／Copilot）：禁止猜測事件格式或把自述當用量；沿用 Unobservable 與既有預留上限。
+        let mut sub_13 = fixture.submission("owner-ctrl-13", "13", &workflow);
+        sub_13.authorization.measurement_freeze = Some(freeze.freeze_digest);
+        fixture.submit(&sub_13, &workflow);
+        write::close_claim(
+            &fixture.store,
+            &sub_13.claim,
+            &Closure::Reject {
+                reason: NonEmptyString::new("closed for unobservable control").unwrap(),
+                decided_by: DecisionId::from("decide-owner-ctrl-13"),
+            },
+            (now() - 1) as i64,
+            0,
+        )
+        .unwrap();
+
+        let unknown_raw =
+            b"{\"event\":\"turn_end\",\"usage\":{\"input_tokens\":5,\"output_tokens\":5}}\n";
+        let unknown_raw_rel = "control-group/raw/owner#repo#13.direct-subagent.jsonl";
+        let unknown_sample_rel = "control-group/owner#repo#13.json";
+        evidence.write_bytes(unknown_raw_rel, unknown_raw);
+        let files_with_13 = out_files(&evidence.out);
+        let facts_after_13 = facts_next(&fixture);
+        let evidence_after_13 = evidence_rows(&fixture);
+
+        for (harness, model) in [("pi", "gemini-4-argon"), ("copilot", "mai-code-1.1-flash")] {
+            let mut self_reported = claude_sample_json.clone();
+            self_reported["pair"] = serde_json::json!({"repo": "owner/repo", "issue": "13"});
+            self_reported["control_issue"] = serde_json::json!(10);
+            self_reported["agent_model"] = serde_json::json!({"harness": harness, "model": model});
+            self_reported["usage_source"] = serde_json::json!("harness_events");
+            self_reported["raw_usage_digest"] = serde_json::json!(sha256_hex(unknown_raw));
+            self_reported["input_tokens"] = serde_json::json!(5);
+            self_reported["output_tokens"] = serde_json::json!(5);
+            self_reported["cache_read_tokens"] = serde_json::json!(0);
+            self_reported["cache_write_tokens"] = serde_json::json!(0);
+            self_reported["requests"] = serde_json::json!(1);
+            evidence.write(unknown_sample_rel, &self_reported);
+            let files_expected = out_files(&evidence.out);
+            assert_eq!(files_expected.len(), files_with_13.len() + 1);
+
+            let refused_lines = fixture.finalize_refused(&evidence.out);
+            assert!(
+                refused_lines
+                    .iter()
+                    .any(|line| line == "(u) control owner/repo#13: control usage unobservable"),
+                "{harness} 自述或未驗證事件格式必須被 (u) 拒絕：{refused_lines:?}"
+            );
+            assert_no_evidence_written(&files_expected, facts_after_13, evidence_after_13);
+        }
+
+        // 改為 Unobservable：finalize 不觸發 (u)，report --cohort --control-group 以 vertex 預留上限（32 * 4_000 = 128 micros）計價。
+        let mut unobservable_pi = claude_sample_json.clone();
+        unobservable_pi["pair"] = serde_json::json!({"repo": "owner/repo", "issue": "13"});
+        unobservable_pi["control_issue"] = serde_json::json!(10);
+        unobservable_pi["agent_model"] =
+            serde_json::json!({"harness": "pi", "model": "gemini-4-argon"});
+        unobservable_pi["usage_source"] = serde_json::json!("unobservable");
+        unobservable_pi["raw_usage_digest"] = serde_json::json!(sha256_hex(unknown_raw));
+        unobservable_pi["input_tokens"] = serde_json::json!(0);
+        unobservable_pi["output_tokens"] = serde_json::json!(0);
+        unobservable_pi["cache_read_tokens"] = serde_json::json!(0);
+        unobservable_pi["cache_write_tokens"] = serde_json::json!(0);
+        unobservable_pi["requests"] = serde_json::json!(0);
+        evidence.write(unknown_sample_rel, &unobservable_pi);
+
+        let cohort_both = fixture.run_cli(
+            &[
+                "report",
+                "--cohort",
+                "--format",
+                "json",
+                "--forge-wait-secs",
+                "0",
+                "--control-group",
+                control_dir.to_str().unwrap(),
+            ],
+            true,
+            None,
+        );
+        assert!(
+            cohort_both.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cohort_both.stderr)
+        );
+        let report_both: CohortReportView = serde_json::from_slice(&cohort_both.stdout).unwrap();
+        assert_eq!(report_both.control.len(), 2);
+        let pi_loaded = report_both
+            .control
+            .iter()
+            .find(|sample| sample.pair.issue == "13")
+            .unwrap();
+        assert_eq!(pi_loaded.usage_source, UsageSourceKind::Unobservable);
+        assert_eq!(pi_loaded.control_issue, Some(10));
+        assert!(
+            pi_loaded
+                .notes
+                .contains("reserve_units_per_job=32; profile=vertex"),
+            "{}",
+            pi_loaded.notes
+        );
+        // 兩組配對：Thala 總成本 = 182 + 0 = 182 micros；對照臂總成本 = 91 + 128 = 219 micros → 182_000 / 219 = 831 milli。
+        assert_eq!(report_both.cost_ratio_milli, Some(831));
+
+        let files_expected = out_files(&evidence.out);
+        let valid_both = fixture.finalize_output(&evidence.out);
+        let valid_both_stderr = String::from_utf8_lossy(&valid_both.stderr);
+        assert_eq!(valid_both.status.code(), Some(3), "{valid_both_stderr}");
+        assert!(
+            !valid_both_stderr.lines().any(|line| line.starts_with("(u)")),
+            "Unobservable 且 raw digest 相符時不得出 (u)：{valid_both_stderr}"
+        );
+        assert_no_evidence_written(&files_expected, facts_after_13, evidence_after_13);
+    }
+
     /// F-FRZ5：repo 凍結檔被改一欄（含重算 freeze_digest、只改 digest 欄、無法解析）→ (e) FreezeDrift、
     /// `--finalize` 拒；與凍結一致時不出 (e)（反例：照常定稿）。
     #[test]

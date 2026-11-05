@@ -40,7 +40,19 @@ def container_harness_table(table):
     if argv[index + 1] != "workspace-write":
         raise SystemExit("codex launch_argv no longer carries --sandbox workspace-write")
     argv[index + 1] = CODEX_CONTAINER_SANDBOX
-    return {**table, "launch_argv": argv}
+    # WP10-0 confirmed Codex 0.162.1 accepts these depth flags after `exec`.
+    exec_index = argv.index("exec")
+    argv[exec_index + 1 : exec_index + 1] = [
+        "--disable",
+        "plugins",
+        "--disable",
+        "remote_plugin",
+        "--disable",
+        "apps",
+    ]
+    # m5-owner-5/-62 established fail-closed container stop; m5-owner-69 allows
+    # enabling only after WP18 evidence is accepted and registered.
+    return {**table, "launch_argv": argv, "dispatch_enabled": False}
 
 
 def main() -> int:

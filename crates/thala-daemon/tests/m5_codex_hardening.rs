@@ -3,6 +3,9 @@
 
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use std::{collections::BTreeSet, process::Command};
+
 use thala_daemon::agents::load_harness_command_tables;
 use thala_daemon::config::DeploymentKind;
 use thala_domain::agent::HarnessKind;
@@ -62,6 +65,120 @@ fn m5_cdx2_config_keys_match_spike_findings_plugin_and_mcp_disabled() {
         assert!(section.contains(needle), "SP1 missing {needle}");
     }
     assert_sp1_bypass_column(section);
+}
+
+/// Generate and load the image-owned config in a temporary directory. Never reads or writes the
+/// invoking user's Codex configuration or HOME.
+#[cfg(target_os = "linux")]
+fn generated_container_config() -> (tempfile::TempDir, thala_daemon::config::DaemonConfig) {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("daemon.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let result = Command::new("python3")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg(root.join("crates/thala-daemon/harness"))
+        .arg(&output)
+        .output()
+        .expect("run container config generator");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = thala_daemon::config::load_config(&output).expect("generated config loads");
+    (temp, config)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_cdx3_container_codex_argv_still_danger_full_access_no_other_relaxation() {
+    let (_temp, config) = generated_container_config();
+    let codex = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .expect("codex harness table");
+    let argv = &codex.launch_argv;
+    let sandbox_flags: Vec<_> = argv
+        .windows(2)
+        .filter(|pair| pair[0] == "--sandbox")
+        .collect();
+    assert_eq!(sandbox_flags.len(), 1, "{argv:?}");
+    assert_eq!(sandbox_flags[0][1], "danger-full-access", "{argv:?}");
+    assert!(!argv.iter().any(|arg| arg == "workspace-write"), "{argv:?}");
+    assert!(
+        !argv.iter().any(|arg| arg.contains("dangerously-bypass")),
+        "{argv:?}"
+    );
+    assert_eq!(
+        &argv[..7],
+        [
+            "exec",
+            "--disable",
+            "plugins",
+            "--disable",
+            "remote_plugin",
+            "--disable",
+            "apps"
+        ],
+        "Codex feature shutdown flags must follow exec: {argv:?}"
+    );
+    assert_eq!(argv.last().map(String::as_str), Some("-"), "{argv:?}");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let common = std::fs::read_to_string(root.join("scripts/container/thala-ctl.d/common.sh"))
+        .expect("read container runtime arguments");
+    assert!(common.lines().any(|line| line.trim() == "--cap-drop=ALL"));
+    assert!(common
+        .lines()
+        .any(|line| line.trim() == "--security-opt no-new-privileges"));
+    let cap_adds: BTreeSet<_> = common
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("--cap-add="))
+        .collect();
+    assert_eq!(
+        cap_adds,
+        [
+            "DAC_OVERRIDE",
+            "SETUID",
+            "SETGID",
+            "CHOWN",
+            "FOWNER",
+            "KILL"
+        ]
+        .into_iter()
+        .collect()
+    );
+    for forbidden in ["--privileged", "seccomp=unconfined", "apparmor=unconfined"] {
+        assert!(!common.contains(forbidden), "unsafe setting {forbidden}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
+    let (_temp, config) = generated_container_config();
+    let codex = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .expect("container codex harness table");
+    assert!(!codex.dispatch_enabled, "container codex must ship stopped");
+
+    let shipped_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("harness");
+    let shipped = load_harness_command_tables(&shipped_dir).expect("load shipped tables");
+    let shipped_codex = shipped
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .expect("shipped codex harness table");
+    assert!(
+        shipped_codex.dispatch_enabled,
+        "Local codex remains enabled"
+    );
+    assert_eq!(
+        codex.config_files, shipped_codex.config_files,
+        "container transform preserves codex config_files"
+    );
 }
 
 fn sp1_section(document: &str) -> &str {

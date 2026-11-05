@@ -509,6 +509,319 @@ fn ops_jsonl(entries: &[(&str, &str, Option<&str>)]) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+/// 報表在同一份唯讀交易、同一個 now 讀入並行視窗、預留對帳與 queue 事實。
+#[test]
+fn m5_report_loads_parallel_reservation_and_queue_facts() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey};
+    use thala_domain::git_operation::{GitOperation, GitOperationKind};
+    use thala_domain::ids::{
+        BranchName, CommitId, JobId, LedgerEntryId, OperationId, RepoId, ReservationId, StageId,
+    };
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope, Shell,
+    };
+    use thala_domain::measurement::{ParallelWindowView, QueueTelemetryView, ReservationAuditView};
+    use thala_domain::ship_candidate::TargetTip;
+    use thala_domain::skill::SkillListSnapshot;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let claim_ids = ["win-a", "win-b", "win-c"];
+    for (claim, issue) in claim_ids.iter().zip(["12", "13", "14"]) {
+        fixture.submit(&fixture.submission(claim, issue, &workflow), &workflow);
+    }
+    let skills = SkillListSnapshot {
+        entries: vec![],
+        scanned_seq: Seq(1),
+        source: None,
+    };
+    write::insert_snapshot(
+        &fixture.store,
+        &Snapshot::new(
+            SnapshotKind::SkillList,
+            Seq(1),
+            SnapshotBody::SkillList(skills.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let started = now().saturating_sub(2_400);
+    let mut jobs = Vec::new();
+    for (index, claim) in claim_ids.iter().enumerate() {
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from(format!("job-{claim}")),
+                attempt: 1,
+            },
+            claim: ClaimId::from(*claim),
+            stage: StageId::from("build"),
+            persona: thala_domain::persona::Persona::Builder,
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "haiku".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: Digest([6; 32]),
+            input: InputManifest {
+                skill_list_digest: skills.list_digest(),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from(format!("job-res-{claim}")),
+            generation: 0,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        write::insert_job(&fixture.store, &job).unwrap();
+        write::launch_job(
+            &fixture.store,
+            &job.r#ref,
+            &RuntimeEnvelope {
+                runtime_instance_id: format!("window-{claim}"),
+                pid: 400 + index as u64,
+                process_start_time: 1,
+                process_group_id: 400 + index as u64,
+                nonce: format!("window-{claim}"),
+            },
+            started,
+        )
+        .unwrap();
+        jobs.push(job);
+    }
+    for job in &jobs {
+        let seq: u64 = fixture
+            .store
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        write::accept_job_result(
+            &fixture.store,
+            job,
+            &JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: format!("window-{}", job.claim),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: None,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::json!({}),
+                },
+                used_skills: vec![],
+                result_seq: Seq(seq),
+                terminal_exit: Some(0),
+            },
+        )
+        .unwrap();
+    }
+    let terminals: Vec<u64> = claim_ids
+        .iter()
+        .map(|claim| {
+            fixture
+                .store
+                .query_row(
+                    "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1",
+                    [format!("job-{claim}")],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    let ended = terminals.iter().copied().min().unwrap();
+    assert!(
+        ended.saturating_sub(started) >= fixture.freeze.parallel_window_secs,
+        "三張根 claim 的重疊必須蓋過凍結的並行視窗"
+    );
+
+    let next_seq = || -> Seq {
+        Seq(fixture
+            .store
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap())
+    };
+    let audit_job = jobs[0].r#ref.clone();
+    for (id, kind, amount, key) in [
+        ("e-reserve", LedgerKind::Reserve, 10, None),
+        ("e-settle-1", LedgerKind::Settle, 4, Some("k1")),
+        ("e-settle-2", LedgerKind::Settle, 4, Some("k2")),
+    ] {
+        write::insert_ledger_entry(
+            &fixture.store,
+            &LedgerEntry {
+                id: LedgerEntryId::from(id),
+                budget: BudgetId::from("budget-win-a"),
+                reservation: ReservationId::from("res-1"),
+                kind,
+                amount: Units(amount),
+                job: matches!(kind, LedgerKind::Settle).then(|| audit_job.clone()),
+                settlement_key: key.map(SettlementKey::new),
+                seq: next_seq(),
+            },
+        )
+        .unwrap();
+    }
+    write::insert_budget(
+        &fixture.store,
+        &Budget::new(
+            BudgetId::from("budget-api"),
+            BudgetScope::Api,
+            BudgetOwner::Api {
+                provider: "vertex".into(),
+            },
+            Units(50),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    write::insert_ledger_entry(
+        &fixture.store,
+        &LedgerEntry {
+            id: LedgerEntryId::from("e-api-reserve"),
+            budget: BudgetId::from("budget-api"),
+            reservation: ReservationId::from("res-api"),
+            kind: LedgerKind::Reserve,
+            amount: Units(7),
+            job: None,
+            settlement_key: None,
+            seq: next_seq(),
+        },
+    )
+    .unwrap();
+    write::insert_git_operation(
+        &fixture.store,
+        &GitOperation {
+            id: OperationId::from("op-resync"),
+            claim: ClaimId::from("win-a"),
+            kind: GitOperationKind::Resync,
+            expected_source: Some(CommitId::from("a".repeat(40))),
+            expected_target: Some(TargetTip {
+                repo: RepoId::from(fixture.freeze.target_repo.clone()),
+                branch: BranchName::from(fixture.freeze.trial_branch.clone()),
+                commit: CommitId::from(fixture.freeze.base_commit.clone()),
+            }),
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            candidate: None,
+            child_candidate: None,
+            requested_seq: next_seq(),
+            result: None,
+        },
+    )
+    .unwrap();
+
+    let observed_at = now();
+    let mut windows =
+        facts::load_parallel_windows(&fixture.store, &fixture.freeze, observed_at).unwrap();
+    windows.sort_by(|left, right| {
+        (&left.repo, left.start_unix, left.end_unix).cmp(&(
+            &right.repo,
+            right.start_unix,
+            right.end_unix,
+        ))
+    });
+    let mut audit = facts::load_reservation_audit(&fixture.store, observed_at).unwrap();
+    audit.sort_by(|left, right| left.scope.cmp(&right.scope));
+    let queue = facts::load_queue_telemetry(&fixture.store).unwrap();
+    let expected_window = ParallelWindowView {
+        repo: fixture.freeze.target_repo.clone(),
+        start_unix: started,
+        end_unix: ended,
+        claims: claim_ids.into_iter().map(ClaimId::from).collect(),
+        min_concurrent_claims: 3,
+        gap_tolerance_secs: fixture.freeze.parallel_gap_tolerance_secs,
+        isolation_violations: 6,
+        certified: false,
+    };
+    assert_eq!(windows, vec![expected_window]);
+    let shared = ReservationAuditView {
+        scope: String::new(),
+        reserved_total: 0,
+        settled_total: 0,
+        released_total: 0,
+        open_total: 0,
+        double_settled: Vec::new(),
+        orphan_reservations: Vec::new(),
+        budgets_over_limit: Vec::new(),
+        open_holds: Vec::new(),
+        stale_holds: Vec::new(),
+        slots_peak: 3,
+        limit: 2,
+    };
+    assert_eq!(
+        audit,
+        vec![
+            ReservationAuditView {
+                scope: "claim".into(),
+                reserved_total: 10,
+                settled_total: 8,
+                open_total: 2,
+                double_settled: vec!["res-1".into()],
+                orphan_reservations: vec!["res-1".into()],
+                ..shared.clone()
+            },
+            ReservationAuditView {
+                scope: "vertex".into(),
+                reserved_total: 7,
+                open_total: 7,
+                ..shared
+            },
+        ]
+    );
+    assert_eq!(
+        queue,
+        vec![QueueTelemetryView {
+            repo: fixture.freeze.target_repo.clone(),
+            target_branch: fixture.freeze.trial_branch.clone(),
+            head_merged_events: 0,
+            resync_operations: 1,
+            reused_approvals: 0,
+            re_approvals: 0,
+            conflict_flows: 0,
+            max_queue_wait_secs: None,
+        }]
+    );
+
+    let ops = ops_jsonl(&[("fact-op", "exec submit", Some("fixed purpose"))]);
+    let output = fixture.run_cli(
+        &["report", "--cohort", "--ops-stdin", "--format", "json"],
+        false,
+        Some(ops.as_bytes()),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: CohortReportView = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report.parallel_windows, windows,
+        "parallel_windows 應為 store 並行視窗"
+    );
+    assert_eq!(
+        report.reservation_audit, audit,
+        "reservation_audit 應為 store 預留對帳"
+    );
+    assert_eq!(report.queue, queue, "queue 應為 store queue 觀測");
+}
+
 fn verified_issue(intervention: &InterventionRecord, number: u64) -> ForgeIssueRecord {
     ForgeIssueRecord {
         http_status: 200,

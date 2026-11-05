@@ -28,7 +28,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thala_domain::measurement::{CohortReportView, PriceTableRecord};
 use thala_store::facts::{
     judgment_provider_cost_total, load_active_measurement_freeze, load_cohort_items,
-    load_follow_up_issue_checks,
+    load_follow_up_issue_checks, load_parallel_windows, load_queue_telemetry,
+    load_reservation_audit,
 };
 
 use crate::cli::CliError;
@@ -225,6 +226,19 @@ pub(crate) fn run(
         &items,
     )
     .map_err(|_| CliError::Store)?;
+    let mut parallel_windows =
+        load_parallel_windows(&transaction, &freeze, now).map_err(|_| CliError::Store)?;
+    parallel_windows.sort_by(|left, right| {
+        (&left.repo, left.start_unix, left.end_unix).cmp(&(
+            &right.repo,
+            right.start_unix,
+            right.end_unix,
+        ))
+    });
+    let mut reservation_audit =
+        load_reservation_audit(&transaction, now).map_err(|_| CliError::Store)?;
+    reservation_audit.sort_by(|left, right| left.scope.cmp(&right.scope));
+    let queue = load_queue_telemetry(&transaction).map_err(|_| CliError::Store)?;
     let mut report = CohortReportView {
         freeze: freeze.freeze_digest,
         superseded_freezes: groups.superseded_freezes,
@@ -256,9 +270,9 @@ pub(crate) fn run(
         cost_ratio_milli: None,
         judgment_provider_cost_micros,
         cost_ratio_with_judgment_milli: None,
-        parallel_windows: Vec::new(),
-        reservation_audit: Vec::new(),
-        queue: Vec::new(),
+        parallel_windows,
+        reservation_audit,
+        queue,
         shadow: Vec::new(),
         model_evidence: Vec::new(),
         operator_audit: operator_audit.verdict,

@@ -4245,6 +4245,33 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 ### 7.2 定稿鎖（`thala report --finalize --out docs/m5-exit/`；S-12）
 
 任一成立即 `REFUSED` 並列 `blockers`（F-RPT6）：(a) 存在 `Open` work item；(b) 非 `Open` work item <8；(c) `OperatorAuditVerdict` 非 `Clean`；(d) 任一 `WitnessVerdict` 非 `Consistent`（r3：`UnattestedMutation` 以扣除 owner 沖銷差額後的殘差判定，沖銷後可定稿、未沖銷仍阻擋）；(e) repo 凍結檔 digest ≠ 庫內（`FreezeDrift`）；(f) `unpriced_jobs>0`；(g) 回歸觀察期未滿（任一 `regression_found=None`）；(h) skip 超過 `skip_cap`；(i) `break_glass_without_follow_up` 非空（r4，m5-owner-8：任一 break-glass——含 claim=None 與自動寫入者，已經 owner 沖銷的 witness 列除外——的 follow-up issue 判定不是 `Verified`，含 `Unverifiable`；r5：判定以 forge worker 寫入的 `follow_up_issue_checks` 為準，含 `MarkerMissing`、`AuthorNotAllowed`、`Moved`、`Stale`）；(j) 無任何 `certified` 並行視窗；(k) lane 內 claim 數超過 `lane_caps`；(l) 價格表或 issues digest 不符凍結；(m) bypass audit 未執行或非 `Clean`；r2：(n) `--out` 所在 checkout 的 HEAD 不是 `evidence_branch`；(o) `signoff_gaps` 非空（lane、skip、撤回、手動暫停、人工不計入、witness 沖銷、憑證範圍、分支保護、路由豁免任一缺簽註）；(p) 任一 `Withdrawn` item 缺 `Withdrawal` 簽註（含於 (o)，單列以利判讀）；(q) r3（m5-owner-5，取代 r2 的 codex 豁免條件）：凍結路由實際使用的任一 harness＋model（`Full`＝pi＋gemini-4-argon、Claude Haiku、Copilot mai-code-1.1-flash；`NoCopilot` 豁免＝前兩者）缺 F-ISO8（真並行 UID 互不可讀）或 F-EGR9（無第三方外連）實機證據；codex 不在此條件內（F-RPT15）；(r) 最後一個 build 的 `rc_subset_passed` 不是 `Some(true)`；(s) 任一 `UnattestedMutation`（殘差 ≠ 0）、`TriggerSetDrift`、`WorktreeChanged`、`OpsReceiptMismatch`（未經 owner 沖銷者）；(t) 任一 T2 job 的外連判定為 `NoHostEvidence`、`NoSamples` 或 `Violation`；r4：或 T2 全期 `container_egress_verdict` 有任一非 `Clean`（F-EGR13）；(u) 對照臂資料缺 `raw_usage_digest` 或原始檔 digest 不符；r4：(v) `ShadowAuditView.pending_results` > 0（shadow 結果未收斂，§10.3 第 4 點）。
+
+**(q) evidence schema（實作期修訂，WP6-21）**：`<out>/uid-recheck.json` 嚴格解析下列 schema（全部欄位必填、拒絕未知欄位；僅 report 內部 `pub(crate)` 載體，不新增 domain／store 契約）：
+
+```text
+UidRecheck = { freeze: Digest, routes: RouteIsolationEvidence[] }
+RouteIsolationEvidence = {
+  agent_model: AgentModel, job: JobRef, window_ms: [u64, u64],
+  before: IsolationProbeRecord, after: IsolationProbeRecord
+}
+```
+
+`freeze` 必須等於 active 凍結。`job`／`agent_model` 與 DB 相符，`window_ms` 精確等於 DB `[launched_unix*1000, terminal_unix*1000]`；只收已完成的真 job。`before`／`after` 必須分別為該 attempt 的 `BeforeAgent`／`AgentExited` 並逐欄等於 `load_isolation_probes` 讀回列；UID 相同且非 0、attempts > 0、denied = attempts，且 `isolation_verdict` 為 `Clean`。所有必要組合至少一次在同一正長度時段同時 active，且 UID 互異。`Full` 必需 pi:gemini-4-argon、claude:claude-haiku-5-5、copilot:mai-code-1.1-flash；`NoCopilot` 必需前兩者；另納入 T2 實際派工的組合（含 claude:claude-sonnet-5-5 reviewer，編排者 2026-10-27 裁決）。codex 不列 (q) 必需組合。缺檔、欄位不符、缺組合或無真並行皆阻擋；不是只接受操作者宣稱的 `Clean`。
+
+**(t) evidence schema（實作期修訂，WP6-21）**：`<out>/egress/summary.json` 嚴格解析下列 schema（全部欄位必填、拒絕未知欄位）：
+
+```text
+EgressSummary = {
+  freeze: Digest, window_ms: [u64, u64], host_events_digest: Digest,
+  jobs: JobEgressEvidence[], container: EgressVerdict[]
+}
+JobEgressEvidence = {
+  agent_model: AgentModel, job: JobRef, window_ms: [u64, u64], verdict: EgressVerdict
+}
+```
+
+`freeze` 等於 active 凍結；T2 範圍為凍結安裝後提交至 target repo 的全部 claim（含 lane、子 claim 與歷史 attempt），逐 job 列出已 launch 的全部 attempt，不得缺列、重複或加入無關 job。`jobs[].window_ms` 與 (q) 使用相同 DB 時鐘；`summary.window_ms` 起點為 `installed_unix*1000`，終點為此範圍所有 `closure_unix`／`terminal_unix` 的最大值乘 1000（涵蓋最後 job／claim 結束，不以最後一筆 host 事件縮短全期）。未完成、無 terminal 時鐘、逆序或未來時鐘不通過；尚有 open claim 另受 (a) 阻擋。`--host-egress DIR` 必填於成功定稿路徑，讀該目錄全部一般 `*.jsonl` 檔，沿用 WP8 `load_host_events`（依檔名排序、依行序）解析 `EgressHostEventRecord`；`host_events_digest = Digest::of(解析後完整事件陣列)`，綁定摘要與指定來源，空檔／缺檔／壞行不得視為 `Clean`。report 以同一唯讀 DB snapshot 的 launch 白名單、取樣、代理事件呼叫 WP8 `job_egress_verdict`／`gate_egress_verdict`／`container_egress_verdict`，與摘要逐欄比對。local gate 沿用 WP8 空白名單例外，不充作 (q) 真 harness 證據。每個必要組合至少一個 host `Clean` 才滿足 F-EGR9；每個 T2 job 均須 `Clean`，容器全期結果須為 `[Clean]`（WP8 無違規時空陣列正規化為 `[Clean]`）。既有 `egress_suspect`／違規歷史不能以新摘要清除。缺來源、摘要不符、`NoHostEvidence`、`NoSamples`、`Violation`、`JudgmentProxyBypass` 一律阻擋 (t)。只讀取原始證據、不執行探針／host 擷取、不取得 token、不寫入外連 verdict。
+
 輸出目錄（R7：報表是 evidence；r2：位於 `m5-evidence` 分支的 checkout，主 agent commit 後推送 `m5-evidence`，**永不進 `m5-trial`**）：`report.json`、`report.md`（人話）、`freeze.json`、`price-table.json`、`issues.json`、`signoffs.json`、`control-group/`（含 `raw/`）、`ops.jsonl`（去敏）、`watch.jsonl`、`egress/*.jsonl`、`rc-subset/*.json`、`faults/*.jsonl`、`preflight-*.json`、`uid-recheck.json`、`github/`、r4：`judgment/`（provider 呼叫摘要與成本，不含金鑰）、`follow-up-issues.json`（r5：每筆判定、所用 check_id 與快照欄位，§6.5 第 5 點）、`manifest.json`（每檔 sha256，F-RPT7）。
 
 ### 7.3 統計與成本（Q-A7、Q-A8 (a)；寫入凍結）

@@ -1,24 +1,33 @@
 //! §7.2 定稿鎖的報表外事實（F-RPT6 主體、F-FRZ5、F-ISS3、F-RPT14、F-BYP7）。WP1 `finalize_blockers` 判報表內
 //! 可判的各項；本模組補 `--out` 目錄內的凍結檔 (e)、價格表與 issues 登記 (l)、所在 checkout 的 HEAD (n)、
-//! F-RC1 子集結果 (r)、witness 清單的稽核類 (s) 與對照臂原始檔 (u)。(q)(t) 由 WP6-21 補。只讀，不寫。
+//! F-RC1 子集結果 (r)、witness 清單的稽核類 (s) 與對照臂原始檔 (u)，以及真並行隔離／外連 evidence (q)(t)。只讀，不寫。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
-use thala_domain::intervention::WitnessVerdict;
+use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
+use thala_domain::job::JobRef;
 use thala_domain::measurement::{
     finalize_blockers, freeze_digest, CohortReportView, MeasurementFreezeRecord, PriceTableRecord,
-    RegisteredIssueRecord,
+    RegisteredIssueRecord, RouteVersionKind,
+};
+use thala_domain::trial::{
+    isolation_verdict, EgressVerdict, IsolationProbeRecord, IsolationVerdict,
 };
 use thala_git::cli::GitCli;
+use thala_store::{connection::StoreError, facts};
 
 use super::signoffs::withdrawal_blocker;
 use super::usage::verify_control_raw;
 use crate::cli::CliError;
+use crate::trial_sampler;
 
 /// 單一 git 子程序的期限；逾時即視同讀不到 HEAD。
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -39,11 +48,21 @@ pub fn lock_blockers(
     freeze: &MeasurementFreezeRecord,
     report: &mut CohortReportView,
     now: u64,
+    connection: &Connection,
+    host_egress: Option<&Path>,
 ) -> Vec<String> {
     fill_rc_subset(out_dir, report);
     let mut blockers = finalize_blockers(report, freeze, now);
     blockers.extend(withdrawal_blocker(report));
     blockers.extend(external_blockers(out_dir, freeze, report));
+    // All WP8 facts used for (q)(t) share one read-only snapshot.
+    match connection.unchecked_transaction() {
+        Ok(tx) => match trial_evidence_blockers(out_dir, freeze, now, &tx, host_egress) {
+            Ok(lines) => blockers.extend(lines),
+            Err(_) => blockers.extend(evidence_unavailable()),
+        },
+        Err(_) => blockers.extend(evidence_unavailable()),
+    }
     blockers.sort_by_key(|blocker| letter(blocker));
     blockers
 }
@@ -179,4 +198,321 @@ fn letter(blocker: &str) -> char {
         .strip_prefix('(')
         .and_then(|rest| rest.chars().next())
         .unwrap_or(char::MAX)
+}
+
+// WP6-21: local evidence schemas; existing domain records remain the authority.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UidRecheck {
+    freeze: Digest,
+    routes: Vec<RouteIsolationEvidence>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RouteIsolationEvidence {
+    agent_model: AgentModel,
+    job: JobRef,
+    window_ms: [u64; 2],
+    before: IsolationProbeRecord,
+    after: IsolationProbeRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EgressSummary {
+    freeze: Digest,
+    window_ms: [u64; 2],
+    host_events_digest: Digest,
+    jobs: Vec<JobEgressEvidence>,
+    container: Vec<EgressVerdict>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobEgressEvidence {
+    agent_model: AgentModel,
+    job: JobRef,
+    window_ms: [u64; 2],
+    verdict: EgressVerdict,
+}
+
+struct TrialJob {
+    job: JobRef,
+    agent_model: AgentModel,
+    window_ms: Option<[u64; 2]>,
+}
+
+fn evidence_unavailable() -> Vec<String> {
+    vec![
+        "(q) trial harness evidence unavailable".into(),
+        "(t) egress evidence unavailable".into(),
+    ]
+}
+
+/// The scope includes cohort, lanes and children, with historical attempts retained.
+fn trial_jobs(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    installed: u64,
+    now: u64,
+) -> Result<Vec<TrialJob>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT j.job_id, j.attempt, j.agent_harness, j.agent_model, j.launched_unix, r.terminal_unix
+         FROM jobs j JOIN claims c USING(claim_id) JOIN claim_clock cc USING(claim_id)
+         LEFT JOIN job_result_clock r USING(job_id, attempt)
+         WHERE c.repo = ?1 AND cc.submitted_unix >= ?2 AND j.launched_unix IS NOT NULL
+         ORDER BY j.job_id, j.attempt")?;
+    let rows = statement.query_map(rusqlite::params![freeze.target_repo, installed], |row| {
+        let start: u64 = row.get(4)?;
+        let end: Option<u64> = row.get(5)?;
+        let window_ms = end
+            .filter(|end| start >= installed && *end >= start && *end <= now)
+            .and_then(|end| Some([start.checked_mul(1000)?, end.checked_mul(1000)?]));
+        Ok(TrialJob {
+            job: JobRef {
+                job: row.get::<_, String>(0)?.into(),
+                attempt: row.get(1)?,
+            },
+            agent_model: AgentModel {
+                harness: row.get(2)?,
+                model: row.get(3)?,
+            },
+            window_ms,
+        })
+    })?;
+    rows.map(|row| row.map_err(StoreError::from)).collect()
+}
+
+fn trial_evidence_blockers(
+    out: &Path,
+    freeze: &MeasurementFreezeRecord,
+    now: u64,
+    connection: &Connection,
+    host_dir: Option<&Path>,
+) -> Result<Vec<String>, StoreError> {
+    let Some((active, installed)) = facts::load_active_measurement_freeze(connection)? else {
+        return Ok(evidence_unavailable());
+    };
+    if active.freeze_digest != freeze.freeze_digest {
+        return Ok(evidence_unavailable());
+    }
+    let jobs = trial_jobs(connection, freeze, installed, now)?;
+    let probes = facts::load_isolation_probes(connection)?;
+    let resolutions = facts::load_egress_resolutions(connection, None)?;
+    let proxy_events = facts::load_judgment_proxy_events(connection)?;
+    let history = facts::load_egress_verdicts(connection, None)?;
+    let mut blockers = Vec::new();
+    let mut required = BTreeSet::from([
+        ("pi".to_owned(), "gemini-4-argon".to_owned()),
+        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
+    ]);
+    if freeze.route_version == RouteVersionKind::Full {
+        required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
+    }
+    // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
+    for job in &jobs {
+        if !matches!(job.agent_model.harness.as_str(), "codex" | "local") {
+            required.insert(route_key(&job.agent_model));
+        }
+    }
+    let uid = read_json::<UidRecheck>(&out.join("uid-recheck.json"));
+    let isolation_ok = uid.as_ref().is_some_and(|uid| {
+        uid.freeze == freeze.freeze_digest
+            && !uid.routes.is_empty()
+            && uid.routes.iter().all(|route| {
+                let matching = jobs.iter().any(|job| {
+                    job.job == route.job
+                        && job.agent_model == route.agent_model
+                        && job.window_ms == Some(route.window_ms)
+                });
+                matching
+                    && probes.contains(&route.before)
+                    && probes.contains(&route.after)
+                    && route.before.job == route.job
+                    && route.after.job == route.job
+                    && route.before.checkpoint == JobCheckpointKind::BeforeAgent
+                    && route.after.checkpoint == JobCheckpointKind::AgentExited
+                    && route.before.uid == route.after.uid
+                    && route.before.uid != 0
+                    && route.before.attempts > 0
+                    && route.before.denied == route.before.attempts
+                    && route.after.denied == route.after.attempts
+                    && isolation_verdict(Some(&route.before), Some(&route.after), &route.job)
+                        == IsolationVerdict::Clean
+            })
+            && concurrent_routes(&uid.routes, &required)
+    });
+    if !isolation_ok {
+        blockers.push("(q) F-ISO8 missing or inconsistent trial harness evidence".into());
+    }
+    // Files are only summaries. Recompute all verdicts using WP8's parser and facts, then compare.
+    let events = host_dir
+        .filter(|dir| regular_event_directory(dir))
+        .and_then(|dir| trial_sampler::load_host_events(dir).ok());
+    let summary = read_json::<EgressSummary>(&out.join("egress/summary.json"));
+    let (Some(events), Some(summary)) = (events, summary) else {
+        blockers.push("(q) F-EGR9 missing trial harness evidence".into());
+        blockers.push("(t) host egress or summary missing or invalid".into());
+        return Ok(blockers);
+    };
+    let last_closure: Option<u64> = connection.query_row(
+        "SELECT MAX(c.closure_unix) FROM claims c JOIN claim_clock cc USING(claim_id)
+         WHERE c.repo = ?1 AND cc.submitted_unix >= ?2",
+        rusqlite::params![freeze.target_repo, installed],
+        |row| row.get(0),
+    )?;
+    let end = jobs
+        .iter()
+        .filter_map(|job| job.window_ms.map(|w| w[1]))
+        .max()
+        .unwrap_or(installed.saturating_mul(1000))
+        .max(last_closure.unwrap_or(installed).saturating_mul(1000));
+    let window = [installed.saturating_mul(1000), end];
+    let shape_ok = summary.freeze == freeze.freeze_digest
+        && summary.window_ms == window
+        && end <= now.saturating_mul(1000)
+        && end > window[0]
+        && summary.host_events_digest == Digest::of(&events)
+        && summary.jobs.len() == jobs.len()
+        && jobs
+            .iter()
+            .all(|job| summary.jobs.iter().filter(|row| row.job == job.job).count() == 1);
+    if !shape_ok {
+        blockers.push("(q) F-EGR9 summary does not match trial facts or host events".into());
+        blockers.push("(t) egress summary does not match trial facts or host events".into());
+    }
+    let provider_hosts = BTreeSet::from(["api.typesafe.ai".to_owned()]);
+    let daemon_hosts = BTreeSet::from(["api.typesafe.ai".to_owned(), "api.github.com".to_owned()]);
+    let mut clean_routes = BTreeSet::new();
+    let mut windows = Vec::new();
+    for job in &jobs {
+        let result = if let Some([start, end]) = job.window_ms {
+            windows.push((job.job.clone(), start, end));
+            let resolution = resolutions.iter().find(|r| {
+                r.job == job.job
+                    && (serde_json::to_value(r.harness)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some(&job.agent_model.harness)
+                        || job.agent_model.harness == "local")
+            });
+            match resolution {
+                Some(r)
+                    if job.agent_model.harness == "local"
+                        && r.hosts.is_empty()
+                        && r.ips.is_empty() =>
+                {
+                    trial_sampler::gate_egress_verdict(connection, &job.job, (start, end), &events)?
+                }
+                Some(r) if job.agent_model.harness != "local" => trial_sampler::job_egress_verdict(
+                    connection,
+                    &job.job,
+                    (start, end),
+                    &events,
+                    &r.hosts,
+                    &r.ips,
+                    &proxy_events,
+                    &provider_hosts,
+                )?,
+                _ => EgressVerdict::NoHostEvidence,
+            }
+        } else {
+            EgressVerdict::NoHostEvidence
+        };
+        let valid = shape_ok
+            && result == EgressVerdict::Clean
+            && !history.iter().any(|r| {
+                r.job.as_ref() == Some(&job.job) && (r.egress_suspect || suspicious(&r.verdict))
+            })
+            && summary.jobs.iter().any(|row| {
+                row.job == job.job
+                    && row.agent_model == job.agent_model
+                    && Some(row.window_ms) == job.window_ms
+                    && row.verdict == result
+            });
+        if valid {
+            clean_routes.insert(route_key(&job.agent_model));
+        } else {
+            blockers.push(format!(
+                "(t) job {}@{} egress evidence is not Clean or does not match",
+                job.job.job, job.job.attempt
+            ));
+        }
+    }
+    if !required.is_subset(&clean_routes) {
+        blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
+    }
+    let mut container = trial_sampler::container_egress_verdict(
+        connection,
+        (window[0], window[1]),
+        &events,
+        &proxy_events,
+        &provider_hosts,
+        &daemon_hosts,
+        23013,
+        &windows,
+    )?;
+    if container.is_empty() {
+        container.push(EgressVerdict::Clean);
+    }
+    if !shape_ok
+        || summary.container != container
+        || container != [EgressVerdict::Clean]
+        || history.iter().any(|r| {
+            r.job.is_none()
+                && r.recorded_unix >= installed
+                && r.recorded_unix <= now
+                && (r.egress_suspect || suspicious(&r.verdict))
+        })
+    {
+        blockers
+            .push("(t) F-EGR13 container egress evidence is not Clean or does not match".into());
+    }
+    Ok(blockers)
+}
+
+fn route_key(model: &AgentModel) -> (String, String) {
+    (model.harness.clone(), model.model.clone())
+}
+
+/// Every required route has a distinct UID active at one common instant (positive overlap).
+fn concurrent_routes(
+    routes: &[RouteIsolationEvidence],
+    required: &BTreeSet<(String, String)>,
+) -> bool {
+    routes.iter().any(|candidate| {
+        let at = candidate.window_ms[0];
+        let active: Vec<_> = routes
+            .iter()
+            .filter(|r| {
+                r.window_ms[0] <= at
+                    && at < r.window_ms[1]
+                    && required.contains(&route_key(&r.agent_model))
+            })
+            .collect();
+        let keys: BTreeSet<_> = active.iter().map(|r| route_key(&r.agent_model)).collect();
+        let uids: BTreeSet<_> = active.iter().map(|r| r.before.uid).collect();
+        keys == *required && uids.len() == active.len()
+    })
+}
+
+fn suspicious(verdict: &EgressVerdict) -> bool {
+    matches!(
+        verdict,
+        EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. }
+    )
+}
+
+fn regular_event_directory(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+        && fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry.path().extension().map_or(true, |ext| ext != "jsonl")
+                        || entry.file_type().is_ok_and(|kind| kind.is_file())
+                })
+            })
+        })
 }

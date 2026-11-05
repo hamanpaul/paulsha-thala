@@ -322,7 +322,14 @@ pub(crate) fn run(
     report.cost_ratio_milli = x7.cost_ratio_milli;
     report.cost_ratio_with_judgment_milli = x7.cost_ratio_with_judgment_milli;
     if let Some(out) = out {
-        report.blockers = finalize::lock_blockers(out, &freeze, &mut report, now);
+        report.blockers = finalize::lock_blockers(
+            out,
+            &freeze,
+            &mut report,
+            now,
+            &connection,
+            args.host_egress.as_deref(),
+        );
         report.finalizable = report.blockers.is_empty();
         if !report.finalizable {
             return Err(finalize::refused(&report.blockers));

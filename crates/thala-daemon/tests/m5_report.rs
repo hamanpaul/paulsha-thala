@@ -4328,6 +4328,22 @@ mod finalize_fixture_tests {
     /// m5-evidence、最後一個 build 子集 PASS、一個原始檔 digest 相符的對照樣本。(j)(m) 仍由本測試組裝，
     /// 因並行視窗與 bypass 需要其他來源。
     fn passing_baseline(fixture: &Fixture, evidence: &Evidence) -> CohortReportView {
+        baseline_with(fixture, evidence, AcceptanceFaults::default())
+    }
+
+    #[derive(Default)]
+    struct AcceptanceFaults {
+        reviewer: bool,
+        no_samples: bool,
+        leaked: bool,
+        disjoint: bool,
+    }
+
+    fn baseline_with(
+        fixture: &Fixture,
+        evidence: &Evidence,
+        faults: AcceptanceFaults,
+    ) -> CohortReportView {
         let workflow = workflow();
         for issue in 12..=16 {
             let record =
@@ -4371,6 +4387,7 @@ mod finalize_fixture_tests {
         report.control = vec![control_sample()];
         evidence.write_bytes(RAW_PATH, RAW);
         evidence.rc_subset(report.build_cohorts.last().unwrap().build, true);
+        trial_acceptance(fixture, evidence, &faults);
         report
     }
 
@@ -4380,9 +4397,561 @@ mod finalize_fixture_tests {
         report
     }
 
-    /// F-RPT6：基準放行；(a)～(p)、(r)、(s)、(u)、(v) 逐一製造單一違反 → 皆 REFUSED（blockers 非空），且
-    /// blockers 恰為該字母、依字母排序。(p) 含於 (o)、(s) 含於 (d)（§7.2），這兩案兩字母並列。(q)(t) 由
-    /// WP6-21 補進（反例：任一放行）。
+    /// 合成探針／host evidence，只驗 report 消費端；root／Docker／真 harness 由 owner 驗收。
+    fn trial_acceptance(fixture: &Fixture, evidence: &Evidence, faults: &AcceptanceFaults) {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::ids::{ReservationId, StageId};
+        use thala_domain::job::{
+            InputManifest, Job, JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+            Shell,
+        };
+        use thala_domain::skill::SkillListSnapshot;
+        use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+        use thala_domain::trial::{
+            EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord, IsolationProbeRecord,
+        };
+        let skills = SkillListSnapshot {
+            entries: vec![],
+            scanned_seq: Seq(1),
+            source: None,
+        };
+        write::insert_snapshot(
+            &fixture.store,
+            &Snapshot::new(
+                SnapshotKind::SkillList,
+                Seq(1),
+                SnapshotBody::SkillList(skills.clone()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut routes = vec![("pi", "gemini-4-argon"), ("claude", "claude-haiku-5-5")];
+        if fixture.freeze.route_version == RouteVersionKind::Full {
+            routes.push(("copilot", "mai-code-1.1-flash"));
+        }
+        if faults.reviewer {
+            routes.push(("claude", "claude-sonnet-5-5"));
+        }
+        let start = now() - 8;
+        let mut uid_rows = vec![];
+        let mut job_rows: Vec<serde_json::Value> = vec![];
+        let mut events = vec![];
+        for (index, (harness, model)) in routes.iter().enumerate() {
+            let start = if faults.disjoint && index > 0 {
+                job_rows.last().unwrap()["window_ms"][1].as_u64().unwrap() / 1000
+            } else {
+                start
+            };
+            let agent_model = AgentModel {
+                harness: (*harness).into(),
+                model: (*model).into(),
+            };
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from(format!("acceptance-{index}")),
+                    attempt: 1,
+                },
+                claim: ClaimId::from(format!("closed-{}", 12 + index)),
+                stage: StageId::from("build"),
+                persona: if *model == "claude-sonnet-5-5" {
+                    thala_domain::persona::Persona::Reviewer
+                } else {
+                    thala_domain::persona::Persona::Builder
+                },
+                agent_model: agent_model.clone(),
+                shell: Shell::Bash,
+                stage_contract_digest: Digest([6; 32]),
+                input: InputManifest {
+                    skill_list_digest: skills.list_digest(),
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from(format!("acceptance-{index}")),
+                generation: 0,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            write::insert_job(&fixture.store, &job).unwrap();
+            let runtime = RuntimeEnvelope {
+                runtime_instance_id: "acceptance".into(),
+                pid: 100 + index as u64,
+                process_start_time: 1,
+                process_group_id: 100 + index as u64,
+                nonce: format!("acceptance-{index}"),
+            };
+            write::launch_job(&fixture.store, &job.r#ref, &runtime, start).unwrap();
+            let seq: u64 = fixture
+                .store
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            write::accept_job_result(
+                &fixture.store,
+                &job,
+                &JobResult {
+                    binding: JobResultBinding {
+                        job: job.r#ref.clone(),
+                        stage_contract_digest: job.stage_contract_digest,
+                        input_manifest_digest: job.input.digest(),
+                        runtime_instance_id: runtime.runtime_instance_id,
+                        resolved_agent_model: agent_model.clone(),
+                        actual_build: None,
+                    },
+                    outcome: JobOutcome::Completed {
+                        payload: serde_json::json!({}),
+                    },
+                    used_skills: vec![],
+                    result_seq: Seq(seq),
+                    terminal_exit: Some(0),
+                },
+            )
+            .unwrap();
+            let end: u64 = fixture
+                .store
+                .query_row(
+                    "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1",
+                    [job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let uid = 24_100 + index as u32;
+            let before = IsolationProbeRecord {
+                job: job.r#ref.clone(),
+                checkpoint: JobCheckpointKind::BeforeAgent,
+                uid,
+                attempts: 4,
+                denied: 4,
+                leaked: if faults.leaked {
+                    vec!["peer/input".into()]
+                } else {
+                    vec![]
+                },
+                residue_found: 0,
+            };
+            let after = IsolationProbeRecord {
+                checkpoint: JobCheckpointKind::AgentExited,
+                ..before.clone()
+            };
+            write::record_isolation_probe(&fixture.store, &before).unwrap();
+            write::record_isolation_probe(&fixture.store, &after).unwrap();
+            uid_rows.push(serde_json::json!({"agent_model": agent_model, "job": job.r#ref, "window_ms": [start*1000, end*1000], "before": before, "after": after}));
+            let local = format!("10.0.0.2:{}", 40_000 + index);
+            let host = match *harness {
+                "pi" => "vertex.example",
+                "copilot" => "copilot.example",
+                _ => "anthropic.example",
+            };
+            write::record_egress_resolution(
+                &fixture.store,
+                &EgressResolutionRecord {
+                    job: job.r#ref.clone(),
+                    harness: serde_json::from_value(serde_json::json!(harness)).unwrap(),
+                    hosts: BTreeSet::from([host.into()]),
+                    ips: BTreeSet::new(),
+                    unresolved: vec![],
+                    recorded_unix: start,
+                    recorded_seq: Seq(0),
+                },
+            )
+            .unwrap();
+            if !faults.no_samples {
+                write::record_egress_samples(
+                    &fixture.store,
+                    &[EgressSampleRecord {
+                        job: Some(job.r#ref.clone()),
+                        proto: "tcp".into(),
+                        socket_state: "ESTABLISHED".into(),
+                        observed_unix_ms: (start + 2) * 1000,
+                        remote_addr: "203.0.113.9:443".into(),
+                        uid: Some(uid),
+                        local_addr: Some(local.clone()),
+                    }],
+                )
+                .unwrap();
+            }
+            events.push(EgressHostEventRecord {
+                observed_unix_ms: (start + 2) * 1000,
+                container_addr: local,
+                remote_addr: "203.0.113.9:443".into(),
+                proto: "tcp".into(),
+                sni: Some(host.into()),
+                dns_qname: None,
+                session: "t2".into(),
+            });
+            job_rows.push(serde_json::json!({"agent_model": agent_model, "job": job.r#ref, "window_ms": [start*1000, end*1000], "verdict": "clean"}));
+        }
+        let end = job_rows
+            .iter()
+            .map(|row| row["window_ms"][1].as_u64().unwrap())
+            .max()
+            .unwrap();
+        evidence.write(
+            "uid-recheck.json",
+            &serde_json::json!({"freeze": fixture.freeze.freeze_digest, "routes": uid_rows}),
+        );
+        let mut bytes = vec![];
+        for event in &events {
+            bytes.extend(serde_json::to_vec(event).unwrap());
+            bytes.push(b'\n');
+        }
+        evidence.write_bytes("host-egress/t2.jsonl", &bytes);
+        evidence.write("egress/summary.json", &serde_json::json!({"freeze": fixture.freeze.freeze_digest, "window_ms": [500_000, end], "host_events_digest": Digest::of(&events), "jobs": job_rows, "container": ["clean"]}));
+    }
+
+    fn evidence_json(evidence: &Evidence, name: &str) -> serde_json::Value {
+        serde_json::from_slice(&evidence.read(name)).unwrap()
+    }
+
+    fn acceptance_lock(
+        fixture: &Fixture,
+        evidence: &Evidence,
+        base: &CohortReportView,
+    ) -> Vec<String> {
+        lock_blockers(
+            &evidence.out,
+            &fixture.freeze,
+            &mut base.clone(),
+            now(),
+            &fixture.store,
+            Some(&evidence.out.join("host-egress")),
+        )
+    }
+
+    fn has(blockers: &[String], letter: char) -> bool {
+        blockers.iter().any(|b| blocker_letter(b) == letter)
+    }
+
+    #[test]
+    fn m5_rpt15_finalize_requires_trial_harness_acceptance_per_route() {
+        for route_version in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+            let fixture = Fixture::with_freeze(|f| {
+                f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+                f.route_version = route_version;
+            });
+            let evidence = Evidence::new(&fixture);
+            let base = passing_baseline(&fixture, &evidence);
+            assert_eq!(
+                acceptance_lock(&fixture, &evidence, &base),
+                Vec::<String>::new(),
+                "route complete, no codex evidence required"
+            );
+            let original = evidence_json(&evidence, "uid-recheck.json");
+            let mut missing = original.clone();
+            missing["routes"].as_array_mut().unwrap().pop();
+            evidence.write("uid-recheck.json", &missing);
+            assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+            evidence.write("uid-recheck.json", &original);
+            let summary = evidence_json(&evidence, "egress/summary.json");
+            let mut missing = summary.clone();
+            missing["jobs"].as_array_mut().unwrap().pop();
+            evidence.write("egress/summary.json", &missing);
+            assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+        }
+    }
+
+    #[test]
+    fn m5_rpt15_dispatched_reviewer_requires_its_own_acceptance() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                reviewer: true,
+                ..Default::default()
+            },
+        );
+        assert!(acceptance_lock(&fixture, &evidence, &base).is_empty());
+        let uid = evidence_json(&evidence, "uid-recheck.json");
+        let mut missing = uid.clone();
+        missing["routes"].as_array_mut().unwrap().pop();
+        evidence.write("uid-recheck.json", &missing);
+        assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+        evidence.write("uid-recheck.json", &uid);
+        let mut summary = evidence_json(&evidence, "egress/summary.json");
+        summary["jobs"].as_array_mut().unwrap().pop();
+        evidence.write("egress/summary.json", &summary);
+        assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+    }
+
+    #[test]
+    fn m5_iso8_report_refuses_real_probe_leak_or_nonconcurrent_jobs() {
+        for faults in [
+            AcceptanceFaults {
+                leaked: true,
+                ..Default::default()
+            },
+            AcceptanceFaults {
+                disjoint: true,
+                ..Default::default()
+            },
+        ] {
+            let fixture = Fixture::for_finalize();
+            let evidence = Evidence::new(&fixture);
+            let base = baseline_with(&fixture, &evidence, faults);
+            let blockers = acceptance_lock(&fixture, &evidence, &base);
+            assert!(has(&blockers, 'q'), "{blockers:?}");
+        }
+    }
+
+    #[test]
+    fn m5_egr9_report_no_samples_and_sticky_violation_cannot_pass_as_clean() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                no_samples: true,
+                ..Default::default()
+            },
+        );
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 'q') && has(&blockers, 't'), "{blockers:?}");
+
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let summary = evidence_json(&evidence, "egress/summary.json");
+        let job: JobRef = serde_json::from_value(summary["jobs"][0]["job"].clone()).unwrap();
+        write::record_egress_verdicts(
+            &fixture.store,
+            &[thala_domain::trial::EgressVerdictRecord {
+                session: "t2".into(),
+                job: Some(job),
+                egress_suspect: true,
+                verdict: thala_domain::trial::EgressVerdict::Clean,
+                recorded_unix: now(),
+                recorded_seq: Seq(0),
+            }],
+        )
+        .unwrap();
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 'q') && has(&blockers, 't'), "{blockers:?}");
+    }
+
+    #[test]
+    fn m5_iso8_report_verifies_probes_identity_and_concurrent_window() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let original = evidence_json(&evidence, "uid-recheck.json");
+        for (field, value) in [
+            ("freeze", serde_json::json!(Digest([0; 32]))),
+            ("routes", serde_json::json!([])),
+        ] {
+            let mut wrong = original.clone();
+            wrong[field] = value;
+            evidence.write("uid-recheck.json", &wrong);
+            assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+        }
+        for (field, value) in [
+            ("attempts", 0),
+            ("denied", 0),
+            ("residue_found", 1),
+            ("uid", 0),
+        ] {
+            let mut wrong = original.clone();
+            wrong["routes"][0]["before"][field] = serde_json::json!(value);
+            evidence.write("uid-recheck.json", &wrong);
+            assert!(
+                has(&acceptance_lock(&fixture, &evidence, &base), 'q'),
+                "{field}"
+            );
+        }
+        for field in ["agent_model", "job", "after"] {
+            let mut wrong = original.clone();
+            wrong["routes"][0][field] = original["routes"][1][field].clone();
+            evidence.write("uid-recheck.json", &wrong);
+            assert!(
+                has(&acceptance_lock(&fixture, &evidence, &base), 'q'),
+                "{field}"
+            );
+        }
+        let mut shifted = original.clone();
+        shifted["routes"][0]["window_ms"][0] =
+            serde_json::json!(original["routes"][0]["window_ms"][0].as_u64().unwrap() + 1000);
+        evidence.write("uid-recheck.json", &shifted);
+        assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+        evidence.write("uid-recheck.json", &original);
+        assert!(acceptance_lock(&fixture, &evidence, &base).is_empty());
+    }
+
+    #[test]
+    fn m5_egr9_report_recomputes_host_verdicts_and_requires_complete_summary() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let summary = evidence_json(&evidence, "egress/summary.json");
+        let raw = evidence.read("host-egress/t2.jsonl");
+        for raw in [b"".as_slice(), b"{broken}\n".as_slice()] {
+            evidence.write_bytes("host-egress/t2.jsonl", raw);
+            let blockers = acceptance_lock(&fixture, &evidence, &base);
+            assert!(has(&blockers, 'q') && has(&blockers, 't'), "{blockers:?}");
+        }
+        // Even a recomputed digest with a forged Clean summary must fail on raw violations.
+        let mut events: Vec<thala_domain::trial::EgressHostEventRecord> = std::str::from_utf8(&raw)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        events[0].sni = Some("third-party.example".into());
+        let bytes = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap() + "\n")
+            .collect::<String>();
+        evidence.write_bytes("host-egress/t2.jsonl", bytes.as_bytes());
+        let mut forged = summary.clone();
+        forged["host_events_digest"] = serde_json::json!(Digest::of(&events));
+        evidence.write("egress/summary.json", &forged);
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 'q') && has(&blockers, 't'), "{blockers:?}");
+        evidence.write_bytes("host-egress/t2.jsonl", &raw);
+        evidence.write("egress/summary.json", &summary);
+        assert!(acceptance_lock(&fixture, &evidence, &base).is_empty());
+        let mut duplicate = summary.clone();
+        duplicate["jobs"][0] = duplicate["jobs"][1].clone();
+        evidence.write("egress/summary.json", &duplicate);
+        assert!(has(&acceptance_lock(&fixture, &evidence, &base), 't'));
+        evidence.write("egress/summary.json", &summary);
+        let blockers = lock_blockers(
+            &evidence.out,
+            &fixture.freeze,
+            &mut base.clone(),
+            now(),
+            &fixture.store,
+            None,
+        );
+        assert!(has(&blockers, 'q') && has(&blockers, 't'));
+    }
+
+    #[test]
+    fn m5_rpt15_cli_host_egress_source_and_read_only_facts() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let _base = passing_baseline(&fixture, &evidence);
+        let next = || {
+            fixture
+                .store
+                .query_row("SELECT next FROM sequence WHERE name = 'facts'", [], |r| {
+                    r.get::<_, u64>(0)
+                })
+                .unwrap()
+        };
+        let before = next();
+        let host = evidence.out.join("host-egress");
+        let run = |host: &std::path::Path| {
+            fixture.run_cli(
+                &[
+                    "report",
+                    "--finalize",
+                    "--out",
+                    evidence.out.to_str().unwrap(),
+                    "--host-egress",
+                    host.to_str().unwrap(),
+                    "--forge-wait-secs",
+                    "0",
+                ],
+                false,
+                None,
+            )
+        };
+        let valid = run(&host);
+        let stderr = String::from_utf8(valid.stderr).unwrap();
+        assert_eq!(valid.status.code(), Some(3)); // Other locks still refuse the synthetic report.
+        assert!(
+            !stderr.contains("(q)") && !stderr.contains("(t)"),
+            "{stderr}"
+        );
+        let missing = run(&host.join("absent"));
+        let stderr = String::from_utf8(missing.stderr).unwrap();
+        assert!(stderr.contains("(q)") && stderr.contains("(t)"), "{stderr}");
+        assert_eq!(
+            before,
+            next(),
+            "report evidence evaluation must not write facts"
+        );
+    }
+
+    #[test]
+    fn m5_egr13_report_detects_judgment_proxy_bypass_from_store_samples() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        write::record_egress_samples(
+            &fixture.store,
+            &[thala_domain::trial::EgressSampleRecord {
+                job: None,
+                proto: "tcp".into(),
+                socket_state: "ESTABLISHED".into(),
+                observed_unix_ms: 600_000,
+                remote_addr: "203.0.113.9:443".into(),
+                uid: Some(23013),
+                local_addr: Some("10.0.0.2:50000".into()),
+            }],
+        )
+        .unwrap();
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 't') && !has(&blockers, 'q'), "{blockers:?}");
+    }
+
+    #[test]
+    fn m5_egr13_report_recomputes_container_egress_for_whole_trial() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let mut events: Vec<thala_domain::trial::EgressHostEventRecord> =
+            std::str::from_utf8(&evidence.read("host-egress/t2.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let mut outside = events[0].clone();
+        outside.observed_unix_ms = 600_000;
+        outside.sni = Some("outside-job.example".into());
+        events.push(outside);
+        evidence.write_bytes(
+            "host-egress/t2.jsonl",
+            events
+                .iter()
+                .map(|e| serde_json::to_string(e).unwrap() + "\n")
+                .collect::<String>()
+                .as_bytes(),
+        );
+        let mut summary = evidence_json(&evidence, "egress/summary.json");
+        summary["host_events_digest"] = serde_json::json!(Digest::of(&events));
+        evidence.write("egress/summary.json", &summary);
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 't') && !has(&blockers, 'q'), "{blockers:?}");
+        // The real CLI must consume --host-egress as well (no changes to the DB).
+        let output = fixture.run_cli(
+            &[
+                "report",
+                "--finalize",
+                "--out",
+                evidence.out.to_str().unwrap(),
+                "--host-egress",
+                evidence.out.join("host-egress").to_str().unwrap(),
+                "--forge-wait-secs",
+                "0",
+            ],
+            false,
+            None,
+        );
+        assert_eq!(output.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("(t)"));
+    }
+
+    /// F-RPT6：基準放行；(a)～(v) 逐一製造單一違反 → 皆 REFUSED（blockers 非空），且
+    /// blockers 恰為該字母、依字母排序。(p) 含於 (o)、(s) 含於 (d)（§7.2），這兩案兩字母並列（反例：任一放行）。
     #[test]
     fn m5_rpt6_finalize_lock_each_blocker_refuses() {
         let fixture = Fixture::for_finalize();
@@ -4390,7 +4959,14 @@ mod finalize_fixture_tests {
         let base = passing_baseline(&fixture, &evidence);
         let lock = |report: &CohortReportView| {
             let mut report = report.clone();
-            lock_blockers(&evidence.out, &fixture.freeze, &mut report, now())
+            lock_blockers(
+                &evidence.out,
+                &fixture.freeze,
+                &mut report,
+                now(),
+                &fixture.store,
+                Some(&evidence.out.join("host-egress")),
+            )
         };
         assert_eq!(lock(&base), Vec::<String>::new(), "全部通過的基準");
         let refuses = |case: &str, expected: &str, report: &CohortReportView| {
@@ -4553,6 +5129,16 @@ mod finalize_fixture_tests {
                 report.signoff_gaps = vec!["withdrawal:owner/repo#12".into()]
             }),
         );
+        let uid = evidence.read("uid-recheck.json");
+        evidence.write_bytes("uid-recheck.json", b"{}");
+        refuses("(q) invalid UID evidence", "q", &base);
+        evidence.write_bytes("uid-recheck.json", &uid);
+        let summary = evidence_json(&evidence, "egress/summary.json");
+        let mut bad_container = summary.clone();
+        bad_container["container"] = serde_json::json!(["no_host_evidence"]);
+        evidence.write("egress/summary.json", &bad_container);
+        refuses("(t) invalid container evidence", "t", &base);
+        evidence.write("egress/summary.json", &summary);
         let last = base.build_cohorts.last().unwrap().build;
         fs::remove_file(evidence.out.join(format!("rc-subset/{}.json", last.0))).unwrap();
         refuses("(r) last build subset missing", "r", &base);
@@ -4635,7 +5221,14 @@ mod finalize_fixture_tests {
         let mut report = base;
         report.control.clear();
 
-        let blockers = lock_blockers(&evidence.out, &fixture.freeze, &mut report, now());
+        let blockers = lock_blockers(
+            &evidence.out,
+            &fixture.freeze,
+            &mut report,
+            now(),
+            &fixture.store,
+            Some(&evidence.out.join("host-egress")),
+        );
         assert!(
             blockers.iter().any(|blocker| blocker.starts_with("(u)")),
             "空 control 不得略過 raw digest 鎖：(u) missing control samples; got {blockers:?}"
@@ -4989,7 +5582,14 @@ mod finalize_fixture_tests {
     /// 定稿鎖全數通過的報表，與 `report --finalize` 寫出前相同：blockers 清空、finalizable。
     fn finalizable(fixture: &Fixture, evidence: &Evidence) -> CohortReportView {
         let mut report = passing_baseline(fixture, evidence);
-        report.blockers = lock_blockers(&evidence.out, &fixture.freeze, &mut report, now());
+        report.blockers = lock_blockers(
+            &evidence.out,
+            &fixture.freeze,
+            &mut report,
+            now(),
+            &fixture.store,
+            Some(&evidence.out.join("host-egress")),
+        );
         assert_eq!(report.blockers, Vec::<String>::new());
         report.finalizable = true;
         report

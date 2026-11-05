@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use thala_daemon::config::{runtime_paths_from, DaemonConfig};
-use thala_daemon::judgment_provider::build_provider_table;
+use thala_daemon::judgment_provider::{
+    build_provider_table_doctors_for_test, build_provider_table_route_for_test,
+};
 use thala_domain::judgment::JudgmentPoint;
 use thala_domain::judgment_provider::{provider_call_allowed, JudgmentCallDeferralReason};
 use thala_domain::projection::DoctorKind;
@@ -62,8 +64,7 @@ fn provider_row(provider_id: &str) -> Value {
 }
 
 fn doctor_details(root: &Path, providers: Vec<Value>) -> Vec<String> {
-    build_provider_table(&daemon_config(root, providers, json!({})))
-        .doctor_entries()
+    build_provider_table_doctors_for_test(&daemon_config(root, providers, json!({})))
         .into_iter()
         .map(|entry| {
             assert_eq!(entry.kind, DoctorKind::JudgmentProviderDegraded);
@@ -114,8 +115,7 @@ fn five_row_case(root: &Path) {
             "task_type_and_default_workflow": "not-in-config"
         }),
     );
-    let table = build_provider_table(&config);
-    let doctors = table.doctor_entries();
+    let doctors = build_provider_table_doctors_for_test(&config);
     assert_eq!(
         doctors.len(),
         4,
@@ -137,14 +137,14 @@ fn five_row_case(root: &Path) {
             && !detail.contains("bogus")
     }));
 
-    let (port, record) = table
-        .route(JudgmentPoint::AgentModelSelection)
-        .expect("合法列已註冊");
+    let (port, record) =
+        build_provider_table_route_for_test(&config, JudgmentPoint::AgentModelSelection)
+            .expect("合法列已註冊");
     assert_eq!(port.provider_id(), "jev-ok");
     assert_eq!(record.provider_id, "jev-ok");
     assert_eq!(record.monthly_cost_cap_micros, Some(5_000_000));
     assert_eq!(
-        provider_call_allowed(record, 0, u64::MAX - 1),
+        provider_call_allowed(&record, 0, u64::MAX - 1),
         Err(JudgmentCallDeferralReason::MonthlyCapReached)
     );
     for point in [
@@ -155,13 +155,13 @@ fn five_row_case(root: &Path) {
         JudgmentPoint::TaskTypeAndDefaultWorkflow,
     ] {
         assert_eq!(
-            table.route(point).err(),
+            build_provider_table_route_for_test(&config, point).err(),
             Some(JudgmentCallDeferralReason::ProviderNotRegistered),
             "{point:?} 維持路由但未註冊"
         );
     }
     assert_eq!(
-        table.route(JudgmentPoint::FailureClassification).err(),
+        build_provider_table_route_for_test(&config, JudgmentPoint::FailureClassification).err(),
         Some(JudgmentCallDeferralReason::Disabled)
     );
 }
@@ -179,15 +179,14 @@ fn unlimited_case(root: &Path) {
         config.judgment_providers[0]["monthly_cost_cap_micros"], "unlimited",
         "前處理不得改寫設定原值"
     );
-    let table = build_provider_table(&config);
-    assert!(table.doctor_entries().is_empty());
-    let (_port, record) = table
-        .route(JudgmentPoint::ConflictResolutionScope)
-        .expect("unlimited 列已註冊");
+    assert!(build_provider_table_doctors_for_test(&config).is_empty());
+    let (_port, record) =
+        build_provider_table_route_for_test(&config, JudgmentPoint::ConflictResolutionScope)
+            .expect("unlimited 列已註冊");
     assert_eq!(record.monthly_cost_cap_micros, Some(u64::MAX));
-    assert_eq!(provider_call_allowed(record, 0, u64::MAX - 1), Ok(()));
+    assert_eq!(provider_call_allowed(&record, 0, u64::MAX - 1), Ok(()));
     assert_eq!(
-        provider_call_allowed(record, 120, 0),
+        provider_call_allowed(&record, 120, 0),
         Err(JudgmentCallDeferralReason::HourlyCapReached)
     );
 }
@@ -203,7 +202,9 @@ fn shape_rejections(root: &Path) {
     absolute["credential_file"] = json!("/jev/key");
     let mut parent = provider_row("jev-parent");
     parent["credential_file"] = json!("jev/../key");
-    let details = doctor_details(
+    let mut second_dup = provider_row("jev-dup");
+    second_dup["monthly_cost_cap_micros"] = json!(9_000_000);
+    let config = daemon_config(
         root,
         vec![
             slow,
@@ -212,22 +213,31 @@ fn shape_rejections(root: &Path) {
             absolute,
             parent,
             provider_row("jev-dup"),
-            provider_row("jev-dup"),
+            second_dup,
             Value::Null,
         ],
+        json!({"agent_model_selection": "jev-dup"}),
     );
+    let doctors = build_provider_table_doctors_for_test(&config);
+    let details: Vec<String> = doctors.into_iter().map(|entry| entry.detail).collect();
     assert_eq!(details.len(), 7, "{details:?}");
-    let details: Vec<&str> = details.iter().map(String::as_str).collect();
-    assert_detail(&details, "jev-slow", "timeout_ms");
-    assert_detail(&details, "jev-attempts", "max_attempts");
-    assert_detail(&details, "jev-zero-attempts", "max_attempts");
-    assert_detail(&details, "jev-absolute", "credential_file");
-    assert_detail(&details, "jev-parent", "credential_file");
-    assert_detail(&details, "jev-dup", "duplicate_provider_id");
-    assert_detail(&details, "unknown", "deserialize");
-    assert!(details
+    let detail_refs: Vec<&str> = details.iter().map(String::as_str).collect();
+    assert_detail(&detail_refs, "jev-slow", "timeout_ms");
+    assert_detail(&detail_refs, "jev-attempts", "max_attempts");
+    assert_detail(&detail_refs, "jev-zero-attempts", "max_attempts");
+    assert_detail(&detail_refs, "jev-absolute", "credential_file");
+    assert_detail(&detail_refs, "jev-parent", "credential_file");
+    assert_detail(&detail_refs, "jev-dup", "duplicate_provider_id");
+    assert_detail(&detail_refs, "unknown", "deserialize");
+    assert!(detail_refs
         .iter()
         .all(|detail| !detail.contains("/jev/key") && !detail.contains("jev/../key")));
+
+    let (dup_port, dup_record) =
+        build_provider_table_route_for_test(&config, JudgmentPoint::AgentModelSelection)
+            .expect("重複 provider_id 時第一列維持已註冊，只停用後者");
+    assert_eq!(dup_port.provider_id(), "jev-dup");
+    assert_eq!(dup_record.monthly_cost_cap_micros, Some(5_000_000));
 
     let mut at_limit = provider_row("jev-timeout-ok");
     at_limit["timeout_ms"] = json!(60_000);

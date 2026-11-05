@@ -2607,6 +2607,301 @@ sys.exit(value.get('rc', 0))
         self.assertEqual(len(self.docker_calls()), 1)
         self.assertFalse(any(call[:2] == ['exec', 'submit'] for call in self.calls()))
 
+    def test_convergence_readbacks_fail_closed_on_missing_malformed_or_refused_output(self):
+        self.prepare('INJ-06')
+        ctl = str(self.ctl)
+        witness_check = self.module._witness_consistent
+        ops_check = self.module._operator_audit_clean
+        apply_conv = self.module._apply_convergence
+
+        def run_witness():
+            self.responses.write_text(json.dumps(self.answers), encoding="utf-8")
+            with patch.dict(os.environ, self.env, clear=True):
+                return witness_check(ctl)
+
+        def run_ops():
+            self.responses.write_text(json.dumps(self.answers), encoding="utf-8")
+            with patch.dict(os.environ, self.env, clear=True):
+                return ops_check(ctl)
+
+        def run_apply(lost_jobs, *, ready=True):
+            self.responses.write_text(json.dumps(self.answers), encoding="utf-8")
+            with patch.dict(os.environ, self.env, clear=True):
+                return apply_conv(ctl, lost_jobs, ready=ready)
+
+        # 1. doctor failure matrix
+        doctor_cases = {
+            "doctor exit non-zero": dict(rc=1, stdout="ERROR doctor failed\n"),
+            "doctor REFUSED": dict(rc=3, stdout="REFUSED thala 命令拒絕\n  REFUSED doctor\n"),
+            "missing entries key": self.ok({"verdict": "pass"}),
+            "entries not a list (string)": self.ok({"entries": "not-a-list"}),
+            "entries not a list (dict)": self.ok({"entries": {}}),
+            "entries not a list (none)": self.ok({"entries": None}),
+            "entry missing kind": self.ok({"entries": [{"detail": "error: missing kind"}]}),
+            "entry kind is none": self.ok({"entries": [{"kind": None, "detail": "none kind"}]}),
+            "entry not a dict": self.ok({"entries": ["not-a-dict"]}),
+            "entry kind not a valid DoctorKind": self.ok({"entries": [{"kind": "bogus_doctor_kind", "detail": "bad"}]}),
+            "state_witness_mismatch": self.ok({"entries": [{"kind": "state_witness_mismatch", "claim": None, "job": None, "detail": "error: state witness 不符：specs"}]}),
+            "mutation_unattested": self.ok({"entries": [{"kind": "mutation_unattested", "claim": None, "job": None, "detail": "error: 未經 store 的可變表變更：specs row_id=1"}]}),
+            "trigger_set_drift": self.ok({"entries": [{"kind": "trigger_set_drift", "claim": None, "job": None, "detail": "error: 稽核觸發器集合不符"}]}),
+            "ops_receipt_mismatch": self.ok({"entries": [{"kind": "ops_receipt_mismatch", "claim": None, "job": None, "detail": "error: 已簽收的 ops 紀錄被改寫"}]}),
+            "worktree_changed_before_harvest": self.ok({"entries": [{"kind": "worktree_changed_before_harvest", "claim": None, "job": None, "detail": "error: harvest 前變更"}]}),
+        }
+        for name, ans in doctor_cases.items():
+            with self.subTest(doctor_case=name):
+                self.answers["exec doctor --json"] = ans
+                self.assertFalse(run_witness())
+
+        # Positive doctor cases: valid non-witness warnings
+        positive_doctor = {
+            "empty entries": self.ok({"entries": []}),
+            "disk_warn": self.ok({"entries": [{"kind": "disk_warn", "claim": None, "job": None, "detail": "warn"}]}),
+            "uid_lease_held and disk_warn": self.ok({"entries": [
+                {"kind": "disk_warn", "claim": None, "job": None, "detail": "warn"},
+                {"kind": "uid_lease_held", "claim": None, "job": None, "detail": "held"},
+            ]}),
+        }
+        for name, ans in positive_doctor.items():
+            with self.subTest(positive_doctor=name):
+                self.answers["exec doctor --json"] = ans
+                self.assertTrue(run_witness())
+
+        # 2. ops failure matrix
+        ops_cases = {
+            "ops exit non-zero": dict(rc=1, stdout="ERROR intervene failed\n"),
+            "ops REFUSED": dict(rc=3, stdout="REFUSED thala 命令拒絕\n  REFUSED intervene\n"),
+            "ops empty output": dict(rc=0, stdout="OK thala 命令完成\n\n"),
+            "ops missing unclassified none": dict(rc=0, stdout="OK thala 命令完成\n未知營運狀態\n"),
+            "ops with unclassified count header": dict(rc=0, stdout=(
+                "OK thala 命令完成\n"
+                "未分類的營運動作 1 筆（以 --classify OP 歸類）：\n"
+                "op-1\tcommand=exec submit\tflags=\tcandidates=manual_retry\n"
+            )),
+            "ops with forged none header but unclassified row": dict(rc=0, stdout=(
+                "OK thala 命令完成\n"
+                "未分類的營運動作：無\n"
+                "op-1\tcommand=exec submit\tflags=\tcandidates=manual_retry\n"
+            )),
+            "ops with forged none header and unclassified count": dict(rc=0, stdout=(
+                "OK thala 命令完成\n"
+                "未分類的營運動作：無\n"
+                "未分類的營運動作 1 筆（以 --classify OP 歸類）：\n"
+            )),
+            "ops with invalid malformed row after none": dict(rc=0, stdout=(
+                "OK thala 命令完成\n"
+                "未分類的營運動作：無\n"
+                "unexpected garbage row\n"
+            )),
+        }
+        for name, ans in ops_cases.items():
+            with self.subTest(ops_case=name):
+                self.answers["exec intervene unclassified"] = ans
+                self.assertFalse(run_ops())
+
+        # Positive ops cases: clean with or without idle notes
+        positive_ops = {
+            "plain unclassified none": ok_text("未分類的營運動作：無"),
+            "unclassified none with one idle entry": dict(rc=0, stdout=(
+                "OK thala 命令完成\n"
+                "未分類的營運動作：無\n"
+                "窗內 idle 營運動作 1 筆（不需歸類，不擋定稿）：\n"
+                "op-1\tcommand=doctor\treason=idle\n"
+            )),
+            "unclassified none with multiple idle entries": dict(rc=0, stdout=(
+                "OK thala 命令完成\n"
+                "未分類的營運動作：無\n"
+                "窗內 idle 營運動作 2 筆（不需歸類，不擋定稿）：\n"
+                "op-1\tcommand=doctor\treason=idle\n"
+                "op-2\tcommand=status\treason=idle_check\n"
+            )),
+        }
+        for name, ans in positive_ops.items():
+            with self.subTest(positive_ops=name):
+                self.answers["exec intervene unclassified"] = ans
+                self.assertTrue(run_ops())
+
+        # 3. lost_jobs != 0 failure in convergence
+        self.answers["exec doctor --json"] = self.ok({"entries": []})
+        self.answers["exec intervene unclassified"] = ok_text("未分類的營運動作：無")
+        facts, audit_failure = run_apply(1, ready=True)
+        self.assertEqual(facts["lost_jobs"], 1)
+        self.assertTrue(facts["witness_consistent"])
+        self.assertTrue(facts["operator_audit_clean"])
+        self.assertEqual(audit_failure, "收斂檢查未通過")
+
+    def test_convergence_checks_follow_exit_gate_and_record_before_stop(self):
+        # Case 1: exit-gate fails -> witness/ops not checked, recorded before stop
+        self.prepare('INJ-06')
+        self.answers[' '.join(DOCTOR)] = refused(json.dumps({'verdict': {'fail': {'reasons': ['residual']}}}))
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertNotIn('OK INJ-06', output)
+        self.assertIn('exit-gate 未通過', output)
+        record, = self.records()
+        self.assertNotEqual(record['exit_gate'], 'pass')
+        self.assertFalse(record['witness_consistent'])
+        self.assertFalse(record['operator_audit_clean'])
+        self.assertNotIn(['exec', 'doctor', '--json'], self.calls())
+        self.assertNotIn(['exec', 'intervene', 'unclassified'], self.calls())
+
+        # Case 2: exit-gate passes, but witness fails -> follows exit-gate, recorded before stop
+        self.setUp()
+        self.prepare('INJ-06')
+        self.answers['exec doctor --json'] = ok_json({
+            'entries': [{'kind': 'state_witness_mismatch', 'claim': None, 'job': None,
+                         'detail': 'error: state witness 不符：specs'}]})
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertIn('收斂檢查未通過', output)
+        self.assertNotIn('OK INJ-06', output)
+        record, = self.records()
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertFalse(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        calls = self.calls()
+        exit_idx = calls.index(DOCTOR)
+        doc_idx = calls.index(['exec', 'doctor', '--json'])
+        ops_idx = calls.index(['exec', 'intervene', 'unclassified'])
+        self.assertLess(exit_idx, doc_idx)
+        self.assertLess(doc_idx, ops_idx)
+
+        # Case 3: exit-gate passes, witness passes, but ops fails
+        self.setUp()
+        self.prepare('INJ-06')
+        self.answers['exec doctor --json'] = ok_json({'entries': []})
+        self.answers['exec intervene unclassified'] = ok_text(
+            '未分類的營運動作 1 筆（以 --classify OP 歸類）：\nop-1\tcommand=exec submit\tflags=\tcandidates=manual_retry')
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertIn('收斂檢查未通過', output)
+        self.assertNotIn('OK INJ-06', output)
+        record, = self.records()
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertTrue(record['witness_consistent'])
+        self.assertFalse(record['operator_audit_clean'])
+
+        # Case 4: INJ-04 hot upgrade: all 3 claims are recorded, one failure fails the entire run
+        test = HotUpgradeDriverTests()
+        test.setUp()
+        test.prepare()
+        test.answers['exec doctor --json'] = test.ok({'entries': [
+            {'kind': 'state_witness_mismatch', 'claim': None, 'job': None, 'detail': 'bad'}]})
+        rc, output = test.execute_upgrade()
+        self.assertEqual(rc, 4, output)
+        self.assertIn('收斂檢查未通過', output)
+        self.assertNotIn('OK INJ-04', output)
+        records = test.records()
+        self.assertEqual(len(records), 3)
+        for r in records:
+            self.assertEqual(r['exit_gate'], 'pass')
+            self.assertFalse(r['witness_consistent'])
+        test.doCleanups()
+
+    def test_each_driver_path_records_clean_convergence(self):
+        # 1. Fake injection path (INJ-06)
+        self.prepare('INJ-06')
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('OK INJ-06', output)
+        self.assertIn(['exec', 'doctor', '--json'], self.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], self.calls())
+        record, = self.records()
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertIsNotNone(record['converged_unix'])
+
+        # 2. Recovery path (INJ-02)
+        rec_test = RecoveryDriverTests()
+        rec_test.setUp()
+        rec_test.prepare('INJ-02')
+        rc, output = rec_test.execute('INJ-02')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('OK INJ-02', output)
+        self.assertIn(['exec', 'doctor', '--json'], rec_test.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], rec_test.calls())
+        record, = rec_test.records()
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertIsNotNone(record['converged_unix'])
+        rec_test.doCleanups()
+
+        # 3. Core kill path (INJ-01)
+        core_test = CoreKillDriverTests()
+        core_test.setUp()
+        core_test.prepare_core()
+        rc, output = core_test.execute('INJ-01')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('OK INJ-01', output)
+        self.assertIn(['exec', 'doctor', '--json'], core_test.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], core_test.calls())
+        record, = core_test.records()
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertIsNotNone(record['converged_unix'])
+        core_test.doCleanups()
+
+        # 4. Hot upgrade path (INJ-04)
+        hot_test = HotUpgradeDriverTests()
+        hot_test.setUp()
+        hot_test.prepare()
+        rc, output = hot_test.execute_upgrade()
+        self.assertEqual(rc, 0, output)
+        self.assertIn('OK INJ-04', output)
+        self.assertIn(['exec', 'doctor', '--json'], hot_test.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], hot_test.calls())
+        records = hot_test.records()
+        self.assertEqual(len(records), 3)
+        for r in records:
+            self.assertEqual(r['lost_jobs'], 0)
+            self.assertTrue(r['witness_consistent'])
+            self.assertTrue(r['operator_audit_clean'])
+            self.assertEqual(r['exit_gate'], 'pass')
+            self.assertIsNotNone(r['converged_unix'])
+        hot_test.doCleanups()
+
+        # 5. Provider corruption path (INJ-05)
+        prov_test = ProviderCorruptionDriverTests()
+        prov_test.setUp()
+        prov_test.prepare_provider()
+        rc, output = prov_test.execute('INJ-05')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('OK INJ-05', output)
+        self.assertIn(['exec', 'doctor', '--json'], prov_test.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], prov_test.calls())
+        record, = prov_test.records()
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertIsNotNone(record['converged_unix'])
+        prov_test.doCleanups()
+
+        # 6. Target movement path (INJ-09)
+        tgt_test = TargetMovementTests()
+        tgt_test.setUp()
+        tgt_test.prepare()
+        rc, output = tgt_test.execute('INJ-09')
+        self.assertEqual(rc, 0, output)
+        self.assertIn('OK INJ-09', output)
+        self.assertIn(['exec', 'doctor', '--json'], tgt_test.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], tgt_test.calls())
+        record, = tgt_test.records()
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertIsNotNone(record['converged_unix'])
+        tgt_test.doCleanups()
+
+
 
     def prepare_build_or_fence(self, scenario):
         self.prepare(scenario)
@@ -3196,6 +3491,9 @@ class RecoveryDriverTests(unittest.TestCase):
         self.assertLess(operations.index('kill-daemon'), operations.index('release'))
         self.assertIn('restore', operations)
         self.assertTrue(self.records()[0]['witness_consistent'])
+        self.assertTrue(self.records()[0]['operator_audit_clean'])
+        self.assertEqual(self.records()[0]['lost_jobs'], 0)
+        self.assertEqual(self.records()[0]['exit_gate'], 'pass')
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
         self.prepare('INJ-03')
@@ -3207,6 +3505,11 @@ class RecoveryDriverTests(unittest.TestCase):
         submitted = json.loads((self.claims_dir / (self.claim+'.json')).read_text())
         self.assertIn('merge', submitted['authorization']['allowed_git_operations'])
         self.assertNotIn('create_pull_request', submitted['authorization']['allowed_git_operations'])
+        record = self.records()[0]
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertEqual(record['exit_gate'], 'pass')
 
     def test_recovery_rejects_changed_job_identity_or_retried_review(self):
         for field, changed in [('runtime_instance_id','new'), ('pid',999), ('generation',3),
@@ -3340,6 +3643,8 @@ class CoreKillDriverTests(unittest.TestCase):
         self.assertEqual(ops[ops.index('kill-core')+1:ops.index('release')], ['readback'])
         self.assertEqual(self.calls().count(['exec','trial','reservation','audit']),2)
         self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['exit_gate'], 'pass')
 
     def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
         self.prepare_core()
@@ -3608,6 +3913,7 @@ class HotUpgradeDriverTests(unittest.TestCase):
         records = self.records()
         self.assertEqual({r['claim'] for r in records},set(self.claims))
         self.assertTrue(all(r['precondition_met'] and r['converged_unix'] and r['lost_jobs']==0 for r in records))
+        self.assertTrue(all(r['witness_consistent'] and r['operator_audit_clean'] and r['exit_gate'] == 'pass' for r in records))
         files = list(self.claims_dir.glob('*.json'))
         self.assertEqual(len(files),3)
         for f in files:
@@ -4095,6 +4401,10 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         row, = self.records()
         self.assertTrue(row['precondition_met'])
         self.assertIsNotNone(row['converged_unix'])
+        self.assertEqual(row['lost_jobs'], 0)
+        self.assertTrue(row['witness_consistent'])
+        self.assertTrue(row['operator_audit_clean'])
+        self.assertEqual(row['exit_gate'], 'pass')
         calls=self.docker_calls()
         operations=[c['argv'][-1] for c in calls[1:]]
         self.assertLess(operations.index('corrupt'),operations.index('release-control'))
@@ -4397,6 +4707,10 @@ key = ' '.join(argv)"""))
         row,=self.records()
         self.assertTrue(row['precondition_met'])
         self.assertIsNotNone(row['converged_unix'])
+        self.assertEqual(row['lost_jobs'], 0)
+        self.assertTrue(row['witness_consistent'])
+        self.assertTrue(row['operator_audit_clean'])
+        self.assertEqual(row['exit_gate'], 'pass')
         calls=self.calls()
         self.assertIn(['advance-target','--repo','/git/repo','--branch','m5-inject','--commit',self.move],calls)
         submitted=json.loads((self.claims_dir/(self.claim+'.json')).read_text())

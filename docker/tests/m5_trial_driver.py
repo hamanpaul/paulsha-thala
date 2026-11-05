@@ -132,6 +132,63 @@ def _verdict(ctl: str):
     return {"fail": {"reasons": ["exit-gate 輸出無法判讀"]}}
 
 
+# 判定形狀依唯讀的 cli.rs::store_doctor_entries（§6.6、§4.13）與 projection.rs 的 DoctorKind。
+VALID_DOCTOR_KINDS = frozenset({
+    "skill_invalid",
+    "agent_unavailable",
+    "worktree_kept",
+    "worktree_isolated",
+    "worktree_cleanup_failed",
+    "worktree_add_failed",
+    "local_branch_residual",
+    "temporary_ref_residual",
+    "candidate_ref_count",
+    "uid_separation_unavailable",
+    "credential_not_copied",
+    "shared_artifact_dir",
+    "job_undetermined",
+    "core_restarts_exhausted",
+    "tick_slow",
+    "snapshot_isolated",
+    "disk_warn",
+    "disk_critical",
+    "uid_pool_exhausted",
+    "uid_lease_held",
+    "credential_source_missing",
+    "credential_revoke_failed",
+    "release_incompatible",
+    "release_rolled_back",
+    "forge_budget_exhausted",
+    "forge_degraded",
+    "retention_failed",
+    "thala_ref_residual",
+    "skill_generation_incomplete",
+    "credential_refreshed_in_attempt",
+    "docker_api_reachable",
+    "api_budget_exhausted",
+    "storage_fault",
+    "object_import_rejected",
+    "shadow_write_failed",
+    "tier_set_rejected",
+    "tier_unresolved",
+    "harness_config_write_failed",
+    "break_glass_recorded",
+    "state_witness_mismatch",
+    "trial_suspended",
+    "isolation_leak",
+    "unexpected_egress",
+    "probe_result_rejected",
+    "mutation_unattested",
+    "trigger_set_drift",
+    "worktree_changed_before_harvest",
+    "ops_receipt_mismatch",
+    "follow_up_issue_unverified",
+    "child_claim_refused",
+    "judgment_provider_degraded",
+    "child_hold_pending",
+    "judgment_proxy_refused",
+    "shadow_payload_refused",
+})
 # doctor 會略過 Consistent。這些 kind 代表 witness 不是 Consistent（含 doctor 另補的 ops 簽收不符）。
 WITNESS_BLOCKING = frozenset({
     "state_witness_mismatch",
@@ -140,8 +197,10 @@ WITNESS_BLOCKING = frozenset({
     "ops_receipt_mismatch",
     "worktree_changed_before_harvest",
 })
+# 判定形狀依唯讀的 intervene.rs::format_unclassified（§6.4）。
 _UNCLASSIFIED_NONE = "未分類的營運動作：無"
-_UNCLASSIFIED_SOME = re.compile(r"未分類的營運動作 \d+ 筆")
+_IDLE_HEADER = re.compile(r"^窗內 idle 營運動作 \d+ 筆（不需歸類，不擋定稿）：$")
+_IDLE_ROW = re.compile(r"^[^\t\r\n]+\tcommand=[^\t\r\n]*\treason=.+$")
 
 
 def _tamper_witness_once() -> None:
@@ -172,7 +231,7 @@ def _tamper_witness_once() -> None:
 
 
 def _witness_consistent(ctl: str) -> bool:
-    """`thala doctor --json` 沒有 witness 不符項目才是 Consistent。讀不了就不是。"""
+    """`thala doctor --json` 沒有 witness 不符項目才是 Consistent。缺合法 kind 或讀不了都 fail-closed。"""
     try:
         _tamper_witness_once()
     except _Failure:
@@ -183,20 +242,32 @@ def _witness_consistent(ctl: str) -> bool:
     if not isinstance(entries, list):
         return False
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("kind") in WITNESS_BLOCKING:
+        if not isinstance(entry, dict):
+            return False
+        kind = entry.get("kind")
+        if kind not in VALID_DOCTOR_KINDS or kind in WITNESS_BLOCKING:
             return False
     return True
 
 
 def _operator_audit_clean(ctl: str) -> bool:
-    """`intervene unclassified` 印出沒有未分類動作才是 Clean。拒絕、缺檔或有筆數都不是。"""
+    """`intervene unclassified` 印出沒有未分類動作才是 Clean。拒絕、缺檔、未分類列或不合法輸出都 fail-closed。"""
     rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
     if rc != 0 or heading != OK_HEADING:
         return False
     lines = _lines(body)
-    if _UNCLASSIFIED_NONE not in lines:
+    if not lines or lines[0] != _UNCLASSIFIED_NONE:
         return False
-    return not any(_UNCLASSIFIED_SOME.search(line) for line in lines)
+    if len(lines) == 1:
+        return True
+    if not _IDLE_HEADER.match(lines[1]):
+        return False
+    if len(lines) == 2:
+        return False
+    for line in lines[2:]:
+        if not _IDLE_ROW.match(line) or "candidates=" in line:
+            return False
+    return True
 
 
 def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool) -> tuple[dict, str | None]:

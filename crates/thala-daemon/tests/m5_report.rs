@@ -1127,6 +1127,246 @@ fn m5_aud9_cli_receipt_mismatch_blocks_finalize() {
 }
 
 #[test]
+fn m5_report_stdin_audit_receipts_and_witness_are_observable() {
+    use thala_domain::intervention::WitnessVerdict;
+
+    // 1. 有效鏈
+    {
+        let fixture = Fixture::new();
+        let valid_ops = ops_jsonl(&[("op-valid-1", "exec submit", Some("fixed purpose"))]);
+        let valid_action: OperatorActionRecord =
+            serde_json::from_str(valid_ops.lines().next().unwrap()).unwrap();
+        write::record_ops_chain_receipt(
+            &fixture.store,
+            &valid_action.op_id,
+            &valid_action.hash,
+            now(),
+        )
+        .unwrap();
+
+        let report = fixture.report_with_ops(Some(valid_ops.as_bytes()));
+        assert_eq!(report.operator_audit, OperatorAuditVerdict::Clean);
+        assert!(report.witness.is_empty(), "{:?}", report.witness);
+
+        let out_dir = fixture.root.path().join("finalize-out-valid");
+        fs::create_dir_all(&out_dir).unwrap();
+        let args = [
+            "report",
+            "--finalize",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--forge-wait-secs",
+            "0",
+            "--ops-stdin",
+        ];
+        let output = fixture.run_cli(&args, false, Some(valid_ops.as_bytes()));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("(c) operator_audit="), "{stderr}");
+        assert!(!stderr.contains("(d) witness_mismatches"), "{stderr}");
+        assert!(!stderr.contains("(s) "), "{stderr}");
+    }
+
+    // 2. 缺輸入
+    {
+        let fixture = Fixture::new();
+        // 未提供 --ops-stdin
+        let report_omitted = fixture.report_with_ops(None);
+        assert_eq!(report_omitted.operator_audit, OperatorAuditVerdict::Missing);
+
+        let out_dir_missing = fixture.root.path().join("finalize-out-missing");
+        fs::create_dir_all(&out_dir_missing).unwrap();
+        let args_missing = [
+            "report",
+            "--finalize",
+            "--out",
+            out_dir_missing.to_str().unwrap(),
+            "--forge-wait-secs",
+            "0",
+        ];
+        let output_missing = fixture.run_cli(&args_missing, false, None);
+        assert_eq!(output_missing.status.code(), Some(3));
+        let stderr_missing = String::from_utf8_lossy(&output_missing.stderr);
+        assert!(
+            stderr_missing.contains("(c) operator_audit=Missing"),
+            "{stderr_missing}"
+        );
+        assert!(
+            !out_dir_missing.join("manifest.json").exists(),
+            "blocker 存在時不得新增定稿 evidence"
+        );
+
+        // 有 --ops-stdin 但傳入空 stdin
+        let out_dir_empty = fixture.root.path().join("finalize-out-empty");
+        fs::create_dir_all(&out_dir_empty).unwrap();
+        let args_empty = [
+            "report",
+            "--finalize",
+            "--out",
+            out_dir_empty.to_str().unwrap(),
+            "--forge-wait-secs",
+            "0",
+            "--ops-stdin",
+        ];
+        let output_empty = fixture.run_cli(&args_empty, false, Some(b""));
+        assert_eq!(output_empty.status.code(), Some(3));
+        let stderr_empty = String::from_utf8_lossy(&output_empty.stderr);
+        assert!(
+            stderr_empty.contains("(c) operator_audit=Missing"),
+            "{stderr_empty}"
+        );
+        assert!(
+            !out_dir_empty.join("manifest.json").exists(),
+            "blocker 存在時不得新增定稿 evidence"
+        );
+    }
+
+    // 3. 壞鏈
+    {
+        let fixture = Fixture::new();
+        let broken = ops_jsonl(&[("op-broken-chain-42", "exec submit", Some("fixed purpose"))]);
+        let mut value: serde_json::Value =
+            serde_json::from_str(broken.lines().next().unwrap()).unwrap();
+        value["hash"] = serde_json::Value::String("f".repeat(64));
+        let broken_payload = format!("{}\n", serde_json::to_string(&value).unwrap());
+
+        let report = fixture.report_with_ops(Some(broken_payload.as_bytes()));
+        assert_eq!(
+            report.operator_audit,
+            OperatorAuditVerdict::ChainBroken {
+                at_op_id: "op-broken-chain-42".into()
+            }
+        );
+
+        let out_dir_broken = fixture.root.path().join("finalize-out-broken");
+        fs::create_dir_all(&out_dir_broken).unwrap();
+        let args_broken = [
+            "report",
+            "--finalize",
+            "--out",
+            out_dir_broken.to_str().unwrap(),
+            "--forge-wait-secs",
+            "0",
+            "--ops-stdin",
+        ];
+        let output = fixture.run_cli(&args_broken, false, Some(broken_payload.as_bytes()));
+        assert_eq!(output.status.code(), Some(3));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("(c) operator_audit=ChainBroken { at_op_id: \"op-broken-chain-42\" }"),
+            "{stderr}"
+        );
+        assert!(
+            !out_dir_broken.join("manifest.json").exists(),
+            "blocker 存在時不得新增定稿 evidence"
+        );
+    }
+
+    // 4. receipt mismatch
+    {
+        let fixture = Fixture::new();
+        let mismatch_ops = ops_jsonl(&[(
+            "op-receipt-mismatch-7",
+            "exec submit",
+            Some("fixed purpose"),
+        )]);
+        let mismatch_action: OperatorActionRecord =
+            serde_json::from_str(mismatch_ops.lines().next().unwrap()).unwrap();
+        let expected_hash = "9".repeat(64);
+        write::record_ops_chain_receipt(
+            &fixture.store,
+            &mismatch_action.op_id,
+            &expected_hash,
+            now(),
+        )
+        .unwrap();
+
+        let report = fixture.report_with_ops(Some(mismatch_ops.as_bytes()));
+        assert_eq!(report.operator_audit, OperatorAuditVerdict::Clean);
+        assert_eq!(
+            report.witness,
+            vec![WitnessVerdict::OpsReceiptMismatch {
+                op_id: "op-receipt-mismatch-7".into(),
+            }]
+        );
+
+        let out_dir_mismatch = fixture.root.path().join("finalize-out-receipt-mismatch");
+        fs::create_dir_all(&out_dir_mismatch).unwrap();
+        let args_mismatch = [
+            "report",
+            "--finalize",
+            "--out",
+            out_dir_mismatch.to_str().unwrap(),
+            "--forge-wait-secs",
+            "0",
+            "--ops-stdin",
+        ];
+        let output = fixture.run_cli(&args_mismatch, false, Some(mismatch_ops.as_bytes()));
+        assert_eq!(output.status.code(), Some(3));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("(d) witness_mismatches=1"), "{stderr}");
+        assert!(stderr.contains("(s) OpsReceiptMismatch"), "{stderr}");
+        assert!(!stderr.contains("(c) operator_audit="), "{stderr}");
+        assert!(
+            !out_dir_mismatch.join("manifest.json").exists(),
+            "blocker 存在時不得新增定稿 evidence"
+        );
+    }
+
+    // 5. store witness 不一致
+    {
+        let fixture = Fixture::new();
+        let valid_ops = ops_jsonl(&[("op-store-witness-1", "exec submit", Some("fixed purpose"))]);
+        let valid_action: OperatorActionRecord =
+            serde_json::from_str(valid_ops.lines().next().unwrap()).unwrap();
+        write::record_ops_chain_receipt(
+            &fixture.store,
+            &valid_action.op_id,
+            &valid_action.hash,
+            now(),
+        )
+        .unwrap();
+
+        let workflow = workflow();
+        let record = fixture.submission("claim-witness-drift", "12", &workflow);
+        fixture.submit(&record, &workflow);
+        fixture.direct_update_claim("claim-witness-drift", "drifted");
+
+        let report = fixture.report_with_ops(Some(valid_ops.as_bytes()));
+        assert_eq!(report.operator_audit, OperatorAuditVerdict::Clean);
+        assert!(
+            report.witness.iter().any(|v| matches!(
+                v,
+                WitnessVerdict::UnattestedMutation { table, .. } if table == "claims"
+            )),
+            "{:?}",
+            report.witness
+        );
+
+        let out_dir_witness = fixture.root.path().join("finalize-out-witness-drift");
+        fs::create_dir_all(&out_dir_witness).unwrap();
+        let args_witness = [
+            "report",
+            "--finalize",
+            "--out",
+            out_dir_witness.to_str().unwrap(),
+            "--forge-wait-secs",
+            "0",
+            "--ops-stdin",
+        ];
+        let output = fixture.run_cli(&args_witness, false, Some(valid_ops.as_bytes()));
+        assert_eq!(output.status.code(), Some(3));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("(d) witness_mismatches="), "{stderr}");
+        assert!(stderr.contains("(s) UnattestedMutation"), "{stderr}");
+        assert!(!stderr.contains("(c) operator_audit="), "{stderr}");
+        assert!(
+            !out_dir_witness.join("manifest.json").exists(),
+            "blocker 存在時不得新增定稿 evidence"
+        );
+    }
+}
+
+#[test]
 fn m5_report_follow_up_writes_only_refresh_request() {
     let fixture = Fixture::new();
     let intervention = fixture.break_glass(None, InterventionSourceKind::MainAgentDeclared, now());

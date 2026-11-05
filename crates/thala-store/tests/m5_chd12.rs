@@ -5047,16 +5047,31 @@ mod right;\n\
 
 // CC9-4e: use the source, inventory and mechanical-default proofs from CC9-4a..d.
 // The manifest is never consulted to decide which live units differ.
-#[allow(clippy::type_complexity)]
-fn live_allowance_deviations() -> (
-    Vec<TestUnit>,
-    Vec<AllowanceDelta>,
-    BTreeMap<(String, String), String>,
-) {
-    let sources = load_f_chd12_sources().expect("load fixed F-CHD12 baseline and worktree");
-    let baseline = inventory_baseline_sources(&sources).expect("identify every baseline test");
-    let candidate = inventory_candidate_sources(&manifest_repository_root(), &sources)
-        .expect("identify every live test");
+#[derive(Clone, Debug)]
+struct AllowanceScanResult {
+    baseline_units: Vec<TestUnit>,
+    candidate_units: Vec<TestUnit>,
+    exact_matches: usize,
+    matched_units: usize,
+    deviations: Vec<AllowanceDelta>,
+    collections: BTreeMap<(String, String), String>,
+    mechanical_field_proofs: usize,
+}
+
+fn scan_worktree_sources(
+    root: &Path,
+    baseline_revision: &str,
+    renames: &HashMap<&str, &str>,
+) -> Result<AllowanceScanResult, String> {
+    let sources = load_crate_sources(root, baseline_revision)
+        .map_err(|err| format!("failed to load crate sources: {err}"))?;
+    let baseline = inventory_baseline_sources(&sources)
+        .map_err(|err| format!("failed to inventory baseline sources: {err}"))?;
+    if baseline.is_empty() {
+        return Err("zero baseline units".to_owned());
+    }
+    let candidate = inventory_candidate_sources(root, &sources)
+        .map_err(|err| format!("failed to inventory candidate sources: {err}"))?;
     let inventory = diff_inventories(&baseline, &candidate);
     let mut baseline_structs = Vec::new();
     let mut candidate_structs = Vec::new();
@@ -5092,49 +5107,43 @@ fn live_allowance_deviations() -> (
                     && new.name == old.name
             })
             .collect();
-        assert!(
-            exact.len() <= 1,
-            "ambiguous baseline unit {}:{}",
-            old.physical_path,
-            old.line
-        );
+        if exact.len() > 1 {
+            return Err(format!(
+                "ambiguous baseline unit {}:{}",
+                old.physical_path, old.line
+            ));
+        }
         let new = if let Some(new) = exact.first() {
             exact_matches += 1;
             *new
-        } else {
-            // These two schema-registration renames are independently identified
-            // by CC9-4c; every other missing unit fails, including a deleted test.
-            let name = match old.name.as_str() {
-                "empty_database_migrates_to_user_version_5" => {
-                    "empty_database_migrates_to_user_version_6"
-                }
-                "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005" => {
-                    "shipped_migration_list_is_exactly_0001_to_0006"
-                }
-                _ => panic!(
-                    "unmatched baseline unit {} [{}] {}:{}",
-                    old.physical_path, old.module_path, old.name, old.line
-                ),
-            };
+        } else if let Some(&target_name) = renames.get(old.name.as_str()) {
             let renamed: Vec<_> = candidate
                 .iter()
                 .filter(|new| {
                     new.physical_path == old.physical_path
                         && new.module_path == old.module_path
-                        && new.name == name
+                        && new.name == target_name
                 })
                 .collect();
-            assert_eq!(
-                renamed.len(),
-                1,
-                "schema rename must have exactly one live target"
-            );
+            if renamed.len() != 1 {
+                return Err(format!(
+                    "schema rename for {} must have exactly one live target",
+                    old.name
+                ));
+            }
             renamed[0]
+        } else {
+            return Err(format!(
+                "unmatched baseline unit {} [{}] {}:{}",
+                old.physical_path, old.module_path, old.name, old.line
+            ));
         };
-        assert!(
-            matched.insert((&new.physical_path, &new.module_path, &new.name)),
-            "duplicate live unit match"
-        );
+        if !matched.insert((&new.physical_path, &new.module_path, &new.name)) {
+            return Err(format!(
+                "duplicate live unit match: {} {}",
+                new.physical_path, new.name
+            ));
+        }
         let mut kinds = BTreeSet::new();
         if new.name != old.name {
             kinds.insert("rename".to_owned());
@@ -5196,13 +5205,71 @@ fn live_allowance_deviations() -> (
             observed.push(delta);
         }
     }
-    eprintln!("F-CHD12-SCAN baseline={} candidate={} exact_matches={} missing={} rename_candidates={} matched={} deviations={} mechanical_field_proofs={}",
-        baseline.len(), candidate.len(), exact_matches, inventory.missing.len(),
-        inventory.rename_candidates.len(), matched.len(), observed.len(), proofs.len());
-    for proof in proofs {
+    eprintln!(
+        "F-CHD12-SCAN baseline={} candidate={} exact_matches={} missing={} rename_candidates={} matched={} deviations={} mechanical_field_proofs={}",
+        baseline.len(),
+        candidate.len(),
+        exact_matches,
+        inventory.missing.len(),
+        inventory.rename_candidates.len(),
+        matched.len(),
+        observed.len(),
+        proofs.len()
+    );
+    for proof in &proofs {
         eprintln!("F-CHD12-MECHANICAL {proof}");
     }
-    (baseline, observed, collections)
+    let matched_count = matched.len();
+    let proofs_count = proofs.len();
+    Ok(AllowanceScanResult {
+        baseline_units: baseline,
+        candidate_units: candidate,
+        exact_matches,
+        matched_units: matched_count,
+        deviations: observed,
+        collections,
+        mechanical_field_proofs: proofs_count,
+    })
+}
+
+fn verify_worktree_test_expectations(
+    root: &Path,
+    baseline_revision: &str,
+    renames: &HashMap<&str, &str>,
+    manifest_json: &str,
+) -> Result<AllowanceScanResult, String> {
+    let scan = scan_worktree_sources(root, baseline_revision, renames)?;
+    compare_allowance_json(
+        baseline_revision,
+        &scan.deviations,
+        &scan.baseline_units,
+        manifest_json,
+    )?;
+    Ok(scan)
+}
+
+#[allow(clippy::type_complexity)]
+fn live_allowance_deviations() -> (
+    Vec<TestUnit>,
+    Vec<AllowanceDelta>,
+    BTreeMap<(String, String), String>,
+) {
+    let mut renames = HashMap::new();
+    renames.insert(
+        "empty_database_migrates_to_user_version_5",
+        "empty_database_migrates_to_user_version_6",
+    );
+    renames.insert(
+        "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
+        "shipped_migration_list_is_exactly_0001_to_0006",
+    );
+    let result = scan_worktree_sources(
+        &manifest_repository_root(),
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+    )
+    .expect("load fixed F-CHD12 baseline and worktree");
+    (result.baseline_units, result.deviations, result.collections)
 }
 
 #[test]
@@ -5366,4 +5433,315 @@ fn verify_live_allowance_provenance(
             "introducing commit is not in candidate history: {commit}"
         );
     }
+}
+
+#[test]
+fn m5_chd12_m1_to_m4_tests_unchanged_after_next_step_changes() {
+    let root = manifest_repository_root();
+    let path = root.join("crates/thala-store/tests/m5_chd12_allowed.json");
+    let document =
+        read_allowance_json(&path).expect("checked-in verified allowance manifest must exist");
+    let mut renames = HashMap::new();
+    renames.insert(
+        "empty_database_migrates_to_user_version_5",
+        "empty_database_migrates_to_user_version_6",
+    );
+    renames.insert(
+        "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
+        "shipped_migration_list_is_exactly_0001_to_0006",
+    );
+    let scan =
+        verify_worktree_test_expectations(&root, F_CHD12_BASELINE_REVISION, &renames, &document)
+            .expect("live F-CHD12 scan and allowance verification must succeed");
+    verify_live_allowance_provenance(&document, &scan.collections);
+
+    assert!(
+        !scan.baseline_units.is_empty(),
+        "baseline units must be non-zero"
+    );
+    assert!(
+        scan.candidate_units.len() >= scan.baseline_units.len(),
+        "candidate inventory must cover all baseline units plus live additions"
+    );
+    assert_eq!(
+        scan.matched_units,
+        scan.baseline_units.len(),
+        "every baseline unit must have a match or precise rename"
+    );
+    assert_eq!(
+        scan.exact_matches + renames.len(),
+        scan.matched_units,
+        "every non-renamed unit must be an exact match"
+    );
+    eprintln!(
+        "F-CHD12: baseline_units={} candidate_units={} exact_matches={} matched_units={} mechanical_field_proofs={} deviations={}",
+        scan.baseline_units.len(),
+        scan.candidate_units.len(),
+        scan.exact_matches,
+        scan.matched_units,
+        scan.mechanical_field_proofs,
+        scan.deviations.len()
+    );
+}
+
+#[test]
+fn m5_chd12_guard_reads_uncommitted_candidate_and_fails_without_baseline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_fixture_repo(root);
+
+    // 1. 基準 commit
+    let base_code = "\
+#[derive(Default)]
+pub struct Facts {
+    pub value: u32,
+}
+
+#[test]
+fn legacy_unit() {
+    let facts = Facts { value: 1 };
+    assert_eq!(facts.value, 1);
+}
+";
+    write_fixture_file(root, "crates/demo/src/lib.rs", base_code);
+    commit_all(root, "baseline commit");
+    run_fixture_git(root, &["tag", F_CHD12_BASELINE_REVISION]);
+
+    // 2. 已 commit 的機械補欄位
+    let mechanical_code = "\
+#[derive(Default)]
+pub struct Facts {
+    pub value: u32,
+    pub child_spawns: Vec<String>,
+}
+
+#[test]
+fn legacy_unit() {
+    let facts = Facts { value: 1, child_spawns: Vec::new() };
+    assert_eq!(facts.value, 1);
+}
+";
+    write_fixture_file(root, "crates/demo/src/lib.rs", mechanical_code);
+    commit_all(root, "committed mechanical addition");
+
+    let renames = HashMap::new();
+    let empty_manifest = format!(r#"{{"baseline": "{F_CHD12_BASELINE_REVISION}", "entries": []}}"#);
+
+    let scan_ok = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect("committed mechanical addition must match baseline with no deviations");
+    assert_eq!(scan_ok.baseline_units.len(), 1);
+    assert_eq!(scan_ok.matched_units, 1);
+    assert_eq!(scan_ok.deviations.len(), 0);
+    assert!(scan_ok.mechanical_field_proofs > 0);
+
+    // 3. 未 commit 期望竄改必被拒
+    let tampered_code = "\
+#[derive(Default)]
+pub struct Facts {
+    pub value: u32,
+    pub child_spawns: Vec<String>,
+}
+
+#[test]
+fn legacy_unit() {
+    let facts = Facts { value: 1, child_spawns: Vec::new() };
+    assert_eq!(facts.value, 2);
+}
+";
+    write_fixture_file(root, "crates/demo/src/lib.rs", tampered_code);
+    let tampered_err = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect_err("uncommitted expectation tampering must be refused");
+    assert!(
+        tampered_err.contains("unlisted deviation"),
+        "tampered expectation must trigger unlisted deviation error: {tampered_err}"
+    );
+
+    // 4. 恢復期望後通過
+    write_fixture_file(root, "crates/demo/src/lib.rs", mechanical_code);
+    let restored_scan = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect("restoring expectation must pass");
+    assert_eq!(restored_scan.deviations.len(), 0);
+
+    // 5. 缺 baseline、空掃描、來源失敗均拒絕
+    // 5a. 缺 baseline
+    let missing_baseline_repo = tempfile::tempdir().expect("tempdir");
+    init_fixture_repo(missing_baseline_repo.path());
+    write_fixture_file(
+        missing_baseline_repo.path(),
+        "crates/demo/src/lib.rs",
+        base_code,
+    );
+    commit_all(missing_baseline_repo.path(), "init without tag");
+    let missing_base_err = verify_worktree_test_expectations(
+        missing_baseline_repo.path(),
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect_err("missing baseline must be refused");
+    assert!(
+        missing_base_err.contains("Missing baseline")
+            || missing_base_err.contains("missing baseline")
+            || missing_base_err.contains("not found")
+            || missing_base_err.contains("failed to load crate sources"),
+        "{missing_base_err}"
+    );
+
+    // 5b. 空掃描
+    let empty_repo = tempfile::tempdir().expect("tempdir");
+    init_fixture_repo(empty_repo.path());
+    write_fixture_file(
+        empty_repo.path(),
+        "crates/demo/src/lib.rs",
+        "pub fn helper() {}\n",
+    );
+    commit_all(empty_repo.path(), "no tests");
+    run_fixture_git(empty_repo.path(), &["tag", F_CHD12_BASELINE_REVISION]);
+    let empty_scan_err = verify_worktree_test_expectations(
+        empty_repo.path(),
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect_err("empty test scan must be refused");
+    assert!(
+        empty_scan_err.contains("zero baseline units")
+            || empty_scan_err.contains("no test units")
+            || empty_scan_err.contains("empty")
+            || empty_scan_err.contains("Empty"),
+        "{empty_scan_err}"
+    );
+
+    // 5c. 來源失敗
+    let bad_source_repo = tempfile::tempdir().expect("tempdir");
+    init_fixture_repo(bad_source_repo.path());
+    let bad_path = bad_source_repo.path().join("crates/demo/src/lib.rs");
+    std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+    std::fs::write(&bad_path, [0xFF, 0xFE, b'f', b'n']).unwrap();
+    commit_all(bad_source_repo.path(), "bad utf8");
+    run_fixture_git(bad_source_repo.path(), &["tag", F_CHD12_BASELINE_REVISION]);
+    let bad_source_err = verify_worktree_test_expectations(
+        bad_source_repo.path(),
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect_err("source failure must be refused");
+    assert!(
+        bad_source_err.contains("failed to load crate sources") || bad_source_err.contains("utf-8"),
+        "{bad_source_err}"
+    );
+
+    // 6. fixture 再走清單外新偏差必拒、刪除清單條目使對應偏差必拒與過時條目必拒
+    let deviation_code = "\
+#[derive(Default)]
+pub struct Facts {
+    pub value: u32,
+    pub child_spawns: Vec<String>,
+}
+
+#[test]
+fn legacy_unit() {
+    let facts = Facts { value: 1, child_spawns: Vec::new() };
+    assert_eq!(facts.value, 99);
+}
+";
+    write_fixture_file(root, "crates/demo/src/lib.rs", deviation_code);
+
+    let unlisted_err = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect_err("unlisted deviation must be refused");
+    assert!(
+        unlisted_err.contains("unlisted deviation"),
+        "{unlisted_err}"
+    );
+
+    let scan_dev = scan_worktree_sources(root, F_CHD12_BASELINE_REVISION, &renames).unwrap();
+    assert_eq!(scan_dev.deviations.len(), 1);
+    let delta = &scan_dev.deviations[0];
+    let authorized_manifest = format!(
+        r#"{{
+  "baseline": "{F_CHD12_BASELINE_REVISION}",
+  "entries": [
+    {{
+      "path": "{}",
+      "unit": "{}",
+      "candidate_path": "{}",
+      "candidate_unit": "{}",
+      "kinds": ["expectation"],
+      "authorization": {{
+        "source": "ruling",
+        "locator": "authorized_by=WP16-test-ruling 2026-11-06"
+      }},
+      "before_tokens": "{}",
+      "after_tokens": "{}"
+    }}
+  ]
+}}"#,
+        delta.path,
+        qualified_unit(&delta.module_path, &delta.unit),
+        delta.candidate_path,
+        qualified_unit(&delta.module_path, &delta.candidate_unit),
+        delta
+            .before_tokens
+            .replace('\\', "\\\\")
+            .replace('"', "\\\""),
+        delta
+            .after_tokens
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    );
+
+    let dev_scan = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &authorized_manifest,
+    )
+    .expect("authorized deviation must pass");
+    assert_eq!(dev_scan.deviations.len(), 1);
+
+    let deleted_entry_err = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &empty_manifest,
+    )
+    .expect_err("removing manifest entry must refuse deviation");
+    assert!(
+        deleted_entry_err.contains("unlisted deviation"),
+        "{deleted_entry_err}"
+    );
+
+    write_fixture_file(root, "crates/demo/src/lib.rs", mechanical_code);
+    let stale_err = verify_worktree_test_expectations(
+        root,
+        F_CHD12_BASELINE_REVISION,
+        &renames,
+        &authorized_manifest,
+    )
+    .expect_err("stale manifest entry when code has no deviation must be refused");
+    assert!(
+        stale_err.contains("stale allowance"),
+        "expected stale allowance error, got: {stale_err}"
+    );
 }

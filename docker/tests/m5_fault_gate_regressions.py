@@ -65,6 +65,8 @@ def mode():
         return "config"
     if "--entrypoint" in args and args[args.index("--entrypoint") + 1] == @GENERATOR@:
         return "generate"
+    if "-c" not in args and args[4:7] == ["thala", "m5", "gc-readback"]:
+        return "gc-readback"
     return args[args.index("-c") + 2]
 if args[:2] == ["image", "inspect"]:
     image = spec.get("images", {}).get(args[-1], spec["image"])
@@ -208,6 +210,11 @@ class FakeDocker:
             if argv[:1] == ["run"] and "--entrypoint" in argv \
                     and argv[argv.index("--entrypoint") + 1] == "/usr/local/libexec/thala-m5-fake-freeze":
                 names.append("generate")
+            elif argv[:1] == ["run"] and "--entrypoint" in argv \
+                    and argv[argv.index("--entrypoint") + 1] == "cat":
+                names.append("config")
+            elif argv[:1] == ["exec"] and "-c" not in argv and argv[4:7] == ["thala", "m5", "gc-readback"]:
+                names.append("gc-readback")
             elif argv[:1] == ["exec"] or (argv[:1] == ["run"] and "-c" in argv):
                 names.append(argv[argv.index("-c") + 2])
             elif argv[:2] == ["run", "-d"]:
@@ -1505,6 +1512,317 @@ class FaultGateInj12HostTests(unittest.TestCase):
                 self.assertEqual(self.logged("driver-calls.jsonl"), [])
 
 
+GC_CLAIM = "m5-gc-cohort"
+GC_OID = "ab" * 20
+# Fake thala-ctl for F-GC2 / F-GC4. It records the ordinary claim and daemon.json
+# the host wrote, then answers each argv from ctl-spec.json (a list walks calls).
+GC_FAKE_CTL = r'''#!@PYTHON@
+import json, os, pathlib, sys
+STATE = pathlib.Path(@STATE@)
+args = sys.argv[1:]
+root = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config"
+def load(path):
+    return json.loads(path.read_text()) if path.exists() else None
+with (STATE / "ctl-calls.jsonl").open("a") as log:
+    log.write(json.dumps({"argv": args, "claim": load(root / "m5-gc/m5-gc-cohort.json"),
+                          "daemon": load(root / "daemon.json")}) + "\n")
+entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
+if entry is None:
+    sys.stderr.write("missing " + " ".join(args) + "\n")
+    sys.exit(99)
+if isinstance(entry, list):
+    counts = STATE / "ctl-counts.json"
+    seen = json.loads(counts.read_text()) if counts.exists() else {}
+    key = " ".join(args)
+    index = seen.get(key, 0)
+    seen[key] = index + 1
+    counts.write_text(json.dumps(seen))
+    entry = entry[min(index, len(entry) - 1)]
+sys.stdout.write(entry.get("stdout", ""))
+sys.stderr.write(entry.get("stderr", ""))
+sys.exit(entry.get("rc", 0))
+'''
+GC_CONFIG = {"harness_executables": {}, "repo_id": "", "tick_interval_ms": 1000,
+             "discovery_interval_secs": 600, "skill_scan_interval_secs": 60,
+             "credential_poll_secs": 30, "paths": {"skills_root": "/skills/current"}}
+
+
+def gc_ok(document):
+    body = "\n".join("  " + line for line in json.dumps(document, indent=2).splitlines())
+    return "OK thala 命令完成\n" + body + "\n"
+
+
+def gc_refused(document):
+    return "REFUSED thala 命令拒絕\n" + json.dumps(document) + "\n"
+
+
+def gc_drain(active):
+    return {"active_jobs": active, "pending_git_operations": 0,
+            "gates": [{"reason": "drain", "opened_seq": 3, "closed_seq": None, "detail": "operator"}]}
+
+
+def gc_claims(closed, running):
+    return {"claims": [{"claim": GC_CLAIM, "closed": closed, "running_jobs": running}]}
+
+
+def gc_fail(residual=1):
+    return {"view": {"residual_local_branches": residual, "active_jobs": 0},
+            "verdict": {"fail": {"reasons": ["residual_local_branches=%s" % residual]}}}
+
+
+def gc_steps(case):
+    head = (["image inspect"] * 2 + ["config"] + ["volume create"] * 6
+            + ["boot", "init-ready", "stop", "rm", "prepare", "gc-material", "boot", "core-ready"]
+            + ["gc-jobs"] * 2)
+    if case == "F-GC2":
+        middle = ["gc-object", "gc-object", "gc-branch", "gc-object", "gc-object"]
+    else:
+        middle = ["gc-object", "gc-readback", "gc-object", "gc-branch",
+                  "gc-object", "gc-readback", "gc-object"]
+    return head + middle + ["rm -f"] * 4 + ["volume rm"] * 6
+
+
+class FaultGateGcHostTests(unittest.TestCase):
+    """F-GC2 / F-GC4: gc-readback exits 3 while the loose object is still there."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.docker = FakeDocker(self.root)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.env = {"PATH": str(self.docker.bin) + os.pathsep + os.defpath, "HOME": str(self.home)}
+        self.repo, self.tree = source_repo(self.root)
+        labels = {"org.opencontainers.image.revision": self.tree}
+        self.docker.spec["images"] = {
+            "release:tag": {"id": IMAGE_ID, "flavor": "ci-release", "labels": labels},
+            "test:tag": {"id": TEST_IMAGE_ID, "flavor": "ci-test", "labels": labels}}
+        self.ctl = self.root / "fake-thala-ctl"
+        self.ctl.write_text(GC_FAKE_CTL.replace("@PYTHON@", sys.executable)
+                            .replace("@STATE@", repr(str(self.root))), encoding="utf-8")
+        self.ctl.chmod(0o700)
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_gc", FAULT_GATE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.module.READY_POLL_S = 0
+        self.module.GC_WAIT_S = 0
+        self.module.REPO_ROOT = self.repo
+        self.module.THALA_CTL = self.ctl
+        self.arm("F-GC2")
+
+    def arm(self, case):
+        self.case = case
+        oid_line = f"{case} {GC_OID}\nOK {case} gc-object\n"
+        kept = f"OK {case} gc-object\n"
+        self.docker.spec.update({
+            "init-ready": {"stdout": f"OK {case} init-ready\n"},
+            "prepare": {"stdout": f"{case} base={'e' * 40} tree={self.tree}\nOK {case} prepare\n"},
+            "core-ready": {"stdout": f"OK {case} core-ready\n"},
+            "gc-jobs": {"stdout": f"{case} builders=1\nOK {case} gc-jobs\n"},
+            "gc-branch": {"stdout": f"{case} {self.module.GC_BRANCH}\nOK {case} gc-branch\n"},
+            "gc-material": {"stdout": f"{case} claim={GC_CLAIM}\nOK {case} gc-material\n"},
+            "config": {"stdout": json.dumps(GC_CONFIG)},
+            "gc-object": [{"stdout": oid_line}, {"stdout": kept}, {"stdout": oid_line}, {"stdout": kept}],
+            "gc-readback": {"rc": 3, "stdout": "REFUSED active job\n"}})
+        reason = self.module.GC_CANCEL_REASON
+        self.ctl_spec = {
+            f"exec submit --file /etc/thala/m5-gc/{GC_CLAIM}.json": {
+                "rc": 0, "stdout": gc_ok({"claim": GC_CLAIM, "訊息": "已提交"})},
+            "exec status --json": [
+                {"rc": 0, "stdout": gc_ok(gc_claims(False, [{"job": "job-1", "attempt": 1}]))},
+                {"rc": 0, "stdout": gc_ok(gc_claims(True, []))}],
+            "exec drain status --json": [
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))}],
+            "exec drain": {"rc": 0, "stdout": "OK thala 命令完成\nopened=true\n排空閘門：operator\n"},
+            "exec doctor --exit-gate": {"rc": 3, "stdout": gc_refused(gc_fail())},
+            f"exec cancel {GC_CLAIM} --reason {reason}": {
+                "rc": 0, "stdout": gc_ok({"claim": GC_CLAIM, "訊息": "已結案，取消要求已寫入"})}}
+
+    def run_host(self, case=None):
+        case = self.case if case is None else case
+        self.docker.reset()
+        self.docker.write_spec()
+        for name in ("ctl-calls.jsonl", "ctl-counts.json"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "ctl-spec.json").write_text(json.dumps(self.ctl_spec), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, self.env, clear=True))
+            stack.enter_context(patch.object(tempfile, "tempdir", str(self.root)))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            rc = self.module.host("release:tag", "test:tag", case)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def logged(self):
+        path = self.root / "ctl-calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def calls_for(self, step):
+        return [argv for name, argv in zip(self.docker.steps(), self.docker.argv()) if name == step]
+
+    def ctl_argv(self, case):
+        reason = self.module.GC_CANCEL_REASON
+        submit = ["exec", "submit", "--file", f"/etc/thala/m5-gc/{GC_CLAIM}.json"]
+        status = ["exec", "status", "--json"]
+        drain_status = ["exec", "drain", "status", "--json"]
+        opened = ["exec", "drain"]
+        doctor = ["exec", "doctor", "--exit-gate"]
+        cancel = ["exec", "cancel", GC_CLAIM, "--reason", reason]
+        before = [submit, status, drain_status, opened, drain_status]
+        after = [cancel, drain_status, status, doctor]
+        if case == "F-GC2":
+            return before + [doctor] + after + [doctor]
+        return before + after
+
+    def test_gc_readback_refuses_for_active_job_and_exit_gate_fail(self):
+        plan = json.loads((FAULT_GATE.with_name("fixtures") / "wp9-plan.json").read_text(encoding="utf-8"))
+        for case, exit_kind in (("F-GC2", "script_exit=3"), ("F-GC4", "subcommand_exit=3")):
+            with self.subTest(case=case):
+                self.arm(case)
+                rc, stdout, stderr = self.run_host(case)
+                self.assertEqual(rc, 0, stdout + stderr)
+                self.assertIn(
+                    f"PASS {case} {self.module.FIXTURE_CASES[case]} image_id={IMAGE_ID} "
+                    f"test_id={TEST_IMAGE_ID} active_job=1 exit_gate=fail object=retained {exit_kind}",
+                    stdout)
+                self.assertNotIn("缺受管 repo 快照入口", stdout + stderr)
+                self.assertEqual(self.docker.steps(), gc_steps(case))
+                self.assertEqual([call["argv"] for call in self.logged()], self.ctl_argv(case))
+                self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+                if case == "F-GC2":
+                    self.assertIn("REFUSED thala-ctl 拒絕命令", stderr)
+                boots = self.calls_for("boot")
+                name = boots[0][boots[0].index("--name") + 1]
+                self.assertNotIn("THALA_CLAUDE_BIN", boots[0])
+                self.assertIn("THALA_CLAUDE_BIN=/claim/m5-gc/claude", boots[1])
+                for boot in boots:
+                    self.assertEqual(boot[-1], TEST_IMAGE_ID)
+                    self.assertNotIn("--entrypoint", boot)
+                mounts = [boots[0][i + 1] for i, arg in enumerate(boots[0]) if arg == "--mount"]
+                self.assertEqual(len(mounts), 5)
+                self.assertTrue(mounts[-1].startswith("type=bind,src="))
+                self.assertTrue(mounts[-1].endswith(",dst=/etc/thala,readonly"))
+                self.assertFalse(any("/skills" in mount or "thala-cred" in mount for mount in mounts))
+                second = [boots[1][i + 1] for i, arg in enumerate(boots[1]) if arg == "--mount"]
+                self.assertTrue(any(mount.endswith(",dst=/skills,readonly") for mount in second))
+                self.assertTrue(any(mount.endswith(",dst=/run/thala-cred-src,readonly") for mount in second))
+                (material,) = self.calls_for("gc-material")
+                material_mounts = [material[i + 1] for i, arg in enumerate(material) if arg == "--mount"]
+                self.assertTrue(any(mount.endswith(",dst=/skills") for mount in material_mounts))
+                self.assertTrue(any(mount.endswith(",dst=/run/thala-cred-src") for mount in material_mounts))
+                self.assertFalse(any(mount.endswith(",dst=/skills,readonly") for mount in material_mounts))
+                self.assertIn(TEST_IMAGE_ID, material)
+                (prepare,) = self.calls_for("prepare")
+                self.assertEqual(prepare[-4:], ["--case", case, "--tree", self.tree])
+                self.assertIn(TEST_IMAGE_ID, prepare)
+                self.assertTrue((self.docker.state / "stdin-prepare.bin").read_bytes().startswith(b"PACK"))
+                payload = json.loads((self.docker.state / "stdin-gc-material.bin").read_text(encoding="utf-8"))
+                self.assertEqual(payload["claim"], GC_CLAIM)
+                self.assertEqual(payload["plan"]["skill_list_digest"], plan["skill_list_digest"])
+                self.assertEqual(payload["plan"]["workflow"], plan["workflow"])
+                self.assertNotIn("AC-3", payload["plan"]["acceptance_mapping"])
+                self.assertEqual(payload["plan"]["required_closing_operations"], [])
+                self.assertEqual([pin["gate"] for pin in payload["plan"]["gate_pins"]], ["unit"])
+                self.assertNotIn("integration-gate", [stage["id"] for stage in payload["plan"]["stages"]])
+                self.assertEqual(payload["gate"]["id"], "unit")
+                claim = self.logged()[0]["claim"]
+                self.assertEqual(claim["claim"], GC_CLAIM)
+                self.assertEqual(claim["spec"]["goal"], GC_CLAIM)
+                self.assertEqual(claim["target_branch"], "m5-trial")
+                self.assertNotIn("lane", claim)
+                daemon = self.logged()[0]["daemon"]
+                self.assertEqual(daemon["harness_executables"]["claude"], "/claim/m5-gc/claude")
+                self.assertEqual(daemon["repo_id"], "repo")
+                self.assertEqual(daemon["tick_interval_ms"], 100)
+                self.assertEqual(daemon["discovery_interval_secs"], 1)
+                self.assertEqual(daemon["skill_scan_interval_secs"], 1)
+                self.assertEqual(daemon["credential_poll_secs"], 1)
+                self.assertEqual(daemon["paths"], GC_CONFIG["paths"])
+                self.assertNotIn("--lane", sum((call["argv"] for call in self.logged()), []))
+                self.assertEqual([argv[-1] for argv in self.calls_for("rm -f")],
+                                 [name + "-config", name, name + "-prepare", name + "-material"])
+
+    def test_builder_never_running_does_not_open_drain(self):
+        self.docker.spec["gc-jobs"] = {"stdout": "F-GC2 builders=0\nOK F-GC2 gc-jobs\n"}
+        rc, stdout, _ = self.run_host()
+        self.assertNotEqual(rc, 0, stdout)
+        self.assertIn("逾時", stdout)
+        self.assertNotIn("PASS", stdout)
+        self.assertNotIn(["exec", "drain"], [call["argv"] for call in self.logged()])
+        self.assertNotIn("gc-object", self.docker.steps())
+        self.assertEqual(self.docker.live(), {})
+
+    def test_pruned_object_fails_the_case(self):
+        self.docker.spec["gc-object"] = [
+            {"stdout": f"F-GC2 {GC_OID}\nOK F-GC2 gc-object\n"},
+            {"rc": 1, "stdout": "FAILED F-GC2 gc-object: 不可達 object 已被 gc\n"}]
+        rc, stdout, stderr = self.run_host()
+        self.assertNotEqual(rc, 0, stdout + stderr)
+        self.assertIn("已被 gc", stderr)
+        self.assertNotIn("PASS", stdout)
+        self.assertNotIn("gc-branch", self.docker.steps())
+        self.assertEqual(self.docker.live(), {})
+
+    def test_direct_gc_readback_exit_zero_fails(self):
+        self.arm("F-GC4")
+        self.docker.spec["gc-readback"] = {"rc": 0, "stdout": "OK\n"}
+        rc, stdout, stderr = self.run_host("F-GC4")
+        self.assertNotEqual(rc, 0, stdout + stderr)
+        self.assertIn("退出碼 0", stdout)
+        self.assertNotIn("PASS", stdout)
+
+    def test_snapshot_gap_is_not_a_precheck_refusal(self):
+        stub = self.root / "stub-readback.py"
+        stub.write_text("import sys\nprint('REFUSED 缺受管 repo 快照入口', file=sys.stderr)\n"
+                        "raise SystemExit(3)\n", encoding="utf-8")
+        self.module.GC_SCRIPT = stub
+        rc, stdout, _ = self.run_host()
+        self.assertNotEqual(rc, 0, stdout)
+        self.assertIn("缺受管 repo 快照入口", stdout)
+        self.assertNotIn("PASS", stdout)
+        passed = self.root / "stub-pass.py"
+        passed.write_text("print('OK GC')\nraise SystemExit(0)\n", encoding="utf-8")
+        self.module.GC_SCRIPT = passed
+        rc, stdout, _ = self.run_host()
+        self.assertNotEqual(rc, 0, stdout)
+        self.assertIn("退出碼 0", stdout)
+        self.assertNotIn("PASS", stdout)
+
+    def test_real_script_snapshot_gap_fails_when_precheck_is_bypassed(self):
+        # Doctor and drain both look clear, so m5_gc_readback.py reaches the missing
+        # snapshot and must not be counted as the active-job / exit-gate refusal.
+        self.ctl_spec["exec doctor --exit-gate"] = {
+            "rc": 0, "stdout": gc_ok({"view": {"residual_local_branches": 0}, "verdict": "pass"})}
+        rc, stdout, stderr = self.run_host()
+        self.assertNotEqual(rc, 0, stdout + stderr)
+        self.assertIn("缺受管 repo 快照入口", stdout + stderr)
+        self.assertNotIn("PASS", stdout)
+        self.assertNotIn("gc-branch", self.docker.steps())
+
+    def test_exit_gate_pass_or_zero_residual_fails(self):
+        good = {"rc": 3, "stdout": gc_refused(gc_fail())}
+        cases = {
+            "verdict pass": {"rc": 3, "stdout": gc_refused(
+                {"view": {"residual_local_branches": 1}, "verdict": "pass"})},
+            "residual 0": {"rc": 3, "stdout": gc_refused(gc_fail(0))},
+            "refused_active_jobs": {"rc": 3, "stdout": gc_refused(
+                {"view": {"residual_local_branches": 1}, "verdict": "refused_active_jobs"})},
+        }
+        for label, bad in cases.items():
+            with self.subTest(label):
+                self.arm("F-GC2")
+                self.ctl_spec["exec doctor --exit-gate"] = [good, bad]
+                rc, stdout, stderr = self.run_host()
+                self.assertNotEqual(rc, 0, stdout + stderr)
+                self.assertIn("exit-gate", stdout)
+                self.assertNotIn("PASS", stdout)
+                self.assertEqual(self.docker.live(), {})
+
+
 # Fake product CLI for the container side: records argv and answers status,
 # doctor and health from a spec; it can also write to or touch state.db, or
 # resume a stopped process, to exercise each red branch of `inside`.
@@ -1842,6 +2160,7 @@ class FaultGateContainerTests(unittest.TestCase):
         self.complete_volumes()
         repo = self.root / "git/repo"
         cases = (("F-INJ-12 without tree", lambda: self.prepare_inj12(None, pack)),
+                 ("F-GC2 without tree", lambda: self.run_case(self.module.prepare, "F-GC2")),
                  ("F-INJ-13 with tree", lambda: self.run_case(self.module.prepare, "F-INJ-13", tree=tree)),
                  ("tree id not hex", lambda: self.prepare_inj12("t" * 40, pack)),
                  ("stdin not a pack", lambda: self.prepare_inj12(tree, b"tree objects\n")))
@@ -1885,6 +2204,87 @@ class FaultGateContainerTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         (call,) = [json.loads(line) for line in (self.root / "thala-calls.jsonl").read_text().splitlines()]
         self.assertEqual((call["argv"][:2], call["config"]), (["--config", str(configured)], str(configured)))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root / "git/repo"), *args], env=git_env(self.root),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_gc_jobs_counts_only_this_claims_launched_builder(self):
+        with sqlite3.connect(self.db) as database:
+            database.execute(
+                "CREATE TABLE jobs (claim_id TEXT, persona TEXT, state TEXT, terminal_collected INTEGER)")
+            database.executemany("INSERT INTO jobs VALUES (?,?,?,?)", [
+                ("m5-gc-cohort", "builder", "launched", 0),
+                ("m5-gc-cohort", "builder", "launched", 1),
+                ("m5-gc-cohort", "planner", "launched", 0),
+                ("m5-gc-cohort", "builder", "terminal", 0),
+                ("other-claim", "builder", "launched", 0),
+            ])
+        rc, output = self.run_case(self.module.gc_jobs, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("F-GC2 builders=1", output)
+        self.assertEqual(output.splitlines().count("OK F-GC2 gc-jobs"), 1)
+
+    def test_gc_object_remains_until_git_gc_prunes_it(self):
+        self.complete_volumes()
+        rc, output = self.run_mode(self.module.prepare)
+        self.assertEqual(rc, 0, output)
+        rc, output = self.run_case(self.module.gc_object, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        oid = next(line.split()[-1] for line in output.splitlines() if line.startswith("F-GC2 "))
+        self.assertEqual(subprocess.run(["git", "-C", str(self.root / "git/repo"), "cat-file", "-e", oid],
+                                        env=git_env(self.root), capture_output=True).returncode, 0)
+        subprocess.run(["git", "-C", str(self.root / "git/repo"), "gc", "--prune=now"],
+                       env=git_env(self.root), check=True, capture_output=True)
+        rc, output = self.run_case(self.module.gc_object, "F-GC2", oid=oid)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("已被 gc", output)
+        self.assertNotIn("OK ", output)
+
+    def test_gc_branch_and_material_leave_an_unregistered_branch_and_unit_gate(self):
+        source, tree = source_repo(self.root)
+        self.complete_volumes()
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(self.pack_of(source, tree)))):
+            rc, output = self.run_case(self.module.prepare, "F-GC2", tree=tree)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "M5 F-GC2 fake base")
+        rc, output = self.run_case(self.module.gc_branch, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.git("rev-parse", "refs/heads/thala/gc-unregistered"),
+                         self.git("rev-parse", "refs/heads/m5-trial"))
+        gc_dir = self.root / "gc-dir"
+        skills = self.root / "gc-skills"
+        creds = self.root / "gc-creds"
+        gate = json.loads((FAULT_GATE.with_name("fixtures") / "wp9-gate-unit.json").read_text(encoding="utf-8"))
+        payload = json.dumps({"claim": "m5-gc-cohort", "plan": {"id": "plan-m5-gc-cohort"}, "gate": gate})
+        with patch.multiple(self.module, GC_DIR=gc_dir, GC_SKILLS=skills, GC_CREDENTIALS=creds), \
+                patch.object(sys, "stdin", io.StringIO(payload)):
+            rc, output = self.run_case(self.module.gc_material, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        shim = gc_dir / "claude"
+        self.assertTrue(os.access(shim, os.X_OK))
+        self.assertIn(str(gc_dir / "scenario.json"), shim.read_text(encoding="utf-8"))
+        scenario = json.loads((gc_dir / "scenario.json").read_text(encoding="utf-8"))
+        self.assertEqual(scenario["claim"], "m5-gc-cohort")
+        self.assertEqual(scenario["release"], self.module.GC_RELEASE)
+        self.assertEqual(os.readlink(skills / "current"), "gen-smoke")
+        self.assertTrue((skills / "gen-smoke" / ".complete").is_file())
+        credential = creds / "claude" / ".credentials.json"
+        self.assertEqual(credential.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(credential.read_text(encoding="utf-8")), {"fixture": "m5-gc-fake-only"})
+        self.assertEqual(creds.stat().st_mode & 0o777, 0o700)
+        heads = {branch: self.git("rev-parse", f"refs/heads/{branch}")
+                 for branch in ("main", "m5-trial", "m5-inject")}
+        self.assertEqual(len(set(heads.values())), 1, heads)
+        self.assertIn(".thala/gates/unit.json", self.git("ls-tree", "-r", "--name-only", "HEAD").split())
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "M5 F-GC2 unit gate")
+        with patch.multiple(self.module, GC_DIR=self.root / "unused-gc", GC_SKILLS=skills,
+                            GC_CREDENTIALS=creds), \
+                patch.object(sys, "stdin", io.StringIO("{}")):
+            rc, output = self.run_case(self.module.gc_material, "F-GC4")
+        self.assertEqual(rc, 1, output)
+        self.assertIn("缺 claim", output)
+        self.assertFalse((self.root / "unused-gc").exists())
 
 class M5ShDispatchTests(unittest.TestCase):
     """docker/tests/m5.sh: every dispatch entry either really runs or FAILs."""
@@ -1930,6 +2330,19 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
         self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
+    def test_m5_sh_gc_readback_dispatches_to_the_fault_gate_host(self):
+        # Fake docker answers every image as ci-release, so the host ci-test pin fails
+        # closed: the case reached m5_fault_gate.py and never PASS.
+        for case in ("F-GC2", "F-GC4"):
+            with self.subTest(case=case):
+                result = self.run_m5("--case", case)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("FAIL " + case, result.stdout)
+                self.assertNotIn("PASS", result.stdout)
+                self.assertNotIn("not_implemented", result.stdout)
+                self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+                self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+
     def test_m5_sh_inj06_and_inj07_reach_the_real_driver_and_refuse_wrong_image(self):
         for case in ('F-INJ-01', 'F-INJ-02', 'F-INJ-03', 'F-INJ-04', 'F-INJ-05', 'F-CZ6', 'F-INJ-06', 'F-INJ-07', 'F-INJ-08', 'F-INJ-09', 'F-INJ-10', 'F-C7R2', 'F-C7R3', 'F-C7R7'):
             with self.subTest(case=case):
@@ -1943,7 +2356,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-C7R2", "F-C7R3", "F-C7R7", "F-INJ-12", "F-INJ-13"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-C7R2", "F-C7R3", "F-C7R7", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:

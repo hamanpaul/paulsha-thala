@@ -29,6 +29,15 @@ the fake freeze, opens its fault_injection lane and submits its injection
 claim, whose builder never runs (no harness credentials), so the driver must
 time out NOT_COUNTED with precondition_met=false. Core and daemon pids must be
 unchanged across both runs; recording a pass, injecting or exiting 0 is FAIL.
+
+F-GC2 and F-GC4 (spec §11.5) boot ci-test the same way, with one ordinary claim
+(no lane, target m5-trial) whose builder stays launched. After that job is
+running, `thala drain` opens the drain gate without waiting. gc-readback must
+then exit 3 while an unreachable loose object remains: F-GC2 through
+`m5_gc_readback.py`, F-GC4 through `thala m5 gc-readback` as root. The claim is
+cancelled, one unregistered `thala/` branch is left, and the same refusal is
+required for that exit-gate failure. Running git gc is FAIL. This is not the
+post-drain readback (F-GC3).
 """
 
 from __future__ import annotations
@@ -51,6 +60,8 @@ import uuid
 FIXTURE_CASES = {
     "F-INJ-12": "m5_inj12_precondition_not_met_means_not_counted_as_pass",
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
+    "F-GC2": "s17f_7_gc_readback_refused_with_active_jobs",
+    "F-GC4": "s17f_7_gc_readback_prechecks_inside_subcommand_exit3",
 }
 RELEASE_FLAVOR = "ci-release"
 TEST_FLAVOR = "ci-test"
@@ -74,6 +85,7 @@ CLEANUP_TIMEOUT_S = 60
 STOP_GRACE_S = 55
 READY_TIMEOUT_S = 180
 READY_POLL_S = 1.0
+GC_WAIT_S = 240
 CLI_TIMEOUT_S = 45
 PAUSE_TIMEOUT_S = 10
 NOT_READY = 3
@@ -95,6 +107,60 @@ GENERATOR = "/usr/local/libexec/thala-m5-fake-freeze"
 SOURCE_TREE_LABEL = "org.opencontainers.image.revision"
 BASE_BRANCHES = ("main", "m5-trial", "m5-inject")
 COHORT_CLAIM = "m5-inj12-cohort"
+GC_CASES = frozenset({"F-GC2", "F-GC4"})
+TREE_CASES = frozenset({"F-INJ-12", *GC_CASES})
+GC_CLAIM = "m5-gc-cohort"
+GC_SCRIPT = HOST_DIR / "m5_gc_readback.py"
+GC_DIR = Path("/claim/m5-gc")
+GC_SKILLS = Path("/skills")
+GC_CREDENTIALS = Path("/run/thala-cred-src")
+GC_RELEASE = "/claim/m5-gc/hold-builder"
+GC_BRANCH = "thala/gc-unregistered"
+GC_CANCEL_REASON = "結束 claim，讓 exit-gate 只看未登記分支"
+FAKE_CREDENTIAL_UID = 65530
+# The shim runs as the job uid. @CONTROL@ is the scenario file inside GC_DIR.
+GC_SHIM = r'''#!/usr/bin/python3
+import json, os, re, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+original = "/opt/harness/bin/claude"
+env = dict(os.environ)
+env.pop("THALA_FAKE_SCENARIO", None)
+if not args or args[0] != "-p":
+    os.execve(original, [original, *args], env)
+prompt = sys.stdin.read()
+value = json.loads(Path("@CONTROL@").read_text(encoding="utf-8"))
+goal = re.search(r"^# Goal\n([^\n]+)$", prompt, re.M)
+stage = re.search(r"^# Stage\npersona: (planner|builder|reviewer)\nstage: ([^\n]+)", prompt, re.M)
+job = os.environ.get("THALA_JOB", "")
+if (not goal or goal.group(1) != value["claim"] or not stage
+        or not re.fullmatch(r"[A-Za-z0-9._-]+@[0-9]+", job)):
+    result = subprocess.run([original, *args], input=prompt, text=True, env=env)
+    raise SystemExit(result.returncode)
+model = args[args.index("--model") + 1] if "--model" in args else ""
+scenario = {"paid_call": False, "model": model, "claude_assistant_identity": True,
+            "skill_usage_reported": True, "used_skills": [], "payload": {}}
+persona = stage.group(1)
+if persona == "planner":
+    scenario["payload"] = value["plan"]
+elif persona == "builder":
+    scenario["wait_for_release_file"] = value["release"]
+    scenario["wait_timeout_ms"] = 600000
+else:
+    scenario["payload"] = {"findings": []}
+path = Path(os.environ["HOME"]) / "m5-gc-scenario.json"
+path.write_text(json.dumps(scenario), encoding="utf-8")
+path.chmod(0o600)
+env["THALA_FAKE_SCENARIO"] = str(path)
+result = subprocess.run([original, *args], input=prompt, text=True, env=env)
+payload = Path(os.environ["HOME"]) / "payload.json"
+if payload.is_file():
+    body = json.loads(payload.read_text(encoding="utf-8"))
+    if isinstance(body, dict):
+        body.pop("observed_agent_model", None)
+        payload.write_text(json.dumps(body), encoding="utf-8")
+raise SystemExit(result.returncode)
+'''
 OK_HEADING = "OK thala 命令完成"
 BUNDLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*\.json")
 BUNDLE_REQUIRED = ("freeze.json", "price-table.json", "issues.json", "signoffs.json", "fake-bundle.json")
@@ -499,7 +565,7 @@ def prepare(case: str = "F-INJ-13", tree: str | None = None) -> int:
     become one base commit for main, m5-trial and m5-inject (freeze install check (i)).
     """
     def body():
-        if (case == "F-INJ-12") != (tree is not None):
+        if (case in TREE_CASES) != (tree is not None):
             raise _Failure("--tree 只用於且必須用於 F-INJ-12")
         if tree is not None and not TREE_ID.fullmatch(tree):
             raise _Failure("source tree id 無法判讀")
@@ -536,7 +602,8 @@ def prepare(case: str = "F-INJ-13", tree: str | None = None) -> int:
             git("index-pack", "--stdin", stdin=pack)
             if _core_run(GIT, "-C", str(REPO), "cat-file", "-t", tree).stdout.strip() != "tree":
                 raise _Failure("pack 沒有 image 的 source tree")
-            base = git("commit-tree", tree, "-m", "M5 F-INJ-12 fake base")
+            message = "M5 F-INJ-12 fake base" if case == "F-INJ-12" else f"M5 {case} fake base"
+            base = git("commit-tree", tree, "-m", message)
             for branch in BASE_BRANCHES:
                 git("update-ref", f"refs/heads/{branch}", base)
             git("reset", "-q", "--hard", "refs/heads/main")
@@ -644,6 +711,143 @@ def inside(case: str = "F-INJ-13") -> int:
             raise _Failure("量測期間 Core 或 daemon 身分改變")
         return f"status_degraded=true doctor_marker={marker} state_db=unchanged"
     return _run_mode(case, "inside", body)
+
+
+def _own_uid(path: Path, uid: int, gid: int | None = None, *, link: bool = False) -> None:
+    """chown only as root. Offline tests (no CLI user, not root) leave the caller owner."""
+    if os.geteuid() != 0:
+        if CLI_USER is None:
+            return
+        raise _Failure("容器步驟必須以 root 執行")
+    if gid is None:
+        gid = uid
+    if link:
+        os.lchown(path, uid, gid)
+    else:
+        os.chown(path, uid, gid)
+
+
+def gc_jobs(case: str = "F-GC2") -> int:
+    """Count this claim's launched builder jobs that have not collected a terminal result."""
+    def body():
+        database = STATE_DIR / "state.db"
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5,
+                                                isolation_level=None)) as connection:
+            (count,) = connection.execute(
+                "SELECT count(*) FROM jobs WHERE claim_id=? AND persona='builder' "
+                "AND state='launched' AND terminal_collected=0",
+                (GC_CLAIM,),
+            ).fetchone()
+        return f"builders={count}"
+    return _run_mode(case, "gc-jobs", body)
+
+
+def gc_object(case: str = "F-GC2", oid: str | None = None) -> int:
+    """Plant an unreachable loose object, or fail if a planted object was pruned."""
+    def body():
+        if oid is not None:
+            if not TREE_ID.fullmatch(oid):
+                raise _Failure("object id 無法判讀")
+            probed = _core_run(GIT, "-c", "safe.directory=*", "-C", str(REPO), "cat-file", "-e", oid)
+            if probed.returncode:
+                raise _Failure("不可達 object 已被 gc")
+            return None
+        planted = _core_run(
+            GIT, "-c", "safe.directory=*", "-C", str(REPO), "hash-object", "-w", "--stdin",
+            stdin=f"unreachable loose object {time.time_ns()}\n".encode())
+        if planted.returncode:
+            raise _Failure(f"寫入不可達 object 失敗：{planted.stderr.strip()[-200:]}")
+        written = planted.stdout.strip()
+        if not TREE_ID.fullmatch(written):
+            raise _Failure("不可達 object 無法判讀")
+        return written
+    return _run_mode(case, "gc-object", body)
+
+
+def gc_branch(case: str = "F-GC2") -> int:
+    """Leave one unregistered thala/ branch. It is not recorded as a worktree."""
+    def body():
+        updated = _core_run(GIT, "-c", "safe.directory=*", "-C", str(REPO), "update-ref",
+                            f"refs/heads/{GC_BRANCH}", "refs/heads/m5-trial")
+        if updated.returncode:
+            raise _Failure(f"留下未登記分支失敗：{updated.stderr.strip()[-200:]}")
+        return GC_BRANCH
+    return _run_mode(case, "gc-branch", body)
+
+
+def gc_material(case: str = "F-GC2") -> int:
+    """Writable one-off: shim, skills, fake credential, and the unit gate commit."""
+    def body():
+        try:
+            value = json.loads(sys.stdin.read())
+        except ValueError:
+            raise _Failure("gc-material 輸入不是 JSON") from None
+        if not isinstance(value, dict):
+            raise _Failure("gc-material 輸入不是 JSON 物件")
+        missing = [key for key in ("claim", "plan", "gate") if key not in value]
+        if missing:
+            raise _Failure(f"gc-material 缺 {missing[0]}")
+        claim, plan, gate = value["claim"], value["plan"], value["gate"]
+        GC_DIR.mkdir(parents=True, exist_ok=True)
+        GC_DIR.chmod(0o755)
+        _own_uid(GC_DIR, CORE)
+        shim = GC_DIR / "claude"
+        shim.write_text(GC_SHIM.replace("@CONTROL@", str(GC_DIR / "scenario.json")), encoding="utf-8")
+        shim.chmod(0o755)
+        _own_uid(shim, CORE)
+        scenario = GC_DIR / "scenario.json"
+        scenario.write_text(json.dumps({"claim": claim, "plan": plan, "release": GC_RELEASE},
+                                       ensure_ascii=False),
+                            encoding="utf-8")
+        scenario.chmod(0o644)
+        _own_uid(scenario, CORE)
+        GC_SKILLS.mkdir(parents=True, exist_ok=True)
+        generation = GC_SKILLS / "gen-smoke"
+        generation.mkdir(exist_ok=True)
+        (generation / ".complete").touch()
+        current = GC_SKILLS / "current"
+        if not os.path.lexists(current):
+            current.symlink_to("gen-smoke")
+        skill_stat = GC_SKILLS.stat()
+        for path in (generation, generation / ".complete", current):
+            _own_uid(path, skill_stat.st_uid, skill_stat.st_gid, link=True)
+        GC_CREDENTIALS.mkdir(parents=True, exist_ok=True)
+        GC_CREDENTIALS.chmod(0o700)
+        source = GC_CREDENTIALS / "claude"
+        source.mkdir(mode=0o700, exist_ok=True)
+        source.chmod(0o700)
+        credential = source / ".credentials.json"
+        credential.write_text('{"fixture":"m5-gc-fake-only"}\n', encoding="utf-8")
+        credential.chmod(0o600)
+        listed = set()
+        for line in Path("/etc/passwd").read_text(encoding="utf-8").splitlines():
+            fields = line.split(":")
+            if len(fields) > 2 and fields[2].isdigit():
+                listed.add(int(fields[2]))
+        if FAKE_CREDENTIAL_UID in listed:
+            raise _Failure("假憑證 uid 已存在於 passwd")
+        _own_uid(credential, FAKE_CREDENTIAL_UID)
+        gates = REPO / ".thala" / "gates"
+        gates.mkdir(parents=True, exist_ok=True)
+        unit = gates / "unit.json"
+        unit.write_text(json.dumps(gate, ensure_ascii=False) + "\n", encoding="utf-8")
+        for path in (REPO / ".thala", gates, unit):
+            _own_uid(path, CORE)
+
+        def git(*args: str) -> str:
+            result = _core_run(GIT, "-c", "safe.directory=*", "-C", str(REPO), *args)
+            if result.returncode:
+                raise _Failure(f"git {args[0]} 失敗：{result.stderr.strip()[-200:]}")
+            return result.stdout.strip()
+
+        if git("status", "--porcelain"):
+            git("add", ".thala/gates/unit.json")
+            git("commit", "-q", "-m", f"M5 {case} unit gate")
+        head = git("rev-parse", "HEAD")
+        for branch in BASE_BRANCHES:
+            git("update-ref", f"refs/heads/{branch}", head)
+        return f"claim={claim}"
+    return _run_mode(case, "gc-material", body)
 
 
 # --- host side ---
@@ -754,6 +958,7 @@ class _Run:
         self.volumes: list[str] = []
         self.mounts: list[str] = []
         self.binds: list[str] = []
+        self.boot_env: tuple[str, ...] = ()
 
     def dock(self, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
         return _docker(self.docker, self.env, *args, stdin=stdin)
@@ -771,9 +976,9 @@ class _Run:
         if result.stdout.splitlines().count(_success(self.case, mode)) != 1:
             raise _Failure(f"{step}未回報成功")
 
-    def exec(self, mode: str) -> subprocess.CompletedProcess:
+    def exec(self, mode: str, *args: str) -> subprocess.CompletedProcess:
         return self.dock("exec", "--user", "0", self.name, "python3", "-I", "-c", self.source,
-                         mode, "--case", self.case)
+                         mode, "--case", self.case, *args)
 
     def boot(self, image_id: str) -> None:
         # Production entrypoint and default config; only the volumes are temporary.
@@ -782,7 +987,7 @@ class _Run:
                              "--cap-drop=ALL", *CAPABILITIES, "--security-opt=no-new-privileges",
                              "--pids-limit", "4096", "--tmpfs", "/run/thala:rw,nosuid,nodev,mode=0755",
                              "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777", *self.mounts,
-                             *self.binds, "--env", "THALA_CONFIG=" + CONFIG, image_id),
+                             *self.binds, *self.boot_env, "--env", "THALA_CONFIG=" + CONFIG, image_id),
                    "以 image 入口啟動容器")
 
     def wait(self, mode: str) -> None:
@@ -1034,6 +1239,264 @@ class _Inj12Run(_Run):
         return lane
 
 
+class _GcRun(_Inj12Run):
+    """F-GC2 / F-GC4: one ordinary claim, then gc-readback must refuse before any gc."""
+
+    def __init__(self, docker: str, env: dict, case: str, work: Path):
+        super().__init__(docker, env, case, work)
+        self.inputs: list[tuple[str, str]] = []
+
+    def poll(self, label: str, ready) -> None:
+        deadline = time.monotonic() + GC_WAIT_S
+        while True:
+            if ready():
+                return
+            if time.monotonic() >= deadline:
+                raise _Failure(f"{label} 逾時（{GC_WAIT_S} 秒）")
+            time.sleep(READY_POLL_S)
+
+    def ok_json(self, result: subprocess.CompletedProcess, step: str) -> dict:
+        heading, _, body = result.stdout.partition("\n")
+        document = _json_body(body) if result.returncode == 0 and heading == OK_HEADING else None
+        if not isinstance(document, dict):
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure(f"{step} 讀回失敗")
+        return document
+
+    def write_daemon(self, image_id: str) -> None:
+        name = self.name + "-config"
+        self.containers.append(name)
+        result = self.dock("run", "--rm", "--name", name, "--network", "none", "--cap-drop=ALL",
+                           "--entrypoint", "cat", image_id, IMAGE_DEFAULT_CONFIG)
+        self.check(result, "讀取 image 預設設定")
+        try:
+            config = json.loads(result.stdout)
+            config["harness_executables"]["claude"] = str(GC_DIR / "claude")
+            config["repo_id"] = "repo"
+            config["tick_interval_ms"] = 100
+            config["discovery_interval_secs"] = 1
+            config["skill_scan_interval_secs"] = 1
+            config["credential_poll_secs"] = 1
+        except (ValueError, KeyError, TypeError):
+            raise _Failure("image 預設設定無法改寫") from None
+        path = self.config_dir / "daemon.json"
+        path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o644)
+
+    def add_inputs(self) -> None:
+        # Extra volumes stay out of self.mounts so prepare and the first boot keep
+        # the four product volumes. The second boot attaches them read-only.
+        for kind, dest in (("skills", str(GC_SKILLS)), ("creds", str(GC_CREDENTIALS))):
+            volume = f"{self.name}-{kind}"
+            self.volumes.append(volume)
+            self.check(self.dock("volume", "create", volume), "建立暫存 volume")
+            self.inputs.append((volume, dest))
+
+    def attach_inputs(self) -> None:
+        for volume, dest in self.inputs:
+            self.binds += ["--mount", f"type=volume,src={volume},dst={dest},readonly"]
+
+    def seed_repo(self, image_id: str, tree: str, pack: bytes) -> None:
+        prepare_name = self.name + "-prepare"
+        self.containers.append(prepare_name)
+        self.expect(self.dock("run", "--rm", "-i", "--name", prepare_name, "--network", "none",
+                              "--read-only", "--user", "0", "--cap-drop=ALL", *CAPABILITIES,
+                              "--security-opt=no-new-privileges",
+                              "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", *self.mounts,
+                              "--entrypoint", "python3", image_id, "-I", "-c", self.source,
+                              "prepare", "--case", self.case, "--tree", tree, stdin=pack),
+                    "prepare", "準備受管 repo")
+
+    def materialize(self, image_id: str) -> None:
+        name = self.name + "-material"
+        self.containers.append(name)
+        mounts: list[str] = []
+        for volume, dest in self.inputs:
+            mounts += ["--mount", f"type=volume,src={volume},dst={dest}"]
+        payload = json.dumps({"claim": GC_CLAIM, "plan": self.plan(), "gate": self.gate()},
+                             ensure_ascii=False).encode()
+        self.expect(self.dock("run", "--rm", "-i", "--name", name, "--network", "none", "--read-only",
+                              "--user", "0", "--cap-drop=ALL", *CAPABILITIES,
+                              "--security-opt=no-new-privileges",
+                              "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", *self.mounts, *mounts,
+                              "--entrypoint", "python3", image_id, "-I", "-c", self.source,
+                              "gc-material", "--case", self.case, stdin=payload),
+                    "gc-material", "準備 claim 材料")
+
+    def plan(self) -> dict:
+        try:
+            plan = json.loads((HOST_DIR / "fixtures" / "wp9-plan.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise _Failure("fixture wp9-plan.json 無法讀取") from None
+        try:
+            plan.update(claim=GC_CLAIM, id="plan-" + GC_CLAIM, required_closing_operations=[])
+            plan["gate_pins"] = [pin for pin in plan["gate_pins"] if pin.get("gate") == "unit"]
+            plan["acceptance_mapping"].pop("AC-3", None)
+            plan["stages"] = [stage for stage in plan["stages"] if stage.get("id") != "integration-gate"]
+        except (KeyError, TypeError, AttributeError):
+            raise _Failure("fixture wp9-plan.json 無法改寫") from None
+        return plan
+
+    def gate(self) -> dict:
+        try:
+            return json.loads((HOST_DIR / "fixtures" / "wp9-gate-unit.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise _Failure("fixture wp9-gate-unit.json 無法讀取") from None
+
+    def read_claim(self) -> None:
+        claim = json.loads(json.dumps(_fixture("cohort-claim.json")))
+        try:
+            claim["claim"] = GC_CLAIM
+            claim["spec"]["id"] = "spec-" + GC_CLAIM
+            claim["spec"]["goal"] = GC_CLAIM
+            claim["budget"]["id"] = "budget-" + GC_CLAIM
+            claim["budget"]["owner"] = {"claim": GC_CLAIM}
+        except (KeyError, TypeError):
+            raise _Failure("cohort claim fixture 無法改寫") from None
+        directory = self.config_dir / "m5-gc"
+        directory.mkdir()
+        directory.chmod(0o755)
+        path = directory / f"{GC_CLAIM}.json"
+        path.write_text(json.dumps(claim, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o644)
+
+    def submit_cohort(self) -> None:
+        self.read_claim()
+        result = self.ctl("exec", "submit", "--file", f"/etc/thala/m5-gc/{GC_CLAIM}.json")
+        if self.ok_json(result, "cohort claim 提交").get("claim") != GC_CLAIM:
+            raise _Failure("cohort claim 提交失敗")
+
+        def ready() -> bool:
+            view = self.claim_view(GC_CLAIM)
+            return isinstance(view, dict) and view.get("closed") is False and view.get("lane") is None
+
+        self.poll("cohort claim 未以 active（無 lane）出現", ready)
+
+    def builders(self) -> int:
+        result = self.exec("gc-jobs")
+        self.expect(result, "gc-jobs", "計算 builder job")
+        found = re.findall(rf"^{re.escape(self.case)} builders=(\d+)$", result.stdout, re.MULTILINE)
+        if len(found) != 1:
+            raise _Failure("builder job 計數無法判讀")
+        return int(found[0])
+
+    def drain_status(self) -> dict:
+        status = self.ok_json(self.ctl("exec", "drain", "status", "--json"), "drain status")
+        if type(status.get("active_jobs")) is not int or type(status.get("pending_git_operations")) is not int:
+            raise _Failure("drain status 計數無法判讀")
+        return status
+
+    def open_drain(self) -> None:
+        # No --wait: the builder stays launched. --timeout is only valid with --wait.
+        result = self.ctl("exec", "drain")
+        if result.returncode or not result.stdout.startswith(OK_HEADING + "\n"):
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure("thala drain 未開啟排空閘門")
+
+    def wait_running(self) -> None:
+        def ready() -> bool:
+            return self.builders() == 1 and self.drain_status()["active_jobs"] == 1
+        self.poll("builder job 未進入 running", ready)
+
+    def confirm_blocked(self) -> None:
+        if self.builders() != 1:
+            raise _Failure("drain 後 builder job 不在")
+        status = self.drain_status()
+        if status["active_jobs"] != 1 or status["pending_git_operations"] != 0:
+            raise _Failure("drain 後 active job 狀態不符")
+        gates = status.get("gates")
+        if not isinstance(gates, list) or not any(
+                isinstance(gate, dict) and gate.get("reason") == "drain"
+                and "closed_seq" in gate and gate.get("closed_seq") is None for gate in gates):
+            raise _Failure("drain 閘門未開")
+
+    def plant(self) -> str:
+        result = self.exec("gc-object")
+        self.expect(result, "gc-object", "寫入不可達 object")
+        found = re.findall(rf"^{re.escape(self.case)} ([0-9a-f]{{40}}|[0-9a-f]{{64}})$",
+                           result.stdout, re.MULTILINE)
+        if len(found) != 1:
+            raise _Failure("不可達 object 無法判讀")
+        return found[0]
+
+    def retained(self, oid: str) -> None:
+        self.expect(self.exec("gc-object", "--oid", oid), "gc-object", "確認不可達 object 仍在")
+
+    def refuse(self) -> None:
+        if self.case == "F-GC2":
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-I", str(GC_SCRIPT), "--out", str(self.host_root / "gc-out"),
+                     "--thala-ctl", str(THALA_CTL)],
+                    env=self.ctl_env, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+                    timeout=CONTAINER_TIMEOUT_S, check=False)
+            except subprocess.TimeoutExpired:
+                raise _Failure("gc-readback 逾時") from None
+        else:
+            result = self.dock("exec", "--user", "0", self.name, "thala", "m5", "gc-readback")
+        output = result.stdout + result.stderr
+        print(output, end="", file=sys.stderr, flush=True)
+        if "缺受管 repo 快照入口" in output:
+            raise _Failure("gc-readback 停在缺受管 repo 快照入口，不是前置拒絕")
+        if self.case == "F-GC2" and "REFUSED" not in result.stderr:
+            raise _Failure(f"gc-readback 未以退出碼 3 拒絕（退出碼 {result.returncode}）")
+        if result.returncode != 3:
+            raise _Failure(f"gc-readback 未以退出碼 3 拒絕（退出碼 {result.returncode}）")
+
+    def cancel_claim(self) -> None:
+        result = self.ctl("exec", "cancel", GC_CLAIM, "--reason", GC_CANCEL_REASON)
+        if self.ok_json(result, "cancel").get("claim") != GC_CLAIM:
+            raise _Failure("cancel 未結案")
+
+    def wait_idle(self) -> None:
+        def ready() -> bool:
+            status = self.drain_status()
+            if status["active_jobs"] != 0 or status["pending_git_operations"] != 0:
+                return False
+            view = self.claim_view(GC_CLAIM)
+            return (isinstance(view, dict) and view.get("closed") is True
+                    and view.get("running_jobs") == [])
+        self.poll("claim 未結束", ready)
+
+    def confirm_exit_gate(self) -> None:
+        result = self.ctl("exec", "doctor", "--exit-gate")
+        document = _json_body(result.stdout)
+        view = document.get("view") if isinstance(document, dict) else None
+        verdict = document.get("verdict") if isinstance(document, dict) else None
+        residual = view.get("residual_local_branches") if isinstance(view, dict) else None
+        if result.returncode != 3 or not isinstance(verdict, dict) or "fail" not in verdict \
+                or type(residual) is not int or residual < 1:
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure("exit-gate 不是帶未登記分支的 Fail")
+
+    def drive(self, image_id: str, tree: str, pack: bytes) -> str:
+        self.write_daemon(image_id)
+        self.add_inputs()
+        self.initialize(image_id)
+        self.seed_repo(image_id, tree, pack)
+        self.materialize(image_id)
+        self.attach_inputs()
+        self.boot_env = ("--env", "THALA_CLAUDE_BIN=" + str(GC_DIR / "claude"))
+        self.boot(image_id)
+        self.wait("core-ready")
+        self.submit_cohort()
+        self.wait_running()
+        self.open_drain()
+        self.confirm_blocked()
+        oid = self.plant()
+        self.refuse()
+        self.retained(oid)
+        self.cancel_claim()
+        self.wait_idle()
+        self.expect(self.exec("gc-branch"), "gc-branch", "留下未登記分支")
+        self.confirm_exit_gate()
+        oid = self.plant()
+        self.refuse()
+        self.retained(oid)
+        exit_kind = "script_exit=3" if self.case == "F-GC2" else "subcommand_exit=3"
+        return f"active_job=1 exit_gate=fail object=retained {exit_kind}"
+
+
 def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     """Host-side driver: PASS only after every container step of the case succeeded."""
     case = _ensure_case(case)
@@ -1047,16 +1510,25 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     work = Path(tempfile.mkdtemp(prefix="thala-m5-"))
     env = {key: value for key, value in os.environ.items() if key in DOCKER_ENVIRONMENT}
     env.update(HOME=str(work), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1")
-    run = _Inj12Run(docker, env, case, work) if case == "F-INJ-12" else _Run(docker, env, case)
+    if case in GC_CASES:
+        run = _GcRun(docker, env, case, work)
+    elif case == "F-INJ-12":
+        run = _Inj12Run(docker, env, case, work)
+    else:
+        run = _Run(docker, env, case)
     failures = []
     # KeyboardInterrupt (and SIGTERM) still remove the owned resources (wp14.py).
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        if case == "F-INJ-12":
+        if case in GC_CASES or case == "F-INJ-12":
             release_id, release_labels = _pin_image(docker, env, release, RELEASE_FLAVOR, "release")
             test_id, test_labels = _pin_image(docker, env, test, TEST_FLAVOR, "test")
             tree = _source_tree(release_labels, test_labels)
-            summary = run.drive(release_id, test_id, tree, _source_pack(tree, work))
+            pack = _source_pack(tree, work)
+            if case in GC_CASES:
+                summary = run.drive(test_id, tree, pack)
+            else:
+                summary = run.drive(release_id, test_id, tree, pack)
             detail = f"image_id={release_id} test_id={test_id} {summary}"
         else:
             image_id, flavor = _pin_release(docker, env, release)
@@ -1084,7 +1556,9 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
 
 
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
-                   "pause": pause, "inside": inside, "runtime-pids": runtime_pids}
+                   "pause": pause, "inside": inside, "runtime-pids": runtime_pids,
+                   "gc-material": gc_material, "gc-jobs": gc_jobs, "gc-object": gc_object,
+                   "gc-branch": gc_branch}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1104,6 +1578,8 @@ def main(argv: list[str] | None = None) -> int:
         container_parser.add_argument("--case", default="F-INJ-13")
         if mode == "prepare":
             container_parser.add_argument("--tree", help="F-INJ-12: image source tree (git pack on stdin)")
+        if mode == "gc-object":
+            container_parser.add_argument("--oid", default=None, help="object that must still exist")
 
     status_parser = subparsers.add_parser("status", help="degraded status check (not implemented)")
     status_parser.add_argument("--json", action="store_true")
@@ -1118,6 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
         return host(args.release, args.test, args.case)
     if args.mode == "prepare":
         return prepare(args.case, args.tree)
+    if args.mode == "gc-object":
+        return gc_object(args.case, args.oid)
     if args.mode in CONTAINER_MODES:
         return CONTAINER_MODES[args.mode](args.case)
     if args.mode in ("status", "doctor"):

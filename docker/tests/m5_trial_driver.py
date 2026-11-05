@@ -1971,7 +1971,7 @@ def _provider_config(config):
                                   'per_subscription':{},'per_provider':{}}
 
 
-def container_fixture(release, test, case):
+def container_fixture(release, test, case, *, evidence=None):
     """m5.sh entry. Disposable ci-test runtime; never starts the release image.
 
     Reuse WP17-15's volume initialization, source pack and fake-freeze generator.
@@ -1983,6 +1983,8 @@ def container_fixture(release, test, case):
     scenario = ({'F-CZ6':'INJ-04', **{c:'INJ-09' for c in helpers.C7_CASES}} | {('F-' + key): key for key in
                 ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10')})[case]
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
+    if evidence is not None:
+        evidence.update(records=[], driver_returncode=None, output='', directory=str(directory))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
     run = helpers._Inj12Run('docker', env, 'F-INJ-12', directory)
@@ -2097,16 +2099,29 @@ def container_fixture(release, test, case):
                                  '--fake', '--scenario', scenario, '--out', str(run.evidence),
                                  '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
                                 env=run.ctl_env, text=True, capture_output=True, check=False, timeout=1200 if scenario == 'INJ-04' else 600 if scenario in ('INJ-05','INJ-08') else 360)
-        print(result.stdout + result.stderr, end='', flush=True)
+        driver_output = result.stdout + result.stderr
+        if evidence is not None:
+            evidence.update(driver_returncode=result.returncode, output=driver_output)
+        print(driver_output, end='', flush=True)
         path = run.evidence / 'faults/fixture.jsonl'
         if path.is_file():
-            print(path.read_text(), end='', flush=True)
+            jsonl = path.read_text()
+            if evidence is not None:
+                evidence['jsonl'] = jsonl
+            print(jsonl, end='', flush=True)
+            records = [json.loads(line) for line in jsonl.splitlines()]
+            if evidence is not None:
+                evidence['records'] = records
+        else:
+            records = []
         if result.returncode:
             raise _Failure(f'driver 退出碼 {result.returncode}')
-        records = [json.loads(line) for line in path.read_text().splitlines()]
         expected_records = 3 if scenario == 'INJ-04' else 1
         if len(records) != expected_records or any(
                 not isinstance(record, dict)
+                or record.get('scenario') != CASES[scenario].kind
+                or not isinstance(record.get('claim'), str) or not record['claim']
+                or not isinstance(record.get('lane_id'), str) or not record['lane_id']
                 or type(record.get('precondition_met')) is not bool
                 or record['precondition_met'] is not True
                 or type(record.get('converged_unix')) is not int
@@ -2131,6 +2146,44 @@ def container_fixture(release, test, case):
         print(f'FAIL {case} {error}；現場保留於 {directory}', flush=True)
         return 1
     print(f'PASS {case} {helpers.C7_CASES.get(case, CASES[scenario].fixture)}', flush=True)
+    return 0
+
+
+def _inj11_scenarios(release, test, *, evidence=None):
+    """Run the ten independent fault scenarios in order and retain their evidence."""
+    aggregate = evidence if evidence is not None else {}
+    aggregate.setdefault('scenarios', [])
+    aggregate.setdefault('records', [])
+    claims = set()
+    for number in range(1, 11):
+        case = f'F-INJ-{number:02d}'
+        scene = {}
+        result = container_fixture(release, test, case, evidence=scene)
+        item = {'case': case, **scene}
+        aggregate['scenarios'].append(item)
+        records = scene.get('records')
+        if isinstance(records, list):
+            aggregate['records'].extend(records)
+        scenario = f'INJ-{number:02d}'
+        expected_count = 3 if scenario == 'INJ-04' else 1
+        if result != 0 or scene.get('driver_returncode') != 0 \
+                or not isinstance(records, list) or len(records) != expected_count:
+            return 1
+        for record in records:
+            if not isinstance(record, dict) or record.get('scenario') != CASES[scenario].kind \
+                    or not isinstance(record.get('claim'), str) or not record['claim'] \
+                    or record['claim'] in claims \
+                    or not isinstance(record.get('lane_id'), str) or not record['lane_id'] \
+                    or type(record.get('precondition_met')) is not bool \
+                    or record['precondition_met'] is not True \
+                    or type(record.get('converged_unix')) is not int \
+                    or record['converged_unix'] <= 0 \
+                    or record.get('exit_gate') != 'pass' \
+                    or type(record.get('lost_jobs')) is not int or record['lost_jobs'] != 0 \
+                    or record.get('witness_consistent') is not True \
+                    or record.get('operator_audit_clean') is not True:
+                return 1
+            claims.add(record['claim'])
     return 0
 
 

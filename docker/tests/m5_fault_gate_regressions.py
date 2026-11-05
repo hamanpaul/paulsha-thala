@@ -4178,18 +4178,27 @@ class InjectionContainerDispatchTests(unittest.TestCase):
             self.driver_calls.append((argv, kwargs))
             out = Path(argv[argv.index('--out') + 1]) / 'faults'
             out.mkdir(parents=True)
-            (out / 'fixture.jsonl').write_text(json.dumps(self.jsonl_row) + '\n')
+            scenario = argv[argv.index('--scenario') + 1]
+            driver = self.module
+            count = 3 if scenario == 'INJ-04' else 1
+            rows = [dict(self.jsonl_row, scenario=driver.CASES[scenario].kind,
+                         claim=f'claim-fixture-{index}', lane_id='lane-fixture')
+                    for index in range(count)]
+            (out / 'fixture.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
             return subprocess.CompletedProcess(argv, self.driver_rc, 'driver ran\n', '')
         return self.real_run(argv, **kwargs)
 
-    def run_case(self, case):
+    def run_case(self, case, evidence=None):
         self.docker.write_spec()
         stdout = io.StringIO()
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(stdout), \
                 contextlib.redirect_stderr(stdout), \
                 patch.object(self.module, '_fixture_module', return_value=self.helpers), \
                 patch.object(subprocess, 'run', side_effect=self.run_command):
-            rc = self.module.container_fixture('release:tag', 'test:tag', case)
+            if evidence is None:
+                rc = self.module.container_fixture('release:tag', 'test:tag', case)
+            else:
+                rc = self.module.container_fixture('release:tag', 'test:tag', case, evidence=evidence)
         return rc, stdout.getvalue()
 
     def test_only_ci_test_boots_and_actual_driver_result_controls_fixture_pass(self):
@@ -4206,6 +4215,27 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(len(boots), 2)
         self.assertTrue(all(a[-1] == TEST_IMAGE_ID for a in boots))
         self.assertTrue(all('--read-only' in a and '--security-opt=no-new-privileges' in a for a in boots))
+
+    def test_container_fixture_captures_real_driver_and_jsonl_evidence(self):
+        evidence = {}
+        rc, output = self.run_case('F-INJ-04', evidence=evidence)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(evidence['driver_returncode'], 0)
+        self.assertEqual(evidence['output'], 'driver ran\n')
+        self.assertEqual(len(evidence['records']), 3)
+        self.assertEqual(len({row['claim'] for row in evidence['records']}), 3)
+        self.assertIn('hot_upgrade', evidence['jsonl'])
+        self.assertFalse(Path(evidence['directory']).exists())
+
+        self.setUp()
+        self.driver_rc = 4
+        evidence = {}
+        rc, output = self.run_case('F-INJ-04', evidence=evidence)
+        self.assertEqual(rc, 1, output)
+        self.assertEqual(evidence['driver_returncode'], 4)
+        self.assertEqual(len(evidence['records']), 3)
+        self.assertTrue(Path(evidence['directory']).exists())
+        self.assertTrue(self.docker.live())
 
     def test_recovery_cases_dispatch_fake_driver_with_owned_restart_volumes(self):
         for case in ('F-INJ-01','F-INJ-02','F-INJ-03'):
@@ -4303,6 +4333,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                 self.assertTrue(self.docker.live())
                 self.assertTrue(self.docker.volumes())
         self.assertEqual(valid['lost_jobs'], 0)
+
     def test_provider_case_uses_disposable_ci_test_and_propagates_driver_failure(self):
         for driver_rc in (0,4):
             with self.subTest(driver_rc=driver_rc):
@@ -5311,5 +5342,68 @@ class Aud6ContainerTests(unittest.TestCase):
             payload_executed=True))
 
 
+class Inj11ScenarioSequenceTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('inj11_driver', DRIVER)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    @staticmethod
+    def records_for(scenario):
+        kinds = {
+            'INJ-01': 'core_kill', 'INJ-02': 'daemon_kill',
+            'INJ-03': 'container_restart', 'INJ-04': 'hot_upgrade',
+            'INJ-05': 'provider_config_corruption', 'INJ-06': 'selection_mismatch',
+            'INJ-07': 'candidate_state_access', 'INJ-08': 'build_id_mismatch',
+            'INJ-09': 'target_movement', 'INJ-10': 'c9_concurrent_claim',
+        }
+        count = 3 if scenario == 'INJ-04' else 1
+        return [dict(scenario=kinds[scenario], claim=f'claim-{scenario}-{index}',
+                     lane_id=f'lane-{scenario}', precondition_met=True,
+                     converged_unix=123, exit_gate='pass', lost_jobs=0,
+                     witness_consistent=True, operator_audit_clean=True)
+                for index in range(count)]
+
+    def dispatch(self, calls, failures=None):
+        failures = failures or {}
+
+        def run(release, test, case, *, evidence):
+            calls.append(case)
+            scenario = case[2:]
+            evidence.update(records=self.records_for(scenario), driver_returncode=failures.get(case, 0),
+                            output=f'output {case}', directory=f'/tmp/{case}')
+            return failures.get(case, 0)
+
+        return run
+
+    def test_inj11_runs_exactly_ten_scenarios_in_order(self):
+        calls, evidence = [], {}
+        self.module.container_fixture = self.dispatch(calls)
+        result = self.module._inj11_scenarios('release', 'test', evidence=evidence)
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, [f'F-INJ-{index:02d}' for index in range(1, 11)])
+        self.assertEqual(len(evidence['scenarios']), 10)
+        self.assertEqual(len(evidence['records']), 12)
+
+    def test_inj11_preserves_three_hot_upgrade_records(self):
+        calls, evidence = [], {}
+        self.module.container_fixture = self.dispatch(calls)
+        self.module._inj11_scenarios('release', 'test', evidence=evidence)
+        hot = next(item for item in evidence['scenarios'] if item['case'] == 'F-INJ-04')
+        self.assertEqual(len(hot['records']), 3)
+        self.assertEqual([row['claim'] for row in hot['records']],
+                         ['claim-INJ-04-0', 'claim-INJ-04-1', 'claim-INJ-04-2'])
+        self.assertEqual(len(evidence['records']), 12)
+
+    def test_inj11_stops_before_next_scenario_on_any_failure(self):
+        calls, evidence = [], {}
+        failure = 'F-INJ-03'
+        self.module.container_fixture = self.dispatch(calls, {failure: 1})
+        result = self.module._inj11_scenarios('release', 'test', evidence=evidence)
+        self.assertNotEqual(result, 0)
+        self.assertEqual(calls, ['F-INJ-01', 'F-INJ-02', failure])
+        self.assertEqual(len(evidence['scenarios']), 3)
+        self.assertEqual(evidence['scenarios'][-1]['driver_returncode'], 1)
+        self.assertEqual(evidence['scenarios'][-1]['directory'], '/tmp/F-INJ-03')
 if __name__ == "__main__":
     unittest.main()

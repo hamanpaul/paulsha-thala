@@ -205,6 +205,11 @@ fn is_platform_source(path: &str) -> bool {
         && (file_name.starts_with("unix") || file_name.starts_with("windows"))
 }
 
+/// 編排者 WP14-0 裁決 9：金鑰 `write_volatile` 歸零只放這一檔，並在模組層允許 unsafe。
+fn is_judgment_key_hardening(path: &str) -> bool {
+    path == "judgment_provider/hardening.rs"
+}
+
 fn scan_unsafe_violations(sources: &[(&str, &str)]) -> Vec<String> {
     sources
         .iter()
@@ -212,7 +217,9 @@ fn scan_unsafe_violations(sources: &[(&str, &str)]) -> Vec<String> {
             let tokens = rust_tokens(source);
             let contains_unsafe = tokens.iter().any(|token| token == "unsafe");
             let allows_unsafe = allow_list_contains(&tokens, "unsafe_code");
-            (contains_unsafe || allows_unsafe) && !is_platform_source(path)
+            (contains_unsafe || allows_unsafe)
+                && !is_platform_source(path)
+                && !is_judgment_key_hardening(path)
         })
         .map(|(path, _)| format!("{path}: unsafe code or allow(unsafe_code) outside platform"))
         .collect()
@@ -527,6 +534,22 @@ fn unsafe_only_in_platform_modules() {
     assert!(
         allowed_platform.is_empty(),
         "平台檔可承載 unsafe: {allowed_platform:?}"
+    );
+
+    let judgment_hardening = scan_unsafe_violations(&[(
+        "judgment_provider/hardening.rs",
+        "#![allow(unsafe_code)]\nfn zero(byte: &mut u8) { unsafe { std::ptr::write_volatile(byte, 0); } }",
+    )]);
+    assert!(
+        judgment_hardening.is_empty(),
+        "裁決 9 的歸零檔可承載 unsafe: {judgment_hardening:?}"
+    );
+    let judgment_sibling =
+        scan_unsafe_violations(&[("judgment_provider/key.rs", "#![allow(unsafe_code)]")]);
+    assert_eq!(
+        judgment_sibling,
+        vec!["judgment_provider/key.rs: unsafe code or allow(unsafe_code) outside platform"],
+        "歸零豁免不得擴大到同目錄其他檔"
     );
 
     let violations = scan_daemon_unsafe_sources();

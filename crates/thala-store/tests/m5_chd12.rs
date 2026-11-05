@@ -223,6 +223,14 @@ fn compact(tokens: &[Token], range: std::ops::Range<usize>) -> String {
         .collect()
 }
 
+fn normalized_token_stream(tokens: &[Token], range: std::ops::Range<usize>) -> String {
+    tokens[range]
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn is_default_path(value: &str) -> bool {
     value == "Default::default()" || value == "std::default::Default::default()"
 }
@@ -390,6 +398,496 @@ fn additive_field_violations(old: &str, new: &str) -> Vec<usize> {
     })
 }
 
+#[derive(Clone, Debug)]
+struct DeclaredField {
+    public: bool,
+    ty: String,
+    line: usize,
+}
+
+#[derive(Clone, Debug)]
+struct StructDeclaration {
+    path: String,
+    name: String,
+    fields: BTreeMap<String, DeclaredField>,
+    has_default: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LiteralField {
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+struct StructLiteral {
+    name: String,
+    fields: Vec<LiteralField>,
+}
+
+fn split_field_ranges(
+    tokens: &[Token],
+    pairs: &[Option<usize>],
+    start: usize,
+    end: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut part = start;
+    let mut angle_depth = 0usize;
+    let mut cursor = start;
+    while cursor < end {
+        if let Some(close) = pairs[cursor] {
+            cursor = close + 1;
+            continue;
+        }
+        match tokens[cursor].text.as_str() {
+            "<" => angle_depth += 1,
+            ">" => angle_depth = angle_depth.saturating_sub(1),
+            "," if angle_depth == 0 => {
+                if part < cursor {
+                    ranges.push(part..cursor);
+                }
+                part = cursor + 1;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    if part < end {
+        ranges.push(part..end);
+    }
+    ranges
+}
+
+fn struct_declarations(source: &str, path: &str) -> Vec<StructDeclaration> {
+    let Ok(tokens) = lex(source) else {
+        return Vec::new();
+    };
+    let Ok(pairs) = delimiter_pairs(&tokens) else {
+        return Vec::new();
+    };
+    let explicit_defaults: BTreeSet<&str> = tokens
+        .windows(4)
+        .filter(|window| {
+            window[0].text == "impl" && window[1].text == "Default" && window[2].text == "for"
+        })
+        .map(|window| window[3].text.as_str())
+        .collect();
+    let mut line_starts = vec![0usize];
+    line_starts.extend(
+        source
+            .bytes()
+            .enumerate()
+            .filter_map(|(index, byte)| (byte == b'\n').then_some(index + 1)),
+    );
+    let mut declarations = Vec::new();
+    for index in 0..tokens.len().saturating_sub(2) {
+        if tokens[index].text != "struct" || !is_ident(&tokens[index + 1].text) {
+            continue;
+        }
+        let name = tokens[index + 1].text.clone();
+        let Some(open) = (index + 2..tokens.len())
+            .find(|cursor| tokens[*cursor].text == "{" || tokens[*cursor].text == ";")
+        else {
+            continue;
+        };
+        if tokens[open].text != "{" {
+            continue;
+        }
+        let Some(close) = pairs[open] else { continue };
+        let fields = split_field_ranges(&tokens, &pairs, open + 1, close)
+            .into_iter()
+            .filter_map(|range| {
+                let colon = range.clone().find(|at| tokens[*at].text == ":")?;
+                let mut field_start = range.start;
+                while tokens
+                    .get(field_start)
+                    .is_some_and(|token| token.text == "#")
+                    && tokens
+                        .get(field_start + 1)
+                        .is_some_and(|token| token.text == "[")
+                {
+                    field_start = pairs[field_start + 1]? + 1;
+                }
+                let name_index = if tokens[field_start].text == "pub" {
+                    if tokens
+                        .get(field_start + 1)
+                        .is_some_and(|token| token.text == "(")
+                    {
+                        return None;
+                    }
+                    field_start + 1
+                } else {
+                    field_start
+                };
+                if name_index + 1 != colon {
+                    return None;
+                }
+                let field_name = tokens[name_index].text.clone();
+                let ty = compact(&tokens, colon + 1..range.end);
+                let line = line_starts.partition_point(|start| *start <= tokens[name_index].start);
+                Some((
+                    field_name,
+                    DeclaredField {
+                        public: name_index != field_start,
+                        ty,
+                        line,
+                    },
+                ))
+            })
+            .collect();
+        let preceding_item_tokens = tokens[..index]
+            .iter()
+            .rev()
+            .take_while(|token| token.text != "}" && token.text != ";")
+            .count();
+        let prior_boundary = index.saturating_sub(preceding_item_tokens);
+        let prefix = compact(&tokens, prior_boundary..index);
+        let has_default = prefix.contains("derive(") && prefix.contains("Default")
+            || explicit_defaults.contains(name.as_str());
+        declarations.push(StructDeclaration {
+            path: path.to_owned(),
+            name,
+            fields,
+            has_default,
+        });
+    }
+    declarations
+}
+
+fn type_has_default(
+    ty: &str,
+    all_declarations: &[StructDeclaration],
+    default_types: &BTreeSet<String>,
+) -> bool {
+    let normalized = ty.replace("std::", "").replace("alloc::", "");
+    let type_head = normalized
+        .split('<')
+        .next()
+        .unwrap_or(&normalized)
+        .rsplit("::")
+        .next()
+        .unwrap_or(&normalized);
+    all_declarations
+        .iter()
+        .any(|item| type_head == item.name && item.has_default)
+        || default_types.contains(type_head)
+}
+
+fn value_is_default_for(
+    value: &str,
+    ty: &str,
+    all_declarations: &[StructDeclaration],
+    default_types: &BTreeSet<String>,
+) -> bool {
+    let normalized = ty.replace("std::", "").replace("alloc::", "");
+    let type_head = normalized
+        .split('<')
+        .next()
+        .unwrap_or(&normalized)
+        .rsplit("::")
+        .next()
+        .unwrap_or(&normalized);
+    match type_head {
+        "bool" => value == "false",
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "isize" => matches!(
+            value,
+            "0" | "0u8"
+                | "0u16"
+                | "0u32"
+                | "0u64"
+                | "0usize"
+                | "0i8"
+                | "0i16"
+                | "0i32"
+                | "0i64"
+                | "0isize"
+        ),
+        "f32" | "f64" => matches!(value, "0.0" | "0.0f32" | "0.0f64"),
+        "char" => matches!(value, "'\\0'" | "'\\u{0}'"),
+        "Option" => matches!(
+            value,
+            "None"
+                | "Option::None"
+                | "std::option::Option::None"
+                | "Option::default()"
+                | "Default::default()"
+                | "std::default::Default::default()"
+        ),
+        "Vec" => matches!(
+            value,
+            "Vec::new()"
+                | "std::vec::Vec::new()"
+                | "Vec::default()"
+                | "std::vec::Vec::default()"
+                | "vec![]"
+                | "Default::default()"
+                | "std::default::Default::default()"
+        ),
+        "BTreeMap" => matches!(
+            value,
+            "BTreeMap::new()"
+                | "std::collections::BTreeMap::new()"
+                | "BTreeMap::default()"
+                | "std::collections::BTreeMap::default()"
+                | "Default::default()"
+                | "std::default::Default::default()"
+        ),
+        "BTreeSet" => matches!(
+            value,
+            "BTreeSet::new()"
+                | "std::collections::BTreeSet::new()"
+                | "BTreeSet::default()"
+                | "std::collections::BTreeSet::default()"
+                | "Default::default()"
+                | "std::default::Default::default()"
+        ),
+        "String" => matches!(
+            value,
+            "String::new()"
+                | "std::string::String::new()"
+                | "String::default()"
+                | "Default::default()"
+                | "std::default::Default::default()"
+        ),
+        _ => is_default_path(value) && type_has_default(ty, all_declarations, default_types),
+    }
+}
+
+fn struct_literals(source: &str) -> Vec<StructLiteral> {
+    let Ok(tokens) = lex(source) else {
+        return Vec::new();
+    };
+    let Ok(pairs) = delimiter_pairs(&tokens) else {
+        return Vec::new();
+    };
+    let mut literals = Vec::new();
+    for (open, token) in tokens.iter().enumerate() {
+        if token.text != "{" || !is_struct_literal(&tokens, open) {
+            continue;
+        }
+        let close = match pairs[open] {
+            Some(close) => close,
+            None => continue,
+        };
+        let name = tokens[open - 1].text.clone();
+        let fields = split_field_ranges(&tokens, &pairs, open + 1, close)
+            .into_iter()
+            .filter_map(|range| {
+                let colon = range.clone().find(|at| tokens[*at].text == ":")?;
+                if colon != range.start + 1 || !is_ident(&tokens[range.start].text) {
+                    return None;
+                }
+                Some(LiteralField {
+                    name: tokens[range.start].text.clone(),
+                })
+            })
+            .collect();
+        literals.push(StructLiteral { name, fields });
+    }
+    literals
+}
+
+fn default_types(source: &str, declarations: &[StructDeclaration]) -> BTreeSet<String> {
+    let mut defaults: BTreeSet<String> = declarations
+        .iter()
+        .filter(|declaration| declaration.has_default)
+        .map(|declaration| declaration.name.clone())
+        .collect();
+    if let Ok(tokens) = lex(source) {
+        for window in tokens.windows(4) {
+            if window[0].text == "impl" && window[1].text == "Default" && window[2].text == "for" {
+                defaults.insert(window[3].text.clone());
+            }
+        }
+    }
+    defaults
+}
+
+fn significant_tokens_linear(tokens: &[Token], ignored: &[bool]) -> Vec<(String, usize)> {
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !ignored[*index])
+        .map(|(_, token)| (token.text.clone(), token.start))
+        .collect()
+}
+
+fn verified_additive_field_violations_with_declarations(
+    baseline_structs: &[StructDeclaration],
+    candidate_structs: &[StructDeclaration],
+    defaults: &BTreeSet<String>,
+    old: &str,
+    new: &str,
+    proofs: &mut BTreeSet<String>,
+) -> Vec<usize> {
+    let old_tokens = match lex(old) {
+        Ok(tokens) => tokens,
+        Err(position) => return vec![position],
+    };
+    let new_tokens = match lex(new) {
+        Ok(tokens) => tokens,
+        Err(position) => return vec![position],
+    };
+    let new_pairs = match delimiter_pairs(&new_tokens) {
+        Ok(pairs) => pairs,
+        Err(position) => return vec![position],
+    };
+    let old_literals = struct_literals(old);
+    let mut mask = vec![false; new_tokens.len()];
+    let mut ordinals: HashMap<String, usize> = HashMap::new();
+    for (opening, token) in new_tokens.iter().enumerate() {
+        if token.text != "{" || !is_struct_literal(&new_tokens, opening) {
+            continue;
+        }
+        let close = match new_pairs[opening] {
+            Some(close) => close,
+            None => continue,
+        };
+        let name = new_tokens[opening - 1].text.clone();
+        let ordinal = ordinals.entry(name.clone()).or_default();
+        let old_literal = old_literals
+            .iter()
+            .filter(|literal| literal.name == name)
+            .nth(*ordinal)
+            .cloned();
+        let old_field_names: BTreeSet<String> = old_literal.map_or_else(BTreeSet::new, |literal| {
+            literal.fields.into_iter().map(|field| field.name).collect()
+        });
+        let candidate_declarations_named: Vec<&StructDeclaration> = candidate_structs
+            .iter()
+            .filter(|declaration| declaration.name == name)
+            .collect();
+        let baseline_declarations_named: Vec<&StructDeclaration> = baseline_structs
+            .iter()
+            .filter(|declaration| declaration.name == name)
+            .collect();
+        let declaration =
+            (candidate_declarations_named.len() == 1).then(|| candidate_declarations_named[0]);
+        for range in split_field_ranges(&new_tokens, &new_pairs, opening + 1, close) {
+            let Some(colon) = range.clone().find(|at| new_tokens[*at].text == ":") else {
+                continue;
+            };
+            if colon != range.start + 1 {
+                continue;
+            }
+            let field = new_tokens[range.start].text.as_str();
+            if old_field_names.contains(field) {
+                continue;
+            }
+            let Some(declaration) = declaration else {
+                continue;
+            };
+            let Some(field_decl) = declaration.fields.get(field) else {
+                continue;
+            };
+            if !field_decl.public {
+                continue;
+            }
+            let was_declared = baseline_declarations_named
+                .iter()
+                .any(|old_decl| old_decl.fields.contains_key(field));
+            if was_declared {
+                continue;
+            }
+            let expression = compact(&new_tokens, colon + 1..range.end);
+            if !value_is_default_for(&expression, &field_decl.ty, candidate_structs, defaults) {
+                continue;
+            }
+            let head = field_decl
+                .ty
+                .split('<')
+                .next()
+                .unwrap_or(&field_decl.ty)
+                .rsplit("::")
+                .next()
+                .unwrap_or(&field_decl.ty);
+            let evidence = if expression == "Default::default()"
+                || expression == "std::default::Default::default()"
+            {
+                if matches!(
+                    head,
+                    "Option"
+                        | "Vec"
+                        | "String"
+                        | "BTreeMap"
+                        | "BTreeSet"
+                        | "bool"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "f32"
+                        | "f64"
+                        | "char"
+                ) {
+                    format!("Rust Default for {head}")
+                } else {
+                    format!("Default impl/derive for {head}")
+                }
+            } else {
+                format!("Rust {head} default expression {expression}")
+            };
+            proofs.insert(format!(
+                "{}:{} {}.{}: {} = {}; proof={evidence}",
+                declaration.path,
+                field_decl.line,
+                declaration.name,
+                field,
+                field_decl.ty,
+                expression
+            ));
+            mask[range.clone()].fill(true);
+            if range.end < close && range.end + 1 < close {
+                mask[range.end] = true;
+            } else if range.start > opening + 1 && new_tokens[range.start - 1].text == "," {
+                mask[range.start - 1] = true;
+            }
+        }
+        *ordinal += 1;
+    }
+    let before = significant_tokens_linear(&old_tokens, &vec![false; old_tokens.len()]);
+    let after = significant_tokens_linear(&new_tokens, &mask);
+    before
+        .iter()
+        .zip(&after)
+        .position(|(left, right)| left.0 != right.0)
+        .or_else(|| (before.len() != after.len()).then_some(before.len().min(after.len())))
+        .map_or_else(Vec::new, |index| {
+            vec![after
+                .get(index)
+                .map_or(new.len(), |(_, position)| *position)]
+        })
+}
+
+fn verified_additive_field_violations(
+    baseline_declarations: &str,
+    candidate_declarations: &str,
+    _expected_type: &str,
+    old: &str,
+    new: &str,
+) -> Vec<usize> {
+    let baseline_structs = struct_declarations(baseline_declarations, "baseline.rs");
+    let candidate_structs = struct_declarations(candidate_declarations, "candidate.rs");
+    let defaults = default_types(candidate_declarations, &candidate_structs);
+    verified_additive_field_violations_with_declarations(
+        &baseline_structs,
+        &candidate_structs,
+        &defaults,
+        old,
+        new,
+        &mut BTreeSet::new(),
+    )
+}
+
 #[test]
 fn m5_chd12_guard_accepts_only_empty_additive_fields() {
     let old = "fn legacy() {\n    let facts = ClaimFacts {\n        claim: Claim { nested: Some(1) },\n        children: vec![Child { name: \"x\" }],\n    };\n    let text = r##\"ClaimFacts { child_spawns: vec![fake] }\"##;\n    // child_inputs: BTreeMap::from([(\"fake\", 1)]),\n    let authorization = Authorization { git: allowed(), };\n    let input = InputManifest { seed: seeds(), };\n    assert_eq!(facts.claim.nested, Some(1));\n    assert_eq!(text, text);\n}\n";
@@ -464,6 +962,226 @@ fn m5_chd12_guard_rejects_nonempty_or_disguised_field_edit() {
         assert!(
             !additive_field_violations(old, new).is_empty(),
             "unapproved edit was not reported: {new}"
+        );
+    }
+}
+
+#[test]
+fn m5_chd12_guard_requires_new_public_field_default_proof() {
+    let baseline = "pub struct Facts { value: u32 }\n";
+    let candidate = "pub struct Facts { value: u32, pub extra: Option<u32> }\n";
+    let old = "fn old() { let facts = Facts { value: 1 }; assert_eq!(facts.value, 1); }";
+    let valid =
+        "fn old() { let facts = Facts { value: 1, extra: None }; assert_eq!(facts.value, 1); }";
+    assert!(
+        verified_additive_field_violations(baseline, candidate, "Facts", old, valid).is_empty()
+    );
+
+    for (candidate_decl, expression, label) in [
+        (
+            "pub struct Facts { value: u32 }",
+            "extra: None",
+            "missing declaration",
+        ),
+        (
+            "pub struct Facts { value: u32, extra: Option<u32> }",
+            "extra: None",
+            "not public",
+        ),
+        (
+            "pub struct Facts { value: u32, pub extra: Option<u32> }",
+            "extra: Some(2)",
+            "non-default value",
+        ),
+        (
+            "pub struct Facts { value: u32, pub extra: Custom }",
+            "extra: Default::default()",
+            "unproven Default",
+        ),
+    ] {
+        let candidate_source = candidate_decl.to_owned();
+        let new = format!("fn old() {{ let facts = Facts {{ value: 1, {expression} }}; assert_eq!(facts.value, 1); }}");
+        assert!(
+            !verified_additive_field_violations(baseline, &candidate_source, "Facts", old, &new)
+                .is_empty(),
+            "{label} must be rejected"
+        );
+    }
+
+    let unrelated = "pub struct Other { value: u32, pub extra: Option<u32> }";
+    let new =
+        "fn old() { let facts = Facts { value: 1, extra: None }; assert_eq!(facts.value, 1); }";
+    assert!(
+        !verified_additive_field_violations(baseline, unrelated, "Facts", old, new).is_empty(),
+        "same-named field on another struct must be rejected"
+    );
+
+    let custom_default = "pub struct Custom; impl Default for Custom { fn default() -> Self { Custom } } pub struct Facts { value: u32, pub extra: Custom }";
+    let custom_value = "fn old() { let facts = Facts { value: 1, extra: Default::default() }; assert_eq!(facts.value, 1); }";
+    assert!(
+        verified_additive_field_violations(
+            "pub struct Facts { value: u32 }",
+            custom_default,
+            "Facts",
+            old,
+            custom_value
+        )
+        .is_empty(),
+        "explicit Default impl proves the custom value"
+    );
+    let enclosing_default_without_field_default =
+        "#[derive(Default)] pub struct Facts { value: u32, pub extra: Custom }";
+    let unproven_custom_value = "fn old() { let facts = Facts { value: 1, extra: Default::default() }; assert_eq!(facts.value, 1); }";
+    assert!(
+        !verified_additive_field_violations(
+            "pub struct Facts { value: u32 }",
+            enclosing_default_without_field_default,
+            "Facts",
+            old,
+            unproven_custom_value,
+        )
+        .is_empty(),
+        "Default on the enclosing struct cannot prove Default for a custom field type"
+    );
+
+    let existing_baseline =
+        "#[derive(Default)] pub struct Facts { value: u32, pub extra: Option<u32> }";
+    let existing_candidate = existing_baseline;
+    let existing_old = "fn old() { let facts = Facts { value: 1, ..Default::default() }; assert_eq!(facts.value, 1); }";
+    let existing_explicit = "fn old() { let facts = Facts { value: 1, extra: None, ..Default::default() }; assert_eq!(facts.value, 1); }";
+    assert!(
+        !verified_additive_field_violations(
+            existing_baseline,
+            existing_candidate,
+            "Facts",
+            existing_old,
+            existing_explicit
+        )
+        .is_empty(),
+        "field already present in baseline declaration must not be ignored"
+    );
+
+    let unrelated =
+        "pub struct Facts { value: u32, pub extra: Option<u32> } pub struct Other { value: u32 }";
+    let unrelated_candidate = "pub struct Facts { value: u32, pub extra: Option<u32>, pub added: Option<u32> } pub struct Other { value: u32 }";
+    let unrelated_old = "fn old() { let value = Other { value: 1 }; assert_eq!(value.value, 1); }";
+    let unrelated_new =
+        "fn old() { let value = Other { value: 1, added: None }; assert_eq!(value.value, 1); }";
+    assert!(
+        !verified_additive_field_violations(
+            unrelated,
+            unrelated_candidate,
+            "Other",
+            unrelated_old,
+            unrelated_new
+        )
+        .is_empty(),
+        "same-named field added to Facts cannot justify ignoring Other::added"
+    );
+}
+
+#[test]
+fn m5_chd12_guard_preserves_existing_fields_assertions_and_collection_attributes() {
+    let baseline = "pub struct Facts { value: u32, pub extra: Option<u32> }";
+    let candidate =
+        "pub struct Facts { value: u32, pub extra: Option<u32>, pub added: Option<u32> }";
+    let old = "#[test] fn legacy() { let facts = Facts { value: 1, extra: None }; assert_eq!(facts.value, 1); }";
+    let good = "#[test] fn legacy() { let facts = Facts { value: 1, extra: None, added: None }; assert_eq!(facts.value, 1); }";
+    assert!(verified_additive_field_violations(baseline, candidate, "Facts", old, good).is_empty());
+    let bad = [
+        (
+            "let facts = Facts { value: 1, extra: Some(2), added: None };",
+            "existing field changed",
+        ),
+        (
+            "let facts = Facts { value: 1, added: None };",
+            "existing field removed",
+        ),
+        (
+            "let facts = Facts { value: 1, extra: None, added: None };",
+            "assertion removed",
+        ),
+        (
+            "let facts = Facts { value: 1, extra: None, added: None }; assert_eq!(facts.value, 2);",
+            "expectation changed",
+        ),
+        (
+            "let facts = Facts { value: 1, extra: None, added: None }; assert_eq!(facts.value, 1);",
+            "unit renamed",
+        ),
+    ];
+    for (body, label) in bad {
+        let name = if label == "unit renamed" {
+            "other"
+        } else {
+            "legacy"
+        };
+        let new = format!("#[test] fn {name}() {{ {body} }}");
+        assert!(
+            !verified_additive_field_violations(baseline, candidate, "Facts", old, &new).is_empty(),
+            "{label} must be reported"
+        );
+    }
+
+    let plain = "#[test] fn legacy() {}";
+    for (changed, label) in [
+        ("#[test] #[ignore] fn legacy() {}", "ignore added"),
+        ("#[cfg(unix)] #[test] fn legacy() {}", "outer cfg narrowed"),
+    ] {
+        assert!(
+            !verified_additive_field_violations("", "", "Facts", plain, changed).is_empty(),
+            "{label} must be reported"
+        );
+    }
+
+    let old_units = inventory_files(&[(
+        "crates/demo/tests/legacy.rs",
+        "#[test]\nfn legacy() { assert_eq!(1, 1); }\n",
+    )])
+    .expect("legacy unit");
+    let renamed_units = inventory_files(&[(
+        "crates/demo/tests/legacy.rs",
+        "#[test]\nfn renamed() { assert_eq!(1, 1); }\n",
+    )])
+    .expect("renamed unit");
+    let normalized = lex(&old_units[0].normalized_tokens).expect("normalized token stream");
+    assert!(normalized
+        .windows(2)
+        .any(|pair| pair[0].text == "fn" && pair[1].text == "legacy"));
+    let unit_diff = diff_inventories(&old_units, &renamed_units);
+    assert_eq!(unit_diff.missing.len(), 1);
+    assert_eq!(
+        unit_diff.missing[0].physical_path,
+        "crates/demo/tests/legacy.rs"
+    );
+    assert_eq!(unit_diff.missing[0].name, "legacy");
+    assert_eq!(unit_diff.missing[0].line, 2);
+    assert_eq!(unit_diff.rename_candidates.len(), 1);
+    assert_eq!(unit_diff.rename_candidates[0].name, "renamed");
+    assert_eq!(unit_diff.rename_candidates[0].line, 2);
+
+    for (field, ty, value) in [
+        ("child_spawns", "Vec<u32>", "Vec::new()"),
+        ("child_claim_allowance", "Option<u32>", "None"),
+        ("child_inputs", "BTreeMap<u32, u32>", "BTreeMap::new()"),
+        ("spawn_record", "Option<u32>", "None"),
+        ("child_outputs", "BTreeMap<u32, u32>", "BTreeMap::new()"),
+    ] {
+        let baseline_decl = format!("pub struct Facts {{ pub {field}: {ty} }}");
+        let candidate_decl =
+            format!("pub struct Facts {{ pub {field}: {ty}, pub added: Option<u32> }}");
+        let old = format!("fn old() {{ let facts = Facts {{ {field}: {value} }}; assert_eq!(facts.{field}, {value}); }}");
+        let removed = format!("fn old() {{ let facts = Facts {{ added: None }}; assert_eq!(facts.{field}, {value}); }}");
+        assert!(
+            !verified_additive_field_violations(
+                &baseline_decl,
+                &candidate_decl,
+                "Facts",
+                &old,
+                &removed
+            )
+            .is_empty(),
+            "existing allowlisted {field} must not be deletable"
         );
     }
 }
@@ -1272,6 +1990,7 @@ struct TestUnit {
     name: String,
     line: usize,
     tokens: String,
+    normalized_tokens: String,
     attributes: Vec<String>,
     sources: Vec<Vec<ConditionLink>>,
 }
@@ -2108,6 +2827,7 @@ fn take_function(
             name,
             line: line_number(file.text, file.tokens[fn_at].start),
             tokens: compact(&file.tokens, item_start..body_end),
+            normalized_tokens: normalized_token_stream(&file.tokens, item_start..body_end),
             attributes: attribute_texts(attrs),
             sources: vec![scope.chain.clone()],
         });
@@ -2915,6 +3635,56 @@ fn flattened_conditions(item: &TestUnit) -> Vec<Vec<String>> {
         .collect()
 }
 
+fn test_body_tokens(unit: &TestUnit) -> String {
+    let Ok(tokens) = lex(&unit.normalized_tokens) else {
+        return unit.normalized_tokens.clone();
+    };
+    let start = tokens
+        .iter()
+        .position(|token| token.text == "fn")
+        .unwrap_or(0);
+    normalized_token_stream(&tokens, start..tokens.len())
+}
+
+fn source_line_for_unit_offset(source: &str, unit: &TestUnit, body_offset: usize) -> usize {
+    let body = test_body_tokens(unit);
+    let Ok(body_tokens) = lex(&body) else {
+        return unit.line;
+    };
+    let target_index = body_tokens
+        .iter()
+        .position(|token| token.start >= body_offset)
+        .unwrap_or(body_tokens.len().saturating_sub(1));
+    let Ok(source_tokens) = lex(source) else {
+        return unit.line;
+    };
+    let start = source_tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == unit.name)
+        .find_map(|(start, _)| {
+            let candidate = source_tokens.get(start..start + target_index)?;
+            candidate
+                .iter()
+                .map(|token| token.text.as_str())
+                .eq(body_tokens[..target_index]
+                    .iter()
+                    .map(|token| token.text.as_str()))
+                .then_some(start)
+        });
+    let Some(start) = start else { return unit.line };
+    source_tokens
+        .get(start + target_index)
+        .map_or(unit.line, |token| line_number(source, token.start))
+}
+
+fn candidate_text_for(source: &CrateSource) -> Option<&str> {
+    match &source.candidate {
+        CandidateSource::Text(text) => Some(text),
+        CandidateSource::Missing => None,
+    }
+}
+
 #[test]
 fn m5_chd12_inventory_covers_integration_inline_external_and_property_tests() {
     let integration = "#[test]\nfn integration_case() {\n    assert!(ready);\n}\n";
@@ -3147,6 +3917,83 @@ proptest::proptest! {\n\
         "M5 units must not be added to the M1..M4 baseline inventory"
     );
     let formal_diff = diff_inventories(&formal_units, &candidate_units);
+    let candidate_declarations = formal
+        .iter()
+        .filter_map(candidate_text_for)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut baseline_structs = Vec::new();
+    let mut candidate_structs = Vec::new();
+    for source in &formal {
+        baseline_structs.extend(struct_declarations(
+            &source.baseline_text,
+            &source.relative_path,
+        ));
+        if let Some(candidate) = candidate_text_for(source) {
+            candidate_structs.extend(struct_declarations(candidate, &source.relative_path));
+        }
+    }
+    let default_types = default_types(&candidate_declarations, &candidate_structs);
+    let mut body_differences = Vec::new();
+    let mut field_proofs = BTreeSet::new();
+    for baseline_unit in &formal_units {
+        let Some(candidate_unit) = candidate_units.iter().find(|item| {
+            item.physical_path == baseline_unit.physical_path
+                && item.module_path == baseline_unit.module_path
+                && item.name == baseline_unit.name
+        }) else {
+            // Missing and renamed units are already retained in formal_diff and checked below.
+            continue;
+        };
+        let baseline_body = test_body_tokens(baseline_unit);
+        let candidate_body = test_body_tokens(candidate_unit);
+        let violations = verified_additive_field_violations_with_declarations(
+            &baseline_structs,
+            &candidate_structs,
+            &default_types,
+            &baseline_body,
+            &candidate_body,
+            &mut field_proofs,
+        );
+        if !violations.is_empty() {
+            let candidate_source = formal
+                .iter()
+                .find(|source| source.relative_path == candidate_unit.physical_path)
+                .and_then(candidate_text_for)
+                .unwrap_or_default();
+            for offset in violations {
+                let candidate_line =
+                    source_line_for_unit_offset(candidate_source, candidate_unit, offset);
+                let before_tokens = lex(&baseline_body).unwrap_or_default();
+                let after_tokens = lex(&candidate_body).unwrap_or_default();
+                let before_normalized = before_tokens
+                    .iter()
+                    .map(|token| token.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let after_normalized = after_tokens
+                    .iter()
+                    .map(|token| token.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                body_differences.push(format!("{} [{}] {}: baseline line {}, candidate line {}, normalized token offset {}: baseline_tokens=[{}], candidate_tokens=[{}]", baseline_unit.physical_path, baseline_unit.module_path, baseline_unit.name, baseline_unit.line, candidate_line, offset, before_normalized, after_normalized));
+            }
+        }
+    }
+    eprintln!(
+        "F-CHD12 normalized test-body differences: {}",
+        body_differences.len()
+    );
+    for difference in &body_differences {
+        eprintln!("F-CHD12-DIFF {difference}");
+    }
+    eprintln!(
+        "F-CHD12 proven additive public defaults: {}",
+        field_proofs.len()
+    );
+    for proof in &field_proofs {
+        eprintln!("F-CHD12-FIELD {proof}");
+    }
     let attr_changed_names: Vec<(&str, &str)> = formal_diff
         .attribute_changes
         .iter()

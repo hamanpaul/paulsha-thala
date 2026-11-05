@@ -6054,9 +6054,7 @@ mod finalize_fixture_tests {
     #[test]
     fn m5_report_owner_control_raw_reaches_finalize_validation() {
         use thala_domain::authorization::AgentModel;
-        use thala_domain::budget::{
-            LedgerEntry, LedgerKind, UsageRecord, UsageSourceKind,
-        };
+        use thala_domain::budget::{LedgerEntry, LedgerKind, UsageRecord, UsageSourceKind};
         use thala_domain::ids::{LedgerEntryId, ReservationId, StageId};
         use thala_domain::job::{InputManifest, Job, JobState, Shell};
         use thala_domain::measurement::PriceRecord;
@@ -6551,7 +6549,9 @@ mod finalize_fixture_tests {
         let valid_both_stderr = String::from_utf8_lossy(&valid_both.stderr);
         assert_eq!(valid_both.status.code(), Some(3), "{valid_both_stderr}");
         assert!(
-            !valid_both_stderr.lines().any(|line| line.starts_with("(u)")),
+            !valid_both_stderr
+                .lines()
+                .any(|line| line.starts_with("(u)")),
             "Unobservable 且 raw digest 相符時不得出 (u)：{valid_both_stderr}"
         );
         assert_no_evidence_written(&files_expected, facts_after_13, evidence_after_13);

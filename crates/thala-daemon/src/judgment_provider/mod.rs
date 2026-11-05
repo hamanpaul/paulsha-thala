@@ -22,6 +22,8 @@ use thala_domain::projection::{DoctorEntry, DoctorKind};
 use crate::config::DaemonConfig;
 
 mod hardening;
+#[allow(dead_code)]
+mod jev;
 mod key;
 mod scan;
 

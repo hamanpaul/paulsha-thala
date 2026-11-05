@@ -25,6 +25,9 @@ mod hardening;
 mod key;
 mod scan;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
+
 /// 同步、阻塞、有界（規格 §4.11a）。只在 shadow worker 的每次呼叫專用執行緒內呼叫。
 /// 實作應在 `deadline_ms`（另加 2 秒終止餘裕）內回傳、不 panic；錯誤記入呼叫紀錄，不寫 DB。
 pub trait JudgmentProviderPort: Send + Sync {

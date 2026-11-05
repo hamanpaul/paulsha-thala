@@ -212,8 +212,9 @@ def _tamper_witness_once() -> None:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", container):
         raise _Failure("witness 直連改列缺少容器")
     script = (
-        "import sqlite3\n"
-        "db = sqlite3.connect('/state/state.db')\n"
+        "import os, sqlite3\n"
+        "db_path = os.environ.get('THALA_STATE_DB', '/state/state.db')\n"
+        "db = sqlite3.connect(db_path)\n"
         "cur = db.execute(\"UPDATE state_witness SET expected_rows = expected_rows + 1 "
         "WHERE table_name = 'specs'\")\n"
         "if cur.rowcount != 1:\n"
@@ -228,14 +229,12 @@ def _tamper_witness_once() -> None:
         raise _Failure("witness 直連改列失敗") from None
     if result.returncode:
         raise _Failure("witness 直連改列失敗")
+    print("OK state_witness 改列完成", flush=True)
 
 
 def _witness_consistent(ctl: str) -> bool:
     """`thala doctor --json` 沒有 witness 不符項目才是 Consistent。缺合法 kind 或讀不了都 fail-closed。"""
-    try:
-        _tamper_witness_once()
-    except _Failure:
-        return False
+    _tamper_witness_once()
     rc, heading, body = _ctl(ctl, "exec", "doctor", "--json")
     parsed = _json_body(body) if rc == 0 and heading == OK_HEADING else None
     entries = parsed.get("entries") if isinstance(parsed, dict) else None
@@ -246,6 +245,8 @@ def _witness_consistent(ctl: str) -> bool:
             return False
         kind = entry.get("kind")
         if kind not in VALID_DOCTOR_KINDS or kind in WITNESS_BLOCKING:
+            if kind in WITNESS_BLOCKING:
+                print(f"doctor witness mismatch: {json.dumps(entry, ensure_ascii=False)}", flush=True)
             return False
     return True
 
@@ -1971,7 +1972,7 @@ def _provider_config(config):
                                   'per_subscription':{},'per_provider':{}}
 
 
-def container_fixture(release, test, case, *, evidence=None):
+def container_fixture(release, test, case, *, evidence=None, tamper=False):
     """m5.sh entry. Disposable ci-test runtime; never starts the release image.
 
     Reuse WP17-15's volume initialization, source pack and fake-freeze generator.
@@ -1982,6 +1983,8 @@ def container_fixture(release, test, case, *, evidence=None):
     helpers = _fixture_module('m5_fault_gate_host', Path(__file__).with_name('m5_fault_gate.py'))
     scenario = ({'F-CZ6':'INJ-04', **{c:'INJ-09' for c in helpers.C7_CASES}} | {('F-' + key): key for key in
                 ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10')})[case]
+    if tamper and scenario != 'INJ-06':
+        raise ValueError('tamper 僅限 INJ-06')
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     if evidence is not None:
         evidence.update(records=[], driver_returncode=None, output='', directory=str(directory))
@@ -2076,6 +2079,8 @@ def container_fixture(release, test, case, *, evidence=None):
             run.boot(test_id)
         run.wait('core-ready')
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)
+        if tamper:
+            run.ctl_env['THALA_M5_INJ11_TAMPER'] = '1'
         if case in ('F-CZ6','F-C7R3','F-C7R7'):
             # Test infrastructure entry, no additional product CLI flag.
             saved = dict(os.environ)
@@ -2114,6 +2119,8 @@ def container_fixture(release, test, case, *, evidence=None):
                 evidence['records'] = records
         else:
             records = []
+        if tamper:
+            return 0
         if result.returncode:
             raise _Failure(f'driver 退出碼 {result.returncode}')
         expected_records = 3 if scenario == 'INJ-04' else 1
@@ -2184,6 +2191,85 @@ def _inj11_scenarios(release, test, *, evidence=None):
                     or record.get('operator_audit_clean') is not True:
                 return 1
             claims.add(record['claim'])
+    return 0
+
+
+INJ11_FIXTURE = 'm5_inj11_each_scenario_converges_exit_gate_witness_ops'
+
+
+def inj11_fixture(release, test, case, *, evidence=None):
+    if case != 'F-INJ-11':
+        print(f'FAIL {case} inj11_fixture 僅支援 F-INJ-11', flush=True)
+        return 1
+    aggregate = evidence if evidence is not None else {}
+    aggregate.setdefault('scenarios', [])
+    aggregate.setdefault('records', [])
+
+    # 1. 跑十個正例情境
+    pos_evidence = {}
+    rc = _inj11_scenarios(release, test, evidence=pos_evidence)
+    aggregate['positive'] = pos_evidence
+    if isinstance(pos_evidence.get('scenarios'), list):
+        aggregate['scenarios'].extend(pos_evidence['scenarios'])
+    if isinstance(pos_evidence.get('records'), list):
+        aggregate['records'].extend(pos_evidence['records'])
+    if rc != 0:
+        print(f'FAIL {case} 正例情境收斂未通過', flush=True)
+        return 1
+
+    # 2. 執行獨立反例（刻意直連 sqlite 改一列）
+    tamper_scene = {}
+    tamper_result = container_fixture(release, test, 'F-INJ-06', evidence=tamper_scene, tamper=True)
+    aggregate['counterexample'] = tamper_scene
+    aggregate['scenarios'].append({'case': 'F-INJ-11-counterexample', **tamper_scene})
+    if tamper_result != 0:
+        print(f'FAIL {case} 反例容器啟動或執行失敗；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    # 3. 驗收反例證據
+    driver_rc = tamper_scene.get('driver_returncode')
+    output = tamper_scene.get('output', '')
+    records = tamper_scene.get('records')
+
+    if driver_rc != 4:
+        print(f'FAIL {case} 反例 driver 退出碼為 {driver_rc}（預期 4）；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    if '收斂檢查未通過' not in output:
+        print(f'FAIL {case} 反例缺少收斂失敗訊息；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    if 'OK state_witness 改列完成' not in output:
+        print(f'FAIL {case} 反例缺少成功改列標記；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    if 'state_witness_mismatch' not in output:
+        print(f'FAIL {case} 反例缺少實際 state_witness_mismatch 證據；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    if not isinstance(records, list) or len(records) != 1:
+        print(f'FAIL {case} 反例 JSONL 紀錄不存在或筆數不符；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    record = records[0]
+    if not isinstance(record, dict) \
+            or record.get('scenario') != CASES['INJ-06'].kind \
+            or not isinstance(record.get('claim'), str) or not record['claim'] \
+            or not isinstance(record.get('lane_id'), str) or not record['lane_id'] \
+            or type(record.get('precondition_met')) is not bool \
+            or record['precondition_met'] is not True \
+            or type(record.get('exit_gate')) is not str \
+            or record['exit_gate'] != 'pass' \
+            or type(record.get('lost_jobs')) is not int \
+            or record['lost_jobs'] != 0 \
+            or type(record.get('witness_consistent')) is not bool \
+            or record['witness_consistent'] is not False \
+            or type(record.get('operator_audit_clean')) is not bool \
+            or record['operator_audit_clean'] is not True:
+        print(f'FAIL {case} 反例 JSONL 欄位內容不符；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    print(f'PASS {case} {INJ11_FIXTURE}', flush=True)
     return 0
 
 

@@ -4188,17 +4188,14 @@ class InjectionContainerDispatchTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, self.driver_rc, 'driver ran\n', '')
         return self.real_run(argv, **kwargs)
 
-    def run_case(self, case, evidence=None):
+    def run_case(self, case, evidence=None, tamper=False):
         self.docker.write_spec()
         stdout = io.StringIO()
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(stdout), \
                 contextlib.redirect_stderr(stdout), \
                 patch.object(self.module, '_fixture_module', return_value=self.helpers), \
                 patch.object(subprocess, 'run', side_effect=self.run_command):
-            if evidence is None:
-                rc = self.module.container_fixture('release:tag', 'test:tag', case)
-            else:
-                rc = self.module.container_fixture('release:tag', 'test:tag', case, evidence=evidence)
+            rc = self.module.container_fixture('release:tag', 'test:tag', case, evidence=evidence, tamper=tamper)
         return rc, stdout.getvalue()
 
     def test_only_ci_test_boots_and_actual_driver_result_controls_fixture_pass(self):
@@ -4236,6 +4233,18 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(len(evidence['records']), 3)
         self.assertTrue(Path(evidence['directory']).exists())
         self.assertTrue(self.docker.live())
+
+    def test_container_fixture_tamper_passes_env_and_preserves_scene(self):
+        evidence = {}
+        self.driver_rc = 4
+        rc, output = self.run_case('F-INJ-06', evidence=evidence, tamper=True)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(evidence['driver_returncode'], 4)
+        self.assertTrue(Path(evidence['directory']).exists())
+        self.assertTrue(self.docker.live())
+        self.assertEqual(len(self.driver_calls), 1)
+        argv, options = self.driver_calls[0]
+        self.assertEqual(options['env'].get('THALA_M5_INJ11_TAMPER'), '1')
 
     def test_recovery_cases_dispatch_fake_driver_with_owned_restart_volumes(self):
         for case in ('F-INJ-01','F-INJ-02','F-INJ-03'):
@@ -5405,5 +5414,202 @@ class Inj11ScenarioSequenceTests(unittest.TestCase):
         self.assertEqual(len(evidence['scenarios']), 3)
         self.assertEqual(evidence['scenarios'][-1]['driver_returncode'], 1)
         self.assertEqual(evidence['scenarios'][-1]['directory'], '/tmp/F-INJ-03')
+
+    def test_inj11_sqlite_update_changes_exactly_one_row(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            db_path = temp_path / "state.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE state_witness (table_name TEXT PRIMARY KEY, expected_rows INTEGER)")
+            conn.execute("INSERT INTO state_witness VALUES ('specs', 10)")
+            conn.execute("INSERT INTO state_witness VALUES ('other', 5)")
+            conn.commit()
+            conn.close()
+
+            bin_dir = temp_path / "bin"
+            bin_dir.mkdir()
+            fake_docker = bin_dir / "docker"
+            fake_docker.write_text(f"""#!{sys.executable}
+import os, sys, subprocess
+argv = sys.argv[1:]
+if argv[:2] == ['exec', '-i']:
+    cmd_idx = argv.index('-c')
+    script = argv[cmd_idx + 1]
+    db_file = os.environ.get('THALA_STATE_DB')
+    if db_file:
+        script = script.replace('/state/state.db', db_file)
+    res = subprocess.run([sys.executable, '-I', '-c', script], env=os.environ)
+    sys.exit(res.returncode)
+sys.exit(0)
+""")
+            fake_docker.chmod(0o755)
+
+            test_env = {
+                "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+                "THALA_M5_INJ11_TAMPER": "1",
+                "THALA_CONTAINER": "ci-injection",
+                "THALA_STATE_DB": str(db_path),
+            }
+            stdout = io.StringIO()
+            with patch.dict(os.environ, test_env, clear=True), contextlib.redirect_stdout(stdout):
+                self.module._tamper_witness_once()
+
+            # Verify the output marker
+            output = stdout.getvalue()
+            self.assertIn("OK state_witness 改列完成", output)
+
+            # Verify exactly one row changed in sqlite
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.execute("SELECT expected_rows FROM state_witness WHERE table_name = 'specs'")
+            self.assertEqual(cur.fetchone()[0], 11)
+            cur.execute("SELECT expected_rows FROM state_witness WHERE table_name = 'other'")
+            self.assertEqual(cur.fetchone()[0], 5)
+            conn.close()
+
+    def test_inj11_counterexample_requires_successful_tamper_and_real_mismatch(self):
+        valid_tamper_output = (
+            "OK state_witness 改列完成\n"
+            "doctor witness mismatch: {\"kind\": \"state_witness_mismatch\", \"detail\": \"error: state witness 不符：specs\"}\n"
+            "收斂檢查未通過\n"
+        )
+        valid_records = [dict(
+            scenario='selection_mismatch',
+            claim='inject-inj-06-fixture',
+            lane_id='lane-INJ-06',
+            precondition_met=True,
+            converged_unix=123,
+            exit_gate='pass',
+            lost_jobs=0,
+            witness_consistent=False,
+            operator_audit_clean=True,
+        )]
+
+        def make_fixture(tamper_rc=0, driver_rc=4, output=valid_tamper_output, records=valid_records):
+            def mock_fixture(release, test, case, *, evidence, tamper=False):
+                if tamper:
+                    evidence.update(
+                        driver_returncode=driver_rc,
+                        output=output,
+                        records=list(records) if records is not None else [],
+                        directory='/tmp/tamper-scene',
+                    )
+                    return tamper_rc
+                evidence.update(
+                    records=self.records_for(case[2:]),
+                    driver_returncode=0,
+                    output=f'output {case}',
+                    directory=f'/tmp/{case}',
+                )
+                return 0
+            return mock_fixture
+
+        # 1. Baseline passes
+        self.module.container_fixture = make_fixture()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+        self.assertEqual(rc, 0, stdout.getvalue())
+        self.assertIn("PASS F-INJ-11 m5_inj11_each_scenario_converges_exit_gate_witness_ops", stdout.getvalue())
+
+        # 2. Missing successful tamper marker fails
+        no_tamper_marker = valid_tamper_output.replace("OK state_witness 改列完成\n", "")
+        self.module.container_fixture = make_fixture(output=no_tamper_marker)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL F-INJ-11", stdout.getvalue())
+
+        # 3. Missing real state_witness_mismatch evidence fails
+        no_mismatch_output = (
+            "OK state_witness 改列完成\n"
+            "收斂檢查未通過\n"
+        )
+        self.module.container_fixture = make_fixture(output=no_mismatch_output)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL F-INJ-11", stdout.getvalue())
+
+        # 4. Wrong driver returncode (e.g. 0, 3, or non-4) fails
+        for bad_rc in (0, 1, 3):
+            with self.subTest(bad_rc=bad_rc):
+                self.module.container_fixture = make_fixture(driver_rc=bad_rc)
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+                self.assertEqual(rc, 1)
+                self.assertIn("FAIL F-INJ-11", stdout.getvalue())
+
+        # 5. Missing convergence failure message fails
+        no_conv_msg = (
+            "OK state_witness 改列完成\n"
+            "doctor witness mismatch: {\"kind\": \"state_witness_mismatch\"}\n"
+            "FAILED INJ-06 exit-gate 未通過，現場已保留\n"
+        )
+        self.module.container_fixture = make_fixture(output=no_conv_msg)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+        self.assertEqual(rc, 1)
+
+        # 6. Invalid record fields (witness_consistent=True, lost_jobs!=0, exit_gate!='pass', etc.) fail
+        for mutator in (
+            lambda r: r.update(witness_consistent=True),
+            lambda r: r.update(exit_gate='fail'),
+            lambda r: r.update(lost_jobs=1),
+            lambda r: r.update(operator_audit_clean=False),
+            lambda r: r.update(scenario='core_kill'),
+        ):
+            bad_rec = dict(valid_records[0])
+            mutator(bad_rec)
+            self.module.container_fixture = make_fixture(records=[bad_rec])
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+            self.assertEqual(rc, 1)
+
+    def test_inj11_counterexample_keeps_scene_and_stops_driver(self):
+        calls = []
+
+        def mock_fixture(release, test, case, *, evidence, tamper=False):
+            calls.append((case, tamper))
+            scene_dir = Path(f"/tmp/test-{case}-{'tamper' if tamper else 'normal'}")
+            evidence.update(
+                directory=str(scene_dir),
+                output=(
+                    "OK state_witness 改列完成\n"
+                    "doctor witness mismatch: {\"kind\": \"state_witness_mismatch\", \"detail\": \"specs\"}\n"
+                    "收斂檢查未通過\n"
+                ) if tamper else f"output {case}",
+                driver_returncode=4 if tamper else 0,
+                records=[dict(
+                    scenario='selection_mismatch',
+                    claim='claim-tamper',
+                    lane_id='lane-tamper',
+                    precondition_met=True,
+                    converged_unix=123,
+                    exit_gate='pass',
+                    lost_jobs=0,
+                    witness_consistent=False,
+                    operator_audit_clean=True,
+                )] if tamper else self.records_for(case[2:]),
+            )
+            return 0
+
+        self.module.container_fixture = mock_fixture
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+        self.assertEqual(rc, 0, stdout.getvalue())
+        self.assertIn("PASS F-INJ-11 m5_inj11_each_scenario_converges_exit_gate_witness_ops", stdout.getvalue())
+
+        # Verify calls: 10 positive cases, then exactly one tamper counterexample case
+        self.assertEqual([c[0] for c in calls[:10]], [f"F-INJ-{i:02d}" for i in range(1, 11)])
+        self.assertFalse(any(c[1] for c in calls[:10]))
+        self.assertEqual(calls[10], ('F-INJ-06', True))
+        self.assertEqual(len(calls), 11)  # Stopped, did not rerun or restart driver
 if __name__ == "__main__":
     unittest.main()

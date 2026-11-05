@@ -81,6 +81,79 @@ fn total_changes(connection: &Connection) -> u64 {
         .unwrap()
 }
 
+#[test]
+fn m5_wp16_doctor_before_first_core_tip_sync_keeps_other_claim_diagnostics() {
+    let connection = parent();
+    let child = spawn(&connection);
+    reject(&connection, &child);
+    let expected = doctor_entries(&connection, 3_001).unwrap();
+    assert_eq!(expected.len(), 1);
+
+    // Production intake persists no target snapshot. The daemon can run doctor before
+    // Core's first tick, including when a new claim is submitted to a running daemon.
+    let fresh = ClaimFactsBuilder::new("fresh").build();
+    let record = thala_domain::projection::SubmitRecord {
+        claim: fresh.claim.id.clone(),
+        issue: None,
+        repo: "fresh-repo".into(),
+        target_branch: "main".into(),
+        spec: fresh.spec,
+        authorization: fresh.authorization,
+        budget: Budget::new(
+            BudgetId::from("fresh-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(fresh.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+        workflow: fresh.workflow.kind,
+    };
+    write::submit_claim(&connection, &record, &fresh.workflow).unwrap();
+    let error = facts::load_claim_facts(&connection, &record.claim).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("缺少目標分支 snapshot：fresh-repo/main"),
+        "{error}"
+    );
+    let changes = total_changes(&connection);
+    assert_eq!(doctor_entries(&connection, 3_001).unwrap(), expected);
+    assert_eq!(total_changes(&connection), changes, "doctor 必須純讀");
+    assert!(facts::load_claim_facts(&connection, &record.claim).is_err());
+}
+
+#[test]
+fn m5_wp16_doctor_retries_child_refusal_after_target_snapshot_arrives() {
+    use thala_domain::snapshot::SnapshotKind;
+
+    let mut target = None;
+    let connection = parent_with(|facts| {
+        target = facts.snapshots.remove(&SnapshotKind::GitTargetTip);
+        facts.budgets.clear();
+    });
+    let claim = ClaimId::from("parent");
+    let error = facts::load_claim_facts(&connection, &claim).unwrap_err();
+    assert!(error.to_string().contains("缺少目標分支 snapshot"));
+    let changes = total_changes(&connection);
+    assert!(doctor_entries(&connection, 3_001).unwrap().is_empty());
+    assert_eq!(total_changes(&connection), changes);
+
+    // Only Core's observation repairs the missing prerequisite; doctor neither creates
+    // a synthetic tip nor caches an empty result that would hide the later refusal.
+    write::insert_snapshot(&connection, &target.unwrap()).unwrap();
+    let changes = total_changes(&connection);
+    assert_eq!(
+        doctor_entries(&connection, 3_002).unwrap(),
+        vec![DoctorEntry {
+            kind: DoctorKind::ChildClaimRefused,
+            claim: Some(claim),
+            job: None,
+            detail: "research: {\"budget_insufficient\":{\"requested\":30,\"remaining\":0}}".into(),
+        }]
+    );
+    assert_eq!(total_changes(&connection), changes);
+}
+
 fn spawn(connection: &Connection) -> ClaimId {
     let parent = facts::load_claim_facts(connection, &ClaimId::from("parent")).unwrap();
     let intent = child_spawn_evaluation(&parent, &ChildName::from("research")).unwrap();

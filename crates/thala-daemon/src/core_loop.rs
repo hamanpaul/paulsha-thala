@@ -10249,7 +10249,19 @@ pub mod m5_child_claims {
         }
         let mut seen = BTreeSet::new();
         for claim in thala_store::facts::load_open_claims(connection)? {
-            let facts = thala_store::facts::load_claim_facts(connection, &claim.id)?;
+            let facts = match thala_store::facts::load_claim_facts(connection, &claim.id) {
+                Ok(facts) => facts,
+                Err(error @ (StoreError::InvalidData(_) | StoreError::Json(_))) => {
+                    // Doctor runs on the daemon loop independently of Core. A newly submitted
+                    // claim may not have its first target-tip snapshot yet. Keep the loader's
+                    // fail-closed contract, but isolate unavailable claim data just as Core does:
+                    // no child evaluation this round, then retry from store on the next round.
+                    eprintln!("子 claim doctor 資料無法載入，claim {}：{error}", claim.id);
+                    continue;
+                }
+                // Storage failures still reach the daemon's storage-fault handling.
+                Err(error) => return Err(error),
+            };
             let Some(plan) = &facts.plan else { continue };
             for producer in plan.acceptance_mapping.values() {
                 let AcceptanceProducer::ChildClaim(name) = producer else {

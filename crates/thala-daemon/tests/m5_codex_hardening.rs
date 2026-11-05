@@ -1,14 +1,19 @@
+#![cfg(feature = "test-support")]
 //! F-CDX2：codex 出貨表 `config_files` 範本對上 SP1 結論。
 //! 少一鍵、多了 `mcp_servers`、`env_pointer` 改名，或 SP1 表缺可繞過欄，本測試轉紅。
 
+mod common;
+
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use std::{collections::BTreeSet, process::Command};
 
-use thala_daemon::agents::load_harness_command_tables;
+use thala_daemon::agents::{load_harness_command_tables, HarnessCommandTable};
 use thala_daemon::config::DeploymentKind;
 use thala_domain::agent::HarnessKind;
+use thala_domain::job::JobRef;
 
 /// WP10-0 定案的 `CODEX_HOME` 縱深範本。強制層是 `/etc/codex/requirements.toml`；
 /// 這裡只關 features，且不含 MCP 段與 projects 信任。
@@ -235,4 +240,346 @@ fn markdown_cells(row: &str) -> Vec<&str> {
         .split('|')
         .map(str::trim)
         .collect()
+}
+
+fn render_codex_argv(table: &HarnessCommandTable) -> (Vec<String>, String) {
+    let runtime = common::TestRuntime::new().unwrap();
+    let launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        table.launch_argv.clone(),
+        BTreeMap::new(),
+        None,
+    );
+    let argv = thala_daemon::agents::adapter_for(HarnessKind::Codex, false, table)
+        .unwrap()
+        .launch_argv(&launch, "unused-prompt.md")
+        .unwrap();
+    (argv, launch.job_home)
+}
+
+fn sandbox_values(argv: &[String]) -> Vec<&str> {
+    argv.windows(2)
+        .filter(|pair| pair[0] == "--sandbox")
+        .map(|pair| pair[1].as_str())
+        .collect()
+}
+
+#[test]
+fn m5_local_deployment_codex_config_unchanged() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    assert_eq!(
+        config.deployment,
+        DeploymentKind::Local,
+        "default daemon config must be Local deployment"
+    );
+
+    let codex_table = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .expect("codex table in daemon config");
+
+    // (1) render argv: --sandbox workspace-write and --add-dir <job_home> remain, no --disable
+    let (argv, home) = render_codex_argv(codex_table);
+    assert_eq!(
+        sandbox_values(&argv),
+        ["workspace-write"],
+        "Local deployment codex sandbox must be workspace-write: {argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--add-dir", home.as_str()]),
+        "Local deployment codex argv must contain --add-dir <job_home>: {argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|arg| arg == "--disable"),
+        "Local deployment codex argv must not contain --disable: {argv:?}"
+    );
+
+    // (2) call write_job_config_files -> Ok(None), config_root_for does not exist
+    let job = JobRef {
+        job: thala_domain::ids::JobId::from("local-codex-job"),
+        attempt: 1,
+    };
+    let job_home =
+        Path::new(&config.paths.job_home_root).join(format!("{}@{}", job.job, job.attempt));
+    let written = thala_daemon::harness_config::write_job_config_files(
+        &config,
+        codex_table,
+        &job,
+        &job_home,
+        None,
+    )
+    .expect("write_job_config_files must succeed");
+    assert_eq!(written, None, "Local deployment must write no config files");
+    let root = thala_daemon::harness_config::config_root_for(&config, &job);
+    assert!(
+        !root.exists(),
+        "config_root_for location must not exist for Local deployment"
+    );
+
+    // (3) Local launch test flow: launch.json env must not contain CODEX_HOME
+    let credential_path = codex_table
+        .credential_files
+        .first()
+        .expect("Codex table pins a credential file")
+        .clone();
+    let credential_source = Path::new(&config.paths.credential_source_home).join(&credential_path);
+    std::fs::create_dir_all(credential_source.parent().unwrap()).unwrap();
+    std::fs::write(&credential_source, b"test-only fake credential").unwrap();
+
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+        }))
+        .unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-local-codex").build();
+    facts.authorization.same_uid_opt_in = true;
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let discovery = thala_domain::agent::DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: thala_domain::agent::LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: thala_domain::agent::SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now.saturating_sub(60),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let launched_job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        discovery.clone(),
+        None,
+    )
+    .unwrap();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    let refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-local-codex",
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert!(refresh.is_empty());
+    assert_eq!(process_tree.spawn_count(), 1);
+    for wrapper in &mut wrappers {
+        let _ = wrapper.wait();
+    }
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        launched_job.r#ref.job, launched_job.r#ref.attempt
+    ));
+    let launch_record: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+    // Local deployment launch.json env must not contain CODEX_HOME
+    assert!(
+        !launch_record.env.contains_key("CODEX_HOME"),
+        "Local deployment launch.json env must not contain CODEX_HOME: {:?}",
+        launch_record.env
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn m5_cdx1_job_config_written_root_owned_readonly_before_launch() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    assert!(
+        thala_daemon::platform::unix::is_root(),
+        "requires root and the CI persona users"
+    );
+
+    let runtime = common::TestRuntime::new_root_mode().expect("root-mode runtime");
+    let mut config = common::daemon_config(&runtime).expect("daemon config");
+    config.deployment = DeploymentKind::Container;
+
+    let tables = thala_daemon::agents::load_harness_command_tables(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/harness"
+    ))
+    .expect("shipped harness tables");
+    let codex_table = tables
+        .iter()
+        .find(|t| t.harness == HarnessKind::Codex)
+        .expect("codex table");
+
+    let job = JobRef {
+        job: thala_domain::ids::JobId::from("cdx1-root-job"),
+        attempt: 1,
+    };
+    let job_home =
+        Path::new(&config.paths.job_home_root).join(format!("{}@{}", job.job, job.attempt));
+    std::fs::create_dir_all(&job_home).expect("create job_home");
+    thala_daemon::platform::unix::set_owner(&job_home, common::TEST_JOB_UID, common::TEST_JOB_GID)
+        .expect("chown job_home to lease uid:gid");
+    std::fs::set_permissions(&job_home, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod job_home");
+
+    let lease = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
+    let written = thala_daemon::harness_config::write_job_config_files(
+        &config,
+        codex_table,
+        &job,
+        &job_home,
+        lease,
+    )
+    .expect("write_job_config_files with lease")
+    .expect("container codex returns env pointer");
+
+    assert_eq!(written.0, "CODEX_HOME");
+    let root = thala_daemon::harness_config::config_root_for(&config, &job);
+    let parent = root.parent().expect("config parent dir").to_path_buf();
+    let config_path = root.join("config.toml");
+
+    // config.toml metadata: uid == 0, gid == 0, mode & 0o7777 == 0o444
+    let config_meta = std::fs::symlink_metadata(&config_path).expect("config.toml metadata");
+    assert_eq!(config_meta.uid(), 0, "config.toml uid must be 0 (root)");
+    assert_eq!(config_meta.gid(), 0, "config.toml gid must be 0 (root)");
+    assert_eq!(
+        config_meta.mode() & 0o7777,
+        0o444,
+        "config.toml mode & 0o7777 must be 0444"
+    );
+
+    // root metadata: uid == 0, has sticky bit
+    let root_meta = std::fs::symlink_metadata(&root).expect("root dir metadata");
+    assert_eq!(root_meta.uid(), 0, "root directory uid must be 0 (root)");
+    assert_ne!(
+        root_meta.mode() & 0o1000,
+        0,
+        "root directory must have sticky bit (mode was {:o})",
+        root_meta.mode() & 0o7777
+    );
+
+    // Run as lease UID/GID to verify that config cannot be modified or replaced
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+        move || {
+            // (a) 以寫入模式開 config.toml
+            match std::fs::OpenOptions::new().write(true).open(&config_path) {
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "(a) opening config.toml for write succeeded unexpectedly",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "(a) opening config.toml for write returned {e:?}, expected PermissionDenied"
+                    )));
+                }
+            }
+
+            // (b) 刪除 config.toml
+            match std::fs::remove_file(&config_path) {
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "(b) deleting config.toml succeeded unexpectedly",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "(b) deleting config.toml returned {e:?}, expected PermissionDenied"
+                    )));
+                }
+            }
+
+            // (c) 改名 config.toml
+            let renamed_config = root.join("config.toml.bak");
+            match std::fs::rename(&config_path, &renamed_config) {
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "(c) renaming config.toml succeeded unexpectedly",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "(c) renaming config.toml returned {e:?}, expected PermissionDenied"
+                    )));
+                }
+            }
+
+            // (d) 改名根目錄
+            let renamed_root = parent.join("renamed-root");
+            match std::fs::rename(&root, &renamed_root) {
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "(d) renaming root directory succeeded unexpectedly",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "(d) renaming root directory returned {e:?}, expected PermissionDenied"
+                    )));
+                }
+            }
+
+            // (e) 在父目錄建同名根目錄
+            match std::fs::create_dir(&root) {
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "(e) creating same-named root in parent succeeded unexpectedly",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "(e) creating same-named root in parent returned {e:?}, expected PermissionDenied"
+                    )));
+                }
+            }
+
+            // 對照組：同一租約 UID 在根目錄內新建 sessions/ 成功
+            let sessions = root.join("sessions");
+            std::fs::create_dir(&sessions)?;
+
+            // 對照組：改自己 job_home 下的檔成功
+            let own_file = job_home.join("own_canary.txt");
+            std::fs::write(&own_file, b"initial")?;
+            std::fs::write(&own_file, b"modified")?;
+
+            Ok(())
+        },
+    )
+    .expect("lease UID actions on root config must fail with PermissionDenied and control actions must succeed");
 }

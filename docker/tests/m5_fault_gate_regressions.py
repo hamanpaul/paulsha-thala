@@ -2374,6 +2374,19 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertNotIn("not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
 
+    def test_m5_sh_inj11_and_aud6_fail_closed_on_the_wrong_image(self):
+        # Fake docker answers every image as ci-release. A wired case pins ci-test,
+        # prints FAIL, and never PASS or not_implemented. Unwired cases stay exit 4.
+        for case in ("F-INJ-11", "F-AUD6"):
+            with self.subTest(case=case):
+                result = self.run_m5("--case", case)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("FAIL " + case, result.stdout)
+                self.assertNotIn("PASS", result.stdout)
+                self.assertNotIn("not_implemented", result.stdout)
+                self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+                self.assertEqual(self.docker.live(), {})
+
 
 class InjectionDriverTests(unittest.TestCase):
     setUp = TrialDriverTests.setUp
@@ -2536,6 +2549,54 @@ sys.exit(value.get('rc', 0))
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
         self.assertNotEqual(self.records()[0]['exit_gate'], 'pass')
+
+    def test_inj06_stops_when_witness_is_not_consistent_and_keeps_the_record(self):
+        # A direct sqlite mutation surfaces as state_witness_mismatch. The driver
+        # must record that and stop; a pass here is the F-INJ-11 counterexample.
+        self.prepare('INJ-06')
+        self.answers['exec doctor --json'] = ok_json({
+            'entries': [{'kind': 'state_witness_mismatch', 'claim': None, 'job': None,
+                         'detail': 'error: state witness 不符：specs'}]})
+        self.answers['exec intervene unclassified'] = ok_text('未分類的營運動作：無')
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertIn('收斂檢查未通過', output)
+        self.assertNotIn('半邊', output)
+        self.assertNotIn('OK INJ-06', output)
+        record, = self.records()
+        self.assertEqual(record['exit_gate'], 'pass')
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertFalse(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertIn(['exec', 'doctor', '--json'], self.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified'], self.calls())
+
+    def test_inj06_stops_when_operator_audit_is_not_clean(self):
+        self.prepare('INJ-06')
+        self.answers['exec doctor --json'] = ok_json({'entries': []})
+        self.answers['exec intervene unclassified'] = ok_text(
+            '未分類的營運動作 1 筆（以 --classify OP 歸類）：\nop-1\tcommand=exec submit\tflags=\tcandidates=manual_retry')
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertIn('收斂檢查未通過', output)
+        record, = self.records()
+        self.assertTrue(record['witness_consistent'])
+        self.assertFalse(record['operator_audit_clean'])
+        self.assertEqual(record['lost_jobs'], 0)
+
+    def test_inj06_records_consistent_witness_and_clean_ops(self):
+        self.prepare('INJ-06')
+        self.answers['exec doctor --json'] = ok_json({'entries': [
+            {'kind': 'disk_warn', 'claim': None, 'job': None, 'detail': 'warn'}]})
+        self.answers['exec intervene unclassified'] = ok_text('未分類的營運動作：無')
+        rc, output = self.execute('INJ-06')
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn('半邊', output)
+        record, = self.records()
+        self.assertTrue(record['witness_consistent'])
+        self.assertTrue(record['operator_audit_clean'])
+        self.assertEqual(record['lost_jobs'], 0)
+        self.assertEqual(record['exit_gate'], 'pass')
 
     def test_other_active_claim_refuses_before_shim_install(self):
         self.prepare('INJ-06')
@@ -3787,15 +3848,15 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.real_run = subprocess.run
         self.driver_rc = 0
         self.driver_calls = []
+        self.jsonl_row = dict(precondition_met=True, converged_unix=123, exit_gate='pass',
+                              lost_jobs=0, witness_consistent=False, operator_audit_clean=False)
 
     def run_command(self, argv, **kwargs):
         if argv[:3] == [sys.executable, '-I', str(DRIVER)]:
             self.driver_calls.append((argv, kwargs))
             out = Path(argv[argv.index('--out') + 1]) / 'faults'
             out.mkdir(parents=True)
-            (out / 'fixture.jsonl').write_text(json.dumps(dict(
-                precondition_met=True, converged_unix=123, exit_gate='pass',
-                witness_consistent=False, operator_audit_clean=False)) + '\n')
+            (out / 'fixture.jsonl').write_text(json.dumps(self.jsonl_row) + '\n')
             return subprocess.CompletedProcess(argv, self.driver_rc, 'driver ran\n', '')
         return self.real_run(argv, **kwargs)
 
@@ -3871,6 +3932,23 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertNotIn('PASS', output)
         self.assertTrue(self.docker.live())
         self.assertTrue(self.docker.volumes())
+
+    def test_jsonl_that_failed_witness_or_ops_never_passes_and_keeps_the_scene(self):
+        # The driver stub exits 0 and the JSONL still says witness and ops failed.
+        # Counting that as PASS is the F-INJ-11 red condition.
+        self.assertFalse(self.jsonl_row['witness_consistent'])
+        self.assertFalse(self.jsonl_row['operator_audit_clean'])
+        rc, output = self.run_case('F-INJ-07')
+        self.assertEqual(rc, 1, output)
+        self.assertIn('FAIL F-INJ-07', output)
+        self.assertNotIn('PASS', output)
+        self.assertTrue(self.docker.live())
+        self.setUp()
+        self.jsonl_row.update(witness_consistent=True, operator_audit_clean=True, lost_jobs=1)
+        rc, output = self.run_case('F-INJ-07')
+        self.assertEqual(rc, 1, output)
+        self.assertNotIn('PASS', output)
+        self.assertTrue(self.docker.live())
 
 
     def test_provider_case_uses_disposable_ci_test_and_propagates_driver_failure(self):
@@ -4742,6 +4820,33 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         self.assertTrue(data["passed"])
         self.assertEqual(len(data["results"]), 2)
         self.assertTrue(all(row["result"] == "PASS" and row["build"] == self.NEW for row in data["results"]))
+
+
+class Aud6DecisionTests(unittest.TestCase):
+    """F-AUD6: gc-readback is NotCounted; a whitelist miss is REFUSED and recorded."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_aud6", FAULT_GATE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def test_gc_readback_not_counted_and_foreign_exec_root_refused(self):
+        gc = {"op_id": "op-gc", "command": "exec-root m5 gc-readback",
+              "declared_purpose": "gc_readback", "mutating": True}
+        listed = "未分類的營運動作：無"
+        classify = "op-gc 已分類、不是變更動作，或依映射自動不計入\n此動作不需人工歸類（REFUSED）"
+        self.assertTrue(self.module.aud6_gc_not_counted(gc, listed, 3, classify))
+        counted = dict(gc, declared_purpose=None)
+        self.assertFalse(self.module.aud6_gc_not_counted(
+            counted, "op-gc\tcommand=exec-root m5 gc-readback", 0, "OK classified"))
+        before = [gc]
+        nope = {"op_id": "op-nope", "command": "exec-root admin", "declared_purpose": None,
+                "mutating": True}
+        refused = "REFUSED 不在 exec-root 白名單\n"
+        self.assertTrue(self.module.aud6_foreign_refused(before, before + [nope], 3, refused))
+        self.assertFalse(self.module.aud6_foreign_refused(
+            before, before + [nope], 0, "OK thala 命令完成\nadmin nope\n"))
+        self.assertFalse(self.module.aud6_foreign_refused(before, before, 3, refused))
 
 
 if __name__ == "__main__":

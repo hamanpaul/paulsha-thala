@@ -3,7 +3,9 @@
 
 產品命令經 thala-ctl 操作；INJ-01／02／03／04／05／06／07／08／09／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交專用 claim（INJ-04 三張，INJ-05 另加 Claude 對照 claim，其餘一張；issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
-以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，並把 FaultInjectionRecord 寫成 JSONL。
+以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，再讀
+`doctor --json` 的 witness 與 `intervene unclassified` 的 ops 稽核，並把 FaultInjectionRecord 寫成 JSONL。
+exit-gate 為 pass、丟 job 為 0、witness 為 Consistent、ops 為 Clean 四項都成立才算收斂；任一不符就寫 JSONL 後停止並保留現場。
 INJ-02／03／04 影響全容器（m5-owner-49）：先讀 status，只要有 cohort（無 lane、未結案）claim 就排隊——
 印 QUEUED、寫 precondition_met=false、退出 3，不開 lane、不提交、不注入。
 
@@ -128,6 +130,87 @@ def _verdict(ctl: str):
     if verdict == "refused_active_jobs" or (rc == 3 and parsed is None):
         return "refused_active_jobs"
     return {"fail": {"reasons": ["exit-gate 輸出無法判讀"]}}
+
+
+# doctor 會略過 Consistent。這些 kind 代表 witness 不是 Consistent（含 doctor 另補的 ops 簽收不符）。
+WITNESS_BLOCKING = frozenset({
+    "state_witness_mismatch",
+    "mutation_unattested",
+    "trigger_set_drift",
+    "ops_receipt_mismatch",
+    "worktree_changed_before_harvest",
+})
+_UNCLASSIFIED_NONE = "未分類的營運動作：無"
+_UNCLASSIFIED_SOME = re.compile(r"未分類的營運動作 \d+ 筆")
+
+
+def _tamper_witness_once() -> None:
+    """F-INJ-11 反例：只在 fixture 設定時，於 witness 讀回前直連 sqlite 改一列。不是 CLI 旗標。"""
+    if os.environ.get("THALA_M5_INJ11_TAMPER") != "1" or getattr(_tamper_witness_once, "done", False):
+        return
+    _tamper_witness_once.done = True
+    container = os.environ.get("THALA_CONTAINER", "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", container):
+        raise _Failure("witness 直連改列缺少容器")
+    script = (
+        "import sqlite3\n"
+        "db = sqlite3.connect('/state/state.db')\n"
+        "cur = db.execute(\"UPDATE state_witness SET expected_rows = expected_rows + 1 "
+        "WHERE table_name = 'specs'\")\n"
+        "if cur.rowcount != 1:\n"
+        "    raise SystemExit(2)\n"
+        "db.commit()\n"
+    )
+    try:
+        result = subprocess.run(
+            ["docker", "exec", "-i", "--user", "0", container, "python3", "-I", "-c", script],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        raise _Failure("witness 直連改列失敗") from None
+    if result.returncode:
+        raise _Failure("witness 直連改列失敗")
+
+
+def _witness_consistent(ctl: str) -> bool:
+    """`thala doctor --json` 沒有 witness 不符項目才是 Consistent。讀不了就不是。"""
+    try:
+        _tamper_witness_once()
+    except _Failure:
+        return False
+    rc, heading, body = _ctl(ctl, "exec", "doctor", "--json")
+    parsed = _json_body(body) if rc == 0 and heading == OK_HEADING else None
+    entries = parsed.get("entries") if isinstance(parsed, dict) else None
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("kind") in WITNESS_BLOCKING:
+            return False
+    return True
+
+
+def _operator_audit_clean(ctl: str) -> bool:
+    """`intervene unclassified` 印出沒有未分類動作才是 Clean。拒絕、缺檔或有筆數都不是。"""
+    rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
+    if rc != 0 or heading != OK_HEADING:
+        return False
+    lines = _lines(body)
+    if _UNCLASSIFIED_NONE not in lines:
+        return False
+    return not any(_UNCLASSIFIED_SOME.search(line) for line in lines)
+
+
+def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool) -> tuple[dict, str | None]:
+    """情境自己的檢查與 exit-gate 都已通過才讀 witness／ops。否則沿用未查核的紀錄。"""
+    if not ready:
+        return dict(NO_FACTS, lost_jobs=lost_jobs), None
+    facts = {
+        "lost_jobs": lost_jobs,
+        "witness_consistent": _witness_consistent(ctl),
+        "operator_audit_clean": _operator_audit_clean(ctl),
+    }
+    if facts["lost_jobs"] == 0 and facts["witness_consistent"] and facts["operator_audit_clean"]:
+        return facts, None
+    return facts, "收斂檢查未通過"
 
 
 def _claim_view(status: dict, claim: str):
@@ -680,12 +763,15 @@ def _run_provider_corruption(args, ctl):
     if rc or heading!=OK_HEADING:
         failure=failure or 'drain 未完成'
     gate=_verdict(ctl)
+    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate == 'pass')
+    if audit_failure:
+        failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-05'],lane,claim,
-                                       injected,met,converged,gate,NO_FACTS))
+                                       injected,met,converged,gate,facts))
     if failure or gate!='pass':
         print('FAILED INJ-05 '+(failure or 'exit-gate 未通過')+'，現場已保留',file=sys.stderr)
         return 3 if not met and failure=='precondition 未滿足，未注入' else 4
-    print('OK INJ-05 provider 隔離與 Claude job 收斂（半邊：待 WP17-24 witness／ops）')
+    print('OK INJ-05 provider 隔離與 Claude job 收斂')
     return 0
 
 
@@ -807,7 +893,7 @@ def _run_fake_injection(args, ctl):
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure = str(error)
     # Implemented scenarios always run exit-gate and write evidence, including failures.
-    # A partial fixture success is distinct from WP17-24's full audit convergence.
+    # Witness and ops are read only after that exit-gate is already pass.
     if converged is not None and not failure and not cancelled:
         rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
         if rc or heading != OK_HEADING:
@@ -816,12 +902,15 @@ def _run_fake_injection(args, ctl):
     if rc or heading != OK_HEADING:
         failure = failure or 'drain 未完成'
     gate = _verdict(ctl)
+    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate == 'pass')
+    if audit_failure:
+        failure = failure or audit_failure
     _append(args.out, args.run_id, _record(args.run_id, CASES[args.scenario], lane, claim,
-                                          injected, met, converged, gate, NO_FACTS))
+                                          injected, met, converged, gate, facts))
     if failure or gate != 'pass':
-        print(f"FAILED {args.scenario} {failure or 'exit-gate 未通過'}", file=sys.stderr)
+        print(f"FAILED {args.scenario} {failure or 'exit-gate 未通過'}，現場已保留", file=sys.stderr)
         return 4 if met or failure != 'precondition 未滿足，未注入' else 3
-    print(f'OK {args.scenario} job 收斂（半邊：待 WP17-24 witness／ops）')
+    print(f'OK {args.scenario} job 收斂')
     return 0
 
 
@@ -1057,11 +1146,14 @@ def _run_recovery(args, ctl):
     if code or heading != OK_HEADING:
         failure, rc = failure or 'drain 未完成', 4
     gate = _verdict(ctl)
-    _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,NO_FACTS))
+    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate == 'pass')
+    if audit_failure:
+        failure = failure or audit_failure
+    _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,facts))
     if failure or gate != 'pass':
         print(f'FAILED {args.scenario} {failure or "exit-gate 未通過"}，現場已保留',file=sys.stderr)
         return rc or 4
-    print(f'OK {args.scenario} job 收斂（半邊：待 WP17-24 witness／ops）')
+    print(f'OK {args.scenario} job 收斂')
     return 0
 
 
@@ -1243,18 +1335,21 @@ def _run_core_kill(args, ctl):
         converged, rc = int(time.time()), 0
     except (_Failure,OSError,ValueError,KeyError,TypeError,AssertionError,subprocess.SubprocessError) as error:
         failure = str(error)
-    facts = dict(NO_FACTS)
+    lost = 0
     if injected and before is not None and after is not None:
         originals = {(j['job_id'],j['attempt']) for j in before.get('jobs',[])}
         current = {(j['job_id'],j['attempt']) for j in after.get('jobs',[])}
-        facts['lost_jobs'] = len(originals-current)
+        lost = len(originals-current)
     gate = ({'fail': {'reasons': [failure]}} if not injected else _verdict(ctl)) if failure else 'pass'
+    facts, audit_failure = _apply_convergence(ctl, lost, ready=not failure and gate == 'pass')
+    if audit_failure:
+        failure, rc = audit_failure, 4
     _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,facts))
     if failure:
         label = 'NOT_COUNTED' if rc == 3 else 'FAILED'
         print(f'{label} {args.scenario} {failure}，現場已保留',file=sys.stderr)
         return rc
-    print(f'OK {args.scenario} job／budget 收斂（半邊：待 WP17-24 witness／ops）')
+    print(f'OK {args.scenario} job／budget 收斂')
     return 0
 
 
@@ -1488,18 +1583,25 @@ def _run_hot_upgrade(args, ctl):
     except (_Failure,OSError,ValueError,KeyError,TypeError,AssertionError,subprocess.SubprocessError) as error:
         failure = str(error)
     gate = {'fail': {'reasons':[failure]}} if failure else 'pass'
+    shared = None
+    if gate == 'pass':
+        shared, audit_failure = _apply_convergence(ctl, 0, ready=True)
+        if audit_failure:
+            failure, rc = audit_failure, 4
     for claim in claims:
         current = next((m for m in (after or {}).get('members',[]) if m.get('claim') == claim), {})
         missing = sum(j['claim_id']==claim and not any(
             (r.get('job_id'),r.get('attempt')) == (j['job_id'],j['attempt'])
             for r in current.get('jobs',[])) for j in (jobs or [])) if after else 0
-        facts = dict(NO_FACTS, lost_jobs=missing)
+        facts = dict(shared, lost_jobs=missing) if shared is not None else dict(NO_FACTS, lost_jobs=missing)
+        if shared is not None and missing and not failure:
+            failure, rc = '收斂檢查未通過', 4
         _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-04'],lane,claim,
                                             injected,met,converged,gate,facts))
     if failure:
         print(('NOT_COUNTED' if rc == 3 else 'FAILED')+' INJ-04 '+failure+'，現場已保留',file=sys.stderr)
     else:
-        print('OK INJ-04 三個 claim 的 job／generation 收斂（半邊：待 WP17-24 witness／ops）')
+        print('OK INJ-04 三個 claim 的 job／generation 收斂')
     return rc
 
 
@@ -1670,11 +1772,14 @@ def _run_target_movement(args,ctl):
         if rc or heading!=OK_HEADING:
             failure='drain 未完成'
     gate=_verdict(ctl)
-    _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-09'],lane,claim,injected,met,converged,gate,NO_FACTS))
+    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate=='pass')
+    if audit_failure:
+        failure = failure or audit_failure
+    _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-09'],lane,claim,injected,met,converged,gate,facts))
     if failure or gate!='pass':
         print(f'FAILED INJ-09 {failure or "exit-gate 未通過"}，現場已保留',file=sys.stderr)
         return 3 if not met and failure=='precondition 未滿足，未注入' else 4
-    print('OK INJ-09 CAS／resync／verify／rebind 收斂（半邊：待 WP17-24 witness／ops）')
+    print('OK INJ-09 CAS／resync／verify／rebind 收斂')
     return 0
 
 

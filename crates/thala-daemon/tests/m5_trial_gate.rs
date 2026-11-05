@@ -8364,13 +8364,29 @@ fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
     install_freeze_direct(&site, &freeze);
     let conn = site_connection(&site);
 
+    // 先寫一次設定，再讓兩個 CLI 共讀；common::cli::run 會重寫同一路徑，
+    // 並行使用會讓其中一個 CLI 讀到截斷中的 JSON，在進入 suspend 前就失敗。
+    let config_path = common::cli::write_config(&site.runtime, &site.config).unwrap();
+    let barrier = std::sync::Barrier::new(2);
     let outputs = std::thread::scope(|scope| {
         let handles: Vec<_> = ["並行甲", "並行乙"]
             .into_iter()
             .map(|reason| {
-                let site = &site;
-                scope
-                    .spawn(move || run_envelope(site, &["envelope", "suspend", "--reason", reason]))
+                let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+                command
+                    .arg("--config")
+                    .arg(&config_path)
+                    .args(["trial", "envelope", "suspend", "--reason", reason])
+                    .env_clear()
+                    .envs(&site.config.inherited_env)
+                    .env("HOME", &site.config.paths.credential_source_home)
+                    .env("USERPROFILE", &site.config.paths.credential_source_home)
+                    .current_dir(site.runtime.root.path());
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    command.output().expect("run concurrent suspend")
+                })
             })
             .collect();
         handles
@@ -8390,19 +8406,25 @@ fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
             envelope_stderr(output)
         );
     }
-    let open = suspension_rows(&conn)
+    let spans_before_resume =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+    let open = spans_before_resume
         .iter()
         .filter(|row| row.3.is_none())
         .count();
     assert_eq!(open, 1);
     assert!(intake_closed(&conn));
 
+    let before_resume_unix = unix_now();
     let resumed = run_envelope_report(&site, &["envelope", "resume", "--note", "並行後恢復"], &[]);
+    let after_resume_unix = unix_now();
     assert_eq!(
         resumed.status.code(),
         Some(0),
-        "resume: {}",
-        envelope_stderr(&resumed)
+        "resume: {}; spans_before={spans_before_resume:?}; spans_after={:?}; \
+         before_resume_unix={before_resume_unix}; after_resume_unix={after_resume_unix}",
+        envelope_stderr(&resumed),
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
     );
     assert!(suspension_rows(&conn).iter().all(|row| row.3.is_some()));
 }

@@ -11,7 +11,7 @@
 //! root 場次使用真 Docker 子程序、真 UID、真 /proc/net 與正式 host capture，不手寫 host 事件。
 //! F-EGR10 root 只驗代理 UID 上游歸因（依真 socket 注入代理事件）；它沒有執行
 //! WP14 shadow worker／CONNECT 代理，呼叫鏈的普通 store 測試亦不作 runtime 證據。
-//! WP14 合併後須以其 JevProvider::for_test + fake TLS endpoint 補驗呼叫→代理→host 完整鏈，
+//! WP14 合併後須以其 JevJudgmentPort::for_test + fake TLS endpoint 補驗呼叫→代理→host 完整鏈，
 //! F-EGR12 的 302→transport_error 與 host_not_allowed→零上游封包亦屬 WP14 半邊。
 
 use super::{egr_job, egr_job_two, egr_two_job_store, hex_v4, proc_row, proc_text};

@@ -35,7 +35,7 @@ const DEFAULT_JUDGMENT_PROXY_PORT: u16 = 39_443;
 
 /// JEV transport. Production paths and credentials are fixed by `new`; tests
 /// may inject only a fake executable, private temporary paths, and TLS flags.
-pub struct JevProvider {
+pub struct JevJudgmentPort {
     record: JudgmentProviderRecord,
     proxy_port: u16,
     uid: Option<(u32, u32)>,
@@ -45,7 +45,7 @@ pub struct JevProvider {
     extra_args: Vec<String>,
 }
 
-impl JevProvider {
+impl JevJudgmentPort {
     pub(crate) fn new(record: JudgmentProviderRecord, config: &DaemonConfig) -> Self {
         Self {
             record,
@@ -79,7 +79,7 @@ impl JevProvider {
     }
 }
 
-impl JudgmentProviderPort for JevProvider {
+impl JudgmentProviderPort for JevJudgmentPort {
     fn provider_id(&self) -> &str {
         &self.record.provider_id
     }
@@ -149,7 +149,7 @@ struct CallFields {
     model: Option<String>,
 }
 
-impl JevProvider {
+impl JevJudgmentPort {
     #[cfg(unix)]
     fn ask_unix(
         &self,

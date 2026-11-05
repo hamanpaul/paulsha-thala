@@ -3,7 +3,7 @@
 //! WP14-2：`JudgmentApiKey` 在 `key`。記憶體歸零 helper 在 `hardening`（編排者 WP14-0 裁決 9）。
 //! WP14-3：外送與 shadow export 共用的 `outbound_secret_scan` 在 `scan`（裁決 10：`SecretScanContext`）。
 //! WP14-4：`JudgmentProviderPort` 與 `ProviderTable` 骨架（路由與停用）。
-//! WP14-5：`build_provider_table` 逐列解析。kind→實作的 match 只在該函式；Jev 臂在 WP14-9 改指 `JevProvider::new`。
+//! WP14-5：`build_provider_table` 逐列解析。kind→實作的 match 只在該函式；Jev 臂在 WP14-9 改指 `JevJudgmentPort::new`。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -22,7 +22,7 @@ use crate::config::DaemonConfig;
 mod hardening;
 #[allow(dead_code)]
 mod jev;
-pub use jev::JevProvider;
+pub use jev::JevJudgmentPort;
 mod key;
 mod scan;
 
@@ -139,11 +139,13 @@ pub(crate) fn build_provider_table(config: &DaemonConfig) -> ProviderTable {
                     unregistered.push((record.provider_id, "duplicate_provider_id"));
                     continue;
                 }
-                // WP14-9 只改這條臂，改指 `JevProvider::new`。
+                // WP14-9 只改這條臂，改指 `JevJudgmentPort::new`。
                 #[allow(clippy::single_match)]
                 let port = match record.kind {
-                    JudgmentProviderKind::Jev => Arc::new(JevProvider::new(record.clone(), config))
-                        as Arc<dyn JudgmentProviderPort>,
+                    JudgmentProviderKind::Jev => {
+                        Arc::new(JevJudgmentPort::new(record.clone(), config))
+                            as Arc<dyn JudgmentProviderPort>
+                    }
                 };
                 let id = record.provider_id.clone();
                 ports.insert(id.clone(), port);

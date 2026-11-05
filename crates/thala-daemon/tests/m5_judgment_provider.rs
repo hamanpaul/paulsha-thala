@@ -305,7 +305,7 @@ fn write_fake_curl(directory: &Path, script_body: &str) -> std::path::PathBuf {
 #[cfg(unix)]
 #[test]
 fn m5_wp14_jev_fake_curl_answer_and_cleanup() {
-    use thala_daemon::judgment_provider::JevProvider;
+    use thala_daemon::judgment_provider::JevJudgmentPort;
 
     let root = tempfile::tempdir().expect("tempdir");
     let root = root.path();
@@ -321,7 +321,7 @@ fn m5_wp14_jev_fake_curl_answer_and_cleanup() {
         env_path.display(), stdin_path.display(), captured_body.display()
     );
     let curl_path = write_fake_curl(root, &script);
-    let provider = JevProvider::for_test(
+    let provider = JevJudgmentPort::for_test(
         jev_record(2_000),
         curl_path,
         body_dir.clone(),
@@ -369,7 +369,7 @@ fn m5_wp14_jev_fake_curl_answer_and_cleanup() {
 fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
     use std::time::{Duration, Instant};
 
-    use thala_daemon::judgment_provider::JevProvider;
+    use thala_daemon::judgment_provider::JevJudgmentPort;
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
 
     let root = tempfile::tempdir().expect("tempdir");
@@ -384,7 +384,7 @@ fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
         child_pid_path.display()
     );
     let curl_path = write_fake_curl(root, &script);
-    let provider = JevProvider::for_test(
+    let provider = JevJudgmentPort::for_test(
         jev_record(500),
         curl_path,
         body_dir.clone(),

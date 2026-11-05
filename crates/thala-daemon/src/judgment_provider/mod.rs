@@ -2,7 +2,246 @@
 //!
 //! WP14-2：`JudgmentApiKey` 在 `key`。記憶體歸零 helper 在 `hardening`（編排者 WP14-0 裁決 9）。
 //! WP14-3：外送與 shadow export 共用的 `outbound_secret_scan` 在 `scan`（裁決 10：`SecretScanContext`）。
+//! WP14-4：`JudgmentProviderPort` 與 `ProviderTable` 骨架（路由與停用）。`build_provider_table` 在後續子任務。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use thala_domain::judgment::{JudgmentPoint, JudgmentReply, QualificationKey};
+use thala_domain::judgment_provider::{
+    JudgmentCallDeferralReason, JudgmentOutboundRecord, JudgmentProviderCallRecord,
+    JudgmentProviderKind, JudgmentProviderRecord,
+};
 
 mod hardening;
 mod key;
 mod scan;
+
+/// 同步、阻塞、有界（規格 §4.11a）。只在 shadow worker 的每次呼叫專用執行緒內呼叫。
+/// 實作應在 `deadline_ms`（另加 2 秒終止餘裕）內回傳、不 panic；錯誤記入呼叫紀錄，不寫 DB。
+pub trait JudgmentProviderPort: Send + Sync {
+    fn provider_id(&self) -> &str;
+    fn kind(&self) -> JudgmentProviderKind;
+    fn supports(&self, point: JudgmentPoint) -> bool;
+    fn declared_qualification(&self, point: JudgmentPoint) -> Option<QualificationKey>;
+    /// 回傳正規化後的回覆，以及本次嘗試的呼叫紀錄草稿。
+    /// `recorded_seq` 由 store 填；shadow、provider、attempt、時間與 cost 由 worker 覆核。
+    fn ask(
+        &self,
+        shadow: &str,
+        body: &JudgmentOutboundRecord,
+        attempt: u32,
+        deadline_ms: u32,
+    ) -> (JudgmentReply, JudgmentProviderCallRecord);
+}
+
+/// `provider_id` → 實作與設定列、決策點 → `provider_id`，以及未註冊列 `(provider_id, 原因)`。
+///
+/// 生產註冊點是後續的 `build_provider_table`。此處只提供路由與停用。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct ProviderTable {
+    ports: BTreeMap<String, Arc<dyn JudgmentProviderPort>>,
+    records: BTreeMap<String, JudgmentProviderRecord>,
+    routes: BTreeMap<JudgmentPoint, String>,
+    unregistered: Vec<(String, String)>,
+    /// WP14-11 放棄執行緒門檻達到後停用；與「設定列未註冊」分開記。
+    disabled: BTreeSet<String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ProviderTable {
+    /// 測試直接放入 fake provider。未出現在 `entries` 的路由目標視為未註冊。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(
+        entries: Vec<(Arc<dyn JudgmentProviderPort>, JudgmentProviderRecord)>,
+        routes: BTreeMap<JudgmentPoint, String>,
+    ) -> Self {
+        let mut ports = BTreeMap::new();
+        let mut records = BTreeMap::new();
+        for (port, record) in entries {
+            debug_assert_eq!(port.provider_id(), record.provider_id);
+            let id = record.provider_id.clone();
+            ports.insert(id.clone(), port);
+            records.insert(id, record);
+        }
+        Self {
+            ports,
+            records,
+            routes,
+            unregistered: Vec::new(),
+            disabled: BTreeSet::new(),
+        }
+    }
+
+    /// 無路由 → [`JudgmentCallDeferralReason::Disabled`]。
+    /// 路由指向未註冊列，或 provider 已停用 → [`JudgmentCallDeferralReason::ProviderNotRegistered`]
+    /// （§10.5 第 4 點：放棄執行緒達到門檻後的延後原因，不是 `Disabled`）。
+    pub(crate) fn route(
+        &self,
+        point: JudgmentPoint,
+    ) -> Result<(&dyn JudgmentProviderPort, &JudgmentProviderRecord), JudgmentCallDeferralReason>
+    {
+        let Some(provider_id) = self.routes.get(&point) else {
+            return Err(JudgmentCallDeferralReason::Disabled);
+        };
+        if self.disabled.contains(provider_id)
+            || self.unregistered.iter().any(|(id, _)| id == provider_id)
+        {
+            return Err(JudgmentCallDeferralReason::ProviderNotRegistered);
+        }
+        match (self.ports.get(provider_id), self.records.get(provider_id)) {
+            (Some(port), Some(record)) => Ok((port.as_ref(), record)),
+            _ => Err(JudgmentCallDeferralReason::ProviderNotRegistered),
+        }
+    }
+
+    /// 停用 provider，直到程序重啟。之後 `route` 回 `ProviderNotRegistered`。
+    pub(crate) fn disable(&mut self, provider_id: &str) {
+        self.disabled.insert(provider_id.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use thala_domain::ids::Seq;
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, QualificationKey};
+    use thala_domain::judgment_provider::{
+        JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
+        JudgmentProviderCallRecord, JudgmentProviderKind, JudgmentProviderRecord,
+        JEV_ENDPOINT_HOST,
+    };
+
+    use super::{JudgmentProviderPort, ProviderTable};
+
+    struct FakeProvider {
+        id: &'static str,
+        qualification: QualificationKey,
+    }
+
+    impl JudgmentProviderPort for FakeProvider {
+        fn provider_id(&self) -> &str {
+            self.id
+        }
+
+        fn kind(&self) -> JudgmentProviderKind {
+            JudgmentProviderKind::Jev
+        }
+
+        fn supports(&self, point: JudgmentPoint) -> bool {
+            point == JudgmentPoint::AgentModelSelection
+        }
+
+        fn declared_qualification(&self, point: JudgmentPoint) -> Option<QualificationKey> {
+            self.supports(point).then(|| self.qualification.clone())
+        }
+
+        fn ask(
+            &self,
+            shadow: &str,
+            _body: &JudgmentOutboundRecord,
+            attempt: u32,
+            _deadline_ms: u32,
+        ) -> (JudgmentReply, JudgmentProviderCallRecord) {
+            (
+                JudgmentReply::Unavailable,
+                JudgmentProviderCallRecord {
+                    call_id: format!("jpc-{attempt}"),
+                    provider_id: self.id.to_owned(),
+                    kind: self.kind(),
+                    shadow: shadow.to_owned(),
+                    attempt,
+                    outcome: JudgmentCallOutcomeKind::Unavailable,
+                    http_status: None,
+                    started_unix_ms: 0,
+                    finished_unix_ms: 0,
+                    local_addr: None,
+                    proxy_event: None,
+                    endpoint_host: JEV_ENDPOINT_HOST.to_owned(),
+                    model: "jev-latest".to_owned(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_micros: 0,
+                    cost_estimated: false,
+                    deferral: None,
+                    recorded_seq: Seq(0),
+                },
+            )
+        }
+    }
+
+    fn qualification() -> QualificationKey {
+        QualificationKey {
+            model_rev: "jev-latest".into(),
+            criteria_rev: "c1".into(),
+            schema_rev: "s1".into(),
+            domain: "thala".into(),
+            dataset_rev: "d1".into(),
+        }
+    }
+
+    fn record(provider_id: &str) -> JudgmentProviderRecord {
+        let mut points = std::collections::BTreeSet::new();
+        points.insert(JudgmentPoint::AgentModelSelection);
+        JudgmentProviderRecord {
+            provider_id: provider_id.to_owned(),
+            kind: JudgmentProviderKind::Jev,
+            endpoint_url: None,
+            model: "jev-latest".to_owned(),
+            qualification: qualification(),
+            question_revision: "q1".to_owned(),
+            credential_file: "jev/key".to_owned(),
+            points,
+            timeout_ms: 20_000,
+            connect_timeout_ms: 5_000,
+            max_attempts: 2,
+            max_calls_per_hour: 120,
+            monthly_cost_cap_micros: Some(5_000_000),
+            per_call_upper_bound_micros: 20_000,
+        }
+    }
+
+    #[test]
+    fn m5_wp14_table_route_deferral_reasons() {
+        let qualification = qualification();
+        let port: Arc<dyn JudgmentProviderPort> = Arc::new(FakeProvider {
+            id: "jev",
+            qualification: qualification.clone(),
+        });
+        let mut routes = BTreeMap::new();
+        routes.insert(JudgmentPoint::AgentModelSelection, "jev".to_owned());
+        routes.insert(JudgmentPoint::SizingAndUsageForecast, "missing".to_owned());
+        let mut table = ProviderTable::for_test(vec![(port, record("jev"))], routes);
+
+        assert_eq!(
+            table
+                .route(JudgmentPoint::CostControlOptionEvaluation)
+                .err(),
+            Some(JudgmentCallDeferralReason::Disabled)
+        );
+        assert_eq!(
+            table.route(JudgmentPoint::SizingAndUsageForecast).err(),
+            Some(JudgmentCallDeferralReason::ProviderNotRegistered)
+        );
+
+        let (routed, routed_record) = table
+            .route(JudgmentPoint::AgentModelSelection)
+            .expect("registered provider");
+        assert_eq!(routed.provider_id(), "jev");
+        assert_eq!(routed.kind(), JudgmentProviderKind::Jev);
+        assert!(routed.supports(JudgmentPoint::AgentModelSelection));
+        assert_eq!(
+            routed.declared_qualification(JudgmentPoint::AgentModelSelection),
+            Some(qualification)
+        );
+        assert_eq!(routed_record.provider_id, "jev");
+
+        table.disable("jev");
+        assert_eq!(
+            table.route(JudgmentPoint::AgentModelSelection).err(),
+            Some(JudgmentCallDeferralReason::ProviderNotRegistered)
+        );
+    }
+}

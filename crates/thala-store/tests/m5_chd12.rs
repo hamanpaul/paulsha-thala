@@ -2039,6 +2039,13 @@ fn ensure_no_path(
             index,
             "path attribute is only valid on mod",
         ))
+    } else if attrs.iter().any(|attr| attr.test_marker) {
+        Err(parse_at(
+            file,
+            &scope.path,
+            index,
+            "test attribute is only valid on a function",
+        ))
     } else {
         Ok(())
     }
@@ -2049,9 +2056,21 @@ fn take_function(
     scope: &ScanScope,
     units: &mut Vec<TestUnit>,
     attrs: &[ParsedAttr],
+    item_start: usize,
     index: usize,
     end: usize,
 ) -> Result<usize, InventoryError> {
+    if attrs
+        .iter()
+        .any(|attr| matches!(attr.kind, AttrKind::Path(_)))
+    {
+        return Err(parse_at(
+            file,
+            &scope.path,
+            index,
+            "path attribute is only valid on mod",
+        ));
+    }
     let Some(fn_at) = function_fn_index(&file.tokens, index, end) else {
         return Err(parse_at(file, &scope.path, index, "expected a function"));
     };
@@ -2088,7 +2107,7 @@ fn take_function(
             module_path: scope.module_path.clone(),
             name,
             line: line_number(file.text, file.tokens[fn_at].start),
-            tokens: compact(&file.tokens, index..body_end),
+            tokens: compact(&file.tokens, item_start..body_end),
             attributes: attribute_texts(attrs),
             sources: vec![scope.chain.clone()],
         });
@@ -2252,6 +2271,7 @@ impl<'a, 's> Walk<'a, 's> {
                 index += 1;
                 continue;
             }
+            let item_start = index;
             index = strip_visibility(file, &local.path, index, end)?;
             if function_fn_index(&file.tokens, index, end).is_none()
                 && token_at(file, index) == "unsafe"
@@ -2272,7 +2292,7 @@ impl<'a, 's> Walk<'a, 's> {
                     "item ends after its attributes",
                 ));
             }
-            let next = self.dispatch_item(file, &local, &attrs, index, end)?;
+            let next = self.dispatch_item(file, &local, &attrs, item_start, index, end)?;
             if next <= index {
                 return Err(parse_at(
                     file,
@@ -2291,12 +2311,12 @@ impl<'a, 's> Walk<'a, 's> {
         file: &Arc<ParsedFile<'a>>,
         scope: &ScanScope,
         attrs: &[ParsedAttr],
+        item_start: usize,
         index: usize,
         end: usize,
     ) -> Result<usize, InventoryError> {
         if function_fn_index(&file.tokens, index, end).is_some() {
-            ensure_no_path(file, scope, attrs, index)?;
-            return take_function(file, scope, self.units, attrs, index, end);
+            return take_function(file, scope, self.units, attrs, item_start, index, end);
         }
         match token_at(file, index) {
             "use" | "type" | "const" | "static" => {
@@ -2393,7 +2413,15 @@ impl<'a, 's> Walk<'a, 's> {
             return self.take_include(file, scope, attrs, index, open, end);
         }
         let close = close_of(file, &scope.path, open, end)?;
-        if (name == "proptest" || name == "proptest::proptest") && token_at(file, open) == "{" {
+        if name == "proptest" || name.ends_with("::proptest") {
+            if token_at(file, open) != "{" {
+                return Err(parse_at(
+                    file,
+                    &scope.path,
+                    open,
+                    "proptest macro requires a braced body",
+                ));
+            }
             let (conditions, _, _) = partition_attrs(attrs)
                 .map_err(|detail| parse_at(file, &scope.path, index, detail))?;
             let mut inner = scope.clone();
@@ -2406,7 +2434,16 @@ impl<'a, 's> Walk<'a, 's> {
                     conditions,
                 ));
             }
+            let before_units = self.units.len();
             self.scan_module(file, &inner, open + 1, close)?;
+            if self.units.len() == before_units {
+                return Err(parse_at(
+                    file,
+                    &scope.path,
+                    index,
+                    "proptest macro contains no test functions",
+                ));
+            }
         }
         Ok(close + 1)
     }
@@ -2474,8 +2511,16 @@ impl<'a, 's> Walk<'a, 's> {
         index: usize,
         end: usize,
     ) -> Result<usize, InventoryError> {
-        let (conditions, path_attr, _) =
+        let (conditions, path_attr, test_marker) =
             partition_attrs(attrs).map_err(|detail| parse_at(file, &scope.path, index, detail))?;
+        if test_marker {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                "test attribute is only valid on a function",
+            ));
+        }
         let mod_line = line_number(file.text, file.tokens[index].start);
         let (after_name, name) = read_name(file, &scope.path, index + 1, end)?;
         let mut chain = scope.chain.clone();
@@ -2647,7 +2692,43 @@ fn grouped_units(units: &[TestUnit]) -> BTreeMap<(&str, &str, &str), Vec<&TestUn
     groups
 }
 
+type ConditionSignature<'a> = Vec<Vec<(&'a str, &'static str, &'a str, &'a [String])>>;
+
+fn collection_signature<'a>(
+    sources: &'a [Vec<ConditionLink>],
+    baseline_roots: Option<&BTreeSet<&str>>,
+) -> ConditionSignature<'a> {
+    sources
+        .iter()
+        .filter(|chain| {
+            baseline_roots.map_or(true, |roots| {
+                chain
+                    .first()
+                    .is_some_and(|root| roots.contains(root.path.as_str()))
+            })
+        })
+        .map(|chain| {
+            chain
+                .iter()
+                .map(|link| {
+                    (
+                        link.path.as_str(),
+                        link.kind,
+                        link.name.as_str(),
+                        link.conditions.as_slice(),
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn diff_inventories(baseline: &[TestUnit], candidate: &[TestUnit]) -> InventoryDiff {
+    let baseline_roots: BTreeSet<&str> = baseline
+        .iter()
+        .flat_map(|unit| unit.sources.iter())
+        .filter_map(|chain| chain.first().map(|link| link.path.as_str()))
+        .collect();
     let baseline_groups = grouped_units(baseline);
     let candidate_groups = grouped_units(candidate);
     let mut keys = BTreeSet::new();
@@ -2659,26 +2740,137 @@ fn diff_inventories(baseline: &[TestUnit], candidate: &[TestUnit]) -> InventoryD
         attribute_changes: Vec::new(),
         condition_changes: Vec::new(),
     };
+    let mut files_with_missing = BTreeSet::new();
+    let mut unmatched_candidates = Vec::new();
     for key in keys {
         let left = baseline_groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let right = candidate_groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let paired = left.len().min(right.len());
         for index in 0..paired {
-            if left[index].attributes != right[index].attributes
-                || left[index].tokens != right[index].tokens
-            {
+            if left[index].attributes != right[index].attributes {
                 diff.attribute_changes.push(right[index].clone());
             }
-            if left[index].sources != right[index].sources {
+            if collection_signature(&left[index].sources, None)
+                != collection_signature(&right[index].sources, Some(&baseline_roots))
+            {
                 diff.condition_changes.push(right[index].clone());
             }
         }
-        diff.missing
-            .extend(left[paired..].iter().map(|unit| (*unit).clone()));
-        diff.rename_candidates
-            .extend(right[paired..].iter().map(|unit| (*unit).clone()));
+        if paired < left.len() {
+            files_with_missing.insert(key.0);
+            diff.missing
+                .extend(left[paired..].iter().map(|unit| (*unit).clone()));
+        }
+        unmatched_candidates.extend(right[paired..].iter().map(|unit| (*unit).clone()));
     }
+    diff.rename_candidates = unmatched_candidates
+        .into_iter()
+        .filter(|unit| files_with_missing.contains(unit.physical_path.as_str()))
+        .collect();
     diff
+}
+
+fn inventory_baseline_sources(sources: &[CrateSource]) -> Result<Vec<TestUnit>, InventoryError> {
+    let files: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|source| (source.relative_path.as_str(), source.baseline_text.as_str()))
+        .collect();
+    inventory_files(&files)
+}
+
+fn collect_worktree_rust_paths(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<(), InventoryError> {
+    let entries = std::fs::read_dir(dir).map_err(|err| InventoryError::Parse {
+        path: dir.display().to_string(),
+        line: 1,
+        detail: format!("failed to read directory: {err}"),
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| InventoryError::Parse {
+            path: dir.display().to_string(),
+            line: 1,
+            detail: format!("failed to read directory entry: {err}"),
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for path in children {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|err| InventoryError::Parse {
+            path: path.display().to_string(),
+            line: 1,
+            detail: format!("failed to stat path: {err}"),
+        })?;
+        if metadata.is_dir() {
+            collect_worktree_rust_paths(root, &path, out)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|err| InventoryError::Parse {
+                    path: path.display().to_string(),
+                    line: 1,
+                    detail: format!("failed to strip root prefix: {err}"),
+                })?;
+            let normalized = relative
+                .components()
+                .map(|comp| comp.as_os_str().to_str())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| InventoryError::Parse {
+                    path: path.display().to_string(),
+                    line: 1,
+                    detail: "non-utf8 rust path".to_owned(),
+                })?
+                .join("/");
+            out.push(normalized);
+        }
+    }
+    Ok(())
+}
+
+fn inventory_candidate_sources(
+    root: &Path,
+    sources: &[CrateSource],
+) -> Result<Vec<TestUnit>, InventoryError> {
+    let mut known_paths = BTreeSet::new();
+    let mut owned_files: BTreeMap<String, String> = BTreeMap::new();
+    for source in sources {
+        known_paths.insert(source.relative_path.as_str());
+        if let CandidateSource::Text(text) = &source.candidate {
+            owned_files.insert(source.relative_path.clone(), text.clone());
+        }
+    }
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        let mut worktree_paths = Vec::new();
+        collect_worktree_rust_paths(root, &crates_dir, &mut worktree_paths)?;
+        for relative_path in worktree_paths {
+            if known_paths.contains(relative_path.as_str()) {
+                continue;
+            }
+            let bytes =
+                std::fs::read(root.join(&relative_path)).map_err(|err| InventoryError::Parse {
+                    path: relative_path.clone(),
+                    line: 1,
+                    detail: format!("failed to read candidate rust file: {err}"),
+                })?;
+            let text = decode_utf8(bytes, "candidate rust file").map_err(|detail| {
+                InventoryError::Parse {
+                    path: relative_path.clone(),
+                    line: 1,
+                    detail,
+                }
+            })?;
+            owned_files.insert(relative_path, text);
+        }
+    }
+    let file_refs: Vec<(&str, &str)> = owned_files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    inventory_files(&file_refs)
 }
 
 fn fn_line(source: &str, name: &str) -> usize {
@@ -2742,6 +2934,9 @@ mod tests {\n\
 \n\
     #[cfg(all(unix, feature = \"test-support\"))]\n\
     include!(\"included.rs\");\n\
+\n\
+    #[cfg(all(unix, feature = \"test-support\"))]\n\
+    include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/tests/common/manifest_included.rs\"));\n\
 }\n\
 ";
     let external = "\
@@ -2756,6 +2951,7 @@ mod nested {\n\
 }\n\
 ";
     let included = "#[test]\nfn included_case() {}\n";
+    let manifest_included = "#[test]\nfn manifest_included_case() {}\n";
     let property = "\
 proptest! {\n\
     #[test]\n\
@@ -2777,11 +2973,15 @@ proptest::proptest! {\n\
         ("crates/demo/src/lib.rs", library),
         ("crates/demo/src/external.rs", external),
         ("crates/demo/src/included.rs", included),
+        (
+            "crates/demo/tests/common/manifest_included.rs",
+            manifest_included,
+        ),
         ("crates/demo/tests/property.rs", property),
         ("crates/demo/src/decoy.rs", decoy),
     ];
     let units = inventory_files(&files).expect("synthetic sources inventory");
-    assert_eq!(units.len(), 7, "expected 7 units, got {}", units.len());
+    assert_eq!(units.len(), 8, "expected 8 units, got {}", units.len());
     assert!(
         units.iter().all(|item| item.name != "decoy_case"),
         "unreferenced file must not become a crate root"
@@ -2881,6 +3081,28 @@ proptest::proptest! {\n\
         included_unit.sources
     );
 
+    let manifest_included_unit = unit(
+        &units,
+        "crates/demo/tests/common/manifest_included.rs",
+        "",
+        "manifest_included_case",
+    );
+    assert_eq!(
+        manifest_included_unit.line,
+        fn_line(manifest_included, "manifest_included_case")
+    );
+    assert!(
+        manifest_included_unit.sources.iter().any(|chain| {
+            chain.iter().any(|link| {
+                link.kind == "include"
+                    && link.path == "crates/demo/src/lib.rs"
+                    && link.name == "crates/demo/tests/common/manifest_included.rs"
+            })
+        }),
+        "{:?}",
+        manifest_included_unit.sources
+    );
+
     let property_unit = unit(&units, "crates/demo/tests/property.rs", "", "property_case");
     assert_eq!(property_unit.line, fn_line(property, "property_case"));
     assert_eq!(property_unit.attributes, vec!["#[test]".to_owned()]);
@@ -2901,16 +3123,119 @@ proptest::proptest! {\n\
         .contains("fnqualified_property(numberin1u64..4)"));
 
     let formal = load_f_chd12_sources().expect("formal baseline");
-    let formal_files: Vec<(&str, &str)> = formal
-        .iter()
-        .map(|source| (source.relative_path.as_str(), source.baseline_text.as_str()))
-        .collect();
-    let formal_units = inventory_files(&formal_files).expect("formal baseline inventory");
+    let formal_units = inventory_baseline_sources(&formal).expect("formal baseline inventory");
     assert!(
         !formal_units.is_empty(),
         "formal inventory must not be empty"
     );
+    assert_eq!(formal_units.len(), 2660);
     eprintln!("m5_chd12 formal baseline units: {}", formal_units.len());
+
+    let root = manifest_repository_root();
+    let candidate_units =
+        inventory_candidate_sources(&root, &formal).expect("formal candidate inventory");
+    assert!(
+        candidate_units.len() > formal_units.len(),
+        "candidate inventory must cover M5 units as well: baseline={} candidate={}",
+        formal_units.len(),
+        candidate_units.len()
+    );
+    eprintln!("m5_chd12 formal candidate units: {}", candidate_units.len());
+    assert!(
+        formal_units.iter().all(|item| item.name
+            != "m5_chd12_inventory_covers_integration_inline_external_and_property_tests"),
+        "M5 units must not be added to the M1..M4 baseline inventory"
+    );
+    let formal_diff = diff_inventories(&formal_units, &candidate_units);
+    let attr_changed_names: Vec<(&str, &str)> = formal_diff
+        .attribute_changes
+        .iter()
+        .map(|item| (item.physical_path.as_str(), item.name.as_str()))
+        .collect();
+    assert_eq!(
+        attr_changed_names,
+        vec![
+            (
+                "crates/thala-daemon/src/objects_import.rs",
+                "s11_6_import_fifo_bounded_by_timeout_and_rejected"
+            ),
+            (
+                "crates/thala-daemon/src/wrapper.rs",
+                "s11_6_job_env_is_whitelist_only"
+            ),
+            (
+                "crates/thala-daemon/tests/wp14.rs",
+                "wp14_container_driver_rejects_false_green_and_upgrade_contract_breaks"
+            ),
+            (
+                "crates/thala-daemon/tests/wp14c_r12.rs",
+                "c5_container_image_default_config_codex_argv_is_danger_full_access"
+            ),
+        ]
+    );
+    let condition_changed_names: Vec<(&str, &str)> = formal_diff
+        .condition_changes
+        .iter()
+        .map(|item| (item.physical_path.as_str(), item.name.as_str()))
+        .collect();
+    assert_eq!(
+        condition_changed_names,
+        vec![
+            (
+                "crates/thala-daemon/tests/capacity.rs",
+                "c6_eight_claims_parallel_tick_budget"
+            ),
+            (
+                "crates/thala-daemon/tests/common/launch_recovery.rs",
+                "s11_7_launch_crash_subprocess_helper"
+            ),
+            (
+                "crates/thala-daemon/tests/common/mod.rs",
+                "ci_gate_runner_child_runs"
+            ),
+            (
+                "crates/thala-daemon/tests/common/mod.rs",
+                "ci_wrapper_child_runs_wrapper"
+            ),
+        ]
+    );
+    let missing_names: Vec<(&str, &str)> = formal_diff
+        .missing
+        .iter()
+        .map(|item| (item.physical_path.as_str(), item.name.as_str()))
+        .collect();
+    assert_eq!(
+        missing_names,
+        vec![
+            (
+                "crates/thala-store/tests/migration.rs",
+                "empty_database_migrates_to_user_version_5"
+            ),
+            (
+                "crates/thala-store/tests/migration.rs",
+                "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005"
+            ),
+        ]
+    );
+    let rename_names: Vec<(&str, &str)> = formal_diff
+        .rename_candidates
+        .iter()
+        .map(|item| (item.physical_path.as_str(), item.name.as_str()))
+        .collect();
+    assert_eq!(
+        rename_names,
+        vec![
+            (
+                "crates/thala-store/tests/migration.rs",
+                "empty_database_migrates_to_user_version_6"
+            ),
+            (
+                "crates/thala-store/tests/migration.rs",
+                "shipped_migration_list_is_exactly_0001_to_0006"
+            ),
+        ]
+    );
+
     let external_ids = unit(
         &formal_units,
         "crates/thala-domain/src/m2_domain_type_tests/ids.rs",
@@ -2943,6 +3268,59 @@ proptest::proptest! {\n\
         }),
         "{:?}",
         external_ids.sources
+    );
+
+    let invalidation_prop = unit(
+        &formal_units,
+        "crates/thala-domain/tests/invalidation_matrix.rs",
+        "",
+        "s12_6_ledger_no_overspend_no_double_settle",
+    );
+    let invalidation_source = formal
+        .iter()
+        .find(|source| source.relative_path == invalidation_prop.physical_path)
+        .expect("invalidation_matrix file");
+    assert_eq!(
+        invalidation_prop.line,
+        fn_line(
+            &invalidation_source.baseline_text,
+            "s12_6_ledger_no_overspend_no_double_settle"
+        )
+    );
+    assert!(invalidation_prop
+        .tokens
+        .contains("fns12_6_ledger_no_overspend_no_double_settle("));
+
+    let github_isolated = unit(
+        &formal_units,
+        "crates/thala-daemon/src/github.rs",
+        "tests",
+        "c8_d3_restore_drains_forge_and_retries_inflight_response",
+    );
+    let github_source = formal
+        .iter()
+        .find(|source| source.relative_path == github_isolated.physical_path)
+        .expect("github.rs file");
+    assert_eq!(
+        github_isolated.line,
+        fn_line(
+            &github_source.baseline_text,
+            "c8_d3_restore_drains_forge_and_retries_inflight_response"
+        )
+    );
+    assert_eq!(
+        github_isolated.attributes,
+        vec![
+            "#[test]".to_owned(),
+            "#[cfg(all(unix,feature=\"test-support\"))]".to_owned(),
+        ]
+    );
+    assert!(
+        flattened_conditions(github_isolated)
+            .iter()
+            .any(|conditions| conditions.iter().any(|item| item == "#[cfg(test)]")),
+        "{:?}",
+        github_isolated.sources
     );
     let property_formal = formal_units.iter().find(|item| {
         item.physical_path == "crates/thala-domain/src/next_step.rs"
@@ -3012,6 +3390,15 @@ mod tests {\n\
     fn kept() {}\n\
 }\n\
 ";
+    let shifted_open = "\
+fn added_before_tests() {}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    #[test]\n\
+    fn kept() {}\n\
+}\n\
+";
     let narrowed = "\
 #[cfg(test)]\n\
 #[cfg(unix)]\n\
@@ -3021,6 +3408,13 @@ mod tests {\n\
 }\n\
 ";
     let open_units = inventory_files(&[("crates/demo/src/lib.rs", open)]).expect("open cfg");
+    let shifted_units =
+        inventory_files(&[("crates/demo/src/lib.rs", shifted_open)]).expect("shifted cfg");
+    let shifted_diff = diff_inventories(&open_units, &shifted_units);
+    assert!(
+        shifted_diff.condition_changes.is_empty(),
+        "line shift without cfg change must not report condition_changes: {shifted_diff:?}"
+    );
     let narrowed_units =
         inventory_files(&[("crates/demo/src/lib.rs", narrowed)]).expect("narrowed cfg");
     let diff = diff_inventories(&open_units, &narrowed_units);
@@ -3038,8 +3432,16 @@ mod tests {\n\
         .any(|item| item == "#[cfg(unix)]"));
 
     let plain = "#[test]\nfn kept() {}\n";
+    let body_only = "#[test]\nfn kept() { let facts = Facts { child_spawns: Vec::new() }; }\n";
     let ignored = "#[test]\n#[ignore]\nfn kept() {}\n";
     let plain_units = inventory_files(&[("crates/demo/tests/plain.rs", plain)]).expect("plain");
+    let body_only_units =
+        inventory_files(&[("crates/demo/tests/plain.rs", body_only)]).expect("body_only");
+    let body_only_diff = diff_inventories(&plain_units, &body_only_units);
+    assert!(
+        body_only_diff.attribute_changes.is_empty(),
+        "body-only edit without attribute change must not report attribute_changes: {body_only_diff:?}"
+    );
     let ignored_units =
         inventory_files(&[("crates/demo/tests/plain.rs", ignored)]).expect("ignored");
     assert_eq!(
@@ -3086,8 +3488,10 @@ mod tests {\n\
     let with_m5_units = inventory_files(&[("crates/demo/tests/legacy.rs", with_m5)]).expect("m5");
     let added = diff_inventories(&legacy_units, &with_m5_units);
     assert!(added.missing.is_empty(), "{added:?}");
-    assert_eq!(added.rename_candidates.len(), 1, "{added:?}");
-    assert_eq!(added.rename_candidates[0].name, "m5_added");
+    assert!(
+        added.rename_candidates.is_empty(),
+        "M5 added test without any missing baseline unit must not be reported as rename_candidates: {added:?}"
+    );
     assert!(legacy_units.iter().all(|item| item.name != "m5_added"));
 
     let shared = "#[test]\nfn shared_case() {}\n";
@@ -3162,4 +3566,21 @@ mod right;\n\
     assert!(matches!(empty, InventoryError::Empty), "{empty}");
     let absent = inventory_files(&[]).expect_err("empty file set must fail");
     assert!(matches!(absent, InventoryError::Empty), "{absent}");
+
+    let paren_proptest =
+        "proptest! (\n    #[test]\n    fn hidden_prop(x in 0..2u8) {}\n);\n#[test]\nfn kept() {}\n";
+    let err = inventory_files(&[("crates/demo/tests/prop.rs", paren_proptest)])
+        .expect_err("non-brace proptest must fail closed");
+    assert!(
+        err.to_string().contains("crates/demo/tests/prop.rs:1:"),
+        "{err}"
+    );
+
+    let non_fn_test = "#[test]\nconst NOT_A_FN: u8 = 1;\n#[test]\nfn kept() {}\n";
+    let err = inventory_files(&[("crates/demo/tests/non_fn.rs", non_fn_test)])
+        .expect_err("test attribute on non-function must fail closed");
+    assert!(
+        err.to_string().contains("crates/demo/tests/non_fn.rs"),
+        "{err}"
+    );
 }

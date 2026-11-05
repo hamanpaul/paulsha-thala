@@ -7267,6 +7267,14 @@ mod finalize_fixture_tests {
         );
 
         // 6. Cohort items 12..=16（5 closed items 滿足 min_cohort_items）
+        // 若 preflight/daemon 週期將 intake 關閉（如缺乏對照臂回報），依 §5 營運開放 intake 後再收件。
+        let _ = thala_store::write::set_dispatch_gate_checked(
+            &fixture.store,
+            thala_domain::release::DispatchGateReason::IntakeClosed,
+            "operator",
+            "operator opened intake",
+            false,
+        );
         let workflow = workflow();
         for issue in 12..=16 {
             let mut record =

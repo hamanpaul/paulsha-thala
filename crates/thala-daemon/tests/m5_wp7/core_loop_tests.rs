@@ -1911,6 +1911,7 @@ mod reviewer_launch {
             credential_files: Vec::new(),
             env_passthrough: Vec::new(),
             dispatch_enabled: true,
+            config_files: Vec::new(),
         }];
         let discovery = DiscoveryRecord {
             harness,

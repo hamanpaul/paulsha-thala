@@ -2356,7 +2356,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-C7R2", "F-C7R3", "F-C7R7", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-C7R2", "F-C7R3", "F-C7R7", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2368,8 +2368,10 @@ class M5ShDispatchTests(unittest.TestCase):
                 self.assertNotIn("PASS", result.stdout)
                 self.assertNotIn(["run"], [argv[:1] for argv in self.docker.argv()])
         result = self.run_m5("--rc-subset", "--build", "b1")
-        self.assertEqual(result.returncode, 4)
-        self.assertIn("FAILED rc-subset not_implemented", result.stdout)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("rc_subset_passed=false", result.stdout)
+        self.assertIn("thala-ctl rollback-image", result.stdout)
+        self.assertNotIn("not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
 
 
@@ -3740,14 +3742,21 @@ INSERT INTO git_operations VALUES ('pending',NULL);
         (self.root/'docker').mkdir()
         docker=FakeDocker(self.root/'docker'); docker.write_spec()
         env=dict(PATH=str(docker.bin)+os.pathsep+os.defpath,HOME=str(self.home),
+                 TMPDIR=str(self.root),
                  THALA_M5_RELEASE_IMAGE='release:tag',THALA_M5_TEST_IMAGE='test:tag')
         output=io.StringIO()
         with patch.dict(os.environ,env,clear=True),contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(driver._Failure,'rc-subset'):
                 driver._hot_rc_subset('c'*64)
-        self.assertIn('FAILED rc-subset not_implemented build='+'c'*64,output.getvalue())
-        self.assertNotIn('PASS',output.getvalue())
-        self.assertEqual(docker.steps(),['image inspect']*4)
+        text=output.getvalue()
+        self.assertIn('rc_subset_passed=false',text)
+        self.assertIn('thala-ctl rollback-image',text)
+        self.assertNotIn('PASS',text)
+        self.assertNotIn('not_implemented',text)
+        argv=docker.argv()
+        self.assertEqual(sum(item[:2]==['image','inspect'] for item in argv),4)
+        self.assertTrue(any('thala trial freeze status' in ' '.join(item) for item in argv))
+        self.assertFalse(any('rollback-image' in ' '.join(item) for item in argv))
 
 
 class InjectionContainerDispatchTests(unittest.TestCase):
@@ -4545,6 +4554,194 @@ class TargetMaterialTests(unittest.TestCase):
             self.assertEqual(data[key][0]['claim_id'],'own')
         self.assertEqual(data['trial'],self.old)
         self.assertIsNone(data['target_marker'])
+
+
+class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
+    """F-RC4 x1_hot_upgrade_build_reruns_rc_subset. Fake promote, then rerun."""
+
+    NEW = "c" * 64
+    OLD = "a" * 64
+    IMAGE = "sha256:" + "b" * 64
+    RELEASE_ID = "sha256:" + "d" * 64
+    TEST_ID = "sha256:" + "e" * 64
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.exit_dir = self.root / "docs" / "m5-exit"
+        self.docker = FakeDocker(self.root)
+        self.docker.write_spec()
+        home = self.root / "home"
+        home.mkdir()
+        self.env = {
+            "PATH": str(self.docker.bin) + os.pathsep + os.defpath,
+            "HOME": str(home),
+            "TMPDIR": str(self.root),
+            "THALA_M5_EXIT_DIR": str(self.exit_dir),
+        }
+
+    def scenario(self, fixtures, entry_rc=None, freeze_status=None, promote=True):
+        body = {
+            "freeze_status": freeze_status if freeze_status is not None else
+                "freeze=abc rc_build_id=old trial_branch=m5-trial inject_branch=m5-inject "
+                "evidence_branch=m5-evidence rc_subset_fixtures=" + ",".join(fixtures),
+            "entry_rc": {} if entry_rc is None else entry_rc,
+        }
+        if promote:
+            body["promote"] = {
+                "build": self.NEW,
+                "previous_build": self.OLD,
+                "image_id": self.IMAGE,
+            }
+        path = self.root / "scenario.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return path
+
+    def load_gate(self):
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_rc4", FAULT_GATE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def run_gate(self, *args, scenario=None, forbid_subprocess=False):
+        env = dict(self.env)
+        if scenario is not None:
+            env["THALA_M5_RC_SCENARIO"] = str(scenario)
+        module = self.load_gate()
+        stdout = io.StringIO()
+        contexts = [patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stdout)]
+        if forbid_subprocess:
+            contexts.append(patch.object(module.subprocess, "run", side_effect=AssertionError("subprocess")))
+        with contextlib.ExitStack() as stack:
+            for item in contexts:
+                stack.enter_context(item)
+            rc = module.main([
+                "rc-subset", "--release", "release:tag", "--test", "test:tag",
+                "--release-id", self.RELEASE_ID, "--test-id", self.TEST_ID, *args,
+            ])
+        return rc, stdout.getvalue()
+
+    def report(self, build):
+        return json.loads((self.exit_dir / "rc-subset" / (build + ".json")).read_text(encoding="utf-8"))
+
+    def test_x1_hot_upgrade_build_reruns_rc_subset(self):
+        path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 0})
+        rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("PASS F-RC4 x1_hot_upgrade_build_reruns_rc_subset", output)
+        data = self.report(self.NEW)
+        self.assertEqual(data["build"], self.NEW)
+        self.assertNotEqual(data["build"], self.OLD)
+        self.assertEqual(data["image_id"], self.IMAGE)
+        self.assertTrue(data["passed"])
+        self.assertTrue(data["rc_subset_passed"])
+        self.assertEqual([row["fixture"] for row in data["results"]], ["F-CT6", "F-EGR8"])
+        self.assertTrue(all(row["result"] == "PASS" and row["build"] == self.NEW for row in data["results"]))
+        self.assertEqual(data["results"][0]["entry"], "wp14.py")
+        self.assertIn("wrote rc-subset/" + self.NEW + ".json", output)
+        module = self.load_gate()
+        argv, entry = module.rc_entry_command("F-EGR8", "release:tag", "test:tag")
+        self.assertEqual(entry, "m5-isolation-egress.sh")
+        self.assertEqual(argv[-2:], ["release:tag", "test:tag"])
+        self.assertEqual(len(argv), 4)
+        missing, missing_entry = module.rc_entry_command("F-SEC2", "release:tag", "test:tag")
+        self.assertIsNone(missing)
+        self.assertIsNone(missing_entry)
+
+    def test_one_fake_failure_stops_and_prints_rollback_without_running_it(self):
+        path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 1})
+        rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
+        self.assertNotEqual(rc, 0, output)
+        self.assertIn("rc_subset_passed=false", output)
+        self.assertIn("thala-ctl rollback-image", output)
+        self.assertIn("reason:", output)
+        self.assertIn(self.OLD, output)
+        data = self.report(self.NEW)
+        self.assertFalse(data["rc_subset_passed"])
+        self.assertFalse(data["passed"])
+        self.assertEqual(data["build"], self.NEW)
+        self.assertEqual([row["result"] for row in data["results"]], ["PASS", "FAIL"])
+
+    def test_missing_container_entry_fails_that_item_and_is_not_skipped(self):
+        fixtures = ["F-CT6", "F-SEC2", "F-ISO1", "F-EGR1", "F-EGR8"]
+        path = self.scenario(fixtures, {name: 0 for name in fixtures})
+        rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
+        self.assertNotEqual(rc, 0, output)
+        data = self.report(self.NEW)
+        self.assertEqual([row["result"] for row in data["results"]], ["PASS", "FAIL", "FAIL", "FAIL", "PASS"])
+        missing = data["results"][1]
+        self.assertEqual(missing["fixture"], "F-SEC2")
+        self.assertIsNone(missing["entry"])
+        self.assertEqual(missing["reason"], "entry_missing")
+        self.assertFalse(data["rc_subset_passed"])
+        self.assertEqual(len(data["results"]), len(fixtures))
+        self.assertTrue(all(row["build"] == self.NEW for row in data["results"]))
+
+    def test_freeze_status_without_rc_subset_fixtures_is_not_a_pass(self):
+        path = self.scenario(
+            [],
+            freeze_status="freeze=abc rc_build_id=old trial_branch=m5-trial inject_branch=m5-inject",
+        )
+        rc, output = self.run_gate("--build", "b1", scenario=path, forbid_subprocess=True)
+        self.assertNotEqual(rc, 0, output)
+        self.assertIn("thala-ctl rollback-image", output)
+        self.assertIn("rc_subset_fixtures", output)
+        self.assertNotIn("PASS", output)
+        data = self.report("b1")
+        self.assertEqual(data["results"], [])
+        self.assertFalse(data["rc_subset_passed"])
+        self.assertFalse(data["passed"])
+        self.assertEqual(data["build"], "b1")
+        self.assertEqual(data["image_id"], self.RELEASE_ID)
+
+    def test_empty_subset_does_not_pass_without_a_rerun(self):
+        path = self.scenario([], freeze_status="freeze=abc rc_subset_fixtures=")
+        rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
+        self.assertNotEqual(rc, 0, output)
+        data = self.report(self.NEW)
+        self.assertEqual(data["results"], [])
+        self.assertFalse(data["passed"])
+        self.assertFalse(data["rc_subset_passed"])
+
+    def test_unreadable_scenario_does_not_fall_through(self):
+        rc, output = self.run_gate("--build", "b1", scenario=self.root / "missing.json", forbid_subprocess=True)
+        self.assertNotEqual(rc, 0, output)
+        self.assertNotIn("PASS", output)
+        self.assertIn("thala-ctl rollback-image", output)
+        data = self.report("b1")
+        self.assertFalse(data["rc_subset_passed"])
+        self.assertEqual(data["results"], [])
+
+    def test_shell_failure_prints_rollback_and_does_not_invoke_it(self):
+        path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 1})
+        env = dict(self.env, THALA_M5_RC_SCENARIO=str(path))
+        result = subprocess.run(
+            ["bash", str(M5_SH), "release:tag", "test:tag", "--case", "F-RC4"],
+            env=env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("thala-ctl rollback-image", result.stdout)
+        self.assertNotIn("not_implemented", result.stdout + result.stderr)
+        joined = [" ".join(argv) for argv in self.docker.argv()]
+        self.assertFalse(any("rollback-image" in line for line in joined))
+        data = self.report(self.NEW)
+        self.assertEqual(data["build"], self.NEW)
+        self.assertFalse(data["rc_subset_passed"])
+        self.assertEqual([row["build"] for row in data["results"]], [self.NEW, self.NEW])
+
+    def test_shell_all_entries_pass_on_the_new_build(self):
+        path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 0})
+        env = dict(self.env, THALA_M5_RC_SCENARIO=str(path))
+        result = subprocess.run(
+            ["bash", str(M5_SH), "release:tag", "test:tag", "--case", "F-RC4"],
+            env=env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS F-RC4 x1_hot_upgrade_build_reruns_rc_subset", result.stdout)
+        data = self.report(self.NEW)
+        self.assertTrue(data["rc_subset_passed"])
+        self.assertTrue(data["passed"])
+        self.assertEqual(len(data["results"]), 2)
+        self.assertTrue(all(row["result"] == "PASS" and row["build"] == self.NEW for row in data["results"]))
 
 
 if __name__ == "__main__":

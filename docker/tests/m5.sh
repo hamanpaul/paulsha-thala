@@ -7,8 +7,9 @@
 #   m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE [--case F-...]...
 #   m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE --rc-subset --build <build-id>
 # Argument or flag errors exit 2. Unknown F-case exits 2. Not-yet-wired
-# cases exit 4 (they never PASS). --rc-subset is not wired yet (WP17-21) and
-# always exits 4.
+# cases exit 4 (they never PASS). --rc-subset reruns the frozen
+# rc_subset_fixtures on --build (F-RC4). A failed subset prints
+# `thala-ctl rollback-image` and exits 4; it does not run that command.
 #
 # NOTE (ownership): this file owns ONLY the WP17 container F-codes
 # (F-INJ-*, F-CZ*, F-GC*, F-C7R*, F-AUD6, F-AUD11, F-RC4). Other packages'
@@ -109,6 +110,7 @@ if [[ -z "$m5_test_flavor" ]]; then
   exit 1
 fi
 m5_test_id=$(docker image inspect --format '{{.Id}}' "$m5_test_image" 2>/dev/null || true)
+export m5_release_id m5_test_id
 printf 'm5.sh release_id=%s test_id=%s\n' "$m5_release_id" "$m5_test_id"
 
 # --- dispatch table: WP17 container F-codes only ---
@@ -141,7 +143,7 @@ declare -A m5_case_dispatch=(
   [F-C7R7]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.target_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-C7R7'
   [F-AUD6]='__UNIMPLEMENTED__'
   [F-AUD11]='__UNIMPLEMENTED__'
-  [F-RC4]='__UNIMPLEMENTED__'
+  [F-RC4]='python3 -I "$script_dir/m5_fault_gate.py" rc-subset --release "$m5_release_image" --test "$m5_test_image" --release-id "$m5_release_id" --test-id "$m5_test_id" --case F-RC4'
 )
 
 # dispatch_case <case-id>: known-but-unwired → FAILED / exit 4; unknown → exit 2.
@@ -159,10 +161,15 @@ dispatch_case() {
   bash -c "$body" "$case_id"
 }
 
-# --rc-subset is not wired yet (WP17-21): always FAILED, never PASS.
+# --rc-subset reruns frozen rc_subset_fixtures. Failure prints rollback and exits 4.
 if ((m5_rc_subset == 1)); then
-  echo "FAILED rc-subset not_implemented build=${m5_build_id}"
-  exit 4
+  python3 -I "$script_dir/m5_fault_gate.py" rc-subset \
+    --release "$m5_release_image" \
+    --test "$m5_test_image" \
+    --release-id "$m5_release_id" \
+    --test-id "$m5_test_id" \
+    --build "$m5_build_id"
+  exit $?
 fi
 
 for m5_case in "${m5_cases[@]}"; do

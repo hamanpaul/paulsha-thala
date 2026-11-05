@@ -2898,6 +2898,126 @@ const DRAFT_ROUTE_CHECKS: [&str; 6] = [
 ];
 
 #[test]
+fn m5_cdx5_preflight_full_with_codex_requires_matching_registration() {
+    let mut site = Site::new(true);
+    site.config.deployment = thala_daemon::config::DeploymentKind::Container;
+    let table = site
+        .config
+        .harness_tables
+        .iter_mut()
+        .find(|t| t.harness == HarnessKind::Codex)
+        .unwrap();
+    table.dispatch_enabled = true;
+    let mut draft = serde_json::to_value(FreezeBundle::valid(&site).freeze).unwrap();
+    draft["route_version"] = json!("full_with_codex");
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = draft;
+    let valid = json!({
+        "rc_build_id": site.rc_build, "f_cdx4": "Pass", "uid_recheck": "Pass",
+        "f_egr9": "Pass", "evidence_digest": "cd".repeat(32),
+        "registered_by": "orchestrator", "registered_at": "2026-11-06T06:45:00+08:00"
+    });
+    let conn = site_connection(&site);
+    thala_store::write::persist_discovery_batch(
+        &conn,
+        &SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: vec![discovery(HarnessKind::Codex, &["gpt-6-luna"])],
+        },
+        None,
+        2,
+    )
+    .unwrap();
+    let mut cases = vec![
+        ("missing file".to_owned(), None),
+        ("invalid file".to_owned(), Some(json!("invalid"))),
+    ];
+    for key in valid.as_object().unwrap().keys() {
+        let mut value = valid.clone();
+        value.as_object_mut().unwrap().remove(key);
+        cases.push((format!("missing {key}"), Some(value)));
+    }
+    for key in ["f_cdx4", "uid_recheck", "f_egr9"] {
+        let mut value = valid.clone();
+        value[key] = json!("Fail");
+        cases.push((format!("failed {key}"), Some(value)));
+    }
+    let mut mismatch = valid.clone();
+    mismatch["rc_build_id"] = json!("00".repeat(32));
+    cases.push(("build mismatch".into(), Some(mismatch)));
+    for (label, value) in cases {
+        host.as_object_mut().unwrap().remove("codex_acceptance");
+        if let Some(value) = value {
+            host["codex_acceptance"] = value;
+        }
+        let view = preflight_view(&site, &host);
+        let (outcome, detail) = preflight_check(&view, "harness_discovery");
+        assert_eq!(outcome, "fail", "{label}: {view}");
+        assert!(detail.contains("codex 驗收登記"), "{label}: {detail}");
+    }
+    host["codex_acceptance"] = valid;
+    let view = preflight_view(&site, &host);
+    assert_eq!(
+        preflight_check(&view, "harness_discovery").0,
+        "pass",
+        "{view}"
+    );
+    // 補齊新路由的 tier 與包絡後，真 CLI 的整份 ReadinessView 也必須 ready。
+    let mut set = CapabilityTierSetRecord {
+        revision: "m5-owner-69".into(),
+        entries: trial_tier_entries(),
+    };
+    set.entries.push(ModelCapabilityRecord {
+        agent_model: AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        },
+        tier: CapabilityTierKind::Tier2,
+        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "m5-owner-69".into(),
+    });
+    thala_store::write::record_capability_tier_set(&conn, &set, 3).unwrap();
+    let mut freeze: MeasurementFreezeRecord =
+        serde_json::from_value(host["freeze_draft"].clone()).unwrap();
+    freeze.tier_set_revision = set.revision;
+    freeze.tier_set_digest = Digest::of(&set.entries);
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Codex,
+        model: Some("gpt-6-luna".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::Requests(100_000),
+    });
+    freeze.freeze_digest = freeze_digest(&freeze);
+    host["freeze_draft"] = serde_json::to_value(&freeze).unwrap();
+    record_egress_sample(&site, unix_ms());
+    let view = preflight_view(&site, &host);
+    assert_eq!(view["ready"], true, "{view}");
+
+    // dispatch 本身仍須啟用；Full／NoCopilot 不因出現登記就擴張 roster。
+    site.config
+        .harness_tables
+        .iter_mut()
+        .find(|t| t.harness == HarnessKind::Codex)
+        .unwrap()
+        .dispatch_enabled = false;
+    assert_eq!(
+        preflight_check(&preflight_view(&site, &host), "harness_discovery").0,
+        "fail"
+    );
+    host["freeze_draft"]["route_version"] = json!("full");
+    host["codex_acceptance"] = json!("invalid");
+    let view = preflight_view(&site, &host);
+    assert_eq!(
+        preflight_check(&view, "harness_discovery").0,
+        "pass",
+        "{view}"
+    );
+    assert!(preflight_check(&view, "harness_discovery")
+        .1
+        .contains("停派"));
+}
+
+#[test]
 fn m5_pre7_freeze_draft_alone_passes_route_checks_without_active_freeze() {
     // 只有草稿（無 active 凍結）：六項以草稿判定全 Pass；rc_build_id 仍只看 active 凍結（Note，不擋）。
     let site = Site::new(true);

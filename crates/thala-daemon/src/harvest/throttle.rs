@@ -203,13 +203,14 @@ fn reviewer_only(
     model: &str,
     route: thala_domain::measurement::RouteVersionKind,
 ) -> bool {
-    use thala_domain::measurement::RouteVersionKind::{Full, NoCopilot};
+    use thala_domain::measurement::RouteVersionKind::{Full, FullWithCodex, NoCopilot};
     match (kind, route) {
         (HarnessKind::Claude, _) => model == "claude-sonnet-5-5",
         (HarnessKind::Pi, NoCopilot) => model == "gemini-4-argon",
         (HarnessKind::Copilot, NoCopilot) => true,
-        (HarnessKind::Pi | HarnessKind::Copilot, Full) => false,
-        // codex／agy 不在 M5 試跑路由內。
+        (HarnessKind::Pi | HarnessKind::Copilot, Full | FullWithCodex) => false,
+        (HarnessKind::Codex, FullWithCodex) => false,
+        // codex 僅在 FullWithCodex 當 builder；agy 不在 M5 試跑路由內。
         (HarnessKind::Codex | HarnessKind::Agy, _) => true,
     }
 }
@@ -229,11 +230,12 @@ fn default_builder_model(
     kind: HarnessKind,
     route: thala_domain::measurement::RouteVersionKind,
 ) -> Option<&'static str> {
-    use thala_domain::measurement::RouteVersionKind::{Full, NoCopilot};
+    use thala_domain::measurement::RouteVersionKind::{Full, FullWithCodex, NoCopilot};
     match (kind, route) {
         (HarnessKind::Claude, _) | (HarnessKind::Pi, NoCopilot) => Some("claude-haiku-5-5"),
-        (HarnessKind::Pi, Full) => Some("gemini-4-argon"),
-        (HarnessKind::Copilot, Full) => Some("mai-code-1.1-flash"),
+        (HarnessKind::Pi, Full | FullWithCodex) => Some("gemini-4-argon"),
+        (HarnessKind::Copilot, Full | FullWithCodex) => Some("mai-code-1.1-flash"),
+        (HarnessKind::Codex, FullWithCodex) => Some("gpt-6-luna"),
         _ => None,
     }
 }

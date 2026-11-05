@@ -76,15 +76,27 @@ fn m5_cdx2_config_keys_match_spike_findings_plugin_and_mcp_disabled() {
 /// invoking user's Codex configuration or HOME.
 #[cfg(target_os = "linux")]
 fn generated_container_config() -> (tempfile::TempDir, thala_daemon::config::DaemonConfig) {
+    generated_container_config_with_acceptance(None)
+}
+
+#[cfg(target_os = "linux")]
+fn generated_container_config_with_acceptance(
+    acceptance: Option<serde_json::Value>,
+) -> (tempfile::TempDir, thala_daemon::config::DaemonConfig) {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("daemon.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let result = Command::new("python3")
+    let mut command = Command::new("python3");
+    command
         .arg(root.join("docker/generate-default-config.py"))
         .arg(root.join("crates/thala-daemon/harness"))
-        .arg(&output)
-        .output()
-        .expect("run container config generator");
+        .arg(&output);
+    if let Some(acceptance) = acceptance {
+        let path = temp.path().join("codex-acceptance.json");
+        std::fs::write(&path, acceptance.to_string()).unwrap();
+        command.arg("--codex-acceptance").arg(path);
+    }
+    let result = command.output().expect("run container config generator");
     assert!(
         result.status.success(),
         "{}",
@@ -92,6 +104,92 @@ fn generated_container_config() -> (tempfile::TempDir, thala_daemon::config::Dae
     );
     let config = thala_daemon::config::load_config(&output).expect("generated config loads");
     (temp, config)
+}
+
+/// WP10-10：只有完整登記可翻派工閘與 luna tier；壞檔不得沿用出貨表的 true。
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_cdx5_generator_requires_complete_codex_acceptance() {
+    use serde_json::{json, Value};
+    use thala_domain::capability::{CapabilityTierKind, ReviewerTierRuleKind};
+    let temp = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let acceptance = temp.path().join("codex-acceptance.json");
+    let output = temp.path().join("daemon.json");
+    let valid = json!({
+        "rc_build_id": "ab".repeat(32), "f_cdx4": "Pass", "uid_recheck": "Pass",
+        "f_egr9": "Pass", "evidence_digest": "cd".repeat(32),
+        "registered_by": "orchestrator", "registered_at": "2026-11-06T06:45:00+08:00"
+    });
+    let mut cases = vec![
+        ("missing".to_owned(), None, false),
+        ("valid".to_owned(), Some(valid.clone()), true),
+        ("not object".to_owned(), Some(Value::Null), false),
+    ];
+    for key in valid.as_object().unwrap().keys() {
+        let mut value = valid.clone();
+        value.as_object_mut().unwrap().remove(key);
+        cases.push((format!("missing {key}"), Some(value), false));
+        let mut value = valid.clone();
+        value[key] = json!(" ");
+        cases.push((format!("empty {key}"), Some(value), false));
+    }
+    for key in ["f_cdx4", "uid_recheck", "f_egr9"] {
+        let mut value = valid.clone();
+        value[key] = json!("Fail");
+        cases.push((format!("failed {key}"), Some(value), false));
+    }
+    for (label, value, enabled) in cases {
+        if let Some(value) = value {
+            std::fs::write(&acceptance, value.to_string()).unwrap();
+        } else if acceptance.exists() {
+            std::fs::remove_file(&acceptance).unwrap();
+        }
+        let result = Command::new("python3")
+            .arg(root.join("docker/generate-default-config.py"))
+            .arg(root.join("crates/thala-daemon/harness"))
+            .arg(&output)
+            .arg("--codex-acceptance")
+            .arg(&acceptance)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let config = thala_daemon::config::load_config(&output).unwrap();
+        assert_eq!(
+            config
+                .harness_tables
+                .iter()
+                .find(|t| t.harness == HarnessKind::Codex)
+                .unwrap()
+                .dispatch_enabled,
+            enabled,
+            "{label}"
+        );
+        assert_eq!(
+            config.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
+        let entries = config.capability_tiers.unwrap().entries;
+        let codex: Vec<_> = entries
+            .iter()
+            .filter(|e| e.agent_model.harness == "codex")
+            .collect();
+        assert_eq!(codex.len(), usize::from(enabled), "{label}");
+        if enabled {
+            assert_eq!(codex[0].agent_model.model, "gpt-6-luna");
+            assert_eq!(codex[0].tier, CapabilityTierKind::Tier2);
+        }
+        let tier3: Vec<_> = entries
+            .iter()
+            .filter(|e| e.tier == CapabilityTierKind::Tier3)
+            .collect();
+        assert_eq!(tier3.len(), 1);
+        assert_eq!(tier3[0].agent_model.model, "claude-sonnet-5-5");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -181,10 +279,10 @@ fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
         "container codex must ship stopped"
     );
     assert_eq!(
-        thala_daemon::harness_config::codex_container_dispatch_readiness(&config),
+        thala_daemon::harness_config::codex_container_dispatch_readiness(&config, None, None),
         (
             thala_domain::trial::ReadinessOutcomeKind::Note,
-            "容器 codex 停派至 M6 codex 驗收（m5-owner-5、m5-owner-62）".to_owned()
+            "容器 codex 停派至 RC 驗收登記並凍結 FullWithCodex（m5-owner-69）".to_owned()
         )
     );
 
@@ -195,10 +293,10 @@ fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
         .expect("container codex harness table")
         .dispatch_enabled = true;
     assert_eq!(
-        thala_daemon::harness_config::codex_container_dispatch_readiness(&config),
+        thala_daemon::harness_config::codex_container_dispatch_readiness(&config, None, None),
         (
             thala_domain::trial::ReadinessOutcomeKind::Fail,
-            "容器 codex 在 M6 codex 驗收前不得派工（I-CX2）".to_owned()
+            "容器 codex 驗收登記並凍結 FullWithCodex 前不得派工（I-CX2、m5-owner-69）".to_owned()
         ),
         "enabled codex must fail closed before the evidence gate"
     );
@@ -206,10 +304,10 @@ fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
         .harness_tables
         .retain(|table| table.harness != HarnessKind::Codex);
     assert_eq!(
-        thala_daemon::harness_config::codex_container_dispatch_readiness(&config),
+        thala_daemon::harness_config::codex_container_dispatch_readiness(&config, None, None),
         (
             thala_domain::trial::ReadinessOutcomeKind::Note,
-            "容器 codex 停派至 M6 codex 驗收（m5-owner-5、m5-owner-62）".to_owned()
+            "容器 codex 停派至 RC 驗收登記並凍結 FullWithCodex（m5-owner-69）".to_owned()
         ),
         "missing codex table must remain stopped"
     );
@@ -228,6 +326,36 @@ fn m5_codex_container_dispatch_disabled_until_cdx4_evidence() {
         codex_config_files, shipped_codex.config_files,
         "container transform preserves codex config_files"
     );
+    let (_accepted_temp, accepted) =
+        generated_container_config_with_acceptance(Some(serde_json::json!({
+            "rc_build_id": "ab".repeat(32), "f_cdx4": "Pass", "uid_recheck": "Pass",
+            "f_egr9": "Pass", "evidence_digest": "cd".repeat(32),
+            "registered_by": "orchestrator", "registered_at": "2026-11-06T06:45:00+08:00"
+        })));
+    assert!(
+        accepted
+            .harness_tables
+            .iter()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap()
+            .dispatch_enabled
+    );
+    // RC 啟用前已載入原表；啟用後不能以相同 revision 換 body（store 會 REFUSED）。
+    let runtime = common::TestRuntime::new().unwrap();
+    let state = common::cli::config(&runtime).unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&state.paths.state_db)).unwrap();
+    thala_store::write::record_capability_tier_set(
+        &connection,
+        config.capability_tiers.as_ref().unwrap(),
+        1,
+    )
+    .unwrap();
+    thala_store::write::record_capability_tier_set(
+        &connection,
+        accepted.capability_tiers.as_ref().unwrap(),
+        2,
+    )
+    .expect("accepted codex tier table must load after the default tier table");
 }
 
 fn sp1_section(document: &str) -> &str {
@@ -626,4 +754,59 @@ fn m5_cdx1_job_config_written_root_owned_readonly_before_launch() {
         },
     )
     .expect("lease UID actions on root config must fail with PermissionDenied and control actions must succeed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_cdx5_host_collector_reads_registration_only_for_full_with_codex() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let work = temp.path().join("work");
+    let exit = temp.path().join("docs/m5-exit");
+    for path in [&home, &work.join("in"), &exit] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl.d/m5.sh");
+    let collect = || {
+        let result = Command::new("bash")
+            .args([
+                "-c",
+                "source \"$1\"; thala_ctl_m5_write_facts \"$2\"",
+                "m5-test",
+            ])
+            .arg(&script)
+            .arg(&work)
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let freeze = exit.join("freeze.json");
+    let acceptance = exit.join("codex-acceptance.json");
+    std::fs::write(
+        &freeze,
+        json!({"route_version": "full_with_codex"}).to_string(),
+    )
+    .unwrap();
+    assert!(collect().get("codex_acceptance").is_none());
+    std::fs::write(&acceptance, "{bad json").unwrap();
+    assert_eq!(collect()["codex_acceptance"], "invalid");
+    let valid = json!({"rc_build_id": "ab".repeat(32), "f_cdx4": "Pass", "uid_recheck": "Pass", "f_egr9": "Pass",
+        "evidence_digest": "cd".repeat(32), "registered_by": "orchestrator", "registered_at": "2026-11-06T06:45:00+08:00"});
+    std::fs::write(&acceptance, valid.to_string()).unwrap();
+    assert_eq!(collect()["codex_acceptance"], valid);
+    for route in ["full", "no_copilot"] {
+        std::fs::write(&freeze, json!({"route_version": route}).to_string()).unwrap();
+        assert!(collect().get("codex_acceptance").is_none());
+    }
 }

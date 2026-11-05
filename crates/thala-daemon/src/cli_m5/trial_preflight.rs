@@ -80,6 +80,8 @@ pub(crate) struct HostFacts {
     /// §1.7 第 18 項：尚未安裝 active 凍結時改驗的凍結草稿（host 採集 `docs/m5-exit/freeze.json` 內容；容器內讀不到 host 檔）。
     #[serde(default)]
     freeze_draft: Option<serde_json::Value>,
+    /// WP10-10：host 讀取 codex-acceptance.json；壞檔送非物件標記，容器重驗。
+    codex_acceptance: Option<serde_json::Value>,
 }
 
 /// 由 store 唯讀讀出的 preflight 事實；schema 不合格時全部留空（fail-closed）。
@@ -528,8 +530,14 @@ pub(super) fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<Age
     let claude_haiku = model("claude", "claude-haiku-5-5");
     let pi_argon = model("pi", "gemini-4-argon");
     let mut builders = vec![claude_haiku, pi_argon.clone()];
-    if route == RouteVersionKind::Full {
+    if matches!(
+        route,
+        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
+    ) {
         builders.push(model("copilot", "mai-code-1.1-flash"));
+    }
+    if route == RouteVersionKind::FullWithCodex {
+        builders.push(model("codex", "gpt-6-luna"));
     }
     (
         builders,
@@ -797,7 +805,7 @@ fn copilot_state_readiness(
 }
 
 /// §1.7 第 5 項：harness discovery：claude、pi 兩個 profile、copilot（依 4）為 available；
-/// agy dispatch_enabled=false 屬預期；容器 codex 停派時保留 discovery 判定並附註，啟用則 Fail。
+/// agy dispatch_enabled=false 屬預期；codex 依凍結 FullWithCodex 與 host 登記判定。
 fn harness_discovery_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
@@ -812,6 +820,8 @@ fn harness_discovery_readiness(
                 "harness discovery 缺少 active 凍結與凍結草稿（route_version）".into(),
             ),
             config,
+            freeze,
+            host.codex_acceptance.as_ref(),
         );
     }
     let claude_ok = discovery.iter().any(|r| {
@@ -824,6 +834,8 @@ fn harness_discovery_readiness(
         return with_codex_container_dispatch_readiness(
             (Fail, "缺少 claude 可用 discovery".into()),
             config,
+            freeze,
+            host.codex_acceptance.as_ref(),
         );
     }
     let pi_ok = discovery.iter().any(|r| {
@@ -836,6 +848,8 @@ fn harness_discovery_readiness(
         return with_codex_container_dispatch_readiness(
             (Fail, "缺少 pi 可用 discovery".into()),
             config,
+            freeze,
+            host.codex_acceptance.as_ref(),
         );
     }
 
@@ -860,13 +874,29 @@ fn harness_discovery_readiness(
             return with_codex_container_dispatch_readiness(
                 (Fail, "缺少 copilot 可用 discovery".into()),
                 config,
+                freeze,
+                host.codex_acceptance.as_ref(),
             );
         }
+    }
+
+    if freeze.is_some_and(|f| f.route_version == RouteVersionKind::FullWithCodex)
+        && !discovery.iter().any(|r| {
+            r.harness == HarnessKind::Codex
+                && r.cli_present
+                && r.login == LoginState::LoggedIn
+                && r.unavailable_reason.is_none()
+                && r.available_models.iter().any(|m| m == "gpt-6-luna")
+        })
+    {
+        return (Fail, "缺少 codex:gpt-6-luna 可用 discovery".into());
     }
 
     with_codex_container_dispatch_readiness(
         (Pass, "claude、pi、copilot harness discovery 皆合格".into()),
         config,
+        freeze,
+        host.codex_acceptance.as_ref(),
     )
 }
 
@@ -874,11 +904,13 @@ fn harness_discovery_readiness(
 fn with_codex_container_dispatch_readiness(
     discovery: (ReadinessOutcomeKind, String),
     config: &DaemonConfig,
+    freeze: Option<&MeasurementFreezeRecord>,
+    acceptance: Option<&serde_json::Value>,
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::Fail;
     let (outcome, detail) = discovery;
     let (codex_outcome, codex_detail) =
-        crate::harness_config::codex_container_dispatch_readiness(config);
+        crate::harness_config::codex_container_dispatch_readiness(config, freeze, acceptance);
     let outcome = if codex_outcome == Fail { Fail } else { outcome };
     let detail = format!("{detail}；{codex_detail}");
     (outcome, detail)
@@ -1642,6 +1674,23 @@ mod tests {
     }
 
     #[test]
+    fn m5_cdx5_frozen_route_roster_keeps_full_and_adds_codex_only_to_full_with_codex() {
+        let full = route_roster(RouteVersionKind::Full);
+        assert_eq!(full.0.len(), 3);
+        assert!(!full.0.iter().any(|m| m.harness == "codex"));
+        let route = serde_json::from_str("\"full_with_codex\"").unwrap();
+        let accepted = route_roster(route);
+        assert_eq!(accepted.0.len(), 4);
+        assert_eq!(accepted.1, full.1);
+        assert!(accepted
+            .0
+            .iter()
+            .any(|m| m.harness == "codex" && m.model == "gpt-6-luna"));
+        assert!(!accepted.0.iter().any(|m| m.model == "claude-sonnet-5-5"));
+        assert_eq!(route_roster(RouteVersionKind::NoCopilot).0.len(), 2);
+    }
+
+    #[test]
     fn m5_preflight_harness_discovery_mentions_codex_container_dispatch_disabled() {
         let temp = tempfile::tempdir().unwrap();
         let config = codex_dispatch_config(temp.path().to_str().unwrap(), false);
@@ -1649,6 +1698,8 @@ mod tests {
         let (outcome, detail) = with_codex_container_dispatch_readiness(
             (ReadinessOutcomeKind::Pass, "既有 discovery 通過".into()),
             &config,
+            None,
+            None,
         );
 
         assert_eq!(outcome, ReadinessOutcomeKind::Pass);
@@ -1665,6 +1716,8 @@ mod tests {
         let (outcome, detail) = with_codex_container_dispatch_readiness(
             (ReadinessOutcomeKind::Pass, "既有 discovery 通過".into()),
             &config,
+            None,
+            None,
         );
 
         assert_eq!(outcome, ReadinessOutcomeKind::Fail);

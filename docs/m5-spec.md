@@ -499,7 +499,7 @@
 2. **schema**：`schema_compat` 含 (6,6,6)。失敗＝不得啟動（m4 fail-closed）。
 3. **憑證存在性**（只報存在與否）：claude、pi Anthropic key、pi Vertex 憑證、copilot、GitHub 唯讀 token、r4：JEV 金鑰（`jev`）；codex 只列狀態。缺者 `FAIL creds <name>` 並提示 `thala-ctl sync-creds --harness <name>`。
 4. **copilot 狀態**（m5-owner-3a）：以 discovery 的免費命令判定；可非互動且 F-COP8 已通過 → `PASS copilot`；回「disabled … non-interactive」→ `FAIL copilot=owner_disabled`，除非凍結檔 `route_version=no_copilot` 且有 owner 豁免簽註（`CopilotRouteWaiver`，Q-D13）→ `NOTE`。
-5. **harness discovery**（實作期修訂，m5-owner-69）：claude、pi 兩個 profile、copilot（依 4）為 `available`；agy `dispatch_enabled=false` 屬預期。容器 codex 出貨預設 false；WP18 以 RC 實跑 F-CDX4、codex 並行 UID 重驗及含 codex 的 F-EGR9，全過並經編排者登記前仍須 false（列 Note），不得偷開；登記後由 WP10 的啟用路徑翻 true，納入凍結 `Full` 並要求 codex discovery 可用。未過退回原路由並回報 owner。~~codex 驗收時點為 M6~~ 已由 m5-owner-69 取代。
+5. **harness discovery**（實作期修訂，m5-owner-69，11-06 登記契約）：claude、pi 兩個 profile、copilot（依 4）為 `available`；agy `dispatch_enabled=false` 屬預期。`Full`／`NoCopilot` 維持原 roster、codex 停派列 Note，不看登記檔；容器 codex 若為 true 則 Fail。T1 選定 `FullWithCodex` 才加入 codex builder（reviewer 不變），要求 codex:gpt-6-luna discovery 可用、派工已啟用；host 讀 `docs/m5-exit/codex-acceptance.json` 經 HostFacts 交給 preflight 重新核對，缺檔、缺欄位、三項非 `"Pass"` 或 `rc_build_id` 與凍結不符皆 Fail，不動態回退或更換已凍結路由。未過退回原路由須在 T1 前處理並回報 owner。~~codex 驗收時點為 M6~~ 已由 m5-owner-69 取代。
 6. **額度快照與可行性閘**：與凍結檔 `envelope` 比對（§9.6 第 3 點），不足 → `FAIL envelope`。尚無 active 凍結時比對凍結草稿；包絡參數不合法或路由 roster 未唯一對到包絡列（與 §5.1 第 3 點 (n) 同一檢查）、Claude 週額度列缺非零 `claude_kilo_tokens_per_basis_point`（列未指定 model 時，roster 的每個 claude 模型都要有值，估計取最小者）→ 同樣 `FAIL envelope`（實作期修訂，見 §4.15a WP4）。
 7. **磁碟**：D 槽可用 ≥120 GiB，`thala-ctl disk-guard` 已排程（D-04）；不足先 handoff。
 8. **負載**：記 `/proc/loadavg` 與他專案長跑容器數（只記，不操作）。
@@ -757,7 +757,8 @@ pub enum StatDefinitionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteVersionKind {
-    Full,      // reviewer／builder 可含 copilot mai-code-1.1-flash（m5-owner-3）
+    Full,      // 原路由：不含 codex，語意不變
+    FullWithCodex, // （實作期修訂，m5-owner-69，11-06 登記契約）：Full 的 builder 加 codex:gpt-6-luna，reviewer 不變
     NoCopilot, // 只含 claude 與 pi；僅在 owner 依 Q-D13 豁免 m5-owner-3a 時可安裝
 }
 
@@ -3979,6 +3980,11 @@ pub enum UnavailableReasonKind { OwnerDisabled, NotInstalled, LoginRequired, Oth
 3. **tier 與交付分工**（實作期修訂，m5-owner-69）：在 m5-owner-63 表追加 `codex:gpt-6-luna`＝Tier2（編排者暫定，T1 owner 簽署凍結），不加 sol／astra，ReviewerAboveBuilder 不變。編排者 2026-11-05 15:15 裁決：本項規格先行；(a) 容器 codex 預設 false 由 WP10-5 交付；(b) `cli_m5/trial_preflight.rs::route_roster` 納入驗收登記後的 codex 與相應 discovery／tier／包絡檢查；(c) `docker/generate-default-config.py` tier 表追加 luna Tier2，後兩項由 WP10 追加項交付。WP10 同時交付「WP18 全過並經編排者登記後，才翻容器 dispatch_enabled」的設定路徑（沿既有容器設定及編排者證據登記，不新增 pub 型別、DDL 或 CLI 旗標）。
 4. **目前程式核對**（實作期修訂，m5-owner-69）：本回寫基準 `b2fad51` 的 codex 出貨表仍為 true，`container_harness_table` 只改 sandbox argv，未覆寫派工閘；`route_roster` 只有 haiku／argon／copilot builder 與 argon／sonnet reviewer；預設 tier 表仍只有 m5-owner-63 四筆。這三項是上述 WP10 待交付差異，不是已完成，也不是本文件包停工理由；RC 全過、登記與啟用實證由 WP18／編排者提供，本包不代跑。
 
+5. **登記契約與凍結路由**（實作期修訂，m5-owner-69，11-06 登記契約）：本點取代前述「登記後凍結 Full」與「不新增 CLI 旗標」部分。`RouteVersionKind::FullWithCodex`（JSON `full_with_codex`）是既有 enum 的 additive 變體；`Full`／`NoCopilot` 語意不變。`route_roster(FullWithCodex)`＝Full 的 builder 加 `codex:gpt-6-luna`，reviewer 仍為 pi argon／claude sonnet；Tier3 sonnet 仍只當 reviewer，不加 sol／astra。T1 選定路由後不得中途更換。
+   - 登記載體為 host `docs/m5-exit/codex-acceptance.json`（與 freeze.json 同目錄），七欄：`rc_build_id`（64 位小寫 hex）、`f_cdx4`、`uid_recheck`、`f_egr9`（三欄須皆為字串 `"Pass"`）、`evidence_digest`（64 位小寫 hex）、`registered_by`、`registered_at`（後兩欄為非空字串）。由 WP18 取得 RC 實機證據、編排者登記；不新增 pub 型別、不進 store。
+   - host `thala-ctl m5 preflight` 只在凍結草稿 `FullWithCodex` 時讀登記，經 HostFacts 的 `codex_acceptance` 傳七欄原始值；壞檔傳 invalid 標記、缺檔不送。preflight 以 active 凍結優先、否則凍結草稿核對七欄及 RC build 綁定；缺檔、缺欄位、非 Pass 或 `rc_build_id` 不符一律 Fail。Full／NoCopilot 的 codex 列維持 Note、不讀此檔（若容器設定偷開 true 則 Fail）。
+   - 唯一設定翻轉入口為 host 執行 `python3 docker/generate-default-config.py <harness-dir> <output> --codex-acceptance FILE`。未給或檔案不合格 → codex `dispatch_enabled=false`，且不追加 codex tier；七欄合格才 true 並追加 luna Tier2；啟用後 tier 表 revision 為 `m5-owner-69`，codex 列的 evidence revision 亦為 `m5-owner-69`，避免與已載入的原 `m5-owner-63` 表發生同 revision 異內容拒絕。產生時驗登記形狀，與凍結 RC 的綁定由 preflight 核對；owner 將產出設定交付既有容器設定 bind（`/etc/thala/daemon.json`），依既有設定更新流程重啟 daemon 載入後須重跑 J13。不得手改容器設定翻開；容器內沒有其他啟用旗標或自動翻轉。普通測試不代表 RC 實機驗收已通過。
+
 #### WP11 實作期裁決（2026-10-23～10-28）
 
 本節記錄編排者裁決與 owner 裁決的實作期落點；已合併行為以 `63a6c30` 的程式核對。涉及 WP9、WP7、WP4 或 WP19 的事項只記錄責任與待交付契約，不把未合併接線視為 WP11 成果；§14.6 偏差列仍由 WP19 定稿。以下各條不新增型別或 DDL。
@@ -4267,7 +4273,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 | I-CP2 | r7b（m5-owner-32）：僅 copilot 真 CLI 的 `-p` argv 允許 prompt 本文；launch 紀錄仍只存檔案路徑，本文由 root 經 stdin 交 wrapper，log／ops 不得收本文（實作期修訂，見 §4.15a WP11） | copilot 表須以 `-p {prompt}` 開頭且恰一個佔位符；wrapper 不讀佔位路徑，僅最後 exec 時傳本文；其他 harness 表含 `{prompt}` 且 dispatch_enabled → 仍載入拒絕 | 出貨表＋wrapper | F-COP3 |
 | I-CP3 | copilot 實際回答 model 必須可觀測（C5）；session 宣告不算回答，有 pointer 不 fallback；損壞 JSON 協定行清 observed identity 並加 `OutputUnparseable`（實作期修訂，見 §4.15a WP11） | 不可觀測 → 不得 dispatch；收取時缺回答模型或多回答模型衝突 → fail-closed | 測試 | F-COP5 |
 | I-CX1 | 容器 codex job 必有 root 擁有、0444 的停用設定檔 | 寫入失敗 → launch 拒絕＋doctor | daemon | F-CDX1、F-CDX6 |
-| I-CX2 | （實作期修訂，m5-owner-69）：容器 codex 出貨預設停派；M5 RC 的 F-CDX4、codex 並行 UID 重驗與含 codex 的 F-EGR9 全過且經編排者登記前不得翻 true、不得進凍結路由（取代原 M6 時點） | `dispatch_enabled=false`；未過回原路由並回報 owner，全過登記後才 true 並納入凍結 `Full` | 出貨表＋preflight＋編排者登記 | F-CDX4、F-CDX5、F-ISO8、F-EGR9 |
+| I-CX2 | （實作期修訂，m5-owner-69，11-06 登記契約）：容器 codex 出貨預設停派；WP18 的 RC F-CDX4、codex 並行 UID 重驗、含 codex 的 F-EGR9 全 Pass 並由編排者登記後，才經 `generate-default-config.py --codex-acceptance FILE` 翻 true；T1 只能以 additive `FullWithCodex` 納入（Full／NoCopilot 不變）。登記七欄與驗證見 §4.15a WP10／WP18 契約追補第 5 點 | 未給或不合格檔 → false；FullWithCodex preflight 缺登記或 build 不符 → Fail；其他容器路徑不得翻開 | 出貨表＋preflight＋編排者登記 | F-CDX4、F-CDX5、F-ISO8、F-EGR9 |
 | I-CX3 | （實作期修訂，m5-owner-69）：凍結路由每個 harness＋model 都有 F-ISO8（真並行 UID 互不可讀）與 F-EGR9（無第三方外連）實機證據；`Full` 含驗收登記後的 codex:gpt-6-luna，取代原「codex 不在要求內」 | 缺任一 → 定稿 blocker（q）；未驗收 codex 不得納入凍結路由 | report＋preflight | F-RPT15 |
 | I-UID1 | 真並行下任一 job UID 讀不到其他 attempt 的 HOME／worktree／isolation／object 目錄 | 任一讀取成功 → FAIL | 驗收 | F-PAR2、F-ISO6、F-ISO8 |
 | I-CZ1 | exit-gate 只在 0 active job 時判定 | `RefusedActiveJobs` | CLI | F-CZ2 |

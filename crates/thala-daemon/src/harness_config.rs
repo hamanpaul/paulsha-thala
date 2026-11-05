@@ -23,28 +23,79 @@ const PARENT_MODE: u32 = 0o711;
 #[cfg(unix)]
 const ROOT_MODE: u32 = 0o1770;
 
+/// host 登記的形狀與 RC build 綁定；不讀容器檔案、不信任單一「已登記」布林。
+/// 回傳前不回顯任何 host 檔案內容。
+fn codex_acceptance_matches(
+    acceptance: Option<&serde_json::Value>,
+    build: thala_domain::ids::BuildId,
+) -> bool {
+    let Some(record) = acceptance.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let text = |key| record.get(key).and_then(serde_json::Value::as_str);
+    let digest = |value: Option<&str>| {
+        value.is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    };
+    text("rc_build_id") == Some(build.0.to_string().as_str())
+        && ["f_cdx4", "uid_recheck", "f_egr9"]
+            .iter()
+            .all(|key| text(key) == Some("Pass"))
+        && digest(text("evidence_digest"))
+        && ["registered_by", "registered_at"]
+            .iter()
+            .all(|key| text(key).is_some_and(|s| !s.trim().is_empty()))
+}
+
 /// 判定容器 codex 的 M5 派工閘；local 部署不受此閘約束。
-pub fn codex_container_dispatch_readiness(config: &DaemonConfig) -> (ReadinessOutcomeKind, String) {
-    use ReadinessOutcomeKind::{Fail, Note};
+/// FullWithCodex 只由 T1 凍結選定；驗收登記不能動態更改 roster。
+pub fn codex_container_dispatch_readiness(
+    config: &DaemonConfig,
+    freeze: Option<&thala_domain::measurement::MeasurementFreezeRecord>,
+    acceptance: Option<&serde_json::Value>,
+) -> (ReadinessOutcomeKind, String) {
+    use thala_domain::measurement::RouteVersionKind;
+    use ReadinessOutcomeKind::{Fail, Note, Pass};
 
     if config.deployment != DeploymentKind::Container {
         return (Note, "Local 部署不適用".to_owned());
     }
-
     let codex_enabled = config
         .harness_tables
         .iter()
-        .find(|table| table.harness == HarnessKind::Codex)
-        .is_some_and(|table| table.dispatch_enabled);
+        .any(|table| table.harness == HarnessKind::Codex && table.dispatch_enabled);
+    if let Some(freeze) = freeze.filter(|f| f.route_version == RouteVersionKind::FullWithCodex) {
+        if !codex_acceptance_matches(acceptance, freeze.rc_build_id) {
+            return (
+                Fail,
+                "容器 codex 驗收登記缺失、不合格或 rc_build_id 與凍結不符（I-CX2、m5-owner-69）"
+                    .into(),
+            );
+        }
+        return if codex_enabled {
+            (
+                Pass,
+                "容器 codex RC 驗收已登記，FullWithCodex 派工已啟用（m5-owner-69）".into(),
+            )
+        } else {
+            (
+                Fail,
+                "FullWithCodex 已凍結但容器 codex 尚未啟用派工（I-CX2）".into(),
+            )
+        };
+    }
     if codex_enabled {
         (
             Fail,
-            "容器 codex 在 M6 codex 驗收前不得派工（I-CX2）".to_owned(),
+            "容器 codex 驗收登記並凍結 FullWithCodex 前不得派工（I-CX2、m5-owner-69）".into(),
         )
     } else {
         (
             Note,
-            "容器 codex 停派至 M6 codex 驗收（m5-owner-5、m5-owner-62）".to_owned(),
+            "容器 codex 停派至 RC 驗收登記並凍結 FullWithCodex（m5-owner-69）".into(),
         )
     }
 }
@@ -377,7 +428,7 @@ mod tests {
         let config = test_config(temp.path(), DeploymentKind::Local);
 
         assert_eq!(
-            codex_container_dispatch_readiness(&config),
+            codex_container_dispatch_readiness(&config, None, None),
             (
                 thala_domain::trial::ReadinessOutcomeKind::Note,
                 "Local 部署不適用".to_owned()

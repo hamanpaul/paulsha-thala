@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Generate the image-owned default DaemonConfig from shipped command tables."""
 
+import argparse
 import json
 import pathlib
-import sys
+import re
 
 # The single M4 pi API profile (provider Anthropic, model claude-haiku-5-5 for testing).
 PI_PROFILE = "anthropic"
@@ -18,20 +19,41 @@ PI_RESERVE_KILO_TOKENS_PER_JOB = 200
 CODEX_CONTAINER_SANDBOX = "danger-full-access"
 
 
-# m5-owner-63 tier table (Q-B5): codex is not in the trial (m5-owner-62); Tier3 is reviewer-only.
+# m5-owner-63/-69: Tier3 remains reviewer-only. Codex luna is Tier2 only after
+# WP18 RC acceptance is registered (replaces m5-owner-62 exclusion).
 TIER_TABLE_REVISION = "m5-owner-63"
+CODEX_TIER_TABLE_REVISION = "m5-owner-69"
 
 
-def tier_entry(harness, model, tier):
+def tier_entry(harness, model, tier, revision=TIER_TABLE_REVISION):
     return {
         "agent_model": {"harness": harness, "model": model},
         "tier": tier,
         "evidence_source": "owner_assignment",
-        "evidence_revision": TIER_TABLE_REVISION,
+        "evidence_revision": revision,
     }
 
 
-def container_harness_table(table):
+def codex_acceptance_valid(path):
+    """Host registration only; preflight additionally binds rc_build_id to T1 freeze."""
+    if path is None:
+        return False
+    try:
+        record = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    return (
+        all(record.get(key) == "Pass" for key in ("f_cdx4", "uid_recheck", "f_egr9"))
+        and all(isinstance(record.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", record[key])
+                for key in ("rc_build_id", "evidence_digest"))
+        and all(isinstance(record.get(key), str) and record[key].strip()
+                for key in ("registered_by", "registered_at"))
+    )
+
+
+def container_harness_table(table, codex_accepted=False):
     """Return the container-deployment view of a shipped harness table."""
     if table.get("harness") != "codex":
         return table
@@ -52,15 +74,18 @@ def container_harness_table(table):
     ]
     # m5-owner-5/-62 established fail-closed container stop; m5-owner-69 allows
     # enabling only after WP18 evidence is accepted and registered.
-    return {**table, "launch_argv": argv, "dispatch_enabled": False}
+    return {**table, "launch_argv": argv, "dispatch_enabled": bool(codex_accepted)}
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: generate-default-config.py <harness-dir> <output>")
-
-    harness_dir = pathlib.Path(sys.argv[1])
-    output = pathlib.Path(sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("harness_dir", type=pathlib.Path)
+    parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    args = parser.parse_args()
+    harness_dir = args.harness_dir
+    output = args.output
+    codex_accepted = codex_acceptance_valid(args.codex_acceptance)
     # The container launch path leases from uid_pools; persona_uids alone is Local-only.
     # Use the same image-owned assignments that create-accounts.py consumes.
     uid_pairs = {}
@@ -82,7 +107,7 @@ def main() -> int:
             raise SystemExit(
                 f"generate-default-config: missing shipped harness table: {table_path}"
             ) from None
-        harness_tables.append(container_harness_table(json.loads(table_json)))
+        harness_tables.append(container_harness_table(json.loads(table_json), codex_accepted))
     config = {
         "paths": {
             "state_dir": "/state",
@@ -139,13 +164,13 @@ def main() -> int:
         "egress_sampling": True,
         "reviewer_tier_rule": "reviewer_above_builder",
         "capability_tiers": {
-            "revision": TIER_TABLE_REVISION,
+            "revision": CODEX_TIER_TABLE_REVISION if codex_accepted else TIER_TABLE_REVISION,
             "entries": [
                 tier_entry("claude", "claude-haiku-5-5", "tier1"),
                 tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
                 tier_entry("pi", "gemini-4-argon", "tier2"),
                 tier_entry("claude", "claude-sonnet-5-5", "tier3"),
-            ],
+            ] + ([tier_entry("codex", "gpt-6-luna", "tier2", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
         },
         "repo_id": "",
         "discovery_interval_secs": 600,

@@ -1434,7 +1434,13 @@ fn compare_allowance_json(
     }
     let value: serde_json::Value = serde_json::from_str(document)
         .map_err(|error| format!("invalid allowance JSON: {error}"))?;
-    let document_object = exact_object(&value, &["baseline", "entries"], "document")?;
+    // 2026-11-06 owner ruling: category (c) remains explicitly pending,
+    // with the same exact entry schema and matching rules as approved entries.
+    let mut document_fields = vec!["baseline", "entries"];
+    if value.get("pending_owner_review").is_some() {
+        document_fields.push("pending_owner_review");
+    }
+    let document_object = exact_object(&value, &document_fields, "document")?;
     let document_baseline = string_field(document_object, "baseline", "document")?;
     if document_baseline != baseline {
         return Err(format!(
@@ -1445,6 +1451,22 @@ fn compare_allowance_json(
         .get("entries")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "allowance document field entries must be an array".to_owned())?;
+    let mut entries_value = entries_value.clone();
+    if let Some(pending) = document_object.get("pending_owner_review") {
+        let pending = pending
+            .as_array()
+            .ok_or_else(|| "pending_owner_review must be an array".to_owned())?;
+        for entry in pending {
+            let locator = entry
+                .pointer("/authorization/locator")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "pending entry must have an authorization locator".to_owned())?;
+            if !locator.contains("pending owner review") || !locator.contains("2026-11-06") {
+                return Err("pending entry must identify the 2026-11-06 ruling and remain pending owner review".to_owned());
+            }
+        }
+        entries_value.extend_from_slice(pending);
+    }
     let mut entries = Vec::with_capacity(entries_value.len());
     let mut baseline_ids = BTreeSet::new();
     let mut candidate_ids = BTreeSet::new();
@@ -5021,4 +5043,327 @@ mod right;\n\
         err.to_string().contains("crates/demo/tests/non_fn.rs"),
         "{err}"
     );
+}
+
+// CC9-4e: use the source, inventory and mechanical-default proofs from CC9-4a..d.
+// The manifest is never consulted to decide which live units differ.
+#[allow(clippy::type_complexity)]
+fn live_allowance_deviations() -> (
+    Vec<TestUnit>,
+    Vec<AllowanceDelta>,
+    BTreeMap<(String, String), String>,
+) {
+    let sources = load_f_chd12_sources().expect("load fixed F-CHD12 baseline and worktree");
+    let baseline = inventory_baseline_sources(&sources).expect("identify every baseline test");
+    let candidate = inventory_candidate_sources(&manifest_repository_root(), &sources)
+        .expect("identify every live test");
+    let inventory = diff_inventories(&baseline, &candidate);
+    let mut baseline_structs = Vec::new();
+    let mut candidate_structs = Vec::new();
+    let mut declarations = String::new();
+    for source in &sources {
+        baseline_structs.extend(struct_declarations(
+            &source.baseline_text,
+            &source.relative_path,
+        ));
+        if let Some(text) = candidate_text_for(source) {
+            candidate_structs.extend(struct_declarations(text, &source.relative_path));
+            declarations.push_str(text);
+            declarations.push('\n');
+        }
+    }
+    let defaults = default_types(&declarations, &candidate_structs);
+    let mut proofs = BTreeSet::new();
+    let mut observed = Vec::new();
+    let mut matched = BTreeSet::new();
+    let mut exact_matches = 0;
+    let mut collections = BTreeMap::new();
+    let baseline_roots: BTreeSet<&str> = baseline
+        .iter()
+        .flat_map(|unit| unit.sources.iter())
+        .filter_map(|chain| chain.first().map(|link| link.path.as_str()))
+        .collect();
+    for old in &baseline {
+        let exact: Vec<_> = candidate
+            .iter()
+            .filter(|new| {
+                new.physical_path == old.physical_path
+                    && new.module_path == old.module_path
+                    && new.name == old.name
+            })
+            .collect();
+        assert!(
+            exact.len() <= 1,
+            "ambiguous baseline unit {}:{}",
+            old.physical_path,
+            old.line
+        );
+        let new = if let Some(new) = exact.first() {
+            exact_matches += 1;
+            *new
+        } else {
+            // These two schema-registration renames are independently identified
+            // by CC9-4c; every other missing unit fails, including a deleted test.
+            let name = match old.name.as_str() {
+                "empty_database_migrates_to_user_version_5" => {
+                    "empty_database_migrates_to_user_version_6"
+                }
+                "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005" => {
+                    "shipped_migration_list_is_exactly_0001_to_0006"
+                }
+                _ => panic!(
+                    "unmatched baseline unit {} [{}] {}:{}",
+                    old.physical_path, old.module_path, old.name, old.line
+                ),
+            };
+            let renamed: Vec<_> = candidate
+                .iter()
+                .filter(|new| {
+                    new.physical_path == old.physical_path
+                        && new.module_path == old.module_path
+                        && new.name == name
+                })
+                .collect();
+            assert_eq!(
+                renamed.len(),
+                1,
+                "schema rename must have exactly one live target"
+            );
+            renamed[0]
+        };
+        assert!(
+            matched.insert((&new.physical_path, &new.module_path, &new.name)),
+            "duplicate live unit match"
+        );
+        let mut kinds = BTreeSet::new();
+        if new.name != old.name {
+            kinds.insert("rename".to_owned());
+        }
+        let violations = verified_additive_field_violations_with_declarations(
+            &baseline_structs,
+            &candidate_structs,
+            &defaults,
+            &test_body_tokens(old),
+            &test_body_tokens(new),
+            &mut proofs,
+        );
+        let collection_changed = inventory.condition_changes.iter().any(|unit| {
+            unit.physical_path == new.physical_path
+                && unit.module_path == new.module_path
+                && unit.name == new.name
+        });
+        if !violations.is_empty() || old.attributes != new.attributes || collection_changed {
+            kinds.insert("expectation".to_owned());
+        }
+        if !kinds.is_empty() {
+            let delta = allowance_delta(
+                &old.physical_path,
+                &old.module_path,
+                &old.name,
+                &new.physical_path,
+                &new.name,
+                &kinds.iter().map(String::as_str).collect::<Vec<_>>(),
+                &complete_unit_tokens(old),
+                &complete_unit_tokens(new),
+                old.line,
+                new.line,
+            );
+            let collection = format!(
+                "collection={}",
+                serde_json::json!([
+                    collection_signature(&old.sources, None),
+                    collection_signature(&new.sources, Some(&baseline_roots))
+                ])
+            );
+            collections.insert(
+                (
+                    delta.path.clone(),
+                    qualified_unit(&delta.module_path, &delta.unit),
+                ),
+                collection.clone(),
+            );
+            eprintln!(
+                "F-CHD12-LIVE {}",
+                serde_json::json!({
+                    "path": delta.path, "unit": qualified_unit(&delta.module_path, &delta.unit),
+                    "candidate_path": delta.candidate_path,
+                    "candidate_unit": qualified_unit(&delta.module_path, &delta.candidate_unit),
+                    "kinds": delta.kinds, "before_tokens": delta.before_tokens, "after_tokens": delta.after_tokens,
+                    "baseline_line": delta.baseline_line, "candidate_line": delta.candidate_line,
+                    "collection_changed": collection_changed, "collection": collection
+                })
+            );
+            observed.push(delta);
+        }
+    }
+    eprintln!("F-CHD12-SCAN baseline={} candidate={} exact_matches={} missing={} rename_candidates={} matched={} deviations={} mechanical_field_proofs={}",
+        baseline.len(), candidate.len(), exact_matches, inventory.missing.len(),
+        inventory.rename_candidates.len(), matched.len(), observed.len(), proofs.len());
+    for proof in proofs {
+        eprintln!("F-CHD12-MECHANICAL {proof}");
+    }
+    (baseline, observed, collections)
+}
+
+#[test]
+fn m5_chd12_allowed_manifest_matches_verified_live_deviations() {
+    let (baseline, observed, collections) = live_allowance_deviations();
+    let path = manifest_repository_root().join("crates/thala-store/tests/m5_chd12_allowed.json");
+    let document =
+        read_allowance_json(&path).expect("checked-in verified allowance manifest must exist");
+    verify_live_allowance_provenance(&document, &collections);
+    compare_allowance_json(F_CHD12_BASELINE_REVISION, &observed, &baseline, &document)
+        .unwrap_or_else(|error| panic!("live F-CHD12 allowance mismatch: {error}"));
+}
+
+#[test]
+fn m5_chd12_allowed_manifest_removal_exposes_corresponding_deviation() {
+    let (baseline, observed, collections) = live_allowance_deviations();
+    let path = manifest_repository_root().join("crates/thala-store/tests/m5_chd12_allowed.json");
+    let document =
+        read_allowance_json(&path).expect("checked-in verified allowance manifest must exist");
+    verify_live_allowance_provenance(&document, &collections);
+    compare_allowance_json(F_CHD12_BASELINE_REVISION, &observed, &baseline, &document)
+        .expect("unmodified manifest must match the actual source first");
+    let mut copy: serde_json::Value = serde_json::from_str(&document).expect("manifest JSON");
+    for section in ["entries", "pending_owner_review"] {
+        let entries = copy[section].as_array_mut().expect("manifest section");
+        assert!(
+            !entries.is_empty(),
+            "removal must exercise a real {section} entry"
+        );
+        let removed = entries.remove(0);
+        let error = compare_allowance_json(
+            F_CHD12_BASELINE_REVISION,
+            &observed,
+            &baseline,
+            &copy.to_string(),
+        )
+        .expect_err("removing a live allowance must expose that real deviation");
+        assert!(error.contains("unlisted deviation"), "{error}");
+        assert!(error.contains(removed["path"].as_str().unwrap()), "{error}");
+        assert!(
+            error.contains(
+                removed["candidate_unit"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit("::")
+                    .next()
+                    .unwrap()
+            ),
+            "{error}"
+        );
+        copy[section]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, removed.clone());
+        compare_allowance_json(
+            F_CHD12_BASELINE_REVISION,
+            &observed,
+            &baseline,
+            &copy.to_string(),
+        )
+        .expect("restoring only the memory copy must restore exact coverage");
+        let remaining: Vec<_> = observed
+            .iter()
+            .filter(|delta| {
+                delta.path != removed["path"].as_str().unwrap()
+                    || qualified_unit(&delta.module_path, &delta.unit)
+                        != removed["unit"].as_str().unwrap()
+            })
+            .cloned()
+            .collect();
+        assert_eq!(remaining.len() + 1, observed.len());
+        let error = compare_allowance_json(
+            F_CHD12_BASELINE_REVISION,
+            &remaining,
+            &baseline,
+            &copy.to_string(),
+        )
+        .expect_err("approved and pending entries must both fail when stale");
+        assert!(error.contains("stale allowance"), "{error}");
+    }
+    // Pending is a strict section, not a wildcard or a replacement for provenance.
+    let mut malformed = copy.clone();
+    malformed["pending_owner_review"] = serde_json::json!({});
+    assert!(compare_allowance_json(
+        F_CHD12_BASELINE_REVISION,
+        &observed,
+        &baseline,
+        &malformed.to_string()
+    )
+    .is_err());
+    malformed = copy.clone();
+    malformed["pending_owner_review"][0]["authorization"]["locator"] =
+        serde_json::json!("2026-11-06");
+    assert!(compare_allowance_json(
+        F_CHD12_BASELINE_REVISION,
+        &observed,
+        &baseline,
+        &malformed.to_string()
+    )
+    .is_err());
+    malformed = copy.clone();
+    malformed["pending_owner_review"][0]["after_tokens"] = serde_json::json!("changed expectation");
+    assert!(compare_allowance_json(
+        F_CHD12_BASELINE_REVISION,
+        &observed,
+        &baseline,
+        &malformed.to_string()
+    )
+    .is_err());
+    assert_eq!(
+        read_allowance_json(&path).unwrap(),
+        document,
+        "checked-in manifest must never be mutated"
+    );
+}
+
+fn verify_live_allowance_provenance(
+    document: &str,
+    collections: &BTreeMap<(String, String), String>,
+) {
+    let value: serde_json::Value = serde_json::from_str(document).expect("allowance JSON");
+    let root = manifest_repository_root();
+    let mut commits = BTreeSet::new();
+    for section in ["entries", "pending_owner_review"] {
+        let Some(entries) = value.get(section) else {
+            continue;
+        };
+        for entry in entries
+            .as_array()
+            .expect("allowance section must be an array")
+        {
+            let path = entry["path"].as_str().expect("entry path");
+            let unit = entry["unit"].as_str().expect("entry unit");
+            let locator = entry["authorization"]["locator"]
+                .as_str()
+                .expect("entry authorization locator");
+            assert!(locator.contains("WP"), "missing WP for {path} [{unit}]");
+            let entry_commits: Vec<_> = locator
+                .split(|character: char| !character.is_ascii_hexdigit())
+                .filter(|word| word.len() == 40)
+                .collect();
+            assert!(
+                !entry_commits.is_empty(),
+                "missing introducing commit for {path} [{unit}]"
+            );
+            commits.extend(entry_commits.into_iter().map(str::to_owned));
+            let collection = collections
+                .get(&(path.to_owned(), unit.to_owned()))
+                .unwrap_or_else(|| panic!("stale collection provenance for {path} [{unit}]"));
+            assert!(
+                locator.contains(collection),
+                "changed collection conditions for {path} [{unit}]"
+            );
+        }
+    }
+    for commit in commits {
+        let output = git_output(&root, &["merge-base", "--is-ancestor", &commit, "HEAD"])
+            .expect("verify introducing commit in actual candidate history");
+        assert!(
+            output.status.success(),
+            "introducing commit is not in candidate history: {commit}"
+        );
+    }
 }

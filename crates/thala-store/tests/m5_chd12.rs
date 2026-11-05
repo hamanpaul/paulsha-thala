@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 struct Token {
@@ -157,28 +159,32 @@ fn lex(source: &str) -> Result<Vec<Token>, usize> {
 }
 
 fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
-    let after = quote + 1;
-    if bytes.get(after) == Some(&b'\\') {
-        let mut cursor = after + 1;
-        while cursor < bytes.len() {
-            if bytes[cursor] == b'\\' {
-                cursor = (cursor + 2).min(bytes.len());
-            } else if bytes[cursor] == b'\'' {
-                return Some(cursor + 1);
-            } else {
+    let mut cursor = quote + 1;
+    if bytes.get(cursor) == Some(&b'\\') {
+        cursor += 1;
+        match bytes.get(cursor)? {
+            b'x' => cursor += 3,
+            b'u' => {
+                cursor += 1;
+                if bytes.get(cursor) != Some(&b'{') {
+                    return None;
+                }
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor] != b'}' {
+                    cursor += 1;
+                }
                 cursor += 1;
             }
+            _ => cursor += 1,
         }
-        return None;
+    } else {
+        let ch = std::str::from_utf8(bytes.get(cursor..)?)
+            .ok()?
+            .chars()
+            .next()?;
+        cursor += ch.len_utf8();
     }
-    std::str::from_utf8(bytes.get(after..)?)
-        .ok()?
-        .chars()
-        .next()
-        .and_then(|ch| {
-            let end = after + ch.len_utf8();
-            (bytes.get(end) == Some(&b'\'')).then_some(end + 1)
-        })
+    (bytes.get(cursor) == Some(&b'\'')).then_some(cursor + 1)
 }
 
 fn delimiter_pairs(tokens: &[Token]) -> Result<Vec<Option<usize>>, usize> {
@@ -1256,4 +1262,1904 @@ fn m5_chd12_source_loader_reads_worktree_and_rejects_missing_baseline() {
     assert_read_errors_fail();
     assert_disk_candidate_beats_head_then_restores();
     assert_formal_worktree_baseline_loads();
+}
+
+/// One collected test function. Identity is the physical path, the in-file module path, and the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TestUnit {
+    physical_path: String,
+    module_path: String,
+    name: String,
+    line: usize,
+    tokens: String,
+    attributes: Vec<String>,
+    sources: Vec<Vec<ConditionLink>>,
+}
+
+/// One import or module step that decides whether a unit is collected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConditionLink {
+    path: String,
+    line: usize,
+    kind: &'static str,
+    name: String,
+    conditions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InventoryDiff {
+    missing: Vec<TestUnit>,
+    rename_candidates: Vec<TestUnit>,
+    attribute_changes: Vec<TestUnit>,
+    condition_changes: Vec<TestUnit>,
+}
+
+#[derive(Debug)]
+enum InventoryError {
+    Parse {
+        path: String,
+        line: usize,
+        detail: String,
+    },
+    Empty,
+}
+
+impl std::fmt::Display for InventoryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse { path, line, detail } => write!(formatter, "{path}:{line}: {detail}"),
+            Self::Empty => write!(formatter, "inventory contains no test units"),
+        }
+    }
+}
+
+impl std::error::Error for InventoryError {}
+
+struct ParsedFile<'a> {
+    text: &'a str,
+    tokens: Vec<Token>,
+    pairs: Vec<Option<usize>>,
+}
+
+type SourceMap<'a> = BTreeMap<String, Arc<ParsedFile<'a>>>;
+
+#[derive(Clone, Debug)]
+struct ParsedAttr {
+    compact: String,
+    kind: AttrKind,
+    test_marker: bool,
+}
+
+#[derive(Clone, Debug)]
+enum AttrKind {
+    Cfg,
+    Path(String),
+    Plain,
+}
+
+#[derive(Clone)]
+struct ScanScope {
+    path: String,
+    module_path: String,
+    file_dir: String,
+    mod_dir: String,
+    chain: Vec<ConditionLink>,
+}
+
+struct Enter {
+    path: String,
+    module_path: String,
+    mod_dir_override: Option<String>,
+    chain: Vec<ConditionLink>,
+    crate_root: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    path: String,
+    module_path: String,
+    mod_dir: String,
+    crate_root: bool,
+}
+
+struct Walk<'a, 's> {
+    files: &'s SourceMap<'a>,
+    units: &'s mut Vec<TestUnit>,
+    stack: &'s mut Vec<String>,
+    cache: HashMap<CacheKey, Vec<TestUnit>>,
+}
+
+enum ItemEnd {
+    Body(usize),
+    Semi(usize),
+}
+
+fn line_number(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())]
+        .bytes()
+        .filter(|item| *item == b'\n')
+        .count()
+        + 1
+}
+
+fn parse_byte(path: &str, text: &str, byte: usize, detail: impl Into<String>) -> InventoryError {
+    InventoryError::Parse {
+        path: path.to_owned(),
+        line: line_number(text, byte),
+        detail: detail.into(),
+    }
+}
+
+fn token_at<'a>(file: &'a ParsedFile<'_>, index: usize) -> &'a str {
+    file.tokens
+        .get(index)
+        .map(|token| token.text.as_str())
+        .unwrap_or("")
+}
+
+fn parse_at(
+    file: &ParsedFile<'_>,
+    path: &str,
+    index: usize,
+    detail: impl Into<String>,
+) -> InventoryError {
+    let byte = file
+        .tokens
+        .get(index)
+        .map(|token| token.start)
+        .unwrap_or(file.text.len());
+    parse_byte(path, file.text, byte, detail)
+}
+
+fn is_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(ch) if ch == '_' || ch.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn unescape_string(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn string_literal(text: &str) -> Option<String> {
+    let mut body = text;
+    if let Some(rest) = body.strip_prefix('b').or_else(|| body.strip_prefix('c')) {
+        if rest.starts_with('r') || rest.starts_with('"') {
+            body = rest;
+        }
+    }
+    if let Some(rest) = body.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|byte| *byte == b'#').count();
+        let rest = rest[hashes..].strip_prefix('"')?;
+        let suffix = "#".repeat(hashes);
+        let rest = rest.strip_suffix(&suffix)?.strip_suffix('"')?;
+        return Some(rest.to_owned());
+    }
+    let rest = body.strip_prefix('"')?.strip_suffix('"')?;
+    Some(unescape_string(rest))
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rfind('/').map(|index| &path[..index]).unwrap_or("")
+}
+
+fn file_name(path: &str) -> &str {
+    path.rfind('/')
+        .map(|index| &path[index + 1..])
+        .unwrap_or(path)
+}
+
+fn join_path(dir: &str, rel: &str) -> String {
+    let mut parts = Vec::new();
+    if !dir.is_empty() {
+        parts.extend(dir.split('/').filter(|part| !part.is_empty()));
+    }
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Crate roots keep the file's directory. Other `name.rs` files use `name/` as the module directory.
+fn module_directory(file: &str, crate_root: bool) -> String {
+    let dir = parent_dir(file);
+    let name = file_name(file);
+    if crate_root || name == "mod.rs" || name == "lib.rs" || name == "main.rs" {
+        return dir.to_owned();
+    }
+    let stem = name.strip_suffix(".rs").unwrap_or(name);
+    if dir.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{dir}/{stem}")
+    }
+}
+
+fn is_crate_root(path: &str) -> bool {
+    let mut parts = path.split('/');
+    if parts.next() != Some("crates") || parts.next().is_none() {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    match rest.as_slice() {
+        ["src", "lib.rs"] | ["src", "main.rs"] => true,
+        ["src", "bin", file] if file.ends_with(".rs") => true,
+        ["tests", file] if file.ends_with(".rs") => true,
+        ["tests", _, "main.rs"] => true,
+        _ => false,
+    }
+}
+
+fn extend_module(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}::{name}")
+    }
+}
+
+fn condition_link(
+    path: &str,
+    line: usize,
+    kind: &'static str,
+    name: &str,
+    conditions: Vec<String>,
+) -> ConditionLink {
+    ConditionLink {
+        path: path.to_owned(),
+        line,
+        kind,
+        name: name.to_owned(),
+        conditions,
+    }
+}
+
+fn close_of(
+    file: &ParsedFile<'_>,
+    path: &str,
+    open: usize,
+    end: usize,
+) -> Result<usize, InventoryError> {
+    let close = file
+        .pairs
+        .get(open)
+        .and_then(|pair| *pair)
+        .ok_or_else(|| parse_at(file, path, open, "unclosed delimiter"))?;
+    if close >= end {
+        return Err(parse_at(
+            file,
+            path,
+            open,
+            "delimiter crosses the item range",
+        ));
+    }
+    Ok(close)
+}
+
+fn consume_angles(
+    file: &ParsedFile<'_>,
+    path: &str,
+    mut index: usize,
+    end: usize,
+) -> Result<usize, InventoryError> {
+    let mut depth = 0i32;
+    while index < end {
+        match token_at(file, index) {
+            "(" | "[" | "{" => {
+                let close = close_of(file, path, index, end)?;
+                index = close + 1;
+            }
+            "<" => {
+                depth += 1;
+                index += 1;
+            }
+            ">" => {
+                let prev = if index == 0 {
+                    ""
+                } else {
+                    token_at(file, index - 1)
+                };
+                if prev == "-" || prev == "=" {
+                    index += 1;
+                    continue;
+                }
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return Ok(index);
+                }
+                if depth < 0 {
+                    return Err(parse_at(file, path, index, "unbalanced generic"));
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    Err(parse_at(file, path, index, "unclosed generic"))
+}
+
+fn find_body_or_semi(
+    file: &ParsedFile<'_>,
+    path: &str,
+    mut index: usize,
+    end: usize,
+) -> Result<ItemEnd, InventoryError> {
+    while index < end {
+        match token_at(file, index) {
+            "<" => index = consume_angles(file, path, index, end)?,
+            "(" | "[" => {
+                let close = close_of(file, path, index, end)?;
+                index = close + 1;
+            }
+            "{" => return Ok(ItemEnd::Body(index)),
+            ";" => return Ok(ItemEnd::Semi(index)),
+            _ => index += 1,
+        }
+    }
+    Err(parse_at(file, path, index, "item has no body or semicolon"))
+}
+
+fn skip_to_semi(
+    file: &ParsedFile<'_>,
+    path: &str,
+    mut index: usize,
+    end: usize,
+) -> Result<usize, InventoryError> {
+    while index < end {
+        match token_at(file, index) {
+            ";" => return Ok(index + 1),
+            "(" | "[" | "{" => {
+                let close = close_of(file, path, index, end)?;
+                index = close + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    Err(parse_at(file, path, index, "item has no semicolon"))
+}
+
+fn skip_braced_item(
+    file: &ParsedFile<'_>,
+    path: &str,
+    index: usize,
+    end: usize,
+) -> Result<usize, InventoryError> {
+    match find_body_or_semi(file, path, index, end)? {
+        ItemEnd::Semi(semi) => Ok(semi + 1),
+        ItemEnd::Body(open) => Ok(close_of(file, path, open, end)? + 1),
+    }
+}
+
+fn function_fn_index(tokens: &[Token], index: usize, end: usize) -> Option<usize> {
+    let mut cursor = index;
+    loop {
+        if cursor >= end {
+            return None;
+        }
+        match tokens[cursor].text.as_str() {
+            "const" | "async" | "unsafe" => cursor += 1,
+            "extern" => {
+                cursor += 1;
+                if cursor < end && string_literal(&tokens[cursor].text).is_some() {
+                    cursor += 1;
+                }
+            }
+            "fn" => return Some(cursor),
+            _ => return None,
+        }
+    }
+}
+
+fn cfg_attr_assigns_path(tokens: &[Token], start: usize, end: usize) -> bool {
+    let mut index = start;
+    while index + 1 < end {
+        if tokens[index].text == "path" && tokens[index + 1].text == "=" {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn path_attribute_value(tokens: &[Token], start: usize, close: usize) -> Result<String, String> {
+    if tokens.get(start).map(|token| token.text.as_str()) != Some("path")
+        || tokens.get(start + 1).map(|token| token.text.as_str()) != Some("=")
+    {
+        return Err("unrecognized path attribute".to_owned());
+    }
+    let Some(value) = tokens
+        .get(start + 2)
+        .and_then(|token| string_literal(&token.text))
+    else {
+        return Err("path attribute value is not a string literal".to_owned());
+    };
+    if value.is_empty() || start + 3 != close {
+        return Err("unrecognized path attribute".to_owned());
+    }
+    Ok(value)
+}
+
+fn token_str(tokens: &[Token], index: usize) -> &str {
+    tokens
+        .get(index)
+        .map(|token| token.text.as_str())
+        .unwrap_or("")
+}
+
+/// The lexer keeps `::` as two `:` tokens.
+fn is_colon_colon(tokens: &[Token], index: usize) -> bool {
+    token_str(tokens, index) == ":" && token_str(tokens, index + 1) == ":"
+}
+
+fn attribute_marks_test(tokens: &[Token], open: usize, close: usize) -> bool {
+    let mut index = open + 1;
+    let first = token_str(tokens, index);
+    if !is_ident(first) || first == "cfg" || first == "cfg_attr" {
+        return false;
+    }
+    let mut last = first;
+    index += 1;
+    while is_colon_colon(tokens, index)
+        && index + 2 < close
+        && is_ident(token_str(tokens, index + 2))
+    {
+        last = token_str(tokens, index + 2);
+        index += 3;
+    }
+    last == "test"
+}
+
+fn parse_attr(
+    file: &ParsedFile<'_>,
+    path: &str,
+    index: usize,
+    inner: bool,
+) -> Result<(usize, ParsedAttr), InventoryError> {
+    if token_at(file, index) != "#" {
+        return Err(parse_at(file, path, index, "expected an attribute"));
+    }
+    let mut cursor = index + 1;
+    if inner {
+        if token_at(file, cursor) != "!" {
+            return Err(parse_at(file, path, index, "expected an inner attribute"));
+        }
+        cursor += 1;
+    }
+    if token_at(file, cursor) != "[" {
+        return Err(parse_at(
+            file,
+            path,
+            index,
+            "attribute is not a bracket form",
+        ));
+    }
+    let open = cursor;
+    let close = close_of(file, path, open, file.tokens.len())?;
+    let end = close + 1;
+    let first = token_at(file, open + 1);
+    if first == "cfg_attr" && cfg_attr_assigns_path(&file.tokens, open + 1, close) {
+        return Err(parse_at(
+            file,
+            path,
+            index,
+            "cfg_attr path assignment is not a recognized import form",
+        ));
+    }
+    let kind = if first == "path" {
+        let value = path_attribute_value(&file.tokens, open + 1, close)
+            .map_err(|detail| parse_at(file, path, index, detail))?;
+        AttrKind::Path(value)
+    } else if first == "cfg" || first == "cfg_attr" {
+        AttrKind::Cfg
+    } else {
+        AttrKind::Plain
+    };
+    Ok((
+        end,
+        ParsedAttr {
+            compact: compact(&file.tokens, index..end),
+            kind,
+            test_marker: attribute_marks_test(&file.tokens, open, close),
+        },
+    ))
+}
+
+fn parse_outer_attrs(
+    file: &ParsedFile<'_>,
+    path: &str,
+    index: &mut usize,
+    end: usize,
+) -> Result<Vec<ParsedAttr>, InventoryError> {
+    let mut attrs = Vec::new();
+    while *index < end && token_at(file, *index) == "#" {
+        if token_at(file, *index + 1) == "!" {
+            return Err(parse_at(
+                file,
+                path,
+                *index,
+                "inner attribute is only valid at the start of a module",
+            ));
+        }
+        let (next, attr) = parse_attr(file, path, *index, false)?;
+        if next <= *index {
+            return Err(parse_at(
+                file,
+                path,
+                *index,
+                "attribute parser did not advance",
+            ));
+        }
+        *index = next;
+        attrs.push(attr);
+    }
+    Ok(attrs)
+}
+
+fn partition_attrs(attrs: &[ParsedAttr]) -> Result<(Vec<String>, Option<String>, bool), String> {
+    let mut conditions = Vec::new();
+    let mut path = None;
+    let mut test_marker = false;
+    for attr in attrs {
+        test_marker |= attr.test_marker;
+        match &attr.kind {
+            AttrKind::Cfg => conditions.push(attr.compact.clone()),
+            AttrKind::Path(value) => {
+                if path.is_some() {
+                    return Err("duplicate path attribute".to_owned());
+                }
+                path = Some(value.clone());
+            }
+            AttrKind::Plain => {}
+        }
+    }
+    Ok((conditions, path, test_marker))
+}
+
+fn attribute_texts(attrs: &[ParsedAttr]) -> Vec<String> {
+    attrs.iter().map(|attr| attr.compact.clone()).collect()
+}
+
+fn strip_visibility(
+    file: &ParsedFile<'_>,
+    path: &str,
+    index: usize,
+    end: usize,
+) -> Result<usize, InventoryError> {
+    if token_at(file, index) != "pub" {
+        return Ok(index);
+    }
+    let next = index + 1;
+    if next < end && token_at(file, next) == "(" {
+        return Ok(close_of(file, path, next, end)? + 1);
+    }
+    Ok(next)
+}
+
+fn read_name(
+    file: &ParsedFile<'_>,
+    path: &str,
+    index: usize,
+    end: usize,
+) -> Result<(usize, String), InventoryError> {
+    if token_at(file, index) == "r"
+        && index + 2 < end
+        && token_at(file, index + 1) == "#"
+        && is_ident(token_at(file, index + 2))
+    {
+        return Ok((index + 3, token_at(file, index + 2).to_owned()));
+    }
+    if is_ident(token_at(file, index)) && !token_at(file, index).is_empty() {
+        return Ok((index + 1, token_at(file, index).to_owned()));
+    }
+    Err(parse_at(
+        file,
+        path,
+        index,
+        format!("expected an identifier, found '{}'", token_at(file, index)),
+    ))
+}
+
+fn macro_path(tokens: &[Token], index: usize, end: usize) -> Option<(usize, String)> {
+    let mut cursor = index;
+    if is_colon_colon(tokens, cursor) {
+        cursor += 2;
+    }
+    if cursor >= end || !is_ident(token_str(tokens, cursor)) {
+        return None;
+    }
+    let mut name = token_str(tokens, cursor).to_owned();
+    cursor += 1;
+    while is_colon_colon(tokens, cursor)
+        && cursor + 2 < end
+        && is_ident(token_str(tokens, cursor + 2))
+    {
+        name.push_str("::");
+        name.push_str(token_str(tokens, cursor + 2));
+        cursor += 3;
+    }
+    if cursor < end && token_str(tokens, cursor) == "!" {
+        Some((cursor, name))
+    } else {
+        None
+    }
+}
+
+enum IncludeArg {
+    Relative(String),
+    Manifest(String),
+}
+
+fn parse_include_arg(file: &ParsedFile<'_>, open: usize, close: usize) -> Option<IncludeArg> {
+    let tokens = &file.tokens;
+    if close == open + 2 {
+        return string_literal(&tokens.get(open + 1)?.text).map(IncludeArg::Relative);
+    }
+    if token_at(file, open + 1) != "concat" || token_at(file, open + 2) != "!" {
+        return None;
+    }
+    let concat_open = open + 3;
+    if token_at(file, concat_open) != "(" {
+        return None;
+    }
+    let concat_close = file.pairs.get(concat_open).and_then(|pair| *pair)?;
+    if concat_close + 1 != close {
+        return None;
+    }
+    let mut cursor = concat_open + 1;
+    if token_at(file, cursor) != "env" || token_at(file, cursor + 1) != "!" {
+        return None;
+    }
+    cursor += 2;
+    if token_at(file, cursor) != "(" {
+        return None;
+    }
+    let env_open = cursor;
+    let env_close = file.pairs.get(env_open).and_then(|pair| *pair)?;
+    if token_at(file, env_open + 1) != "\"CARGO_MANIFEST_DIR\"" || env_close != env_open + 2 {
+        return None;
+    }
+    cursor = env_close + 1;
+    if token_at(file, cursor) != "," {
+        return None;
+    }
+    cursor += 1;
+    let suffix = string_literal(token_at(file, cursor))?;
+    cursor += 1;
+    if token_at(file, cursor) == "," {
+        cursor += 1;
+    }
+    if cursor != concat_close {
+        return None;
+    }
+    Some(IncludeArg::Manifest(suffix))
+}
+
+fn crate_dir(file: &str) -> Option<String> {
+    let mut parts = file.split('/');
+    if parts.next() != Some("crates") {
+        return None;
+    }
+    let package = parts.next()?;
+    if package.is_empty() {
+        None
+    } else {
+        Some(format!("crates/{package}"))
+    }
+}
+
+fn resolve_include_path(
+    file: &ParsedFile<'_>,
+    scope: &ScanScope,
+    index: usize,
+    open: usize,
+    close: usize,
+) -> Result<String, InventoryError> {
+    let arg = parse_include_arg(file, open, close)
+        .ok_or_else(|| parse_at(file, &scope.path, index, "unrecognized include form"))?;
+    let resolved = match arg {
+        IncludeArg::Relative(path) => join_path(&scope.file_dir, &path),
+        IncludeArg::Manifest(suffix) => {
+            let dir = crate_dir(&scope.path).ok_or_else(|| {
+                parse_at(
+                    file,
+                    &scope.path,
+                    index,
+                    "include manifest dir is outside crates",
+                )
+            })?;
+            let relative = suffix.strip_prefix('/').unwrap_or(&suffix);
+            join_path(&dir, relative)
+        }
+    };
+    if resolved.is_empty() {
+        return Err(parse_at(file, &scope.path, index, "include path is empty"));
+    }
+    Ok(resolved)
+}
+
+fn resolve_implicit_module(
+    files: &SourceMap<'_>,
+    mod_dir: &str,
+    name: &str,
+) -> Result<String, String> {
+    let direct = join_path(mod_dir, &format!("{name}.rs"));
+    let nested = join_path(mod_dir, &format!("{name}/mod.rs"));
+    match (files.contains_key(&direct), files.contains_key(&nested)) {
+        (true, false) => Ok(direct),
+        (false, true) => Ok(nested),
+        (true, true) => Err(format!("module {name} matches both {direct} and {nested}")),
+        (false, false) => Err(format!("unresolved module {name}: {direct} or {nested}")),
+    }
+}
+
+fn ensure_no_path(
+    file: &ParsedFile<'_>,
+    scope: &ScanScope,
+    attrs: &[ParsedAttr],
+    index: usize,
+) -> Result<(), InventoryError> {
+    if attrs
+        .iter()
+        .any(|attr| matches!(attr.kind, AttrKind::Path(_)))
+    {
+        Err(parse_at(
+            file,
+            &scope.path,
+            index,
+            "path attribute is only valid on mod",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn take_function(
+    file: &ParsedFile<'_>,
+    scope: &ScanScope,
+    units: &mut Vec<TestUnit>,
+    attrs: &[ParsedAttr],
+    index: usize,
+    end: usize,
+) -> Result<usize, InventoryError> {
+    let Some(fn_at) = function_fn_index(&file.tokens, index, end) else {
+        return Err(parse_at(file, &scope.path, index, "expected a function"));
+    };
+    let (mut cursor, name) = read_name(file, &scope.path, fn_at + 1, end)?;
+    if token_at(file, cursor) == "<" {
+        cursor = consume_angles(file, &scope.path, cursor, end)?;
+    }
+    if token_at(file, cursor) != "(" {
+        return Err(parse_at(
+            file,
+            &scope.path,
+            cursor,
+            "function has no parameter list",
+        ));
+    }
+    cursor = close_of(file, &scope.path, cursor, end)? + 1;
+    let (body_end, has_body) = match find_body_or_semi(file, &scope.path, cursor, end)? {
+        ItemEnd::Semi(semi) => (semi + 1, false),
+        ItemEnd::Body(open) => (close_of(file, &scope.path, open, end)? + 1, true),
+    };
+    let (_conditions, _path, test_marker) =
+        partition_attrs(attrs).map_err(|detail| parse_at(file, &scope.path, index, detail))?;
+    if test_marker && !has_body {
+        return Err(parse_at(
+            file,
+            &scope.path,
+            fn_at,
+            "test function has no body",
+        ));
+    }
+    if test_marker {
+        units.push(TestUnit {
+            physical_path: scope.path.clone(),
+            module_path: scope.module_path.clone(),
+            name,
+            line: line_number(file.text, file.tokens[fn_at].start),
+            tokens: compact(&file.tokens, index..body_end),
+            attributes: attribute_texts(attrs),
+            sources: vec![scope.chain.clone()],
+        });
+    }
+    Ok(body_end)
+}
+
+fn replay_cached(units: &mut Vec<TestUnit>, cached: &[TestUnit], prefix: &[ConditionLink]) {
+    for unit in cached {
+        let mut copy = unit.clone();
+        for chain in &mut copy.sources {
+            let suffix = std::mem::take(chain);
+            let mut full = prefix.to_vec();
+            full.extend(suffix);
+            *chain = full;
+        }
+        units.push(copy);
+    }
+}
+
+fn cache_suffix(units: &[TestUnit], prefix_len: usize) -> Result<Vec<TestUnit>, InventoryError> {
+    let mut cached = Vec::with_capacity(units.len());
+    for unit in units {
+        let mut copy = unit.clone();
+        for chain in &mut copy.sources {
+            if chain.len() < prefix_len {
+                return Err(InventoryError::Parse {
+                    path: unit.physical_path.clone(),
+                    line: unit.line,
+                    detail: "collection chain lost its import prefix".to_owned(),
+                });
+            }
+            chain.drain(0..prefix_len);
+        }
+        cached.push(copy);
+    }
+    Ok(cached)
+}
+
+impl<'a, 's> Walk<'a, 's> {
+    fn walk_file(&mut self, enter: Enter) -> Result<(), InventoryError> {
+        if self.stack.iter().any(|item| item == &enter.path) {
+            return Err(InventoryError::Parse {
+                path: enter.path.clone(),
+                line: 1,
+                detail: format!("module cycle includes {}", enter.path),
+            });
+        }
+        let Some(file) = self.files.get(&enter.path).cloned() else {
+            return Err(InventoryError::Parse {
+                path: enter.path.clone(),
+                line: 1,
+                detail: format!("{} is not in the source set", enter.path),
+            });
+        };
+        let mod_dir = if enter.crate_root {
+            parent_dir(&enter.path).to_owned()
+        } else if let Some(dir) = enter.mod_dir_override.clone() {
+            dir
+        } else {
+            module_directory(&enter.path, false)
+        };
+        let key = CacheKey {
+            path: enter.path.clone(),
+            module_path: enter.module_path.clone(),
+            mod_dir: mod_dir.clone(),
+            crate_root: enter.crate_root,
+        };
+        if let Some(hit) = self.cache.get(&key).cloned() {
+            replay_cached(self.units, &hit, &enter.chain);
+            return Ok(());
+        }
+        let prefix_len = enter.chain.len();
+        let mut chain = enter.chain;
+        if enter.crate_root {
+            chain.push(condition_link(&enter.path, 1, "root", "", Vec::new()));
+        }
+        let scope = ScanScope {
+            path: enter.path.clone(),
+            module_path: enter.module_path,
+            file_dir: parent_dir(&enter.path).to_owned(),
+            mod_dir,
+            chain,
+        };
+        let before = self.units.len();
+        self.stack.push(enter.path);
+        let scanned = self.scan_module(&file, &scope, 0, file.tokens.len());
+        self.stack.pop();
+        scanned?;
+        let produced = self.units[before..].to_vec();
+        let stored = cache_suffix(&produced, prefix_len)?;
+        self.cache.insert(key, stored);
+        Ok(())
+    }
+
+    fn scan_module(
+        &mut self,
+        file: &Arc<ParsedFile<'a>>,
+        scope: &ScanScope,
+        start: usize,
+        end: usize,
+    ) -> Result<(), InventoryError> {
+        let mut index = start;
+        let mut chain = scope.chain.clone();
+        let mut inner_conditions = Vec::new();
+        let mut inner_line = 1usize;
+        while index < end && token_at(file, index) == "#" && token_at(file, index + 1) == "!" {
+            let (next, attr) = parse_attr(file, &scope.path, index, true)?;
+            if matches!(attr.kind, AttrKind::Path(_)) {
+                return Err(parse_at(
+                    file,
+                    &scope.path,
+                    index,
+                    "inner path attribute is not a recognized import form",
+                ));
+            }
+            if matches!(attr.kind, AttrKind::Cfg) {
+                inner_line = line_number(file.text, file.tokens[index].start);
+                inner_conditions.push(attr.compact);
+            }
+            index = next;
+        }
+        if !inner_conditions.is_empty() {
+            chain.push(condition_link(
+                &scope.path,
+                inner_line,
+                "inner",
+                "",
+                inner_conditions,
+            ));
+        }
+        let mut local = scope.clone();
+        local.chain = chain;
+        while index < end {
+            if token_at(file, index) == ";" {
+                index += 1;
+                continue;
+            }
+            let before = index;
+            let attrs = parse_outer_attrs(file, &local.path, &mut index, end)?;
+            if index >= end {
+                if attrs.is_empty() {
+                    break;
+                }
+                return Err(parse_at(
+                    file,
+                    &local.path,
+                    before,
+                    "trailing attribute has no item",
+                ));
+            }
+            if token_at(file, index) == ";" {
+                if !attrs.is_empty() {
+                    return Err(parse_at(
+                        file,
+                        &local.path,
+                        before,
+                        "attribute on an empty statement",
+                    ));
+                }
+                index += 1;
+                continue;
+            }
+            index = strip_visibility(file, &local.path, index, end)?;
+            if function_fn_index(&file.tokens, index, end).is_none()
+                && token_at(file, index) == "unsafe"
+            {
+                let next = token_at(file, index + 1);
+                if matches!(next, "trait" | "impl" | "extern" | "auto" | "mod") {
+                    index += 1;
+                }
+            }
+            if token_at(file, index) == "auto" && token_at(file, index + 1) == "trait" {
+                index += 1;
+            }
+            if index >= end {
+                return Err(parse_at(
+                    file,
+                    &local.path,
+                    before,
+                    "item ends after its attributes",
+                ));
+            }
+            let next = self.dispatch_item(file, &local, &attrs, index, end)?;
+            if next <= index {
+                return Err(parse_at(
+                    file,
+                    &local.path,
+                    index,
+                    "item parser did not advance",
+                ));
+            }
+            index = next;
+        }
+        Ok(())
+    }
+
+    fn dispatch_item(
+        &mut self,
+        file: &Arc<ParsedFile<'a>>,
+        scope: &ScanScope,
+        attrs: &[ParsedAttr],
+        index: usize,
+        end: usize,
+    ) -> Result<usize, InventoryError> {
+        if function_fn_index(&file.tokens, index, end).is_some() {
+            ensure_no_path(file, scope, attrs, index)?;
+            return take_function(file, scope, self.units, attrs, index, end);
+        }
+        match token_at(file, index) {
+            "use" | "type" | "const" | "static" => {
+                ensure_no_path(file, scope, attrs, index)?;
+                skip_to_semi(file, &scope.path, index, end)
+            }
+            "struct" | "enum" | "union" | "trait" | "impl" => {
+                ensure_no_path(file, scope, attrs, index)?;
+                skip_braced_item(file, &scope.path, index, end)
+            }
+            "mod" => self.take_module(file, scope, attrs, index, end),
+            "extern" => self.take_extern(file, scope, attrs, index, end),
+            "macro_rules" => self.take_macro_rules(file, scope, attrs, index, end),
+            _ => self.take_macro_or_unknown(file, scope, attrs, index, end),
+        }
+    }
+
+    fn take_extern(
+        &mut self,
+        file: &ParsedFile<'a>,
+        scope: &ScanScope,
+        attrs: &[ParsedAttr],
+        mut index: usize,
+        end: usize,
+    ) -> Result<usize, InventoryError> {
+        ensure_no_path(file, scope, attrs, index)?;
+        index += 1;
+        if string_literal(token_at(file, index)).is_some() {
+            index += 1;
+        }
+        match token_at(file, index) {
+            "{" => Ok(close_of(file, &scope.path, index, end)? + 1),
+            "crate" => skip_to_semi(file, &scope.path, index, end),
+            _ => Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                "unrecognized extern item",
+            )),
+        }
+    }
+
+    fn take_macro_rules(
+        &mut self,
+        file: &ParsedFile<'a>,
+        scope: &ScanScope,
+        attrs: &[ParsedAttr],
+        index: usize,
+        end: usize,
+    ) -> Result<usize, InventoryError> {
+        ensure_no_path(file, scope, attrs, index)?;
+        if token_at(file, index + 1) != "!" {
+            return Err(parse_at(file, &scope.path, index, "macro_rules has no !"));
+        }
+        let (after_name, _) = read_name(file, &scope.path, index + 2, end)?;
+        if !matches!(token_at(file, after_name), "(" | "[" | "{") {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                after_name,
+                "macro_rules has no delimiter",
+            ));
+        }
+        Ok(close_of(file, &scope.path, after_name, end)? + 1)
+    }
+
+    fn take_macro_or_unknown(
+        &mut self,
+        file: &Arc<ParsedFile<'a>>,
+        scope: &ScanScope,
+        attrs: &[ParsedAttr],
+        index: usize,
+        end: usize,
+    ) -> Result<usize, InventoryError> {
+        let Some((bang, name)) = macro_path(&file.tokens, index, end) else {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                format!("unrecognized item '{}'", token_at(file, index)),
+            ));
+        };
+        let open = bang + 1;
+        if !matches!(token_at(file, open), "(" | "[" | "{") {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                open,
+                format!("macro {name} has no delimiter"),
+            ));
+        }
+        ensure_no_path(file, scope, attrs, index)?;
+        if name == "include" || name.ends_with("::include") {
+            return self.take_include(file, scope, attrs, index, open, end);
+        }
+        let close = close_of(file, &scope.path, open, end)?;
+        if (name == "proptest" || name == "proptest::proptest") && token_at(file, open) == "{" {
+            let (conditions, _, _) = partition_attrs(attrs)
+                .map_err(|detail| parse_at(file, &scope.path, index, detail))?;
+            let mut inner = scope.clone();
+            if !conditions.is_empty() {
+                inner.chain.push(condition_link(
+                    &scope.path,
+                    line_number(file.text, file.tokens[index].start),
+                    "inner",
+                    "proptest",
+                    conditions,
+                ));
+            }
+            self.scan_module(file, &inner, open + 1, close)?;
+        }
+        Ok(close + 1)
+    }
+
+    fn take_include(
+        &mut self,
+        file: &ParsedFile<'a>,
+        scope: &ScanScope,
+        attrs: &[ParsedAttr],
+        index: usize,
+        open: usize,
+        end: usize,
+    ) -> Result<usize, InventoryError> {
+        if token_at(file, open) != "(" {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                "unrecognized include form",
+            ));
+        }
+        let close = close_of(file, &scope.path, open, end)?;
+        let resolved = resolve_include_path(file, scope, index, open, close)?;
+        if !self.files.contains_key(&resolved) {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                format!("include target is not in the source set: {resolved}"),
+            ));
+        }
+        let (conditions, _, _) =
+            partition_attrs(attrs).map_err(|detail| parse_at(file, &scope.path, index, detail))?;
+        let mut chain = scope.chain.clone();
+        chain.push(condition_link(
+            &scope.path,
+            line_number(file.text, file.tokens[index].start),
+            "include",
+            &resolved,
+            conditions,
+        ));
+        if self.stack.iter().any(|item| item == &resolved) {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                format!("module cycle includes {resolved}"),
+            ));
+        }
+        self.walk_file(Enter {
+            path: resolved,
+            module_path: String::new(),
+            mod_dir_override: Some(scope.mod_dir.clone()),
+            chain,
+            crate_root: false,
+        })?;
+        Ok(close + 1)
+    }
+
+    fn take_module(
+        &mut self,
+        file: &Arc<ParsedFile<'a>>,
+        scope: &ScanScope,
+        attrs: &[ParsedAttr],
+        index: usize,
+        end: usize,
+    ) -> Result<usize, InventoryError> {
+        let (conditions, path_attr, _) =
+            partition_attrs(attrs).map_err(|detail| parse_at(file, &scope.path, index, detail))?;
+        let mod_line = line_number(file.text, file.tokens[index].start);
+        let (after_name, name) = read_name(file, &scope.path, index + 1, end)?;
+        let mut chain = scope.chain.clone();
+        chain.push(condition_link(
+            &scope.path,
+            mod_line,
+            "mod",
+            &name,
+            conditions,
+        ));
+        if token_at(file, after_name) == "{" {
+            let close = close_of(file, &scope.path, after_name, end)?;
+            let mut child = scope.clone();
+            child.module_path = extend_module(&scope.module_path, &name);
+            child.mod_dir = if let Some(path) = path_attr {
+                join_path(&scope.file_dir, &path)
+            } else {
+                join_path(&scope.mod_dir, &name)
+            };
+            child.chain = chain;
+            self.scan_module(file, &child, after_name + 1, close)?;
+            return Ok(close + 1);
+        }
+        if token_at(file, after_name) != ";" {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                after_name,
+                "module is neither inline nor a file",
+            ));
+        }
+        if path_attr.as_deref() == Some(".") {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                "'.' path is only valid on an inline module",
+            ));
+        }
+        let resolved = if let Some(path) = path_attr {
+            let full = join_path(&scope.file_dir, &path);
+            if !self.files.contains_key(&full) {
+                return Err(parse_at(
+                    file,
+                    &scope.path,
+                    index,
+                    format!("path module {name} is not in the source set: {full}"),
+                ));
+            }
+            full
+        } else {
+            resolve_implicit_module(self.files, &scope.mod_dir, &name)
+                .map_err(|detail| parse_at(file, &scope.path, index, detail))?
+        };
+        if self.stack.iter().any(|item| item == &resolved) {
+            return Err(parse_at(
+                file,
+                &scope.path,
+                index,
+                format!("module cycle includes {resolved}"),
+            ));
+        }
+        self.walk_file(Enter {
+            path: resolved,
+            module_path: String::new(),
+            mod_dir_override: None,
+            chain,
+            crate_root: false,
+        })?;
+        Ok(after_name + 1)
+    }
+}
+
+fn merge_units(units: Vec<TestUnit>) -> Vec<TestUnit> {
+    let mut merged: BTreeMap<(String, String, String, usize), TestUnit> = BTreeMap::new();
+    for unit in units {
+        let key = (
+            unit.physical_path.clone(),
+            unit.module_path.clone(),
+            unit.name.clone(),
+            unit.line,
+        );
+        match merged.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(unit);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().sources.extend(unit.sources);
+            }
+        }
+    }
+    merged.into_values().collect()
+}
+
+fn inventory_files(files: &[(&str, &str)]) -> Result<Vec<TestUnit>, InventoryError> {
+    if files.is_empty() {
+        return Err(InventoryError::Empty);
+    }
+    let mut parsed = SourceMap::new();
+    for (path, text) in files {
+        let tokens = lex(text)
+            .map_err(|offset| parse_byte(path, text, offset, "lexer rejected the source"))?;
+        let pairs = delimiter_pairs(&tokens).map_err(|offset| {
+            let token = tokens
+                .iter()
+                .find(|item| item.start == offset)
+                .map(|item| item.text.as_str())
+                .unwrap_or("?");
+            parse_byte(path, text, offset, format!("unmatched delimiter '{token}'"))
+        })?;
+        let file = Arc::new(ParsedFile {
+            text,
+            tokens,
+            pairs,
+        });
+        if parsed.insert((*path).to_owned(), file).is_some() {
+            return Err(parse_byte(path, text, 0, "duplicate source path"));
+        }
+    }
+    let roots: Vec<String> = parsed
+        .keys()
+        .filter(|path| is_crate_root(path))
+        .cloned()
+        .collect();
+    let mut units = Vec::new();
+    let mut stack = Vec::new();
+    {
+        let mut walk = Walk {
+            files: &parsed,
+            units: &mut units,
+            stack: &mut stack,
+            cache: HashMap::new(),
+        };
+        for root in roots {
+            walk.walk_file(Enter {
+                path: root,
+                module_path: String::new(),
+                mod_dir_override: None,
+                chain: Vec::new(),
+                crate_root: true,
+            })?;
+        }
+    }
+    if units.is_empty() {
+        return Err(InventoryError::Empty);
+    }
+    Ok(merge_units(units))
+}
+
+fn grouped_units(units: &[TestUnit]) -> BTreeMap<(&str, &str, &str), Vec<&TestUnit>> {
+    let mut groups: BTreeMap<(&str, &str, &str), Vec<&TestUnit>> = BTreeMap::new();
+    for unit in units {
+        groups
+            .entry((
+                unit.physical_path.as_str(),
+                unit.module_path.as_str(),
+                unit.name.as_str(),
+            ))
+            .or_default()
+            .push(unit);
+    }
+    for group in groups.values_mut() {
+        group.sort_by(|left, right| {
+            left.line
+                .cmp(&right.line)
+                .then_with(|| left.tokens.cmp(&right.tokens))
+        });
+    }
+    groups
+}
+
+fn diff_inventories(baseline: &[TestUnit], candidate: &[TestUnit]) -> InventoryDiff {
+    let baseline_groups = grouped_units(baseline);
+    let candidate_groups = grouped_units(candidate);
+    let mut keys = BTreeSet::new();
+    keys.extend(baseline_groups.keys().copied());
+    keys.extend(candidate_groups.keys().copied());
+    let mut diff = InventoryDiff {
+        missing: Vec::new(),
+        rename_candidates: Vec::new(),
+        attribute_changes: Vec::new(),
+        condition_changes: Vec::new(),
+    };
+    for key in keys {
+        let left = baseline_groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let right = candidate_groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let paired = left.len().min(right.len());
+        for index in 0..paired {
+            if left[index].attributes != right[index].attributes
+                || left[index].tokens != right[index].tokens
+            {
+                diff.attribute_changes.push(right[index].clone());
+            }
+            if left[index].sources != right[index].sources {
+                diff.condition_changes.push(right[index].clone());
+            }
+        }
+        diff.missing
+            .extend(left[paired..].iter().map(|unit| (*unit).clone()));
+        diff.rename_candidates
+            .extend(right[paired..].iter().map(|unit| (*unit).clone()));
+    }
+    diff
+}
+
+fn fn_line(source: &str, name: &str) -> usize {
+    let needle = format!("fn {name}");
+    source
+        .lines()
+        .position(|line| line.contains(&needle))
+        .unwrap_or_else(|| panic!("source has no {needle}"))
+        + 1
+}
+
+fn unit<'a>(units: &'a [TestUnit], path: &str, module_path: &str, name: &str) -> &'a TestUnit {
+    units
+        .iter()
+        .find(|item| {
+            item.physical_path == path && item.module_path == module_path && item.name == name
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing unit {path} [{module_path}] {name}; inventory={}",
+                units
+                    .iter()
+                    .map(|item| format!(
+                        "{} [{}] {}",
+                        item.physical_path, item.module_path, item.name
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+}
+
+fn flattened_conditions(item: &TestUnit) -> Vec<Vec<String>> {
+    item.sources
+        .iter()
+        .map(|chain| {
+            chain
+                .iter()
+                .flat_map(|link| link.conditions.iter().cloned())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn m5_chd12_inventory_covers_integration_inline_external_and_property_tests() {
+    let integration = "#[test]\nfn integration_case() {\n    assert!(ready);\n}\n";
+    let library = "\
+fn helper() {}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    #[test]\n\
+    fn inline_case() {\n\
+        assert_eq!(1, 1);\n\
+    }\n\
+\n\
+    #[cfg(test)]\n\
+    #[path = \"external.rs\"]\n\
+    mod external;\n\
+\n\
+    #[cfg(all(unix, feature = \"test-support\"))]\n\
+    include!(\"included.rs\");\n\
+}\n\
+";
+    let external = "\
+#[test]\n\
+fn external_case() {\n\
+    assert!(external);\n\
+}\n\
+\n\
+mod nested {\n\
+    #[test]\n\
+    fn nested_external() {}\n\
+}\n\
+";
+    let included = "#[test]\nfn included_case() {}\n";
+    let property = "\
+proptest! {\n\
+    #[test]\n\
+    fn property_case(value in 0..3u8) {\n\
+        prop_assert!(value < 3);\n\
+    }\n\
+}\n\
+\n\
+proptest::proptest! {\n\
+    #[test]\n\
+    fn qualified_property(number in 1u64..4) {\n\
+        prop_assert!(number >= 1);\n\
+    }\n\
+}\n\
+";
+    let decoy = "#[test]\nfn decoy_case() {}\n";
+    let files = [
+        ("crates/demo/tests/integration.rs", integration),
+        ("crates/demo/src/lib.rs", library),
+        ("crates/demo/src/external.rs", external),
+        ("crates/demo/src/included.rs", included),
+        ("crates/demo/tests/property.rs", property),
+        ("crates/demo/src/decoy.rs", decoy),
+    ];
+    let units = inventory_files(&files).expect("synthetic sources inventory");
+    assert_eq!(units.len(), 7, "expected 7 units, got {}", units.len());
+    assert!(
+        units.iter().all(|item| item.name != "decoy_case"),
+        "unreferenced file must not become a crate root"
+    );
+
+    let integration_unit = unit(
+        &units,
+        "crates/demo/tests/integration.rs",
+        "",
+        "integration_case",
+    );
+    assert_eq!(
+        integration_unit.line,
+        fn_line(integration, "integration_case")
+    );
+    assert_eq!(integration_unit.attributes, vec!["#[test]".to_owned()]);
+    assert!(integration_unit.tokens.contains("fnintegration_case()"));
+    assert!(integration_unit.tokens.contains("assert!(ready)"));
+    assert_eq!(integration_unit.sources.len(), 1);
+
+    let inline_unit = unit(&units, "crates/demo/src/lib.rs", "tests", "inline_case");
+    assert_eq!(inline_unit.line, fn_line(library, "inline_case"));
+    assert_eq!(inline_unit.attributes, vec!["#[test]".to_owned()]);
+    assert!(inline_unit.tokens.contains("fninline_case()"));
+    let inline_conditions = flattened_conditions(inline_unit);
+    assert!(
+        inline_conditions
+            .iter()
+            .any(|conditions| conditions.iter().any(|item| item == "#[cfg(test)]")),
+        "{inline_conditions:?}"
+    );
+
+    let external_unit = unit(&units, "crates/demo/src/external.rs", "", "external_case");
+    assert_eq!(external_unit.line, fn_line(external, "external_case"));
+    assert_eq!(
+        external_unit.sources.len(),
+        1,
+        "{:?}",
+        external_unit.sources
+    );
+    assert!(
+        external_unit.sources.iter().all(|chain| {
+            chain
+                .iter()
+                .any(|link| link.path == "crates/demo/src/lib.rs")
+        }),
+        "external unit must keep the importer: {:?}",
+        external_unit.sources
+    );
+    let external_conditions = flattened_conditions(external_unit);
+    assert_eq!(
+        external_conditions
+            .iter()
+            .flat_map(|conditions| conditions.iter())
+            .filter(|item| item.as_str() == "#[cfg(test)]")
+            .count(),
+        2,
+        "{external_conditions:?}"
+    );
+
+    let nested_unit = unit(
+        &units,
+        "crates/demo/src/external.rs",
+        "nested",
+        "nested_external",
+    );
+    assert_eq!(nested_unit.line, fn_line(external, "nested_external"));
+    assert_ne!(
+        (
+            external_unit.module_path.as_str(),
+            external_unit.name.as_str()
+        ),
+        (nested_unit.module_path.as_str(), nested_unit.name.as_str())
+    );
+
+    let included_unit = unit(&units, "crates/demo/src/included.rs", "", "included_case");
+    assert_eq!(included_unit.line, fn_line(included, "included_case"));
+    let included_conditions = flattened_conditions(included_unit);
+    assert!(
+        included_conditions.iter().any(|conditions| {
+            conditions.iter().any(|item| item == "#[cfg(test)]")
+                && conditions
+                    .iter()
+                    .any(|item| item == "#[cfg(all(unix,feature=\"test-support\"))]")
+        }),
+        "{included_conditions:?}"
+    );
+    assert!(
+        included_unit.sources.iter().any(|chain| {
+            chain.iter().any(|link| {
+                link.kind == "include"
+                    && link.path == "crates/demo/src/lib.rs"
+                    && link.name == "crates/demo/src/included.rs"
+            })
+        }),
+        "{:?}",
+        included_unit.sources
+    );
+
+    let property_unit = unit(&units, "crates/demo/tests/property.rs", "", "property_case");
+    assert_eq!(property_unit.line, fn_line(property, "property_case"));
+    assert_eq!(property_unit.attributes, vec!["#[test]".to_owned()]);
+    assert!(property_unit
+        .tokens
+        .contains("fnproperty_case(valuein0..3u8)"));
+    assert!(property_unit.tokens.contains("prop_assert!(value<3)"));
+
+    let qualified_unit = unit(
+        &units,
+        "crates/demo/tests/property.rs",
+        "",
+        "qualified_property",
+    );
+    assert_eq!(qualified_unit.line, fn_line(property, "qualified_property"));
+    assert!(qualified_unit
+        .tokens
+        .contains("fnqualified_property(numberin1u64..4)"));
+
+    let formal = load_f_chd12_sources().expect("formal baseline");
+    let formal_files: Vec<(&str, &str)> = formal
+        .iter()
+        .map(|source| (source.relative_path.as_str(), source.baseline_text.as_str()))
+        .collect();
+    let formal_units = inventory_files(&formal_files).expect("formal baseline inventory");
+    assert!(
+        !formal_units.is_empty(),
+        "formal inventory must not be empty"
+    );
+    eprintln!("m5_chd12 formal baseline units: {}", formal_units.len());
+    let external_ids = unit(
+        &formal_units,
+        "crates/thala-domain/src/m2_domain_type_tests/ids.rs",
+        "",
+        "m2_build_id_uses_candidate_and_integration_tree_contracts",
+    );
+    let ids_source = formal
+        .iter()
+        .find(|source| source.relative_path == external_ids.physical_path)
+        .expect("ids external file");
+    assert_eq!(
+        external_ids.line,
+        fn_line(
+            &ids_source.baseline_text,
+            "m2_build_id_uses_candidate_and_integration_tree_contracts"
+        )
+    );
+    assert!(
+        flattened_conditions(external_ids)
+            .iter()
+            .any(|conditions| conditions.iter().any(|item| item == "#[cfg(test)]")),
+        "{:?}",
+        external_ids.sources
+    );
+    assert!(
+        external_ids.sources.iter().any(|chain| {
+            chain.iter().any(|link| {
+                link.path == "crates/thala-domain/src/ids.rs" && link.name == "m2_ids_wp1_tests"
+            })
+        }),
+        "{:?}",
+        external_ids.sources
+    );
+    let property_formal = formal_units.iter().find(|item| {
+        item.physical_path == "crates/thala-domain/src/next_step.rs"
+            && item.name == "f_pi6_fallback_trace_selected_matches_next_step_derivation"
+    });
+    let property_formal = property_formal.expect("baseline proptest unit");
+    assert!(property_formal
+        .tokens
+        .contains("fnf_pi6_fallback_trace_selected_matches_next_step_derivation("));
+    let git_env = formal_units
+        .iter()
+        .find(|item| {
+            item.physical_path == "crates/thala-git/src/git_env.rs"
+                && item.module_path == "tests"
+                && item.name == "isolated_git_command_removes_every_inherited_git_routing_variable"
+        })
+        .expect("git_env unit");
+    assert!(
+        git_env.sources.len() >= 2,
+        "import sites were overwritten: {:?}",
+        git_env.sources
+    );
+    let importers: std::collections::BTreeSet<&str> = git_env
+        .sources
+        .iter()
+        .filter_map(|chain| {
+            chain.iter().rev().find_map(|link| {
+                (link.kind == "mod" && link.name == "git_env").then_some(link.path.as_str())
+            })
+        })
+        .collect();
+    assert!(
+        importers.contains("crates/thala-git/src/cli.rs"),
+        "{importers:?}"
+    );
+    assert!(
+        importers.contains("crates/thala-git/tests/identity.rs"),
+        "{importers:?}"
+    );
+}
+
+#[test]
+fn m5_chd12_inventory_preserves_collection_conditions_and_fails_closed() {
+    let split = "\
+mod left {\n\
+    #[test]\n\
+    fn shared() {}\n\
+}\n\
+mod right {\n\
+    #[test]\n\
+    fn shared() {}\n\
+}\n\
+";
+    let split_units = inventory_files(&[("crates/demo/src/lib.rs", split)]).expect("split modules");
+    assert_eq!(split_units.len(), 2, "{split_units:?}");
+    assert!(split_units
+        .iter()
+        .any(|item| item.module_path == "left" && item.name == "shared"));
+    assert!(split_units
+        .iter()
+        .any(|item| item.module_path == "right" && item.name == "shared"));
+
+    let open = "\
+#[cfg(test)]\n\
+mod tests {\n\
+    #[test]\n\
+    fn kept() {}\n\
+}\n\
+";
+    let narrowed = "\
+#[cfg(test)]\n\
+#[cfg(unix)]\n\
+mod tests {\n\
+    #[test]\n\
+    fn kept() {}\n\
+}\n\
+";
+    let open_units = inventory_files(&[("crates/demo/src/lib.rs", open)]).expect("open cfg");
+    let narrowed_units =
+        inventory_files(&[("crates/demo/src/lib.rs", narrowed)]).expect("narrowed cfg");
+    let diff = diff_inventories(&open_units, &narrowed_units);
+    assert!(diff.missing.is_empty(), "{diff:?}");
+    assert!(diff.rename_candidates.is_empty(), "{diff:?}");
+    assert_eq!(diff.condition_changes.len(), 1, "{diff:?}");
+    assert_eq!(diff.condition_changes[0].name, "kept");
+    assert!(!flattened_conditions(&open_units[0])
+        .iter()
+        .flatten()
+        .any(|item| item == "#[cfg(unix)]"));
+    assert!(flattened_conditions(&narrowed_units[0])
+        .iter()
+        .flatten()
+        .any(|item| item == "#[cfg(unix)]"));
+
+    let plain = "#[test]\nfn kept() {}\n";
+    let ignored = "#[test]\n#[ignore]\nfn kept() {}\n";
+    let plain_units = inventory_files(&[("crates/demo/tests/plain.rs", plain)]).expect("plain");
+    let ignored_units =
+        inventory_files(&[("crates/demo/tests/plain.rs", ignored)]).expect("ignored");
+    assert_eq!(
+        ignored_units[0].attributes,
+        vec!["#[test]".to_owned(), "#[ignore]".to_owned()]
+    );
+    let ignore_diff = diff_inventories(&plain_units, &ignored_units);
+    assert!(ignore_diff.missing.is_empty(), "{ignore_diff:?}");
+    assert_eq!(ignore_diff.attribute_changes.len(), 1, "{ignore_diff:?}");
+    assert!(ignore_diff.condition_changes.is_empty(), "{ignore_diff:?}");
+
+    let before = "#[test]\nfn old_name() {\n    assert_eq!(1, 1);\n}\n";
+    let renamed = "#[test]\nfn new_name() {\n    assert_eq!(1, 1);\n}\n";
+    let before_units = inventory_files(&[("crates/demo/tests/names.rs", before)]).expect("before");
+    let renamed_units =
+        inventory_files(&[("crates/demo/tests/names.rs", renamed)]).expect("renamed");
+    let rename_diff = diff_inventories(&before_units, &renamed_units);
+    assert_eq!(rename_diff.missing.len(), 1, "{rename_diff:?}");
+    assert_eq!(rename_diff.missing[0].name, "old_name");
+    assert_eq!(rename_diff.rename_candidates.len(), 1, "{rename_diff:?}");
+    assert_eq!(rename_diff.rename_candidates[0].name, "new_name");
+    assert!(rename_diff.attribute_changes.is_empty(), "{rename_diff:?}");
+    assert_ne!(rename_diff.missing[0], rename_diff.rename_candidates[0]);
+
+    let pair = "#[test]\nfn stays() {}\n#[test]\nfn goes() {}\n";
+    let one = "#[test]\nfn stays() {}\n";
+    let pair_units = inventory_files(&[("crates/demo/tests/pair.rs", pair)]).expect("pair");
+    let one_units = inventory_files(&[("crates/demo/tests/pair.rs", one)]).expect("one");
+    let delete_diff = diff_inventories(&pair_units, &one_units);
+    assert_eq!(
+        delete_diff
+            .missing
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["goes"]
+    );
+    assert!(delete_diff.rename_candidates.is_empty(), "{delete_diff:?}");
+
+    let legacy = "#[test]\nfn legacy() {}\n";
+    let with_m5 = "#[test]\nfn legacy() {}\n#[test]\nfn m5_added() {}\n";
+    let legacy_units = inventory_files(&[("crates/demo/tests/legacy.rs", legacy)]).expect("legacy");
+    assert!(legacy_units.iter().all(|item| item.name != "m5_added"));
+    let with_m5_units = inventory_files(&[("crates/demo/tests/legacy.rs", with_m5)]).expect("m5");
+    let added = diff_inventories(&legacy_units, &with_m5_units);
+    assert!(added.missing.is_empty(), "{added:?}");
+    assert_eq!(added.rename_candidates.len(), 1, "{added:?}");
+    assert_eq!(added.rename_candidates[0].name, "m5_added");
+    assert!(legacy_units.iter().all(|item| item.name != "m5_added"));
+
+    let shared = "#[test]\nfn shared_case() {}\n";
+    let importer = "\
+#[cfg(unix)]\n\
+#[path = \"shared.rs\"]\n\
+mod left;\n\
+\n\
+#[cfg(windows)]\n\
+#[path = \"shared.rs\"]\n\
+mod right;\n\
+";
+    let shared_units = inventory_files(&[
+        ("crates/demo/src/lib.rs", importer),
+        ("crates/demo/src/shared.rs", shared),
+    ])
+    .expect("two importers");
+    assert_eq!(shared_units.len(), 1, "{shared_units:?}");
+    assert_eq!(
+        shared_units[0].sources.len(),
+        2,
+        "{:?}",
+        shared_units[0].sources
+    );
+    let importer_names: std::collections::BTreeSet<&str> = shared_units[0]
+        .sources
+        .iter()
+        .filter_map(|chain| {
+            chain
+                .iter()
+                .find(|link| link.kind == "mod")
+                .map(|link| link.name.as_str())
+        })
+        .collect();
+    assert_eq!(
+        importer_names,
+        std::collections::BTreeSet::from(["left", "right"])
+    );
+    let cfg_text = flattened_conditions(&shared_units[0]);
+    assert!(cfg_text
+        .iter()
+        .any(|conditions| conditions.iter().any(|item| item == "#[cfg(unix)]")));
+    assert!(cfg_text
+        .iter()
+        .any(|conditions| conditions.iter().any(|item| item == "#[cfg(windows)]")));
+
+    let unparsed = "fn helper() {}\ninclude!(not_a_literal());\n";
+    let err = inventory_files(&[("crates/demo/src/lib.rs", unparsed)])
+        .expect_err("unrecognized include must fail");
+    let message = err.to_string();
+    assert!(message.contains("crates/demo/src/lib.rs"), "{message}");
+    assert!(message.contains(":2:"), "{message}");
+
+    let broken_path = "#[path = name]\nmod foo;\n#[test]\nfn kept() {}\n";
+    let err = inventory_files(&[("crates/demo/src/lib.rs", broken_path)])
+        .expect_err("non-literal path must fail");
+    let message = err.to_string();
+    assert!(message.contains("crates/demo/src/lib.rs"), "{message}");
+    assert!(message.contains(":1:"), "{message}");
+
+    let unmatched = "mod tests {\n#[test]\nfn kept() {}\n";
+    let err = inventory_files(&[("crates/demo/src/lib.rs", unmatched)])
+        .expect_err("unmatched delimiter must fail");
+    assert!(
+        err.to_string().contains("crates/demo/src/lib.rs"),
+        "{}",
+        err
+    );
+
+    let empty = inventory_files(&[("crates/demo/src/lib.rs", "fn helper() {}\n")])
+        .expect_err("zero units must fail");
+    assert!(matches!(empty, InventoryError::Empty), "{empty}");
+    let absent = inventory_files(&[]).expect_err("empty file set must fail");
+    assert!(matches!(absent, InventoryError::Empty), "{absent}");
 }

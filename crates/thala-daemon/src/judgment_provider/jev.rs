@@ -1,13 +1,214 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
+use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
 use thala_domain::judgment_provider::{
-    strict_endpoint_check, JudgmentEndpointRefusalReason, JudgmentModelRef, JudgmentOutboundRecord,
+    normalize_provider_reply, strict_endpoint_check, JudgmentCallOutcomeKind,
+    JudgmentEndpointRefusalReason, JudgmentModelRef, JudgmentOutboundRecord,
     JudgmentPayloadRefusalReason, JudgmentProviderRecord, JEV_ENDPOINT_HOST, JEV_ENDPOINT_PATHS,
 };
 
 const QUESTION_REVISION: &str = "m5-q-1";
 const MAX_OUTBOUND_BYTES: usize = 8 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+fn parse_write_out(s: &str) -> (Option<String>, Option<u16>, Option<u16>) {
+    let mut fields = s.split_ascii_whitespace();
+    let local_addr = fields.next().and_then(|field| {
+        let (ip, port) = field.rsplit_once(':')?;
+        let ip = ip.parse::<std::net::IpAddr>().ok()?;
+        let port = port.parse::<u16>().ok()?;
+        (port > 0).then(|| format!("{ip}:{port}"))
+    });
+    let http_connect = fields.next().and_then(parse_http_code);
+    let http_code = fields.next().and_then(parse_http_code);
+    if fields.next().is_some() {
+        return (None, None, None);
+    }
+    (local_addr, http_connect, http_code)
+}
+
+fn parse_http_code(value: &str) -> Option<u16> {
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|code| (100..=599).contains(code))
+}
+
+fn valid_probabilities(value: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let probabilities = value.as_object()?;
+    probabilities
+        .values()
+        .all(|value| {
+            value
+                .as_f64()
+                .is_some_and(|probability| (0.0..=1.0).contains(&probability))
+        })
+        .then_some(probabilities)
+}
+
+type ClassifiedReply = (
+    JudgmentCallOutcomeKind,
+    JudgmentReply,
+    Option<u16>,
+    Option<String>,
+    Option<u64>,
+    Option<u64>,
+    Option<String>,
+);
+
+fn classify(
+    exit_code: i32,
+    write_out: &str,
+    body_bytes: &[u8],
+    timed_out: bool,
+    point: JudgmentPoint,
+    record: &JudgmentProviderRecord,
+) -> ClassifiedReply {
+    let (local_addr, http_connect, http_status) = parse_write_out(write_out);
+    let failure = |outcome| {
+        (
+            outcome,
+            JudgmentReply::Unavailable,
+            http_status,
+            local_addr.clone(),
+            None,
+            None,
+            None,
+        )
+    };
+
+    if timed_out {
+        return failure(JudgmentCallOutcomeKind::Timeout);
+    }
+    if http_connect == Some(403) {
+        return failure(JudgmentCallOutcomeKind::ProxyRefused);
+    }
+    let Some(status) = http_status.filter(|_| exit_code == 0) else {
+        return failure(JudgmentCallOutcomeKind::TransportError);
+    };
+    if matches!(status, 429 | 529) {
+        return failure(JudgmentCallOutcomeKind::RateLimited);
+    }
+    if !(200..300).contains(&status) {
+        return failure(JudgmentCallOutcomeKind::HttpError);
+    }
+
+    let malformed = || failure(JudgmentCallOutcomeKind::MalformedReply);
+    if body_bytes.len() > MAX_REPLY_BYTES {
+        return malformed();
+    }
+    let Ok(root) = serde_json::from_slice::<Value>(body_bytes) else {
+        return malformed();
+    };
+    let Some(root) = root.as_object() else {
+        return malformed();
+    };
+    let Some(answers) = root.get("answers").and_then(Value::as_object) else {
+        return malformed();
+    };
+    let question_types = match point {
+        JudgmentPoint::AgentModelSelection => {
+            &[("pick", "choice"), ("usage_over_budget", "noul")][..]
+        }
+        JudgmentPoint::SizingAndUsageForecast => {
+            &[("size", "score"), ("usage_over_budget", "noul")][..]
+        }
+        JudgmentPoint::CostControlOptionEvaluation => &[("pick", "choice")][..],
+        JudgmentPoint::ModelCapabilityEvidence => {
+            &[("first_review_pass", "noul"), ("quality_level", "score")][..]
+        }
+        _ => return malformed(),
+    };
+    if answers.len() != question_types.len() {
+        return malformed();
+    }
+    let mut normalized_answers = serde_json::Map::new();
+    for (name, answer_kind) in question_types {
+        let Some(answer) = answers.get(*name).and_then(Value::as_object) else {
+            return malformed();
+        };
+        if answer.get("type").and_then(Value::as_str) != Some(*answer_kind) {
+            return malformed();
+        }
+        let converted = match *answer_kind {
+            "choice" => {
+                let confidence = answer.get("confidence").and_then(Value::as_f64);
+                let probabilities = answer.get("probabilities").and_then(valid_probabilities);
+                match (
+                    answer.get("choice").and_then(Value::as_str),
+                    confidence.filter(|value| (0.0..=1.0).contains(value)),
+                    probabilities,
+                ) {
+                    (Some(choice), Some(_), Some(_)) if !choice.is_empty() => Some(json!(choice)),
+                    _ => None,
+                }
+            }
+            "noul" => answer
+                .get("noul")
+                .and_then(Value::as_f64)
+                .filter(|value| (0.0..=1.0).contains(value))
+                .map(|value| json!(value >= 0.5)),
+            "score" => {
+                let confidence = answer.get("confidence").and_then(Value::as_f64);
+                let valid_confidence = confidence.is_some_and(|value| (0.0..=1.0).contains(&value));
+                let valid_score = answer.get("score").and_then(Value::as_f64).is_some();
+                let valid_legend = answer.get("legend").and_then(Value::as_object).is_some();
+                if !(valid_confidence && valid_score && valid_legend) {
+                    None
+                } else {
+                    answer
+                        .get("probabilities")
+                        .and_then(valid_probabilities)
+                        .and_then(|probabilities| {
+                            probabilities
+                                .iter()
+                                .filter_map(|(key, value)| {
+                                    Some((key.parse::<u64>().ok()?, value.as_f64()?))
+                                })
+                                .max_by(|left, right| left.1.total_cmp(&right.1))
+                                .map(|(level, _)| json!(level))
+                        })
+                }
+            }
+            _ => None,
+        };
+        let Some(converted) = converted else {
+            return malformed();
+        };
+        normalized_answers.insert((*name).to_owned(), converted);
+    }
+    let Ok(value) = serde_json::to_value(normalized_answers) else {
+        return malformed();
+    };
+    let reply = JudgmentReply::Answer {
+        value,
+        qualification: record.qualification.clone(),
+    };
+    let Ok(normalized_body) = serde_json::to_vec(&reply) else {
+        return malformed();
+    };
+    let (outcome, reply) = normalize_provider_reply(point, &record.qualification, &normalized_body);
+    if outcome != JudgmentCallOutcomeKind::Answer {
+        return (outcome, reply, http_status, local_addr, None, None, None);
+    }
+    let token = |name: &str| {
+        root.get("usage")
+            .and_then(Value::as_object)
+            .and_then(|usage| usage.get(name))
+            .and_then(Value::as_u64)
+    };
+    let reply_model = root.get("model").and_then(Value::as_str).map(str::to_owned);
+    (
+        outcome,
+        reply,
+        http_status,
+        local_addr,
+        token("input_tokens"),
+        token("output_tokens"),
+        reply_model,
+    )
+}
 
 fn curl_argv(
     proxy_port: u16,
@@ -184,14 +385,15 @@ mod tests {
 
     use serde_json::{json, Value};
     use thala_domain::agent::HarnessKind;
-    use thala_domain::judgment::QualificationKey;
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, QualificationKey};
     use thala_domain::judgment_provider::{
-        JudgmentEndpointRefusalReason, JudgmentModelRef, JudgmentOutboundRecord,
-        JudgmentPayloadRefusalReason, JudgmentProviderKind, JudgmentProviderRecord,
+        JudgmentCallOutcomeKind, JudgmentEndpointRefusalReason, JudgmentModelRef,
+        JudgmentOutboundRecord, JudgmentPayloadRefusalReason, JudgmentProviderKind,
+        JudgmentProviderRecord,
     };
     use thala_domain::persona::Persona;
 
-    use super::{curl_argv, endpoint_url, request_body};
+    use super::{classify, curl_argv, endpoint_url, parse_write_out, request_body};
 
     fn record() -> JudgmentProviderRecord {
         JudgmentProviderRecord {
@@ -223,6 +425,129 @@ mod tests {
             harness,
             model: name.to_owned(),
         }
+    }
+
+    #[test]
+    fn m5_wp14_jev_classify_table() {
+        let provider = record();
+        let point = JudgmentPoint::AgentModelSelection;
+        let native_reply = json!({
+            "model": "jev-1.14.0",
+            "usage": {"input_tokens": 433, "output_tokens": 75},
+            "answers": {
+                "pick": {"type": "choice", "choice": "codex:gpt-6.1-sol", "confidence": 0.88, "probabilities": {}},
+                "usage_over_budget": {"type": "noul", "noul": 0.49}
+            }
+        });
+        let body = serde_json::to_vec(&native_reply).unwrap();
+
+        let (outcome, _, status, addr, input, output, model) =
+            classify(7, ":0 000 000", &body, false, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::TransportError);
+        assert_eq!(
+            (status, addr, input, output, model),
+            (None, None, None, None, None)
+        );
+
+        let (outcome, _, status, _, _, _, _) =
+            classify(0, "127.0.0.1:43210 403 000", &body, false, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::ProxyRefused);
+        assert_eq!(status, None);
+
+        for status in [429, 529] {
+            let output = format!("127.0.0.1:43210 200 {status}");
+            let (outcome, _, http_status, _, _, _, _) =
+                classify(0, &output, &body, false, point, &provider);
+            assert_eq!(outcome, JudgmentCallOutcomeKind::RateLimited);
+            assert_eq!(http_status, Some(status));
+        }
+
+        let (outcome, _, status, _, _, _, _) =
+            classify(0, "127.0.0.1:43210 200 500", &body, false, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::HttpError);
+        assert_eq!(status, Some(500));
+
+        let (outcome, reply, status, addr, input, output, model) =
+            classify(0, "127.0.0.1:43210 200 200", &body, false, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::Answer);
+        assert!(matches!(reply, JudgmentReply::Answer { .. }));
+        assert_eq!(status, Some(200));
+        assert_eq!(addr.as_deref(), Some("127.0.0.1:43210"));
+        assert_eq!((input, output), (Some(433), Some(75)));
+        assert_eq!(model.as_deref(), Some("jev-1.14.0"));
+
+        let too_large = vec![b' '; 64 * 1024 + 1];
+        let (outcome, reply, ..) = classify(
+            0,
+            "127.0.0.1:43210 200 200",
+            &too_large,
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::MalformedReply);
+        assert_eq!(reply, JudgmentReply::Unavailable);
+
+        let missing_usage = json!({
+            "model": "jev-1.14.0",
+            "answers": native_reply["answers"]
+        });
+        let missing_usage = serde_json::to_vec(&missing_usage).unwrap();
+        let (outcome, _, _, _, input, output, _) = classify(
+            0,
+            "127.0.0.1:43210 200 200",
+            &missing_usage,
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::Answer);
+        assert_eq!((input, output), (None, None));
+
+        let (outcome, ..) = classify(
+            0,
+            "127.0.0.1:43210 200 200",
+            b"not-json",
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::MalformedReply);
+
+        let missing_answers = br#"{"model":"jev-1.14.0","answers":{},"usage":{}}"#;
+        let (outcome, ..) = classify(
+            0,
+            "127.0.0.1:43210 200 200",
+            missing_answers,
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::MalformedReply);
+
+        let wrong_title = json!({
+            "model": "jev-1.14.0",
+            "answers": {"wrong": native_reply["answers"]["pick"]},
+            "usage": {"input_tokens": 433, "output_tokens": 75}
+        });
+        let wrong_title = serde_json::to_vec(&wrong_title).unwrap();
+        let (outcome, ..) = classify(
+            0,
+            "127.0.0.1:43210 200 200",
+            &wrong_title,
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::MalformedReply);
+
+        let (outcome, ..) = classify(0, "127.0.0.1:43210 200 200", &body, true, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::Timeout);
+
+        let (outcome, ..) = classify(7, "127.0.0.1:43210 200 200", &body, false, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::TransportError);
+
+        assert_eq!(parse_write_out(":0 000 000"), (None, None, None));
     }
 
     #[test]

@@ -61,6 +61,7 @@ import uuid
 FIXTURE_CASES = {
     "F-INJ-12": "m5_inj12_precondition_not_met_means_not_counted_as_pass",
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
+    "F-AUD6": "m5_aud6_declared_purpose_exec_root_not_counted",
     "F-GC2": "s17f_7_gc_readback_refused_with_active_jobs",
     "F-GC4": "s17f_7_gc_readback_prechecks_inside_subcommand_exit3",
 }
@@ -109,7 +110,7 @@ SOURCE_TREE_LABEL = "org.opencontainers.image.revision"
 BASE_BRANCHES = ("main", "m5-trial", "m5-inject")
 COHORT_CLAIM = "m5-inj12-cohort"
 GC_CASES = frozenset({"F-GC2", "F-GC4"})
-TREE_CASES = frozenset({"F-INJ-12", *GC_CASES})
+TREE_CASES = frozenset({"F-INJ-12", "F-AUD6", *GC_CASES})
 GC_CLAIM = "m5-gc-cohort"
 GC_SCRIPT = HOST_DIR / "m5_gc_readback.py"
 GC_DIR = Path("/claim/m5-gc")
@@ -424,14 +425,15 @@ def aud6_gc_not_counted(record, unclassified_output, classify_rc, classify_outpu
             and 'idle 營運動作' not in classify_output)
 
 
-def aud6_foreign_refused(before, after, command_rc, command_output):
-    """Validate unchanged prior ops plus one recorded whitelist refusal; execution is unproven."""
-    if not isinstance(before, list) or not isinstance(after, list):
+def aud6_foreign_refused(before, after, command_rc, command_output, *, payload_executed=False):
+    """Validate one recorded whitelist refusal and require offline payload evidence when available."""
+    if payload_executed is not False or not isinstance(before, list) or not isinstance(after, list):
         return False
     if len(after) != len(before) + 1 or after[:len(before)] != before:
         return False
     added = after[-1]
-    if not isinstance(added, dict) or added.get('command') != 'exec-root admin':
+    if (not isinstance(added, dict) or added.get('command') != 'exec-root admin'
+            or added.get('declared_purpose') is not None):
         return False
     if type(command_rc) is not int or command_rc != 3 or not isinstance(command_output, str):
         return False
@@ -1538,6 +1540,80 @@ class _GcRun(_Inj12Run):
         return f"active_job=1 exit_gate=fail object=retained {exit_kind}"
 
 
+class _Aud6Run(_GcRun):
+    """F-AUD6: prove real thala-ctl ops classification after an active-job refusal."""
+
+    @staticmethod
+    def read_ops(path: Path) -> tuple[bytes, list[dict]]:
+        try:
+            prefix = path.read_bytes() if path.exists() else b""
+            if prefix and not prefix.endswith(b"\n"):
+                raise _Failure("ops.jsonl 前綴缺少換行")
+            rows = [json.loads(line) for line in prefix.splitlines()]
+        except (OSError, ValueError):
+            raise _Failure("無法讀取原始 ops.jsonl") from None
+        if any(not isinstance(row, dict) for row in rows):
+            raise _Failure("ops.jsonl 含非物件列")
+        return prefix, rows
+
+    def audited_readback(self) -> dict:
+        audit = self.host_root / "audit" / "ops.jsonl"
+        prefix, before = self.read_ops(audit)
+        result = self.ctl("exec-root", "m5", "gc-readback")
+        output = result.stdout + result.stderr
+        if result.returncode != 3 or "REFUSED" not in output:
+            print(output, end="", file=sys.stderr, flush=True)
+            raise _Failure(f"gc-readback 未因 active job 拒絕（退出碼 {result.returncode}）")
+        try:
+            content = audit.read_bytes()
+            if not content.startswith(prefix):
+                raise _Failure("gc-readback 改寫舊 ops 前綴")
+            added = [json.loads(line) for line in content[len(prefix):].splitlines()]
+        except (OSError, ValueError):
+            raise _Failure("gc-readback ops 追加紀錄無法讀取") from None
+        if len(added) != 1:
+            raise _Failure("gc-readback 未恰好追加一筆 ops 紀錄")
+        record = added[0]
+        if (record.get("command") != "exec-root m5 gc-readback"
+                or record.get("declared_purpose") != "gc_readback"
+                or not isinstance(record.get("op_id"), str) or not record["op_id"]):
+            raise _Failure("gc-readback ops 紀錄 command、purpose 或 op_id 不符")
+
+        unclassified = self.ctl("exec", "intervene", "unclassified")
+        classify = self.ctl("exec", "intervene", "unclassified", "--classify",
+                            record["op_id"], "--reason", "F-AUD6 purpose mapping")
+        if not aud6_gc_not_counted(record, unclassified.stdout + unclassified.stderr,
+                                   classify.returncode, classify.stdout + classify.stderr):
+            raise _Failure("gc-readback 未由 purpose 映射自動 NotCounted")
+
+        before_nope, rows_before_nope = self.read_ops(audit)
+        refusal = self.ctl("exec-root", "admin", "nope")
+        refusal_output = refusal.stdout + refusal.stderr
+        after_nope, rows_after_nope = self.read_ops(audit)
+        if not after_nope.startswith(before_nope) or not aud6_foreign_refused(
+                rows_before_nope, rows_after_nope, refusal.returncode, refusal_output):
+            print(refusal_output, end="", file=sys.stderr, flush=True)
+            raise _Failure("白名單外 exec-root 未拒絕並追加 admin 記錄")
+        return record
+
+    def drive(self, image_id: str, tree: str, pack: bytes) -> str:
+        self.write_daemon(image_id)
+        self.add_inputs()
+        self.initialize(image_id)
+        self.seed_repo(image_id, tree, pack)
+        self.materialize(image_id)
+        self.attach_inputs()
+        self.boot_env = ("--env", "THALA_CLAUDE_BIN=" + str(GC_DIR / "claude"))
+        self.boot(image_id)
+        self.wait("core-ready")
+        self.submit_cohort()
+        self.wait_running()
+        self.open_drain()
+        self.confirm_blocked()
+        record = self.audited_readback()
+        return f"active_job=1 op_id={record['op_id']} purpose=gc_readback not_counted=true gc=not_run"
+
+
 def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     """Host-side driver: PASS only after every container step of the case succeeded."""
     case = _ensure_case(case)
@@ -1551,7 +1627,9 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     work = Path(tempfile.mkdtemp(prefix="thala-m5-"))
     env = {key: value for key, value in os.environ.items() if key in DOCKER_ENVIRONMENT}
     env.update(HOME=str(work), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1")
-    if case in GC_CASES:
+    if case == "F-AUD6":
+        run = _Aud6Run(docker, env, case, work)
+    elif case in GC_CASES:
         run = _GcRun(docker, env, case, work)
     elif case == "F-INJ-12":
         run = _Inj12Run(docker, env, case, work)
@@ -1561,12 +1639,12 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     # KeyboardInterrupt (and SIGTERM) still remove the owned resources (wp14.py).
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        if case in GC_CASES or case == "F-INJ-12":
+        if case in GC_CASES or case in {"F-INJ-12", "F-AUD6"}:
             release_id, release_labels = _pin_image(docker, env, release, RELEASE_FLAVOR, "release")
             test_id, test_labels = _pin_image(docker, env, test, TEST_FLAVOR, "test")
             tree = _source_tree(release_labels, test_labels)
             pack = _source_pack(tree, work)
-            if case in GC_CASES:
+            if case in GC_CASES or case == "F-AUD6":
                 summary = run.drive(test_id, tree, pack)
             else:
                 summary = run.drive(release_id, test_id, tree, pack)
@@ -1594,6 +1672,13 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
         return 1
     print(f"PASS {label} {detail}", flush=True)
     return 0
+
+
+def aud6_fixture(release: str, test: str, case: str) -> int:
+    """F-AUD6 host fixture entry point; no other case is accepted."""
+    if case != "F-AUD6":
+        raise ValueError("aud6_fixture 只支援 F-AUD6")
+    return host(release, test, case)
 
 
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
@@ -1879,6 +1964,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "rc-subset":
         return rc_subset(args.release, args.test, args.release_id, args.test_id, args.build, args.case)
     if args.mode == "host":
+        if args.case == "F-AUD6":
+            return aud6_fixture(args.release, args.test, args.case)
         return host(args.release, args.test, args.case)
     if args.mode == "prepare":
         return prepare(args.case, args.tree)

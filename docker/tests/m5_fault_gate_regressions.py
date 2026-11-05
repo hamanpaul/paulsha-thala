@@ -68,6 +68,21 @@ def mode():
     if "-c" not in args and args[4:7] == ["thala", "m5", "gc-readback"]:
         return "gc-readback"
     return args[args.index("-c") + 2]
+if args[:1] == ["exec"] and "thala-ctl" in args:
+    command = args[args.index("thala-ctl") + 2:]
+    if command[:2] == ["ops", "receipt"]:
+        if command[2:] == ["--capabilities"]:
+            finish({"rc": 100, "stdout": "ops-receipt/v1"})
+        finish({"rc": 100, "stdout": "OK receipt\n"})
+    payload = load("aud6-payloads.json", [])
+    payload.append(command)
+    save("aud6-payloads.json", payload)
+    key = "aud6-" + " ".join(command[:2])
+    if command[:2] == ["m5", "gc-readback"]:
+        key = "aud6-gc"
+    if command[:2] == ["intervene", "unclassified"] and "--classify" in command:
+        key = "aud6-classify"
+    finish(respond(key))
 if args[:2] == ["image", "inspect"]:
     image = spec.get("images", {}).get(args[-1], spec["image"])
     if image.get("rc"):
@@ -5198,6 +5213,102 @@ class Aud6DecisionTests(unittest.TestCase):
             gc, listed, 0, 'op-gc 已分類、不是變更動作，或依映射自動不計入'))
         self.assertFalse(self.module.aud6_foreign_refused(
             before, before + [nope, dict(nope, op_id='op-extra')], 3, refused))
+
+
+class Aud6ContainerTests(unittest.TestCase):
+    """F-AUD6: run the real thala-ctl hook against FakeDocker in a temp host root."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.docker = FakeDocker(self.root)
+        self.host = self.root / "host"
+        (self.host / "audit").mkdir(parents=True)
+        (self.host / "config").mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.env = dict(os.environ, PATH=str(self.docker.bin) + os.pathsep + os.defpath,
+                        HOME=str(self.home), THALA_HOST_ROOT=str(self.host),
+                        THALA_CONTAINER="aud6-fixture")
+        self.docker.spec.update({
+            "aud6-gc": {"rc": 103, "stdout": "REFUSED active job\n"},
+            "aud6-classify": {"rc": 103, "stdout": (
+                "op 已分類、不是變更動作，或依映射自動不計入\n"
+                "此動作不需人工歸類（REFUSED）\n")},
+            "aud6-intervene": {"rc": 100, "stdout": "未分類的營運動作：無\n"},
+        })
+        self.docker.write_spec()
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_aud6_container", FAULT_GATE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.ctl = FAULT_GATE.parents[2] / "scripts" / "container" / "thala-ctl"
+
+    def run_ctl(self, *args):
+        return subprocess.run([str(self.ctl), *args], env=self.env, capture_output=True,
+                              text=True, check=False, timeout=30)
+
+    def rows(self):
+        path = self.host / "audit" / "ops.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_aud6_uses_real_ctl_purpose_and_not_counted_readback(self):
+        self.assertEqual(self.module.FIXTURE_CASES["F-AUD6"],
+                         "m5_aud6_declared_purpose_exec_root_not_counted")
+        run_work = self.root / "run"
+        run_work.mkdir()
+        run = self.module._Aud6Run(str(self.docker.bin / "docker"), self.env,
+                                   "F-AUD6", run_work)
+        audit = run.host_root / "audit" / "ops.jsonl"
+        seeded = run.ctl("exec-root", "admin", "nope")
+        self.assertEqual(seeded.returncode, 3)
+        prefix = audit.read_bytes()
+        record = run.audited_readback()
+        self.assertEqual(record["command"], "exec-root m5 gc-readback")
+        self.assertEqual(record["declared_purpose"], "gc_readback")
+        self.assertTrue(record.get("op_id"))
+        self.assertTrue(audit.read_bytes().startswith(prefix))
+        payload_path = self.docker.state / "aud6-payloads.json"
+        payloads = json.loads(payload_path.read_text()) if payload_path.exists() else []
+        self.assertNotIn(["admin", "nope"], payloads)
+
+    def test_aud6_foreign_exec_root_is_logged_without_payload_execution(self):
+        audit = self.host / "audit" / "ops.jsonl"
+        result = self.run_ctl("exec-root", "admin", "nope")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("REFUSED 不在 exec-root 白名單", result.stdout)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["command"], "exec-root admin")
+        self.assertIsNone(rows[0]["declared_purpose"])
+        payload_path = self.docker.state / "aud6-payloads.json"
+        payloads = json.loads(payload_path.read_text()) if payload_path.exists() else []
+        self.assertEqual(payloads, [])
+        self.assertTrue(self.module.aud6_foreign_refused(
+            [], rows, result.returncode, result.stdout + result.stderr,
+            payload_executed=any(call[:2] == ["admin", "nope"] for call in payloads)))
+
+    def test_aud6_rejects_missing_record_counted_op_and_executed_refusal(self):
+        gc = {"op_id": "op-gc", "command": "exec-root m5 gc-readback",
+              "declared_purpose": "gc_readback", "mutating": True}
+        unclassified = "未分類的營運動作：無"
+        classify = ("op-gc 已分類、不是變更動作，或依映射自動不計入\n"
+                    "此動作不需人工歸類（REFUSED）")
+        self.assertFalse(self.module.aud6_gc_not_counted(None, unclassified, 3, classify))
+        self.assertFalse(self.module.aud6_gc_not_counted(
+            gc, "op-gc\tcommand=exec-root m5 gc-readback", 3, classify))
+        self.assertFalse(self.module.aud6_gc_not_counted(gc, unclassified, 0, classify))
+        self.assertFalse(self.module.aud6_gc_not_counted(
+            gc, unclassified, 3, "REFUSED active job"))
+        before = [gc]
+        refused = "REFUSED 不在 exec-root 白名單"
+        nope = {"op_id": "op-nope", "command": "exec-root admin",
+                "declared_purpose": None, "mutating": True}
+        self.assertFalse(self.module.aud6_foreign_refused(before, before, 3, refused))
+        self.assertFalse(self.module.aud6_foreign_refused(before, before + [nope], 0, "OK"))
+        self.assertFalse(self.module.aud6_foreign_refused(
+            before, before + [nope], 3, "REFUSED 不在 exec-root 白名單",
+            payload_executed=True))
 
 
 if __name__ == "__main__":

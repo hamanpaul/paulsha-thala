@@ -372,3 +372,219 @@ fn m5_wp14_proxy_self_check_exit_3() {
     let good = bind_and_self_check_for_test(free_port, 23_014, Arc::new(reader(free_port, 23_014)));
     assert!(good.is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// WP14-28：daemon 代理監管（規格 §10.6 第 1、2(a)、4 點；F-JPX5、F-JPX7 非 root 半邊）。
+// 非 root：以同 UID 執行代理，並把 proxy_uid 注入為本程序 UID（比對值由測試決定）。
+// ---------------------------------------------------------------------------
+
+use std::net::TcpListener as StdTcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+
+use thala_daemon::judgment_provider::{spawn_proxy_supervisor_for_test, ProxySupervisorReceipt};
+use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+type Doctors = Arc<StdMutex<Vec<DoctorEntry>>>;
+
+fn proxy_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_thala-judgment-proxy"))
+}
+
+fn free_port() -> u16 {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn prepared_database(dir: &Path) -> PathBuf {
+    let path = dir.join("state.sqlite");
+    let receipt = thala_store::connection::open_for_migration(&path, None, None).unwrap();
+    drop(receipt);
+    path
+}
+
+fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn has_doctor(doctors: &Doctors, kind: DoctorKind) -> bool {
+    doctors
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.kind == kind)
+}
+
+fn spawn_supervisor(
+    binary: &Path,
+    port: u16,
+    proxy_uid: u32,
+    database: &Path,
+    doctors: &Doctors,
+) -> ProxySupervisorReceipt {
+    spawn_proxy_supervisor_for_test(
+        binary,
+        port,
+        my_uid(),
+        proxy_uid,
+        database,
+        Arc::clone(doctors),
+    )
+    .expect("supervisor thread must start even when the binary is unavailable")
+}
+
+#[test]
+fn m5_jpx5_proxy_down_never_falls_back_to_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = prepared_database(dir.path());
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let port = free_port();
+    let supervisor = spawn_supervisor(&proxy_binary(), port, my_uid(), &database, &doctors);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || supervisor.proxy_ok()),
+        "代理應經監管啟動並通過 listener 自檢"
+    );
+
+    supervisor.kill_proxy_for_test();
+    assert!(
+        wait_until(Duration::from_secs(5), || !supervisor.proxy_ok()),
+        "代理被殺後 proxy_ok 必須為 false（worker 據此延後，不直連）"
+    );
+    // 退避期間埠上沒有任何 listener：curl 只會遇到連線被拒，不會有直連 fallback。
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "退避期間不得有任何 listener"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || has_doctor(
+            &doctors,
+            DoctorKind::JudgmentProxyRefused
+        )),
+        "代理退出應記 doctor JudgmentProxyRefused"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(15), || supervisor.proxy_ok()),
+        "退避後監管應重啟代理，恢復後呼叫續做"
+    );
+    supervisor.shutdown();
+}
+
+#[test]
+fn m5_jpx7_listener_owner_checked_before_every_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = prepared_database(dir.path());
+    let binary = proxy_binary();
+
+    // 自檢讀到的 LISTEN 列 uid 不是 proxy_uid → 代理以退出碼 3 結束，proxy_ok 恆為 false。
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let port = free_port();
+    let mismatch = spawn_supervisor(&binary, port, my_uid().wrapping_add(1), &database, &doctors);
+    assert!(
+        wait_until(Duration::from_secs(10), || has_doctor(
+            &doctors,
+            DoctorKind::JudgmentProxyRefused
+        )),
+        "uid 不符應記 doctor JudgmentProxyRefused"
+    );
+    for _ in 0..10 {
+        assert!(!mismatch.proxy_ok(), "uid 不符時不得視為代理可用");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    mismatch.shutdown();
+
+    // 他人佔住埠 → 代理 bind 失敗（退出碼 3）；佔用解除後監管重啟，呼叫續做。
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let port = free_port();
+    let occupier = StdTcpListener::bind(("127.0.0.1", port)).unwrap();
+    let blocked = spawn_supervisor(&binary, port, my_uid(), &database, &doctors);
+    assert!(
+        wait_until(Duration::from_secs(10), || has_doctor(
+            &doctors,
+            DoctorKind::JudgmentProxyRefused
+        )),
+        "埠被佔用時應記 doctor JudgmentProxyRefused"
+    );
+    assert!(!blocked.proxy_ok(), "佔用期間 proxy_ok 必須為 false");
+    drop(occupier);
+    assert!(
+        wait_until(Duration::from_secs(15), || blocked.proxy_ok()),
+        "佔用解除後代理應重啟並通過自檢"
+    );
+    blocked.shutdown();
+}
+
+#[test]
+fn m5_wp14_supervisor_writes_proxy_events_and_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = prepared_database(dir.path());
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let port = free_port();
+    let supervisor = spawn_supervisor(&proxy_binary(), port, my_uid(), &database, &doctors);
+    assert!(wait_until(Duration::from_secs(10), || supervisor.proxy_ok()));
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
+
+    let read_events = || {
+        let connection = thala_store::connection::open_checked(
+            &database,
+            &thala_daemon::cli::current_schema_range(),
+            false,
+        )
+        .unwrap();
+        thala_store::facts::load_judgment_proxy_events(&connection).unwrap()
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || read_events().len() == 1),
+        "每個代理請求應寫入一列 judgment_proxy_events"
+    );
+    let events = read_events();
+    assert_eq!(
+        events[0].refusal,
+        Some(thala_domain::judgment_provider::JudgmentProxyRefusalReason::HostNotAllowed)
+    );
+    assert!(events[0].event_id.starts_with("jpx-"));
+    assert!(events[0].recorded_seq.0 > 0);
+    assert!(
+        wait_until(Duration::from_secs(5), || has_doctor(
+            &doctors,
+            DoctorKind::JudgmentProxyRefused
+        )),
+        "拒絕請求應記 doctor JudgmentProxyRefused"
+    );
+    supervisor.shutdown();
+}
+
+#[test]
+fn m5_jpx5_missing_binary_reports_doctor_and_stays_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = prepared_database(dir.path());
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let missing = dir.path().join("no-such-thala-judgment-proxy");
+    let supervisor = spawn_supervisor(&missing, free_port(), my_uid(), &database, &doctors);
+    assert!(
+        wait_until(Duration::from_secs(5), || has_doctor(
+            &doctors,
+            DoctorKind::JudgmentProxyRefused
+        )),
+        "binary 缺失應記 doctor"
+    );
+    assert!(!supervisor.proxy_ok(), "binary 缺失時代理維持不可用");
+    supervisor.shutdown();
+}

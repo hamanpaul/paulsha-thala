@@ -162,6 +162,46 @@ def main() -> int:
         "deployment": "container",
         # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。
         "egress_sampling": True,
+        # m5 §4.12／§4.11a／§10.5（r4、r5；m5-owner-14、-16、-22、-23、-24、-58）。
+        # 容器預設：shadow 錄製開啟；jev 列的 monthly_cost_cap_micros 預設 0＝不註冊，
+        # owner 填 "unlimited" 或正數後才啟用（WP14-0 裁決 3 (a)）。Local 設定不含此區塊。
+        "shadow_recording": True,
+        "judgment_providers": [
+            {
+                "provider_id": "jev",
+                "kind": "jev",
+                "model": "jev-latest",
+                "qualification": {
+                    "model_rev": "jev-latest",
+                    "criteria_rev": "m5-q-1",
+                    "schema_rev": "m5-outbound-1",
+                    "domain": "thala",
+                    "dataset_rev": "m5-dataset-1",
+                },
+                "question_revision": "m5-q-1",
+                "credential_file": "jev/key",
+                "points": [
+                    "sizing_and_usage_forecast",
+                    "agent_model_selection",
+                    "cost_control_option_evaluation",
+                    "model_capability_evidence",
+                ],
+                "timeout_ms": 20000,
+                "connect_timeout_ms": 5000,
+                "max_attempts": 2,
+                "max_calls_per_hour": 120,
+                "monthly_cost_cap_micros": 0,
+                "per_call_upper_bound_micros": 300,
+            },
+        ],
+        "shadow_routes": {
+            "sizing_and_usage_forecast": "jev",
+            "agent_model_selection": "jev",
+            "cost_control_option_evaluation": "jev",
+            "model_capability_evidence": "jev",
+        },
+        "judgment_proxy_port": 39443,
+        "shadow_queue_capacity": 1024,
         "reviewer_tier_rule": "reviewer_above_builder",
         "capability_tiers": {
             "revision": CODEX_TIER_TABLE_REVISION if codex_accepted else TIER_TABLE_REVISION,

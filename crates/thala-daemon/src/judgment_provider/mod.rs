@@ -30,6 +30,7 @@ mod supervisor;
 #[cfg(feature = "test-support")]
 pub use supervisor::{spawn_proxy_supervisor_for_test, ProxySupervisorReceipt};
 mod scan;
+pub(crate) use scan::{outbound_secret_scan, SecretScanContext};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod worker;
 

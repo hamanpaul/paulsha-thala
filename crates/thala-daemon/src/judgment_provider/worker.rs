@@ -10,16 +10,214 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use thala_domain::capability::ShadowInputRecord;
 use thala_domain::ids::Seq;
 use thala_domain::judgment::JudgmentReply;
 use thala_domain::judgment_provider::{
-    recomputed_cost_micros, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
-    JudgmentProviderCallRecord, JudgmentProviderRecord, JEV_ENDPOINT_HOST,
+    outbound_payload_for, provider_call_allowed, recomputed_cost_micros, shadow_result_final,
+    JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
+    JudgmentPayloadRefusalReason, JudgmentProviderCallRecord, JudgmentProviderRecord,
+    JEV_ENDPOINT_HOST,
 };
 use thala_domain::measurement::PriceRecord;
 use thala_domain::projection::DoctorEntry;
 
-use super::JudgmentProviderPort;
+use super::{
+    scan::{outbound_secret_scan, SecretScanContext},
+    JudgmentProviderPort,
+};
+
+/// Pure decision for one queued shadow input; callers persist only the returned terminal/call step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerStep {
+    Skip(JudgmentCallDeferralReason),
+    WriteExpired {
+        deferral: JudgmentCallDeferralReason,
+    },
+    WritePayloadRefused {
+        reason: JudgmentPayloadRefusalReason,
+    },
+    Call {
+        attempt: u32,
+        body: JudgmentOutboundRecord,
+    },
+}
+
+/// In-memory scheduling facts. Deferrals are keyed by input; failure backoff is per input/provider.
+#[derive(Debug, Default)]
+pub(crate) struct BackoffState {
+    last_failure_unix: BTreeMap<(String, String), u64>,
+    last_deferral: BTreeMap<String, JudgmentCallDeferralReason>,
+    peer_unresolved_unix: BTreeMap<String, Vec<u64>>,
+}
+
+impl BackoffState {
+    pub(crate) fn record_deferral(&mut self, shadow: &str, reason: JudgmentCallDeferralReason) {
+        self.last_deferral.insert(shadow.to_owned(), reason);
+    }
+
+    pub(crate) fn clear_deferral(&mut self, shadow: &str) {
+        self.last_deferral.remove(shadow);
+    }
+
+    pub(crate) fn record_failure(
+        &mut self,
+        shadow: &str,
+        provider_id: &str,
+        now_unix: u64,
+        outcome: JudgmentCallOutcomeKind,
+        http_status: Option<u16>,
+    ) {
+        let retryable = matches!(
+            outcome,
+            JudgmentCallOutcomeKind::RateLimited
+                | JudgmentCallOutcomeKind::TransportError
+                | JudgmentCallOutcomeKind::ProxyRefused
+        ) || (outcome == JudgmentCallOutcomeKind::HttpError
+            && http_status.is_some_and(|status| (500..=599).contains(&status)));
+        if retryable {
+            self.last_failure_unix
+                .insert((shadow.to_owned(), provider_id.to_owned()), now_unix);
+        }
+    }
+
+    fn last_deferral_for(&self, shadow: &str) -> JudgmentCallDeferralReason {
+        self.last_deferral
+            .get(shadow)
+            .copied()
+            .unwrap_or(JudgmentCallDeferralReason::Disabled)
+    }
+
+    pub(crate) fn pending_by_deferral(&self) -> BTreeMap<JudgmentCallDeferralReason, u32> {
+        let mut pending = BTreeMap::new();
+        for reason in self.last_deferral.values() {
+            let count = pending.entry(*reason).or_insert(0_u32);
+            *count = count.saturating_add(1);
+        }
+        pending
+    }
+
+    fn is_backing_off(&self, shadow: &str, provider_id: &str, now_unix: u64) -> bool {
+        self.last_failure_unix
+            .get(&(shadow.to_owned(), provider_id.to_owned()))
+            .is_some_and(|failed| now_unix.saturating_sub(*failed) < 60)
+    }
+
+    /// Record a proxy refusal; PeerUnresolved refusals are counted over a rolling UTC-independent hour.
+    pub(crate) fn record_proxy_refused(
+        &mut self,
+        shadow: &str,
+        provider_id: &str,
+        now_unix: u64,
+        peer_unresolved: bool,
+    ) -> (Option<DoctorEntry>, u32) {
+        self.record_failure(
+            shadow,
+            provider_id,
+            now_unix,
+            JudgmentCallOutcomeKind::ProxyRefused,
+            None,
+        );
+        let recent = self
+            .peer_unresolved_unix
+            .entry(provider_id.to_owned())
+            .or_default();
+        recent.retain(|failed| now_unix.saturating_sub(*failed) < 3_600);
+        if peer_unresolved {
+            recent.push(now_unix);
+        }
+        let count = u32::try_from(recent.len()).unwrap_or(u32::MAX);
+        let doctor = (peer_unresolved && count == 3).then(|| DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::JudgmentProxyRefused,
+            claim: None,
+            job: None,
+            detail: format!(
+                "judgment proxy PeerUnresolved for {provider_id}: {count} refusals in one hour"
+            ),
+        });
+        (doctor, count)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_step_for_input(
+    input: &ShadowInputRecord,
+    route: Result<(&dyn JudgmentProviderPort, &JudgmentProviderRecord), JudgmentCallDeferralReason>,
+    calls: &[JudgmentProviderCallRecord],
+    usage: (u32, u64),
+    now_unix: u64,
+    deadline_secs: u64,
+    backoff: &BackoffState,
+    credential_ok: bool,
+    proxy_ok: bool,
+    priced_models: &BTreeSet<String>,
+    scan_ctx: &SecretScanContext,
+) -> WorkerStep {
+    if let Ok((_, record)) = route {
+        let matching: Vec<_> = calls
+            .iter()
+            .filter(|call| call.shadow == input.id && call.provider_id == record.provider_id)
+            .cloned()
+            .collect();
+        debug_assert!(
+            !shadow_result_final(&matching, record),
+            "next_step_for_input called for a converged shadow/provider input"
+        );
+    }
+
+    if now_unix.saturating_sub(input.recorded_unix) >= deadline_secs {
+        let deferral = backoff.last_deferral_for(&input.id);
+        return WorkerStep::WriteExpired { deferral };
+    }
+
+    let (_port, record) = match route {
+        Ok(route) => route,
+        Err(reason) => return WorkerStep::Skip(reason),
+    };
+
+    let body = match outbound_payload_for(input, priced_models) {
+        Ok(body) => body,
+        Err(reason) => return WorkerStep::WritePayloadRefused { reason },
+    };
+    let encoded = match serde_json::to_vec(&body) {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            return WorkerStep::WritePayloadRefused {
+                reason: JudgmentPayloadRefusalReason::TooLarge,
+            }
+        }
+    };
+    if let Err(reason) = outbound_secret_scan(&encoded, scan_ctx) {
+        return WorkerStep::WritePayloadRefused { reason };
+    }
+
+    if let Err(reason) = provider_call_allowed(record, usage.0, usage.1) {
+        return WorkerStep::Skip(reason);
+    }
+    if !credential_ok {
+        return WorkerStep::Skip(JudgmentCallDeferralReason::CredentialMissing);
+    }
+    if backoff.is_backing_off(&input.id, &record.provider_id, now_unix) {
+        return WorkerStep::Skip(JudgmentCallDeferralReason::RetryBackoff);
+    }
+    if !proxy_ok {
+        return WorkerStep::Skip(JudgmentCallDeferralReason::ProxyUnavailable);
+    }
+    let attempts = calls
+        .iter()
+        .filter(|call| {
+            call.shadow == input.id && call.provider_id == record.provider_id && call.attempt >= 1
+        })
+        .count();
+    let attempt = u32::try_from(attempts)
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    debug_assert!(
+        attempt <= record.max_attempts,
+        "attempt limit checked by convergence"
+    );
+    WorkerStep::Call { attempt, body }
+}
 
 #[derive(Debug, Default)]
 struct ProviderCallGuardCounters {
@@ -358,21 +556,27 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use thala_domain::authorization::AgentModel;
-    use thala_domain::ids::Seq;
-    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, QualificationKey};
+    use thala_domain::capability::ShadowInputRecord;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, Seq};
+    use thala_domain::judgment::{
+        JudgmentInput, JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey,
+    };
     use thala_domain::judgment_provider::{
-        JudgmentCallOutcomeKind, JudgmentOutboundRecord, JudgmentProviderCallRecord,
-        JudgmentProviderKind, JudgmentProviderRecord, JEV_ENDPOINT_HOST,
+        JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
+        JudgmentPayloadRefusalReason, JudgmentProviderCallRecord, JudgmentProviderKind,
+        JudgmentProviderRecord, JEV_ENDPOINT_HOST,
     };
     use thala_domain::measurement::PriceRecord;
-    use thala_domain::projection::DoctorKind;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+    use thala_domain::spec::{JevTypedFields, SizingInputs};
 
     use crate::judgment_provider::fake::{
         FakeJudgmentBehaviorKind, FakeJudgmentPort, FakeJudgmentRecordFieldKind,
     };
     use crate::judgment_provider::JudgmentProviderPort;
 
-    use super::{execute_call, CallGuardState};
+    use super::{execute_call, next_step_for_input, BackoffState, CallGuardState, WorkerStep};
 
     fn now_unix_ms() -> u64 {
         SystemTime::now()
@@ -847,6 +1051,427 @@ mod tests {
         assert_eq!(call4.outcome, JudgmentCallOutcomeKind::Answer);
         assert_eq!(call4.cost_micros, record.per_call_upper_bound_micros);
         assert!(call4.cost_estimated);
+    }
+
+    fn sizing_input(recorded_unix: u64) -> ShadowInputRecord {
+        let request = JudgmentRequest {
+            point: JudgmentPoint::SizingAndUsageForecast,
+            claim: Some(ClaimId::from("claim-test")),
+            input: JudgmentInput::Sizing(JevTypedFields {
+                task_class: None,
+                sizing_inputs: Some(SizingInputs {
+                    criteria_count: 2,
+                    touched_areas: vec!["src".to_owned()],
+                }),
+                uncertainty: None,
+                candidate_context: None,
+                agent_model_context: Vec::new(),
+            }),
+        };
+        ShadowInputRecord {
+            id: "shadow-test".to_owned(),
+            claim: ClaimId::from("claim-test"),
+            job: None,
+            request_digest: Digest::of(&request),
+            request,
+            actual: serde_json::json!({"size": 1}),
+            feature_schema_revision: "f1".to_owned(),
+            recorded_unix,
+            recorded_seq: Seq(1),
+        }
+    }
+
+    fn scan_context() -> super::super::scan::SecretScanContext {
+        super::super::scan::SecretScanContext::from_dirs::<&str, &str>(&[], &[])
+    }
+
+    fn priced_models() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn routed(
+        record: &JudgmentProviderRecord,
+    ) -> Result<
+        (&'static dyn JudgmentProviderPort, &JudgmentProviderRecord),
+        JudgmentCallDeferralReason,
+    > {
+        struct Port;
+        impl JudgmentProviderPort for Port {
+            fn provider_id(&self) -> &str {
+                "jev"
+            }
+            fn kind(&self) -> JudgmentProviderKind {
+                JudgmentProviderKind::Jev
+            }
+            fn supports(&self, _point: JudgmentPoint) -> bool {
+                true
+            }
+            fn declared_qualification(&self, _point: JudgmentPoint) -> Option<QualificationKey> {
+                None
+            }
+            fn ask(
+                &self,
+                _shadow: &str,
+                _body: &JudgmentOutboundRecord,
+                _attempt: u32,
+                _deadline_ms: u32,
+            ) -> (JudgmentReply, JudgmentProviderCallRecord) {
+                unreachable!("pure next-step test must not call the provider")
+            }
+        }
+        static PORT: Port = Port;
+        Ok((&PORT, record))
+    }
+
+    fn empty_calls() -> Vec<JudgmentProviderCallRecord> {
+        Vec::new()
+    }
+
+    #[test]
+    fn m5_wp14_worker_step_order_table() {
+        let record = provider_record(1_000);
+        let input = sizing_input(100);
+        let mut backoff = BackoffState::default();
+        backoff.record_deferral("shadow-test", JudgmentCallDeferralReason::Disabled);
+        assert_eq!(
+            backoff
+                .pending_by_deferral()
+                .get(&JudgmentCallDeferralReason::Disabled),
+            Some(&1)
+        );
+        backoff.clear_deferral("shadow-test");
+        assert!(backoff.pending_by_deferral().is_empty());
+        backoff.record_deferral("shadow-test", JudgmentCallDeferralReason::Disabled);
+        let disabled = Err(JudgmentCallDeferralReason::Disabled);
+        let expected_expired = next_step_for_input(
+            &input,
+            disabled,
+            &empty_calls(),
+            (0, 0),
+            110,
+            10,
+            &backoff,
+            false,
+            false,
+            &priced_models(),
+            &scan_context(),
+        );
+        assert_eq!(
+            expected_expired,
+            WorkerStep::WriteExpired {
+                deferral: JudgmentCallDeferralReason::Disabled
+            }
+        );
+
+        let routed = routed(&record).unwrap();
+        let deadline_before_payload = next_step_for_input(
+            &input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            110,
+            10,
+            &backoff,
+            false,
+            false,
+            &priced_models(),
+            &scan_context(),
+        );
+        assert_eq!(
+            deadline_before_payload,
+            WorkerStep::WriteExpired {
+                deferral: JudgmentCallDeferralReason::Disabled
+            }
+        );
+
+        let mut unpriced_input = input.clone();
+        if let JudgmentInput::Sizing(fields) = &mut unpriced_input.request.input {
+            fields
+                .agent_model_context
+                .push(thala_domain::authorization::AgentModel {
+                    harness: "pi".to_owned(),
+                    model: "secret-model-xyz".to_owned(),
+                });
+        }
+        let payload_without_key = next_step_for_input(
+            &unpriced_input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            false,
+            false,
+            &priced_models(),
+            &scan_context(),
+        );
+        assert_eq!(
+            payload_without_key,
+            WorkerStep::WritePayloadRefused {
+                reason: JudgmentPayloadRefusalReason::ModelNotPriced
+            }
+        );
+
+        let priced = BTreeSet::from(["jev-latest".to_owned()]);
+        let mut secret_input = input.clone();
+        if let JudgmentInput::Sizing(fields) = &mut secret_input.request.input {
+            fields
+                .agent_model_context
+                .push(thala_domain::authorization::AgentModel {
+                    harness: "pi".to_owned(),
+                    model: "secret-model-xyz".to_owned(),
+                });
+        }
+        let secret_dir = tempfile::tempdir().expect("temp secret directory");
+        std::fs::write(secret_dir.path().join("key"), b"secret-model-xyz")
+            .expect("write test secret");
+        let secret_context =
+            super::super::scan::SecretScanContext::from_dirs(&[secret_dir.path()], &[] as &[&str]);
+        let scan_before_credential = next_step_for_input(
+            &secret_input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            false,
+            true,
+            &BTreeSet::from(["jev-latest".to_owned(), "secret-model-xyz".to_owned()]),
+            &secret_context,
+        );
+        assert_eq!(
+            scan_before_credential,
+            WorkerStep::WritePayloadRefused {
+                reason: JudgmentPayloadRefusalReason::SecretScanHit
+            }
+        );
+        let no_route = next_step_for_input(
+            &input,
+            disabled,
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            true,
+            true,
+            &priced,
+            &scan_context(),
+        );
+        assert_eq!(
+            no_route,
+            WorkerStep::Skip(JudgmentCallDeferralReason::Disabled)
+        );
+
+        let hourly_cap = next_step_for_input(
+            &input,
+            Ok(routed),
+            &empty_calls(),
+            (120, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            false,
+            true,
+            &priced,
+            &scan_context(),
+        );
+        assert_eq!(
+            hourly_cap,
+            WorkerStep::Skip(JudgmentCallDeferralReason::HourlyCapReached)
+        );
+
+        let no_credential = next_step_for_input(
+            &input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            false,
+            true,
+            &priced,
+            &scan_context(),
+        );
+        assert_eq!(
+            no_credential,
+            WorkerStep::Skip(JudgmentCallDeferralReason::CredentialMissing)
+        );
+
+        let no_proxy = next_step_for_input(
+            &input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            true,
+            false,
+            &priced,
+            &scan_context(),
+        );
+        assert_eq!(
+            no_proxy,
+            WorkerStep::Skip(JudgmentCallDeferralReason::ProxyUnavailable)
+        );
+
+        let mut backoff = BackoffState::default();
+        backoff.record_proxy_refused("shadow-test", "jev", 100, true);
+        let retry_backoff = next_step_for_input(
+            &input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &backoff,
+            true,
+            true,
+            &priced,
+            &scan_context(),
+        );
+        assert_eq!(
+            retry_backoff,
+            WorkerStep::Skip(JudgmentCallDeferralReason::RetryBackoff)
+        );
+
+        let call = next_step_for_input(
+            &input,
+            Ok(routed),
+            &empty_calls(),
+            (0, 0),
+            100,
+            10_000,
+            &BackoffState::default(),
+            true,
+            true,
+            &priced,
+            &scan_context(),
+        );
+        assert!(matches!(call, WorkerStep::Call { attempt: 1, .. }));
+        let prior_call = JudgmentProviderCallRecord {
+            call_id: "jpc-prior".to_owned(),
+            provider_id: "jev".to_owned(),
+            kind: JudgmentProviderKind::Jev,
+            shadow: input.id.clone(),
+            attempt: 1,
+            outcome: JudgmentCallOutcomeKind::RateLimited,
+            http_status: Some(429),
+            started_unix_ms: 0,
+            finished_unix_ms: 0,
+            local_addr: None,
+            proxy_event: None,
+            endpoint_host: JEV_ENDPOINT_HOST.to_owned(),
+            model: "jev-latest".to_owned(),
+            input_tokens: None,
+            output_tokens: None,
+            cost_micros: 0,
+            cost_estimated: false,
+            deferral: None,
+            recorded_seq: Seq(2),
+        };
+        let second_attempt = next_step_for_input(
+            &input,
+            Ok(routed),
+            &[prior_call],
+            (1, 0),
+            200,
+            10_000,
+            &BackoffState::default(),
+            true,
+            true,
+            &priced,
+            &scan_context(),
+        );
+        assert!(matches!(
+            second_attempt,
+            WorkerStep::Call { attempt: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn m5_wp14_worker_month_boundary() {
+        let mut record = provider_record(1_000);
+        record.monthly_cost_cap_micros = Some(100);
+        let input = sizing_input(0);
+        let priced = BTreeSet::from(["jev-latest".to_owned()]);
+        let route = routed(&record).unwrap();
+        let ctx = scan_context();
+        assert!(matches!(
+            next_step_for_input(
+                &input,
+                Ok(route),
+                &empty_calls(),
+                (0, 99),
+                0,
+                10,
+                &BackoffState::default(),
+                true,
+                true,
+                &priced,
+                &ctx
+            ),
+            WorkerStep::Call { .. }
+        ));
+        assert_eq!(
+            next_step_for_input(
+                &input,
+                Ok(route),
+                &empty_calls(),
+                (0, 100),
+                0,
+                10,
+                &BackoffState::default(),
+                true,
+                true,
+                &priced,
+                &ctx
+            ),
+            WorkerStep::Skip(JudgmentCallDeferralReason::MonthlyCapReached)
+        );
+    }
+
+    #[test]
+    fn m5_wp14_worker_peer_unresolved_backoff_and_doctor() {
+        let record = provider_record(1_000);
+        let input = sizing_input(0);
+        let route = routed(&record).unwrap();
+        let priced = BTreeSet::from(["jev-latest".to_owned()]);
+        let mut backoff = BackoffState::default();
+        let mut doctors: Vec<DoctorEntry> = Vec::new();
+        for (index, now) in [10_000, 10_061, 10_122].into_iter().enumerate() {
+            let (doctor, count) = backoff.record_proxy_refused("shadow-test", "jev", now, true);
+            if let Some(doctor) = doctor {
+                doctors.push(doctor);
+            }
+            assert_eq!(count, index as u32 + 1);
+            let step = next_step_for_input(
+                &input,
+                Ok(route),
+                &empty_calls(),
+                (0, 0),
+                now,
+                1_000_000,
+                &backoff,
+                true,
+                true,
+                &priced,
+                &scan_context(),
+            );
+            if index < 2 {
+                assert_eq!(
+                    step,
+                    WorkerStep::Skip(JudgmentCallDeferralReason::RetryBackoff)
+                );
+            }
+        }
+        assert_eq!(doctors.len(), 1);
+        assert_eq!(doctors[0].kind, DoctorKind::JudgmentProxyRefused);
+        assert!(doctors[0].detail.contains("3"));
     }
 
     #[test]

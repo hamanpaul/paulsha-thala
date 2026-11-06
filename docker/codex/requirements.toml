@@ -1,0 +1,6 @@
+[feature_requirements]
+plugins = false
+remote_plugin = false
+apps = false
+hooks = false
+plugin_sharing = false

@@ -109,6 +109,9 @@ pub struct HarnessCommandTable {
     #[serde(default)]
     pub env_passthrough: Vec<String>,
     pub dispatch_enabled: bool,
+    /// Job config files declared by the shipped table. Absent JSON stays valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_files: Vec<HarnessConfigFileRecord>,
 }
 
 /// M5（規格 §4.12；S-31）出貨表 additive：job 設定檔。daemon 以 root 寫入 root 擁有、0444 的檔案，
@@ -292,6 +295,80 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         if argv.iter().any(|part| launch_tokens.contains(part)) {
             return false;
         }
+    }
+    config_files_valid(&table.config_files)
+}
+
+/// Fail closed on job config declarations. Paths stay relative to one config
+/// root; `env_pointer` must not collide with keys
+/// `container_job_environment_for_table` already sets.
+fn config_files_valid(files: &[HarnessConfigFileRecord]) -> bool {
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_pointer: Option<&str> = None;
+    for file in files {
+        if !config_file_path_valid(&file.path)
+            || file.contents.is_empty()
+            || !seen_paths.insert(file.path.as_str())
+        {
+            return false;
+        }
+        if let Some(name) = file.env_pointer.as_deref() {
+            if !config_env_pointer_valid(name) {
+                return false;
+            }
+            if let Some(previous) = seen_pointer {
+                if previous != name {
+                    return false;
+                }
+            } else {
+                seen_pointer = Some(name);
+            }
+        }
+    }
+    true
+}
+
+fn config_file_path_valid(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path_contains_drive_designator(path)
+    {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|component| component == "..")
+}
+
+fn path_contains_drive_designator(path: &str) -> bool {
+    path.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_alphabetic() && pair[1] == b':')
+}
+
+fn config_env_pointer_valid(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase()
+        || !characters.all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+        })
+    {
+        return false;
+    }
+    if name.starts_with("THALA_")
+        || name.starts_with("XDG_")
+        || name.starts_with("GIT_")
+        || matches!(
+            name,
+            "HOME" | "PATH" | "TMPDIR" | "USER" | "LOGNAME" | "CARGO_HOME" | "RUSTUP_HOME"
+        )
+    {
+        return false;
     }
     true
 }
@@ -812,5 +889,82 @@ mod tests {
             matches!(error, AgentError::UnknownPlaceholder(ref placeholder) if placeholder == "{provider}"),
             "unexpected error: {error:?}"
         );
+    }
+
+    fn config_file(path: &str, env_pointer: Option<&str>) -> HarnessConfigFileRecord {
+        HarnessConfigFileRecord {
+            path: path.to_owned(),
+            contents: "[features]\nplugins = false\n".to_owned(),
+            env_pointer: env_pointer.map(str::to_owned),
+            deployments: Vec::new(),
+        }
+    }
+
+    /// Shipped JSON omits `config_files`. Loading must keep working, and every
+    /// non-codex table stays empty so a required field would fail this test.
+    #[test]
+    fn m5_config_files_default_empty_and_shipped_tables_still_load() {
+        let tables = load_harness_command_tables(format!("{}/harness", env!("CARGO_MANIFEST_DIR")))
+            .expect("shipped harness tables must load when config_files is absent");
+        let names = tables
+            .iter()
+            .map(|table| table.harness)
+            .collect::<BTreeSet<_>>();
+        for required in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+        ] {
+            assert!(
+                names.contains(&required),
+                "missing shipped table {required:?}"
+            );
+        }
+        for table in &tables {
+            if table.harness != HarnessKind::Codex {
+                assert!(
+                    table.config_files.is_empty(),
+                    "{:?} config_files must default to empty",
+                    table.harness
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_config_files_reject_absolute_parent_or_duplicate_path() {
+        let mut table = shipped_table("codex");
+        for path in ["/etc/x", "a/../b"] {
+            table.config_files = vec![config_file(path, None)];
+            assert!(
+                !harness_table_free_commands_valid(&table),
+                "accepted unsafe config path {path}"
+            );
+        }
+        table.config_files = vec![
+            config_file("config.toml", None),
+            config_file("config.toml", None),
+        ];
+        assert!(!harness_table_free_commands_valid(&table));
+    }
+
+    #[test]
+    fn m5_config_files_env_pointer_must_be_safe_and_consistent() {
+        let mut table = shipped_table("codex");
+        for name in ["THALA_X", "HOME"] {
+            table.config_files = vec![config_file("config.toml", Some(name))];
+            assert!(
+                !harness_table_free_commands_valid(&table),
+                "accepted reserved env pointer {name}"
+            );
+        }
+        table.config_files = vec![
+            config_file("config.toml", Some("CODEX_HOME")),
+            config_file("requirements.toml", Some("OTHER_HOME")),
+        ];
+        assert!(!harness_table_free_commands_valid(&table));
+        table.config_files = vec![config_file("config.toml", Some("CODEX_HOME"))];
+        assert!(harness_table_free_commands_valid(&table));
     }
 }

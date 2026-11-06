@@ -1773,8 +1773,8 @@ fn m5_chd11_child_claims_merge_into_root_work_item() {
     assert_eq!(
         children,
         BTreeSet::from([
-            ClaimId::from("parent~research"),
-            ClaimId::from("parent~other")
+            ClaimId::from("parent+research"),
+            ClaimId::from("parent+other")
         ])
     );
     assert_eq!(report.items[0].counted_interventions, 2);

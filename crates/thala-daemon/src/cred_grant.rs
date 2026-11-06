@@ -244,9 +244,30 @@ fn grant_files(config: &DaemonConfig, harness: HarnessKind, model: &str) -> Vec<
         .into_iter()
         .filter(|file| {
             let path = Path::new(file);
-            !file.trim().is_empty() && !path.is_absolute() && !file.contains("..")
+            !file.trim().is_empty()
+                && !path.is_absolute()
+                && !file.contains("..")
+                && !credential_file_is_jev(file)
         })
         .collect()
+}
+
+fn credential_file_is_jev(path: &str) -> bool {
+    let mut normalized = Vec::new();
+    for component in path.split(['/', '\\']) {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if normalized.last().is_some_and(|previous| *previous != "..") {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            component => normalized.push(component),
+        }
+    }
+    normalized.first() == Some(&"jev") && normalized.len() > 1
 }
 
 fn read_cache_bytes(config: &DaemonConfig, relative: &str) -> io::Result<Option<Vec<u8>>> {
@@ -771,6 +792,40 @@ mod tests {
             attempt: 1,
         };
         (directory, config, connection, job)
+    }
+
+    #[test]
+    fn m5_wp14_cred_grant_never_grants_jev() {
+        let (_directory, mut config, _connection, _job) = fixture();
+        let harnesses = [
+            ("codex", HarnessKind::Codex),
+            ("claude", HarnessKind::Claude),
+            ("agy", HarnessKind::Agy),
+            ("pi", HarnessKind::Pi),
+            ("copilot", HarnessKind::Copilot),
+        ];
+        config.harness_tables = harnesses
+            .iter()
+            .map(|(name, _)| {
+                let mut table = crate::agents::load_harness_command_table(format!(
+                    "{}/harness/{name}.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap();
+                table.credential_files = vec!["jev/key".to_owned()];
+                table
+            })
+            .collect();
+        config.api_profiles[0].key_file = "jev/key".to_owned();
+
+        for (name, harness) in harnesses {
+            assert!(
+                !grant_files(&config, harness, "model")
+                    .iter()
+                    .any(|file| file == "jev/key"),
+                "{name} received the JEV credential"
+            );
+        }
     }
 
     #[test]

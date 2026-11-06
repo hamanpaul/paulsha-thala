@@ -25,6 +25,7 @@ mod jev;
 pub use jev::JevJudgmentPort;
 mod key;
 mod scan;
+pub(crate) use scan::{outbound_secret_scan, SecretScanContext};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod worker;
 

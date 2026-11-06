@@ -188,6 +188,38 @@ fn recover_one(
         record_lease_held(config, job, "憑證撤銷尚未完成");
         return Ok(());
     }
+    let harness_config_root = crate::harness_config::config_root_for(config, job);
+    match fs::symlink_metadata(&harness_config_root) {
+        Ok(_) => {
+            if let Err(error) = fs::remove_dir_all(&harness_config_root) {
+                let detail = format!("harness-config 根目錄清理失敗：{error}");
+                eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt);
+                append_doctor_entry(
+                    config,
+                    DoctorEntry {
+                        kind: DoctorKind::HarnessConfigWriteFailed,
+                        claim: claim_for(config, job),
+                        job: Some(job.clone()),
+                        detail,
+                    },
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            let detail = format!("harness-config 根目錄清理失敗：{error}");
+            eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt);
+            append_doctor_entry(
+                config,
+                DoctorEntry {
+                    kind: DoctorKind::HarnessConfigWriteFailed,
+                    claim: claim_for(config, job),
+                    job: Some(job.clone()),
+                    detail,
+                },
+            );
+        }
+    }
     let (core_uid, core_gid) = config.core_uid.unwrap_or((lease.uid, lease.gid));
     set_worktree_identity(connection, config, job, core_uid, core_gid)?;
     let key = attempt_key(job);
@@ -2060,6 +2092,81 @@ mod tests {
             .unwrap();
         assert!(released.is_some());
         assert!(!directory.path().join("homes").join("job-1@1").exists());
+        test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_cdx_cleanup_recovery_removes_harness_config_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let config_root = crate::harness_config::config_root_for(&config, &job);
+        fs::create_dir_all(&config_root).unwrap();
+        fs::write(
+            config_root.join("config.toml"),
+            "[features]\\nplugins = false\\n",
+        )
+        .unwrap();
+
+        test_set_live_pids(Some(vec![]));
+        tick(&connection, &config).unwrap();
+
+        assert!(
+            !config_root.exists(),
+            "recovery must remove the job config root"
+        );
+        let released: Option<i64> = connection
+            .query_row(
+                "SELECT released_seq FROM uid_leases WHERE lease_id = 'job-1:1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(released.is_some(), "the lease is released after cleanup");
+        test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_cdx_cleanup_failure_records_doctor_without_holding_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let config_root = crate::harness_config::config_root_for(&config, &job);
+        fs::create_dir_all(config_root.parent().unwrap()).unwrap();
+        fs::write(&config_root, "unexpected non-directory at config root").unwrap();
+
+        test_set_live_pids(Some(vec![]));
+        tick(&connection, &config).unwrap();
+
+        let doctor_path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+        let doctor: Vec<DoctorEntry> =
+            serde_json::from_slice(&fs::read(doctor_path).unwrap()).unwrap();
+        assert!(
+            doctor.iter().any(|entry| {
+                entry.kind == DoctorKind::HarnessConfigWriteFailed
+                    && entry.job.as_ref() == Some(&job)
+                    && entry.detail.contains("harness-config")
+            }),
+            "failed config-root removal must be visible in doctor: {doctor:?}"
+        );
+        assert!(config_root.is_file(), "failed path remains visible");
+        let released: Option<i64> = connection
+            .query_row(
+                "SELECT released_seq FROM uid_leases WHERE lease_id = 'job-1:1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            released.is_some(),
+            "config cleanup failure must not hold the lease"
+        );
         test_set_live_pids(None);
     }
 

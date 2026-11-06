@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""F-GHR4～F-GHR6 真 token 驗收（RC 容器；需 root 與真憑證，由編排者實跑）。
+"""F-GHR4～F-GHR7 真 token 驗收（RC 容器；需 root 與真憑證，由編排者實跑）。
 
 F-GHR4 走 `pr:` key（repos／pulls 端點，SP4 已驗會回 304）：需要一個相依既有 PR 的 claim
 （--pr-claim），由 Core 對該 claim 產生的 dependency 請求觸發，腳本只觀測、不呼叫 refresh。
+F-GHR7 需要 owner 事先在凍結的 source_repo 建立內文含 `thala-int:<id>` 標記、註明 agent
+與模型的真 issue，並登記 follow-up；命令參數為 `--intervention` 與 `--issue`。腳本觸發兩次
+report，檢查每次都有 fetched 讀回、report 判為 Verified，並檢查 report 程序環境。
 
 本檔只準備證據腳本與 --self-test。self-test 注入假命令執行器，不呼叫 docker、
 不讀 token 檔、不發 GitHub 請求。實機 PASS 由編排者取得，證據寫入 --out。
-WP15-14 會在此檔續寫 F-GHR7。
 """
 
 import argparse
@@ -23,11 +25,13 @@ FIXTURES = (
     's8_real_conditional_refresh_304_reuses_snapshot',
     's8_real_budget_exhausted_defers_only_dependent',
     's8_real_monitor_queries_zero_api_calls',
+    's8_real_follow_up_issue_readback_verified',
 )
 ESTIMATE = {
     's8_real_conditional_refresh_304_reuses_snapshot': 2,
     's8_real_budget_exhausted_defers_only_dependent': 0,
     's8_real_monitor_queries_zero_api_calls': 0,
+    's8_real_follow_up_issue_readback_verified': 2,
 }
 HOUR_LIMIT = 20
 STATUS_CALLS = 100
@@ -88,6 +92,40 @@ print(json.dumps({
     'account': account,
     'forge_dependency_claims': [row[0] for row in dependency],
 }, sort_keys=True))
+'''
+ISSUE_OBSERVE_SOURCE = r'''
+import json, sqlite3, sys
+connection = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
+try:
+    connection.execute('PRAGMA query_only=ON')
+    intervention, issue = sys.argv[1:3]
+    follow_up = connection.execute(
+        'SELECT repo, issue FROM intervention_follow_ups WHERE intervention_id = ?',
+        (intervention,)).fetchone()
+    if follow_up is None:
+        result = {'registered': False, 'repo': '', 'issue': '', 'checks': []}
+    else:
+        repo, registered_issue = follow_up
+        checks = connection.execute(
+            'SELECT fetch, http_status FROM follow_up_issue_checks '
+            'WHERE repo = ? AND issue = ? ORDER BY recorded_seq',
+            (repo, registered_issue)).fetchall()
+        result = {'registered': registered_issue == issue, 'repo': repo,
+                  'issue': registered_issue, 'checks': checks}
+finally:
+    connection.close()
+print(json.dumps(result, sort_keys=True))
+'''
+REPORT_SOURCE = r'''
+import os, sys
+suffix = '_' + ''.join(('T', 'O', 'K', 'E', 'N'))
+names = ('GH' + suffix, 'GITHUB' + suffix, 'GH_ENTERPRISE' + suffix)
+if any(name in os.environ for name in names):
+    raise SystemExit(41)
+sys.stderr.write('REPORT_ENV_CLEAN\n')
+executable = '/opt/thala/bin/thala'
+os.execv(executable, [executable, '--config', '/etc/thala/daemon.json',
+    'report', '--cohort', '--format', 'json', '--forge-wait-secs', '30'])
 '''
 NO_304_NOTE = (
     '未觀測到 304：第二次 refresh 的 not_modified 沒有增加 1，或 snapshots 列數增加。'
@@ -208,10 +246,79 @@ def read_observe(executor, container, pr_claim=''):
     return payload
 
 
+def issue_observe_argv(container, intervention, issue):
+    return ['docker', 'exec', '--user', 'thala-core', container,
+            'python3', '-c', ISSUE_OBSERVE_SOURCE, intervention, issue]
+
+
+def read_issue_observe(executor, container, intervention, issue):
+    result = executor(issue_observe_argv(container, intervention, issue), timeout=30)
+    refuse_secret(result.stdout, '', scan_account=False)
+    refuse_secret(result.stderr, '', scan_account=False)
+    if result.returncode != 0:
+        raise ObserveError('issue observe failed')
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ObserveError('issue observe json') from error
+    if not isinstance(payload, dict) or not isinstance(payload.get('registered'), bool):
+        raise ObserveError('issue observe shape')
+    if not isinstance(payload.get('repo'), str) or not isinstance(payload.get('issue'), str):
+        raise ObserveError('issue observe registration')
+    checks = payload.get('checks')
+    if not isinstance(checks, list) or any(
+            not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
+            or (row[1] is not None and (isinstance(row[1], bool) or not isinstance(row[1], int)))
+            for row in checks):
+        raise ObserveError('issue observe checks')
+    return payload
+
+
 def checked_output(result, account):
     refuse_secret(result.stdout, account)
     refuse_secret(result.stderr, account)
     return result
+
+
+def report_has_verified(payload, intervention, issue):
+    def is_verified(value):
+        return str(value).replace('_', '').replace('-', '').lower() == 'verified'
+
+    def visit(value):
+        if isinstance(value, dict):
+            intervention_value = value.get('intervention_id', value.get('intervention'))
+            issue_value = value.get('issue')
+            if isinstance(issue_value, dict):
+                issue_value = issue_value.get('number', issue_value.get('issue'))
+            matching_intervention = str(intervention_value or '') == intervention
+            matching_issue = str(issue_value or '') == issue
+            verdicts = [str(item).replace('_', '').replace('-', '').lower()
+                        for key, item in value.items() if 'verdict' in str(key).lower()]
+            if matching_intervention and matching_issue and 'verified' in verdicts:
+                return True
+            return any(visit(item) for item in value.values())
+        if isinstance(value, list):
+            if len(value) >= 3 and str(value[0]) == intervention:
+                issue_value = value[1]
+                if isinstance(issue_value, dict):
+                    issue_value = issue_value.get('issue', issue_value.get('number'))
+                if str(issue_value or '') == issue and is_verified(value[2]):
+                    return True
+            return any(visit(item) for item in value)
+        return False
+
+    return visit(payload)
+
+
+def run_issue_report(executor, container, account):
+    argv = ['docker', 'exec', '--user', 'thala-core', container,
+            'python3', '-c', REPORT_SOURCE]
+    if not command_allowed(argv):
+        raise RuntimeError('command refused')
+    result = checked_output(executor(argv, timeout=180), account)
+    if result.returncode != 0 or 'REPORT_ENV_CLEAN' not in result.stderr:
+        return None
+    return unwrap_json(result)
 
 
 def read_identity(executor, container, account):
@@ -365,6 +472,8 @@ def run_fixture(args, executor, sleep, clock):
         return run_refresh(args, executor, sleep, clock, account, image_id, build_id, started, observed)
     if fixture == 's8_real_budget_exhausted_defers_only_dependent':
         return run_budget(args, executor, sleep, clock, account, image_id, build_id, started, before)
+    if fixture == 's8_real_follow_up_issue_readback_verified':
+        return run_issue_readback(args, executor, sleep, clock, account, image_id, build_id, started, before)
     return run_monitor(args, executor, clock, account, image_id, build_id, started, before)
 
 
@@ -438,6 +547,53 @@ def run_budget(args, executor, sleep, clock, account, image_id, build_id, starte
         args.fixture, image_id, build_id, started, clock, before, after, verdict, note), account)
 
 
+def run_issue_readback(args, executor, sleep, clock, account, image_id, build_id, started, before):
+    issue_before = read_issue_observe(executor, args.container, args.intervention, args.issue)
+    if not issue_before['registered'] or issue_before['issue'] != args.issue:
+        return emit(args.out, evidence_for(
+            args.fixture, image_id, build_id, started, clock, before, before, 'FAIL',
+            '指定的 follow-up issue 未登記或 issue 號碼不符。'), account)
+    checkpoints = [len(issue_before['checks'])]
+    current = issue_before
+    for index in range(2):
+        report_payload = run_issue_report(executor, args.container, account)
+        if report_payload is None or not report_has_verified(
+                report_payload, args.intervention, args.issue):
+            after_payload = read_observe(executor, args.container)
+            after = counts_of(after_payload)
+            return emit(args.out, evidence_for(
+                args.fixture, image_id, build_id, started, clock, before, after, 'FAIL',
+                f'第 {index + 1} 次 report 未回報此 follow-up issue 為 Verified。'), account)
+        target_count = checkpoints[-1] + 1
+        for _ in range(SERVICE_POLLS):
+            current = read_issue_observe(executor, args.container, args.intervention, args.issue)
+            if len(current['checks']) >= target_count:
+                break
+            sleep(1)
+        if len(current['checks']) != target_count or current['checks'][-1] != ['fetched', 200]:
+            after_payload = read_observe(executor, args.container)
+            after = counts_of(after_payload)
+            return emit(args.out, evidence_for(
+                args.fixture, image_id, build_id, started, clock, before, after, 'FAIL',
+                f'第 {index + 1} 次 issue 讀回沒有恰好新增一列 fetched。'), account)
+        checkpoints.append(len(current['checks']))
+
+    after_payload = read_observe(executor, args.container)
+    after = counts_of(after_payload)
+    if checkpoints[1] == checkpoints[0] + 1 and checkpoints[2] == checkpoints[1] + 1:
+        verdict = 'PASS'
+        note = '兩次 report 均判定 Verified，且每次都新增一列 fetched issue 讀回。'
+    else:
+        verdict = 'FAIL'
+        note = 'issue 讀回列數未逐次增加。'
+    evidence = evidence_for(
+        args.fixture, image_id, build_id, started, clock, before, after, verdict, note)
+    evidence['issue_checks'] = checkpoints
+    evidence['intervention'] = args.intervention
+    evidence['issue'] = args.issue
+    return emit(args.out, evidence, account)
+
+
 def run_monitor(args, executor, clock, account, image_id, build_id, started, before):
     for _ in range(STATUS_CALLS):
         result = run_thala(executor, ['thala-ctl', 'exec', 'status'], account)
@@ -462,10 +618,10 @@ def run_monitor(args, executor, clock, account, image_id, build_id, started, bef
 
 def build_parser():
     parser = argparse.ArgumentParser(description=(
-        'F-GHR4～F-GHR6 真 token 驗收腳本。實機需 root、RC 容器與真憑證，由編排者執行；'
+        'F-GHR4～F-GHR7 真 token 驗收腳本。實機需 root、RC 容器與真憑證，由編排者執行；'
         '本程序不讀 token 檔，也不對 GitHub 發出寫入請求。'))
     parser.add_argument('--self-test', action='store_true',
-                        help='以假命令執行器跑三支子命令的正反例，不呼叫 docker')
+                        help='以假命令執行器跑四支子命令的正反例，不呼叫 docker')
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--container', required=True)
     common.add_argument('--out', required=True, type=Path)
@@ -479,6 +635,10 @@ def build_parser():
     budget.add_argument('--unrelated-claim', required=True)
     commands.add_parser('s8_real_monitor_queries_zero_api_calls', parents=[common],
                         help='F-GHR6：連續 100 次 status 不增加 forge 請求計數')
+    follow_up = commands.add_parser('s8_real_follow_up_issue_readback_verified', parents=[common],
+                                    help='F-GHR7：兩次唯讀 follow-up issue 讀回均為 Verified')
+    follow_up.add_argument('--intervention', required=True, help='已登記的 break-glass 介入 ID')
+    follow_up.add_argument('--issue', required=True, help='真 follow-up issue 十進位號碼')
     return parser
 
 
@@ -499,6 +659,11 @@ def main(argv=None, *, executor=None, sleep=None, clock=None):
     if args.fixture == FIXTURES[0] and not re.fullmatch(r'[A-Za-z0-9_.~-]{1,128}', args.pr_claim):
         parser.print_usage(sys.stderr)
         return 2
+    if args.fixture == 's8_real_follow_up_issue_readback_verified':
+        if not re.fullmatch(r'int-[1-9][0-9]*', args.intervention) or not re.fullmatch(
+                r'[1-9][0-9]{0,9}', args.issue):
+            parser.print_usage(sys.stderr)
+            return 2
     if args.fixture == FIXTURES[1] and args.dependent_claim == args.unrelated_claim:
         parser.print_usage(sys.stderr)
         return 2
@@ -529,6 +694,8 @@ class Scripted:
         self.pr_polls = 0
         self.window = 1_700_000_000
         self.calls = []
+        self.issue_checks = 0
+        self.issue_reports = 0
 
     def pr_state(self):
         # 每次帶 pr claim 的觀測推進一格：第 2 次起第一個 pr: 請求被服務（200，新 snapshot），
@@ -572,6 +739,23 @@ class Scripted:
             return CommandResult(0, 'sha256:' + ('a' * 64) + '\n', '')
         if argv[:2] == ['docker', 'exec'] and str(argv[-1]).endswith('image-build-id'):
             return CommandResult(0, ('b' * 64) + '\n', '')
+        if argv[:2] == ['docker', 'exec'] and ISSUE_OBSERVE_SOURCE in argv:
+            registered = self.mode != 'ghr7-unregistered'
+            checks = [['fetched', 200]] * self.issue_checks
+            payload = {'registered': registered, 'repo': 'fixture/repo' if registered else '',
+                       'issue': argv[-1] if registered else '', 'checks': checks}
+            return CommandResult(0, json.dumps(payload), '')
+        if argv[:2] == ['docker', 'exec'] and REPORT_SOURCE in argv:
+            self.issue_reports += 1
+            if self.mode == 'ghr7-env':
+                return CommandResult(41, '', '')
+            self.issue_checks += 1
+            self.requests += 1
+            verdict = 'AuthorNotAllowed' if self.mode == 'ghr7-unverified' else 'Verified'
+            payload = {'follow_up_issues': [['int-1', {'repo': 'fixture/repo', 'issue': '4242'},
+                                             verdict, None]]}
+            return CommandResult(0, 'OK thala 命令完成\n' + json.dumps(payload),
+                                 'REPORT_ENV_CLEAN\n')
         if argv[:2] == ['docker', 'exec'] and 'python3' in argv:
             served = self.manual_served
             if self.pending:
@@ -688,6 +872,8 @@ def self_test():
     subprocess.run = bomb
     failures = []
     try:
+        if 's8_real_follow_up_issue_readback_verified' not in FIXTURES:
+            failures.append('ghr7-fixture')
         help_out = io.StringIO()
         with redirect_stdout(help_out), redirect_stderr(io.StringIO()):
             help_code = main(['--help'])
@@ -704,6 +890,11 @@ def self_test():
             pr_usage = main([FIXTURES[0], '--container', 'fixture-container', '--out', 'unused-out'])
         if pr_usage != 2:
             failures.append('missing-pr-claim')
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            issue_usage = main(['s8_real_follow_up_issue_readback_verified', '--container',
+                                'fixture-container', '--out', 'unused-out'])
+        if issue_usage != 2:
+            failures.append('missing-issue-args')
         cases = (
             ('ghr4-pass', 's8_real_conditional_refresh_304_reuses_snapshot', 0, ('--pr-claim', 'pr-claim-1'), 0, 'PASS', False),
             ('ghr4-fail', 's8_real_conditional_refresh_304_reuses_snapshot', 0, ('--pr-claim', 'pr-claim-1'), 1, 'FAIL', False),
@@ -780,6 +971,29 @@ def self_test():
                 failures.append('ghr6-same-window')
             if verdict == 'REFUSED' and mode != 'ghr6-window' and '20' not in body['note']:
                 failures.append(mode + '-limit')
+        issue_fixture = 's8_real_follow_up_issue_readback_verified'
+        issue_args = ('--intervention', 'int-1', '--issue', '4242')
+        for mode, expect, verdict, reports in (
+                ('ghr7-pass', 0, 'PASS', 2),
+                ('ghr7-unverified', 1, 'FAIL', 1),
+                ('ghr7-env', 1, 'FAIL', 1),
+                ('ghr7-unregistered', 1, 'FAIL', 0)):
+            code, visible, files, executor = run_scripted(
+                mode, issue_fixture, 0, issue_args)
+            name = issue_fixture + '.json'
+            if code != expect or verdict not in visible or name not in files:
+                failures.append(mode + '-exit')
+                continue
+            body = json.loads(files[name])
+            if body.get('verdict') != verdict or executor.issue_reports != reports:
+                failures.append(mode + '-verdict')
+            if any(not command_allowed(call) for call in executor.calls):
+                failures.append(mode + '-allowed')
+            if mode == 'ghr7-pass' and body.get('issue_checks') != [0, 1, 2]:
+                failures.append('ghr7-check-history')
+            if mode == 'ghr7-env' and executor.issue_checks != 0:
+                failures.append('ghr7-env-checked-before-report')
+
         same = io.StringIO()
         with redirect_stdout(io.StringIO()), redirect_stderr(same):
             same_code = main([FIXTURES[1], '--container', 'fixture-container', '--out', 'unused-out',

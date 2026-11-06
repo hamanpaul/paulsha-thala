@@ -7,6 +7,7 @@
 use super::*;
 use crate::facts::m5 as m5_facts;
 use crate::facts::m5::tag;
+use thala_domain::agent::HarnessKind;
 use thala_domain::budget::{
     hold_reservation_id, hold_settlement_for, hold_settlement_key, HoldSettlementOutcome,
     HoldSettlementRefusalReason, LedgerKind, SettlementKey, Units,
@@ -26,12 +27,12 @@ use thala_domain::intervention::{
 use thala_domain::measurement::{
     cohort_item_key, freeze_digest, validate_submit_m5, CohortIssueEventKind,
     CohortIssueEventRecord, CohortItemKey, LaneKind, MeasurementFreezeRecord,
-    MeasurementLaneRecord, RegisteredIssueRecord,
+    MeasurementLaneRecord, RegisteredIssueRecord, RouteVersionKind,
 };
 use thala_domain::projection::SubmitPlacementRecord;
 use thala_domain::trial::{
-    EgressSampleRecord, EnvelopeUsageView, InjectionKind, IsolationProbeRecord,
-    ProviderThrottleRecord, SuspensionCauseKind,
+    EgressResolutionRecord, EgressSampleRecord, EgressVerdictRecord, EnvelopeUsageView,
+    InjectionKind, IsolationProbeRecord, ProviderThrottleRecord, SuspensionCauseKind,
 };
 
 pub(super) fn refused(message: impl std::fmt::Display) -> StoreError {
@@ -426,16 +427,55 @@ pub fn start_suspension(
         let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
             return Err(refused("沒有 active 凍結"));
         };
-        let seq = allocate_seq(tx)?;
-        let span = format!("span-{seq}");
-        let inserted = tx.execute(
-            "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![span, freeze.freeze_digest.to_string(), tag!(&cause)?, unix(now_unix, "started_unix")?, reason],
-        )?;
-        witness_bump(tx, "suspension_spans", inserted)?;
-        Ok(span)
+        insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
     })
+}
+
+/// 試跑暫停的原子版本（§9.6；第五次審查 #4）：同一 IMMEDIATE 交易內確認沒有未結束的暫停，
+/// 才開新 span；已有未結束者回 REFUSED、不寫入。手動暫停與包絡自動暫停都應走這裡，避免兩個程序同時通過檢查。
+pub fn start_suspension_if_none(
+    connection: &rusqlite::Connection,
+    cause: SuspensionCauseKind,
+    reason: &str,
+    now_unix: u64,
+) -> Result<String, StoreError> {
+    if reason.trim().is_empty() {
+        return Err(StoreError::InvalidData("暫停原因不可為空".into()));
+    }
+    immediate(connection, |tx| {
+        let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
+            return Err(refused("沒有 active 凍結"));
+        };
+        let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
+        if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
+            return Err(refused("已有未結束的暫停"));
+        }
+        insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
+    })
+}
+
+fn insert_suspension_span_tx(
+    tx: &Transaction<'_>,
+    freeze: &MeasurementFreezeRecord,
+    cause: SuspensionCauseKind,
+    reason: &str,
+    now_unix: u64,
+) -> Result<String, StoreError> {
+    let seq = allocate_seq(tx)?;
+    let span = format!("span-{seq}");
+    let inserted = tx.execute(
+        "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            span,
+            freeze.freeze_digest.to_string(),
+            tag!(&cause)?,
+            unix(now_unix, "started_unix")?,
+            reason
+        ],
+    )?;
+    witness_bump(tx, "suspension_spans", inserted)?;
+    Ok(span)
 }
 
 /// 結束暫停（只能一次）。
@@ -457,6 +497,182 @@ pub fn end_suspension(
         )?;
         if changed != 1 {
             return Err(refused("暫停時段不存在或已結束"));
+        }
+        Ok(())
+    })
+}
+
+/// §9.6／I-ENV：恢復只有一個提交點。覆核呼叫端讀到的凍結、span 與 facts 版本，
+/// 持有寫鎖時呼叫唯讀 `measure` 重算完整包絡與帳號訊號，再原子更新觀測、span 與閘門。
+/// 任一步驟失敗（含程序中斷）均保留原暫停；不得在 `measure` 中另開寫入交易。
+pub fn resume_suspension(
+    connection: &rusqlite::Connection,
+    expected: (&Digest, &str, Seq),
+    note: &str,
+    signoff: Option<&str>,
+    now_unix: u64,
+    measure: impl FnOnce(
+        &rusqlite::Connection,
+        &MeasurementFreezeRecord,
+    ) -> Result<Vec<EnvelopeUsageView>, StoreError>,
+) -> Result<(), StoreError> {
+    use thala_domain::trial::{envelope_condition, EnvelopeCondition};
+
+    if note.trim().is_empty() {
+        return Err(refused("恢復註記不可為空"));
+    }
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        if current_facts_seq(tx)? != expected.2 {
+            return Err(refused("試跑狀態版本已改變，請重新讀取後恢復"));
+        }
+        let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
+            return Err(refused("沒有 active 凍結"));
+        };
+        if freeze.freeze_digest != *expected.0 {
+            return Err(refused("試跑凍結已改變"));
+        }
+        let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
+        let open: Vec<_> = spans.iter().filter(|span| span.3.is_none()).collect();
+        let [(span_id, old_cause, started_unix, _)] = open.as_slice() else {
+            return Err(refused("必須恰好有一筆未結束的暫停"));
+        };
+        if span_id != expected.1 || now_unix < *started_unix {
+            return Err(refused("暫停時段已改變或恢復時刻早於暫停"));
+        }
+        if *old_cause == SuspensionCauseKind::IsolationIncident {
+            return Err(refused("隔離事故必須經 isolation resolve 裁決"));
+        }
+
+        let views = measure(tx, &freeze)?;
+        // NoCopilot 路由不含 copilot 列（與 daemon calculate_rows 一致），覆核只比對適用列。
+        let applicable: Vec<_> = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .filter(|row| {
+                freeze.route_version != RouteVersionKind::NoCopilot
+                    || row.harness != HarnessKind::Copilot
+            })
+            .collect();
+        if views.len() != applicable.len()
+            || views.iter().zip(&applicable).any(|(view, row)| {
+                view.harness != row.harness
+                    || view.profile != row.profile
+                    || view.model != row.model
+                    || view.observed_unix != now_unix
+                    || view.condition
+                        != if view.account_exhausted {
+                            EnvelopeCondition::Suspended
+                        } else {
+                            envelope_condition(view.trial_used_basis_points, &freeze.envelope)
+                        }
+            })
+        {
+            return Err(refused("恢復觀測未涵蓋完整凍結包絡"));
+        }
+        // 試跑自身累計不可因外部對照臂樣本消失而下降。
+        let trial_over = views.iter().any(|view| {
+            envelope_condition(view.trial_used_basis_points, &freeze.envelope)
+                == EnvelopeCondition::Suspended
+        });
+        let external = views.iter().any(|view| view.account_exhausted);
+        let replacement =
+            if trial_over || (*old_cause == SuspensionCauseKind::EnvelopeTrialUsage && !external) {
+                Some((
+                    SuspensionCauseKind::EnvelopeTrialUsage,
+                    "試跑自身用量達包絡上限，自動暫停",
+                ))
+            } else if external {
+                Some((
+                    SuspensionCauseKind::ExternalExhaustion,
+                    "帳號層級額度耗盡（試跑自身未達上限），自動暫停",
+                ))
+            } else {
+                None
+            };
+        let last: Option<u64> = tx.query_row(
+            "SELECT MAX(observed_unix) FROM envelope_observations WHERE harness <> 'control_group'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut increased = false;
+        for view in &views {
+            let previous: Option<u32> = tx.query_row(
+                "SELECT MAX(trial_used_basis_points) FROM envelope_observations
+                 WHERE harness = ?1 AND profile IS ?2 AND model IS ?3
+                   AND CAST(substr(observation_id, 5) AS INTEGER) >
+                     (SELECT installed_seq FROM measurement_freezes WHERE active = 1)",
+                params![tag!(&view.harness)?, view.profile, view.model],
+                |row| row.get(0),
+            )?;
+            if view.trial_used_basis_points < previous.unwrap_or(0) {
+                return Err(refused("試跑累計用量不得下降"));
+            }
+            increased |= view.trial_used_basis_points > previous.unwrap_or(0);
+        }
+        if last.map_or(true, |last| now_unix.saturating_sub(last) >= 300) || increased {
+            for view in &views {
+                let seq = allocate_seq(tx)?;
+                let inserted = tx.execute(
+                    "INSERT INTO envelope_observations(observation_id, harness, profile, model, trial_used_basis_points,
+                       account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![format!("env-{seq}"), tag!(&view.harness)?, view.profile, view.model,
+                        view.trial_used_basis_points, view.account_exhausted, tag!(&view.condition)?,
+                        unix(now_unix, "observed_unix")?],
+                )?;
+                witness_bump(tx, "envelope_observations", inserted)?;
+            }
+        }
+        let changed = tx.execute(
+            "UPDATE suspension_spans SET ended_unix = ?1, resume_note = ?2, signoff = ?3
+             WHERE span_id = ?4 AND ended_unix IS NULL",
+            params![
+                unix(now_unix, "ended_unix")?,
+                note,
+                signoff.filter(|s| !s.trim().is_empty()),
+                span_id
+            ],
+        )?;
+        if changed != 1 {
+            return Err(refused("暫停時段不存在或已結束"));
+        }
+        const ORIGIN: &str = "trial_envelope";
+        if let Some((cause, reason)) = replacement {
+            set_dispatch_gate_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::IntakeClosed,
+                ORIGIN,
+                reason,
+                true,
+            )?;
+            set_dispatch_gate_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::Drain,
+                ORIGIN,
+                reason,
+                true,
+            )?;
+            let seq = allocate_seq(tx)?;
+            let inserted = tx.execute(
+                "INSERT INTO suspension_spans(span_id, freeze_digest, cause, started_unix, start_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![format!("span-{seq}"), freeze.freeze_digest.to_string(), tag!(&cause)?,
+                    unix(now_unix, "started_unix")?, reason],
+            )?;
+            witness_bump(tx, "suspension_spans", inserted)?;
+        } else {
+            // 只解除本來源的閘門，其他營運或 release 閘門仍有效。
+            close_dispatch_gate_origin_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::Drain,
+                ORIGIN,
+            )?;
+            close_dispatch_gate_origin_tx(
+                tx,
+                thala_domain::release::DispatchGateReason::IntakeClosed,
+                ORIGIN,
+            )?;
         }
         Ok(())
     })
@@ -612,8 +828,40 @@ pub fn request_follow_up_issue_refresh(
     immediate(connection, |tx| request_issue_refresh_tx(tx, issue))
 }
 
+/// witness 偵測鍵（`witness:<表>:…`、`rowid:<表>:…`）所指的表；其他鍵（mutation、triggers 等）回 None。
+fn witness_detection_table(key: &str) -> Option<&str> {
+    key.strip_prefix("witness:")
+        .or_else(|| key.strip_prefix("rowid:"))
+        .and_then(|rest| rest.split(':').next())
+        .filter(|table| !table.is_empty())
+}
+
+/// 把單一 witness 表的 expected_rows／rowid_gap 重設為當下實際值（呼叫端持有寫交易）。
+fn reset_witness_baseline_tx(tx: &Transaction<'_>, table: &str) -> Result<(), StoreError> {
+    if !table
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!(
+            "state_witness 表名不合法：{table}"
+        )));
+    }
+    tx.execute(
+        &format!(
+            "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
+               rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
+                 ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
+             WHERE table_name = ?1"
+        ),
+        [table],
+    )?;
+    Ok(())
+}
+
 /// §6.6 第 4～5 點：owner 沖銷 witness 自動列。`detection_key` 以 `mutation:` 開頭時同一交易依當下計數寫
-/// `mutation_audit_retractions`（同一份簽註；觸發器核對計數、through 遞增與綁定）。
+/// `mutation_audit_retractions`（同一份簽註；觸發器核對計數、through 遞增與綁定）。`witness:`／`rowid:`
+/// 開頭（筆數不符、rowid 跳號的誤報）時，同一交易只把該鍵所指表的 witness 基線重設為當下值——不另寫介入列、
+/// 不帶 DirectDb，沖銷後下一輪掃描不再不符（m5-owner：confirm-witness 不用於誤報）。
 pub fn retract_intervention(
     connection: &rusqlite::Connection,
     intervention: &str,
@@ -627,6 +875,16 @@ pub fn retract_intervention(
         let Some(record) = m5_facts::load_intervention(tx, intervention)? else {
             return Err(refused("介入列不存在"));
         };
+        // 先重設基線再寫沖銷列：本交易隨後對 intervention_retractions 的 bump 仍於 commit 時照常套用。
+        // 偵測鍵過時（偵測後已有直連變更）時拒絕，否則重設會把未掃到的變更吸進基線（X3 漏報）。
+        if let Some(key) = record.detection_key.as_deref() {
+            if let Some(table) = witness_detection_table(key) {
+                if !witness_key_matches(tx, key, table)? {
+                    return Err(refused("偵測鍵已過時，請待下一輪掃描產生新偵測後再沖銷"));
+                }
+                reset_witness_baseline_tx(tx, table)?;
+            }
+        }
         let seq = allocate_seq(tx)?;
         let inserted = tx.execute(
             "INSERT INTO intervention_retractions(intervention_id, signoff, reason, recorded_unix, recorded_seq)
@@ -641,14 +899,22 @@ pub fn retract_intervention(
         {
             let mut parts = target.splitn(3, ':');
             let table = parts.next().unwrap_or_default();
-            let row_id: i64 = parts
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| StoreError::InvalidData("mutation detection_key 格式錯誤".into()))?;
+            let mut parse_part = || parts.next().and_then(|value| value.parse::<i64>().ok());
+            let format_error = || StoreError::InvalidData("mutation detection_key 格式錯誤".into());
+            let row_id = parse_part().ok_or_else(format_error)?;
+            // 上限為鍵內 u（偵測當下最後一筆未成對 observed）；偵測後新增的直連變更不得被本次沖銷吸收。
+            let cap = parse_part().ok_or_else(format_error)?;
+            if !witness_key_matches(
+                tx,
+                record.detection_key.as_deref().unwrap_or_default(),
+                table,
+            )? {
+                return Err(refused("偵測鍵已過時，請待下一輪掃描產生新偵測後再沖銷"));
+            }
             let (through, observed, attested): (Option<i64>, i64, i64) = tx.query_row(
                 "SELECT max(audit_id), coalesce(sum(kind = 'observed'), 0), coalesce(sum(kind = 'attested'), 0)
-                 FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2",
-                params![table, row_id],
+                 FROM mutation_audit WHERE table_name = ?1 AND row_id = ?2 AND audit_id <= ?3",
+                params![table, row_id, cap],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             if let Some(through) = through.filter(|_| observed > attested) {
@@ -672,36 +938,167 @@ pub fn retract_intervention(
     })
 }
 
-/// §6.6 第 4 點 `intervene confirm-witness`：同一交易寫一列介入（重設基線本身是一列介入），並把每個 witness
-/// 表的 expected_rows／rowid_gap 重設為當下值。
+/// §6.6 第 4 點 `intervene confirm-witness`：同一交易先核對 `detected` 偵測列（來源須為 witness 自動偵測、
+/// 鍵須為 `witness:`／`rowid:`、未被沖銷、鍵內數值與當下不符一致），再寫一列介入（重設基線本身是一列介入），
+/// 並只把偵測鍵所指表的 expected_rows／rowid_gap 重設為當下值；其他表的不符保留給各自的偵測（F-WIT4）。
 pub fn confirm_witness_baseline(
     connection: &rusqlite::Connection,
+    detected: &str,
     record: &InterventionRecord,
 ) -> Result<InterventionRecord, StoreError> {
     immediate(connection, |tx| {
-        let inserted = insert_intervention_tx(tx, record, None)?;
-        for witness in m5_facts::load_state_witness(tx)? {
-            let table = witness.table.as_str();
-            if !table
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            {
-                return Err(StoreError::InvalidData(format!(
-                    "state_witness 表名不合法：{table}"
-                )));
-            }
-            tx.execute(
-                &format!(
-                    "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
-                       rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
-                         ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
-                     WHERE table_name = ?1"
-                ),
-                [table],
-            )?;
+        let Some(found) = m5_facts::load_intervention(tx, detected)? else {
+            return Err(refused("介入列不存在"));
+        };
+        if found.source != InterventionSourceKind::DetectedByWitness {
+            return Err(refused("只能確認 witness 自動寫入的介入列"));
         }
+        let key = found.detection_key.as_deref().unwrap_or_default();
+        let Some(table) = witness_detection_table(key) else {
+            return Err(refused("只能確認 witness:／rowid: 鍵的偵測列"));
+        };
+        let retracted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM intervention_retractions WHERE intervention_id = ?1)",
+            [detected],
+            |row| row.get(0),
+        )?;
+        if retracted {
+            return Err(refused("偵測列已沖銷"));
+        }
+        ensure_witness_key_current(tx, key, table)?;
+        let inserted = insert_intervention_tx(tx, record, None)?;
+        // 偵測表就是 interventions 時，重設後的實際筆數已含上一行插入，丟棄本交易暫存差額以免 commit 時重複 +1；
+        // 其他表保留本交易對 interventions 基線的正常遞增（F-WIT4）。
+        if table == "interventions" {
+            super::discard_pending_witness_deltas(tx);
+        }
+        reset_witness_baseline_tx(tx, table)?;
         Ok(inserted)
     })
+}
+
+/// 偵測鍵內的數值必須仍等於當下不符（`witness:{table}:{expected}:{actual}`／`rowid:{table}:{observed_gap}`）；
+/// 過時（已被後續變動或重設改變）的偵測不得拿來重設基線。
+fn ensure_witness_key_current(
+    tx: &Transaction<'_>,
+    key: &str,
+    table: &str,
+) -> Result<(), StoreError> {
+    if witness_key_matches(tx, key, table)? {
+        Ok(())
+    } else {
+        Err(refused("偵測列已過時：當下不符數值與偵測鍵不一致"))
+    }
+}
+
+/// 該表 witness 基線被重設的次數（epoch）：以 `witness:{table}:`／`rowid:{table}:` 自動列中「已沖銷或已被
+/// confirm-witness 確認」者計。自動列寫入本身不改變 epoch，所以偵測鍵不受自動列影響（審查 #1a）。
+pub fn witness_epoch(connection: &rusqlite::Connection, table: &str) -> Result<i64, StoreError> {
+    witness_epoch_inner(connection, table)
+}
+
+fn witness_epoch_inner(connection: &rusqlite::Connection, table: &str) -> Result<i64, StoreError> {
+    Ok(connection.query_row(
+        "SELECT count(*) FROM interventions a
+         WHERE a.source = 'detected_by_witness'
+           AND (substr(a.detection_key, 1, length(?1)) = ?1 OR substr(a.detection_key, 1, length(?2)) = ?2)
+           AND (EXISTS (SELECT 1 FROM intervention_retractions r WHERE r.intervention_id = a.intervention_id)
+             OR EXISTS (SELECT 1 FROM interventions c
+                  WHERE c.source = 'main_agent_declared' AND c.kind = 'break_glass'
+                    AND substr(c.detail, 1, length('確認 witness 介入 ' || a.intervention_id || '，'))
+                        = '確認 witness 介入 ' || a.intervention_id || '，'))",
+        params![format!("witness:{table}:"), format!("rowid:{table}:")],
+        |row| row.get(0),
+    )?)
+}
+
+/// 該 (table,row_id) 最後一筆「未成對」observed 的 audit_id（沒有 audit_id−1 的同表同列 attested；
+/// 已沖銷到 through_audit_id 以前者扣除）。與 `witness_epoch` 同為唯讀查詢，供 mutation 偵測鍵使用。
+pub fn last_unpaired_observed_audit_id(
+    connection: &rusqlite::Connection,
+    table: &str,
+    row_id: i64,
+) -> Result<Option<i64>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT max(o.audit_id) FROM mutation_audit o
+         WHERE o.table_name = ?1 AND o.row_id = ?2 AND o.kind = 'observed'
+           AND o.audit_id > coalesce((SELECT max(x.through_audit_id) FROM mutation_audit_retractions x
+                                      WHERE x.table_name = ?1 AND x.row_id = ?2), 0)
+           AND NOT EXISTS (SELECT 1 FROM mutation_audit a WHERE a.audit_id = o.audit_id - 1
+                AND a.kind = 'attested' AND a.table_name = o.table_name AND a.row_id = o.row_id)",
+        params![table, row_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// 偵測鍵內數值是否仍與當下狀態一致。新格式：`witness:{table}:e{epoch}:d{delta}`、
+/// `rowid:{table}:e{epoch}:{gap}`、`mutation:{table}:{row_id}:{u}`；舊格式視為過時回 false（不做相容）。
+fn witness_key_matches(tx: &Transaction<'_>, key: &str, table: &str) -> Result<bool, StoreError> {
+    let parts: Vec<&str> = key.split(':').collect();
+    let format_error = || StoreError::InvalidData("witness detection_key 格式錯誤".into());
+    if parts[0] == "mutation" {
+        if parts.len() != 4 {
+            return Ok(false);
+        }
+        let (Ok(row_id), Ok(u)) = (parts[2].parse::<i64>(), parts[3].parse::<i64>()) else {
+            return Ok(false);
+        };
+        return Ok(last_unpaired_observed_audit_id(tx, parts[1], row_id)? == Some(u));
+    }
+    if parts.len() != 4 || parts[1] != table {
+        return Ok(false);
+    }
+    let Some(key_epoch) = parts[2]
+        .strip_prefix('e')
+        .and_then(|v| v.parse::<i64>().ok())
+    else {
+        return Ok(false);
+    };
+    let baseline: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = ?1",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((expected_rows, rowid_gap)) = baseline else {
+        return Ok(false);
+    };
+    if !table
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    {
+        return Err(StoreError::InvalidData(format!(
+            "state_witness 表名不合法：{table}"
+        )));
+    }
+    if key_epoch != witness_epoch_inner(tx, table)? {
+        return Ok(false);
+    }
+    let (count, max_rowid): (i64, i64) = tx.query_row(
+        &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    match parts[0] {
+        "rowid" => {
+            let observed_gap = max_rowid.saturating_sub(count);
+            let Ok(gap) = parts[3].parse::<i64>() else {
+                return Ok(false);
+            };
+            Ok(gap == observed_gap && rowid_gap.is_some_and(|g| observed_gap > g))
+        }
+        "witness" => {
+            let Some(delta) = parts[3]
+                .strip_prefix('d')
+                .and_then(|v| v.parse::<i64>().ok())
+            else {
+                return Ok(false);
+            };
+            Ok(delta != 0 && delta == count - expected_rows)
+        }
+        _ => Err(format_error()),
+    }
 }
 
 // ---- worktree 摘要、ops 簽收、探針、外連、限流、包絡、tier、quality ----
@@ -734,6 +1131,118 @@ pub fn record_worktree_digest(
     })
 }
 
+/// rv5 #2：Core 在每次實際 harvest 前請求新的 harvest 前摘要。最新請求尚未被採用（`consumed`）時回傳該序號（冪等）；
+/// 已採用或尚無請求時寫入下一個序號。回傳請求序號。
+pub fn request_harvest_digest(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    now: u64,
+) -> Result<u32, StoreError> {
+    immediate(connection, |tx| {
+        if let Some(latest) = m5_facts::latest_harvest_digest_request(tx, job)? {
+            if !m5_facts::harvest_digest_consumed(tx, job, latest)? {
+                return Ok(latest);
+            }
+        }
+        let next = m5_facts::latest_harvest_digest_request(tx, job)?.map_or(1, |n| n + 1);
+        insert_harvest_digest_event(tx, job, next, "requested", None, None, None, now)?;
+        Ok(next)
+    })
+}
+
+/// rv5 #2：root daemon 答覆一筆請求。`Ok((head, tree))` 寫 `done`，`Err(detail)` 寫 `failed`（持久化的計算失敗）。
+/// 請求不存在 → REFUSED；已答覆或已被採用 → `Ok(false)`（不覆寫）。
+pub fn answer_harvest_digest(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    request_seq: u32,
+    outcome: Result<(&str, &str), &str>,
+    now: u64,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let latest = m5_facts::latest_harvest_digest_request(tx, job)?;
+        if request_seq == 0 || latest.map_or(true, |n| n < request_seq) {
+            return Err(refused("harvest 摘要請求不存在"));
+        }
+        if m5_facts::harvest_digest_answer(tx, job, request_seq)?.is_some() {
+            return Ok(false);
+        }
+        match outcome {
+            Ok((head, tree)) => insert_harvest_digest_event(
+                tx,
+                job,
+                request_seq,
+                "done",
+                Some(head),
+                Some(tree),
+                None,
+                now,
+            )?,
+            Err(detail) => insert_harvest_digest_event(
+                tx,
+                job,
+                request_seq,
+                "failed",
+                None,
+                None,
+                Some(detail),
+                now,
+            )?,
+        }
+        Ok(true)
+    })
+}
+
+/// rv5 #2：Core 採用某筆答覆後寫 `consumed`；之後的 harvest（含重試）必須請求新序號。
+/// 尚無答覆 → REFUSED；已採用 → `Ok(false)`。
+pub fn consume_harvest_digest(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    request_seq: u32,
+    now: u64,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        if m5_facts::harvest_digest_answer(tx, job, request_seq)?.is_none() {
+            return Err(refused("harvest 摘要尚無答覆，不可採用"));
+        }
+        if m5_facts::harvest_digest_consumed(tx, job, request_seq)? {
+            return Ok(false);
+        }
+        insert_harvest_digest_event(tx, job, request_seq, "consumed", None, None, None, now)?;
+        Ok(true)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_harvest_digest_event(
+    tx: &rusqlite::Transaction<'_>,
+    job: &JobRef,
+    request_seq: u32,
+    event: &str,
+    head: Option<&str>,
+    tree: Option<&str>,
+    detail: Option<&str>,
+    now: u64,
+) -> Result<(), StoreError> {
+    let seq = allocate_seq(tx)?;
+    let inserted = tx.execute(
+        "INSERT INTO harvest_digest_events(job_id, attempt, request_seq, event, head_commit, tree_digest, detail, recorded_unix, recorded_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            job.job.as_ref(),
+            job.attempt,
+            request_seq,
+            event,
+            head,
+            tree,
+            detail,
+            unix(now, "recorded_unix")?,
+            seq,
+        ],
+    )?;
+    witness_bump(tx, "harvest_digest_events", inserted)
+}
+
 /// §6.4 第 6 點 `thala ops receipt`：op_id 已簽收且 head 相同 → 冪等回傳既有；head 不同 → REFUSED。
 pub fn record_ops_chain_receipt(
     connection: &rusqlite::Connection,
@@ -763,6 +1272,239 @@ pub fn record_ops_chain_receipt(
             received_unix: now_unix,
             received_seq: seq_value(seq)?,
         })
+    })
+}
+
+/// ISO-1：記錄隔離事故；同 (job, attempt, phase) 保留首次偵測並回傳既有 incident_id。
+/// 裁決與清理各有獨立旁表；本 API 不改 job 狀態、不釋放 UID。
+pub fn record_isolation_incident(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    claim: &ClaimId,
+    phase: &str,
+    kind: &str,
+    reason: &str,
+    detected_unix: u64,
+) -> Result<String, StoreError> {
+    immediate(connection, |tx| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT incident_id FROM isolation_incidents
+             WHERE job_id = ?1 AND attempt = ?2 AND phase = ?3",
+                params![job.job.as_ref(), job.attempt, phase],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(incident) = existing {
+            return Ok(incident);
+        }
+        let belongs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND claim_id = ?3)",
+            params![job.job.as_ref(), job.attempt, claim.as_ref()],
+            |row| row.get(0),
+        )?;
+        if !belongs {
+            return Err(refused("隔離事故的 job／attempt 不存在或不屬於該 claim"));
+        }
+        let detected_unix = unix(detected_unix, "detected_unix")?;
+        let seq = allocate_seq(tx)?;
+        let incident = format!("isolation-{seq}");
+        let inserted = tx.execute(
+            "INSERT INTO isolation_incidents(incident_id, job_id, attempt, claim_id, phase, kind,
+               reason, detected_unix, detected_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                incident,
+                job.job.as_ref(),
+                job.attempt,
+                claim.as_ref(),
+                phase,
+                kind,
+                reason,
+                detected_unix,
+                seq
+            ],
+        )?;
+        witness_bump(tx, "isolation_incidents", inserted)?;
+        Ok(incident)
+    })
+}
+
+// (job_id, attempt, claim_id, 既有 resolution, 既有 resolved_seq)。
+type IncidentResolutionRow = (String, u32, String, Option<String>, Option<i64>);
+
+/// ISO-2：owner 裁決隔離事故，裁決與 job／claim 收尾在同一 IMMEDIATE 交易完成；回傳 resolved_seq。
+/// `retry`：claim 必須開放；事故 attempt 仍為 Ready 時以既有 supersede 鏈讓它不再是 current，
+/// budget／subscription／API reservation 依既有結算鏈回收，UID 依 ISO-1 守衛保持持有，Core 之後推導新 attempt；
+/// 已啟動的 attempt 沒有 Ready attempt 可 supersede，只寫裁決，收尾走既有收取路徑。
+/// `withdraw`：claim 開放時以 [`cancel_claim`] 的撤回語意（CLI decision＋`close_claim_tx`）結案，
+/// `retention_secs` 同 `cancel_claim`；claim 已被一般 cancel 關閉時只寫裁決。
+/// 重送相同裁決回傳既有 resolved_seq 且不寫入；對已裁決事故送相反裁決 → REFUSED。
+pub fn resolve_isolation_incident(
+    connection: &rusqlite::Connection,
+    incident: &str,
+    resolution: &str,
+    note: &str,
+    now_unix: u64,
+    retention_secs: u64,
+) -> Result<Seq, StoreError> {
+    if !matches!(resolution, "retry" | "withdraw") {
+        return Err(refused(format!("未知的隔離事故裁決：{resolution}")));
+    }
+    let note = NonEmptyString::new(note).map_err(|_| refused("隔離事故裁決需要非空的說明"))?;
+    let resolved_unix = unix(now_unix, "resolved_unix")?;
+    let retain_until = resolved_unix
+        .checked_add(unix(retention_secs, "retention_secs")?)
+        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
+    immediate(connection, |tx| {
+        let row: Option<IncidentResolutionRow> = tx
+            .query_row(
+                "SELECT i.job_id, i.attempt, i.claim_id, r.resolution, r.resolved_seq
+                 FROM isolation_incidents i
+                 LEFT JOIN isolation_incident_resolutions r ON r.incident_id = i.incident_id
+                 WHERE i.incident_id = ?1",
+                [incident],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((job, attempt, claim, existing, existing_seq)) = row else {
+            return Err(refused(format!("隔離事故不存在：{incident}")));
+        };
+        if let (Some(existing), Some(existing_seq)) = (existing, existing_seq) {
+            if existing == resolution {
+                return seq_value(existing_seq);
+            }
+            return Err(refused(format!(
+                "隔離事故 {incident} 已裁決為 {existing}，不接受 {resolution}"
+            )));
+        }
+        let job = JobRef {
+            job: thala_domain::ids::JobId::from(job),
+            attempt,
+        };
+        let claim = ClaimId::from(claim);
+        let claim_open = crate::facts::load_claim_row_is_open(tx, &claim)?;
+        if resolution == "retry" && !claim_open {
+            return Err(refused(format!("claim 已結案，不接受 retry：{claim}")));
+        }
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO isolation_incident_resolutions(incident_id, resolution, note,
+               resolved_unix, resolved_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![incident, resolution, note.as_str(), resolved_unix, seq],
+        )?;
+        witness_bump(tx, "isolation_incident_resolutions", inserted)?;
+        if resolution == "retry" {
+            let state: String = tx.query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )?;
+            if state == "ready" {
+                supersede_ready_job_tx(tx, &job, now_unix)?;
+            }
+        } else if claim_open {
+            withdraw_isolation_claim_tx(tx, &claim, incident, &note, resolved_unix, retain_until)?;
+        }
+        seq_value(seq)
+    })
+}
+
+/// 與 [`cancel_claim`] 相同的撤回：CLI 來源的 Reject decision（id 以 `cancel-` 起頭，量測歸為 Withdrawn）與結案。
+fn withdraw_isolation_claim_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    incident: &str,
+    note: &NonEmptyString,
+    now_unix: i64,
+    retain_until: i64,
+) -> Result<(), StoreError> {
+    require_no_release_switch(tx)?;
+    let reason = NonEmptyString::new(&format!("隔離事故 {incident} 撤回：{}", note.as_str()))
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let seq = allocate_seq(tx)?;
+    let decision_id = DecisionId::from(format!("cancel-{}-{seq}", claim.as_ref()));
+    let decision = Decision {
+        id: decision_id.clone(),
+        claim: Some(claim.clone()),
+        kind: DecisionKind::Reject {
+            reason: reason.clone(),
+        },
+        seq: seq_value(seq)?,
+    };
+    insert_decision_with_origin_tx(tx, &decision, Some("main_agent_cli"))?;
+    close_claim_tx(
+        tx,
+        claim,
+        &Closure::Reject {
+            reason,
+            decided_by: decision_id,
+        },
+        now_unix,
+        retain_until,
+    )
+}
+
+/// ISO-2：root daemon 完成隔離清理後寫入清理證據（只給 root daemon 用）；回傳 cleaned_seq。
+/// 同一交易內經既有未啟動釋放入口釋放該 attempt 的 UID lease（該 attempt 全部事故都有清理證據時 ISO-1 守衛才放行），
+/// 條件與既有入口一致：attempt 仍為 Ready、無 launch 中登記，且已不是 current 或 claim 已結案。
+/// 仍為開放 claim 的 current Ready 時 UID 留待 retry／withdraw 的 supersede 釋放；已啟動 attempt 走既有 process 回收路徑。
+/// 重送回傳既有 cleaned_seq 且不寫入。
+pub fn record_isolation_cleanup(
+    connection: &rusqlite::Connection,
+    incident: &str,
+    detail: &str,
+    cleaned_unix: u64,
+) -> Result<Seq, StoreError> {
+    let cleaned_unix = unix(cleaned_unix, "cleaned_unix")?;
+    immediate(connection, |tx| {
+        let row: Option<(String, u32, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT i.job_id, i.attempt, i.claim_id, c.cleaned_seq
+                 FROM isolation_incidents i
+                 LEFT JOIN isolation_incident_cleanups c ON c.incident_id = i.incident_id
+                 WHERE i.incident_id = ?1",
+                [incident],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((job, attempt, claim, existing)) = row else {
+            return Err(refused(format!("隔離事故不存在：{incident}")));
+        };
+        if let Some(existing) = existing {
+            return seq_value(existing);
+        }
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO isolation_incident_cleanups(incident_id, cleaned_unix, cleaned_seq, detail)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![incident, cleaned_unix, seq, detail],
+        )?;
+        witness_bump(tx, "isolation_incident_cleanups", inserted)?;
+        let job = JobRef {
+            job: thala_domain::ids::JobId::from(job),
+            attempt,
+        };
+        let (state, is_current, launch_pending): (String, bool, Option<i64>) = tx.query_row(
+            "SELECT state, is_current, launch_pending_seq FROM jobs
+             WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if state == "ready"
+            && launch_pending.is_none()
+            && (!is_current || !crate::facts::load_claim_row_is_open(tx, &ClaimId::from(claim))?)
+        {
+            release_unlaunched_uid_lease_tx(tx, &job)?;
+        }
+        seq_value(seq)
     })
 }
 
@@ -801,8 +1543,8 @@ pub fn record_egress_samples(
         let mut total = 0;
         for sample in samples {
             total += tx.execute(
-                "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     sample.job.as_ref().map(|job| job.job.as_ref()),
                     sample.job.as_ref().map(|job| job.attempt),
@@ -811,10 +1553,86 @@ pub fn record_egress_samples(
                     unix(sample.observed_unix_ms, "observed_unix_ms")?,
                     sample.remote_addr,
                     sample.uid,
+                    sample.local_addr,
                 ],
             )?;
         }
         witness_bump(tx, "egress_samples", total)?;
+        Ok(total)
+    })
+}
+
+/// WP8 第四次審查裁決：launch 白名單解析（每個 job attempt 一列）。同 job 重複寫入：內容相同 → 冪等回傳既有；不同 → REFUSED。
+pub fn record_egress_resolution(
+    connection: &rusqlite::Connection,
+    record: &EgressResolutionRecord,
+) -> Result<EgressResolutionRecord, StoreError> {
+    immediate(connection, |tx| {
+        if let Some(existing) = m5_facts::load_egress_resolutions(tx, Some(&record.job))?
+            .into_iter()
+            .next()
+        {
+            let same = EgressResolutionRecord {
+                recorded_unix: record.recorded_unix,
+                recorded_seq: record.recorded_seq,
+                ..existing.clone()
+            } == *record;
+            return if same {
+                Ok(existing)
+            } else {
+                Err(refused("外連白名單解析已存在且內容不同"))
+            };
+        }
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO egress_resolutions(job_id, attempt, harness, hosts_json, ips_json, unresolved_json,
+               recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.job.job.as_ref(),
+                record.job.attempt,
+                tag!(&record.harness)?,
+                serde_json::to_string(&record.hosts)?,
+                serde_json::to_string(&record.ips)?,
+                serde_json::to_string(&record.unresolved)?,
+                unix(record.recorded_unix, "recorded_unix")?,
+                seq,
+            ],
+        )?;
+        witness_bump(tx, "egress_resolutions", inserted)?;
+        Ok(EgressResolutionRecord {
+            recorded_seq: seq_value(seq)?,
+            ..record.clone()
+        })
+    })
+}
+
+/// WP8 第四次審查裁決：一批外連判定（同一交易、同一 recorded_seq、witness 合併一次）；回傳寫入列數。
+pub fn record_egress_verdicts(
+    connection: &rusqlite::Connection,
+    records: &[EgressVerdictRecord],
+) -> Result<usize, StoreError> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    immediate(connection, |tx| {
+        let seq = allocate_seq(tx)?;
+        let mut total = 0;
+        for record in records {
+            total += tx.execute(
+                "INSERT INTO egress_verdicts(session, job_id, attempt, egress_suspect, verdict_json,
+                   recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    record.session,
+                    record.job.as_ref().map(|job| job.job.as_ref()),
+                    record.job.as_ref().map(|job| job.attempt),
+                    record.egress_suspect,
+                    serde_json::to_string(&record.verdict)?,
+                    unix(record.recorded_unix, "recorded_unix")?,
+                    seq,
+                ],
+            )?;
+        }
+        witness_bump(tx, "egress_verdicts", total)?;
         Ok(total)
     })
 }
@@ -847,6 +1665,34 @@ pub fn record_provider_throttle(
     })
 }
 
+/// 對照組 stdin 回報；保留 harness 值不屬於 HarnessKind。
+pub fn record_control_group_report(
+    connection: &mut rusqlite::Connection,
+    used_basis_points: u32,
+    condition: thala_domain::trial::EnvelopeCondition,
+    observed_unix: u64,
+) -> rusqlite::Result<()> {
+    immediate(connection, |tx| {
+        let seq = allocate_seq(tx)?;
+        let inserted = tx.execute(
+            "INSERT INTO envelope_observations(observation_id, harness, profile, model,
+               trial_used_basis_points, account_exhausted, condition, observed_unix)
+             VALUES (?1, 'control_group', NULL, NULL, ?2, 0, ?3, ?4)",
+            params![
+                format!("env-{seq}"),
+                used_basis_points,
+                tag!(&condition)?,
+                unix(observed_unix, "observed_unix")?
+            ],
+        )?;
+        witness_bump(tx, "envelope_observations", inserted)
+    })
+    .map_err(|error| match error {
+        StoreError::Sqlite(error) => error,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+    })
+}
+
 /// §9.6：包絡觀測；回傳 observation_id。
 pub fn record_envelope_observation(
     connection: &rusqlite::Connection,
@@ -856,12 +1702,13 @@ pub fn record_envelope_observation(
         let seq = allocate_seq(tx)?;
         let id = format!("env-{seq}");
         let inserted = tx.execute(
-            "INSERT INTO envelope_observations(observation_id, harness, profile, trial_used_basis_points,
-               account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO envelope_observations(observation_id, harness, profile, model, trial_used_basis_points,
+               account_exhausted, condition, observed_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id,
                 tag!(&view.harness)?,
                 view.profile,
+                view.model,
                 view.trial_used_basis_points,
                 view.account_exhausted,
                 tag!(&view.condition)?,

@@ -18,6 +18,19 @@ PI_RESERVE_KILO_TOKENS_PER_JOB = 200
 CODEX_CONTAINER_SANDBOX = "danger-full-access"
 
 
+# m5-owner-63 tier table (Q-B5): codex is not in the trial (m5-owner-62); Tier3 is reviewer-only.
+TIER_TABLE_REVISION = "m5-owner-63"
+
+
+def tier_entry(harness, model, tier):
+    return {
+        "agent_model": {"harness": harness, "model": model},
+        "tier": tier,
+        "evidence_source": "owner_assignment",
+        "evidence_revision": TIER_TABLE_REVISION,
+    }
+
+
 def container_harness_table(table):
     """Return the container-deployment view of a shipped harness table."""
     if table.get("harness") != "codex":
@@ -48,10 +61,16 @@ def main() -> int:
         name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
         for name in ("planner", "builder", "reviewer", "candidate_test")
     }
-    harness_tables = [
-        container_harness_table(json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8")))
-        for name in ("codex", "claude", "agy", "pi")
-    ]
+    harness_tables = []
+    for name in ("codex", "claude", "agy", "pi", "copilot"):
+        table_path = harness_dir / f"{name}.json"
+        try:
+            table_json = table_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise SystemExit(
+                f"generate-default-config: missing shipped harness table: {table_path}"
+            ) from None
+        harness_tables.append(container_harness_table(json.loads(table_json)))
     config = {
         "paths": {
             "state_dir": "/state",
@@ -104,6 +123,18 @@ def main() -> int:
             "node": "/opt/node/bin/node",
         },
         "deployment": "container",
+        # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。
+        "egress_sampling": True,
+        "reviewer_tier_rule": "reviewer_above_builder",
+        "capability_tiers": {
+            "revision": TIER_TABLE_REVISION,
+            "entries": [
+                tier_entry("claude", "claude-haiku-5-5", "tier1"),
+                tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
+                tier_entry("pi", "gemini-4-argon", "tier2"),
+                tier_entry("claude", "claude-sonnet-5-5", "tier3"),
+            ],
+        },
         "repo_id": "",
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,
@@ -128,7 +159,20 @@ def main() -> int:
                 "unit_kind": "kilo_tokens",
                 "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
                 "budget_version": 1,
-            }
+            },
+            {
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                # Recorded only: pi actual endpoint is determined by SDK (SP2 conclusion).
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                # 待 owner 依 Q-A12 定案
+                "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
+                "budget_version": 1,
+                "provider_env": {},
+            },
         ],
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,

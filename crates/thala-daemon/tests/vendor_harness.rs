@@ -598,9 +598,16 @@ fn vendor_default_config_ships_pi_profile_with_monthly_api_budget() {
             HarnessKind::Codex,
             HarnessKind::Claude,
             HarnessKind::Agy,
-            HarnessKind::Pi
+            HarnessKind::Pi,
+            HarnessKind::Copilot
         ]
     );
+    let copilot = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .unwrap();
+    assert!(!copilot.dispatch_enabled);
     let pi = config
         .harness_tables
         .iter()
@@ -611,11 +618,14 @@ fn vendor_default_config_ships_pi_profile_with_monthly_api_budget() {
 
     assert_eq!(
         config.api_profiles.len(),
-        1,
-        "M4 allows a single pi profile"
+        2,
+        "M5 ships the existing Anthropic profile followed by Google Vertex"
     );
+    config.validate().expect("default config validates");
     let profile = &config.api_profiles[0];
+    assert_eq!(profile.profile, "anthropic");
     assert_eq!(profile.endpoint, ApiEndpointKind::Anthropic);
+    assert_eq!(profile.base_url, "https://api.anthropic.com");
     assert_eq!(profile.models, ["claude-haiku-5-5"]);
     assert_eq!(profile.key_file, "pi/key");
     assert_eq!(
@@ -633,4 +643,126 @@ fn vendor_default_config_ships_pi_profile_with_monthly_api_budget() {
         thala_domain::agent::api_profile_login_state(profile, false),
         thala_domain::agent::LoginState::LoggedOut
     );
+    assert!(profile.provider_env.is_empty());
+
+    let vertex = &config.api_profiles[1];
+    assert_eq!(vertex.profile, "google-vertex");
+    assert_eq!(vertex.endpoint, ApiEndpointKind::GoogleVertex);
+    assert!(!vertex.base_url.is_empty());
+    assert_eq!(vertex.models, ["gemini-4-argon"]);
+    assert_eq!(vertex.key_file, "pi/vertex-key");
+    assert_eq!(
+        vertex.unit_kind,
+        thala_domain::budget::BudgetUnitKind::KiloTokens
+    );
+    // Q-A12: use the existing per-job reserve until the owner sets Vertex's budget.
+    assert_eq!(
+        vertex.reserve_units_per_job,
+        thala_domain::budget::Units(200)
+    );
+    assert_eq!(vertex.budget_version, 1);
+    assert!(vertex.provider_env.is_empty());
+    assert_eq!(config.api_budget_limits.get(&vertex.profile), None);
+    assert_eq!(
+        thala_domain::agent::api_profile_login_state(vertex, false),
+        thala_domain::agent::LoginState::LoggedOut
+    );
+}
+
+#[test]
+fn vendor_dockerfile_and_versions_env_lock_copilot() {
+    let dockerfile = std::fs::read_to_string(repo_root().join("docker/Dockerfile")).unwrap();
+    assert!(dockerfile.contains("ARG COPILOT_VERSION"));
+    assert!(dockerfile.contains(
+        "COPY crates/thala-daemon/harness/copilot.json /usr/share/thala/harness/copilot.json"
+    ));
+    assert!(dockerfile
+        .contains("COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot"));
+
+    let versions_env = std::fs::read_to_string(repo_root().join("docker/versions.env")).unwrap();
+    assert!(versions_env.contains("COPILOT_VERSION=1.0.92"));
+
+    let build_sh = std::fs::read_to_string(repo_root().join("docker/build.sh")).unwrap();
+    assert!(build_sh.contains("--build-arg \"COPILOT_VERSION=$COPILOT_VERSION\""));
+}
+
+#[test]
+fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let status = Command::new("python3")
+        .arg(repo_root().join("docker/generate-ci-harness-wrappers.py"))
+        .arg("--versions-env")
+        .arg(repo_root().join("docker/versions.env"))
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let copilot_bin = bin_dir.join("copilot");
+    assert!(copilot_bin.exists());
+    let output = Command::new(&copilot_bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "copilot 1.0.92\n"
+    );
+
+    let versions_json = temp.path().join("harness-versions.json");
+    let status = Command::new("python3")
+        .arg(repo_root().join("docker/generate-harness-versions.py"))
+        .arg("--versions-env")
+        .arg(repo_root().join("docker/versions.env"))
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .arg("--output")
+        .arg(&versions_json)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let versions: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&versions_json).unwrap()).unwrap();
+    assert_eq!(versions["copilot"], "copilot 1.0.92");
+}
+
+#[test]
+fn vendor_generate_harness_versions_fails_closed_when_codex_missing_from_env_and_image() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let status = Command::new("python3")
+        .arg(repo_root().join("docker/generate-ci-harness-wrappers.py"))
+        .arg("--versions-env")
+        .arg(repo_root().join("docker/versions.env"))
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(bin_dir.join("codex")).unwrap();
+    let env_without_codex: String =
+        std::fs::read_to_string(repo_root().join("docker/versions.env"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("CODEX_VERSION="))
+            .map(|line| format!("{line}\n"))
+            .collect();
+    let env_path = temp.path().join("versions.env");
+    std::fs::write(&env_path, env_without_codex).unwrap();
+    let output = Command::new("python3")
+        .arg(repo_root().join("docker/generate-harness-versions.py"))
+        .arg("--versions-env")
+        .arg(&env_path)
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .arg("--output")
+        .arg(temp.path().join("out.json"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("required harness binary missing"));
 }

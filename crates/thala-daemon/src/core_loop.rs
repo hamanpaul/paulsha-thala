@@ -78,6 +78,11 @@ pub fn run_core(
     )
     .map_err(store_error)?;
     fallback::ensure_configured_api_budgets(&connection, &config)?;
+    if let Some(entry) =
+        crate::tier_set::record_configured_tier_set(&connection, &config, unix_now())?
+    {
+        eprintln!("{}", entry.detail);
+    }
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -128,6 +133,7 @@ fn run_loop(
     let mut immediate_rounds = 0_u8;
     let mut discovery_work = CoreDiscoveryWork::default();
     let mut target_tips = TargetTipWatch::default();
+    let mut witness_pacer = WitnessScanPacer::default();
 
     // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
     // startup has recorded the current runtime, without waiting for a new ReadyJob.
@@ -150,7 +156,8 @@ fn run_loop(
             eprintln!("Core discovery scheduling failed: {error}");
         }
         periodic_skill_scan::tick(&connection, &config, unix_now())?;
-        m5_trial_sampler_tick();
+        m5_trial_sampler_tick(&connection, &config, unix_now());
+        witness_scan_tick(&connection, &mut witness_pacer);
         let tick = run_tick(
             &connection,
             &config,
@@ -350,6 +357,9 @@ fn run_tick(
     target_tips: &mut TargetTipWatch,
 ) -> io::Result<()> {
     let now = unix_now();
+    // Elapsed cooling can cross the trial threshold without a new terminal.
+    // Reconcile persisted history before processing any claim this tick.
+    crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
@@ -555,6 +565,38 @@ fn next_slow_tick_streak(previous: u32, elapsed: Duration) -> u32 {
     }
 }
 
+/// §6.6 第 3 點：daemon 每 60 秒掃一次 state witness（掃描本體在 `cli_m5::witness`）。
+const WITNESS_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 記住上一次掃描嘗試的時刻；失敗的嘗試同樣佔用該次節流，不會每個 tick 重試。
+#[derive(Default)]
+struct WitnessScanPacer {
+    last_attempt: Option<Instant>,
+}
+
+/// 到期才執行 `scan`；失敗只記 log，不中止 Core 主迴圈。
+fn witness_scan_paced(
+    pacer: &mut WitnessScanPacer,
+    now: Instant,
+    scan: impl FnOnce() -> Result<(), thala_store::connection::StoreError>,
+) {
+    if let Some(previous) = pacer.last_attempt {
+        if now.saturating_duration_since(previous) < WITNESS_SCAN_INTERVAL {
+            return;
+        }
+    }
+    pacer.last_attempt = Some(now);
+    if let Err(error) = scan() {
+        eprintln!("state witness scan failed: {error}");
+    }
+}
+
+fn witness_scan_tick(connection: &Connection, pacer: &mut WitnessScanPacer) {
+    witness_scan_paced(pacer, Instant::now(), || {
+        crate::cli_m5::witness::witness_scan_once(connection, unix_now()).map(drop)
+    });
+}
+
 fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
     #[cfg(feature = "test-support")]
     if let Some(elapsed_ms) = _config
@@ -628,8 +670,7 @@ fn process_claim(
         };
     }
     admit_merged_queue(connection, &facts, git)?;
-    let mut derivation =
-        derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
+    let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -670,12 +711,7 @@ fn process_claim(
                             return Ok(());
                         }
                     };
-                    derivation = derive_core_step_with_gate(
-                        Some(connection),
-                        &facts,
-                        git,
-                        &config.harness_tables,
-                    );
+                    derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
                     let Derivation::Continue(updated) = derivation else {
                         return Ok(());
                     };
@@ -697,7 +733,7 @@ fn process_claim(
         .any(|job| job.current && matches!(job.state, JobState::Ready))
     {
         let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-        match derive_core_step_with_gate(Some(connection), &neutral, git, &config.harness_tables) {
+        match derive_core_step_for_tick(connection, &neutral, git, config, now)? {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
             Derivation::Close(_) => actions.clone(),
         }
@@ -901,7 +937,9 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
 
 /// §13.4「取樣器」：daemon 主迴圈每 tick 單行呼叫（WP8 實作）。
-fn m5_trial_sampler_tick() {}
+fn m5_trial_sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) {
+    crate::trial_sampler::sampler_tick(connection, config, now_unix);
+}
 
 /// §13.4「hold 檢查點」：每 tick 的 reconcile 段（WP16 實作）。
 fn m5_hold_checkpoint() {}
@@ -933,6 +971,171 @@ fn m5_child_claim_dispatch(
 
 /// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
 fn m5_shadow_after_dispatch() {}
+
+// WP9 owner ruling (2026-10-26, amended 2026-10-28): Authorization is never
+// rewritten for non-pi models, so a child claim inherits the full grant. A
+// cooling non-pi model is overlaid on the resource section instead (subscription
+// rows, synthesized when absent), in two stages:
+//   1. mark it temporarily unavailable (`five_hour_exhausted`), so the domain's
+//      real eligibility rules (OwnerDisabled, subscription state) pick any
+//      alternative model;
+//   2. only if that derivation is Blocked(NoEligibleAgentModel) or asks the main
+//      agent, mark the same models `rate_limited_retry_after_secs` instead, so
+//      the claim waits (F-THR1, §9.7) rather than Blocking or Asking.
+// pi-harness models are the exception: the domain schedules them via the pi
+// capacity branch before subscription matching, so a subscription row has no
+// effect and throttled ones stay narrowed out of the candidate set. Nothing here
+// is persisted; it is only this derivation's copy.
+fn derive_core_step_for_tick(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<Derivation> {
+    let deadlines = crate::harvest::provider_throttle_deadlines(connection, config, now)
+        .map_err(store_error)?;
+    let mut available_facts = facts.clone();
+    let mut excluded = BTreeMap::new();
+    let mut overlays: Vec<(thala_domain::authorization::AgentModel, u64, String)> = Vec::new();
+    {
+        let authorizations = std::iter::once(&mut available_facts.authorization)
+            .chain(available_facts.latest_authorization.as_mut());
+        for authorization in authorizations {
+            authorization.allowed_agent_models.retain(|model| {
+                let Some((provider, until)) = crate::harvest::classified_provider(model, config)
+                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
+                else {
+                    return true;
+                };
+                excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
+                if model.harness == "pi" {
+                    return false;
+                }
+                let name = serde_json::to_value(provider)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{provider:?}").to_lowercase());
+                overlays.push((model.clone(), until, format!("provider-throttle:{name}")));
+                true
+            });
+        }
+    }
+    let derive = |facts: &ClaimFacts, git: &mut GitCli| {
+        derive_core_step_with_gate(Some(connection), facts, git, &config.harness_tables)
+    };
+    let mut derivation = if overlays.is_empty() {
+        derive(&available_facts, git)
+    } else {
+        let overlaid = |retry_after_wait: bool| {
+            let mut overlaid = available_facts.clone();
+            // The domain treats an allowed model without a subscription row as
+            // available when it is the first candidate, but only picks a row
+            // that says so as the alternative for an unavailable one. Mirror
+            // the first rule so a cooling model can fall back to it.
+            let mut unobserved = Vec::new();
+            for authorization in std::iter::once(&overlaid.authorization)
+                .chain(overlaid.latest_authorization.as_ref())
+            {
+                for model in &authorization.allowed_agent_models {
+                    let known = overlays.iter().any(|(m, _, _)| m == model)
+                        || overlaid
+                            .resources
+                            .subscriptions
+                            .iter()
+                            .any(|row| &row.agent_model == model)
+                        || unobserved.contains(model);
+                    if !known && model.harness != "pi" {
+                        unobserved.push(model.clone());
+                    }
+                }
+            }
+            for model in unobserved {
+                overlaid.resources.subscriptions.push(
+                    thala_domain::resource::SubscriptionAvailability {
+                        subscription: format!("unobserved:{}", model.harness),
+                        agent_model: model,
+                        weekly_remaining_pct: None,
+                        five_hour_exhausted: false,
+                        rate_limited_retry_after_secs: None,
+                        credential_ok: true,
+                        cli_present: true,
+                        weekly_reset_unix: None,
+                        five_hour_reset_unix: None,
+                        observed_unix: None,
+                        valid_until_unix: None,
+                        weekly_observed_unix: None,
+                        five_hour_observed_unix: None,
+                    },
+                );
+            }
+            for (model, until, subscription) in &overlays {
+                let retry_after = until.saturating_sub(now).max(1);
+                let subscriptions = &mut overlaid.resources.subscriptions;
+                let row = match subscriptions
+                    .iter()
+                    .position(|row| &row.agent_model == model)
+                {
+                    Some(index) => &mut subscriptions[index],
+                    None => {
+                        subscriptions.push(thala_domain::resource::SubscriptionAvailability {
+                            subscription: subscription.clone(),
+                            agent_model: model.clone(),
+                            weekly_remaining_pct: None,
+                            five_hour_exhausted: false,
+                            rate_limited_retry_after_secs: None,
+                            credential_ok: true,
+                            cli_present: true,
+                            weekly_reset_unix: None,
+                            five_hour_reset_unix: None,
+                            observed_unix: None,
+                            valid_until_unix: None,
+                            weekly_observed_unix: None,
+                            five_hour_observed_unix: None,
+                        });
+                        subscriptions.last_mut().expect("row just pushed")
+                    }
+                };
+                if retry_after_wait {
+                    row.rate_limited_retry_after_secs = Some(
+                        row.rate_limited_retry_after_secs
+                            .map_or(retry_after, |v| v.max(retry_after)),
+                    );
+                } else {
+                    // A harvested Retry-After would make the domain answer
+                    // WaitingOnly before it ever tries an alternative model.
+                    row.rate_limited_retry_after_secs = None;
+                    row.five_hour_exhausted = true;
+                    row.five_hour_reset_unix =
+                        Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
+                }
+            }
+            overlaid
+        };
+        let first = derive(&overlaid(false), git);
+        let needs_wait = matches!(&first, Derivation::Continue(step)
+        if step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked { reason: BlockedReason::NoEligibleAgentModel }
+                | NextAction::AskMainAgent(_)
+        )));
+        if needs_wait {
+            derive(&overlaid(true), git)
+        } else {
+            first
+        }
+    };
+    if let Derivation::Continue(step) = &mut derivation {
+        for trace in step.selection_traces.values_mut() {
+            trace.excluded.extend(
+                excluded
+                    .iter()
+                    .map(|(model, reason)| (model.clone(), reason.clone())),
+            );
+        }
+    }
+    Ok(derivation)
+}
 
 #[cfg(test)]
 fn derive_core_step(
@@ -1299,6 +1502,7 @@ fn model_reports_required_skills(
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
         "pi" => thala_domain::agent::HarnessKind::Pi,
+        "copilot" => thala_domain::agent::HarnessKind::Copilot,
         _ => return false,
     };
     let Some(table) = harness_tables.iter().find(|table| table.harness == harness) else {
@@ -1398,6 +1602,7 @@ fn load_claim_facts_for_tick(
     };
     fallback::apply_api_budget_config(connection, &mut facts, config)?;
     m5_concurrency::apply(connection, &mut facts, config)?;
+    crate::tier_set::apply_tier_facts(connection, &mut facts, config)?;
     Ok(facts)
 }
 
@@ -1599,13 +1804,11 @@ fn dispatch_ready_with_trace(
         estimate: make_entry("estimate", LedgerKind::Estimate),
         reserve: make_entry("reserve", LedgerKind::Reserve),
     };
-    let api_profile = config.api_profiles.iter().find(|profile| {
-        ready.agent_model.harness == "pi"
-            && profile
-                .models
-                .iter()
-                .any(|model| model == &ready.agent_model.model)
-    });
+    let api_profile = if ready.agent_model.harness == "pi" {
+        thala_domain::agent::api_profile_for_model(&config.api_profiles, &ready.agent_model.model)
+    } else {
+        None
+    };
     let outcome = thala_store::write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
         &record,
@@ -2994,6 +3197,8 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    include!("../tests/fixtures/m5_throttle_dispatch.rs");
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
     use thala_domain::authorization::AgentModel;
@@ -4936,6 +5141,334 @@ mod tests {
     }
 
     #[test]
+    fn s17_1_pi_reserve_lands_on_selected_profile_budget() {
+        use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+        use thala_domain::budget::{api_budget_provider, Units};
+        use thala_domain::snapshot::SnapshotBody;
+
+        let (connection, persisted, mut config, ready) =
+            core_api_fixture("core-pi-dual-profile", 10, 100);
+
+        let anthropic_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "anthropic",
+                "endpoint": "anthropic",
+                "base_url": "https://api.anthropic.com",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 10,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        let vertex_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 20,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "gemini-4-argon".into(),
+                    },
+                ],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["claude-haiku-5-5".into(), "gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 2,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            2,
+        )
+        .unwrap();
+
+        let facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+
+        let remaining_initial =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(remaining_initial.get("anthropic"), Some(&Units(100)));
+        assert_eq!(remaining_initial.get("google-vertex"), Some(&Units(200)));
+
+        // 1. 派 gemini-4-argon：預留落在 google-vertex profile，anthropic profile 的 remaining 不變
+        let mut ready_argon = ready.clone();
+        ready_argon.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(&connection, &config, &facts, &ready_argon, 10).unwrap();
+
+        let (argon_provider, argon_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'build'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(argon_profile, "google-vertex");
+        assert_eq!(argon_provider, api_budget_provider("google-vertex"));
+
+        let remaining_after_argon =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_argon.get("anthropic"),
+            Some(&Units(100)),
+            "派 gemini-4-argon 後，anthropic profile 的 remaining 不變"
+        );
+        assert_eq!(
+            remaining_after_argon.get("google-vertex"),
+            Some(&Units(180)),
+            "派 gemini-4-argon 後，google-vertex profile 扣減 20 單位"
+        );
+
+        // 2. 派 claude-haiku-5-5：預留落在 anthropic profile，google-vertex profile 的 remaining 不變
+        // 將前一個 job 轉為 terminal 釋放 subscription 并行 slot，但保留其 reservation 與 ledger 記錄
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'launched' WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'terminal', is_current = 0 WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .unwrap();
+        let mut ready_haiku = ready.clone();
+        ready_haiku.stage = review_stage.id.clone();
+        ready_haiku.persona = review_stage.persona;
+        ready_haiku.stage_contract_digest = review_stage.contract_digest();
+        ready_haiku.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+
+        dispatch_ready(&connection, &config, &facts, &ready_haiku, 11).unwrap();
+
+        let (haiku_provider, haiku_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'review'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(haiku_profile, "anthropic");
+        assert_eq!(haiku_provider, api_budget_provider("anthropic"));
+
+        let remaining_after_haiku =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_haiku.get("anthropic"),
+            Some(&Units(90)),
+            "派 claude-haiku-5-5 後，anthropic profile 扣減 10 單位"
+        );
+        assert_eq!(
+            remaining_after_haiku.get("google-vertex"),
+            Some(&Units(180)),
+            "派 claude-haiku-5-5 後，google-vertex profile 的 remaining 不變（反例：扣錯 profile）"
+        );
+
+        // 3. 反例與邊界：重複 model 時，api_profile_for_model 回傳 None，dispatch 拒絕
+        let (ambiguous_conn, ambiguous_persisted, mut ambiguous_config, ambiguous_ready) =
+            core_api_fixture("core-pi-ambiguous", 10, 100);
+        ambiguous_config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        ambiguous_config.api_profiles[0].models = vec!["shared-model".into()];
+        ambiguous_config.api_profiles[1].models = vec!["shared-model".into()];
+        ambiguous_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        ambiguous_config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &ambiguous_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "shared-model".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["shared-model".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 3,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            3,
+        )
+        .unwrap();
+
+        let ambiguous_facts = load_claim_facts_for_tick(
+            &ambiguous_conn,
+            &ambiguous_persisted.claim.id,
+            "core-pi-runtime-ambiguous",
+            10,
+            &ambiguous_config,
+        )
+        .unwrap();
+
+        let mut ready_ambiguous = ambiguous_ready;
+        ready_ambiguous.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "shared-model".into(),
+        };
+        dispatch_ready(
+            &ambiguous_conn,
+            &ambiguous_config,
+            &ambiguous_facts,
+            &ready_ambiguous,
+            10,
+        )
+        .unwrap();
+        let ambiguous_dispatched: i64 = ambiguous_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-ambiguous'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ambiguous_dispatched, 0,
+            "重複 model 的 profile 無法唯一決定，dispatch 必須 fail-closed 拒絕派工"
+        );
+
+        // 4. 邊界：vertex 的 api_budget_limits 缺 limit 時，fail-closed 為不可派
+        let (no_limit_conn, no_limit_persisted, mut no_limit_config, no_limit_ready) =
+            core_api_fixture("core-pi-no-limit", 20, 100);
+        no_limit_config.api_profiles = vec![anthropic_profile, vertex_profile];
+        no_limit_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        no_limit_config.api_budget_limits.remove("google-vertex");
+
+        thala_store::write::persist_discovery_batch(
+            &no_limit_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 4,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            4,
+        )
+        .unwrap();
+
+        let no_limit_facts = load_claim_facts_for_tick(
+            &no_limit_conn,
+            &no_limit_persisted.claim.id,
+            "core-pi-runtime-no-limit",
+            10,
+            &no_limit_config,
+        )
+        .unwrap();
+
+        let mut ready_vertex_no_limit = no_limit_ready;
+        ready_vertex_no_limit.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(
+            &no_limit_conn,
+            &no_limit_config,
+            &no_limit_facts,
+            &ready_vertex_no_limit,
+            10,
+        )
+        .unwrap();
+        let no_limit_dispatched: i64 = no_limit_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-no-limit'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            no_limit_dispatched, 0,
+            "vertex profile 缺 api_budget_limits 時必須 fail-closed 不得派工"
+        );
+    }
+
+    #[test]
     fn m3_wp4_r2_store_transactions_do_not_spawn_processes_core_half() {
         let connection = thala_store::connection::open_in_memory().unwrap();
         assert!(connection.is_autocommit());
@@ -5079,6 +5612,104 @@ mod tests {
                 reason: BlockedReason::NoEligibleAgentModel
             }
         )));
+    }
+
+    /// N-9: copilot must consult the command table. The shipped table reports no skill
+    /// usage, so the result stays false; enabling reporting on a copy must flip it.
+    #[test]
+    fn copilot_required_skill_reporting_consults_command_table() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::snapshot::Snapshot;
+
+        let discovered = DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("copilot fixture".into()),
+            available_models: vec!["mai-code-1.1-flash".into()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: BTreeSet::new(),
+            observed_unix: 100,
+            login_failure_valid_until_unix: None,
+        };
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2().build();
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![discovered.clone()],
+                },
+            )
+            .expect("agent capability snapshot"),
+        );
+        let mut stage = facts
+            .plan
+            .as_ref()
+            .expect("development plan")
+            .stages
+            .first()
+            .expect("plan stage")
+            .clone();
+        stage.required_skill_names.insert("fixture-skill".into());
+        let model = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let mut table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .expect("shipped copilot table");
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "shipped copilot table does not report skill usage"
+        );
+
+        table.dispatch_enabled = true;
+        table.skill_usage_reporting = true;
+        table.skill_support = SkillSupport::MaterializedDirectory;
+        assert!(
+            model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "copilot must follow the command table once reporting is enabled"
+        );
+
+        let mut unknown_support = facts.clone();
+        unknown_support.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![DiscoveryRecord {
+                        skill_support: SkillSupport::Unknown,
+                        ..discovered
+                    }],
+                },
+            )
+            .expect("unknown skill support snapshot"),
+        );
+        assert!(
+            !model_reports_required_skills(
+                &unknown_support,
+                std::slice::from_ref(&table),
+                &stage,
+                &model
+            ),
+            "discovery must still prove materialized skill support"
+        );
+
+        stage.required_skill_names.clear();
+        stage.required_skill_digests.clear();
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "a stage without required skills does not ask for a usage report"
+        );
     }
 
     #[test]
@@ -5362,6 +5993,60 @@ mod tests {
             u32::MAX
         );
         assert_eq!(next_slow_tick_streak(3, Duration::from_secs(4)), 0);
+    }
+
+    #[test]
+    fn m5_wp5_witness_scan_runs_once_per_sixty_seconds_across_ticks() {
+        let mut pacer = WitnessScanPacer::default();
+        let start = Instant::now();
+        let scans = std::cell::Cell::new(0_u32);
+        let mut scan_at = |offset_secs: u64| {
+            witness_scan_paced(&mut pacer, start + Duration::from_secs(offset_secs), || {
+                scans.set(scans.get() + 1);
+                Ok(())
+            });
+            scans.get()
+        };
+        assert_eq!(scan_at(0), 1, "first tick scans immediately");
+        assert_eq!(scan_at(59), 1, "59 seconds later is still throttled");
+        assert_eq!(scan_at(60), 2, "60 seconds later scans again");
+        assert_eq!(
+            scan_at(61),
+            2,
+            "61 seconds after the last scan is throttled"
+        );
+        assert_eq!(scan_at(120), 3, "two intervals after the last scan scans");
+    }
+
+    #[test]
+    fn m5_wp5_witness_scan_failure_does_not_block_the_next_due_scan() {
+        let mut pacer = WitnessScanPacer::default();
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0_u32);
+        witness_scan_paced(&mut pacer, start, || {
+            attempts.set(attempts.get() + 1);
+            Err(thala_store::connection::StoreError::InvalidData(
+                "witness 掃描失敗（測試）".into(),
+            ))
+        });
+        witness_scan_paced(&mut pacer, start + Duration::from_secs(30), || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            attempts.get(),
+            1,
+            "a failed attempt still paces the next one"
+        );
+        witness_scan_paced(&mut pacer, start + Duration::from_secs(60), || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            attempts.get(),
+            2,
+            "the scan runs again once 60 seconds passed"
+        );
     }
 
     #[test]
@@ -7334,6 +8019,134 @@ mod tests {
         }
     }
 
+    /// WP11 接線：discovery 的 copilot 記錄（含 owner_disabled）與 harvest 寫入的限流冷卻，
+    /// 經 Core 載入 facts 後決定 next_step 實際選到哪個 harness。
+    #[test]
+    fn wp11_copilot_discovery_and_cooldown_drive_next_step_selection() {
+        use thala_domain::agent::{SkillSupport, UnavailableReasonKind};
+        use thala_domain::resource::SubscriptionAvailability;
+
+        let (connection, persisted, config, _pi) = core_api_fixture("copilot-chain", 100, 0);
+        let codex = thala_testkit::builders::builder_model();
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let record =
+            |harness: HarnessKind, model: &AgentModel, owner_disabled: bool| DiscoveryRecord {
+                harness,
+                unavailable_reason: owner_disabled.then_some(UnavailableReasonKind::OwnerDisabled),
+                cli_present: true,
+                version: Some("fixture".into()),
+                available_models: if owner_disabled {
+                    Vec::new()
+                } else {
+                    vec![model.model.clone()]
+                },
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: BTreeSet::new(),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+        let persist = |owner_disabled: bool, quota: Option<&SubscriptionAvailability>| {
+            let discovered = vec![
+                record(HarnessKind::Codex, &codex, false),
+                record(HarnessKind::Copilot, &copilot, owner_disabled),
+            ];
+            let available = discovered
+                .iter()
+                .flat_map(|record| {
+                    record.available_models.iter().map(|model| AgentModel {
+                        harness: match record.harness {
+                            HarnessKind::Copilot => "copilot".into(),
+                            _ => "codex".into(),
+                        },
+                        model: model.clone(),
+                    })
+                })
+                .collect();
+            thala_store::write::persist_discovery_batch(
+                &connection,
+                &SnapshotBody::AgentCapability {
+                    available,
+                    discovered,
+                },
+                quota,
+                1000,
+            )
+            .unwrap();
+        };
+        let ready_models = |allowed: Vec<AgentModel>| -> Vec<AgentModel> {
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1001,
+                &config,
+            )
+            .unwrap();
+            facts.authorization.allowed_agent_models = allowed;
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            step.actions()
+                .iter()
+                .filter_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready.agent_model.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // owner_disabled：discovery 記錄含不可用原因，且不列入可用模型。
+        persist(true, None);
+        let discovered = thala_store::facts::load_runtime_agent_observations(&connection)
+            .unwrap()
+            .0;
+        assert!(discovered
+            .iter()
+            .any(|record| record.harness == HarnessKind::Copilot
+                && record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled)));
+        // 已知缺口（回報 spec_gaps）：owner_disabled 目前只清空 available 與擋 discovery 的
+        // eligible 判斷，next_step 與 launch recheck 尚未讀 unavailable_reason，故此處不斷言選模。
+        assert!(discovered
+            .iter()
+            .any(|record| record.harness == HarnessKind::Copilot
+                && record.available_models.is_empty()));
+
+        // 可用：只授權 copilot 時 next_step 選到 copilot。
+        persist(false, None);
+        assert_eq!(ready_models(vec![copilot.clone()]), vec![copilot.clone()]);
+
+        // 429 逾時後 harvest 寫入的冷卻：copilot 不再被選，下一 tick 改選 codex。
+        let cooled = SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: copilot.clone(),
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: Some(3600),
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(1000),
+            valid_until_unix: Some(4600),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        persist(false, Some(&cooled));
+        assert!(ready_models(vec![copilot.clone()]).is_empty());
+        // 已知缺口（回報 spec_gaps）：next_step 以授權清單第一個模型為候選，冷卻中的 copilot
+        // 排第一時整體等待（Waiting RateLimitRetryAfter），不會自動改選 codex；
+        // 改選屬 domain next_step 的選模段（WP12），WP11 無授權修改。
+        assert_eq!(ready_models(vec![codex.clone()]), vec![codex]);
+    }
+
     #[test]
     fn s17_2_pi_unavailable_blocks_before_reserving() {
         use thala_domain::agent::SkillSupport;
@@ -7945,6 +8758,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(q_rows, 1);
+    }
+
+    #[test]
+    fn m5_tier_facts_loaded_for_tick_from_config() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::capability::{
+            CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord,
+            ModelCapabilityRecord, ReviewerTierRuleKind,
+        };
+
+        let (connection, persisted, mut config, _) = core_api_fixture("core-tier-facts", 50, 100);
+        let claim = &persisted.claim.id;
+
+        // 設定無表：與 M4 相同（None＋Disabled）。
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 10, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, None);
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::Disabled
+        );
+
+        // 設定帶表並依啟動流程載入 → facts 帶同一份表與規則。
+        let table = CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![ModelCapabilityRecord {
+                agent_model: AgentModel {
+                    harness: "claude".into(),
+                    model: "claude-haiku-5-5".into(),
+                },
+                tier: CapabilityTierKind::Tier1,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "m5-owner-63".into(),
+            }],
+        };
+        config.capability_tiers = Some(table.clone());
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert_eq!(
+            crate::tier_set::record_configured_tier_set(&connection, &config, 11).unwrap(),
+            None
+        );
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 12, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, Some(table));
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
     }
 }
 
@@ -8639,12 +9500,9 @@ mod fallback {
         model: &thala_domain::authorization::AgentModel,
     ) -> Units {
         if model.harness == "pi" {
-            if let Some(profile) = config.api_profiles.iter().find(|profile| {
-                profile
-                    .models
-                    .iter()
-                    .any(|candidate| candidate == &model.model)
-            }) {
+            if let Some(profile) =
+                thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model)
+            {
                 return profile.reserve_units_per_job;
             }
         }

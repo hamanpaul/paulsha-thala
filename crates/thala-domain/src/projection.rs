@@ -365,6 +365,9 @@ pub enum InspectView {
         usage: Option<crate::budget::UsageRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<crate::resource::FallbackTrace>,
+        /// ISO-3：此 attempt 有任何隔離事故（不論是否已裁決）即為 true；與 claim 受阻（未裁決事故）分開推導。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        isolation_suspect: bool,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),
@@ -388,6 +391,9 @@ pub struct ClaimStatusView {
     pub fallback: Option<crate::resource::FallbackTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<crate::budget::CostView>,
+    /// M5 additive（WP4-L1）：claim 掛的 lane_id（由 `claim_lanes` 讀出）；None 不序列化，M1～M4 的 status 輸出不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,6 +509,8 @@ pub enum DoctorKind {
     // ---- M5 additive（規格 §4.9）----
     ShadowWriteFailed,
     TierSetRejected,
+    /// 規則啟用時授權內 agent＋model 無 tier，或規則啟用但沒有已載入的 tier 表（§10.1 第 3 點）。
+    TierUnresolved,
     HarnessConfigWriteFailed,
     BreakGlassRecorded,
     StateWitnessMismatch,
@@ -841,6 +849,10 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
         BlockedReason::RequiredSkillMissing { name } => format!("缺少必要 skill {name}"),
         BlockedReason::NoLegalPath { .. } => "目前找不到合法的下一步".into(),
         BlockedReason::ChildClaim { name, .. } => format!("子 claim {name} 無法建立或未完成"),
+        BlockedReason::IsolationIncident { job, kind } => format!(
+            "job {}@{} 有未裁決的隔離事故（{kind}），等 owner 裁決",
+            job.job, job.attempt
+        ),
     }
 }
 

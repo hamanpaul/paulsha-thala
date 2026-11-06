@@ -1034,6 +1034,53 @@ pub fn load_job_results(
     .collect()
 }
 
+/// One stored job result classification: (job, result_seq, acceptance is `applied`, raw `mismatch_json`).
+type StoredResultAcceptance = (JobRef, Seq, bool, Option<String>);
+
+/// Stored result classifications for a claim, in result order. The raw text is returned
+/// undecoded so a #1302 audit (M5 §7.5) can still count a row whose mismatch text does not decode.
+pub fn load_job_result_acceptances(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<StoredResultAcceptance>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.result_seq, r.acceptance, r.mismatch_json
+         FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
+         WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, result_seq, acceptance, mismatch) = row?;
+        let applied = match acceptance.as_str() {
+            "applied" => true,
+            "history_only" => false,
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result acceptance：{value}"
+                )))
+            }
+        };
+        Ok((
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            seq(result_seq)?,
+            applied,
+            mismatch,
+        ))
+    })
+    .collect()
+}
+
 pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units FROM budgets WHERE claim_id = ?1 OR scope = 'api' ORDER BY budget_id",
@@ -1684,6 +1731,41 @@ pub fn load_runtime_instance(
     .transpose()
 }
 
+/// Every recorded runtime instance with its creation sequence, oldest first. Each row after the
+/// first marks a C8 runtime instance change; Core or daemon restarts that keep the instance add
+/// no row.
+pub fn load_runtime_instances(
+    connection: &Connection,
+) -> Result<Vec<(RuntimeInstanceRecord, Seq)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT runtime_instance_id, source, epoch, created_unix, created_seq
+         FROM runtime_instances ORDER BY created_seq, runtime_instance_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (runtime_instance_id, source, epoch, created_unix, created_seq) = row?;
+        Ok((
+            RuntimeInstanceRecord {
+                runtime_instance_id,
+                source: decode(&format!("\"{source}\""))?,
+                epoch,
+                created_unix: u64::try_from(created_unix)
+                    .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
+            },
+            seq(created_seq)?,
+        ))
+    })
+    .collect()
+}
+
 /// Load Core's persisted monitor projection for one claim.
 pub fn load_derived_view(
     connection: &Connection,
@@ -2252,6 +2334,9 @@ pub(crate) fn load_claim_facts_in_transaction(
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
     let child_spawns = m5::load_child_spawns(connection, id)?;
+    let unresolved_isolation_incidents =
+        m5::load_claim_unresolved_isolation_incidents(connection, id)?;
+    let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2314,6 +2399,8 @@ pub(crate) fn load_claim_facts_in_transaction(
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
+        unresolved_isolation_incidents,
+        isolation_retried_attempts,
     })
 }
 
@@ -3498,6 +3585,68 @@ pub fn load_release_promotions(
                 requested_seq: seq(requested, "promotion requested sequence")?,
                 updated_seq: seq(updated, "promotion updated sequence")?,
             })
+        })
+        .collect()
+}
+
+/// Healthy promotions after a freeze: (build, effective facts sequence, display unix time).
+/// The request id is the daemon's persisted `promotion-<request_seq>` identity. An unlinked
+/// promotion has no recorded display time; never substitute its requested or install time.
+#[allow(clippy::type_complexity)]
+pub fn load_healthy_release_builds(
+    connection: &Connection,
+    after: Seq,
+) -> Result<Vec<(thala_domain::ids::BuildId, Seq, u64)>, StoreError> {
+    use thala_domain::release::PromotionStateKind;
+
+    let mut promotions: Vec<_> = load_release_promotions(connection)?
+        .into_iter()
+        .filter(|promotion| {
+            promotion.state == PromotionStateKind::Healthy && promotion.updated_seq > after
+        })
+        .collect();
+    promotions
+        .sort_by(|left, right| (left.updated_seq, &left.id).cmp(&(right.updated_seq, &right.id)));
+    let manifests = load_release_manifests(connection)?;
+    let builtins = load_image_builtin_releases(connection)?;
+    let mut times = connection.prepare(
+        "SELECT processed_unix FROM release_requests
+         WHERE 'promotion-' || request_seq = ?1 AND kind IN ('promote', 'rollback')",
+    )?;
+    promotions
+        .into_iter()
+        .map(|promotion| {
+            let source_tree = manifests
+                .iter()
+                .find(|manifest| manifest.release == promotion.to)
+                .and_then(|manifest| manifest.source_tree);
+            let build = match source_tree {
+                Some(build) => build,
+                None => {
+                    let images: BTreeSet<_> = builtins
+                        .iter()
+                        .filter(|(_, release, _)| release == &promotion.to)
+                        .map(|(image, _, _)| image)
+                        .collect();
+                    if images.len() != 1 {
+                        return Err(StoreError::InvalidData(
+                            "healthy release 缺少可判定的 build-id".into(),
+                        ));
+                    }
+                    serde_json::from_value(serde_json::Value::String(
+                        images.into_iter().next().expect("one image").clone(),
+                    ))?
+                }
+            };
+            let processed: Option<i64> = times
+                .query_row([promotion.id.0], |row| row.get(0))
+                .optional()?
+                .flatten();
+            let unix = processed
+                .map(|value| m5::unsigned(value, "release processed_unix"))
+                .transpose()?
+                .unwrap_or(0);
+            Ok((build, promotion.updated_seq, unix))
         })
         .collect()
 }

@@ -638,6 +638,22 @@ pub fn witness_bump(
     apply_witness_deltas(connection, &BTreeMap::from([(table.to_owned(), delta)]))
 }
 
+/// 丟棄本交易已暫存、尚未於 commit 套用的 witness 差額。只供「同交易內把 expected_rows 重設為實際筆數」的
+/// 路徑使用（`confirm_witness_baseline`）：重設後的期望值已含本交易的插入，若仍在 commit 時套用暫存差額會重複計數。
+pub(crate) fn discard_pending_witness_deltas(connection: &rusqlite::Connection) {
+    let key = connection_key(connection);
+    WITNESS_SCOPES.with(|scopes| {
+        if let Some((_, pending)) = scopes
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find(|(scope, _)| *scope == key)
+        {
+            pending.clear();
+        }
+    });
+}
+
 /// 目前每個 witness 表的實際筆數（無 state_witness 時為空）；只供持有寫鎖的交易計算自身插入差額。
 pub(crate) fn witness_table_counts(
     connection: &rusqlite::Connection,
@@ -3973,59 +3989,76 @@ pub fn record_runtime_instance(
 }
 
 /// Mark a Ready job as being prepared for spawn before the daemon performs process work.
+///
+/// 自行開啟 `BEGIN IMMEDIATE` 並提交；呼叫端已持有交易時改用 [`begin_launch_in`]。
 pub fn begin_launch(
     connection: &rusqlite::Connection,
     job: &JobRef,
     isolation: JobIsolation,
 ) -> Result<bool, StoreError> {
-    immediate(connection, |tx| {
-        let row: Option<(String, String, i64)> = tx
-            .query_row(
-                "SELECT claim_id, state, is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                params![job.job.as_ref(), job.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((claim_text, state, is_current)) = row else {
-            return Ok(false);
-        };
-        if state != "ready" || is_current != 1 {
-            return Ok(false);
-        }
-        if !launch_gate_open_tx(tx)? {
-            return Ok(false);
-        }
-        let claim = ClaimId::from(claim_text);
-        let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
-        if facts.claim.closure.is_some()
-            || (isolation == JobIsolation::SameUidOptIn
-                && !facts
-                    .latest_authorization
-                    .as_ref()
-                    .unwrap_or(&facts.authorization)
-                    .same_uid_opt_in)
-        {
-            return Ok(false);
-        }
-        let seq = allocate_seq(tx)?;
-        tx.execute(
-            "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
-            params![seq, job.job.as_ref(), job.attempt],
-        )?;
-        insert_notification_tx(
-            tx,
-            Some(&claim),
-            NotificationKind::NextStepChanged,
-            current_facts_seq(tx)?,
-            current_unix_seconds(),
-        )?;
-        Ok(true)
-    })
+    immediate(connection, |tx| begin_launch_tx(tx, job, isolation))
+}
+
+/// 與 [`begin_launch`] 相同的寫入，但在呼叫端交易內執行且不提交，讓 provider deadline 與
+/// 啟動授權落在同一筆 `BEGIN IMMEDIATE`；呼叫端 rollback 時不留列。
+pub fn begin_launch_in(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    isolation: JobIsolation,
+) -> Result<bool, StoreError> {
+    begin_launch_tx(tx, job, isolation)
+}
+
+fn begin_launch_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    isolation: JobIsolation,
+) -> Result<bool, StoreError> {
+    let row: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT claim_id, state, is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((claim_text, state, is_current)) = row else {
+        return Ok(false);
+    };
+    if state != "ready" || is_current != 1 {
+        return Ok(false);
+    }
+    if !launch_gate_open_tx(tx)? {
+        return Ok(false);
+    }
+    let claim = ClaimId::from(claim_text);
+    let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+    if facts.claim.closure.is_some()
+        || (isolation == JobIsolation::SameUidOptIn
+            && !facts
+                .latest_authorization
+                .as_ref()
+                .unwrap_or(&facts.authorization)
+                .same_uid_opt_in)
+    {
+        return Ok(false);
+    }
+    let seq = allocate_seq(tx)?;
+    tx.execute(
+        "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
+        params![seq, job.job.as_ref(), job.attempt],
+    )?;
+    insert_notification_tx(
+        tx,
+        Some(&claim),
+        NotificationKind::NextStepChanged,
+        current_facts_seq(tx)?,
+        current_unix_seconds(),
+    )?;
+    Ok(true)
 }
 
 /// Acquire one UID from the persona's configured pool and mark the Ready job launch-pending
 /// in the same SQLite transaction as the gate check.
-#[allow(clippy::type_complexity)]
 pub fn begin_launch_with_uid_pool(
     connection: &rusqlite::Connection,
     job: &JobRef,
@@ -4033,122 +4066,142 @@ pub fn begin_launch_with_uid_pool(
     pool: &[(u32, u32)],
 ) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
-        let row: Option<(String, String, i64, String, String, String, Option<i64>)> = tx
-            .query_row(
-                "SELECT claim_id, state, is_current, persona, agent_harness, agent_model,
+        begin_launch_with_uid_pool_tx(tx, job, isolation, pool)
+    })
+}
+
+/// 與 [`begin_launch_with_uid_pool`] 相同的寫入，但在呼叫端交易內執行且不提交（與
+/// [`begin_launch_in`] 對應）。
+pub fn begin_launch_with_uid_pool_in(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    isolation: JobIsolation,
+    pool: &[(u32, u32)],
+) -> Result<bool, StoreError> {
+    begin_launch_with_uid_pool_tx(tx, job, isolation, pool)
+}
+
+#[allow(clippy::type_complexity)]
+fn begin_launch_with_uid_pool_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    isolation: JobIsolation,
+    pool: &[(u32, u32)],
+) -> Result<bool, StoreError> {
+    let row: Option<(String, String, i64, String, String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT claim_id, state, is_current, persona, agent_harness, agent_model,
                         launch_pending_seq
                  FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                params![job.job.as_ref(), job.attempt],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((claim_text, state, is_current, persona_text, harness, model, pending_seq)) = row
-        else {
-            return Ok(false);
-        };
-        if state != "ready" || is_current != 1 || pending_seq.is_some() || !launch_gate_open_tx(tx)?
-        {
-            return Ok(false);
-        }
-        let claim = ClaimId::from(claim_text);
-        let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
-        if facts.claim.closure.is_some()
-            || (isolation == JobIsolation::SameUidOptIn
-                && !facts
-                    .latest_authorization
-                    .as_ref()
-                    .unwrap_or(&facts.authorization)
-                    .same_uid_opt_in)
-        {
-            return Ok(false);
-        }
-        let persona: thala_domain::persona::Persona =
-            serde_json::from_str(&format!("\"{persona_text}\""))?;
-        let local_gate = thala_domain::authorization::AgentModel { harness, model }
-            == thala_domain::authorization::AgentModel::local_gate();
-        let pool_kind = thala_domain::job::uid_pool_for(persona, local_gate);
-        let pool_tag = enum_tag(&pool_kind)?;
-        let existing_lease: Option<(u32, u32, String)> = tx
-            .query_row(
-                "SELECT uid, gid, pool FROM uid_leases
+            params![job.job.as_ref(), job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((claim_text, state, is_current, persona_text, harness, model, pending_seq)) = row
+    else {
+        return Ok(false);
+    };
+    if state != "ready" || is_current != 1 || pending_seq.is_some() || !launch_gate_open_tx(tx)? {
+        return Ok(false);
+    }
+    let claim = ClaimId::from(claim_text);
+    let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+    if facts.claim.closure.is_some()
+        || (isolation == JobIsolation::SameUidOptIn
+            && !facts
+                .latest_authorization
+                .as_ref()
+                .unwrap_or(&facts.authorization)
+                .same_uid_opt_in)
+    {
+        return Ok(false);
+    }
+    let persona: thala_domain::persona::Persona =
+        serde_json::from_str(&format!("\"{persona_text}\""))?;
+    let local_gate = thala_domain::authorization::AgentModel { harness, model }
+        == thala_domain::authorization::AgentModel::local_gate();
+    let pool_kind = thala_domain::job::uid_pool_for(persona, local_gate);
+    let pool_tag = enum_tag(&pool_kind)?;
+    let existing_lease: Option<(u32, u32, String)> = tx
+        .query_row(
+            "SELECT uid, gid, pool FROM uid_leases
                  WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
-                params![job.job.as_ref(), job.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        if existing_lease
-            .as_ref()
-            .is_some_and(|(_, _, stored_pool)| stored_pool != &pool_tag)
-        {
-            return Err(StoreError::InvalidData(
-                "現役 UID lease pool 與 job persona 不符".into(),
-            ));
-        }
-        let mut statement = tx.prepare(
-            "SELECT uid FROM uid_leases WHERE released_seq IS NULL
+            params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if existing_lease
+        .as_ref()
+        .is_some_and(|(_, _, stored_pool)| stored_pool != &pool_tag)
+    {
+        return Err(StoreError::InvalidData(
+            "現役 UID lease pool 與 job persona 不符".into(),
+        ));
+    }
+    let mut statement = tx.prepare(
+        "SELECT uid FROM uid_leases WHERE released_seq IS NULL
                         AND NOT (job_id = ?1 AND attempt = ?2) ORDER BY uid",
-        )?;
-        let leased = statement
-            .query_map(params![job.job.as_ref(), job.attempt], |row| {
-                row.get::<_, u32>(0)
-            })?
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        drop(statement);
-        let (uid, gid, insert_lease) = if let Some((uid, gid, _)) = existing_lease {
-            if !pool.contains(&(uid, gid)) {
-                return Err(StoreError::UidPoolExhausted { pool: pool_kind });
-            }
-            (uid, gid, false)
-        } else if let Some((uid, gid)) = pool.iter().find(|(uid, _)| !leased.contains(uid)) {
-            (*uid, *gid, true)
-        } else {
+    )?;
+    let leased = statement
+        .query_map(params![job.job.as_ref(), job.attempt], |row| {
+            row.get::<_, u32>(0)
+        })?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    drop(statement);
+    let (uid, gid, insert_lease) = if let Some((uid, gid, _)) = existing_lease {
+        if !pool.contains(&(uid, gid)) {
             return Err(StoreError::UidPoolExhausted { pool: pool_kind });
-        };
-        if insert_lease {
-            let lease_seq = allocate_seq(tx)?;
-            let lease_id = format!("{}:{}", job.job, job.attempt);
-            witness_bump(
-                tx,
-                "uid_leases",
-                tx.execute(
-                    "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        lease_id,
-                        pool_tag,
-                        uid,
-                        gid,
-                        job.job.as_ref(),
-                        job.attempt,
-                        lease_seq,
-                    ],
-                )?,
-            )?;
         }
-        let pending_seq = allocate_seq(tx)?;
-        tx.execute(
-            "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
-            params![pending_seq, job.job.as_ref(), job.attempt],
-        )?;
-        insert_notification_tx(
+        (uid, gid, false)
+    } else if let Some((uid, gid)) = pool.iter().find(|(uid, _)| !leased.contains(uid)) {
+        (*uid, *gid, true)
+    } else {
+        return Err(StoreError::UidPoolExhausted { pool: pool_kind });
+    };
+    if insert_lease {
+        let lease_seq = allocate_seq(tx)?;
+        let lease_id = format!("{}:{}", job.job, job.attempt);
+        witness_bump(
             tx,
-            Some(&claim),
-            NotificationKind::NextStepChanged,
-            current_facts_seq(tx)?,
-            current_unix_seconds(),
+            "uid_leases",
+            tx.execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    lease_id,
+                    pool_tag,
+                    uid,
+                    gid,
+                    job.job.as_ref(),
+                    job.attempt,
+                    lease_seq,
+                ],
+            )?,
         )?;
-        Ok(true)
-    })
+    }
+    let pending_seq = allocate_seq(tx)?;
+    tx.execute(
+        "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
+        params![pending_seq, job.job.as_ref(), job.attempt],
+    )?;
+    insert_notification_tx(
+        tx,
+        Some(&claim),
+        NotificationKind::NextStepChanged,
+        current_facts_seq(tx)?,
+        current_unix_seconds(),
+    )?;
+    Ok(true)
 }
 
 /// Mark a UID lease safe for release after the process scan confirms the UID is empty.
@@ -5891,6 +5944,23 @@ fn supersede_ready_job_tx(
 }
 
 fn release_unlaunched_uid_lease_tx(tx: &Transaction<'_>, job: &JobRef) -> Result<(), StoreError> {
+    // ISO-1：owner 裁決不代表已清理；每個 phase 的事故都必須有 cleanup 證據。
+    // 保持 UID 持有並回報，讓 supersede／cancel／clear_launch_pending 的交易照常完成。
+    let cleanup_pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM isolation_incidents i
+         WHERE i.job_id = ?1 AND i.attempt = ?2
+           AND NOT EXISTS (SELECT 1 FROM isolation_incident_cleanups c
+                           WHERE c.incident_id = i.incident_id))",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get(0),
+    )?;
+    if cleanup_pending {
+        eprintln!(
+            "UID lease 保持持有：job {} attempt {} 仍有未清理的隔離事故",
+            job.job, job.attempt
+        );
+        return Ok(());
+    }
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM uid_leases
          WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL)",

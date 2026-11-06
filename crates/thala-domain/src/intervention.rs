@@ -183,7 +183,11 @@ pub struct OperatorActionRecord {
     pub mutating: bool,
     pub claim: Option<String>,
     pub declared_purpose: Option<String>, // r2：由 thala-ctl 依命令固定對應產生，不收操作者輸入
-    pub prev_hash: String,                // hash 鏈（前一行 sha256）
+    /// `exec trial freeze install` 列：凍結目錄最新 preflight 證據的 sha256（§5.2；實作期修訂，WP4 review7 #4）。
+    /// 其餘列為 None 且不序列化，舊列與 hash 鏈不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_digest: Option<String>,
+    pub prev_hash: String, // hash 鏈（前一行 sha256）
     pub hash: String,
 }
 
@@ -571,23 +575,32 @@ pub fn break_glass_events(
     events
 }
 
-/// 命令映射表中對應此動作的一列：旗標名集合完全相同者優先，其次「不看旗標」（空集合）者。
+/// 命令映射表中對應此動作的唯一最具體列；同等具體但候選種類不同時回傳 None。
 fn command_class<'a>(
     action: &OperatorActionRecord,
     command_map: &'a [CommandClassRecord],
 ) -> Option<&'a CommandClassRecord> {
-    let flags: BTreeSet<_> = action.flag_names.iter().collect();
-    let same_command = || {
-        command_map
-            .iter()
-            .filter(|entry| entry.command == action.command)
-    };
-    same_command()
-        .find(|entry| {
-            !entry.flag_names.is_empty()
-                && entry.flag_names.iter().collect::<BTreeSet<_>>() == flags
+    let action_flags: BTreeSet<_> = action.flag_names.iter().map(String::as_str).collect();
+    let matches: Vec<_> = command_map
+        .iter()
+        .filter(|entry| entry.command == action.command)
+        .filter_map(|entry| {
+            let flags: BTreeSet<_> = entry.flag_names.iter().map(String::as_str).collect();
+            flags
+                .is_subset(&action_flags)
+                .then_some((flags.len(), entry))
         })
-        .or_else(|| same_command().find(|entry| entry.flag_names.is_empty()))
+        .collect();
+    let most_specific = matches.iter().map(|(count, _)| *count).max()?;
+    let mut candidates = matches
+        .into_iter()
+        .filter(|(count, _)| *count == most_specific)
+        .map(|(_, entry)| entry);
+    let selected = candidates.next()?;
+    if candidates.any(|candidate| candidate.kinds != selected.kinds) {
+        return None;
+    }
+    Some(selected)
 }
 
 fn all_intervention_kinds() -> BTreeSet<InterventionKind> {
@@ -778,7 +791,15 @@ pub fn mutation_audit_verdict(
 }
 
 /// r3（finding 2）：自動介入列的去重鍵（§4.13 第 4 節格式）；Consistent → None。
-pub fn detection_key_for(verdict: &WitnessVerdict, max_audit_id: Option<i64>) -> Option<String> {
+///
+/// `epoch`＝該表 witness 基線被重設的次數；`unpaired_audit_id`＝該列最後一筆未成對 observed 的 audit_id
+/// （皆由 store 推導）。新格式：`witness:{table}:e{epoch}:d{actual-expected}`、
+/// `rowid:{table}:e{epoch}:{gap}`、`mutation:{table}:{row_id}:{u}`。
+pub fn detection_key_for(
+    verdict: &WitnessVerdict,
+    epoch: i64,
+    unpaired_audit_id: Option<i64>,
+) -> Option<String> {
     match verdict {
         WitnessVerdict::Consistent => None,
         WitnessVerdict::Mismatch {
@@ -786,15 +807,18 @@ pub fn detection_key_for(verdict: &WitnessVerdict, max_audit_id: Option<i64>) ->
             kind: WitnessMismatchKind::RowidGapGrew,
             actual,
             ..
-        } => Some(format!("rowid:{table}:{actual}")),
+        } => Some(format!("rowid:{table}:e{epoch}:{actual}")),
         WitnessVerdict::Mismatch {
             table,
             expected,
             actual,
             ..
-        } => Some(format!("witness:{table}:{expected}:{actual}")),
+        } => Some(format!(
+            "witness:{table}:e{epoch}:d{}",
+            i128::from(*actual) - i128::from(*expected)
+        )),
         WitnessVerdict::UnattestedMutation { table, row_id, .. } => {
-            max_audit_id.map(|max| format!("mutation:{table}:{row_id}:{max}"))
+            unpaired_audit_id.map(|u| format!("mutation:{table}:{row_id}:{u}"))
         }
         WitnessVerdict::TriggerSetDrift {
             missing,
@@ -1273,7 +1297,7 @@ mod tests {
         // 主 agent 合寫一列，但第二次有 witness 自動列（偵測時刻不同）→ 2 個事件。
         let mut witness = break_glass("int-8", 1_000 + 7_200);
         witness.source = InterventionSourceKind::DetectedByWitness;
-        witness.detection_key = Some("witness:jobs:1:2".into());
+        witness.detection_key = Some("witness:jobs:e0:d1".into());
         let events = break_glass_events(
             &[break_glass("int-7", 1_000), witness.clone()],
             &none,
@@ -1317,6 +1341,7 @@ mod tests {
             mutating,
             claim: None,
             declared_purpose: None,
+            preflight_digest: None,
             prev_hash: prev.into(),
             hash: hash.into(),
         }
@@ -1426,6 +1451,73 @@ mod tests {
         assert_eq!(
             candidate_intervention_kinds(&op("9", "sync-creds", &[], true, "", "h"), &map),
             BTreeSet::from([InterventionKind::DataSupplement])
+        );
+    }
+
+    #[test]
+    fn command_class_uses_flag_subsets_and_prefers_the_most_specific_match() {
+        let map = vec![
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: Vec::new(),
+                kinds: BTreeSet::from([InterventionKind::DataSupplement]),
+            },
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: vec!["--finalize".into()],
+                kinds: BTreeSet::new(),
+            },
+        ];
+
+        let finalize_with_output = op("10", "exec report", &["--finalize", "--out"], true, "", "h");
+        assert_eq!(
+            command_class(&finalize_with_output, &map),
+            Some(&map[1]),
+            "{{--finalize, --out}} must match the --finalize mapping"
+        );
+        assert_eq!(
+            candidate_intervention_kinds(&finalize_with_output, &map),
+            BTreeSet::new()
+        );
+
+        let output_only = op("11", "exec report", &["--out"], true, "", "h");
+        assert_eq!(command_class(&output_only, &map), Some(&map[0]));
+        assert_eq!(
+            candidate_intervention_kinds(&output_only, &map),
+            BTreeSet::from([InterventionKind::DataSupplement])
+        );
+    }
+
+    #[test]
+    fn command_class_tied_specificity_with_different_candidates_is_ambiguous() {
+        let map = vec![
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: Vec::new(),
+                kinds: BTreeSet::from([InterventionKind::DataSupplement]),
+            },
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: vec!["--finalize".into()],
+                kinds: BTreeSet::new(),
+            },
+            CommandClassRecord {
+                command: "exec report".into(),
+                flag_names: vec!["--out".into()],
+                kinds: BTreeSet::from([InterventionKind::Submission]),
+            },
+        ];
+        let action = op("12", "exec report", &["--finalize", "--out"], true, "", "h");
+
+        assert_eq!(command_class(&action, &map), None);
+        assert_eq!(
+            classify_operator_action(&action, &map, None),
+            OperatorActionClassKind::Unclassified
+        );
+        assert_eq!(
+            candidate_intervention_kinds(&action, &map),
+            all_intervention_kinds(),
+            "ambiguous mappings must use the default include-all candidate set"
         );
     }
 
@@ -1598,7 +1690,10 @@ mod tests {
             job: crate::ids::JobId("job".into()),
             attempt: 2,
         };
-        assert_eq!(detection_key_for(&WitnessVerdict::Consistent, None), None);
+        assert_eq!(
+            detection_key_for(&WitnessVerdict::Consistent, 0, None),
+            None
+        );
         assert_eq!(
             detection_key_for(
                 &WitnessVerdict::Mismatch {
@@ -1607,9 +1702,10 @@ mod tests {
                     expected: 1,
                     actual: 2
                 },
+                0,
                 None
             ),
-            Some("witness:jobs:1:2".into())
+            Some("witness:jobs:e0:d1".into())
         );
         assert_eq!(
             detection_key_for(
@@ -1619,9 +1715,10 @@ mod tests {
                     expected: 0,
                     actual: 3
                 },
+                0,
                 None
             ),
-            Some("rowid:jobs:3".into())
+            Some("rowid:jobs:e0:3".into())
         );
         let mutation = WitnessVerdict::UnattestedMutation {
             table: "claims".into(),
@@ -1631,15 +1728,16 @@ mod tests {
             retracted: 0,
         };
         assert_eq!(
-            detection_key_for(&mutation, Some(9)),
+            detection_key_for(&mutation, 0, Some(9)),
             Some("mutation:claims:5:9".into())
         );
-        assert_eq!(detection_key_for(&mutation, None), None);
+        assert_eq!(detection_key_for(&mutation, 0, None), None);
         let drift = detection_key_for(
             &WitnessVerdict::TriggerSetDrift {
                 missing: vec!["t".into()],
                 unexpected: Vec::new(),
             },
+            0,
             None,
         )
         .unwrap();
@@ -1651,6 +1749,7 @@ mod tests {
                     from: JobCheckpointKind::AgentExited,
                     to: JobCheckpointKind::BeforeHarvest
                 },
+                0,
                 None
             ),
             Some("worktree:job:2".into())
@@ -1660,6 +1759,7 @@ mod tests {
                 &WitnessVerdict::OpsReceiptMismatch {
                     op_id: "op-1".into()
                 },
+                0,
                 None
             ),
             Some("ops:op-1".into())

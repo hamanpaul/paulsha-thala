@@ -95,24 +95,22 @@ pub struct ApiProfileRecord {
     pub provider_env: std::collections::BTreeMap<String, String>,
 }
 
-/// pi 的 --provider 值；None＝此端點 pi 不支援（設定載入拒絕）。
-/// GoogleVertex 的實際字串以 SP2 對 pi 1.3.0 離線套件的結論為準（不寫死）：SP2 定稿前回 None（fail-closed）。
+/// pi 的 `--provider` 值；None＝此端點 pi 不支援（設定載入拒絕）。
 pub fn pi_provider_flag(endpoint: ApiEndpointKind) -> Option<&'static str> {
     match endpoint {
         ApiEndpointKind::Anthropic => Some("anthropic"),
-        ApiEndpointKind::AzureOpenAi | ApiEndpointKind::LiteLlm | ApiEndpointKind::GoogleVertex => {
-            None
-        }
+        // SP2：已離線複核 image lock 的 pi-ai／pi-coding-agent 1.3.0（2026-10-26）。
+        // 原始套件快照、integrity 綁定與 F-VTX1／F-VTX5 見 daemon tests/fixtures/pi-1.3.0。
+        ApiEndpointKind::GoogleVertex => Some("google-vertex"),
+        ApiEndpointKind::AzureOpenAi | ApiEndpointKind::LiteLlm => None,
     }
 }
 
-/// provider_env 的鍵白名單；內容以 SP2 結論為準，定稿前一律為空（任何 provider_env 鍵皆拒絕）。
+/// `provider_env` 的非 secret 鍵白名單；Vertex key 由 key file 提供，project／location 由 owner 設定。
 pub fn provider_env_allowed(endpoint: ApiEndpointKind) -> &'static [&'static str] {
     match endpoint {
-        ApiEndpointKind::AzureOpenAi
-        | ApiEndpointKind::LiteLlm
-        | ApiEndpointKind::Anthropic
-        | ApiEndpointKind::GoogleVertex => &[],
+        ApiEndpointKind::AzureOpenAi | ApiEndpointKind::LiteLlm | ApiEndpointKind::Anthropic => &[],
+        ApiEndpointKind::GoogleVertex => &["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
     }
 }
 
@@ -126,6 +124,44 @@ pub fn api_profile_for_model<'a>(
         .filter(|profile| profile.models.iter().any(|candidate| candidate == model));
     let first = matching.next()?;
     matching.next().is_none().then_some(first)
+}
+
+/// 驗證 pi API profile 的名稱、provider 與非 secret 環境設定；錯誤不包含設定值。
+pub fn api_profiles_config_error(profiles: &[ApiProfileRecord]) -> Option<String> {
+    let mut profile_names = BTreeSet::new();
+
+    for profile in profiles {
+        if !profile_names.insert(profile.profile.as_str()) {
+            return Some("duplicate API profile name".into());
+        }
+        if pi_provider_flag(profile.endpoint).is_none() {
+            return Some("unsupported pi API profile provider".into());
+        }
+
+        let allowed_keys = provider_env_allowed(profile.endpoint);
+        for (key, value) in &profile.provider_env {
+            if !allowed_keys.contains(&key.as_str()) {
+                return Some("provider_env key is not allowed for this provider".into());
+            }
+            if value.is_empty()
+                || value
+                    .chars()
+                    .any(|character| matches!(character, '\n' | '\r' | '\0'))
+            {
+                return Some("provider_env value is empty or contains a control character".into());
+            }
+        }
+
+        if profile
+            .models
+            .iter()
+            .any(|model| api_profile_for_model(profiles, model).is_none())
+        {
+            return Some("API model is assigned to multiple profiles".into());
+        }
+    }
+
+    None
 }
 
 /// pi 的登入狀態純判定；不讀 key 內容、不連網。
@@ -761,6 +797,24 @@ pub fn harvest_acceptance(job: &Job, result: &JobResult) -> crate::job::ResultAc
     }
 }
 
+/// 最新 AgentCapability snapshot 中該 harness 的 discovery 為 `owner_disabled` 時回 true。
+/// 停用是一等狀態（§9.5 第 4 點）：next_step 選模與 launch recheck 共用此判定，
+/// 該 harness 的所有 model 一律不可用，且不算失敗、不進 fallback 的 skipped。
+pub fn harness_owner_disabled(facts: &ClaimFacts, harness: &str) -> bool {
+    facts
+        .snapshots
+        .get(&crate::snapshot::SnapshotKind::AgentCapability)
+        .is_some_and(|snapshot| match &snapshot.body {
+            crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => {
+                discovered.iter().any(|record| {
+                    record.harness.as_str() == harness
+                        && record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled)
+                })
+            }
+            _ => false,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn launch_recheck_for(
     job: &Job,
@@ -862,7 +916,10 @@ pub fn launch_recheck_for(
     let eligible = if gate {
         true
     } else {
-        dispatch_enabled && skill_eligible && quota_eligible
+        dispatch_enabled
+            && skill_eligible
+            && quota_eligible
+            && !harness_owner_disabled(facts, &job.agent_model.harness)
     };
     LaunchRecheck {
         job_current,
@@ -1018,7 +1075,7 @@ mod m5_agent_tests {
     }
 
     #[test]
-    fn m5_pi_provider_flag_and_env_allowlist_fail_closed_until_sp2() {
+    fn m5_pi_provider_flag_and_env_allowlist_follow_sp2() {
         assert_eq!(
             pi_provider_flag(ApiEndpointKind::Anthropic),
             Some("anthropic")
@@ -1027,17 +1084,93 @@ mod m5_agent_tests {
         assert_eq!(pi_provider_flag(ApiEndpointKind::LiteLlm), None);
         assert_eq!(
             pi_provider_flag(ApiEndpointKind::GoogleVertex),
-            None,
-            "SP2 定稿前不寫死"
+            Some("google-vertex")
         );
         for endpoint in [
             ApiEndpointKind::AzureOpenAi,
             ApiEndpointKind::LiteLlm,
             ApiEndpointKind::Anthropic,
-            ApiEndpointKind::GoogleVertex,
         ] {
             assert!(provider_env_allowed(endpoint).is_empty());
         }
+        assert_eq!(
+            provider_env_allowed(ApiEndpointKind::GoogleVertex),
+            ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"]
+        );
+    }
+
+    #[test]
+    fn m5_api_profiles_config_error_rejects_duplicate_models() {
+        let profiles = vec![
+            profile("vertex", ApiEndpointKind::GoogleVertex, &["shared-model"]),
+            profile("anthropic", ApiEndpointKind::Anthropic, &["shared-model"]),
+        ];
+
+        assert!(api_profiles_config_error(&profiles).is_some());
+    }
+
+    #[test]
+    fn m5_api_profiles_config_error_rejects_unsupported_pi_provider() {
+        let profiles = vec![profile("local", ApiEndpointKind::LiteLlm, &["model"])];
+
+        assert!(api_profiles_config_error(&profiles).is_some());
+    }
+
+    #[test]
+    fn m5_api_profiles_config_error_rejects_provider_env_key_outside_allowlist() {
+        let mut vertex = profile("vertex", ApiEndpointKind::GoogleVertex, &["gemini-4-argon"]);
+        vertex
+            .provider_env
+            .insert("FOO".into(), "private-value".into());
+
+        let error = api_profiles_config_error(&[vertex]).expect("拒絕不在白名單的鍵");
+        assert!(!error.contains("private-value"));
+    }
+
+    #[test]
+    fn m5_api_profiles_config_error_rejects_empty_newline_and_nul_values() {
+        for value in ["", "line1\nline2", "line1\rline2", "nul\0value"] {
+            let mut vertex = profile("vertex", ApiEndpointKind::GoogleVertex, &["gemini-4-argon"]);
+            vertex
+                .provider_env
+                .insert("GOOGLE_CLOUD_PROJECT".into(), value.into());
+
+            let error = api_profiles_config_error(&[vertex]).expect("拒絕空值或控制字元");
+            if !value.is_empty() {
+                assert!(!error.contains(value));
+            }
+        }
+    }
+
+    #[test]
+    fn m5_api_profiles_config_error_rejects_duplicate_profile_names() {
+        let profiles = vec![
+            profile("shared", ApiEndpointKind::GoogleVertex, &["gemini-4-argon"]),
+            profile("shared", ApiEndpointKind::Anthropic, &["claude-haiku-5-5"]),
+        ];
+
+        assert!(api_profiles_config_error(&profiles).is_some());
+    }
+
+    #[test]
+    fn m5_api_profiles_config_error_accepts_distinct_anthropic_and_vertex_profiles() {
+        let mut vertex = profile("vertex", ApiEndpointKind::GoogleVertex, &["gemini-4-argon"]);
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_PROJECT".into(), "trial-project".into());
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
+        let profiles = vec![
+            profile(
+                "anthropic",
+                ApiEndpointKind::Anthropic,
+                &["claude-haiku-5-5"],
+            ),
+            vertex,
+        ];
+
+        assert_eq!(api_profiles_config_error(&profiles), None);
     }
 
     #[test]

@@ -1069,7 +1069,7 @@ impl TestRuntime {
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
-        for harness in ["codex", "claude", "agy", "pi"] {
+        for harness in ["codex", "claude", "agy", "pi", "copilot"] {
             let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
             fs::copy(&fake_harness_binary, &destination).map_err(|error| {
                 Self::test_runtime_io_error(
@@ -1453,8 +1453,13 @@ pub(super) fn daemon_config(
         object_import_timeout_secs: 120,
         uid_pools: BTreeMap::new(),
         api_profiles: Vec::new(),
+        egress_allowlist: BTreeMap::new(),
+        egress_sampling: false,
         concurrency_limits: None,
         quality_prompt_revision: "test".to_owned(),
+        capability_tiers: None,
+        reviewer_tier_rule: Default::default(),
+        owner_git_identities: Vec::new(),
     })
 }
 

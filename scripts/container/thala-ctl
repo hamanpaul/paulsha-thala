@@ -59,6 +59,21 @@ main() {
     disk-guard) thala_ctl_disk_guard "$@" ;;
     doctor) thala_ctl_doctor "$@" ;;
     replace) thala_ctl_replace "$@" ;;
+    m5)
+      case "${1:-}" in
+        egress-verdict)
+          shift || true
+          thala_ctl_egress_verdict "$@"
+          ;;
+        egress-capture)
+          shift || true
+          thala_ctl_egress_capture "$@"
+          ;;
+        *)
+          thala_ctl_m5 "$@"
+          ;;
+      esac
+      ;;
     restore-backup|upgrade-image|rollback-image)
       if declare -F "thala_ctl_${cmd//-/_}" >/dev/null 2>&1; then
         "thala_ctl_${cmd//-/_}" "$@"

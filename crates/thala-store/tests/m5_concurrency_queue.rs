@@ -1343,6 +1343,7 @@ fn freeze() -> MeasurementFreezeRecord {
             max_consecutive_429: 6,
             cooldown_secs: 300,
             throttle_suspend_secs: 7_200,
+            claude_kilo_tokens_per_basis_point: Default::default(),
         },
         lane_caps: BTreeMap::from([(LaneKind::Coverage, 6), (LaneKind::FaultInjection, 14)]),
         skip_cap: 1,
@@ -1468,4 +1469,189 @@ fn m5_par6_window_invalidated_by_isolation_violation() {
             "{violation} 的時段不得 certified：{window:?}"
         );
     }
+}
+
+// ---- ISO-5：並行視窗失效改用隔離事故來源 ----
+
+/// 開窗 job 的乾淨取證：兩個 checkpoint 的探針與 worktree 摘要齊全且一致。
+fn record_clean_isolation_evidence(conn: &Connection, job: &JobRef, uid: u32) {
+    for checkpoint in [
+        JobCheckpointKind::BeforeAgent,
+        JobCheckpointKind::AgentExited,
+    ] {
+        write::record_isolation_probe(
+            conn,
+            &IsolationProbeRecord {
+                job: job.clone(),
+                checkpoint,
+                uid,
+                attempts: 4,
+                denied: 4,
+                leaked: Vec::new(),
+                residue_found: 0,
+            },
+        )
+        .unwrap();
+    }
+    for checkpoint in [
+        JobCheckpointKind::AgentExited,
+        JobCheckpointKind::BeforeHarvest,
+    ] {
+        write::record_worktree_digest(
+            conn,
+            &WorktreeDigestRecord {
+                job: job.clone(),
+                checkpoint,
+                head_commit: "c".repeat(40),
+                tree_digest: "a".repeat(64),
+                recorded_unix: 12,
+                recorded_seq: Seq(0),
+            },
+        )
+        .unwrap();
+    }
+}
+
+fn record_incident(conn: &Connection, record: &DispatchRecord, phase: &str, unix: u64) -> String {
+    write::record_isolation_incident(
+        conn,
+        &record.job.r#ref,
+        &record.job.claim,
+        phase,
+        "lease_unsafe",
+        "UID 租約狀態不安全",
+        unix,
+    )
+    .unwrap()
+}
+
+fn dispatched(conn: &Connection, name: &str, repo: Option<&str>) -> (DispatchRecord, Budget) {
+    let (facts, budget) = install_scoped(conn, name, repo, 8, 8, None);
+    let record = record(&facts, &budget, "1");
+    assert_eq!(dispatch(conn, &record), DispatchOutcome::Dispatched);
+    (record, budget)
+}
+
+/// 三張同 repo claim 的開窗 job 以 store API launch（launched_unix=12）並寫入乾淨取證；回傳 harvest 紀錄。
+fn open_three_claim_window(
+    conn: &Connection,
+    window: &[(DispatchRecord, Budget)],
+) -> Vec<HarvestRecord> {
+    window
+        .iter()
+        .enumerate()
+        .map(|(index, (record, budget))| {
+            let harvest = launched_harvest(conn, record, budget);
+            record_clean_isolation_evidence(conn, &record.job.r#ref, 23_001 + index as u32);
+            harvest
+        })
+        .collect()
+}
+
+fn only_window(conn: &Connection, now_unix: u64) -> thala_domain::measurement::ParallelWindowView {
+    let windows = facts::load_parallel_windows(conn, &freeze(), now_unix).unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    windows.into_iter().next().unwrap()
+}
+
+fn claim_set(names: &[&str]) -> BTreeSet<thala_domain::ids::ClaimId> {
+    names
+        .iter()
+        .map(|name| thala_domain::ids::ClaimId::from(*name))
+        .collect()
+}
+
+/// ISO-5：第四張同 repo、從未 launch 的 claim 在視窗期間發生事故 → 既有三 claim 視窗失效（事故 claim 不必在
+/// 視窗 claims 內、事故 job 不必 launch、同一事故只計一次）；owner 裁決後該視窗仍失效。
+/// 反例：開窗前（同秒但 seq 較早）偵測的同 repo 事故、他 repo 的事故都不計入。
+#[test]
+fn m5_iso5_unlaunched_fourth_claim_incident_invalidates_window() {
+    let conn = open_in_memory().unwrap();
+    let window: Vec<_> = ["iso5-a", "iso5-b", "iso5-c"]
+        .into_iter()
+        .map(|name| dispatched(&conn, name, None))
+        .collect();
+    let (fourth, _) = dispatched(&conn, "iso5-d", None);
+    let (early, _) = dispatched(&conn, "iso5-early", None);
+    let (other, _) = dispatched(&conn, "iso5-other", Some("other/repo"));
+    // 與視窗起點同一秒，但 seq 早於所有開窗 job 的 launch。
+    record_incident(&conn, &early, "launch_prepare", 12);
+    open_three_claim_window(&conn, &window);
+    record_incident(&conn, &other, "launch_prepare", 20);
+
+    let now = 12 + 31 * 60;
+    let clean = only_window(&conn, now);
+    assert_eq!(clean.claims, claim_set(&["iso5-a", "iso5-b", "iso5-c"]));
+    assert_eq!(
+        clean.isolation_violations, 0,
+        "開窗前與他 repo 的事故不屬於該視窗：{clean:?}"
+    );
+    assert!(clean.certified, "{clean:?}");
+
+    let incident = record_incident(&conn, &fourth, "launch_prepare", 20);
+    let tainted = only_window(&conn, now);
+    assert_eq!(
+        tainted.claims, clean.claims,
+        "未 launch 的事故 claim 不進入視窗 claims"
+    );
+    assert_eq!(
+        tainted.isolation_violations, 1,
+        "同 repo、落在視窗 seq 範圍內的事故恰計一次：{tainted:?}"
+    );
+    assert!(!tainted.certified, "{tainted:?}");
+    assert_eq!(only_window(&conn, now), tainted, "重算結果相同");
+
+    write::resolve_isolation_incident(&conn, &incident, "retry", "owner 確認後重試", 30, 0)
+        .unwrap();
+    let resolved = only_window(&conn, now);
+    assert_eq!(resolved.isolation_violations, 1, "{resolved:?}");
+    assert!(
+        !resolved.certified,
+        "owner 裁決不讓舊視窗恢復有效：{resolved:?}"
+    );
+}
+
+/// ISO-5：視窗終點以 seq 定義——三個開窗 job 都 terminal 後才偵測的他 claim 事故（detected_unix 與終點同秒）不計入；
+/// 開窗 job 本身的事故不論偵測先後都計入。
+#[test]
+fn m5_iso5_window_incident_endpoints_are_seq_ordered() {
+    let conn = open_in_memory().unwrap();
+    let window: Vec<_> = ["iso5-e", "iso5-f", "iso5-g"]
+        .into_iter()
+        .map(|name| dispatched(&conn, name, None))
+        .collect();
+    let (late, _) = dispatched(&conn, "iso5-late", None);
+    for harvest in open_three_claim_window(&conn, &window) {
+        let outcome = harvest_job_result_with_usage(&conn, &harvest, None, 20).unwrap();
+        assert!(
+            matches!(outcome, HarvestOutcome::Collected(_)),
+            "{outcome:?}"
+        );
+    }
+    let last_terminal: i64 = conn
+        .query_row(
+            "SELECT max(terminal_unix) FROM job_result_clock",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let now = u64::try_from(last_terminal).unwrap() + 60;
+    let closed = only_window(&conn, now);
+    assert!(closed.certified, "{closed:?}");
+
+    record_incident(&conn, &late, "launch_prepare", closed.end_unix);
+    let after = only_window(&conn, now);
+    assert_eq!(
+        after.isolation_violations, 0,
+        "關窗後（同秒、seq 較晚）偵測的他 claim 事故不屬於該視窗：{after:?}"
+    );
+    assert!(after.certified, "{after:?}");
+
+    record_incident(&conn, &window[0].0, "before_harvest", closed.end_unix);
+    let own = only_window(&conn, now);
+    assert_eq!(
+        own.isolation_violations, 1,
+        "開窗 job 自身的事故計入：{own:?}"
+    );
+    assert!(!own.certified, "{own:?}");
 }

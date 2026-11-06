@@ -1,15 +1,15 @@
-<!-- managed-by: hamanpaul/paulsha-conventions@v1.0.17 -->
+<!-- managed-by: hamanpaul/paulsha-conventions@v1.0.19 -->
 <!-- 此為 canonical 真檔；AGENTS.md / GEMINI.md / .github/copilot-instructions.md 為指向本檔的 symlink，只維護本檔 -->
-policy_version: 1.0.17
+policy_version: 1.0.19
 
 # Agent Policy Checklist
 
-本 repo 受 hamanpaul project policy v1.0.17 管轄。
+本 repo 受 hamanpaul project policy v1.0.19 管轄。
 所有 agent 進入 session 時，必須依下列 checklist 行動。
 
 ## 本 repo 的 profile
 - policy_profile: `flat` （見 `.project-policy.yml`）
-- policy_version: `1.0.17`
+- policy_version: `1.0.19`
 
 ## 本 repo 定位
 - `paulsha-thala` 是取代 `paulsha-cortex` 的全新 AI agent 工作編排核心：Rust＋SQLite、單一狀態權威、Linux 與 Windows 並行、以單一 Docker 容器部署並在容器內自我開發。
@@ -24,6 +24,7 @@ policy_version: 1.0.17
 - [ ] 確認當前分支不是 `main`
   - 若在 `main`，先開 `feature/<slug>` 分支
   - 若在 `feature/*`，可直接工作，或再開 `wt/<feature>/<subtask>`
+  - 本 repo 未宣告 `branch_source`，所以仍為 feature-only。下游在支援此契約的正式引擎版本可用 `branch_source.allowed_prefixes: [feature, fix]` opt-in；`fix/<slug>` 作 base 時也只能收 `wt/<相同 slug>/<subtask>`，詳見 `docs/branch-source-contract.md`
 - [ ] 若本任務跨多個子項，先建議用 `git worktree` 拆開
 
 ## 改 code 時

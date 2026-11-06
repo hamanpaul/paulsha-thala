@@ -154,13 +154,16 @@ struct TickContext<'a> {
 
 /// Keep the other work packages' runtime hooks on the daemon loop, including the forge drain
 /// before release request processing. WP5's I/O runs separately in its periodic worker.
-pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
+pub fn tick_runtime(
+    connection: &Connection,
+    config: &DaemonConfig,
+) -> Vec<thala_domain::projection::DoctorEntry> {
     if let Err(error) = crate::storage_fault::probe_tick(connection, config) {
         eprintln!("periodic storage probe failed: {error}");
         let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
     if !crate::storage_fault::writes_allowed(config) {
-        return;
+        return Vec::new();
     }
     if let Err(error) = crate::github::tick_background(config) {
         eprintln!("periodic GitHub refresh failed: {error}");
@@ -178,9 +181,13 @@ pub fn tick_runtime(connection: &Connection, config: &DaemonConfig) {
         eprintln!("periodic container probe failed: {error}");
         let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
     }
-    if let Err(error) = crate::uid_lease::tick(connection, config) {
-        eprintln!("periodic UID lease reconciliation failed: {error}");
-        let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
+    match crate::uid_lease::tick(connection, config) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("periodic UID lease reconciliation failed: {error}");
+            let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
+            Vec::new()
+        }
     }
 }
 
@@ -778,9 +785,11 @@ mod tests {
         fs::create_dir_all(source.join("codex")).unwrap();
         fs::create_dir_all(source.join("claude")).unwrap();
         fs::create_dir_all(source.join("pi")).unwrap();
+        fs::create_dir_all(source.join("copilot")).unwrap();
         fs::write(source.join("codex/auth.json"), b"codex-secret").unwrap();
         fs::write(source.join("claude/.credentials.json"), b"claude-secret").unwrap();
         fs::write(source.join("pi/key"), b"pi-secret").unwrap();
+        fs::write(source.join("copilot/token"), b"copilot-secret").unwrap();
         crate::cred::sync_config(&config).unwrap();
         let cache = Path::new(&config.paths.credential_cache_dir);
         assert_eq!(

@@ -16,6 +16,7 @@ use thala_domain::claim::Claim;
 use thala_domain::closure::Closure;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{ModelEvidenceView, QualityCaptureKind, ReviewQualityRecord};
+use thala_domain::facts::IsolationIncidentRecord;
 use thala_domain::ids::{
     BudgetId, ChildName, ClaimId, DecisionId, EvidenceId, JobId, LedgerEntryId, NonEmptyString,
     ReservationId, Seq, ShipCandidateId, StageId,
@@ -34,8 +35,8 @@ use thala_domain::measurement::{
     QueueTelemetryView, ReservationAuditView,
 };
 use thala_domain::trial::{
-    EgressSampleRecord, EnvelopeUsageView, IsolationProbeRecord, IsolationVerdict,
-    ProviderThrottleRecord, SuspensionCauseKind,
+    EgressResolutionRecord, EgressSampleRecord, EgressVerdictRecord, EnvelopeUsageView,
+    IsolationProbeRecord, IsolationVerdict, ProviderThrottleRecord, SuspensionCauseKind,
 };
 
 use crate::connection::StoreError;
@@ -151,6 +152,45 @@ pub fn load_measurement_freezes(
             seq_of(installed_seq)?,
             reason,
         ))
+    })
+    .collect()
+}
+
+/// 作廢凍結的 digest、作廢序號與原因；保留實際作廢順序，不以 unix 時刻推估。
+pub fn load_measurement_freeze_supersessions(
+    connection: &Connection,
+) -> Result<Vec<(Digest, Seq, String)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT freeze_digest, superseded_seq, superseded_reason
+         FROM measurement_freezes WHERE active = 0 ORDER BY superseded_seq, freeze_digest",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (digest, seq, reason) = row?;
+        Ok((untag!(&digest)?, seq_of(seq)?, reason))
+    })
+    .collect()
+}
+
+/// 根 claim 的提交序號；build 區間以 claims.created_seq 分組，子 claim 不另算 item。
+pub fn load_root_claim_submission_seqs(
+    connection: &Connection,
+) -> Result<BTreeMap<ClaimId, Seq>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id, created_seq FROM claims WHERE parent_claim_id IS NULL ORDER BY claim_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    rows.map(|row| {
+        let (claim, seq) = row?;
+        Ok((ClaimId::from(claim), seq_of(seq)?))
     })
     .collect()
 }
@@ -950,6 +990,96 @@ pub fn load_worktree_digests(
     .collect()
 }
 
+/// rv5 #2：該 job 最新的 harvest 前摘要請求序號。
+pub fn latest_harvest_digest_request(
+    connection: &Connection,
+    job: &JobRef,
+) -> Result<Option<u32>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT MAX(request_seq) FROM harvest_digest_events
+         WHERE job_id = ?1 AND attempt = ?2 AND event = 'requested'",
+        params![job.job.as_ref(), job.attempt],
+        |row| row.get::<_, Option<u32>>(0),
+    )?)
+}
+
+/// rv5 #2：某請求序號的答覆。`Ok((head, tree))`＝完成；`Err(detail)`＝持久化的計算失敗；`None`＝尚待計算。
+#[allow(clippy::type_complexity)]
+pub fn harvest_digest_answer(
+    connection: &Connection,
+    job: &JobRef,
+    request_seq: u32,
+) -> Result<Option<Result<(String, String), String>>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT event, head_commit, tree_digest, detail FROM harvest_digest_events
+             WHERE job_id = ?1 AND attempt = ?2 AND request_seq = ?3 AND event IN ('done','failed')",
+            params![job.job.as_ref(), job.attempt, request_seq],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(row.map(|(event, head, tree, detail)| {
+        if event == "done" {
+            Ok((head.unwrap_or_default(), tree.unwrap_or_default()))
+        } else {
+            Err(detail.unwrap_or_default())
+        }
+    }))
+}
+
+/// rv5 #2：某請求序號的答覆是否已被 Core 採用。
+pub fn harvest_digest_consumed(
+    connection: &Connection,
+    job: &JobRef,
+    request_seq: u32,
+) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harvest_digest_events
+         WHERE job_id = ?1 AND attempt = ?2 AND request_seq = ?3 AND event = 'consumed')",
+        params![job.job.as_ref(), job.attempt, request_seq],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+/// rv5 #2：尚未答覆的 harvest 前摘要請求（供 root daemon 逐筆重算）。
+pub fn pending_harvest_digest_requests(
+    connection: &Connection,
+) -> Result<Vec<(JobRef, u32)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.request_seq FROM harvest_digest_events r
+         WHERE r.event = 'requested' AND NOT EXISTS (
+           SELECT 1 FROM harvest_digest_events a
+           WHERE a.job_id = r.job_id AND a.attempt = r.attempt AND a.request_seq = r.request_seq
+             AND a.event IN ('done','failed'))
+         ORDER BY r.recorded_seq",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, u32>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, seq) = row?;
+        Ok((
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            seq,
+        ))
+    })
+    .collect()
+}
+
 /// 全部 ops 簽收。
 pub fn load_ops_chain_receipts(
     connection: &Connection,
@@ -974,6 +1104,125 @@ pub fn load_ops_chain_receipts(
             received_unix: unsigned(unix, "received_unix")?,
             received_seq: seq_of(seq)?,
         })
+    })
+    .collect()
+}
+
+// ISO-1 尚未授權新的公開 record 型別；以既有型別組成列，欄序見公開 API 說明。
+type IsolationIncidentRow = (String, JobRef, ClaimId, String, String, String, u64, Seq);
+
+/// ISO-1 全部事故歷史，依 detected_seq、incident_id 排序，不因裁決或清理而隱藏。
+/// 列為 (incident_id, job, claim, phase, kind, reason, detected_unix, detected_seq)。
+pub fn load_isolation_incidents(
+    connection: &Connection,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    load_isolation_incidents_by_status(connection, false, false, None)
+}
+
+/// ISO-1 尚無 resolution 的事故；列形狀與 [`load_isolation_incidents`] 相同。
+pub fn load_unresolved_isolation_incidents(
+    connection: &Connection,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    load_isolation_incidents_by_status(connection, true, false, None)
+}
+
+/// ISO-1 尚無 cleanup 的事故；無論是否已裁決。列形狀與 [`load_isolation_incidents`] 相同。
+pub fn load_isolation_incidents_pending_cleanup(
+    connection: &Connection,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    load_isolation_incidents_by_status(connection, false, true, None)
+}
+
+/// ISO-3：`ClaimFacts.unresolved_isolation_incidents`——本 claim 尚無 resolution 的事故（清理與否不論），
+/// 依 detected_seq、incident_id 排序。
+pub(crate) fn load_claim_unresolved_isolation_incidents(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<IsolationIncidentRecord>, StoreError> {
+    Ok(
+        load_isolation_incidents_by_status(connection, true, false, Some(claim))?
+            .into_iter()
+            .map(
+                |(incident_id, job, _, _, kind, ..)| IsolationIncidentRecord {
+                    incident_id,
+                    job: job.job,
+                    attempt: job.attempt,
+                    kind,
+                },
+            )
+            .collect(),
+    )
+}
+
+/// M5 實作期修訂（WP8 review6 #4）：載入本 claim 經 owner 判定 retry 的事故 attempt。
+/// 同一 attempt 若有多個事故只保留一個 JobRef；withdraw 與未裁決事故不列入。
+pub(crate) fn load_claim_isolation_retried_attempts(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<BTreeSet<JobRef>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT i.job_id, i.attempt FROM isolation_incidents i
+         JOIN isolation_incident_resolutions r ON r.incident_id = i.incident_id
+         WHERE i.claim_id = ?1 AND r.resolution = 'retry'
+         ORDER BY i.job_id, i.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok(JobRef {
+            job: JobId::from(row.get::<_, String>(0)?),
+            attempt: row.get(1)?,
+        })
+    })?;
+    rows.collect::<Result<BTreeSet<_>, _>>()
+        .map_err(StoreError::from)
+}
+
+fn load_isolation_incidents_by_status(
+    connection: &Connection,
+    unresolved_only: bool,
+    pending_cleanup_only: bool,
+    claim: Option<&ClaimId>,
+) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT i.incident_id, i.job_id, i.attempt, i.claim_id, i.phase, i.kind, i.reason,
+                i.detected_unix, i.detected_seq FROM isolation_incidents i
+         WHERE (?1 = 0 OR NOT EXISTS (SELECT 1 FROM isolation_incident_resolutions r
+                                     WHERE r.incident_id = i.incident_id))
+           AND (?2 = 0 OR NOT EXISTS (SELECT 1 FROM isolation_incident_cleanups c
+                                     WHERE c.incident_id = i.incident_id))
+           AND (?3 IS NULL OR i.claim_id = ?3)
+         ORDER BY i.detected_seq, i.incident_id",
+    )?;
+    let claim = claim.map(|claim| claim.as_ref());
+    let rows = statement.query_map(
+        params![unresolved_only, pending_cleanup_only, claim],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                JobRef {
+                    job: JobId::from(row.get::<_, String>(1)?),
+                    attempt: row.get(2)?,
+                },
+                ClaimId::from(row.get::<_, String>(3)?),
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let (id, job, claim, phase, kind, reason, unix, seq) = row?;
+        Ok((
+            id,
+            job,
+            claim,
+            phase,
+            kind,
+            reason,
+            unsigned(unix, "detected_unix")?,
+            seq_of(seq)?,
+        ))
     })
     .collect()
 }
@@ -1022,7 +1271,7 @@ pub fn load_isolation_probes(
 /// 全部外連樣本（依 sample_id）。
 pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid
+        "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr
          FROM egress_samples ORDER BY sample_id",
     )?;
     let rows = statement.query_map([], |row| {
@@ -1034,10 +1283,11 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             row.get::<_, i64>(4)?,
             row.get::<_, String>(5)?,
             row.get::<_, Option<u32>>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
     rows.map(|row| {
-        let (job, attempt, proto, state, observed, remote, uid) = row?;
+        let (job, attempt, proto, state, observed, remote, uid, local_addr) = row?;
         Ok(EgressSampleRecord {
             job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
@@ -1051,6 +1301,85 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             observed_unix_ms: unsigned(observed, "observed_unix_ms")?,
             remote_addr: remote,
             uid,
+            local_addr,
+        })
+    })
+    .collect()
+}
+
+/// WP8 第四次審查裁決：launch 白名單解析（job 為 None → 全部）。
+pub fn load_egress_resolutions(
+    connection: &Connection,
+    job: Option<&JobRef>,
+) -> Result<Vec<EgressResolutionRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, harness, hosts_json, ips_json, unresolved_json, recorded_unix, recorded_seq
+         FROM egress_resolutions WHERE (?1 IS NULL OR (job_id = ?1 AND attempt = ?2))
+         ORDER BY recorded_seq, job_id, attempt",
+    )?;
+    let rows = statement.query_map(
+        params![job.map(|job| job.job.as_ref()), job.map(|job| job.attempt)],
+        |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, u32>(1)?),
+                (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
+                (row.get::<_, String>(4)?, row.get::<_, String>(5)?),
+                (row.get::<_, i64>(6)?, row.get::<_, i64>(7)?),
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let ((job, attempt), (harness, hosts), (ips, unresolved), (unix, seq)) = row?;
+        Ok(EgressResolutionRecord {
+            job: JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            harness: untag!(&harness)?,
+            hosts: serde_json::from_str(&hosts)?,
+            ips: serde_json::from_str(&ips)?,
+            unresolved: serde_json::from_str(&unresolved)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
+        })
+    })
+    .collect()
+}
+
+/// WP8 第四次審查裁決：外連判定（session 為 None → 全部），依寫入順序。
+pub fn load_egress_verdicts(
+    connection: &Connection,
+    session: Option<&str>,
+) -> Result<Vec<EgressVerdictRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT session, job_id, attempt, egress_suspect, verdict_json, recorded_unix, recorded_seq
+         FROM egress_verdicts WHERE (?1 IS NULL OR session = ?1) ORDER BY verdict_id",
+    )?;
+    let rows = statement.query_map(params![session], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<u32>>(2)?,
+            row.get::<_, bool>(3)?,
+            row.get::<_, String>(4)?,
+            (row.get::<_, i64>(5)?, row.get::<_, i64>(6)?),
+        ))
+    })?;
+    rows.map(|row| {
+        let (session, job, attempt, suspect, verdict, (unix, seq)) = row?;
+        Ok(EgressVerdictRecord {
+            session,
+            job: match (job, attempt) {
+                (Some(job), Some(attempt)) => Some(JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                }),
+                _ => None,
+            },
+            egress_suspect: suspect,
+            verdict: serde_json::from_str(&verdict)?,
+            recorded_unix: unsigned(unix, "recorded_unix")?,
+            recorded_seq: seq_of(seq)?,
         })
     })
     .collect()
@@ -1165,29 +1494,43 @@ pub fn load_provider_throttle_events(
     .collect()
 }
 
+/// 本次 active 凍結之後最近成功的對照組回報；daemon 觀測不刷新此時刻。
+pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Result<Option<u64>> {
+    connection.query_row(
+        "SELECT MAX(o.observed_unix) FROM envelope_observations o
+         JOIN measurement_freezes f ON f.active = 1
+         WHERE o.harness = 'control_group'
+           AND CAST(substr(o.observation_id, 5) AS INTEGER) > f.installed_seq",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// 全部包絡觀測（依 observed_unix）。
 pub fn load_envelope_observations(
     connection: &Connection,
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT harness, profile, trial_used_basis_points, account_exhausted, condition, observed_unix
+        "SELECT harness, profile, model, trial_used_basis_points, account_exhausted, condition, observed_unix
          FROM envelope_observations ORDER BY observed_unix, observation_id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
-            row.get::<_, u32>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, u32>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
         ))
     })?;
     rows.map(|row| {
-        let (harness, profile, used, exhausted, condition, observed) = row?;
+        let (harness, profile, model, used, exhausted, condition, observed) = row?;
         Ok(EnvelopeUsageView {
             harness: untag!(&harness)?,
             profile,
+            model,
             trial_used_basis_points: used,
             account_exhausted: exhausted == 1,
             condition: untag!(&condition)?,
@@ -1969,7 +2312,8 @@ fn job_intervals(
 
 /// §8.4：同 repo ≥ `parallel_min_active_claims` 張根 claim 同時有 active job、持續 ≥ `parallel_window_secs`；
 /// 同 claim 相鄰 job 間 ≤ `parallel_gap_tolerance_secs` 且期間未進 awaiting（approval_waits 開啟）的空檔視為 active。
-/// 認證另讀時段內 job 的兩個 checkpoint 探針與 worktree 摘要（§8.4 第 2 點）。
+/// 認證另讀時段內 job 的兩個 checkpoint 探針與 worktree 摘要（§8.4 第 2 點）；ISO-5 另讀全部歷史隔離事故，
+/// 同 repo、落在視窗 seq 範圍內者（不論事故 job 是否 launch、claim 是否在視窗內、owner 是否已裁決）計入違規。
 pub fn load_parallel_windows(
     connection: &Connection,
     freeze: &MeasurementFreezeRecord,
@@ -1992,6 +2336,7 @@ pub fn load_parallel_windows(
     }
     let probes = load_isolation_probes(connection)?;
     let digests = load_worktree_digests(connection, None)?;
+    let incidents = WindowIncidents::load(connection)?;
     let tolerance = freeze.parallel_gap_tolerance_secs;
     let mut windows = Vec::new();
     for (repo, claims) in by_repo {
@@ -2064,6 +2409,7 @@ pub fn load_parallel_windows(
                         &claims,
                         &probes,
                         &digests,
+                        &incidents,
                     ));
                 }
             }
@@ -2079,6 +2425,7 @@ pub fn load_parallel_windows(
                     &claims,
                     &probes,
                     &digests,
+                    &incidents,
                 ));
             }
         }
@@ -2104,6 +2451,89 @@ fn awaiting_between(
     )?)
 }
 
+/// ISO-5：視窗判定用的隔離事故來源。
+struct WindowIncidents {
+    /// 全部歷史事故（owner 裁決與清理都不隱藏）：(repo, 事故 job, detected_seq)，依 detected_seq、incident_id 排序。
+    /// repo 經 job→claim→根 claim 取得，與視窗以根 claim 分組一致。
+    incidents: Vec<(String, JobRef, u64)>,
+    /// launched job → (launch 前 seq 錨點, terminal seq)。錨點取 `launch_pending_seq`（未經 launch 中登記則
+    /// `created_seq`），一定不晚於實際 launch；terminal seq 取最早的 `job_results.result_seq`，
+    /// 沒有終態時鐘（區段算到 now）時為 None。
+    job_seqs: BTreeMap<JobRef, (u64, Option<u64>)>,
+}
+
+impl WindowIncidents {
+    fn load(connection: &Connection) -> Result<Self, StoreError> {
+        let mut statement = connection.prepare(
+            "SELECT r.repo, i.job_id, i.attempt, i.detected_seq FROM isolation_incidents i
+             JOIN jobs j ON j.job_id = i.job_id AND j.attempt = i.attempt
+             JOIN claims c ON c.claim_id = j.claim_id
+             JOIN claims r ON r.claim_id = c.root_claim_id
+             ORDER BY i.detected_seq, i.incident_id",
+        )?;
+        let incidents = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (repo, job, attempt, seq) = row?;
+                Ok((
+                    repo,
+                    JobRef {
+                        job: JobId::from(job),
+                        attempt,
+                    },
+                    unsigned(seq, "detected_seq")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        drop(statement);
+        let mut statement = connection.prepare(
+            "SELECT j.job_id, j.attempt, coalesce(j.launch_pending_seq, j.created_seq),
+                    CASE WHEN k.terminal_unix IS NULL THEN NULL ELSE
+                      (SELECT min(r.result_seq) FROM job_results r
+                       WHERE r.job_id = j.job_id AND r.attempt = j.attempt) END
+             FROM jobs j
+             LEFT JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
+             WHERE j.launched_unix IS NOT NULL",
+        )?;
+        let job_seqs = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (job, attempt, anchor, terminal) = row?;
+                Ok((
+                    JobRef {
+                        job: JobId::from(job),
+                        attempt,
+                    },
+                    (
+                        unsigned(anchor, "launch_pending_seq")?,
+                        terminal
+                            .map(|seq| unsigned(seq, "result_seq"))
+                            .transpose()?,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, StoreError>>()?;
+        Ok(Self {
+            incidents,
+            job_seqs,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn window_view(
     repo: &str,
@@ -2114,12 +2544,30 @@ fn window_view(
     jobs: &BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>,
     probes: &[IsolationProbeRecord],
     digests: &[WorktreeDigestRecord],
+    incidents: &WindowIncidents,
 ) -> ParallelWindowView {
     let mut violations = 0_u32;
+    let mut window_jobs: BTreeSet<&JobRef> = BTreeSet::new();
+    // ISO-5：視窗起訖以 seq 定義（同秒先後亦由 seq 決定），邊界取保守側：起點＝在開窗那一秒 launch 的視窗 job
+    // 之錨點最小者；終點＝在關窗那一秒結束的視窗 job 之 terminal seq 最大者，其中任一沒有 terminal seq 即無上界。
+    let mut start_seq: Option<u64> = None;
+    let mut end_seq: Option<Option<u64>> = None;
     for claim in &claims {
         for (job_start, job_end, job) in jobs.get(claim).into_iter().flatten() {
             if *job_end < start || *job_start > end {
                 continue;
+            }
+            window_jobs.insert(job);
+            let (anchor, terminal) = incidents.job_seqs.get(job).copied().unwrap_or((0, None));
+            if *job_start == start {
+                start_seq = Some(start_seq.map_or(anchor, |seq| seq.min(anchor)));
+            }
+            if *job_end == end {
+                end_seq = Some(match (end_seq, terminal) {
+                    (Some(Some(seq)), Some(terminal)) => Some(seq.max(terminal)),
+                    (None, terminal) => terminal,
+                    _ => None,
+                });
             }
             let probe = |checkpoint| {
                 probes
@@ -2144,6 +2592,21 @@ fn window_view(
             {
                 violations = violations.saturating_add(1);
             }
+        }
+    }
+    // 同 repo 的事故落在 seq 範圍內就計入，不要求事故 job 曾 launch、也不要求事故 claim 在視窗內；
+    // 視窗 job 自身的事故不論偵測先後都計入（與上方探針／摘要的逐 job 判定一致）。每個事故列只走訪一次，
+    // 同時符合兩項條件也只計一次。
+    let start_seq = start_seq.unwrap_or(0);
+    let end_seq = end_seq.flatten();
+    for (incident_repo, job, detected_seq) in &incidents.incidents {
+        if incident_repo != repo {
+            continue;
+        }
+        let in_range =
+            *detected_seq >= start_seq && !matches!(end_seq, Some(seq) if *detected_seq > seq);
+        if in_range || window_jobs.contains(job) {
+            violations = violations.saturating_add(1);
         }
     }
     ParallelWindowView {

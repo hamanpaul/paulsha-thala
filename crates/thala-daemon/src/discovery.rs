@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::agent::{
     ApiProfileRecord, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
-    HarnessKind, LoginState, SkillSupport,
+    HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
@@ -500,7 +500,8 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
             return record;
         }
     };
-    let secrets = discovery_credential_values(&temporary_home, &task.table.credential_files);
+    let copied_files = discovery_copied_files(&task);
+    let secrets = discovery_credential_values(&temporary_home, &copied_files);
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
@@ -511,10 +512,10 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         task.discovery_uid,
         task.toolchain_executables,
     );
-    let api_profile = if task.table.harness == HarnessKind::Pi {
-        task.api_profiles.first()
+    let api_profiles: &[ApiProfileRecord] = if task.table.harness == HarnessKind::Pi {
+        &task.api_profiles
     } else {
-        None
+        &[]
     };
     let credentials_missing = task.credentials_required
         && !task.table.credential_files.is_empty()
@@ -522,7 +523,10 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
             !fs::symlink_metadata(temporary_home.join(file))
                 .is_ok_and(|metadata| metadata.is_file())
         });
-    let mut result = adapter.discover(&task.table, &runner, api_profile, &temporary_home);
+    let mut result = adapter.discover(&task.table, &runner, api_profiles, &temporary_home);
+    if result.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
+        result.available_models.clear();
+    }
     if credentials_missing
         && matches!(result.harness, HarnessKind::Codex | HarnessKind::Claude)
         && result.cli_present
@@ -560,7 +564,10 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         else {
             continue;
         };
-        if outcome.exit_code == Some(0) && result.signals.contains(&signal) {
+        if (outcome.exit_code == Some(0)
+            || result.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled))
+            && result.signals.contains(&signal)
+        {
             continue;
         }
         let mut stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
@@ -676,6 +683,32 @@ fn discovery_credential_values(home: &Path, files: &[String]) -> Vec<String> {
     secrets
 }
 
+/// Harness 出貨表的憑證，再加上 pi 每個 profile 的 key 檔。缺檔由複製端略過。
+fn discovery_copied_files(task: &DiscoveryTask) -> Vec<String> {
+    let mut files = task.table.credential_files.clone();
+    if task.table.harness != HarnessKind::Pi {
+        return files;
+    }
+    for profile in &task.api_profiles {
+        if files.iter().any(|file| file == &profile.key_file)
+            || !safe_credential_relative(&profile.key_file)
+        {
+            continue;
+        }
+        files.push(profile.key_file.clone());
+    }
+    files
+}
+
+fn safe_credential_relative(value: &str) -> bool {
+    let path = Path::new(value);
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
 fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {
     let root = Path::new(&task.job_tmp_root);
     fs::create_dir_all(root)?;
@@ -689,7 +722,7 @@ fn prepare_discovery_home(task: &DiscoveryTask) -> io::Result<PathBuf> {
                         crate::cred::copy_cached_files(
                             Path::new(&task.credential_cache_dir),
                             &home,
-                            &task.table.credential_files,
+                            &discovery_copied_files(task),
                         )
                     })
                     .and_then(|()| set_discovery_home_owner(&home, task.discovery_uid));
@@ -2138,6 +2171,9 @@ pub fn agent_model_eligible(
     if !table.dispatch_enabled {
         return false;
     }
+    if discovery.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
+        return false;
+    }
     gate_job
         || !has_required_skills
         || (discovery.skill_support == SkillSupport::MaterializedDirectory
@@ -2296,13 +2332,25 @@ pub(crate) fn collect_for_harness(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     crate::agents::strip_skill_reporting_keys(&mut payload);
-    let observed_agent_model = identity_pointer
-        .filter(|_| stdout_read_ok)
-        .and_then(|pointer| {
-            observed_model_from_protocol(harness, pointer, &stdout_facts, stdout_path, payload_path)
-        })
-        .map(|observed| normalize_observed_model(observed, model_aliases));
-    if !stdout_facts.output_nonempty && stderr.is_empty() && payload.is_none() {
+    let observed_agent_model = if stdout_facts.copilot_malformed_event {
+        None
+    } else {
+        identity_pointer
+            .filter(|_| stdout_read_ok)
+            .and_then(|pointer| {
+                observed_model_from_protocol(
+                    harness,
+                    pointer,
+                    &stdout_facts,
+                    stdout_path,
+                    payload_path,
+                )
+            })
+            .map(|observed| normalize_observed_model(observed, model_aliases))
+    };
+    if stdout_facts.copilot_malformed_event
+        || (!stdout_facts.output_nonempty && stderr.is_empty() && payload.is_none())
+    {
         failure_markers.insert(FailureMarker::OutputUnparseable);
     }
     crate::agents::CollectedFacts {
@@ -2326,6 +2374,10 @@ struct ProtocolFacts {
     pi_model: Option<String>,
     pi_assistant_seen: bool,
     pi_identity_invalid: bool,
+    copilot_model: Option<String>,
+    copilot_response_seen: bool,
+    copilot_identity_invalid: bool,
+    copilot_malformed_event: bool,
     failure_markers: BTreeSet<FailureMarker>,
     rate_limit_retry_after_secs: Option<u64>,
 }
@@ -2356,6 +2408,18 @@ fn scan_protocol_stdout(
         facts.output_nonempty |= !line.is_empty();
         if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) {
             record_protocol_event(&mut facts, harness, identity_pointer, &event, markers, now);
+        } else if harness == HarnessKind::Copilot {
+            let starts_like_json = line
+                .iter()
+                .copied()
+                .find(|byte| !byte.is_ascii_whitespace())
+                .is_some_and(|byte| matches!(byte, b'{' | b'['));
+            if starts_like_json {
+                facts.copilot_malformed_event = true;
+            } else {
+                // 非 JSON 的 stdout 是診斷文字（fake 的 `429 rate limit`）。回答在 JSON 事件裡，不在這裡掃。
+                record_copilot_plain_diagnostic(&mut facts, &line, markers);
+            }
         }
         line.clear();
     }
@@ -2454,8 +2518,11 @@ fn record_protocol_event(
                 }
             }
         }
-        // M5 骨架（WP1）：copilot 協定解析由 WP11 交付；在此之前不收任何協定事實（拒絕分支）。
-        HarnessKind::Copilot => {}
+        // M5（WP11）：實際模型只來自回答事件。session.start 是宣告，不能單獨成立，
+        // 也不能讓第一筆符合的宣告蓋過後續回答（I-CP3／C5）。
+        HarnessKind::Copilot => {
+            record_copilot_answer_identity(facts, identity_pointer, event);
+        }
         HarnessKind::Agy => {
             if facts.generic_model.is_none() {
                 facts.generic_model =
@@ -2492,6 +2559,62 @@ fn pi_assistant_message_end(event: &serde_json::Value) -> Option<&serde_json::Va
     let message = event.get("message")?;
     (message.get("role").and_then(serde_json::Value::as_str) == Some("assistant"))
         .then_some(message)
+}
+
+/// 記錄 copilot 回答模型。`session.start` 只宣告所選模型，略過。
+/// 每一則回答都必須帶模型且全部一致；缺模型或中途改模型則整段拒收。
+fn record_copilot_answer_identity(
+    facts: &mut ProtocolFacts,
+    identity_pointer: Option<&str>,
+    event: &serde_json::Value,
+) {
+    let event_type = event.get("type").and_then(serde_json::Value::as_str);
+    if !copilot_answer_event(identity_pointer, event_type) {
+        return;
+    }
+    facts.copilot_response_seen = true;
+    let Some(candidate) = copilot_answer_candidate(identity_pointer, event) else {
+        facts.copilot_identity_invalid = true;
+        return;
+    };
+    if facts
+        .copilot_model
+        .as_deref()
+        .is_some_and(|previous| previous != candidate)
+    {
+        facts.copilot_identity_invalid = true;
+    } else if facts.copilot_model.is_none() {
+        facts.copilot_model = Some(candidate);
+    }
+}
+
+fn copilot_answer_event(identity_pointer: Option<&str>, event_type: Option<&str>) -> bool {
+    let Some(event_type) = event_type else {
+        return false;
+    };
+    if event_type == "session.start" {
+        return false;
+    }
+    match identity_pointer.and_then(|pointer| pointer.split_once(':').map(|(kind, _)| kind)) {
+        // 覆寫指標指向其他事件時，只核對那個事件；session 宣告仍不算回答。
+        Some(pointed) if pointed != "session.start" && pointed != "assistant.message" => {
+            event_type == pointed
+        }
+        _ => event_type == "assistant.message",
+    }
+}
+
+fn copilot_answer_candidate(
+    identity_pointer: Option<&str>,
+    event: &serde_json::Value,
+) -> Option<String> {
+    if event.get("type").and_then(serde_json::Value::as_str) == Some("assistant.message") {
+        return crate::agents::copilot::observed_model_from_event(event, identity_pointer);
+    }
+    let pointer = identity_pointer?;
+    generic_model_from_event(event, pointer)
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
 }
 
 fn generic_model_from_event(event: &serde_json::Value, identity_pointer: &str) -> Option<String> {
@@ -2541,8 +2664,13 @@ fn observed_model_from_protocol(
             facts.claude_model.clone()?
         }
         HarnessKind::Agy => facts.generic_model.clone()?,
-        // M5 骨架（WP1）：copilot 實際 model 尚不可觀測 → None（C5 拒收；WP11 交付）。
-        HarnessKind::Copilot => return None,
+        HarnessKind::Copilot => {
+            // 沒有回答、回答缺模型，或回答彼此衝突：不可觀測，不得沿用 session 宣告。
+            if !facts.copilot_response_seen || facts.copilot_identity_invalid {
+                return None;
+            }
+            facts.copilot_model.clone()?
+        }
         HarnessKind::Pi => {
             if identity_pointer != crate::agents::pi::PI_IDENTITY_POINTER
                 || !facts.pi_assistant_seen
@@ -2752,7 +2880,9 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .filter_map(json_value_as_error_text)
             .collect()
         }
-        HarnessKind::Agy | HarnessKind::Copilot => Vec::new(),
+        HarnessKind::Agy => Vec::new(),
+        // 只取錯誤／警告事件的訊息。回答內文與 task summary 提到 429 不是限流。
+        HarnessKind::Copilot => copilot_diagnostic_error_texts(event),
         HarnessKind::Pi => pi_assistant_message_end(event)
             .filter(|message| {
                 message
@@ -2765,6 +2895,49 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .into_iter()
             .collect(),
     }
+}
+
+fn record_copilot_plain_diagnostic(
+    facts: &mut ProtocolFacts,
+    line: &[u8],
+    markers: &[(String, FailureMarker)],
+) {
+    let diagnostic = String::from_utf8_lossy(line).to_ascii_lowercase();
+    if diagnostic.trim().is_empty() {
+        return;
+    }
+    for (needle, marker) in markers {
+        if diagnostic_marker_matches(&diagnostic, needle) {
+            facts.failure_markers.insert(*marker);
+        }
+    }
+}
+
+fn copilot_diagnostic_event(kind: &str) -> bool {
+    kind == "error" || kind.ends_with(".error") || kind.ends_with(".warning")
+}
+
+fn copilot_diagnostic_error_texts(event: &serde_json::Value) -> Vec<String> {
+    let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    if !copilot_diagnostic_event(kind) {
+        return Vec::new();
+    }
+    [
+        event.get("message"),
+        event.get("error"),
+        event.pointer("/error/message"),
+        event.pointer("/data/message"),
+        event.pointer("/data/error"),
+        event.pointer("/data/error/message"),
+        event.pointer("/data/errorMessage"),
+        event.get("errorMessage"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(json_value_as_error_text)
+    .collect()
 }
 
 fn json_value_as_error_text(value: &serde_json::Value) -> Option<String> {
@@ -2924,7 +3097,7 @@ pub(crate) fn empty_discovery(harness: HarnessKind) -> DiscoveryRecord {
     }
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
@@ -2936,6 +3109,7 @@ fn parse_harness_name(value: &str) -> Option<HarnessKind> {
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
         "pi" => Some(HarnessKind::Pi),
+        "copilot" => Some(HarnessKind::Copilot),
         _ => None,
     }
 }
@@ -2954,6 +3128,61 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// N-9: a copilot rate-limit or low-quota snapshot must be rediscovered at `valid_until`.
+    #[test]
+    fn copilot_rate_limit_expiry_schedules_rediscovery() {
+        let rate_limited = SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: Some(30),
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(100),
+            valid_until_unix: Some(130),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        assert!(
+            rediscovery_due(&[], std::slice::from_ref(&rate_limited), 129).is_empty(),
+            "copilot rate limit stays quiet until valid_until"
+        );
+        assert_eq!(
+            rediscovery_due(&[], std::slice::from_ref(&rate_limited), 130),
+            vec![HarnessKind::Copilot]
+        );
+
+        let mut weekly_low = rate_limited.clone();
+        weekly_low.rate_limited_retry_after_secs = None;
+        weekly_low.weekly_remaining_pct = Some(9);
+        assert_eq!(
+            rediscovery_due(&[], std::slice::from_ref(&weekly_low), 130),
+            vec![HarnessKind::Copilot]
+        );
+
+        let mut healthy = rate_limited.clone();
+        healthy.rate_limited_retry_after_secs = None;
+        healthy.weekly_remaining_pct = Some(50);
+        assert!(
+            rediscovery_due(&[], std::slice::from_ref(&healthy), 130).is_empty(),
+            "a healthy copilot quota must not force rediscovery at valid_until"
+        );
+
+        let mut unknown = rate_limited;
+        unknown.agent_model.harness = "not-a-harness".into();
+        assert!(
+            rediscovery_due(&[], std::slice::from_ref(&unknown), 130).is_empty(),
+            "an unrecognized harness name stays out of rediscovery"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn inherited_pipe_parent_probe_propagates_proc_permission_denied() {
@@ -3307,6 +3536,52 @@ mod tests {
             &payload_path,
         );
         assert_eq!(collected.observed_agent_model, None);
+    }
+
+    #[test]
+    fn c5_copilot_malformed_json_fails_closed_but_plain_rate_limit_stays_classified() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity_pointer = Some(crate::agents::copilot::COPILOT_IDENTITY_POINTER);
+        let markers = [("rate limit".to_owned(), FailureMarker::RateLimited)];
+        let collect = |stdout: &[u8]| {
+            let (stdout_path, stderr_path, payload_path) =
+                write_collection_fixture(directory.path(), directory.path(), stdout, b"{}");
+            collect_for_harness(
+                HarnessKind::Copilot,
+                identity_pointer,
+                &markers,
+                &[],
+                &stdout_path,
+                &stderr_path,
+                &payload_path,
+            )
+        };
+
+        let valid_then_truncated = collect(
+            concat!(
+                "{\"type\":\"assistant.message\",\"data\":{\"model\":\"mai-code-1.1-flash\"}}\n",
+                "{\"type\":\"assistant.message\",\"data\":{\"model\":\"other\"\n",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(valid_then_truncated.observed_agent_model, None);
+        assert!(valid_then_truncated
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        let plain_rate_limit = collect(b"429 rate limit\n");
+        assert!(plain_rate_limit
+            .failure_markers
+            .contains(&FailureMarker::RateLimited));
+        assert!(!plain_rate_limit
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
+
+        let malformed_only = collect(b"  {\n");
+        assert_eq!(malformed_only.observed_agent_model, None);
+        assert!(malformed_only
+            .failure_markers
+            .contains(&FailureMarker::OutputUnparseable));
     }
 
     #[test]
@@ -4111,7 +4386,7 @@ mod tests {
 
         let record = adapter_for(HarnessKind::Codex, false, &table)
             .unwrap()
-            .discover(&table, &runner, None, Path::new(""));
+            .discover(&table, &runner, &[], Path::new(""));
         assert!(!record.cli_present);
         assert_eq!(record.login, LoginState::Unknown);
     }

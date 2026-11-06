@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
-use thala_domain::agent::{ApiProfileRecord, HarnessKind};
+use thala_domain::agent::{api_profiles_config_error, ApiProfileRecord, HarnessKind};
 use thala_domain::budget::Units;
+use thala_domain::capability::{CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::persona::Persona;
 use thala_domain::resource::ConcurrencyLimitRecord;
@@ -182,6 +183,12 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
+    /// M5（§9.3 第 2 點）：試跑 harness 的外連主機名白名單；launch 時解析成 IP 並記錄。
+    #[serde(default)]
+    pub egress_allowlist: BTreeMap<HarnessKind, Vec<String>>,
+    /// M5（§9.3 第 3 點）：容器內 `/proc/net` 取樣器開關；關閉時判定端得 `NoSamples`。
+    #[serde(default)]
+    pub egress_sampling: bool,
     // M5 additive（§4.12）。缺欄＝None；壞值 fail-closed：全維 0（禁止派工），daemon 仍可啟動（見 `tolerant_concurrency_limits`）。
     #[serde(default, deserialize_with = "tolerant_concurrency_limits")]
     pub concurrency_limits: Option<ConcurrencyLimitRecord>,
@@ -189,6 +196,45 @@ pub struct DaemonConfig {
     // 此值只寫進 review_quality.prompt_revision，不改 stage_contract_digest（F-RQ3）。
     #[serde(default = "default_quality_prompt_revision")]
     pub quality_prompt_revision: String,
+    // M5 capability tier（§4.12、§10.1）。缺欄＝None／Disabled，既有設定檔與 Local 部署不變；
+    // 容器預設值由 docker/generate-default-config.py 寫入（WP12-10）。
+    #[serde(default)]
+    pub capability_tiers: Option<CapabilityTierSetRecord>,
+    #[serde(default)]
+    pub reviewer_tier_rule: ReviewerTierRuleKind,
+    /// Owner commit author emails allowed to validate batched M5 signoffs.
+    #[serde(default)]
+    pub owner_git_identities: Vec<String>,
+}
+
+/// §10.1 第 3 點：tier 表的結構驗證。revision 與每列 evidence_revision 去空白後非空、
+/// entries 非空、agent_model 不得重複；不合格即拒絕整份設定（daemon 不啟動）。
+fn validate_capability_tiers(tiers: &CapabilityTierSetRecord) -> io::Result<()> {
+    if tiers.revision.trim().is_empty() {
+        return Err(invalid_config(
+            "capability_tiers.revision must not be empty",
+        ));
+    }
+    if tiers.entries.is_empty() {
+        return Err(invalid_config("capability_tiers.entries must not be empty"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in &tiers.entries {
+        let model = &entry.agent_model;
+        if entry.evidence_revision.trim().is_empty() {
+            return Err(invalid_config(format!(
+                "capability_tiers evidence_revision for {}:{} must not be empty",
+                model.harness, model.model
+            )));
+        }
+        if !seen.insert(model) {
+            return Err(invalid_config(format!(
+                "capability_tiers duplicate agent_model {}:{}",
+                model.harness, model.model
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// §4.12：解析 `concurrency_limits`。型別不合、未知欄位、非物件，或任一上限為 0（與 `validate()` 對
@@ -347,6 +393,12 @@ impl DaemonConfig {
         }
         #[cfg(windows)]
         self.validate_windows_toolchain_paths(&[])?;
+        if let Some(reason) = api_profiles_config_error(&self.api_profiles) {
+            return Err(invalid_config(reason));
+        }
+        if let Some(tiers) = &self.capability_tiers {
+            validate_capability_tiers(tiers)?;
+        }
         Ok(())
     }
 
@@ -668,6 +720,11 @@ fn has_cargo_bin_component(path: &Path) -> bool {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
     use thala_domain::resource::ConcurrencyLimitRecord;
     use thala_domain::trial::ProviderKind;
 
@@ -706,6 +763,26 @@ mod tests {
         let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
         assert_eq!(config.concurrency_limits, None);
         assert_eq!(config.repo_dir, "/repo/thala-test");
+    }
+
+    #[test]
+    fn owner_git_identities_load_with_deny_unknown_fields_and_default_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let mut value = legacy_config_json();
+        value["owner_git_identities"] = json!(["owner@example.invalid"]);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let config = load_config(&path).expect("設定檔應接受授權欄位");
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["owner_git_identities"],
+            json!(["owner@example.invalid"])
+        );
+
+        let absent: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(
+            serde_json::to_value(absent).unwrap()["owner_git_identities"],
+            json!([])
+        );
     }
 
     #[test]
@@ -836,6 +913,120 @@ mod tests {
         assert!(config.concurrency_limits_doctor_entry().is_some());
     }
 
+    fn valid_config() -> DaemonConfig {
+        let temp = if cfg!(windows) {
+            r"C:\Windows\Temp"
+        } else {
+            "/tmp"
+        };
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": temp,
+                "state_db": temp,
+                "runtime_root": temp,
+                "worktree_root": temp,
+                "isolation_root": temp,
+                "job_home_root": temp,
+                "skill_mount_root": temp,
+                "skills_root": temp,
+                "skill_cache_root": temp,
+                "credential_source_home": temp,
+                "monitor_endpoint": temp
+            },
+            "repo_dir": temp,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 0,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 0,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 0,
+            "retention_secs": 0,
+            "tick_interval_ms": 1,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("valid daemon configuration fixture")
+    }
+
+    fn api_profile(
+        name: &str,
+        endpoint: thala_domain::agent::ApiEndpointKind,
+        models: &[&str],
+    ) -> ApiProfileRecord {
+        ApiProfileRecord {
+            profile: name.into(),
+            endpoint,
+            base_url: "https://example.invalid".into(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            key_file: format!("pi/{name}"),
+            unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }
+    }
+
+    fn valid_api_profiles() -> Vec<ApiProfileRecord> {
+        let mut vertex = api_profile(
+            "google-vertex",
+            thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            &["gemini-4-argon"],
+        );
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_PROJECT".into(), "test-project".into());
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
+        vec![
+            api_profile(
+                "anthropic",
+                thala_domain::agent::ApiEndpointKind::Anthropic,
+                &["claude-haiku-5-5"],
+            ),
+            vertex,
+        ]
+    }
+
+    #[test]
+    fn s17_1_duplicate_model_or_unknown_provider_env_refused() {
+        let mut duplicate_model = valid_config();
+        let mut profiles = valid_api_profiles();
+        profiles[1].models = profiles[0].models.clone();
+        duplicate_model.api_profiles = profiles;
+        let error = duplicate_model
+            .validate()
+            .expect_err("同一 model 不可屬於兩個 profile");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error
+            .to_string()
+            .contains("API model is assigned to multiple profiles"));
+
+        let mut unknown_provider_env = valid_config();
+        let mut profiles = valid_api_profiles();
+        profiles[1]
+            .provider_env
+            .insert("UNKNOWN_PROVIDER_SETTING".into(), "value".into());
+        unknown_provider_env.api_profiles = profiles;
+        assert_eq!(
+            unknown_provider_env.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut valid_profiles_config = valid_config();
+        valid_profiles_config.api_profiles = valid_api_profiles();
+        assert!(valid_profiles_config.validate().is_ok());
+
+        assert!(valid_config().validate().is_ok());
+    }
+
     #[test]
     fn verbatim_prefix_is_removed_for_display_paths() {
         assert_eq!(
@@ -904,5 +1095,138 @@ mod tests {
         value["quality_prompt_revision"] = serde_json::json!("rev-custom");
         let config: DaemonConfig = serde_json::from_value(value).unwrap();
         assert_eq!(config.quality_prompt_revision, "rev-custom");
+    }
+
+    /// m5-owner-63 定案表（evidence_source＝OwnerAssignment，revision＝m5-owner-63）。
+    fn owner_63_tier_table() -> CapabilityTierSetRecord {
+        let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: model.into(),
+            },
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "m5-owner-63".into(),
+        };
+        CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![
+                entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+                entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
+                entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+                entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
+            ],
+        }
+    }
+
+    fn config_with_tiers(tiers: Option<CapabilityTierSetRecord>) -> DaemonConfig {
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.capability_tiers = tiers;
+        config
+    }
+
+    fn write_config_file(directory: &Path, raw: &Value) -> PathBuf {
+        let path = directory.join("daemon.json");
+        std::fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn m5_tier_config_absent_in_legacy_file_defaults_disabled() {
+        let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(config.capability_tiers, None);
+        assert_eq!(config.reviewer_tier_rule, ReviewerTierRuleKind::Disabled);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &legacy_config_json());
+        let loaded = load_config(&path).expect("舊設定檔可讀");
+        assert_eq!(loaded.capability_tiers, None);
+        assert_eq!(loaded.reviewer_tier_rule, ReviewerTierRuleKind::Disabled);
+    }
+
+    #[test]
+    fn m5_tier_config_round_trips_owner_table() {
+        let mut raw = legacy_config_json();
+        raw["capability_tiers"] = serde_json::to_value(owner_63_tier_table()).unwrap();
+        raw["reviewer_tier_rule"] = json!("reviewer_above_builder");
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &raw);
+
+        let loaded = load_config(&path).expect("owner 表可讀");
+        assert_eq!(loaded.capability_tiers, Some(owner_63_tier_table()));
+        assert_eq!(
+            loaded.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
+        let tiers = loaded.capability_tiers.as_ref().unwrap();
+        assert!(tiers.entries.iter().all(|entry| {
+            entry.evidence_source == CapabilityEvidenceKind::OwnerAssignment
+                && entry.evidence_revision == "m5-owner-63"
+        }));
+        assert!(tiers
+            .entries
+            .iter()
+            .all(|entry| entry.agent_model.harness != "codex"));
+
+        let again: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&loaded).unwrap()).unwrap();
+        assert_eq!(again, loaded);
+    }
+
+    #[test]
+    fn m5_tier_config_duplicate_agent_model_refused() {
+        let mut table = owner_63_tier_table();
+        let mut duplicate = table.entries[0].clone();
+        duplicate.tier = CapabilityTierKind::Tier2;
+        table.entries.push(duplicate);
+        assert!(config_with_tiers(Some(table)).validate().is_err());
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_evidence_revision_refused() {
+        for blank in ["", "   "] {
+            let mut table = owner_63_tier_table();
+            table.entries[1].evidence_revision = blank.into();
+            assert!(
+                config_with_tiers(Some(table)).validate().is_err(),
+                "evidence_revision {blank:?} 必須拒絕"
+            );
+        }
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_revision_refused() {
+        for blank in ["", "  "] {
+            let mut table = owner_63_tier_table();
+            table.revision = blank.into();
+            assert!(
+                config_with_tiers(Some(table)).validate().is_err(),
+                "表 revision {blank:?} 必須拒絕"
+            );
+        }
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_entries_refused() {
+        let mut table = owner_63_tier_table();
+        table.entries.clear();
+        assert!(config_with_tiers(Some(table)).validate().is_err());
+    }
+
+    #[test]
+    fn m5_tier_config_reviewer_rule_without_table_is_accepted_at_validate() {
+        // §10.1 第 2 點：從未載入 tier 表＝全部未知，由選模 blocked 呈現，不在設定載入時拒絕。
+        let mut config = config_with_tiers(None);
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert!(config.validate().is_ok());
     }
 }

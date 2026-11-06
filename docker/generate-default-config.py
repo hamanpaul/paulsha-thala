@@ -170,7 +170,7 @@ def main() -> int:
                 tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
                 tier_entry("pi", "gemini-4-argon", "tier2"),
                 tier_entry("claude", "claude-sonnet-5-5", "tier3"),
-            ] + ([tier_entry("codex", "gpt-6-luna", "tier2", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
+            ] + ([tier_entry("codex", "gpt-6-luna", "tier1", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
         },
         "repo_id": "",
         "discovery_interval_secs": 600,

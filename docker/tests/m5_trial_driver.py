@@ -1548,17 +1548,28 @@ def _hot_switch(ctl, container, value, build, before, jobs):
         raise _Failure('新 Core 或本注入 claim 的 job 身分／generation 不符')
 
 
-def _hot_rc_subset(build):
-    # Test-driver inputs, not product flags. The container entry pins both images.
+def _hot_rc_subset(build, previous, out, fixtures):
+    # INJ-04 is --fake only, so this is the F-RC4 test mode: the frozen list is read from the
+    # running container, the entries are scenario results, and nothing lands in the report's
+    # <out>/rc-subset/. Test-driver inputs, not product flags. The container entry pins both images.
     release, test = (os.environ.get(k) for k in ('THALA_M5_RELEASE_IMAGE','THALA_M5_TEST_IMAGE'))
     if not release or not test:
         raise _Failure('rc-subset 缺少已 pin 的測試 image')
+    root = Path(out) / 'rc-subset-test'
+    root.mkdir(parents=True, exist_ok=True)
+    scenario = root / 'scenario.json'
+    scenario.write_text(json.dumps(dict(promote=dict(build=build, previous_build=previous),
+                                        entry_rc={name: 0 for name in fixtures})))
     result = subprocess.run(['bash', str(Path(__file__).with_name('m5.sh')), release, test,
-                             '--rc-subset', '--build', build], capture_output=True, text=True,
+                             '--case', 'F-RC4'], capture_output=True, text=True,
+                            env=dict(os.environ, THALA_M5_EXIT_DIR=str(out),
+                                     THALA_M5_RC_SCENARIO=str(scenario)),
                             stdin=subprocess.DEVNULL, check=False, timeout=600)
     print(result.stdout + result.stderr, end='', flush=True)
     if result.returncode:
-        raise _Failure('rc-subset 未通過（半邊：待 WP17-21）')
+        raise _Failure('rc-subset 未通過')
+    if _read_json(root / 'rc-subset' / (build + '.json')) != dict(build=build, passed=True):
+        raise _Failure('rc-subset 結果檔不符')
 
 
 def _run_cz6(ctl):
@@ -1615,7 +1626,8 @@ def _run_hot_upgrade(args, ctl):
         met, injected = True, int(time.time())
         _hot_switch(ctl, container, value, build, before, jobs)
         try:
-            _hot_rc_subset(build['build'])
+            _hot_rc_subset(build['build'], build['previous_build'], args.out,
+                           bundle.freeze.get('rc_subset_fixtures') or [])
         except (_Failure, OSError, subprocess.SubprocessError):
             # §5.7(f): a failed subset stops the run and restores the old build.
             _release_command(ctl, 'rollback')

@@ -8,8 +8,12 @@
 #   m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE --rc-subset --build <build-id>
 # Argument or flag errors exit 2. Unknown F-case exits 2. Not-yet-wired
 # cases exit 4 (they never PASS). --rc-subset reruns the frozen
-# rc_subset_fixtures on --build (F-RC4). A failed subset prints
-# `thala-ctl rollback-image` and exits 4; it does not run that command.
+# rc_subset_fixtures on --build (F-RC4): both images must be that build. It
+# needs THALA_M5_EXIT_DIR and refuses (exit 3) a scenario file. F-EGR8 also
+# needs THALA_M5_PROD_IMAGE. A failed subset prints
+# `thala-ctl exec release rollback` and exits 4; it does not run that command.
+# --case F-RC4 is the fake-build test mode: entries come from a scenario file,
+# output stays under rc-subset-test/ and the report never reads it.
 #
 # NOTE (ownership): this file owns ONLY the WP17 container F-codes
 # (F-INJ-*, F-CZ*, F-GC*, F-C7R*, F-AUD6, F-AUD11, F-RC4). Other packages'
@@ -143,7 +147,7 @@ declare -A m5_case_dispatch=(
   [F-C7R7]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.target_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-C7R7'
   [F-AUD6]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.aud6_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-AUD6'
   [F-AUD11]='python3 -I "$script_dir/m5_fault_gate.py" host "$m5_release_image" "$m5_test_image" --case F-AUD11'
-  [F-RC4]='python3 -I "$script_dir/m5_fault_gate.py" rc-subset --release "$m5_release_image" --test "$m5_test_image" --release-id "$m5_release_id" --test-id "$m5_test_id" --case F-RC4'
+  [F-RC4]='THALA_M5_RC_SCENARIO="${THALA_M5_RC_SCENARIO:-$script_dir/fixtures/m5-fault-gate/rc-subset-scenario.json}" python3 -I "$script_dir/m5_fault_gate.py" rc-subset --release "$m5_release_image" --test "$m5_test_image" --release-id "$m5_release_id" --test-id "$m5_test_id" --case F-RC4'
 )
 
 # dispatch_case <case-id>: known-but-unwired → FAILED / exit 4; unknown → exit 2.

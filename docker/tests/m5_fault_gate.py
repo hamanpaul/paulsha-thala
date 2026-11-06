@@ -1822,11 +1822,21 @@ CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": c
                    "gc-branch": gc_branch, "exit-gate": exit_gate}
 
 # F-RC4 / --rc-subset. The frozen list comes from `thala trial freeze status`.
+# `--build` is the formal entry: its images must be that build, and its result goes to
+# <out>/rc-subset/<build>.json, read by the report with exactly the keys build and passed.
+# `--case F-RC4` is the test mode: only there a scenario file stands in for the entries,
+# and its output stays under <out>/rc-subset-test/, which the report never reads.
 # A missing container entry fails that item. Rollback is printed, never executed.
 RC_CASE = "F-RC4"
 RC_FIXTURE = "x1_hot_upgrade_build_reruns_rc_subset"
-RC_ROLLBACK = "thala-ctl rollback-image"
-RC_ENTRY_TIMEOUT_S = 600
+RC_ROLLBACK = "thala-ctl exec release rollback"
+# wp14.py host runs the whole WP14 matrix, it has no single-case entry; the egress entry
+# compiles its acceptance tests first.
+RC_ENTRY_TIMEOUT_S = 14400
+RC_REFUSED_EXIT = 3
+RC_TEST_DIR = "rc-subset-test"
+RC_PROD_IMAGE_ENV = "THALA_M5_PROD_IMAGE"
+RC_FIXTURE_ID = re.compile(r"F-[A-Z0-9-]+")
 RC_FREEZE_STATUS = """
 if [ -f /etc/thala/daemon.json ]; then
   THALA_CONFIG=/etc/thala/daemon.json
@@ -1838,22 +1848,28 @@ exec thala trial freeze status
 """
 
 
-def rc_entry_command(fixture: str, release: str, test: str) -> tuple[list[str] | None, str | None]:
+def rc_entry_command(fixture: str, release: str, test: str,
+                     prod: str = "") -> tuple[list[str] | None, str | None]:
     """Argv and basename of the container entry. Both are None when none exists."""
     if fixture == "F-CT6":
         return [sys.executable, "-I", str(HOST_DIR / "wp14.py"), "host", release, test], "wp14.py"
     if fixture == "F-EGR8":
         script = HOST_DIR / "m5-isolation-egress.sh"
-        return ["bash", str(script), release, test], script.name
+        return ["bash", str(script), prod, release, test], script.name
     return None, None
 
 
-def _rc_recorded_command(fixture: str, release: str, test: str) -> list[str] | None:
+def _rc_recorded_command(fixture: str, release: str, test: str, prod: str) -> list[str] | None:
     if fixture == "F-CT6":
         return ["python3", "-I", "wp14.py", "host", release, test]
     if fixture == "F-EGR8":
-        return ["bash", "m5-isolation-egress.sh", release, test]
+        return ["bash", "m5-isolation-egress.sh", prod, release, test]
     return None
+
+
+def _rc_refused(reason: str) -> int:
+    print(f"REFUSED {reason}", file=sys.stderr, flush=True)
+    return RC_REFUSED_EXIT
 
 
 def _rc_build_name(build: str) -> str:
@@ -1864,43 +1880,30 @@ def _rc_build_name(build: str) -> str:
 
 
 def _rc_fixtures(text: str) -> list[str] | None:
-    stripped = text.strip()
-    if not stripped or stripped == "none":
+    """The frozen list: exactly one rc_subset_fixtures field, last, of valid ids. None otherwise."""
+    tokens = text.split()
+    prefix = "rc_subset_fixtures="
+    found = [index for index, token in enumerate(tokens) if token.startswith(prefix)]
+    if found != [len(tokens) - 1]:
         return None
-    found = False
-    fixtures: list[str] = []
-    for token in stripped.replace("\r", " ").replace("\n", " ").split():
-        if not token.startswith("rc_subset_fixtures="):
-            continue
-        found = True
-        for item in token.split("=", 1)[1].split(","):
-            name = item.strip()
-            if name:
-                fixtures.append(name)
-    if not found:
-        return None
-    return fixtures
+    fixtures = [item for item in tokens[-1][len(prefix):].split(",") if item]
+    return fixtures if all(RC_FIXTURE_ID.fullmatch(item) for item in fixtures) else None
 
 
-def _rc_scenario() -> dict | None:
-    raw = os.environ.get("THALA_M5_RC_SCENARIO")
-    if not raw:
-        return None
+def _rc_scenario(raw: str) -> dict:
     try:
         data = json.loads(Path(raw).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError):
         return {"_error": "rc scenario unreadable"}
-    if not isinstance(data, dict) or not isinstance(data.get("freeze_status"), str):
+    if not isinstance(data, dict) or not isinstance(data.get("freeze_status", ""), str) \
+            or not isinstance(data.get("entry_rc", {}), dict):
         return {"_error": "rc scenario unreadable"}
-    entry_rc = data.get("entry_rc", {})
-    if not isinstance(entry_rc, dict):
-        return {"_error": "rc scenario unreadable"}
-    data["entry_rc"] = entry_rc
+    data.setdefault("entry_rc", {})
     return data
 
 
-def _rc_promote(release_id: str, scenario: dict | None) -> dict[str, str]:
-    promote = scenario.get("promote") if scenario and "_error" not in scenario else None
+def _rc_promote(release_id: str, scenario: dict) -> dict[str, str]:
+    promote = scenario.get("promote") if "_error" not in scenario else None
     if isinstance(promote, dict) and isinstance(promote.get("build"), str) and promote["build"]:
         previous = promote.get("previous_build")
         image = promote.get("image_id")
@@ -1913,12 +1916,37 @@ def _rc_promote(release_id: str, scenario: dict | None) -> dict[str, str]:
     return {"build": digest, "previous_build": "0" * 64, "image_id": release_id}
 
 
+def _rc_pin_images(release: str, test: str, release_id: str, test_id: str, build: str) -> str:
+    """The rerun targets are this build: same inspected images, source tree mirrors BuildId.
+
+    Returns the pinned prod image id, empty when none was given.
+    """
+    env = dict(os.environ)
+    actual_release, release_labels = _pin_image("docker", env, release, RELEASE_FLAVOR, "release")
+    actual_test, test_labels = _pin_image("docker", env, test, TEST_FLAVOR, "test")
+    if (actual_release, actual_test) != (release_id, test_id):
+        raise _Failure("image tag 在檢查後已移動")
+    tree = _source_tree(release_labels, test_labels)
+    payload = json.dumps(["git-tree", tree], separators=(",", ":")).encode()
+    image_build = hashlib.sha256(payload).hexdigest()
+    if image_build != build:
+        raise _Failure(f"image 是 build {image_build}，不是 promote 的 {build}")
+    prod = os.environ.get(RC_PROD_IMAGE_ENV, "")
+    if not prod:
+        return ""
+    prod_id, prod_labels = _pin_image("docker", env, prod, "prod", "prod")
+    if prod_labels.get(SOURCE_TREE_LABEL) != tree:
+        raise _Failure("prod image 與 ci image 的 source tree 不同")
+    return prod_id
+
+
 def _rc_read_freeze(scenario: dict | None) -> tuple[str | None, str | None]:
-    """Return freeze-status text, or an error. A scenario never falls through to docker."""
+    """Return freeze-status text, or an error. A scenario may still read the real container."""
     if scenario is not None:
         if scenario.get("_error"):
             return None, str(scenario["_error"])
-        return str(scenario["freeze_status"]), None
+        if "freeze_status" in scenario:
+            return scenario["freeze_status"], None
     container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
     try:
         completed = subprocess.run(
@@ -1933,18 +1961,18 @@ def _rc_read_freeze(scenario: dict | None) -> tuple[str | None, str | None]:
     return completed.stdout, None
 
 
-def _rc_one(fixture: str, build: str, release: str, test: str, scenario: dict | None) -> dict:
-    argv, entry = rc_entry_command(fixture, release, test)
+def _rc_one(fixture: str, build: str, release: str, test: str, prod: str, scenario: dict | None) -> dict:
+    argv, entry = rc_entry_command(fixture, release, test, prod)
     row: dict = {"fixture": fixture, "result": "FAIL", "build": build, "entry": entry}
     if argv is None:
         row["entry"] = None
         row["reason"] = "entry_missing"
         return row
-    command = _rc_recorded_command(fixture, release, test)
+    command = _rc_recorded_command(fixture, release, test, prod)
     if command is not None:
         row["command"] = command
     if scenario is not None:
-        entry_rc = scenario.get("entry_rc") or {}
+        entry_rc = scenario["entry_rc"]
         if fixture not in entry_rc:
             row["reason"] = "entry_rc_missing"
             return row
@@ -1957,6 +1985,9 @@ def _rc_one(fixture: str, build: str, release: str, test: str, scenario: dict | 
             row["result"] = "PASS"
         else:
             row["reason"] = "exit"
+        return row
+    if fixture == "F-EGR8" and not prod:
+        row["reason"] = "prod_image_missing"
         return row
     try:
         completed = subprocess.run(
@@ -1976,20 +2007,16 @@ def _rc_one(fixture: str, build: str, release: str, test: str, scenario: dict | 
     return row
 
 
-def _rc_write(root: Path, document: dict) -> None:
+def _rc_write(root: Path, details: dict) -> None:
+    # Details first: a result the report reads always has them next to it.
+    name = f"{details['build']}.json"
+    directory = root / "rc-subset-details"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
     directory = root / "rc-subset"
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{document['build']}.json").write_text(
-        json.dumps(document, indent=2) + "\n", encoding="utf-8")
-
-
-def _rc_root() -> Path:
-    raw = os.environ.get("THALA_M5_EXIT_DIR")
-    if raw:
-        path = Path(raw)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-    return Path(tempfile.mkdtemp(prefix="thala-m5-exit-"))
+    (directory / name).write_text(
+        json.dumps({"build": details["build"], "passed": details["passed"]}) + "\n", encoding="utf-8")
 
 
 def rc_subset(release: str, test: str, release_id: str, test_id: str, build: str, case: str) -> int:
@@ -2002,8 +2029,18 @@ def rc_subset(release: str, test: str, release_id: str, test_id: str, build: str
     if not release or not test or not release_id or not test_id:
         print("rc-subset 需要 release 與 test image", file=sys.stderr)
         return 2
-    scenario = _rc_scenario()
+    exit_dir = os.environ.get("THALA_M5_EXIT_DIR")
+    if not exit_dir:
+        return _rc_refused("THALA_M5_EXIT_DIR 未設定，rc-subset 不知道 evidence 目錄")
+    scenario_path = os.environ.get("THALA_M5_RC_SCENARIO")
+    if build_mode and scenario_path:
+        return _rc_refused("--build 是正式入口，不接受 THALA_M5_RC_SCENARIO")
+    if case_mode and not scenario_path:
+        return _rc_refused("--case F-RC4 只跑測試情境，需要 THALA_M5_RC_SCENARIO")
+    scenario: dict | None = None
+    prod = ""
     if case_mode:
+        scenario = _rc_scenario(scenario_path)
         chosen = _rc_promote(release_id, scenario)
         build = chosen["build"]
         previous = chosen["previous_build"]
@@ -2016,6 +2053,23 @@ def rc_subset(release: str, test: str, release_id: str, test_id: str, build: str
     except ValueError as error:
         print(f"FAILED {error}", file=sys.stderr)
         return 2
+    if build_mode:
+        try:
+            prod = _rc_pin_images(release, test, release_id, test_id, build)
+        except _Failure as error:
+            return _rc_refused(str(error))
+        except (OSError, subprocess.SubprocessError):
+            return _rc_refused("無法檢查 image")
+    root = Path(exit_dir)
+    label = "rc-subset"
+    if case_mode:
+        print(f"TEST_SCENARIO 情境檔取代入口，結果只寫 {RC_TEST_DIR}/，報表不讀", flush=True)
+        root = root / RC_TEST_DIR
+        label = f"{RC_TEST_DIR}/rc-subset"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return _rc_refused("THALA_M5_EXIT_DIR 無法建立")
     text, error = _rc_read_freeze(scenario)
     fixtures: list[str] | None = None
     if error is None and text is not None:
@@ -2027,22 +2081,21 @@ def rc_subset(release: str, test: str, release_id: str, test_id: str, build: str
     results: list[dict] = []
     if error is None and fixtures:
         for fixture in fixtures:
-            results.append(_rc_one(fixture, build, release, test, scenario))
+            results.append(_rc_one(fixture, build, release, test, prod, scenario))
     passed = bool(results) and all(row["result"] == "PASS" for row in results)
-    document = {
+    _rc_write(root, {
         "build": build,
         "image_id": image_id,
         "passed": passed,
-        "rc_subset_passed": passed,
+        "test_scenario": case_mode,
         "results": results,
-    }
-    _rc_write(_rc_root(), document)
+    })
     if passed and case_mode:
         print(f"PASS {RC_CASE} {RC_FIXTURE}", flush=True)
     for row in results:
         print(f"{row['result']} {row['fixture']}", flush=True)
     print("rc_subset_passed=" + ("true" if passed else "false"), flush=True)
-    print(f"wrote rc-subset/{build}.json", flush=True)
+    print(f"wrote {label}/{build}.json", flush=True)
     if passed:
         return 0
     failed = [row["fixture"] for row in results if row["result"] != "PASS"]

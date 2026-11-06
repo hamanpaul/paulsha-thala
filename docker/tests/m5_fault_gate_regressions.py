@@ -3,6 +3,7 @@
 
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -27,6 +28,7 @@ DRIVER = Path(__file__).with_name("m5_trial_driver.py")
 FAULT_GATE = Path(__file__).with_name("m5_fault_gate.py")
 M5_SH = Path(__file__).with_name("m5.sh")
 THALA_CTL = FAULT_GATE.parents[2] / "scripts" / "container" / "thala-ctl"
+RUST_CLI = FAULT_GATE.parents[2] / "crates" / "thala-daemon" / "src" / "cli_m5"
 IMAGE_ID = "sha256:" + "a" * 64
 TEST_IMAGE_ID = "sha256:" + "b" * 64
 INJ13 = "F-INJ-13 m5_inj13_status_doctor_degrade_read_only_when_core_absent"
@@ -93,6 +95,8 @@ if args[:1] == ["exec"] and "thala-ctl" in args:
 if args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
     print("true")
     sys.exit(0)
+if args[:1] == ["exec"] and "exec thala trial freeze status" in args[-1]:
+    finish(respond("freeze-status"))
 if args[:2] == ["volume", "inspect"]:
     finish({"stdout": "thala-git\\n"})
 if args[:2] == ["image", "inspect"]:
@@ -2411,9 +2415,9 @@ class M5ShDispatchTests(unittest.TestCase):
                 self.assertNotIn("PASS", result.stdout)
                 self.assertNotIn(["run"], [argv[:1] for argv in self.docker.argv()])
         result = self.run_m5("--rc-subset", "--build", "b1")
-        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
-        self.assertIn("rc_subset_passed=false", result.stdout)
-        self.assertIn("thala-ctl rollback-image", result.stdout)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("REFUSED", result.stderr)
+        self.assertIn("THALA_M5_EXIT_DIR", result.stderr)
         self.assertNotIn("not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
 
@@ -3977,8 +3981,9 @@ class HotUpgradeDriverTests(unittest.TestCase):
             rollback['promotion']=dict(state='rolled_back')
             self.spec['readback']=self.spec['readback'][:3]+[{'body':rollback}]
             (self.root/'injection-spec.json').write_text(json.dumps(self.spec))
-        def subset(build):
+        def subset(build, previous, out, fixtures):
             self.rc_calls.append(build)
+            self.rc_inputs = (previous, out, fixtures)
             if rc_subset:
                 raise self.module._Failure('rc-subset 未通過')
         with patch.object(self.module,'_hot_rc_subset',side_effect=subset):
@@ -4000,6 +4005,7 @@ class HotUpgradeDriverTests(unittest.TestCase):
         rc, output = self.execute_upgrade()
         self.assertEqual(rc,0,output)
         self.assertEqual(self.rc_calls,['c'*64])
+        self.assertEqual(self.rc_inputs[0],'a'*64)
         records = self.records()
         self.assertEqual({r['claim'] for r in records},set(self.claims))
         self.assertTrue(all(r['precondition_met'] and r['converged_unix'] and r['lost_jobs']==0 for r in records))
@@ -4194,27 +4200,54 @@ INSERT INTO git_operations VALUES ('pending',NULL);
         hot.continue_switch({})
         self.assertTrue((hot.PAUSE/'switched.continue').is_file())
 
-    def test_rc_subset_invokes_real_shell_dispatch_and_missing_wp17_21_fails(self):
+    def rc_driver(self, frozen):
         spec=importlib.util.spec_from_file_location('hot_driver',DRIVER)
         driver=importlib.util.module_from_spec(spec); spec.loader.exec_module(driver)
         (self.root/'docker').mkdir()
-        docker=FakeDocker(self.root/'docker'); docker.write_spec()
+        docker=FakeDocker(self.root/'docker')
+        docker.spec['freeze-status']={'stdout':real_freeze_status(frozen)+'\n'}
+        docker.write_spec()
         env=dict(PATH=str(docker.bin)+os.pathsep+os.defpath,HOME=str(self.home),
                  TMPDIR=str(self.root),
                  THALA_M5_RELEASE_IMAGE='release:tag',THALA_M5_TEST_IMAGE='test:tag')
+        return driver,docker,env
+
+    def test_rc_subset_invokes_real_shell_dispatch_and_missing_wp17_21_fails(self):
+        driver,docker,env=self.rc_driver(['F-RC1'])
+        out=self.root/'evidence'
         output=io.StringIO()
         with patch.dict(os.environ,env,clear=True),contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(driver._Failure,'rc-subset'):
-                driver._hot_rc_subset('c'*64)
+                driver._hot_rc_subset('c'*64,'a'*64,out,['F-RC1'])
         text=output.getvalue()
         self.assertIn('rc_subset_passed=false',text)
-        self.assertIn('thala-ctl rollback-image',text)
+        self.assertIn('thala-ctl exec release rollback',text)
+        self.assertIn('TEST_SCENARIO',text)
         self.assertNotIn('PASS',text)
         self.assertNotIn('not_implemented',text)
         argv=docker.argv()
         self.assertEqual(sum(item[:2]==['image','inspect'] for item in argv),4)
         self.assertTrue(any('thala trial freeze status' in ' '.join(item) for item in argv))
-        self.assertFalse(any('rollback-image' in ' '.join(item) for item in argv))
+        self.assertFalse(any('rollback' in ' '.join(item) for item in argv))
+        self.assertFalse((out/'rc-subset').exists())
+
+    def test_rc_subset_reads_the_container_list_and_never_writes_report_evidence(self):
+        driver,docker,env=self.rc_driver(['F-CT6','F-EGR8'])
+        out=self.root/'evidence'
+        output=io.StringIO()
+        with patch.dict(os.environ,env,clear=True),contextlib.redirect_stdout(output):
+            driver._hot_rc_subset('c'*64,'a'*64,out,['F-CT6','F-EGR8'])
+        written=json.loads((out/'rc-subset-test'/'rc-subset'/('c'*64+'.json')).read_text())
+        self.assertEqual(written,dict(build='c'*64,passed=True))
+        # The report reads <out>/rc-subset/ only; a test scenario can never land there.
+        self.assertFalse((out/'rc-subset').exists())
+        self.assertIn('TEST_SCENARIO',output.getvalue())
+
+    def test_rc_subset_fails_when_the_active_freeze_lists_more_than_the_bundle(self):
+        driver,docker,env=self.rc_driver(['F-CT6','F-EGR8'])
+        with patch.dict(os.environ,env,clear=True),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(driver._Failure,'rc-subset'):
+                driver._hot_rc_subset('c'*64,'a'*64,self.root/'evidence',['F-CT6'])
 
 
 class InjectionContainerDispatchTests(unittest.TestCase):
@@ -5177,14 +5210,36 @@ class TargetMaterialTests(unittest.TestCase):
         self.assertIsNone(data['target_marker'])
 
 
+def real_freeze_status(fixtures):
+    """`thala trial freeze status` as the product prints it: the format! literal of its source."""
+    source = (RUST_CLI / "trial_report_views.rs").read_text(encoding="utf-8")
+    template = re.search(r'"(freeze=\{\} [^"]+)"', source).group(1)
+    return template.format("e" * 64, "f" * 64, "m5-trial", "m5-inject", "m5-evidence", 1700000000,
+                           ",".join(fixtures))
+
+
+def rc_subset_reader_fields():
+    """The fields of the strict `deny_unknown_fields` struct the report reads."""
+    source = (RUST_CLI / "report" / "finalize.rs").read_text(encoding="utf-8")
+    body = re.search(r"#\[serde\(deny_unknown_fields\)\]\s*struct RcSubsetResult \{(.*?)\}", source, re.S)
+    return set(re.findall(r"^\s*(\w+):", body.group(1), re.M))
+
+
 class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
-    """F-RC4 x1_hot_upgrade_build_reruns_rc_subset. Fake promote, then rerun."""
+    """F-RC4 x1_hot_upgrade_build_reruns_rc_subset.
+
+    `--case F-RC4` is the test mode: scenario entries, output under rc-subset-test/. `--build` is
+    the formal entry: real freeze status, real entry processes, output in <out>/rc-subset/.
+    """
 
     NEW = "c" * 64
     OLD = "a" * 64
     IMAGE = "sha256:" + "b" * 64
     RELEASE_ID = "sha256:" + "d" * 64
     TEST_ID = "sha256:" + "e" * 64
+    PROD_ID = "sha256:" + "f" * 64
+    TREE = "1" * 40
+    REFUSED = 3
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -5192,6 +5247,8 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.exit_dir = self.root / "docs" / "m5-exit"
         self.docker = FakeDocker(self.root)
+        self.build = self.build_of(self.TREE)
+        self.images()
         self.docker.write_spec()
         home = self.root / "home"
         home.mkdir()
@@ -5202,11 +5259,21 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
             "THALA_M5_EXIT_DIR": str(self.exit_dir),
         }
 
+    @staticmethod
+    def build_of(tree):
+        # BuildId::of_integration_tree, as the thala-ctl m5 helper mirrors it.
+        return hashlib.sha256(json.dumps(["git-tree", tree], separators=(",", ":")).encode()).hexdigest()
+
+    def images(self, release_tree=None, test_tree=None, prod_tree=None):
+        label = "org.opencontainers.image.revision"
+        release = {"id": self.RELEASE_ID, "flavor": "ci-release", "labels": {label: release_tree or self.TREE}}
+        test = {"id": self.TEST_ID, "flavor": "ci-test", "labels": {label: test_tree or self.TREE}}
+        prod = {"id": self.PROD_ID, "flavor": "prod", "labels": {label: prod_tree or self.TREE}}
+        self.docker.spec["images"] = {"release:tag": release, "test:tag": test, "prod:tag": prod}
+
     def scenario(self, fixtures, entry_rc=None, freeze_status=None, promote=True):
         body = {
-            "freeze_status": freeze_status if freeze_status is not None else
-                "freeze=abc rc_build_id=old trial_branch=m5-trial inject_branch=m5-inject "
-                "evidence_branch=m5-evidence rc_subset_fixtures=" + ",".join(fixtures),
+            "freeze_status": freeze_status if freeze_status is not None else real_freeze_status(fixtures),
             "entry_rc": {} if entry_rc is None else entry_rc,
         }
         if promote:
@@ -5225,13 +5292,14 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def run_gate(self, *args, scenario=None, forbid_subprocess=False):
-        env = dict(self.env)
+    def run_gate(self, *args, scenario=None, forbid_subprocess=False, env=None, module=None):
+        environment = dict(self.env if env is None else env)
         if scenario is not None:
-            env["THALA_M5_RC_SCENARIO"] = str(scenario)
-        module = self.load_gate()
+            environment["THALA_M5_RC_SCENARIO"] = str(scenario)
+        module = module or self.load_gate()
         stdout = io.StringIO()
-        contexts = [patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stdout)]
+        contexts = [patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stdout)]
         if forbid_subprocess:
             contexts.append(patch.object(module.subprocess, "run", side_effect=AssertionError("subprocess")))
         with contextlib.ExitStack() as stack:
@@ -5243,43 +5311,201 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
             ])
         return rc, stdout.getvalue()
 
-    def report(self, build):
+    def formal(self, entry_codes, *, fixtures=None, build=None, env=None):
+        """The formal entry: real freeze status format through docker, one real process per entry."""
+        self.docker.spec["freeze-status"] = {"stdout": real_freeze_status(
+            list(entry_codes) if fixtures is None else fixtures) + "\n"}
+        self.docker.write_spec()
+        module = self.load_gate()
+        self.ran = self.root / "entries-ran"
+        def entry(fixture, release, test, prod=""):
+            code = entry_codes.get(fixture)
+            if code is None:
+                return None, None
+            return ["sh", "-c", f"echo {fixture} >> {self.ran}; exit {code}"], fixture + ".stub"
+        environment = dict(self.env, THALA_M5_PROD_IMAGE="prod:tag") if env is None else env
+        with patch.object(module, "rc_entry_command", side_effect=entry):
+            return self.run_gate("--build", self.build if build is None else build, env=environment,
+                                 module=module)
+
+    def ran_entries(self):
+        return self.ran.read_text().split() if self.ran.exists() else []
+
+    def strict(self, build):
         return json.loads((self.exit_dir / "rc-subset" / (build + ".json")).read_text(encoding="utf-8"))
+
+    def report(self, build):
+        path = self.exit_dir / "rc-subset-test" / "rc-subset" / (build + ".json")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def detail(self, build):
+        path = self.exit_dir / "rc-subset-test" / "rc-subset-details" / (build + ".json")
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def test_x1_hot_upgrade_build_reruns_rc_subset(self):
         path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 0})
         rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
         self.assertEqual(rc, 0, output)
         self.assertIn("PASS F-RC4 x1_hot_upgrade_build_reruns_rc_subset", output)
-        data = self.report(self.NEW)
+        self.assertEqual(self.report(self.NEW), {"build": self.NEW, "passed": True})
+        data = self.detail(self.NEW)
         self.assertEqual(data["build"], self.NEW)
         self.assertNotEqual(data["build"], self.OLD)
         self.assertEqual(data["image_id"], self.IMAGE)
         self.assertTrue(data["passed"])
-        self.assertTrue(data["rc_subset_passed"])
+        self.assertIs(data["test_scenario"], True)
         self.assertEqual([row["fixture"] for row in data["results"]], ["F-CT6", "F-EGR8"])
         self.assertTrue(all(row["result"] == "PASS" and row["build"] == self.NEW for row in data["results"]))
         self.assertEqual(data["results"][0]["entry"], "wp14.py")
-        self.assertIn("wrote rc-subset/" + self.NEW + ".json", output)
+        self.assertIn("wrote rc-subset-test/rc-subset/" + self.NEW + ".json", output)
         module = self.load_gate()
-        argv, entry = module.rc_entry_command("F-EGR8", "release:tag", "test:tag")
+        argv, entry = module.rc_entry_command("F-EGR8", "release:tag", "test:tag", "prod:tag")
         self.assertEqual(entry, "m5-isolation-egress.sh")
-        self.assertEqual(argv[-2:], ["release:tag", "test:tag"])
-        self.assertEqual(len(argv), 4)
+        # The script's own usage: PROD_IMAGE CI_RELEASE_IMAGE CI_TEST_IMAGE.
+        self.assertEqual(argv[-3:], ["prod:tag", "release:tag", "test:tag"])
+        self.assertEqual(len(argv), 5)
         missing, missing_entry = module.rc_entry_command("F-SEC2", "release:tag", "test:tag")
         self.assertIsNone(missing)
         self.assertIsNone(missing_entry)
+
+    def test_real_freeze_status_line_is_the_source_of_the_list(self):
+        module = self.load_gate()
+        line = real_freeze_status(["F-CT6", "F-SEC2", "F-EGR8"])
+        self.assertIn(" installed_unix=1700000000 rc_subset_fixtures=", line)
+        self.assertEqual(module._rc_fixtures(line + "\n"), ["F-CT6", "F-SEC2", "F-EGR8"])
+        self.assertEqual(module._rc_fixtures(real_freeze_status([])), [])
+        self.assertIsNone(module._rc_fixtures("none\n"))
+        self.assertIsNone(module._rc_fixtures(""))
+        self.assertIsNone(module._rc_fixtures(line.rsplit(" ", 1)[0]))
+        # A frozen id with a blank would shorten the list unnoticed; fail closed.
+        self.assertIsNone(module._rc_fixtures(line + " F-EGR1"))
+        self.assertIsNone(module._rc_fixtures(line.replace("F-SEC2", "bad;id")))
+
+    def test_formal_entry_writes_exactly_what_the_report_reads(self):
+        fields = rc_subset_reader_fields()
+        self.assertEqual(fields, {"build", "passed"})
+        rc, output = self.formal({"F-CT6": 0, "F-EGR8": 0})
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.ran_entries(), ["F-CT6", "F-EGR8"])
+        data = self.strict(self.build)
+        self.assertEqual(set(data), fields)
+        self.assertEqual(data, {"build": self.build, "passed": True})
+        details = json.loads((self.exit_dir / "rc-subset-details" / (self.build + ".json")).read_text())
+        self.assertEqual(details["image_id"], self.RELEASE_ID)
+        self.assertIs(details["test_scenario"], False)
+        self.assertEqual([row["result"] for row in details["results"]], ["PASS", "PASS"])
+        self.assertNotIn("TEST_SCENARIO", output)
+        self.assertIn("wrote rc-subset/" + self.build + ".json", output)
+        self.assertFalse((self.exit_dir / "rc-subset-test").exists())
+
+    def test_formal_failure_is_recorded_false_and_prints_release_rollback(self):
+        rc, output = self.formal({"F-CT6": 0, "F-EGR8": 1})
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(self.strict(self.build), {"build": self.build, "passed": False})
+        self.assertEqual(self.ran_entries(), ["F-CT6", "F-EGR8"])
+        self.assertIn("rc_subset_passed=false", output)
+        self.assertIn("thala-ctl exec release rollback", output)
+        self.assertNotIn("rollback-image", output)
+        self.assertFalse(any("rollback" in " ".join(argv) for argv in self.docker.argv()))
+
+    def test_formal_frozen_fixture_without_entry_fails_by_name(self):
+        rc, output = self.formal({"F-CT6": 0}, fixtures=["F-CT6", "F-SEC2", "F-ISO1", "F-EGR1"])
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(self.strict(self.build), {"build": self.build, "passed": False})
+        self.assertIn("fixture=F-SEC2,F-ISO1,F-EGR1", output)
+
+    def test_formal_entry_refuses_without_exit_dir_and_runs_nothing(self):
+        env = {key: value for key, value in self.env.items() if key != "THALA_M5_EXIT_DIR"}
+        before = sorted(path.name for path in self.root.iterdir())
+        rc, output = self.run_gate("--build", self.build, forbid_subprocess=True, env=env)
+        self.assertEqual(rc, self.REFUSED, output)
+        self.assertIn("REFUSED", output)
+        self.assertIn("THALA_M5_EXIT_DIR", output)
+        self.assertNotIn("rc_subset_passed", output)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
+
+    def test_unusable_exit_dir_is_refused_before_any_entry_runs(self):
+        blocker = self.root / "file"
+        blocker.write_text("x", encoding="utf-8")
+        rc, output = self.formal({"F-CT6": 0}, env=dict(self.env, THALA_M5_EXIT_DIR=str(blocker / "out")))
+        self.assertEqual(rc, self.REFUSED, output)
+        self.assertEqual(self.ran_entries(), [])
+
+    def test_test_mode_refuses_without_exit_dir_too(self):
+        env = {key: value for key, value in self.env.items() if key != "THALA_M5_EXIT_DIR"}
+        path = self.scenario(["F-CT6"], {"F-CT6": 0})
+        rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True, env=env)
+        self.assertEqual(rc, self.REFUSED, output)
+        self.assertNotIn("PASS", output)
+
+    def test_formal_entry_refuses_a_scenario_file(self):
+        path = self.scenario(["F-CT6"], {"F-CT6": 0})
+        rc, output = self.run_gate("--build", self.build, scenario=path, forbid_subprocess=True)
+        self.assertEqual(rc, self.REFUSED, output)
+        self.assertIn("THALA_M5_RC_SCENARIO", output)
+        self.assertNotIn("PASS", output)
+        self.assertFalse(self.exit_dir.exists())
+
+    def test_test_mode_needs_a_scenario_file(self):
+        rc, output = self.run_gate("--case", "F-RC4", forbid_subprocess=True)
+        self.assertEqual(rc, self.REFUSED, output)
+        self.assertIn("THALA_M5_RC_SCENARIO", output)
+        self.assertFalse(self.exit_dir.exists())
+
+    def test_formal_entry_refuses_images_that_are_not_the_build(self):
+        for name, images, build in (
+                ("another build id", {}, self.NEW),
+                ("older release image", {"release_tree": "2" * 40}, None),
+                ("test image of another tree", {"test_tree": "2" * 40}, None)):
+            with self.subTest(name):
+                self.images(**images)
+                rc, output = self.formal({"F-CT6": 0}, build=build)
+                self.assertEqual(rc, self.REFUSED, output)
+                self.assertIn("REFUSED", output)
+                self.assertEqual(self.ran_entries(), [])
+                self.assertFalse(self.exit_dir.exists())
+
+    def test_egress_entry_needs_a_prod_image_of_the_same_build(self):
+        self.images(prod_tree="2" * 40)
+        env = dict(self.env, THALA_M5_PROD_IMAGE="prod:tag")
+        rc, output = self.formal({"F-EGR8": 0}, env=env)
+        self.assertEqual(rc, self.REFUSED, output)
+        self.assertEqual(self.ran_entries(), [])
+        self.images()
+        rc, output = self.formal({"F-EGR8": 0}, env=self.env)
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(self.ran_entries(), [])
+        self.assertEqual(self.strict(self.build), {"build": self.build, "passed": False})
+        details = json.loads((self.exit_dir / "rc-subset-details" / (self.build + ".json")).read_text())
+        self.assertEqual(details["results"][0]["reason"], "prod_image_missing")
+
+    def test_fake_template_lists_only_fixtures_with_an_entry(self):
+        fixtures = Path(__file__).with_name("fixtures") / "m5-fault-gate"
+        frozen = json.loads((fixtures / "freeze-template.json").read_text())["rc_subset_fixtures"]
+        module = self.load_gate()
+        self.assertTrue(frozen)
+        for name in frozen:
+            self.assertIsNotNone(module.rc_entry_command(name, "r", "t", "p")[0], name)
+
+    def test_packaged_scenario_uses_the_real_status_format_and_template_list(self):
+        fixtures = Path(__file__).with_name("fixtures") / "m5-fault-gate"
+        frozen = json.loads((fixtures / "freeze-template.json").read_text())["rc_subset_fixtures"]
+        packaged = json.loads((fixtures / "rc-subset-scenario.json").read_text())
+        keys = lambda line: [token.split("=", 1)[0] for token in line.split()]
+        self.assertEqual(keys(packaged["freeze_status"]), keys(real_freeze_status(frozen)))
+        self.assertEqual(self.load_gate()._rc_fixtures(packaged["freeze_status"]), frozen)
+        self.assertEqual(set(packaged["entry_rc"]), set(frozen))
 
     def test_one_fake_failure_stops_and_prints_rollback_without_running_it(self):
         path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 1})
         rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
         self.assertNotEqual(rc, 0, output)
         self.assertIn("rc_subset_passed=false", output)
-        self.assertIn("thala-ctl rollback-image", output)
+        self.assertIn("thala-ctl exec release rollback", output)
         self.assertIn("reason:", output)
         self.assertIn(self.OLD, output)
-        data = self.report(self.NEW)
-        self.assertFalse(data["rc_subset_passed"])
+        self.assertEqual(self.report(self.NEW), {"build": self.NEW, "passed": False})
+        data = self.detail(self.NEW)
         self.assertFalse(data["passed"])
         self.assertEqual(data["build"], self.NEW)
         self.assertEqual([row["result"] for row in data["results"]], ["PASS", "FAIL"])
@@ -5289,13 +5515,13 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         path = self.scenario(fixtures, {name: 0 for name in fixtures})
         rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
         self.assertNotEqual(rc, 0, output)
-        data = self.report(self.NEW)
+        data = self.detail(self.NEW)
         self.assertEqual([row["result"] for row in data["results"]], ["PASS", "FAIL", "FAIL", "FAIL", "PASS"])
         missing = data["results"][1]
         self.assertEqual(missing["fixture"], "F-SEC2")
         self.assertIsNone(missing["entry"])
         self.assertEqual(missing["reason"], "entry_missing")
-        self.assertFalse(data["rc_subset_passed"])
+        self.assertFalse(data["passed"])
         self.assertEqual(len(data["results"]), len(fixtures))
         self.assertTrue(all(row["build"] == self.NEW for row in data["results"]))
 
@@ -5304,35 +5530,32 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
             [],
             freeze_status="freeze=abc rc_build_id=old trial_branch=m5-trial inject_branch=m5-inject",
         )
-        rc, output = self.run_gate("--build", "b1", scenario=path, forbid_subprocess=True)
+        rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
         self.assertNotEqual(rc, 0, output)
-        self.assertIn("thala-ctl rollback-image", output)
+        self.assertIn("thala-ctl exec release rollback", output)
         self.assertIn("rc_subset_fixtures", output)
         self.assertNotIn("PASS", output)
-        data = self.report("b1")
+        self.assertEqual(self.report(self.NEW), {"build": self.NEW, "passed": False})
+        data = self.detail(self.NEW)
         self.assertEqual(data["results"], [])
-        self.assertFalse(data["rc_subset_passed"])
-        self.assertFalse(data["passed"])
-        self.assertEqual(data["build"], "b1")
-        self.assertEqual(data["image_id"], self.RELEASE_ID)
+        self.assertEqual(data["image_id"], self.IMAGE)
 
     def test_empty_subset_does_not_pass_without_a_rerun(self):
         path = self.scenario([], freeze_status="freeze=abc rc_subset_fixtures=")
         rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
         self.assertNotEqual(rc, 0, output)
-        data = self.report(self.NEW)
-        self.assertEqual(data["results"], [])
-        self.assertFalse(data["passed"])
-        self.assertFalse(data["rc_subset_passed"])
+        self.assertEqual(self.report(self.NEW), {"build": self.NEW, "passed": False})
+        self.assertEqual(self.detail(self.NEW)["results"], [])
 
     def test_unreadable_scenario_does_not_fall_through(self):
-        rc, output = self.run_gate("--build", "b1", scenario=self.root / "missing.json", forbid_subprocess=True)
+        rc, output = self.run_gate("--case", "F-RC4", scenario=self.root / "missing.json", forbid_subprocess=True)
         self.assertNotEqual(rc, 0, output)
         self.assertNotIn("PASS", output)
-        self.assertIn("thala-ctl rollback-image", output)
-        data = self.report("b1")
-        self.assertFalse(data["rc_subset_passed"])
-        self.assertEqual(data["results"], [])
+        self.assertIn("thala-ctl exec release rollback", output)
+        written = list((self.exit_dir / "rc-subset-test" / "rc-subset").iterdir())
+        self.assertEqual(len(written), 1)
+        self.assertFalse(json.loads(written[0].read_text())["passed"])
+        self.assertFalse((self.exit_dir / "rc-subset").exists())
 
     def test_shell_failure_prints_rollback_and_does_not_invoke_it(self):
         path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 1})
@@ -5341,14 +5564,12 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
             ["bash", str(M5_SH), "release:tag", "test:tag", "--case", "F-RC4"],
             env=env, capture_output=True, text=True, check=False, timeout=60)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("thala-ctl rollback-image", result.stdout)
+        self.assertIn("thala-ctl exec release rollback", result.stdout)
         self.assertNotIn("not_implemented", result.stdout + result.stderr)
         joined = [" ".join(argv) for argv in self.docker.argv()]
-        self.assertFalse(any("rollback-image" in line for line in joined))
-        data = self.report(self.NEW)
-        self.assertEqual(data["build"], self.NEW)
-        self.assertFalse(data["rc_subset_passed"])
-        self.assertEqual([row["build"] for row in data["results"]], [self.NEW, self.NEW])
+        self.assertFalse(any("rollback" in line for line in joined))
+        self.assertEqual(self.report(self.NEW), {"build": self.NEW, "passed": False})
+        self.assertEqual([row["build"] for row in self.detail(self.NEW)["results"]], [self.NEW, self.NEW])
 
     def test_shell_all_entries_pass_on_the_new_build(self):
         path = self.scenario(["F-CT6", "F-EGR8"], {"F-CT6": 0, "F-EGR8": 0})
@@ -5358,11 +5579,30 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
             env=env, capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS F-RC4 x1_hot_upgrade_build_reruns_rc_subset", result.stdout)
-        data = self.report(self.NEW)
-        self.assertTrue(data["rc_subset_passed"])
-        self.assertTrue(data["passed"])
+        self.assertEqual(self.report(self.NEW), {"build": self.NEW, "passed": True})
+        data = self.detail(self.NEW)
         self.assertEqual(len(data["results"]), 2)
         self.assertTrue(all(row["result"] == "PASS" and row["build"] == self.NEW for row in data["results"]))
+
+    def test_shell_case_uses_the_packaged_scenario_and_marks_its_output(self):
+        result = subprocess.run(
+            ["bash", str(M5_SH), "release:tag", "test:tag", "--case", "F-RC4"],
+            env=self.env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("TEST_SCENARIO", result.stdout)
+        self.assertFalse((self.exit_dir / "rc-subset").exists())
+
+    def test_shell_formal_entry_rejects_the_scenario_and_the_wrong_image(self):
+        path = self.scenario(["F-CT6"], {"F-CT6": 0})
+        for name, extra, build in (("scenario", {"THALA_M5_RC_SCENARIO": str(path)}, self.build),
+                                   ("wrong image", {}, self.NEW)):
+            with self.subTest(name):
+                result = subprocess.run(
+                    ["bash", str(M5_SH), "release:tag", "test:tag", "--rc-subset", "--build", build],
+                    env=dict(self.env, **extra), capture_output=True, text=True, check=False, timeout=60)
+                self.assertEqual(result.returncode, self.REFUSED, result.stdout + result.stderr)
+                self.assertIn("REFUSED", result.stderr)
+                self.assertFalse(self.exit_dir.exists())
 
 
 class ExitGateContainerTests(unittest.TestCase):

@@ -4193,6 +4193,21 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 28. **2026-11-03，編排者（WP8 isolation_incident 不關包絡閘、resume 不得結束該 span）**。單獨的 isolation_incident open span 不得使 `trial_envelope` 關閘永不解除，也不得讓 resume 結束它。包絡觀測在決定是否維持 IntakeClosed／Drain 時排除 `SuspensionCauseKind::IsolationIncident`；尚有其他 cause 的 open span 時閘門照舊。CLI `trial envelope resume` 見該 cause 即 stderr `REFUSED：isolation_incident 暫停只能透過 trial isolation resolve 結束`（退出 3），不讀對照臂、不呼叫 store resume。store `resume_suspension` 在跑用量覆核前拒絕，訊息含「隔離事故必須經 isolation resolve 裁決」，不改 span、閘門、觀測或 facts。該 span 只由 `uid_lease` 同步：無 active 凍結則不開；有未裁決事故且沒有其他 open span 才開（理由「存在尚未裁決的隔離事故」）；已有其他 cause 則吸收、不開第二筆；未裁決清空後只結束 isolation cause 的 open span（理由「所有隔離事故均已裁決」）。`start_suspension_if_none` 仍拒絕任何既有 open span。adjusted 時間仍只扣 `envelope_trial_usage`（§9.6 第 4 點 (f)、第 5 點）。
 29. **2026-11-03，編排者（WP8 AgentExited retry 的 fixture 同形收取）**。`m5_iso12_frozen_agent_exited_retry_recovers_after_sampler` 在非 root 下穩定失敗，BeforeAgent 變體通過。根因是 fixture 沒有模擬 Core 的 harvest 交易，舊 UID 一直被持有；產品無此缺陷。fixture 改以與 production 同形的 `harvest_job_result`（`JobOutcome::Failed(Sandbox)`、`ResultAcceptance::Applied`）收取，其後的 UID tick 才釋放。spawn、乾淨探針、harvest 與清理前 UID 仍持有、resume 被拒等斷言保留，不得放寬。store／CLI 的 resume 拒絕與 span 開關另由 §12 所列 `m5_iso12_*` 守護。本文件包不改測試。
 
+#### WP6 實作期裁決（WP1 跨包責任追認）
+
+1. **2026-10-22，編排者（WP1 r1）：報表責任**。F-RPT5／F-RPT11 歸 WP6；F-CLK3／F-CLK4／F-CLK7 的 `Timeout`／`Unmeasurable` 推導亦歸 WP6。相關報表測試為 `x2_zero_intervention_pct_denominator_is_all_items` 與 `x2_zero_intervention_numerator_merged_only`；時間結果依 `raw_wall_secs` 與時間戳是否缺失推導。
+2. **2026-10-22，編排者（WP1 r1）：並行視窗責任**。F-PAR5／F-PAR10 歸 WP3；`ParallelWindowView` 為 store 唯讀查詢責任。
+3. **2026-10-22，編排者（WP1 r1）：容量責任**。`SlotUsage` 的 per-provider additive 欄位由 WP7 接線時補上；`job.rs` 的容量委派亦歸 WP7。
+4. **2026-10-22，編排者（WP1 r1）：純函式未涵蓋事實的補足責任**。`validate_submit_m5`、`child_spawn_evaluation`、`container_egress_verdict` 未承載的 smoke、lane、uid 判定，分別由 WP4、WP16、WP8 在 store／daemon 層補足。
+5. **2026-10-22，編排者（WP1 r1）：pi provider 設定責任**。`pi_provider_flag`／`provider_env_allowed` 歸 WP9，依 SP2 處理，程式位置為 `agent.rs`。
+6. **2026-10-22，編排者（WP1 r1）：provider payload 暫行契約**。接受 `outbound_payload_for` 的既定輸入形狀與 `normalize_provider_reply` 的暫行 schema；WP14／SP6 如需改變須回報，不由本裁決擴張 schema。
+7. **2026-10-22，編排者（WP1 r1）：差異回報解讀**。只列不符項；結果為空即表示一致。
+8. **2026-10-22，編排者（WP1 r1）：子授權版本解讀**。子授權 version 採現值＋1。
+9. **2026-10-22，編排者（WP1 r1）：子 claim 骨架責任**。`Producer::CreateChild` 骨架由 WP16 取代。
+10. **2026-10-22，編排者（WP1 r1）：readiness 解讀**。18 項缺任一即不就緒；`evaluate_readiness` 要求每項均出現且沒有 Fail。
+11. **2026-10-22，編排者（WP1 r1）：F-JPV5 範圍**。F-JPV5 僅含純函式半邊；provider 端契約與測試不據此視為已交付。
+12. **2026-10-22，編排者（WP1 r1）：DoctorKind 數量更正**。當時 M5 的 `DoctorKind` 實為 19 個變體；工作包表所列 13 是舊數字。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 116 個是原定稿的機械抽取清單，不代表本次合併後公開型別總數。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。

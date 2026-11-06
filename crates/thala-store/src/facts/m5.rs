@@ -156,6 +156,45 @@ pub fn load_measurement_freezes(
     .collect()
 }
 
+/// 作廢凍結的 digest、作廢序號與原因；保留實際作廢順序，不以 unix 時刻推估。
+pub fn load_measurement_freeze_supersessions(
+    connection: &Connection,
+) -> Result<Vec<(Digest, Seq, String)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT freeze_digest, superseded_seq, superseded_reason
+         FROM measurement_freezes WHERE active = 0 ORDER BY superseded_seq, freeze_digest",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (digest, seq, reason) = row?;
+        Ok((untag!(&digest)?, seq_of(seq)?, reason))
+    })
+    .collect()
+}
+
+/// 根 claim 的提交序號；build 區間以 claims.created_seq 分組，子 claim 不另算 item。
+pub fn load_root_claim_submission_seqs(
+    connection: &Connection,
+) -> Result<BTreeMap<ClaimId, Seq>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id, created_seq FROM claims WHERE parent_claim_id IS NULL ORDER BY claim_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    rows.map(|row| {
+        let (claim, seq) = row?;
+        Ok((ClaimId::from(claim), seq_of(seq)?))
+    })
+    .collect()
+}
+
 /// active 凍結與其安裝時刻；無 active 凍結 → None。
 pub fn load_active_measurement_freeze(
     connection: &Connection,

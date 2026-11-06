@@ -1,0 +1,443 @@
+# M5 pair-run 對照臂主體（規格 §7.4 第 1～4 點；r7 m5-owner-42：對照臂做配對表中的相鄰 issue）。
+# 對照臂不經 Thala、不入 SQLite、不吃 UID 租約：一次性容器以 RC image id 起，只掛 scratch；容器內從凍結
+# base_commit clone、跑 subagent、跑 base 釘住的同一整合 gate、在 scratch clone 本機 merge。scratch clone
+# 不留 remote，對受管 repo 與 GitHub 零寫入。自動化與 m5.sh 分派待 WP4-04；不得直接接上。
+
+# F-BM6：純判定（同一包絡單位的剩餘、Thala 臂估計、對照臂估計）。接線待 WP4-04。
+# Python 整數避免 shell 有號加法溢位；不讀狀態、不呼叫 docker、不啟動任一臂。
+thala_ctl_m5_pair_run_check_envelope() {
+  python3 -I - "$@" <<'PY'
+import re, sys
+args = sys.argv[1:]
+if len(args) != 3 or any(not re.fullmatch(r"[0-9]{1,20}", value) for value in args):
+    print("REFUSED：包絡剩餘與兩臂估計必須為非負整數")
+    sys.exit(3)
+remaining, thala, control = map(int, args)
+if max(remaining, thala, control) > 2**64 - 1 or remaining < thala + control:
+    print("REFUSED：包絡剩餘不足兩臂估計")
+    sys.exit(3)
+PY
+}
+
+# 凍結路由的 builder（同 cli_m5::trial_preflight::route_roster）；pi 只有 Vertex 的 gemini-4-argon。
+thala_ctl_m5_pair_run_route_ok() {
+  case "$1:$2" in
+    full:claude/claude-haiku-5-5 | no_copilot:claude/claude-haiku-5-5) ;;
+    full:pi/gemini-4-argon | no_copilot:pi/gemini-4-argon) ;;
+    full:copilot/mai-code-1.1-flash) ;;
+    *) return 1 ;;
+  esac
+}
+
+# host 憑證來源（sync-creds 的 §3.3 路徑）與 scratch HOME 內 harness wrapper 讀取的位置。
+thala_ctl_m5_pair_run_cred() {
+  case "$1" in
+    claude) printf '%s %s\n' claude/.credentials.json .claude/.credentials.json ;;
+    pi) printf '%s %s\n' pi/vertex-key pi/vertex-key ;;
+    copilot) printf '%s %s\n' copilot/token copilot/token ;;
+  esac
+}
+
+# evidence 的 freeze.json 必須就是 active 凍結（digest、build-id 與三分支相同）。
+# 印出 source_repo、base_commit、route_version；不符退出 3，讀不到或格式不符退出 4。
+thala_ctl_m5_pair_run_freeze() {
+  python3 -I - "$@" <<'PY'
+import json, os, re, sys
+path, digest, build, trial, inject, evidence = sys.argv[1:]
+try:
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise ValueError("freeze.json")
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    sys.exit(4)
+if not isinstance(data, dict):
+    sys.exit(4)
+repo, base, route = data.get("source_repo"), data.get("base_commit"), data.get("route_version")
+if not (
+    isinstance(repo, str)
+    and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+    and isinstance(base, str)
+    and re.fullmatch(r"[0-9a-f]{40}", base)
+    and route in ("full", "no_copilot")
+):
+    sys.exit(4)
+frozen = tuple(data.get(key) for key in ("freeze_digest", "rc_build_id", "trial_branch", "inject_branch", "evidence_branch"))
+if frozen != (digest, build, trial, inject, evidence):
+    sys.exit(3)
+print(repo)
+print(base)
+print(route)
+PY
+}
+
+# gh issue view 的 JSON → subagent 的任務文字（只取 title、body）。
+thala_ctl_m5_pair_run_prompt() {
+  python3 -I - "$@" <<'PY'
+import json, sys
+issue, source, dest = sys.argv[1:]
+with open(source, encoding="utf-8") as handle:
+    data = json.load(handle)
+title, body = data.get("title"), data.get("body")
+if not isinstance(title, str) or not isinstance(body, str):
+    sys.exit(4)
+with open(dest, "w", encoding="utf-8") as handle:
+    handle.write(
+        "你是 M5 對照臂的 direct subagent。目前目錄是停在 base commit 的 git repo。\n"
+        f"請完成下列 GitHub issue #{issue}，把變更 commit 在目前分支；不要新增 remote，也不要推送。\n\n"
+        f"標題：{title}\n\n{body}\n"
+    )
+PY
+}
+
+# 容器內命令。參數：scratch、clone 來源、base、RC source tree、harness、model、merge strategy、
+# 映像內 harness 定義、harness 版本檔、pi provider。退出 3＝base 與 RC image 不符，4＝基礎設施失敗。
+thala_ctl_m5_pair_run_container_script() {
+  cat <<'SH'
+set -euo pipefail
+scratch="$1" source_url="$2" base="$3" tree="$4" harness="$5" model="$6" strategy="$7"
+definition="$8" versions="$9" provider="${10}"
+repo="$scratch/repo" out="$scratch/out"
+export HOME="$scratch/home" GIT_TERMINAL_PROMPT=0
+export GIT_AUTHOR_NAME=thala-m5-control GIT_AUTHOR_EMAIL=m5-control@thala.invalid
+export GIT_COMMITTER_NAME=thala-m5-control GIT_COMMITTER_EMAIL=m5-control@thala.invalid
+mkdir -p "$out" "$scratch/skills"
+
+# 1. 從凍結 base_commit clone；base 的 tree 必須等於 RC image 的 source tree（同凍結 (i)）。
+git clone --quiet --no-checkout -- "$source_url" "$repo" || exit 4
+git -C "$repo" checkout --quiet --detach "$base" || exit 4
+[[ "$(git -C "$repo" rev-parse "$base^{tree}")" == "$tree" ]] || exit 3
+# 不留 remote：scratch clone 無處可寫回，也不 fetch 回受管 repo。
+git -C "$repo" remote remove origin
+# 整合 gate 定義釘在 base；subagent 改工作分支上的副本不影響判定。
+git -C "$repo" show "$base:scripts/gates.sh" > "$scratch/gate.sh" || exit 4
+version="$(python3 -I - "$versions" "$harness" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    value = json.load(handle).get(sys.argv[2])
+if not isinstance(value, str) or not value.strip():
+    sys.exit(4)
+print(value.strip())
+PY
+)" || exit 4
+git -C "$repo" checkout --quiet -b m5-control-work
+
+# 2. subagent：argv 取自映像內與 Thala 相同的 harness 定義（launch_argv）。
+python3 -I - "$definition" "$harness" "$model" "$scratch/skills" "$provider" "$scratch/prompt.md" > "$scratch/argv" <<'PY' || exit 4
+import json, re, sys
+definition, harness, model, skills, provider, prompt_path = sys.argv[1:]
+with open(definition, encoding="utf-8") as handle:
+    data = json.load(handle)
+if data.get("harness") != harness:
+    sys.exit(4)
+with open(prompt_path, encoding="utf-8") as handle:
+    prompt = handle.read()
+values = {"model": model, "skills": skills, "provider": provider, "prompt": prompt}
+placeholder = re.compile(r"\{([a-z_]+)\}")
+template = data["launch_argv"]
+names = {name for item in template for name in placeholder.findall(item)}
+if not names <= values.keys() or ("provider" in names and not provider):
+    sys.exit(4)
+argv = [placeholder.sub(lambda match: values[match.group(1)], item) for item in template]
+mode = "argv" if "prompt" in names else "stdin"
+sys.stdout.write("\0".join([mode] + argv) + "\0")
+PY
+mapfile -d '' -t argv < "$scratch/argv"
+mode="${argv[0]}"
+argv=("${argv[@]:1}")
+harness_exit=0
+if [[ "$mode" == argv ]]; then
+  (cd "$repo" && "$harness" "${argv[@]}") < /dev/null > "$out/events.jsonl" 2> "$out/harness.stderr" || harness_exit=$?
+else
+  (cd "$repo" && "$harness" "${argv[@]}") < "$scratch/prompt.md" > "$out/events.jsonl" 2> "$out/harness.stderr" || harness_exit=$?
+fi
+
+# 3. 整合 gate 與 4. scratch merge：以相同 strategy 合進停在 base 的 target，gate 不過就退回 base。
+git -C "$repo" add -A
+git -C "$repo" diff --cached --quiet || git -C "$repo" commit --quiet --no-verify -m "m5 control arm"
+work="$(git -C "$repo" rev-parse HEAD)"
+changed=false mergeable=false gate=false merged=false
+if [[ "$work" != "$base" ]]; then
+  changed=true
+  git -C "$repo" checkout --quiet -B m5-control-target "$base"
+  case "$strategy" in
+    merge_commit)
+      git -C "$repo" merge --quiet --no-ff --no-edit "$work" && mergeable=true
+      ;;
+    squash)
+      git -C "$repo" merge --quiet --squash "$work" \
+        && git -C "$repo" commit --quiet --no-verify -m "m5 control arm (squash)" && mergeable=true
+      ;;
+    rebase)
+      if git -C "$repo" rebase --quiet "$base" "$work"; then
+        rebased="$(git -C "$repo" rev-parse HEAD)"
+        git -C "$repo" checkout --quiet -B m5-control-target "$base" \
+          && git -C "$repo" merge --quiet --ff-only "$rebased" && mergeable=true
+      fi
+      ;;
+  esac
+  if [[ "$mergeable" == true ]]; then
+    if (cd "$repo" && bash "$scratch/gate.sh" "$repo" all) > "$out/gate.log" 2>&1; then
+      gate=true merged=true
+    else
+      git -C "$repo" reset --quiet --hard "$base"
+    fi
+  fi
+fi
+
+python3 -I - "$out/result.json" "$version" "$harness_exit" "$changed" "$mergeable" "$gate" "$merged" <<'PY'
+import json, sys
+path, version, code, changed, mergeable, gate, merged = sys.argv[1:]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump({
+        "harness_version": version,
+        "harness_exit": int(code),
+        "changed": changed == "true",
+        "mergeable": mergeable == "true",
+        "integration_gate_passed": gate == "true",
+        "scratch_merged": merged == "true",
+    }, handle)
+PY
+SH
+}
+
+# 容器結果 → raw 事件檔（原樣）與 ControlSampleRecord 樣本；已存在退出 3，結果不完整退出 4。
+# token 欄暫記 Unobservable 與 0：解析入口待容器內 thala（缺口 11），不在 shell 重寫解析。
+thala_ctl_m5_pair_run_record() {
+  python3 -I - "$@" <<'PY'
+import hashlib, json, os, sys
+(out, evidence, sample_rel, raw_rel, repo, pair_issue, control_issue, harness, model,
+ image, base, started, finished, load_milli) = sys.argv[1:]
+
+def regular(path):
+    return os.path.isfile(path) and not os.path.islink(path)
+
+result_path = os.path.join(out, "result.json")
+events_path = os.path.join(out, "events.jsonl")
+if not (regular(result_path) and regular(events_path)):
+    sys.exit(4)
+try:
+    with open(result_path, encoding="utf-8") as handle:
+        result = json.load(handle)
+    with open(events_path, "rb") as handle:
+        raw = handle.read()
+except (OSError, ValueError):
+    sys.exit(4)
+flags = ("changed", "mergeable", "integration_gate_passed", "scratch_merged")
+if (
+    not isinstance(result, dict)
+    or not isinstance(result.get("harness_version"), str)
+    or type(result.get("harness_exit")) is not int
+    or any(type(result.get(flag)) is not bool for flag in flags)
+):
+    sys.exit(4)
+
+sample = {
+    "pair": {"repo": repo, "issue": pair_issue},
+    "control_issue": int(control_issue) if control_issue else None,
+    "arm": "direct_subagent",
+    "agent_model": {"harness": harness, "model": model},
+    "reviewer": {"harness": "", "model": ""},
+    "usage_source": "unobservable",
+    "raw_usage_digest": hashlib.sha256(raw).hexdigest(),
+    "size_bucket": "",
+    "harness_version": result["harness_version"],
+    "image_id": image,
+    "base_commit": base,
+    "started_unix": int(started),
+    "finished_unix": int(finished),
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "requests": 0,
+    "first_review_passed": False,
+    "mergeable": result["mergeable"],
+    "integration_gate_passed": result["integration_gate_passed"],
+    "scratch_merged": result["scratch_merged"],
+    "regression_found": None,
+    "rework_rounds": 0,
+    "interventions": 0,
+    "load_avg_start_milli": int(load_milli),
+    "notes": (
+        f"pair-run：harness_exit={result['harness_exit']}、changed={str(result['changed']).lower()}；"
+        "token 欄暫記 unobservable（待容器內解析入口，缺口 11）；reviewer 複驗與 size_bucket 尚未填"
+    ),
+}
+group = os.path.join(evidence, "control-group")
+raw_path = os.path.join(evidence, raw_rel)
+sample_path = os.path.join(evidence, sample_rel)
+try:
+    for directory in (group, os.path.join(group, "raw")):
+        if os.path.islink(directory):
+            sys.exit(4)
+        os.makedirs(directory, exist_ok=True)
+    with open(raw_path, "xb") as handle:
+        handle.write(raw)
+    try:
+        with open(sample_path, "x", encoding="utf-8") as handle:
+            handle.write(json.dumps(sample, ensure_ascii=False, indent=2) + "\n")
+    except BaseException:
+        os.unlink(raw_path)
+        raise
+except FileExistsError:
+    sys.exit(3)
+except OSError:
+    sys.exit(4)
+print(
+    f"raw={raw_rel} integration_gate_passed={str(result['integration_gate_passed']).lower()}"
+    f" scratch_merged={str(result['scratch_merged']).lower()}"
+)
+PY
+}
+
+thala_ctl_m5_pair_run() {
+  local issue="" pair_of="" harness="" model="" strategy="merge_commit"
+  while (($# > 0)); do
+    case "$1" in
+      -h | --help)
+        printf 'OK m5 pair-run --issue N [--pair-of M] --harness H --model M [--merge-strategy merge_commit|squash|rebase]\n'
+        return 0
+        ;;
+      --issue | --pair-of | --harness | --model | --merge-strategy)
+        (($# >= 2)) || thala_ctl_usage "pair-run $1 需要值"
+        case "$1" in
+          --issue) issue="$2" ;;
+          --pair-of) pair_of="$2" ;;
+          --harness) harness="$2" ;;
+          --model) model="$2" ;;
+          --merge-strategy) strategy="$2" ;;
+        esac
+        shift 2
+        ;;
+      *) thala_ctl_usage "pair-run 參數未知" ;;
+    esac
+  done
+  [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || thala_ctl_usage "pair-run 需要 --issue N（正整數）"
+  [[ -z "$pair_of" || "$pair_of" =~ ^[1-9][0-9]{0,9}$ ]] || thala_ctl_usage "pair-run --pair-of 必須是正整數"
+  case "$harness" in
+    claude | pi | copilot) ;;
+    *) thala_ctl_usage "pair-run --harness 只接受 claude、pi、copilot" ;;
+  esac
+  [[ "$model" =~ ^[A-Za-z0-9._-]+$ ]] || thala_ctl_usage "pair-run 需要 --model"
+  case "$strategy" in
+    merge_commit | squash | rebase) ;;
+    *) thala_ctl_usage "pair-run --merge-strategy 只接受 merge_commit、squash、rebase" ;;
+  esac
+  [[ -n "${THALA_M5_EVIDENCE_DIR:-}" ]] || thala_ctl_usage "缺少 THALA_M5_EVIDENCE_DIR（evidence 根目錄）"
+  local evidence="$THALA_M5_EVIDENCE_DIR"
+  [[ -d "$evidence" && ! -L "$evidence" ]] || thala_ctl_usage "THALA_M5_EVIDENCE_DIR 不是目錄"
+  thala_ctl_require THALA_HOST_ROOT
+
+  # 1. 凍結：active 凍結取自 trial freeze status；base_commit 與路由取自同 digest 的 evidence freeze.json。
+  local status_out="" rc=0
+  status_out="$(thala_ctl_exec_raw trial freeze status 2>/dev/null)" || rc=$?
+  ((rc == 0)) || thala_ctl_failed "讀不到凍結（trial freeze status 退出 ${rc}）"
+  [[ "$status_out" != none ]] || thala_ctl_refused "沒有 active 凍結"
+  local pattern='^freeze=([0-9a-f]{64}) rc_build_id=([0-9a-f]{64}) trial_branch=([^[:space:]]+) inject_branch=([^[:space:]]+) evidence_branch=([^[:space:]]+) installed_unix=[0-9]+$'
+  [[ "$status_out" =~ $pattern ]] || thala_ctl_failed "凍結狀態格式不符"
+  local rc_build_id="${BASH_REMATCH[2]}" frozen_out=""
+  rc=0
+  frozen_out="$(thala_ctl_m5_pair_run_freeze "$evidence/freeze.json" "${BASH_REMATCH[1]}" "$rc_build_id" \
+    "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}" 2>/dev/null)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) thala_ctl_refused "evidence 的 freeze.json 與 active 凍結不符" ;;
+    *) thala_ctl_failed "evidence 的 freeze.json 讀不到或格式不符" ;;
+  esac
+  local -a frozen=()
+  mapfile -t frozen <<< "$frozen_out"
+  ((${#frozen[@]} == 3)) || thala_ctl_failed "evidence 的 freeze.json 格式不符"
+  local source_repo="${frozen[0]}" base_commit="${frozen[1]}" route="${frozen[2]}"
+  thala_ctl_m5_pair_run_route_ok "$route" "$harness/$model" \
+    || thala_ctl_refused "${harness}/${model} 不在凍結路由（${route}）的 builder 內"
+
+  # RC image：執行中容器的 image id（不是 tag），其 source tree 推得的 build-id 必須等於凍結。
+  local image="" tree="" build=""
+  image="$(docker inspect --format '{{.Image}}' "$THALA_CONTAINER" 2>/dev/null || true)"
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || thala_ctl_failed "取不到執行中容器的 RC image id"
+  tree="$(thala_ctl_m5_capture_label "$image" org.opencontainers.image.revision)"
+  [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || thala_ctl_failed "RC image 缺 source tree label"
+  build="$(thala_ctl_m5_build_id "$tree" 2>/dev/null)" || thala_ctl_failed "無法計算 RC build-id"
+  [[ "$build" == "$rc_build_id" ]] || thala_ctl_refused "執行中容器的 image 不是凍結的 RC build"
+
+  # <pair> 與 report 讀回的檔名相同（repo 的 / 換成 #）；同一配對只跑一次，不覆寫、不挑選。
+  local pair_issue="${pair_of:-$issue}" control_issue=""
+  [[ -z "$pair_of" ]] || control_issue="$issue"
+  local pair="${source_repo//\//#}#${pair_issue}"
+  local sample_rel="control-group/${pair}.json" raw_rel="control-group/raw/${pair}.direct-subagent.jsonl"
+  if [[ -e "$evidence/$sample_rel" || -L "$evidence/$sample_rel" || -e "$evidence/$raw_rel" || -L "$evidence/$raw_rel" ]]; then
+    thala_ctl_refused "對照樣本 ${sample_rel} 已存在（不覆寫、不重跑）"
+  fi
+  local cred_src="" cred_dest=""
+  read -r cred_src cred_dest < <(thala_ctl_m5_pair_run_cred "$harness")
+  [[ -f "$THALA_HOST_ROOT/creds/$cred_src" && ! -L "$THALA_HOST_ROOT/creds/$cred_src" ]] \
+    || thala_ctl_refused "缺少 ${harness} 憑證（先執行 sync-creds）"
+
+  # scratch：任務文字、暫置憑證與容器輸出；結束即刪。
+  local work="" scratch=""
+  work="$(thala_ctl_m5_work_dir)" || thala_ctl_failed "無法建立 scratch"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- $(printf '%q' "$work")" EXIT
+  scratch="$work/scratch"
+  mkdir -p "$scratch/home/$(dirname "$cred_dest")" "$scratch/out"
+  gh issue view "$issue" --repo "$source_repo" --json title,body > "$work/issue.json" 2>/dev/null \
+    || thala_ctl_failed "讀不到 issue #${issue}"
+  thala_ctl_m5_pair_run_prompt "$issue" "$work/issue.json" "$scratch/prompt.md" 2>/dev/null \
+    || thala_ctl_failed "issue #${issue} 的內容格式不符"
+  cp -- "$THALA_HOST_ROOT/creds/$cred_src" "$scratch/home/$cred_dest" 2>/dev/null \
+    || thala_ctl_failed "無法暫置 ${harness} 憑證"
+  chmod 0600 "$scratch/home/$cred_dest"
+
+  local load="" load_milli=""
+  if [[ -r /proc/loadavg ]]; then
+    read -r load _ < /proc/loadavg || true
+  fi
+  [[ "$load" =~ ^[0-9]+(\.[0-9]+)?$ ]] || thala_ctl_failed "讀不到 /proc/loadavg"
+  load_milli="$(python3 -I -c 'import sys; print(min(round(float(sys.argv[1]) * 1000), 4294967295))' "$load")"
+
+  # 2. 一次性容器：只掛 scratch；不掛受管 repo、state 或其他 volume。
+  local provider=""
+  [[ "$harness" != pi ]] || provider=google-vertex
+  local -a run_args=(
+    run --rm
+    --entrypoint bash
+    --user "$(id -u):$(id -g)"
+    --read-only
+    --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777
+    --cap-drop=ALL
+    --security-opt no-new-privileges
+    --mount "type=bind,src=${scratch},dst=/scratch"
+    --workdir /scratch
+  )
+  if [[ -n "${THALA_DOCKER_NETWORK:-}" ]]; then
+    run_args+=(--network "$THALA_DOCKER_NETWORK")
+  fi
+  run_args+=(
+    "$image" -c "$(thala_ctl_m5_pair_run_container_script)" thala-m5-pair-run
+    /scratch "https://github.com/${source_repo}.git" "$base_commit" "$tree" "$harness" "$model" "$strategy"
+    "/usr/share/thala/harness/${harness}.json" /opt/thala/harness-versions.json "$provider"
+  )
+  local started="" finished="" run_rc=0
+  started="$(date +%s)"
+  docker "${run_args[@]}" > "$work/container.log" 2>&1 || run_rc=$?
+  finished="$(date +%s)"
+  case "$run_rc" in
+    0) ;;
+    3) thala_ctl_refused "base_commit 的 tree 與 RC image 的 source tree 不符" ;;
+    *) thala_ctl_failed "一次性容器失敗（退出碼 ${run_rc}）" ;;
+  esac
+
+  # 5～6. raw 事件檔原樣存證、digest 與樣本。
+  local summary=""
+  rc=0
+  summary="$(thala_ctl_m5_pair_run_record "$scratch/out" "$evidence" "$sample_rel" "$raw_rel" \
+    "$source_repo" "$pair_issue" "$control_issue" "$harness" "$model" "$image" "$base_commit" \
+    "$started" "$finished" "$load_milli" 2>/dev/null)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) thala_ctl_refused "對照樣本 ${sample_rel} 已存在（不覆寫）" ;;
+    *) thala_ctl_failed "一次性容器的結果不完整，未寫樣本" ;;
+  esac
+  printf 'OK pair-run %s\n%s\n' "$sample_rel" "$summary"
+}

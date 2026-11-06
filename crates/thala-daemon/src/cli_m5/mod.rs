@@ -29,6 +29,7 @@ mod isolation;
 mod m5_root;
 /// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
 pub mod ops;
+pub mod report;
 /// WP12：tier 選模判定的 `inspect`/`status` 顯示（規格 §10.2 第 3 點、F-TIER5）。
 pub(crate) mod tier;
 /// WP4-10：試跑額度包絡觀測 tick（integration test 直接呼叫，故為 pub）。
@@ -55,8 +56,8 @@ pub(crate) enum M5Command {
     Trial(trial::TrialArgs),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
     Intervene(intervene::InterveneArgs),
-    #[command(about = "試跑報表與定稿（尚未實作）", hide = true)]
-    Report(StubArgs),
+    #[command(about = "試跑 cohort 報表、成本對照與定稿")]
+    Report(report::ReportArgs),
     #[command(about = "shadow 匯出與稽核（尚未實作）", hide = true)]
     Shadow(StubArgs),
     #[command(about = "ops 鏈簽收（由 thala-ctl hook 呼叫，不給人工使用）")]
@@ -88,7 +89,8 @@ impl M5Command {
             Self::M5 { command } => command.run(config),
             Self::Intervene(args) => intervene::run(args, config, environment),
             Self::Ops(args) => ops::run(args, config, environment),
-            Self::Report(_) | Self::Shadow(_) => {
+            Self::Report(args) => report::run(args, config, environment),
+            Self::Shadow(_) => {
                 let _ = (config, environment);
                 Err(CliError::Input(NOT_IMPLEMENTED))
             }

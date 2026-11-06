@@ -132,7 +132,12 @@ fn read_directory(path: &Path, secrets: &mut Vec<Vec<u8>>, skipped: &mut usize) 
 
 fn push_file(path: &Path, secrets: &mut Vec<Vec<u8>>, skipped: &mut usize) {
     match fs::read(path) {
-        Ok(bytes) => secrets.push(bytes),
+        Ok(bytes) => {
+            let secret = bytes.trim_ascii_end();
+            if secret.len() >= 16 {
+                secrets.push(secret.to_vec());
+            }
+        }
         Err(_) => *skipped += 1,
     }
 }
@@ -164,7 +169,21 @@ fn listed_hit(haystack: &[u8], ctx: &SecretScanContext) -> bool {
             .any(|prefix| bytes_contain(haystack, prefix.as_bytes()))
         || TOKEN_PREFIXES
             .iter()
-            .any(|prefix| bytes_contain(haystack, prefix.as_bytes()))
+            .any(|prefix| token_prefix_hit(haystack, prefix.as_bytes()))
+}
+
+fn token_prefix_hit(haystack: &[u8], prefix: &[u8]) -> bool {
+    !prefix.is_empty()
+        && haystack
+            .windows(prefix.len())
+            .enumerate()
+            .any(|(index, window)| {
+                window == prefix && (index == 0 || !is_ascii_word_byte(haystack[index - 1]))
+            })
+}
+
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 fn string_hit(text: &str, ctx: &SecretScanContext) -> bool {
@@ -366,6 +385,53 @@ mod tests {
     }
 
     #[test]
+    fn m5_wp14_scan_token_prefix_requires_boundary() {
+        let ctx = context(Vec::new());
+        for probe in [
+            "task-1", "risk-2", "disk-3", "xsk-abc", "_sk-abc", "9sk-abc", "xghp_abc",
+        ] {
+            assert_eq!(
+                outbound_secret_scan(&json_string(probe), &ctx),
+                Ok(()),
+                "{probe}"
+            );
+        }
+        for probe in [
+            "sk-abc",
+            "key=sk-abc",
+            "\"sk-abc",
+            " sk-abc",
+            "ghp_abc",
+            "=github_pat_abc",
+            "(AIzaFakeKey",
+            ".ya29.fake",
+        ] {
+            assert_eq!(
+                outbound_secret_scan(&json_string(probe), &ctx),
+                Err(JudgmentPayloadRefusalReason::SecretScanHit),
+                "{probe}"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_wp14_scan_secret_file_trailing_newline() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let creds = root.path().join("creds");
+        fs::create_dir(&creds).expect("creds");
+        fs::write(creds.join("key"), b"secret-value-at-least-16\n  \t").expect("key");
+        fs::write(creds.join("short"), b"short\n").expect("short key");
+        fs::write(creds.join("empty"), b"\n \t").expect("empty key");
+
+        let ctx = SecretScanContext::from_dirs(&[creds.as_path()], &[] as &[&str]);
+        assert_eq!(ctx.secrets, vec![b"secret-value-at-least-16".to_vec()]);
+        assert_eq!(
+            outbound_secret_scan(&json_string("body: secret-value-at-least-16"), &ctx),
+            Err(JudgmentPayloadRefusalReason::SecretScanHit)
+        );
+    }
+
+    #[test]
     fn m5_wp14_scan_empty_secret_never_matches_everything() {
         let ctx = context(vec![Vec::new(), SENTINEL.as_bytes().to_vec()]);
         for body in legitimate_bodies() {
@@ -391,7 +457,7 @@ mod tests {
 
         let loaded = SecretScanContext::from_dirs(&[creds.as_path()], &["/tmp/wp14-job-home"]);
         assert_eq!(loaded.skipped_files(), 0);
-        assert!(loaded.secrets.iter().any(Vec::is_empty));
+        assert!(!loaded.secrets.iter().any(Vec::is_empty));
         assert!(loaded
             .secrets
             .iter()

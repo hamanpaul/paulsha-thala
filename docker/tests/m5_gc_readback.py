@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""M5 §11.5 host 前置檢查與 evidence 保存；只經 thala-ctl 操作。
-
-受管 repo 快照入口尚缺，正式執行會在 exec-root 前 REFUSED。
-"""
+"""M5 §11.5 host 前置檢查與 evidence 保存；只經 thala-ctl 操作。"""
 
 import argparse
 from datetime import datetime, timezone
@@ -62,13 +59,12 @@ def _precheck(ctl: str) -> None:
         raise _Refused("drain 尚未生效")
 
 
-def _snapshot_managed_repo(ctl: str) -> None:
-    # m5-owner-52 requires a managed-repo snapshot. restore-backup.sh restores
-    # only SQLite; upgrade-image.sh's --backup-to likewise only backs up state.db.
-    # No existing repo snapshot command is available. Do not invent a Docker,
-    # tar or thala-ctl interface, or treat the state.db backup as a repo snapshot.
-    del ctl
-    raise _Refused("缺受管 repo 快照入口")
+def _snapshot_managed_repo(ctl: str) -> tuple[bytes, dict]:
+    # The fixed exec-root host entry takes an atomic snapshot of /git/repo into
+    # the host backup directory before invoking the container readback command.
+    # Keep snapshot and GC under one audited CLI operation so callers cannot
+    # accidentally run the destructive half without the backup step.
+    return _ctl_json(ctl, "exec-root", "m5", "gc-readback")
 
 
 def _check_evidence(report: dict) -> None:
@@ -122,8 +118,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         _precheck(args.thala_ctl)
-        _snapshot_managed_repo(args.thala_ctl)
-        raw, report = _ctl_json(args.thala_ctl, "exec-root", "m5", "gc-readback")
+        raw, report = _snapshot_managed_repo(args.thala_ctl)
         _check_evidence(report)
         _save_evidence(args.out, raw)
     except _Refused as error:

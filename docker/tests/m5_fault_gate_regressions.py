@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """WP17 離線回歸：只用暫存目錄與 PATH 前置的 fake thala-ctl／fake docker（不執行真 docker）。"""
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tarfile
 import time
 import unittest
 from unittest.mock import patch
@@ -33,7 +35,7 @@ CLAIM_TEMPLATE = Path(__file__).with_name("fixtures") / "m5-fault-gate" / "injec
 # Responses come from spec.json by verb or by fixture mode (the argument after
 # `-c <source>`); a list answers successive calls and repeats its last entry.
 FAKE_DOCKER = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import base64, json, os, pathlib, sys, time
 STATE = pathlib.Path(@STATE@)
 args = sys.argv[1:]
 with (STATE / "calls.jsonl").open("a") as log:
@@ -57,7 +59,10 @@ def respond(key):
     return entry
 def finish(entry):
     time.sleep(entry.get("sleep", 0))
-    sys.stdout.write(entry.get("stdout", ""))
+    if "stdout_b64" in entry:
+        sys.stdout.buffer.write(base64.b64decode(entry["stdout_b64"]))
+    else:
+        sys.stdout.write(entry.get("stdout", ""))
     sys.stderr.write(entry.get("stderr", ""))
     sys.exit(entry.get("rc", 0))
 def mode():
@@ -83,6 +88,11 @@ if args[:1] == ["exec"] and "thala-ctl" in args:
     if command[:2] == ["intervene", "unclassified"] and "--classify" in command:
         key = "aud6-classify"
     finish(respond(key))
+if args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
+    print("true")
+    sys.exit(0)
+if args[:2] == ["volume", "inspect"]:
+    finish({"stdout": "thala-git\\n"})
 if args[:2] == ["image", "inspect"]:
     image = spec.get("images", {}).get(args[-1], spec["image"])
     if image.get("rc"):
@@ -138,6 +148,9 @@ if args[:1] == ["run"]:
         live.pop(name)
         save("containers.json", live)
     sys.exit(entry.get("rc", 0))
+if (args[:3] == ["exec", "--user", "0"] and len(args) >= 7
+        and args[4:6] == ["sh", "-ec"] and "tar -C /git -czf - repo" in args[6]):
+    finish(respond("snapshot"))
 if args[:3] == ["exec", "--user", "0"]:
     if live.get(args[3]) != "running":
         finish({"rc": 1, "stderr": "Error response from daemon: container " + args[3] + " is not running\n"})
@@ -309,21 +322,13 @@ sys.exit(response['rc'])
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def run_driver(self, *, snapshot=False, args=None):
+    def run_driver(self, *, args=None):
         self.responses.write_text(json.dumps(self.answers), encoding="utf-8")
         stdout, stderr = io.StringIO(), io.StringIO()
-        # Only the missing managed-repo snapshot boundary is substituted. No new
-        # command, flag or environment switch enables this in the host script.
-        def take_snapshot(_ctl):
-            with self.log.open("a") as target:
-                target.write('["snapshot"]\n')
-
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, self.env, clear=True))
             stack.enter_context(contextlib.redirect_stdout(stdout))
             stack.enter_context(contextlib.redirect_stderr(stderr))
-            if snapshot:
-                stack.enter_context(patch.object(self.module, "_snapshot_managed_repo", take_snapshot, create=True))
             rc = self.module.main(args if args is not None else ["--out", str(self.out)])
         return rc, stdout.getvalue() + stderr.getvalue()
 
@@ -343,7 +348,7 @@ sys.exit(response['rc'])
                 self.log.unlink(missing_ok=True)
                 original = self.answers[" ".join(command)]
                 self.answers[" ".join(command)] = answer
-                rc, _ = self.run_driver(snapshot=True)
+                rc, _ = self.run_driver()
                 self.answers[" ".join(command)] = original
                 self.assertEqual(rc, 3)
                 self.assertEqual(self.calls(), ([previous] if previous else []) + [command])
@@ -360,29 +365,33 @@ sys.exit(response['rc'])
             with self.subTest(status=status):
                 self.log.unlink(missing_ok=True)
                 self.answers[" ".join(DRAIN)] = self.ok(status)
-                rc, _ = self.run_driver(snapshot=True)
+                rc, _ = self.run_driver()
                 self.assertEqual(rc, 3)
                 self.assertEqual(self.calls(), [DOCTOR, DRAIN])
 
-    def test_gc_readback_missing_repo_snapshot_refuses_before_exec_root(self):
+    def test_gc_readback_missing_repo_snapshot_refuses_before_readback(self):
+        self.answers[" ".join(READBACK)] = {
+            "rc": 3, "stdout": "REFUSED 受管 repo volume 不存在\\n"}
         rc, output = self.run_driver()
         self.assertEqual(rc, 3)
-        self.assertIn("缺受管 repo 快照入口", output)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN])
+        self.assertIn("thala-ctl 拒絕命令", output)
+        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
         self.assertFalse(self.out.exists())
 
-    def test_gc_readback_failed_snapshot_stops_before_exec_root(self):
-        with patch.object(self.module, "_snapshot_managed_repo", side_effect=OSError("private-snapshot")):
-            rc, output = self.run_driver()
-        self.assertEqual(rc, 4)
-        self.assertNotIn("private-snapshot", output)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN])
+    def test_gc_readback_failed_snapshot_stops_before_readback_evidence(self):
+        self.answers[" ".join(READBACK)] = {
+            "rc": 3, "stdout": "REFUSED 受管 repo 快照失敗\\n"}
+        rc, output = self.run_driver()
+        self.assertEqual(rc, 3)
+        self.assertIn("thala-ctl 拒絕命令", output)
+        self.assertNotIn("快照失敗", output)
+        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
         self.assertFalse(self.out.exists())
 
     def test_gc_readback_after_snapshot_saves_original_json_mode_0600(self):
-        rc, _ = self.run_driver(snapshot=True, args=["--out", str(self.out), "--thala-ctl", str(self.ctl)])
+        rc, _ = self.run_driver(args=["--out", str(self.out), "--thala-ctl", str(self.ctl)])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, ["snapshot"], READBACK])
+        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
         files = list((self.out / "gc-readback").glob("*.json"))
         self.assertEqual(len(files), 1)
         self.assertRegex(files[0].name, r"^\d{8}T\d{12}Z\.json$")
@@ -391,12 +400,12 @@ sys.exit(response['rc'])
 
     def test_gc_readback_command_failure_stops_and_hides_raw_output(self):
         for command, expected in ((DOCTOR, [DOCTOR]), (DRAIN, [DOCTOR, DRAIN]),
-                                  (READBACK, [DOCTOR, DRAIN, ["snapshot"], READBACK])):
+                                  (READBACK, [DOCTOR, DRAIN, READBACK])):
             with self.subTest(command=command):
                 self.log.unlink(missing_ok=True)
                 original = self.answers[" ".join(command)]
                 self.answers[" ".join(command)] = {"rc": 4, "stdout": "private-output", "stderr": "private-error"}
-                rc, output = self.run_driver(snapshot=True)
+                rc, output = self.run_driver()
                 self.answers[" ".join(command)] = original
                 self.assertEqual(rc, 4)
                 self.assertNotIn("private-", output)
@@ -413,7 +422,7 @@ sys.exit(response['rc'])
                      json.dumps({"path": str(Path("/") / "home" / "example" / "private")})):
             with self.subTest(body=body):
                 self.answers[" ".join(READBACK)] = {"rc": 0, "stdout": "OK thala 命令完成\n" + body}
-                rc, output = self.run_driver(snapshot=True)
+                rc, output = self.run_driver()
                 self.assertEqual(rc, 4)
                 self.assertNotIn(body, output)
                 self.assertFalse(self.out.exists())
@@ -1820,16 +1829,20 @@ class FaultGateGcHostTests(unittest.TestCase):
         self.assertIn("退出碼 0", stdout)
         self.assertNotIn("PASS", stdout)
 
-    def test_real_script_snapshot_gap_fails_when_precheck_is_bypassed(self):
-        # Doctor and drain both look clear, so m5_gc_readback.py reaches the missing
-        # snapshot and must not be counted as the active-job / exit-gate refusal.
+    def test_real_script_snapshot_refusal_fails_closed_after_prechecks(self):
+        # Doctor and drain are clear; the fixed host command refuses because its
+        # managed-repo snapshot step cannot complete, before any GC fixture runs.
         self.ctl_spec["exec doctor --exit-gate"] = {
             "rc": 0, "stdout": gc_ok({"view": {"residual_local_branches": 0}, "verdict": "pass"})}
+        self.ctl_spec["exec-root m5 gc-readback"] = {
+            "rc": 3, "stdout": "REFUSED 受管 repo 快照失敗\\n"}
         rc, stdout, stderr = self.run_host()
         self.assertNotEqual(rc, 0, stdout + stderr)
-        self.assertIn("缺受管 repo 快照入口", stdout + stderr)
+        self.assertIn("拒絕命令", stdout + stderr)
         self.assertNotIn("PASS", stdout)
-        self.assertNotIn("gc-branch", self.docker.steps())
+        self.assertNotIn("gc-readback", self.docker.steps())
+        self.assertIn(["exec-root", "m5", "gc-readback"],
+                      [row["argv"] for row in self.logged()])
 
     def test_exit_gate_pass_or_zero_residual_fails(self):
         good = {"rc": 3, "stdout": gc_refused(gc_fail())}
@@ -5388,6 +5401,17 @@ class Aud6ContainerTests(unittest.TestCase):
                 "此動作不需人工歸類（REFUSED）\n")},
             "aud6-intervene": {"rc": 100, "stdout": "未分類的營運動作：無\n"},
         })
+        snapshot = io.BytesIO()
+        with tarfile.open(fileobj=snapshot, mode="w:gz") as archive:
+            for name in ("repo", "repo/.git"):
+                entry = tarfile.TarInfo(name)
+                entry.type = tarfile.DIRTYPE
+                entry.mode = 0o755
+                archive.addfile(entry)
+        self.docker.spec["snapshot"] = {
+            "stdout_b64": base64.b64encode(snapshot.getvalue()).decode("ascii")}
+        (self.docker.state / "containers.json").write_text(
+            json.dumps({"aud6-fixture": "running"}), encoding="utf-8")
         self.docker.write_spec()
         spec = importlib.util.spec_from_file_location("m5_fault_gate_aud6_container", FAULT_GATE)
         self.module = importlib.util.module_from_spec(spec)
@@ -5439,6 +5463,25 @@ class Aud6ContainerTests(unittest.TestCase):
         self.assertIn("REFUSED", exact.stdout + exact.stderr)
         payloads = json.loads(payload_path.read_text(encoding="utf-8"))
         self.assertEqual(payloads, [["m5", "gc-readback"]])
+        snapshots = list((self.host / "backups").glob("m5-gc-readback-*.tar.gz"))
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0].stat().st_mode & 0o777, 0o600)
+        with tarfile.open(snapshots[0], "r:gz") as archive:
+            self.assertIn("repo/.git", archive.getnames())
+
+    def test_aud11_snapshot_failure_refuses_before_gc_and_removes_partial_archive(self):
+        self.docker.spec["snapshot"] = {
+            "rc": 1, "stdout_b64": base64.b64encode(b"partial archive").decode("ascii"),
+            "stderr": "private snapshot diagnostic"}
+        self.docker.write_spec()
+        result = self.run_ctl("exec-root", "m5", "gc-readback")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("REFUSED 受管 repo 快照失敗", result.stdout)
+        self.assertNotIn("private snapshot", result.stdout + result.stderr)
+        payload_path = self.docker.state / "aud6-payloads.json"
+        self.assertFalse(payload_path.exists())
+        backup_dir = self.host / "backups"
+        self.assertEqual(list(backup_dir.iterdir()), [])
 
     def test_aud6_foreign_exec_root_is_logged_without_payload_execution(self):
         audit = self.host / "audit" / "ops.jsonl"

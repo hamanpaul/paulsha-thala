@@ -111,6 +111,7 @@ thala_ctl_exec_raw() {
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
+  local -a command_args=("$@")
   local -a exec_env=()
   if [[ -n "${THALA_OP_ID:-}" ]]; then
     exec_env+=(-e "THALA_OP_ID=${THALA_OP_ID}")
@@ -124,6 +125,9 @@ thala_ctl_exec_user() {
       return 3
     fi
     exec_env+=(-i -e THALA_OPS_LOG=)
+    if [[ "${command_args[0]:-}" == "report" ]]; then
+      command_args+=(--ops-stdin)
+    fi
   else
     exec {ops_fd}<&0
   fi
@@ -137,7 +141,7 @@ thala_ctl_exec_user() {
     "$@"
     status=$?
     case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
-  ' thala-ctl thala "$@" <&"$ops_fd" || status=$?
+  ' thala-ctl thala "${command_args[@]}" <&"$ops_fd" || status=$?
   exec {ops_fd}<&-
   if (( status >= 100 && status <= 105 )); then
     return "$((status - 100))"

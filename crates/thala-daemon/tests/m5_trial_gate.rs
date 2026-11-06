@@ -5704,6 +5704,236 @@ fn m5_env4_control_group_report_persists_usage_condition_and_witness() {
     assert_eq!(witness.expected_rows, count);
 }
 
+/// WP6-20：只用既有 dispatch API 建立配對臂的持久預留，不以設定或樣本自述代替。
+fn wp6_pair_reservation(site: &Site, claim: &ClaimId, harness: &str, amount: u64) {
+    use thala_domain::budget::{LedgerEntry, LedgerKind};
+    use thala_domain::ids::{LedgerEntryId, ReservationId, StageId};
+    use thala_domain::job::{InputManifest, Job, JobState, Shell};
+    use thala_domain::persona::Persona;
+    let conn = site_connection(site);
+    let (freeze, _) = thala_store::facts::load_active_measurement_freeze(&conn)
+        .unwrap()
+        .unwrap();
+    thala_store::write::insert_snapshot(
+        &conn,
+        &thala_domain::snapshot::Snapshot::new(
+            thala_domain::snapshot::SnapshotKind::GitTargetTip,
+            thala_domain::ids::Seq(0),
+            SnapshotBody::GitTargetTip(thala_domain::ship_candidate::TargetTip {
+                repo: freeze.target_repo.into(),
+                branch: freeze.trial_branch.into(),
+                commit: CommitId::from(freeze.base_commit),
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let skills = thala_domain::skill::SkillListSnapshot {
+        entries: Vec::new(),
+        scanned_seq: thala_domain::ids::Seq(0),
+        source: None,
+    };
+    thala_store::write::insert_snapshot(
+        &conn,
+        &thala_domain::snapshot::Snapshot::new(
+            thala_domain::snapshot::SnapshotKind::SkillList,
+            thala_domain::ids::Seq(0),
+            SnapshotBody::SkillList(skills.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let model = AgentModel {
+        harness: harness.into(),
+        model: match harness {
+            "pi" => "gemini-4-argon",
+            "copilot" => "mai-code-1.1-flash",
+            _ => "claude-haiku-5-5",
+        }
+        .into(),
+    };
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from(format!("wp6-{claim}")),
+            attempt: 1,
+        },
+        claim: claim.clone(),
+        stage: StageId::from("build"),
+        persona: Persona::Builder,
+        agent_model: model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: Digest::of("wp6-stage"),
+        input: InputManifest {
+            skill_list_digest: skills.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from(format!("wp6-res-{claim}")),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let entry = |kind, suffix| LedgerEntry {
+        id: LedgerEntryId::from(format!("wp6-{claim}-{suffix}")),
+        budget: BudgetId::from(format!("budget-{claim}")),
+        reservation: job.reservation.clone(),
+        kind,
+        amount: Units(1),
+        job: None,
+        settlement_key: None,
+        seq: thala_domain::ids::Seq(0),
+    };
+    if harness == "pi" {
+        thala_store::write::insert_budget(
+            &conn,
+            &Budget::new(
+                BudgetId::from("api:pi:vertex:v1"),
+                BudgetScope::Api,
+                BudgetOwner::Api {
+                    provider: "pi:vertex".into(),
+                },
+                Units(20_000),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let record = thala_store::write::DispatchRecord {
+        estimate: entry(LedgerKind::Estimate, "estimate"),
+        reserve: entry(LedgerKind::Reserve, "reserve"),
+        job,
+    };
+    let outcome = thala_store::write::dispatch_job_with_reservations_and_trace(
+        &conn,
+        &record,
+        8,
+        unix_now(),
+        (harness == "pi").then_some("vertex"),
+        (harness == "pi").then_some(Units(amount)),
+        None,
+        &BTreeMap::from([(Persona::Builder, u8::try_from(amount.min(100)).unwrap())]),
+        None,
+        None,
+        &BTreeMap::from([(
+            model,
+            thala_domain::measurement::ProviderClassKind::Classified(match harness {
+                "pi" => thala_domain::trial::ProviderKind::GoogleVertex,
+                "copilot" => thala_domain::trial::ProviderKind::Copilot,
+                _ => thala_domain::trial::ProviderKind::Anthropic,
+            }),
+        )]),
+    )
+    .unwrap();
+    assert_eq!(outcome, thala_store::write::DispatchOutcome::Dispatched);
+}
+
+/// F-BM3／F-BM8／F-ENV4：Unobservable 的自述 token 不可信；配對 issue 的預留上限進同一池。
+#[test]
+fn m5_bm3_bm8_env4_unobservable_control_uses_paired_reservation() {
+    let site = Site::new(true);
+    let freeze = pi_only_freeze(&site);
+    install_freeze_direct(&site, &freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).unwrap();
+    wp6_pair_reservation(&site, &claim, "pi", 5_000);
+    let mut sample = control_sample(ArmKind::DirectSubagent, u64::MAX);
+    sample.usage_source = UsageSourceKind::Unobservable;
+    let output = run_envelope_report(&site, &["envelope", "status"], &[sample.clone()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = envelope_stdout(&output);
+    assert!(stdout.contains("arm=control used=5000"), "{stdout}");
+    assert!(stdout.contains("estimated_jobs=1"), "{stdout}");
+    #[cfg(unix)]
+    {
+        // owner 置於 host 的樣本由既有 watch stdin 入口送入同一池。
+        write_control_sample(
+            &site.runtime.root.path().join("docs/m5-exit/control-group"),
+            "pair.json",
+            &sample,
+        );
+        let watched = run_host_watch_sample(&site);
+        assert!(watched.status.success(), "{watched:?}");
+    }
+    // 6,000 + 5,000 > 10,000；另開池的退化版本只會看到 60%／50%。
+    let conn = site_connection(&site);
+    let views =
+        envelope_observe_tick(&conn, unix_now() + 1, &[], 6_000, &[sample.clone()]).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].trial_used_basis_points, 11_000);
+    assert_eq!(views[0].condition, EnvelopeCondition::Suspended);
+    // 配對 issue 不同，不能借用同模型其他 issue 的預留。
+    sample.pair.issue = "2".into();
+    assert!(envelope_observe_tick(&conn, unix_now() + 2, &[], 0, &[sample]).is_err());
+}
+
+/// F-BM3：Claude 的持久週額度預留，配合該模型凍結換算值；不得取 claim 的 job_units 當 token。
+#[test]
+fn m5_bm3_unobservable_claude_control_uses_subscription_reservation() {
+    let site = Site::new(true);
+    let mut freeze = pi_only_freeze(&site);
+    freeze.envelope.per_harness = vec![HarnessEnvelopeRecord {
+        harness: HarnessKind::Claude,
+        model: None,
+        profile: None,
+        limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(1_000),
+    }];
+    let model = AgentModel {
+        harness: "claude".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+    freeze
+        .envelope
+        .claude_kilo_tokens_per_basis_point
+        .insert(model.clone(), 7);
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).unwrap();
+    wp6_pair_reservation(&site, &claim, "claude", 5);
+    let mut sample = control_sample(ArmKind::DirectSubagent, 0);
+    sample.agent_model = model;
+    sample.usage_source = UsageSourceKind::Unobservable;
+    let output = run_envelope_report(&site, &["envelope", "status"], &[sample]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = envelope_stdout(&output);
+    assert!(stdout.contains("used_bp=5000"), "{stdout}");
+    assert!(stdout.contains("arm=control used=500"), "{stdout}");
+    assert!(stdout.contains("estimated_jobs=1"), "{stdout}");
+}
+
+#[test]
+fn m5_bm3_unobservable_copilot_control_uses_reserved_request_not_sample_counter() {
+    let site = Site::new(true);
+    let mut freeze = pi_only_freeze(&site);
+    freeze.envelope.per_harness = vec![HarnessEnvelopeRecord {
+        harness: HarnessKind::Copilot,
+        model: None,
+        profile: None,
+        limit: EnvelopeLimitKind::Requests(10),
+    }];
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).unwrap();
+    wp6_pair_reservation(&site, &claim, "copilot", 5);
+    let mut sample = control_sample(ArmKind::DirectSubagent, 0);
+    sample.agent_model = AgentModel {
+        harness: "copilot".into(),
+        model: "mai-code-1.1-flash".into(),
+    };
+    sample.usage_source = UsageSourceKind::Unobservable;
+    sample.requests = u64::MAX;
+    let output = run_envelope_report(&site, &["envelope", "status"], &[sample]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = envelope_stdout(&output);
+    assert!(stdout.contains("used_bp=2000"), "{stdout}");
+    assert!(stdout.contains("arm=thala used=1"), "{stdout}");
+    assert!(stdout.contains("arm=control used=1"), "{stdout}");
+    assert!(stdout.contains("estimated_jobs=1"), "{stdout}");
+}
+
 #[test]
 fn m5_env2_control_group_invalid_stdin_does_not_refresh_report() {
     for input in ["{bad", "{}", "null"] {
@@ -5900,6 +6130,7 @@ fn control_sample(arm: ArmKind, input_tokens: u64) -> ControlSampleRecord {
         model: name.into(),
     };
     ControlSampleRecord {
+        control_issue: None,
         pair: CohortItemKey {
             repo: TARGET_REPO.into(),
             issue: "1".into(),
@@ -8253,13 +8484,29 @@ fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
     install_freeze_direct(&site, &freeze);
     let conn = site_connection(&site);
 
+    // 先寫一次設定，再讓兩個 CLI 共讀；common::cli::run 會重寫同一路徑，
+    // 並行使用會讓其中一個 CLI 讀到截斷中的 JSON，在進入 suspend 前就失敗。
+    let config_path = common::cli::write_config(&site.runtime, &site.config).unwrap();
+    let barrier = std::sync::Barrier::new(2);
     let outputs = std::thread::scope(|scope| {
         let handles: Vec<_> = ["並行甲", "並行乙"]
             .into_iter()
             .map(|reason| {
-                let site = &site;
-                scope
-                    .spawn(move || run_envelope(site, &["envelope", "suspend", "--reason", reason]))
+                let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+                command
+                    .arg("--config")
+                    .arg(&config_path)
+                    .args(["trial", "envelope", "suspend", "--reason", reason])
+                    .env_clear()
+                    .envs(&site.config.inherited_env)
+                    .env("HOME", &site.config.paths.credential_source_home)
+                    .env("USERPROFILE", &site.config.paths.credential_source_home)
+                    .current_dir(site.runtime.root.path());
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    command.output().expect("run concurrent suspend")
+                })
             })
             .collect();
         handles
@@ -8279,19 +8526,25 @@ fn m5_env_concurrent_suspend_opens_single_span_and_resume_succeeds() {
             envelope_stderr(output)
         );
     }
-    let open = suspension_rows(&conn)
+    let spans_before_resume =
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap();
+    let open = spans_before_resume
         .iter()
         .filter(|row| row.3.is_none())
         .count();
     assert_eq!(open, 1);
     assert!(intake_closed(&conn));
 
+    let before_resume_unix = unix_now();
     let resumed = run_envelope_report(&site, &["envelope", "resume", "--note", "並行後恢復"], &[]);
+    let after_resume_unix = unix_now();
     assert_eq!(
         resumed.status.code(),
         Some(0),
-        "resume: {}",
-        envelope_stderr(&resumed)
+        "resume: {}; spans_before={spans_before_resume:?}; spans_after={:?}; \
+         before_resume_unix={before_resume_unix}; after_resume_unix={after_resume_unix}",
+        envelope_stderr(&resumed),
+        thala_store::facts::load_suspension_spans(&conn, &freeze.freeze_digest).unwrap(),
     );
     assert!(suspension_rows(&conn).iter().all(|row| row.3.is_some()));
 }

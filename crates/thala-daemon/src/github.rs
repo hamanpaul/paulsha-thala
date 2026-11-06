@@ -410,6 +410,21 @@ pub fn doctor_entry(
     if let Err(error) = GhCli::from_config(config, access) {
         return Some(degraded(format!("forge credential unavailable: {error}")));
     }
+    forge_doctor_from_store(connection, access, now_unix)
+}
+
+/// Report 可讀的 forge 狀態；只查 store，不檢查憑證或執行 forge worker。
+pub(crate) fn forge_doctor_from_store(
+    connection: &rusqlite::Connection,
+    access: &ForgeAccessRecord,
+    now_unix: u64,
+) -> Option<thala_domain::projection::DoctorEntry> {
+    let degraded = |detail: String| thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::ForgeDegraded,
+        claim: None,
+        job: None,
+        detail,
+    };
     let pending = match thala_store::facts::load_forge_refresh_requests(connection, true) {
         Ok(pending) => pending,
         Err(error) => return Some(degraded(format!("forge state unavailable: {error}"))),
@@ -2123,6 +2138,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn forge_doctor_from_store_needs_no_token_and_only_reports_pending_budget() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let access = access(1);
+        assert_eq!(
+            thala_store::write::reserve_forge_api_request(&connection, 10, 1, 3_600).unwrap(),
+            ForgeRefreshVerdict::Allowed
+        );
+        assert!(super::forge_doctor_from_store(&connection, &access, 10).is_none());
+        request(&connection, "provider:github");
+        assert!(matches!(
+            super::forge_doctor_from_store(&connection, &access, 10),
+            Some(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::ForgeBudgetExhausted,
+                ..
+            })
+        ));
+        assert!(super::forge_doctor_from_store(&connection, &access, 3_610).is_none());
     }
 
     /// A `gh` stand-in that never execs a freshly written file (which another test's fork

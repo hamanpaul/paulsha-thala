@@ -60,7 +60,7 @@ struct EnvelopeRowUsage {
 ///   單一帳號不可用交由選模降級，全部凍結 builder 帳號耗盡才產生硬停止觀測。
 /// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** token 計量列（fail-closed）。
 /// - `control_samples`：對照臂樣本。只計 `DirectSubagent`，且必須恰對到一列（harness，以及列有 model 時的 model）。
-///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。`Unobservable` 沒有規格給的包絡預留上限 → `REFUSED`。
+///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。`Unobservable` 用配對 issue 的持久預留上限估計；缺預留 → `REFUSED`。
 ///
 /// 回傳本 tick 算出的每列觀測；節流未到期時不寫列，但仍回傳算出的值，且暫停判定每 tick 都執行。
 /// 無 active 凍結 → 回空（沒有包絡可觀測）。對照臂歸屬先於任何寫入。
@@ -305,7 +305,7 @@ pub(crate) fn status(
     let rows = observe(&connection, now, &account_exhausted, 0, &samples).map_err(map_store)?;
     let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
         .map_err(map_store)?;
-    format_status(&rows, &active_span_label(&spans)).map_err(map_store)
+    format_status(&rows, &active_span_label(&spans), &samples).map_err(map_store)
 }
 
 /// `thala trial envelope suspend --reason`：開 `manual` span（不扣 wall time）並關閉 intake。
@@ -601,6 +601,9 @@ fn calculate_rows(
     let rates = rates?;
     // 歸屬失敗不得先寫暫停或觀測列。
     validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
+    // 只在計量用副本填入預留上限；原樣本仍為 Unobservable，raw digest 與報表估計標記不變。
+    let estimated = estimate_control_samples(conn, freeze, control_samples)?;
+    let control_samples = estimated.as_slice();
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
     if freeze.route_version == RouteVersionKind::NoCopilot
         && usage
@@ -796,11 +799,6 @@ fn validate_control_samples(
         .iter()
         .filter(|sample| sample.arm == ArmKind::DirectSubagent)
     {
-        if sample.usage_source == UsageSourceKind::Unobservable {
-            return Err(StoreError::InvalidData(
-                "REFUSED：對照臂用量不可觀測，規格未給包絡預留上限".into(),
-            ));
-        }
         let mut matches = 0_usize;
         for row in rows {
             if row_matches_sample(row, sample)? {
@@ -815,6 +813,142 @@ fn validate_control_samples(
         }
     }
     Ok(())
+}
+
+/// 編排者 r32(a)：未知用量以配對 Thala issue 的已持久化預留計入共池。
+/// claim 的 job_units 不是 token；API 只讀該 profile 的 kilo_tokens Reserve，
+/// Claude 只讀週額度 quota_pct × 100 bp，乘該模型凍結換算值後交原有共池換算。
+fn estimate_control_samples(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    samples: &[ControlSampleRecord],
+) -> Result<Vec<ControlSampleRecord>, StoreError> {
+    let mut estimated = samples.to_vec();
+    for sample in &mut estimated {
+        if sample.arm != ArmKind::DirectSubagent
+            || sample.usage_source != UsageSourceKind::Unobservable
+        {
+            continue;
+        }
+        let row = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .find(|row| row_matches_sample(row, sample).unwrap_or(false))
+            .ok_or_else(|| StoreError::InvalidData("REFUSED：對照臂包絡列不存在".into()))?;
+        let upper = paired_reserve_units(conn, freeze, row, sample)?;
+        sample.input_tokens = match row.limit {
+            EnvelopeLimitKind::Requests(_) => 0,
+            _ => upper.checked_mul(1_000).ok_or_else(|| {
+                StoreError::InvalidData("REFUSED：對照臂預留 token 換算溢位".into())
+            })?,
+        };
+        sample.output_tokens = 0;
+        sample.cache_read_tokens = 0;
+        sample.cache_write_tokens = 0;
+        if matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
+            sample.requests = upper;
+        }
+        sample.usage_source = UsageSourceKind::HarnessEvents;
+    }
+    Ok(estimated)
+}
+
+fn paired_reserve_units(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    row: &HarnessEnvelopeRecord,
+    sample: &ControlSampleRecord,
+) -> Result<u64, StoreError> {
+    let missing =
+        || StoreError::InvalidData("REFUSED：不可觀測對照臂缺少配對 issue 的同模型預留上限".into());
+    // 第一份授權與凍結提交時窗決定 cohort；子 claim／重開的預留歸同一根 item。
+    // 已釋放的 reservation 仍是該次 job 的上限，不拿目前設定重算歷史。
+    let mut statement = conn.prepare(
+        "SELECT root.repo, root.issue_ref,
+                r.profile, r.budget_id, r.reservation_id, s.quota_pct
+         FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
+         JOIN claims root ON root.claim_id = c.root_claim_id
+         JOIN authorization a ON a.claim_id = root.claim_id
+           AND a.version = (SELECT MIN(version) FROM authorization WHERE claim_id = root.claim_id)
+         JOIN claim_clock clock ON clock.claim_id = root.claim_id
+         JOIN measurement_freezes f ON f.freeze_digest = ?1
+         LEFT JOIN job_api_reservations r USING(job_id, attempt)
+         LEFT JOIN subscription_reservations s USING(job_id, attempt)
+         WHERE json_extract(a.content_json, '$.measurement_freeze') = f.freeze_digest
+           AND clock.submitted_unix >= f.installed_unix AND j.created_seq > f.installed_seq
+           AND NOT EXISTS (SELECT 1 FROM claim_lanes l WHERE l.claim_id = root.claim_id)
+           AND j.agent_harness = ?2 AND j.agent_model = ?3
+         ORDER BY j.created_seq, j.job_id, j.attempt",
+    )?;
+    let jobs = statement.query_map(
+        rusqlite::params![
+            freeze.freeze_digest.to_string(),
+            sample.agent_model.harness,
+            sample.agent_model.model,
+        ],
+        |record| {
+            Ok((
+                record.get::<_, String>(0)?,
+                record.get::<_, Option<String>>(1)?,
+                record.get::<_, Option<String>>(2)?,
+                record.get::<_, Option<String>>(3)?,
+                record.get::<_, Option<String>>(4)?,
+                record.get::<_, Option<u64>>(5)?,
+            ))
+        },
+    )?;
+    let mut total = 0_u64;
+    for job in jobs {
+        let (repo, issue, profile, budget, reservation, quota_pct) = job?;
+        if issue
+            .as_deref()
+            .and_then(|issue| thala_domain::measurement::cohort_item_key(&repo, issue))
+            .as_ref()
+            != Some(&sample.pair)
+        {
+            continue;
+        }
+        let upper = match row.limit {
+            EnvelopeLimitKind::KiloTokens(_) => {
+                if profile.is_none() || profile != row.profile {
+                    return Err(missing());
+                }
+                let amount: Option<u64> = conn.query_row(
+                    "SELECT SUM(l.amount) FROM budget_ledger l JOIN budgets b USING(budget_id)
+                     WHERE l.budget_id = ?1 AND l.reservation_id = ?2 AND l.kind = 'reserve'
+                       AND b.scope = 'api' AND b.unit_kind = 'kilo_tokens'",
+                    rusqlite::params![budget, reservation],
+                    |record| record.get(0),
+                )?;
+                amount.ok_or_else(missing)?
+            }
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
+                let mut model_row = row.clone();
+                model_row.model = Some(sample.agent_model.model.clone());
+                quota_pct
+                    .ok_or_else(missing)?
+                    .checked_mul(100)
+                    .and_then(|bp| {
+                        bp.checked_mul(claude_basis_rate(&freeze.envelope, &model_row).ok()?)
+                    })
+                    .ok_or_else(missing)?
+            }
+            // WP4 的 Requests 計量也是每個已派 job 預留一個 request，含未收取者。
+            EnvelopeLimitKind::Requests(_) => {
+                quota_pct.ok_or_else(missing)?;
+                1
+            }
+        };
+        if upper == 0 {
+            return Err(missing());
+        }
+        total = total.checked_add(upper).ok_or_else(missing)?;
+    }
+    if total == 0 {
+        return Err(missing());
+    }
+    Ok(total)
 }
 
 fn control_used_for(
@@ -877,7 +1011,11 @@ fn control_units(
     }
 }
 
-fn format_status(rows: &[EnvelopeRowUsage], active: &str) -> Result<String, StoreError> {
+fn format_status(
+    rows: &[EnvelopeRowUsage],
+    active: &str,
+    samples: &[ControlSampleRecord],
+) -> Result<String, StoreError> {
     let mut lines = Vec::with_capacity(rows.len().saturating_mul(3));
     for row in rows {
         let harness = harness_tag(row.view.harness)?;
@@ -889,6 +1027,22 @@ fn format_status(rows: &[EnvelopeRowUsage], active: &str) -> Result<String, Stor
         ));
         lines.push(format!("arm=thala used={}", row.thala_used));
         lines.push(format!("arm=control used={}", row.control_used));
+        let estimated = samples
+            .iter()
+            .filter(|sample| {
+                sample.arm == ArmKind::DirectSubagent
+                    && sample.usage_source == UsageSourceKind::Unobservable
+                    && sample.agent_model.harness == harness
+                    && row
+                        .view
+                        .model
+                        .as_ref()
+                        .map_or(true, |model| model == &sample.agent_model.model)
+            })
+            .count();
+        if estimated > 0 {
+            lines.push(format!("arm=control estimated_jobs={estimated}"));
+        }
     }
     // 呼叫端 `writeln!` 會再補結尾換行；這裡不要多一個空白行。
     Ok(lines.join("\n"))

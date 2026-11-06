@@ -1376,7 +1376,7 @@ mod tests {
             workflow: workflow.clone(),
             closure: None,
         };
-        let claims = vec![make_claim("root", None), make_claim("root~c", Some("root"))];
+        let claims = vec![make_claim("root", None), make_claim("root+c", Some("root"))];
         let budgets = vec![
             Budget::new(
                 BudgetId("root-budget".to_owned()),
@@ -1388,12 +1388,12 @@ mod tests {
             Budget::new(
                 BudgetId("child-budget".to_owned()),
                 BudgetScope::Claim,
-                BudgetOwner::Claim(ClaimId("root~c".to_owned())),
+                BudgetOwner::Claim(ClaimId("root+c".to_owned())),
                 Units(40),
             )
             .unwrap(),
         ];
-        let child_claim = ClaimId("root~c".to_owned());
+        let child_claim = ClaimId("root+c".to_owned());
         let ledger = vec![
             entry_for(1, "root-budget", "r", LedgerKind::Settle, 10, None, None),
             entry_for(2, "child-budget", "c", LedgerKind::Settle, 15, None, None),

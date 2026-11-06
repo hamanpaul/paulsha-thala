@@ -2114,7 +2114,7 @@ fn m5_mut7_interventions_direct_insert_confirm_witness_resets_baseline() {
     );
 }
 
-const CHILD_SPEC_TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+const CHILD_SPEC_TEMPLATE: &str = r#"{"id":"{parent_claim}+{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
 
 /// 建立帶 `measurement_freeze` 與 `child_claim_allowance` 的父 claim（F-CHD19）。
 fn seed_parent_with_freeze(
@@ -2230,14 +2230,14 @@ fn m5_chd19_direct_child_insert_flagged_by_mutation_audit() {
         .execute(
             "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, repo, target_branch,
                                 spec_id, spec_version, workflow_identity, authorization_version, created_seq)
-             SELECT 'claim-chd19~direct', root_claim_id, claim_id, repo, target_branch,
+             SELECT 'claim-chd19+direct', root_claim_id, claim_id, repo, target_branch,
                     spec_id, spec_version, workflow_identity, authorization_version, created_seq + 1
              FROM claims WHERE claim_id = 'claim-chd19'",
             [],
         )
         .expect("direct child insert");
 
-    let child_row = rowid_of(&store, "claims", "claim_id", "claim-chd19~direct");
+    let child_row = rowid_of(&store, "claims", "claim_id", "claim-chd19+direct");
     let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan");
     assert!(
         unattested_cells(&verdicts).contains(&("claims".to_owned(), child_row)),
@@ -2282,9 +2282,9 @@ fn m5_chd19_store_spawned_child_is_paired() {
     let record = thala_store::write::spawn_child_claim(&store, &intent, now_unix())
         .expect("spawn store call")
         .expect("child claim spawned successfully");
-    assert_eq!(record.child, ClaimId::from("claim-chd19-paired~research"));
+    assert_eq!(record.child, ClaimId::from("claim-chd19-paired+research"));
 
-    let child_row = rowid_of(&store, "claims", "claim_id", "claim-chd19-paired~research");
+    let child_row = rowid_of(&store, "claims", "claim_id", "claim-chd19-paired+research");
     let verdicts = witness_scan_once(&store, now_unix()).expect("witness scan after spawn");
     assert!(
         !unattested_cells(&verdicts).contains(&("claims".to_owned(), child_row)),
@@ -2298,7 +2298,7 @@ fn m5_chd19_store_spawned_child_is_paired() {
     assert!(
         !keys
             .iter()
-            .any(|k| k.contains("claim-chd19-paired~research")),
+            .any(|k| k.contains("claim-chd19-paired+research")),
         "正常 spawn 的子 claim 不得產生任何自動 BreakGlass 介入: {keys:?}"
     );
     assert!(
@@ -2308,7 +2308,7 @@ fn m5_chd19_store_spawned_child_is_paired() {
 }
 
 /// WP5 claim ID regression: real Core/store-spawned children must pass record, ManualRecovery
-/// input parsing, and ops classification with the canonical `<parent>~<name>` ID.
+/// input parsing, and ops classification with the canonical `<parent>+<name>` ID.
 #[test]
 fn m5_wp5_intervention_paths_accept_store_spawned_child_claim_id() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
@@ -2322,7 +2322,7 @@ fn m5_wp5_intervention_paths_accept_store_spawned_child_claim_id() {
     let child = thala_store::write::spawn_child_claim(&store, &intent, now_unix())
         .expect("spawn child claim")
         .expect("child claim created");
-    assert_eq!(child.child.as_ref(), "claim-wp5-child~research");
+    assert_eq!(child.child.as_ref(), "claim-wp5-child+research");
 
     // `record` stores the spawned child ID as an ordinary claim-bound intervention.
     let recorded = common::cli::run(

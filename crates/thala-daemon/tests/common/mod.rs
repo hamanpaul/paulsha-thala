@@ -1460,6 +1460,7 @@ pub(super) fn daemon_config(
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
         owner_git_identities: Vec::new(),
+        child_allowance_cap: None,
     })
 }
 

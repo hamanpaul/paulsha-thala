@@ -112,6 +112,7 @@ fn fixture(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from("wp7-reserve"),
         generation: 0,

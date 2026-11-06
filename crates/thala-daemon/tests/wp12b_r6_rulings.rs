@@ -263,6 +263,7 @@ fn candidate_reviewer_fixture_with(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from("reservation-wp12b-r6-review"),
         generation: 1,

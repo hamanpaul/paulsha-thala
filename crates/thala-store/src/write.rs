@@ -1154,6 +1154,7 @@ mod m3_wp4_followup_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from(format!("reservation-{name}-{attempt}")),
             generation: 1,
@@ -2045,6 +2046,8 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    // §11.2 第 5a 點（D7）：有 spawn 列的子 claim 新版本不得比父授權重推結果寬。
+    m5::require_spawned_child_authorization_within_tx(tx, claim, authorization)?;
     let seq = allocate_seq(tx)?;
     witness_bump(tx, "authorization", tx.execute(
         "INSERT INTO authorization(claim_id, version, content_json, content_digest, decision_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
@@ -2824,12 +2827,12 @@ pub(crate) fn insert_candidate_with_touched_paths_tx(
         "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq, accepted_seq, accepted_job_id, accepted_attempt, accepted_operation_id, acceptance_json, touched_paths_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![candidate.id.as_ref(), candidate.claim.as_ref(), kind, tree, base, work_diff, content_hash, artifact_type, candidate.spec_version, json(&candidate.lineage)?, created, accepted_seq, accepted_job, accepted_attempt, accepted_operation, acceptance_json, touched_paths.map(json).transpose()?],
     )?)?;
-    let edge = match &candidate.lineage.origin {
-        CandidateOrigin::Resync { from, .. } => Some((from.clone(), "resync")),
+    let edges = match &candidate.lineage.origin {
+        CandidateOrigin::Resync { from, .. } => vec![(from.clone(), "resync")],
         CandidateOrigin::ConflictResolution { from, .. } => {
-            Some((from.clone(), "conflict_resolution"))
+            vec![(from.clone(), "conflict_resolution")]
         }
-        CandidateOrigin::Archive { from } => Some((from.clone(), "archive")),
+        CandidateOrigin::Archive { from } => vec![(from.clone(), "archive")],
         CandidateOrigin::ChildOutput(child) => {
             // The child claim's terminal candidate is its latest accepted candidate, matching
             // `load_children`; a ChildOutput without that authority is malformed, not edge-free.
@@ -2839,27 +2842,70 @@ pub(crate) fn insert_candidate_with_touched_paths_tx(
             ).optional()?.ok_or_else(|| {
                 StoreError::InvalidData(format!("ChildOutput claim {child} 沒有 terminal candidate"))
             })?;
-            Some((CandidateId::from(parent), "child_output"))
+            vec![(CandidateId::from(parent), "child_output")]
         }
         CandidateOrigin::JobOutput(job) => {
             let parent: Option<String> = tx.query_row(
                 "SELECT json_extract(input_manifest_json, '$.candidate_input') FROM jobs WHERE job_id = ?1 AND attempt = ?2",
                 params![job.job.as_ref(), job.attempt], |row| row.get(0),
             ).optional()?.flatten();
-            parent
+            let mut edges = parent
                 .map(CandidateId::from)
                 .filter(|parent| parent != &candidate.id)
                 .map(|parent| (parent, "chain_input"))
+                .into_iter()
+                .collect::<Vec<_>>();
+            edges.extend(child_input_edges_tx(tx, job, &candidate.claim)?);
+            edges
         }
-        CandidateOrigin::Imported => None,
+        CandidateOrigin::Imported => Vec::new(),
     };
-    if let Some((parent, kind)) = edge {
+    for (parent, kind) in edges {
         witness_bump(tx, "candidate_edges", tx.execute(
             "INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind) VALUES (?1, ?2, ?3)",
             params![parent.as_ref(), candidate.id.as_ref(), kind],
         )?)?;
     }
     Ok(())
+}
+
+/// r7c（m5-owner-64，§11.2 第 9 點 (a)）：integrator job 的 `child_inputs` 每值一條 `child_output` 邊。
+/// 只驗靜態事實——candidate 存在、屬於有 spawn 列的 `<parent>+<name>`、已採信；不沿用 legacy 的
+/// 「子 claim 最新已採信者」規則（子 claim 之後有更新的 candidate 時 harvest 仍要成功，F-CHD33）。
+fn child_input_edges_tx(
+    tx: &Transaction<'_>,
+    job: &JobRef,
+    parent: &ClaimId,
+) -> Result<Vec<(CandidateId, &'static str)>, StoreError> {
+    let mut statement = tx.prepare(
+        "SELECT input.key, input.value FROM jobs j, json_each(j.input_manifest_json, '$.child_inputs') input
+         WHERE j.job_id = ?1 AND j.attempt = ?2 ORDER BY input.key",
+    )?;
+    let inputs = statement
+        .query_map(params![job.job.as_ref(), job.attempt], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut edges = Vec::with_capacity(inputs.len());
+    for (name, child_candidate) in inputs {
+        let valid = tx
+            .query_row(
+                "SELECT 1 FROM candidates c JOIN child_claim_spawns s ON s.child_claim_id = c.claim_id
+                 WHERE c.candidate_id = ?1 AND s.parent_claim_id = ?2 AND s.child_name = ?3
+                   AND c.accepted_seq IS NOT NULL",
+                params![child_candidate, parent.as_ref(), name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !valid {
+            return Err(StoreError::InvalidData(format!(
+                "child_inputs {name}={child_candidate} 不是 {parent}+{name}（有 spawn 列）已採信的 candidate"
+            )));
+        }
+        edges.push((CandidateId::from(child_candidate), "child_output"));
+    }
+    Ok(edges)
 }
 
 /// Accept one previously unaccepted candidate. The trigger enforces the one-time transition.
@@ -8067,9 +8113,15 @@ fn close_claim_tx(
          WHERE claim_id = ?2 AND outcome IS NULL",
         params![seq, claim.as_ref()],
     )?;
-    if matches!(closure, Closure::Reject { .. }) {
+    match closure {
         // §13.4「父 reject 級聯」掛點：同一結案交易處理 Core 建立的未結案子 claim。
-        m5::cascade_parent_reject_tx(tx, claim, closure_unix, retain_until)?;
+        Closure::Reject { .. } => {
+            m5::cascade_parent_reject_tx(tx, claim, closure_unix, retain_until)?
+        }
+        // §13.4「父 done 級聯」掛點（m5-owner-64）：同一結案交易分區結案 Core 建立的未結案子 claim。
+        Closure::Done(done) => {
+            m5::cascade_parent_done_tx(tx, claim, done, closure_unix, retain_until)?
+        }
     }
     insert_notification_tx(
         tx,

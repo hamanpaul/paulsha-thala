@@ -195,6 +195,7 @@ impl Iso7 {
             shell: Shell::Bash,
             stage_contract_digest: stage.contract_digest(),
             input: InputManifest {
+                child_inputs: Default::default(),
                 skill_list_digest: skill_list.list_digest(),
                 required_skill_digests: Default::default(),
                 seed_inputs: BTreeMap::new(),

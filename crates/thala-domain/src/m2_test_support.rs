@@ -70,6 +70,7 @@ pub(crate) fn manifest(expected_build: Option<BuildId>) -> InputManifest {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build,
+        child_inputs: BTreeMap::new(),
     }
 }
 

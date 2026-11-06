@@ -168,6 +168,7 @@ mod tests {
             shell: Shell::Bash,
             stage_contract_digest: Digest([1; 32]),
             input: InputManifest {
+                child_inputs: Default::default(),
                 skill_list_digest: Digest([2; 32]),
                 required_skill_digests: BTreeSet::new(),
                 seed_inputs: BTreeMap::new(),

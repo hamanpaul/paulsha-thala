@@ -30,5 +30,13 @@
   "skill_usage_reporting": true,
   "env_passthrough": ["NO_COLOR", "CI"],
   "credential_files": [".codex/auth.json"],
-  "dispatch_enabled": true
+  "dispatch_enabled": true,
+  "config_files": [
+    {
+      "path": "config.toml",
+      "contents": "[features]\nplugins = false\nremote_plugin = false\napps = false\nhooks = false\nplugin_sharing = false\n",
+      "env_pointer": "CODEX_HOME",
+      "deployments": ["container"]
+    }
+  ]
 }

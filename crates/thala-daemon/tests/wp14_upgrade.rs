@@ -186,6 +186,7 @@ fn s17c_10_image_upgrade_healthy_promotion_doctor_failure_preserves_drain_and_bl
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: Default::default(),
         },
         reservation: "wp14-upgrade-reservation".into(),
         generation: 1,

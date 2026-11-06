@@ -1757,6 +1757,16 @@ def _target_converged(claim,before,after,moved):
         return False
 
 
+def _advance_heading(result):
+    # advance-target 的首行就是腳本自己的判定行，不是 exec 內層命令的包裝首行。
+    return result.stdout.partition('\n')[0]
+
+
+def _advance_moved(result,old,commit):
+    return result.returncode==0 \
+        and _advance_heading(result)==f'OK advance-target branch=m5-inject old={old} new={commit}'
+
+
 def _run_target_movement(args,ctl):
     if not args.fake:
         print('FAILED INJ-09 注入只允許 --fake',file=sys.stderr)
@@ -1777,7 +1787,7 @@ def _run_target_movement(args,ctl):
         initial=call('readback')
         seed=call('seed')
         result=helpers.target_advance(ctl,container,bundle.host_root,seed['commit'])
-        if result.returncode or not result.stdout.startswith(OK_HEADING+'\n'):
+        if not _advance_moved(result,seed['old'],seed['commit']):
             raise _Failure('INJ-09 gate 素材未準備')
         call('install')
         _submit_claim(ctl,bundle,'INJ-09',lane,args.run_id)
@@ -1811,9 +1821,7 @@ def _run_target_movement(args,ctl):
         # Product command, not a direct fixture update-ref. The same helper also
         # checks this invocation's ops record in the container acceptance run.
         result=helpers.target_advance(ctl,container,bundle.host_root,commits['commit'])
-        rc=result.returncode
-        heading,_,body=result.stdout.partition('\n')
-        if rc or heading!=OK_HEADING or not any(l.startswith('OK advance-target ') for l in _lines(body)):
+        if not _advance_moved(result,commits['old'],commits['commit']):
             raise _Failure('INJ-09 advance-target 失敗')
         injected=int(time.time())
         call('release')
@@ -1868,8 +1876,10 @@ def _run_target_refusals(helpers,run,case):
     for branch in branches:
         result=helpers.target_advance(ctl,run.name,run.host_root,commits['commit'],branch=branch,
                                      race=commits if case=='F-C7R3' else None)
-        if result.returncode!=3 or result.stdout.splitlines()[0]!=REFUSED_HEADING \
-                or 'REFUSED advance-target' not in result.stdout:
+        # 拒絕理由要對：沒有 active 凍結等其他 REFUSED 不能算 CAS 或 inject_branch 擋下。
+        reason=f"old={commits['old']} " if case=='F-C7R3' else '不是凍結的 inject_branch='
+        if result.returncode!=3 \
+                or not _advance_heading(result).startswith(f'REFUSED advance-target branch={branch} {reason}'):
             raise _Failure('advance-target 未拒絕')
         after=call('readback')
         expected=commits['race'] if case=='F-C7R3' else before['target']

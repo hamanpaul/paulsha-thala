@@ -17,6 +17,7 @@ import sys
 import tempfile
 import tarfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +26,7 @@ SCRIPT = Path(__file__).with_name("m5_gc_readback.py")
 DRIVER = Path(__file__).with_name("m5_trial_driver.py")
 FAULT_GATE = Path(__file__).with_name("m5_fault_gate.py")
 M5_SH = Path(__file__).with_name("m5.sh")
+THALA_CTL = FAULT_GATE.parents[2] / "scripts" / "container" / "thala-ctl"
 IMAGE_ID = "sha256:" + "a" * 64
 TEST_IMAGE_ID = "sha256:" + "b" * 64
 INJ13 = "F-INJ-13 m5_inj13_status_doctor_degrade_read_only_when_core_absent"
@@ -4769,6 +4771,49 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
 
 
 
+# Transport for the real thala-ctl: freeze status is canned, Git is a temporary repo.
+TARGET_FAKE_DOCKER = '''#!@PYTHON@
+import json, subprocess, sys
+from pathlib import Path
+a=sys.argv[1:]
+with Path(@LOG@).open('a') as f:f.write(json.dumps(a)+'\\n')
+if a[:4]!=['exec','--user','thala-core',@CONTAINER@]:sys.exit(98)
+if a[4:6]==['sh','-c']:
+ if 'exec thala trial freeze status' in a[6]:
+  print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)
+ sys.exit(1) # no ops receipt capability: real hook defers, still logs
+if a[4:6]==['sh','-lc']:
+ command=a[6].replace('/git/repo',@REPO@)
+ r=subprocess.run(['sh','-c',command],capture_output=True)
+elif a[4:6]==['/usr/bin/git','-C']:
+ r=subprocess.run(['/usr/bin/git','-C',@REPO@,*a[7:]],capture_output=True)
+else:sys.exit(97)
+sys.stdout.buffer.write(r.stdout);sys.stderr.buffer.write(r.stderr);sys.exit(r.returncode)
+'''
+
+
+def target_transport(root, container):
+    '''Real temporary Git behind fake Docker; callers run the real thala-ctl on it.'''
+    repo=root/'repo';repo.mkdir(parents=True)
+    home=root/'home';home.mkdir()
+    bin_dir=root/'bin';bin_dir.mkdir()
+    env=dict(PATH=str(bin_dir)+os.pathsep+os.defpath,HOME=str(home),
+        THALA_CONTAINER=container,TMPDIR=str(root),
+        GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null')
+    def git(*args,stdin=None):
+        return subprocess.run(['git','-C',str(repo),*args],input=stdin,env=env,
+            text=True,capture_output=True,check=True).stdout.strip()
+    git('init','-q','-b','main');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid')
+    (repo/'file').write_text('base');git('add','file');git('commit','-qm','base')
+    base=git('rev-parse','HEAD');git('branch','m5-trial');git('branch','m5-inject')
+    calls=root/'docker-calls.jsonl'
+    fake=bin_dir/'docker'
+    fake.write_text(TARGET_FAKE_DOCKER.replace('@PYTHON@',sys.executable).replace('@REPO@',repr(str(repo)))
+                    .replace('@LOG@',repr(str(calls))).replace('@CONTAINER@',repr(container)))
+    fake.chmod(0o700)
+    return SimpleNamespace(repo=repo,home=home,bin=bin_dir,env=env,git=git,base=base,calls=calls,fake=fake)
+
+
 class TargetMovementTests(unittest.TestCase):
     setUp = TrialDriverTests.setUp
     ok = staticmethod(TrialDriverTests.ok)
@@ -4782,14 +4827,16 @@ class TargetMovementTests(unittest.TestCase):
 
     def prepare(self):
         InjectionDriverTests.prepare(self, 'INJ-09')
-        self.ctl.write_text(self.ctl.read_text().replace("key = ' '.join(argv)", """if argv[0]=='advance-target':
- from pathlib import Path
- audit=Path(os.environ['THALA_HOST_ROOT'])/'audit'
- audit.mkdir(exist_ok=True)
- with (audit/'ops.jsonl').open('a') as f:
-  f.write(json.dumps(dict(command='advance-target',declared_purpose='c7_injection',flag_names=['--repo','--branch','--commit']))+'\\n')
+        # Only advance-target is real: this fake hands it to the real thala-ctl and ops
+        # hook, so the driver parses that script's own output, not a canned answer.
+        self.target = target_transport(self.root/'target', 'ci-injection')
+        tree = self.target.git('rev-parse', 'HEAD^{tree}')
+        self.old = self.target.git('commit-tree', tree, '-p', self.target.base, stdin='gate material')
+        self.move = self.target.git('commit-tree', tree, '-p', self.old, stdin='target movement')
+        self.merged = 'c'*40
+        self.ctl.write_text(self.ctl.read_text().replace("key = ' '.join(argv)", f"""if argv[0]=='advance-target':
+ os.execve({str(THALA_CTL)!r},[{str(THALA_CTL)!r},*argv],dict(os.environ,**{self.target.env!r}))
 key = ' '.join(argv)"""))
-        self.old, self.move, self.merged = 'a'*40, 'b'*40, 'c'*40
         op = dict(operation_id='merge-1', claim_id=self.claim, kind='merge',
                   target_branch='m5-inject', expected_target_commit=self.old,
                   ship_candidate_id='ship-1', result_kind=None, requested_seq=40)
@@ -4819,11 +4866,9 @@ key = ' '.join(argv)"""))
             evidence=[dict(claim_id=self.claim,subject_kind='ship_candidate',subject_id='ship-2',
                 origin_job_id='verify-2',origin_attempt=1,accepted=1,verdict='pass',producer_kind='gate',
                 gate_identity=__import__('hashlib').sha256(b'["integration",1]').hexdigest(),created_seq=70)])
-        self.spec.update(install={},release={},restore={},seed={'body':dict(commit=self.old)},
+        self.spec.update(install={},release={},restore={},seed={'body':dict(old=self.target.base,commit=self.old)},
                          readback=[{'body':dict(self.ready,target='0'*40)},{'body':self.ready},{'body':self.final}],
                          commits={'body':dict(commit=self.move,old=self.old)})
-        self.answers['advance-target --repo /git/repo --branch m5-inject --commit '+self.old] = ok_text('OK advance-target branch=m5-inject')
-        self.answers['advance-target --repo /git/repo --branch m5-inject --commit '+self.move] = ok_text('OK advance-target branch=m5-inject')
         view=claim_view(self.claim,lane='lane-7')
         self.answers[' '.join(STATUS)] = [ok_json({'claims':[]}),ok_json({'claims':[view]}),
             ok_json({'claims':[dict(view,closed=True)],'active_jobs':0})]
@@ -4845,6 +4890,10 @@ key = ' '.join(argv)"""))
         self.assertIn('resync',submitted['authorization']['allowed_git_operations'])
         self.assertEqual(submitted['target_branch'],'m5-inject')
         self.assertFalse(any('push' in call for call in calls))
+        self.assertEqual(self.target.git('rev-parse','refs/heads/m5-inject'),self.move)
+        self.assertEqual(self.target.git('rev-parse','refs/heads/m5-trial'),self.target.base)
+        rows=[json.loads(l) for l in (self.host_root/'audit/ops.jsonl').read_text().splitlines()]
+        self.assertEqual([r['declared_purpose'] for r in rows],['c7_injection']*2)
 
     def test_c7_b_container_advance_target_after_approval_rebinds(self):
         self.prepare()
@@ -4866,19 +4915,23 @@ key = ' '.join(argv)"""))
                 self.assertFalse(self.module._target_converged(self.claim,self.ready,data,self.move))
 
     def test_target_precondition_or_convergence_failure_never_counts_as_pass(self):
-        for phase in ('precondition','convergence','advance'):
+        for phase in ('precondition','convergence','advance','seed'):
             with self.subTest(phase=phase):
                 self.setUp();self.prepare()
                 if phase=='precondition': self.ready['approvals']=[];self.spec['readback']=[{'body':self.ready}]
                 if phase=='convergence': self.final['target']=self.old
-                if phase=='advance':
-                    self.answers['advance-target --repo /git/repo --branch m5-inject --commit '+self.move]=dict(rc=3,stdout='REFUSED thala 命令拒絕\n  REFUSED advance-target\n')
+                # A commit absent from the temporary repo is a real script refusal.
+                if phase in ('advance','seed'): self.spec['commits' if phase=='advance' else 'seed']['body']['commit']='d'*40
                 rc,output=self.execute('INJ-09')
                 self.assertNotEqual(rc,0,output)
                 self.assertIsNone(self.records()[0]['converged_unix'])
                 if phase=='precondition':
                     self.assertFalse(self.records()[0]['precondition_met'])
                     self.assertFalse(any(c[0]=='advance-target' and c[-1]==self.move for c in self.calls()))
+                if phase=='advance': self.assertIn('INJ-09 advance-target 失敗',output)
+                if phase=='seed':
+                    self.assertIn('INJ-09 gate 素材未準備',output)
+                    self.assertNotIn(submit('INJ-09'),self.calls())
 
 
 class TargetAdvanceTests(unittest.TestCase):
@@ -4888,44 +4941,14 @@ class TargetAdvanceTests(unittest.TestCase):
         self.root=Path(temporary.name)
         spec=importlib.util.spec_from_file_location('target_helpers',FAULT_GATE)
         self.helpers=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.helpers)
-        self.repo=self.root/'repo';self.repo.mkdir()
-        self.home=self.root/'home';self.home.mkdir()
         self.host=self.root/'host';self.host.mkdir()
-        self.bin=self.root/'bin';self.bin.mkdir()
-        self.env=dict(PATH=str(self.bin)+os.pathsep+os.defpath,HOME=str(self.home),
-            THALA_HOST_ROOT=str(self.host),THALA_CONTAINER='ci-own',TMPDIR=str(self.root),
-            GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null')
-        def git(*args,stdin=None):
-            return subprocess.run(['git','-C',str(self.repo),*args],input=stdin,env=self.env,
-                text=True,capture_output=True,check=True).stdout.strip()
-        self.git=git
-        git('init','-q','-b','main');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid')
-        (self.repo/'file').write_text('base');git('add','file');git('commit','-qm','base')
-        self.old=git('rev-parse','HEAD');git('branch','m5-trial');git('branch','m5-inject')
-        tree=git('rev-parse','HEAD^{tree}')
-        self.commit=git('commit-tree',tree,'-p',self.old,stdin='fixture movement')
-        self.race=git('commit-tree',tree,'-p',self.old,stdin='concurrent movement')
-        self.calls=self.root/'docker-calls.jsonl'
-        self.fake=self.bin/'docker'
-        self.fake.write_text('''#!@PYTHON@
-import json, subprocess, sys
-from pathlib import Path
-a=sys.argv[1:]
-with Path(@LOG@).open('a') as f:f.write(json.dumps(a)+'\\n')
-if a[:4]!=['exec','--user','thala-core','ci-own']:sys.exit(98)
-if a[4:6]==['sh','-c']:
- if 'exec thala trial freeze status' in a[6]:
-  print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)
- sys.exit(1) # no ops receipt capability: real hook defers, still logs
-if a[4:6]==['sh','-lc']:
- command=a[6].replace('/git/repo',@REPO@)
- r=subprocess.run(['sh','-c',command],capture_output=True)
-elif a[4:6]==['/usr/bin/git','-C']:
- r=subprocess.run(['/usr/bin/git','-C',@REPO@,*a[7:]],capture_output=True)
-else:sys.exit(97)
-sys.stdout.buffer.write(r.stdout);sys.stderr.buffer.write(r.stderr);sys.exit(r.returncode)
-'''.replace('@PYTHON@',sys.executable).replace('@REPO@',repr(str(self.repo))).replace('@LOG@',repr(str(self.calls))))
-        self.fake.chmod(0o700)
+        target=target_transport(self.root,'ci-own')
+        self.repo,self.home,self.bin,self.git=target.repo,target.home,target.bin,target.git
+        self.calls,self.fake,self.old=target.calls,target.fake,target.base
+        self.env=dict(target.env,THALA_HOST_ROOT=str(self.host))
+        tree=self.git('rev-parse','HEAD^{tree}')
+        self.commit=self.git('commit-tree',tree,'-p',self.old,stdin='fixture movement')
+        self.race=self.git('commit-tree',tree,'-p',self.old,stdin='concurrent movement')
 
     def advance(self,branch,*,race=False):
         with patch.dict(os.environ,self.env,clear=True):
@@ -4971,6 +4994,53 @@ sys.stdout.buffer.write(r.stdout);sys.stderr.buffer.write(r.stderr);sys.exit(r.r
         self.fake.write_text(source.replace("print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)","sys.exit(1)"))
         with self.assertRaisesRegex(self.helpers._Failure,'race 未執行'):
             self.advance('m5-inject',race=True)
+
+    def driver(self):
+        spec=importlib.util.spec_from_file_location('target_driver',DRIVER)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        return module
+
+    def run_refusals(self,driver,case):
+        '''Unpatched _run_target_refusals: only the in-container support is replaced.'''
+        def call(container,operation,value):
+            self.assertEqual((container,value['claim']),('ci-own','inject-inj-09-refusal'))
+            tips={key:self.git('rev-parse','refs/heads/'+branch) for key,branch in
+                  (('target','m5-inject'),('trial','m5-trial'),('main','main'))}
+            return tips if operation=='readback' else dict(old=tips['target'],commit=self.commit,race=self.race)
+        run=SimpleNamespace(name='ci-own',host_root=self.host)
+        with patch.dict(os.environ,self.env,clear=True),patch.object(driver,'_load_bundle'), \
+                patch.object(driver,'_ci_test_container'),patch.object(driver,'_ensure_freeze'), \
+                patch.object(self.helpers,'_target_call',call):
+            driver._run_target_refusals(self.helpers,run,case)
+
+    def test_driver_accepts_only_the_scripts_own_success_first_line(self):
+        driver=self.driver()
+        result=self.advance('m5-inject')
+        self.assertEqual(result.stdout.splitlines()[0],
+                         f'OK advance-target branch=m5-inject old={self.old} new={self.commit}')
+        self.assertTrue(driver._advance_moved(result,self.old,self.commit))
+        self.assertFalse(driver._advance_moved(result,self.commit,self.commit))
+        self.assertFalse(driver._advance_moved(result,self.old,self.race))
+        for rc,stdout in ((3,result.stdout),(0,'OK thala 命令完成\n  '+result.stdout),(0,'')):
+            with self.subTest(rc=rc,stdout=stdout):
+                other=subprocess.CompletedProcess([],rc,stdout=stdout)
+                self.assertFalse(driver._advance_moved(other,self.old,self.commit))
+
+    def test_refusal_fixtures_pass_on_real_refusal_output(self):
+        for case,target in (('F-C7R3','race'),('F-C7R7','old')):
+            with self.subTest(case=case):
+                self.setUp()
+                self.run_refusals(self.driver(),case)
+                self.assertEqual(self.git('rev-parse','m5-inject'),getattr(self,target))
+                self.assertEqual(self.git('rev-parse','m5-trial'),self.old)
+                self.assertEqual(self.git('rev-parse','main'),self.old)
+
+    def test_refusal_fixture_rejects_a_refusal_for_another_reason(self):
+        driver=self.driver()
+        self.fake.write_text(self.fake.read_text().replace(
+            "print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)","sys.exit(1)"))
+        with self.assertRaisesRegex(driver._Failure,'未拒絕'):
+            self.run_refusals(driver,'F-C7R7')
 
 
 class TargetMaterialTests(unittest.TestCase):

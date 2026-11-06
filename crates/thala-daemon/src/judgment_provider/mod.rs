@@ -24,6 +24,11 @@ mod hardening;
 mod jev;
 pub use jev::JevJudgmentPort;
 mod key;
+pub mod proxy;
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+mod supervisor;
+#[cfg(feature = "test-support")]
+pub use supervisor::{spawn_proxy_supervisor_for_test, ProxySupervisorReceipt};
 mod scan;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod worker;

@@ -25,6 +25,8 @@ mod jev;
 pub use jev::JevJudgmentPort;
 mod key;
 mod scan;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod worker;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

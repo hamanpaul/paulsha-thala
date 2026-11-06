@@ -4213,6 +4213,7 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 10. **2026-10-22，編排者（WP1 r1）：readiness 解讀**。18 項缺任一即不就緒；`evaluate_readiness` 要求每項均出現且沒有 Fail。
 11. **2026-10-22，編排者（WP1 r1）：F-JPV5 範圍**。F-JPV5 僅含純函式半邊；provider 端契約與測試不據此視為已交付。
 12. **2026-10-22，編排者（WP1 r1）：DoctorKind 數量更正**。當時 M5 的 `DoctorKind` 實為 19 個變體；工作包表所列 13 是舊數字。
+13. **2026-10-26，編排者：WP8 host egress-verdict 的 WP6 消費邊界**。依 §4.15a WP8 第 3 條，host 正式入口為 `thala-ctl m5 egress-verdict --session ID`；host 讀取紀錄後以 stdin 交容器 `thala exec trial egress-verdict`。daemon 不讀 host audit、不新增掛載。stdin 缺少、為空或格式錯誤，以及 DB 讀取失敗，均須非零退出且不得寫 `Clean`；合法空事件陣列記為 `NoHostEvidence`。判定持久化至 store，相同判定重跑冪等；`egress_suspect` 與 doctor 從歷史事實推導。T2 由編排者定期及報表前執行；WP6 只讀持久結果，daemon tick 只取樣。
 
 ### 4.16 定稿清單
 

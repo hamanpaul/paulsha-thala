@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""F-GHR1 container acceptance (requires rootful Docker; operator/CI runs it).
+"""F-GHR1 and F-INT14 container acceptance (rootful Docker; operator/CI runs it).
 
-Usage: python3 docker/tests/m5_github.py CI_RELEASE_IMAGE [--self-test-mutation]
+Usage: python3 docker/tests/m5_github.py CI_RELEASE_IMAGE [--int14] [--self-test-mutation]
 Host pins the ci-release image and syncs a temporary sentinel with --harness forge
 (the existing command name, despite §11.1 saying github). Inside prepares only
 temporary inputs; the shipped init/daemon/Core startup chain remains in use.
@@ -57,6 +57,122 @@ import sys
 with open(sys.argv[1], 'rb') as token:
     raise SystemExit(0 if token.read() == sys.stdin.buffer.read() else 4)
 '''
+INT14_DB_PROBE = r'''
+import hashlib, json, sqlite3, sys, tempfile
+from pathlib import Path
+from datetime import datetime, timezone
+
+mode = sys.argv[1]
+connection = sqlite3.connect('file:/state/state.db?mode=rw', uri=True, timeout=10)
+if mode == 'seed':
+    source_repo = 'fixture/repo'
+    record = {
+        'freeze_digest': '0' * 64, 'schema_version': 1, 'source_repo': source_repo,
+        'rc_build_id': '1' * 64, 'target_repo': 'repo', 'trial_branch': 'm5-trial',
+        'inject_branch': 'm5-inject', 'evidence_branch': 'm5-evidence',
+        'base_commit': 'a' * 40, 'issue_registry_digest': '2' * 64,
+        'taxonomy_revision': 'm5-taxonomy-1',
+        'counted_kinds': ['manual_retry','manual_agent_switch','takeover','manual_git_fix',
+            'data_supplement','break_glass','forced_reconcile','bypass_override','malfunction_decision'],
+        'min_cohort_items': 8, 'wall_limit_secs': 172800,
+        'wall_clock_policy': 'exclude_final_approval_wait', 'suspension_clock': 'exclude_suspended',
+        'approval_wait_cap_secs': 43200, 'deduction_total_cap_secs': 86400,
+        'mean_intervention_max_milli': 1000, 'zero_intervention_min_milli': 750,
+        'cost_ratio_max_milli': 1500, 'statistic': 'nearest_rank',
+        'regression_window_secs': 604800, 'parallel_window_secs': 1800,
+        'parallel_min_active_claims': 3, 'parallel_gap_tolerance_secs': 300,
+        'price_table_digest': '3' * 64, 'control_group_schema_revision': 'm5-control-1',
+        'size_rule_revision': 'm5-size-1', 'route_version': 'full',
+        'tier_set_revision': 'tier-1', 'tier_set_digest': '4' * 64, 'command_map': [],
+        'envelope': {'claude_kilo_tokens_per_basis_point': [], 'per_harness': [],
+            'per_claim_job_max': 24, 'warn_basis_points': 8000, 'suspend_basis_points': 10000,
+            'max_consecutive_429': 6, 'cooldown_secs': 300, 'throttle_suspend_secs': 7200},
+        'lane_caps': {'coverage': 6, 'fault_injection': 14}, 'skip_cap': 1,
+        'break_glass_readiness_threshold': 2, 'rc_subset_fixtures': [],
+        'follow_up_issue_authors': ['fixture-owner'], 'follow_up_check_max_age_secs': 86400,
+        'break_glass_event_gap_secs': 1800, 'child_allowance_cap': None,
+        'judgment_outbound_revision': 'm5-outbound-1',
+    }
+    material = dict(record)
+    material.pop('freeze_digest')
+    canonical = json.dumps(material, ensure_ascii=False, sort_keys=True,
+                           separators=(',', ':')).encode()
+    digest = hashlib.sha256(canonical).hexdigest()
+    record['freeze_digest'] = digest
+    connection.execute(
+        'INSERT INTO measurement_freezes(freeze_digest,rc_build_id,taxonomy_revision,'
+        'price_table_digest,target_repo,trial_branch,inject_branch,base_commit,content_json,'
+        'installed_unix,installed_seq,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
+        (digest, record['rc_build_id'], record['taxonomy_revision'], record['price_table_digest'],
+         record['target_repo'], record['trial_branch'], record['inject_branch'], record['base_commit'],
+         json.dumps(record, ensure_ascii=False, separators=(',', ':')), int(datetime.now(timezone.utc).timestamp()), 1))
+    connection.commit()
+    print(digest)
+elif mode == 'verify':
+    issue = sys.argv[2]
+    expected_marker, title, body = sys.stdin.buffer.read().decode().split('\n', 2)
+    requests = connection.execute(
+        'SELECT request_id,object_key,reason,served_seq FROM forge_refresh_requests '
+        'WHERE object_key=? ORDER BY requested_seq', ('issue:fixture/repo#' + issue,)).fetchall()
+    checks = connection.execute(
+        'SELECT fetch,http_status,markers_json,body_digest,request_id FROM follow_up_issue_checks '
+        'WHERE repo=? AND issue=? ORDER BY recorded_seq', ('fixture/repo', issue)).fetchall()
+    assert len(requests) >= 2 and all(row[2] == 'manual' for row in requests), requests
+    assert all(row[3] is not None for row in requests), requests
+    assert len(checks) >= 2 and all(row[0] == 'fetched' and row[1] == 200 for row in checks), checks
+    assert all(expected_marker in json.loads(row[2]) and len(row[3]) == 64 for row in checks), checks
+    assert all(row[4] in {request[0] for request in requests} for row in checks), checks
+    dump = '\n'.join(connection.iterdump()).encode()
+    assert title.encode() not in dump and body.encode() not in dump, 'issue source text was persisted'
+    # Test both registered-only and exact request-key guards against a private DB copy.
+    with tempfile.TemporaryDirectory(prefix='m5-int14-trigger-') as directory:
+        clone = sqlite3.connect(str(Path(directory) / 'state.db'))
+        connection.backup(clone)
+        actual = issue
+        def rejected(case_issue, request_key, check_issue):
+            clone.execute('SAVEPOINT int14_negative')
+            request_id = 'int14-negative-' + case_issue + '-' + str(check_issue)
+            clone.execute('INSERT INTO forge_refresh_requests(request_id,object_key,reason,claim_id,requested_seq) '
+                          'VALUES(?,?,?,NULL,?)',
+                          (request_id, request_key, 'manual', 999999 + int(case_issue)))
+            marker = json.dumps([expected_marker])
+            try:
+                clone.execute('INSERT INTO follow_up_issue_checks(check_id,repo,issue,request_id,fetch,http_status,'
+                    'is_pull_request,created_unix,author_login,state,markers_json,body_digest,etag,checked_unix,recorded_seq) '
+                    'VALUES(?,?,?,?,?,200,0,1,?,?,?, ?,NULL,1,1)',
+                    ('int14-' + request_id, 'fixture/repo', check_issue, request_id,
+                     'fetched', 'fixture-owner', 'open', marker, '5' * 64))
+            except sqlite3.IntegrityError as error:
+                assert 'issue' in str(error).lower(), 'wrong trigger rejected negative fixture'
+            else:
+                raise AssertionError('negative issue-check trigger case was accepted')
+            finally:
+                clone.execute('ROLLBACK TO int14_negative')
+                clone.execute('RELEASE int14_negative')
+        rejected('99991', 'issue:fixture/repo#99991', '99991')
+        rejected('99992', 'issue:fixture/repo#99992', actual)
+        clone.close()
+    print('INT14_DB_OK')
+elif mode == 'ready':
+    row = connection.execute('SELECT count(*) FROM schema_compat WHERE version=6').fetchone()
+    print('READY' if row and row[0] else 'WAIT')
+elif mode == 'status':
+    issue = sys.argv[2]
+    counts = connection.execute(
+        'SELECT count(*),coalesce((SELECT served_seq IS NOT NULL FROM forge_refresh_requests '
+        'WHERE object_key=? ORDER BY requested_seq DESC LIMIT 1),0) FROM forge_refresh_requests '
+        'WHERE object_key=?', ('issue:fixture/repo#' + issue, 'issue:fixture/repo#' + issue)).fetchone()
+    checks = connection.execute(
+        'SELECT count(*) FROM follow_up_issue_checks WHERE repo=? AND issue=?',
+        ('fixture/repo', issue)).fetchone()[0]
+    print(json.dumps({'requests': int(counts[0]), 'latest_served': bool(counts[1]),
+                      'checks': int(checks)}, sort_keys=True))
+else:
+    raise SystemExit(2)
+connection.close()
+'''
+INT14_FIXTURE_ISSUE = 424242
+INT14_TOKEN = b'm5-int14-fake-forge-token'
 
 
 def require(condition, reason):
@@ -84,6 +200,43 @@ def read_uids(path):
     flattened = [uid for group in values.values() for uid in group]
     require(len(set(flattened)) == len(flattened), 'uids.env contains duplicate UIDs')
     return values
+
+
+def self_test_fake_gh():
+    fake = Path(__file__).with_name('m5_fake_gh.py')
+    fixture = {
+        'number': 4242,
+        'created_at': '2026-01-02T03:04:05Z',
+        'user': {'login': 'fixture-owner'},
+        'state': 'open',
+        'repository_url': 'https://api.github.com/repos/fixture/repo',
+        'title': 'fixture title sentinel',
+        'body': 'fixture body sentinel',
+    }
+    with tempfile.TemporaryDirectory(prefix='m5-fake-gh-test-') as folder:
+        root = Path(folder)
+        fixture_path, log_path = root / 'fixture.json', root / 'calls.jsonl'
+        fixture_path.write_text(json.dumps(fixture), encoding='utf-8')
+        log_path.touch()
+        env = dict(os.environ, M5_FAKE_GH_FIXTURE=str(fixture_path), M5_FAKE_GH_LOG=str(log_path))
+        result = subprocess.run(
+            [sys.executable, str(fake), 'api', '--include', 'repos/fixture/repo/issues/4242'],
+            env=env, capture_output=True, timeout=10, check=False)
+        response = result.stdout.split(b'\r\n\r\n', 1)
+        require(result.returncode == 0 and len(response) == 2
+                and json.loads(response[1]) == fixture,
+                'fake gh did not return the issue fixture')
+        rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+        require(len(rows) == 1 and rows[0].get('uid') == os.getuid()
+                and rows[0].get('argv') == ['api', '--include', 'repos/fixture/repo/issues/4242']
+                and isinstance(rows[0].get('ts'), (int, float)), 'fake gh call log is incomplete')
+        result = subprocess.run(
+            [sys.executable, str(fake), 'api', '--method', 'POST', 'repos/fixture/repo/issues/4242'],
+            env=env, capture_output=True, timeout=10, check=False)
+        rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+        require(result.returncode != 0 and len(rows) == 2 and rows[1]['argv'][2] == 'POST',
+                'fake gh accepted a non-GET call or failed to log it')
+    print('PASS F-INT14 fake gh offline contract', flush=True)
 
 
 def image_id(records):
@@ -200,6 +353,13 @@ def seed():
     shutil.copy2(wp14.FIXTURE / 'main-submit.json', wp14.FIXTURE / 'submit.json')
 
 
+def run_int14_probe(mode, *args, input=None):
+    result = subprocess.run([sys.executable, '-c', INT14_DB_PROBE, mode, *args],
+                            input=input, capture_output=True, timeout=30, check=False)
+    require(result.returncode == 0, 'F-INT14 database assertion failed')
+    return result.stdout.decode().strip()
+
+
 def inside(action, group=None):
     if action == 'home':
         scan_home(Path(os.environ['HOME']), sys.stdin.buffer.read())
@@ -216,6 +376,14 @@ def inside(action, group=None):
         return
     if action == 'seed':
         seed()
+        return
+    if action in ('int14-seed', 'int14-ready', 'int14-status', 'int14-verify'):
+        require(os.geteuid() == 0, 'F-INT14 database probe requires container root')
+        mode = {'int14-seed': 'seed', 'int14-ready': 'ready',
+                'int14-status': 'status', 'int14-verify': 'verify'}[action]
+        extra = (group,) if action in ('int14-status', 'int14-verify') and group else ()
+        payload = sys.stdin.buffer.read() if action == 'int14-verify' else None
+        print(run_int14_probe(mode, *extra, input=payload))
         return
     require(os.geteuid() == 0, 'inside setup requires container root')
     uids = read_uids(Path('/usr/share/thala/uids.env'))
@@ -376,6 +544,165 @@ class Driver:
         require(not errors, 'owned Docker resource cleanup failed')
 
 
+def m5_int14_follow_up_readback_via_forge_worker_only(image):
+    """F-INT14 container flow; WP18 runs it on ci-release, never with a real token."""
+    require(os.geteuid() == 0, 'F-INT14 needs root to bind the fake gh and forge-owned log')
+    root = Path(__file__).resolve().parents[2]
+    uids = read_uids(root / 'docker/uids.env')
+    require(shutil.which('docker'), 'Docker is required (rootful daemon with UID switching)')
+    require(image and not image.startswith('-'), 'CI_RELEASE_IMAGE is required')
+    secret = INT14_TOKEN
+    forge = uids['THALA_FORGE_UID'][0]
+    core = uids['THALA_CORE_UID'][0]
+    issue = str(INT14_FIXTURE_ISSUE)
+    title = 'm5-int14-title-' + uuid.uuid4().hex
+    body = 'm5-int14-body-' + uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix='thala-f-int14-') as folder:
+        work = Path(folder)
+        driver = Driver(root, work, secret)
+        previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        try:
+            pinned = image_id(json.loads(driver.dock('image', 'inspect', image).stdout))
+            print(f'IMAGE F-INT14 image_id={pinned} flavor=ci-release', flush=True)
+            host_root, source = work / 'host', work / 'source'
+            for path in (host_root / 'config', host_root / 'skills', source / 'forge'):
+                path.mkdir(parents=True)
+            shutil.copy2(root / 'docker/tests/wp14_harness.py', host_root / 'config/wp14-harness.py')
+            (source / 'forge/token').write_bytes(secret)
+            (source / 'forge/token').chmod(0o600)
+            fixture_path, log_path = work / 'fixture.json', work / 'calls.jsonl'
+            initial_issue = {'number': INT14_FIXTURE_ISSUE, 'created_at': '2026-01-02T03:04:05Z',
+                             'user': {'login': 'fixture-owner'}, 'state': 'open',
+                             'repository_url': 'https://api.github.com/repos/fixture/repo',
+                             'title': title, 'body': 'placeholder'}
+            fixture_path.write_text(json.dumps(initial_issue), encoding='utf-8')
+            log_path.touch()
+            os.chown(log_path, forge, forge)
+            log_path.chmod(0o600)
+            driver.env.update(THALA_HOST_ROOT=str(host_root), THALA_CREDENTIAL_SOURCE=str(source),
+                              THALA_CONTAINER=driver.name)
+            driver.run([root / 'scripts/container/thala-ctl', 'sync-creds', '--harness', 'forge'],
+                       'sync-creds --harness forge')
+            require((host_root / 'creds/forge/token').read_bytes() == secret,
+                    'sync-creds did not deliver fake token')
+            volumes = []
+            for kind in ('state', 'git', 'claim', 'releases'):
+                volume = driver.prefix + '-' + kind
+                driver.volumes.append(volume)
+                driver.dock('volume', 'create', volume)
+                volumes += ['--mount', f'type=volume,src={volume},dst=/{kind}']
+            common = ['--network', 'none', '--read-only', '--security-opt=no-new-privileges',
+                      '--cap-drop=ALL']
+            for capability in ('DAC_OVERRIDE', 'SETUID', 'SETGID', 'CHOWN', 'FOWNER', 'KILL'):
+                common += ['--cap-add=' + capability]
+            common += ['--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
+                       '--tmpfs', '/run/thala:rw,nosuid,nodev,mode=0755', *volumes,
+                       '--mount', f'type=bind,src={root / "docker/tests"},dst=/m5-github,readonly',
+                       '--mount', f'type=bind,src={root / "docker"},dst=/wp14/source/docker,readonly',
+                       '--mount', f'type=bind,src={root / "docker/tests/m5_fake_gh.py"},'
+                       'dst=/usr/share/thala/ci-fake-gh,readonly',
+                       '--mount', f'type=bind,src={fixture_path},dst=/tmp/m5-fake-gh-fixture.json,readonly',
+                       '--mount', f'type=bind,src={log_path},dst=/tmp/m5-fake-gh-log.jsonl']
+            binds = [('config', '/etc/thala'), ('skills', '/skills'),
+                     ('creds', '/run/thala-cred-src')]
+            prep_mounts = [item for name, dest in binds for item in
+                           ('--mount', f'type=bind,src={host_root / name},dst={dest}')]
+            setup = driver.prefix + '-prepare'
+            driver.containers.append(setup)
+            result = driver.dock('run', '--rm', '-i', '--name', setup, *common, *prep_mounts,
+                                 '--entrypoint', 'python3', pinned, PROBE, '--inside', 'prepare',
+                                 input=secret)
+            require(json.loads(result.stdout) == uids, 'host/image uids.env mismatch')
+            runtime_mounts = [item for name, dest in binds for item in
+                              ('--mount', f'type=bind,src={host_root / name},dst={dest},readonly')]
+            driver.containers.append(driver.name)
+
+            def start():
+                driver.dock('run', '-d', '--name', driver.name, *common, *runtime_mounts,
+                            '--env', 'THALA_CONFIG=' + CONFIG,
+                            '--env', 'THALA_CODEX_BIN=/etc/thala/wp14-codex',
+                            '--env', 'THALA_CLAUDE_BIN=/etc/thala/wp14-claude',
+                            '--env', 'M5_FAKE_GH_FIXTURE=/tmp/m5-fake-gh-fixture.json',
+                            '--env', 'M5_FAKE_GH_LOG=/tmp/m5-fake-gh-log.jsonl', pinned)
+            start()
+            def ready():
+                result = driver.exec(0, 'python3', PROBE, '--inside', 'int14-ready', check=False)
+                return result.returncode == 0 and result.stdout == b'READY\n'
+            deadline = time.monotonic() + 120
+            while not ready():
+                require(time.monotonic() < deadline, 'timed out waiting for M5 schema initialization')
+                time.sleep(0.2)
+            driver.exec(0, 'python3', PROBE, '--inside', 'int14-seed')
+            cli = ('/opt/thala/bin/thala', '--config', CONFIG)
+            now = int(time.time())
+            record = driver.exec(core, *cli, 'intervene', 'record', '--kind', 'break_glass',
+                                 '--detail', 'F-INT14 temporary fixture', '--action', 'cli_only',
+                                 '--occurred', str(now - 30))
+            match = re.search(r'已記錄介入 (int-[0-9]+)', record.stdout.decode())
+            require(match is not None, 'break-glass fixture was not registered')
+            intervention = match.group(1)
+            marker = 'thala-int:' + intervention
+            initial_issue.update(created_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+                                 title=title, body=marker + '\n' + body)
+            fixture_path.write_text(json.dumps(initial_issue, ensure_ascii=False), encoding='utf-8')
+            driver.exec(core, *cli, 'intervene', 'follow-up', '--intervention', intervention,
+                        '--issue', issue)
+            token_probe = driver.exec(core, 'python3', '-c', READ_PROBE, TOKEN, check=False)
+            check_denied(token_probe)
+
+            def db_status():
+                result = driver.exec(0, 'python3', PROBE, '--inside', 'int14-status',
+                                     '--group', issue, check=False)
+                if result.returncode:
+                    return None
+                try:
+                    return json.loads(result.stdout)
+                except json.JSONDecodeError:
+                    return None
+
+            def wait_for(predicate, description):
+                until = time.monotonic() + 60
+                while time.monotonic() < until:
+                    status = db_status()
+                    if status and predicate(status):
+                        return status
+                    time.sleep(0.2)
+                raise AssertionError('timed out: ' + description)
+
+            wait_for(lambda state: state['checks'] >= 1 and state['latest_served'],
+                     'forge worker did not serve follow-up registration')
+            log_before = [line for line in log_path.read_text(encoding='utf-8').splitlines() if line]
+            report = driver.exec(core, *cli, 'report', '--cohort', '--format', 'json',
+                                 '--forge-wait-secs', '30', check=False)
+            scan_output(title.encode(), report.stdout, report.stderr)
+            scan_output(body.encode(), report.stdout, report.stderr)
+            require(report.returncode == 0, 'Core report command failed (output suppressed)')
+            wait_for(lambda state: state['requests'] >= 2 and state['checks'] >= 2
+                     and state['latest_served'], 'report refresh was not served by forge worker')
+            rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines() if line]
+            issue_calls = [row for row in rows if any(
+                isinstance(arg, str) and arg.endswith('/issues/' + issue) for arg in row['argv'])]
+            old_issue_calls = [row for line in log_before if (row := json.loads(line)) and any(
+                isinstance(arg, str) and arg.endswith('/issues/' + issue) for arg in row['argv'])]
+            require(len(issue_calls) >= len(old_issue_calls) + 1,
+                    'report did not cause a second issue readback')
+            require(all(row.get('uid') == forge for row in rows),
+                    'fake gh was invoked by a non-forge UID')
+            require(all(not any('if-none-match' in str(arg).lower() for arg in row['argv'])
+                        for row in issue_calls), 'issue readback sent If-None-Match')
+            probe = driver.exec(0, 'python3', PROBE, '--inside', 'int14-verify',
+                                '--group', issue,
+                                input=(marker + '\n' + title + '\n' + body).encode())
+            require(probe.stdout == b'INT14_DB_OK\n', 'F-INT14 store or trigger assertion failed')
+            print('output_scan=PASS sources=report,sqlite-dump', flush=True)
+            print('PASS F-INT14 m5_int14_follow_up_readback_via_forge_worker_only', flush=True)
+        finally:
+            try:
+                driver.close()
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+
+
 def s8_forge_token_readonly_delivered_to_forge_uid_only(image, self_test_mutation=False):
     root = Path(__file__).resolve().parents[2]
     uids = read_uids(root / 'docker/uids.env')
@@ -510,16 +837,25 @@ def main():
     parser.add_argument('image', nargs='?', metavar='CI_RELEASE_IMAGE')
     parser.add_argument('--self-test-mutation', action='store_true',
                         help='require 0644 and job HOME copy mutations to be rejected in temporary copies')
+    parser.add_argument('--self-test-int14', action='store_true',
+                        help='run the offline fake-gh contract test; no Docker or credentials')
+    parser.add_argument('--int14', action='store_true',
+                        help='run the F-INT14 ci-release container fixture with test-only fake gh')
     parser.add_argument('--inside', choices=('prepare', 'ready', 'home', 'job-scan', 'locate', 'seed',
                                             'mutation-prepare'), help=argparse.SUPPRESS)
     parser.add_argument('--group', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        if args.inside:
+        if args.self_test_int14:
+            self_test_fake_gh()
+        elif args.inside:
             inside(args.inside, args.group)
         else:
             require(args.image, 'CI_RELEASE_IMAGE is required')
-            s8_forge_token_readonly_delivered_to_forge_uid_only(args.image, args.self_test_mutation)
+            if args.int14:
+                m5_int14_follow_up_readback_via_forge_worker_only(args.image)
+            else:
+                s8_forge_token_readonly_delivered_to_forge_uid_only(args.image, args.self_test_mutation)
     except (AssertionError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         # No captured output, argv, environment or credential values in errors.
         print(f'FAIL F-GHR1 {error}', file=sys.stderr, flush=True)

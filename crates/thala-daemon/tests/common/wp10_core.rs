@@ -353,6 +353,7 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
             expected_build: Some(thala_domain::ids::BuildId::of_candidate(
                 &candidate.identity,
             )),
+            child_inputs: BTreeMap::new(),
         },
         reservation: reservation.clone(),
         generation: 1,

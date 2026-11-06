@@ -1459,6 +1459,8 @@ pub(super) fn daemon_config(
         quality_prompt_revision: "test".to_owned(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        owner_git_identities: Vec::new(),
+        child_allowance_cap: None,
     })
 }
 

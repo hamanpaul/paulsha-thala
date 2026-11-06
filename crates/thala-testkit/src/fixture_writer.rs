@@ -964,6 +964,7 @@ fn add_evidence_origin_jobs_and_results(facts: &mut ClaimFacts) -> Result<(), St
                 ship_candidate_input,
                 memory_bundle: None,
                 expected_build,
+                child_inputs: BTreeMap::new(),
             },
             reservation: thala_domain::ids::ReservationId::from(format!(
                 "fixture-{}-{}",

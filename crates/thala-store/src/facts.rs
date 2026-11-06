@@ -1034,6 +1034,53 @@ pub fn load_job_results(
     .collect()
 }
 
+/// One stored job result classification: (job, result_seq, acceptance is `applied`, raw `mismatch_json`).
+type StoredResultAcceptance = (JobRef, Seq, bool, Option<String>);
+
+/// Stored result classifications for a claim, in result order. The raw text is returned
+/// undecoded so a #1302 audit (M5 §7.5) can still count a row whose mismatch text does not decode.
+pub fn load_job_result_acceptances(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<StoredResultAcceptance>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.result_seq, r.acceptance, r.mismatch_json
+         FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
+         WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, result_seq, acceptance, mismatch) = row?;
+        let applied = match acceptance.as_str() {
+            "applied" => true,
+            "history_only" => false,
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result acceptance：{value}"
+                )))
+            }
+        };
+        Ok((
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            seq(result_seq)?,
+            applied,
+            mismatch,
+        ))
+    })
+    .collect()
+}
+
 pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units FROM budgets WHERE claim_id = ?1 OR scope = 'api' ORDER BY budget_id",
@@ -1684,6 +1731,41 @@ pub fn load_runtime_instance(
     .transpose()
 }
 
+/// Every recorded runtime instance with its creation sequence, oldest first. Each row after the
+/// first marks a C8 runtime instance change; Core or daemon restarts that keep the instance add
+/// no row.
+pub fn load_runtime_instances(
+    connection: &Connection,
+) -> Result<Vec<(RuntimeInstanceRecord, Seq)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT runtime_instance_id, source, epoch, created_unix, created_seq
+         FROM runtime_instances ORDER BY created_seq, runtime_instance_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (runtime_instance_id, source, epoch, created_unix, created_seq) = row?;
+        Ok((
+            RuntimeInstanceRecord {
+                runtime_instance_id,
+                source: decode(&format!("\"{source}\""))?,
+                epoch,
+                created_unix: u64::try_from(created_unix)
+                    .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
+            },
+            seq(created_seq)?,
+        ))
+    })
+    .collect()
+}
+
 /// Load Core's persisted monitor projection for one claim.
 pub fn load_derived_view(
     connection: &Connection,
@@ -2186,6 +2268,18 @@ pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
+    let mut facts = load_claim_facts_without_child_outputs(connection, id)?;
+    // §13.5 第 33 列（m5-owner-64）：只有 Core 建立的子 claim（spawn 列）參與；M1～M4 的 claim 恆為空。
+    facts.child_outputs = m5::load_child_outputs(connection, &facts.child_spawns)?;
+    Ok(facts)
+}
+
+/// Same as `load_claim_facts_in_transaction` without deriving `child_outputs`: child facts are
+/// loaded one level deep only (§13.5 row 33), so a child load never recurses into its own spawns.
+pub(crate) fn load_claim_facts_without_child_outputs(
+    connection: &Connection,
+    id: &ClaimId,
+) -> Result<ClaimFacts, StoreError> {
     // The first read pins a single WAL snapshot for every fact assembled below.
     let observed_seq: i64 = connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -2252,6 +2346,31 @@ pub(crate) fn load_claim_facts_in_transaction(
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
     let child_spawns = m5::load_child_spawns(connection, id)?;
+    let spawn_record = if claim.parent.is_some() {
+        m5::load_spawn_record(connection, id)?
+    } else {
+        None
+    };
+    let parent_declares_child_output = match spawn_record.as_ref() {
+        Some(spawn) => {
+            let parent_plan_json: Option<String> = connection
+                .query_row(
+                    "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+                    [spawn.parent.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Some(
+                parent_plan_json
+                    .as_deref()
+                    .and_then(|json| decode::<Plan>(json).ok())
+                    .is_some_and(|plan| {
+                        thala_domain::child_claim::plan_declares_child_output(&plan, &spawn.name)
+                    }),
+            )
+        }
+        None => None,
+    };
     let unresolved_isolation_incidents =
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
@@ -2317,6 +2436,9 @@ pub(crate) fn load_claim_facts_in_transaction(
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
+        spawn_record,
+        child_outputs: BTreeMap::new(),
+        parent_declares_child_output,
         unresolved_isolation_incidents,
         isolation_retried_attempts,
     })
@@ -2325,6 +2447,7 @@ pub(crate) fn load_claim_facts_in_transaction(
 /// Collect references that can outlive the currently loaded claim's local job/child facts.
 /// This is intentionally separate from `jobs`: dispatch remains claim-scoped while cleanup sees
 /// current jobs in other claims and an accepted child output exposed to an open parent claim.
+/// M5（§13.5 row 33, m5-owner-64）: an integrator's `child_inputs` are references too.
 fn load_cleanup_candidate_references(
     connection: &Connection,
     claim_id: &ClaimId,
@@ -2343,7 +2466,14 @@ fn load_cleanup_candidate_references(
            ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
          WHERE j.claim_id <> ?1 AND j.is_current = 1
            AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
-           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
+           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'
+         UNION
+         SELECT input.value
+         FROM jobs j, json_each(j.input_manifest_json, '$.child_inputs') input
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
+           AND json_type(j.input_manifest_json, '$.child_inputs') = 'object'
+           AND input.type = 'text'",
     )?;
     for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {
         references.insert(CandidateId::from(row?));
@@ -3503,6 +3633,68 @@ pub fn load_release_promotions(
                 requested_seq: seq(requested, "promotion requested sequence")?,
                 updated_seq: seq(updated, "promotion updated sequence")?,
             })
+        })
+        .collect()
+}
+
+/// Healthy promotions after a freeze: (build, effective facts sequence, display unix time).
+/// The request id is the daemon's persisted `promotion-<request_seq>` identity. An unlinked
+/// promotion has no recorded display time; never substitute its requested or install time.
+#[allow(clippy::type_complexity)]
+pub fn load_healthy_release_builds(
+    connection: &Connection,
+    after: Seq,
+) -> Result<Vec<(thala_domain::ids::BuildId, Seq, u64)>, StoreError> {
+    use thala_domain::release::PromotionStateKind;
+
+    let mut promotions: Vec<_> = load_release_promotions(connection)?
+        .into_iter()
+        .filter(|promotion| {
+            promotion.state == PromotionStateKind::Healthy && promotion.updated_seq > after
+        })
+        .collect();
+    promotions
+        .sort_by(|left, right| (left.updated_seq, &left.id).cmp(&(right.updated_seq, &right.id)));
+    let manifests = load_release_manifests(connection)?;
+    let builtins = load_image_builtin_releases(connection)?;
+    let mut times = connection.prepare(
+        "SELECT processed_unix FROM release_requests
+         WHERE 'promotion-' || request_seq = ?1 AND kind IN ('promote', 'rollback')",
+    )?;
+    promotions
+        .into_iter()
+        .map(|promotion| {
+            let source_tree = manifests
+                .iter()
+                .find(|manifest| manifest.release == promotion.to)
+                .and_then(|manifest| manifest.source_tree);
+            let build = match source_tree {
+                Some(build) => build,
+                None => {
+                    let images: BTreeSet<_> = builtins
+                        .iter()
+                        .filter(|(_, release, _)| release == &promotion.to)
+                        .map(|(image, _, _)| image)
+                        .collect();
+                    if images.len() != 1 {
+                        return Err(StoreError::InvalidData(
+                            "healthy release 缺少可判定的 build-id".into(),
+                        ));
+                    }
+                    serde_json::from_value(serde_json::Value::String(
+                        images.into_iter().next().expect("one image").clone(),
+                    ))?
+                }
+            };
+            let processed: Option<i64> = times
+                .query_row([promotion.id.0], |row| row.get(0))
+                .optional()?
+                .flatten();
+            let unix = processed
+                .map(|value| m5::unsigned(value, "release processed_unix"))
+                .transpose()?
+                .unwrap_or(0);
+            Ok((build, promotion.updated_seq, unix))
         })
         .collect()
 }

@@ -332,6 +332,7 @@ pub fn install_ready_builder_claim_with_shell(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from(reservation_id),
         generation: 1,

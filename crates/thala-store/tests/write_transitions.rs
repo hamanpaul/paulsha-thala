@@ -3792,6 +3792,7 @@ fn c2_501_zero_churn_store_rows_stable() {
         expected_build: Some(thala_domain::ids::BuildId::of_candidate(
             &candidate.identity,
         )),
+        child_inputs: BTreeMap::new(),
     };
     let review_job = Job {
         r#ref: review_ref.clone(),
@@ -4116,6 +4117,7 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: Some(expected),
+        child_inputs: BTreeMap::new(),
     };
     let job = Job {
         r#ref: job_ref.clone(),

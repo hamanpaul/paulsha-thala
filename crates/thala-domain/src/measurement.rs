@@ -395,7 +395,8 @@ pub fn validate_submit_m5(
         let Some(claim) = spec_inputs.iter().find(|claim| &claim.id == input) else {
             return refuse();
         };
-        if !matches!(claim.closure, Some(crate::closure::Closure::Done(_)))
+        if claim.parent.is_some()
+            || !matches!(claim.closure, Some(crate::closure::Closure::Done(_)))
             || is_satisfy_until_done(&claim.workflow)
         {
             return refuse();
@@ -527,6 +528,9 @@ pub enum ArmKind {
 #[serde(deny_unknown_fields)]
 pub struct ControlSampleRecord {
     pub pair: CohortItemKey,
+    /// m5-owner-42/43: pair identifies the Thala issue; this identifies the adjacent control issue.
+    #[serde(default)]
+    pub control_issue: Option<u64>,
     pub arm: ArmKind,
     pub agent_model: AgentModel,
     pub reviewer: AgentModel,
@@ -587,6 +591,8 @@ pub enum ExitGateVerdict {
 pub struct CohortReportView {
     pub freeze: Digest,
     pub superseded_freezes: Vec<Digest>,
+    #[serde(default)]
+    pub superseded_cohorts: Vec<SupersededCohortView>,
     pub rc_build_ids: Vec<BuildId>,
     pub build_cohorts: Vec<BuildCohortView>,
     pub items: Vec<CohortItemView>,
@@ -607,6 +613,8 @@ pub struct CohortReportView {
     pub unattributed_non_direct: u32,
     pub break_glass_events: u32,
     pub not_counted_ops: Vec<(String, InterventionKind)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_counted_auto_ops: Vec<String>,
     pub signoff_gaps: Vec<String>,
     pub raw_wall_secs: StatSummaryView,
     pub adjusted_wall_secs: StatSummaryView,
@@ -656,6 +664,16 @@ pub struct BuildCohortView {
     pub promoted_unix: u64,
     pub items: Vec<CohortItemKey>,
     pub rc_subset_passed: Option<bool>, // None＝未跑；最後一個 build 必須為 Some(true) 才可定稿
+}
+
+/// 作廢凍結的 cohort；保留明細，且不計入現行 cohort 的統計。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersededCohortView {
+    pub freeze: Digest,
+    pub superseded_seq: u64,
+    pub reason: String,
+    pub items: Vec<CohortItemView>,
 }
 
 /// r2：回傳 (raw, adjusted)。
@@ -1637,6 +1655,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn m5_wp16_done_child_is_not_spec_input() {
+        let record = submit_record(None, WorkflowKind::SatisfyUntilDone, None, "main");
+        let placement = SubmitPlacementRecord {
+            lane: None,
+            spec_inputs: vec![ClaimId::from("parent+research")],
+        };
+        let mut input = crate::facts::tests::test_claim_facts().claim;
+        input.id = ClaimId::from("parent+research");
+        input.workflow = serde_json::from_str::<crate::workflow::Workflow>(include_str!(
+            "../tests/fixtures/workflow/multi_producer_integrate.json"
+        ))
+        .unwrap()
+        .identity();
+        input.closure = Some(crate::closure::Closure::Done(crate::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship"),
+            merge_operation: crate::ids::OperationId::from("merge"),
+            merge_commit: crate::ids::CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        }));
+
+        assert!(validate_submit_m5(
+            &record,
+            &placement,
+            None,
+            None,
+            0,
+            None,
+            0,
+            &[input.clone()]
+        )
+        .is_ok());
+
+        input.parent = Some(ClaimId::from("parent"));
+        assert!(validate_submit_m5(&record, &placement, None, None, 0, None, 0, &[input]).is_err());
+    }
+
+    #[test]
     fn s18_1_reopened_issue_merges_into_one_cohort_item() {
         let expected = Some(CohortItemKey {
             repo: "owner/repo".into(),
@@ -2371,6 +2426,7 @@ pub(crate) mod tests {
         let mut report = CohortReportView {
             freeze: freeze.freeze_digest,
             superseded_freezes: Vec::new(),
+            superseded_cohorts: Vec::new(),
             rc_build_ids: vec![freeze.rc_build_id],
             build_cohorts: vec![BuildCohortView {
                 build: freeze.rc_build_id,
@@ -2391,6 +2447,7 @@ pub(crate) mod tests {
             unattributed_non_direct: 0,
             break_glass_events: 0,
             not_counted_ops: Vec::new(),
+            not_counted_auto_ops: Vec::new(),
             signoff_gaps: Vec::new(),
             raw_wall_secs: summary.clone(),
             adjusted_wall_secs: summary.clone(),
@@ -2478,7 +2535,7 @@ pub(crate) mod tests {
         let item = CohortItemView {
             item: cohort_item_key("owner/repo", "1").unwrap(),
             claims: vec![ClaimId::from("root")],
-            child_claims: vec![ClaimId::from("root~a"), ClaimId::from("root~b")],
+            child_claims: vec![ClaimId::from("root+a"), ClaimId::from("root+b")],
             outcome: CohortOutcomeKind::Merged,
             first_claim_outcome: CohortOutcomeKind::Merged,
             reopen_count: 0,

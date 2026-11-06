@@ -76,6 +76,7 @@ fn launch_fixture(
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: Some(expected_build),
+        child_inputs: BTreeMap::new(),
     };
     let contract = stage.contract_digest();
     let runtime_instance_id = "ri-wp10-1302".to_owned();

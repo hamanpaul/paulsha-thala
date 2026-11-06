@@ -39,6 +39,7 @@ pub fn job(expected_build: Option<BuildId>) -> Job {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from("reservation-worktree"),
         generation: 1,

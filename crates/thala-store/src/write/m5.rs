@@ -14,10 +14,13 @@ use thala_domain::budget::{
 };
 use thala_domain::capability::CapabilityTierSetRecord;
 use thala_domain::child_claim::{
-    authorization_within, child_claim_id, ChildAuthorizationSourceKind, ChildClaimAllowanceRecord,
-    ChildClaimIntent, ChildClaimRefusalReason, ChildClaimSpawnRecord,
+    authorization_within, child_claim_id, child_output_integrated, child_output_ready,
+    ChildAuthorizationSourceKind, ChildClaimAllowanceRecord, ChildClaimIntent,
+    ChildClaimRefusalReason, ChildClaimSpawnRecord,
 };
+use thala_domain::closure::DoneRecord;
 use thala_domain::evidence::{QualityCaptureKind, ReviewQualityRecord};
+use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{BudgetId, ChildName, ShipCandidateId};
 use thala_domain::intervention::{
     follow_up_fetch_kind, validate_intervention, FollowUpFetchKind, ForgeIssueRecord,
@@ -175,7 +178,8 @@ pub fn submit_claim_m5(
         let mut inputs = Vec::new();
         for input in &placement.spec_inputs {
             match m5_facts::claim_row(tx, input) {
-                Ok(claim) => inputs.push(claim),
+                Ok(claim) if claim.parent.is_none() => inputs.push(claim),
+                Ok(_) => return Err(refused("--spec-input 只接受根 claim")),
                 Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {}
                 Err(error) => return Err(error),
             }
@@ -2300,6 +2304,46 @@ pub(super) fn narrow_open_children_tx(
     Ok(())
 }
 
+/// §11.2 第 5a 點、I-CH7（D7）：有 spawn 列的子 claim，任何新授權版本都必須
+/// `authorization_within(新, rederive_child_authorization(父最新, 子最新))`，否則拒絕、不寫入。
+/// spawn 交易的子授權 v1 寫在 spawn 列之前，天然略過；父授權收緊的收窄版本即 rederive 結果，必通過。
+pub(super) fn require_spawned_child_authorization_within_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    authorization: &Authorization,
+) -> Result<(), StoreError> {
+    if !super::state_witness_exists(tx)? {
+        return Ok(());
+    }
+    let parent: Option<String> = tx
+        .query_row(
+            "SELECT parent_claim_id FROM child_claim_spawns WHERE child_claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent.map(ClaimId::from) else {
+        return Ok(());
+    };
+    let (Some((_, parent_latest)), Some((_, child_latest))) = (
+        m5_facts::latest_authorization(tx, &parent)?,
+        m5_facts::latest_authorization(tx, claim)?,
+    ) else {
+        return Err(refused(format!(
+            "子 claim {claim} 的授權無法核對：父或子沒有授權"
+        )));
+    };
+    let bound =
+        thala_domain::child_claim::rederive_child_authorization(&parent_latest, &child_latest);
+    if authorization_within(authorization, &bound) {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "子 claim {claim} 的授權不得比父授權重推結果寬（§11.2 第 5a 點）"
+        )))
+    }
+}
+
 /// §11.2 第 2 點（m5-owner-26）：`ApproveChildClaim` 的 approve 答覆交易同時補父授權 allowance，寫父授權新版本
 /// 與 `AuthorizationChanged{version}`（origin 同答覆）。cap 取父授權綁定凍結的 `child_allowance_cap`，無凍結時取
 /// 呼叫端提供的設定值；cap 為 None → 不補。
@@ -2363,6 +2407,64 @@ pub(super) fn cascade_parent_reject_tx(
     if !super::state_witness_exists(tx)? {
         return Ok(());
     }
+    for child in open_spawned_children_tx(tx, parent)? {
+        reject_for_parent_closed_tx(tx, parent, &child, closure_unix, retain_until)?;
+    }
+    Ok(())
+}
+
+/// §11.2 第 6 點（r7c，m5-owner-64 的 (c′)）：父 claim done 結案交易的分區級聯。對每個未結案、有 spawn 列的子
+/// claim，以同一交易載入父與子 facts：`child_output_ready` 回 Some(c) 且 `child_output_integrated(父, 父 ship 的
+/// source, c)` 為真（已整合）→ 以父的 ship／merge 紀錄寫 `Closure::Done`，closing 操作取子 claim 在 c 上成功者；
+/// 其他未結案者 → 與父 reject 級聯相同的單元（Core `Reject{parent_closed:<parent>}`）；已結案者不動。merge 已入
+/// target、不可逆，分區結果永不回滾父 Done；只有 store 的真錯誤讓整個交易回滾。不動任何 hold。
+pub(super) fn cascade_parent_done_tx(
+    tx: &Transaction<'_>,
+    parent: &ClaimId,
+    done: &DoneRecord,
+    closure_unix: i64,
+    retain_until: i64,
+) -> Result<(), StoreError> {
+    if !super::state_witness_exists(tx)? {
+        return Ok(());
+    }
+    let children = open_spawned_children_tx(tx, parent)?;
+    if children.is_empty() {
+        return Ok(());
+    }
+    let parent_facts = crate::facts::load_claim_facts_without_child_outputs(tx, parent)?;
+    // 以 ship 的 source 為起點、不用 current source：Archive 是 merge 後的 closing 操作。DoneRecord 指不到
+    // 父的 ship candidate 時沒有可判定的整合，所有子 claim 走 reject 分區（仍不回滾父）。
+    let ship_source = parent_facts
+        .ship_candidates
+        .iter()
+        .find(|ship| ship.id == done.ship_candidate)
+        .map(|ship| ship.source.clone());
+    for child in children {
+        let child_facts = crate::facts::load_claim_facts_without_child_outputs(tx, &child)?;
+        let integrated = child_output_ready(&child_facts).filter(|output| {
+            ship_source
+                .as_ref()
+                .is_some_and(|source| child_output_integrated(&parent_facts, source, output))
+        });
+        match integrated {
+            Some(output) => {
+                let closure = Closure::Done(DoneRecord {
+                    closing_operations: closing_operations_on(&child_facts, &output),
+                    ..done.clone()
+                });
+                close_claim_tx(tx, &child, &closure, closure_unix, retain_until)?;
+            }
+            None => reject_for_parent_closed_tx(tx, parent, &child, closure_unix, retain_until)?,
+        }
+    }
+    Ok(())
+}
+
+fn open_spawned_children_tx(
+    tx: &Transaction<'_>,
+    parent: &ClaimId,
+) -> Result<Vec<ClaimId>, StoreError> {
     let mut statement = tx.prepare(
         "SELECT s.child_claim_id FROM child_claim_spawns s JOIN claims c ON c.claim_id = s.child_claim_id
          WHERE s.parent_claim_id = ?1 AND c.closure_kind IS NULL ORDER BY s.child_claim_id",
@@ -2370,32 +2472,66 @@ pub(super) fn cascade_parent_reject_tx(
     let children = statement
         .query_map([parent.as_ref()], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    for child in children.into_iter().map(ClaimId::from) {
-        let reason = NonEmptyString::new(&format!("parent_closed:{parent}"))
-            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-        let seq = allocate_seq(tx)?;
-        let decision = Decision {
-            id: DecisionId::from(format!("cascade-{child}-{seq}")),
-            claim: Some(child.clone()),
-            kind: DecisionKind::Reject {
-                reason: reason.clone(),
-            },
-            seq: seq_value(seq)?,
-        };
-        insert_decision_with_origin_tx(tx, &decision, Some("core"))?;
-        close_claim_tx(
-            tx,
-            &child,
-            &Closure::Reject {
-                reason,
-                decided_by: decision.id,
-            },
-            closure_unix,
-            retain_until,
-        )?;
-    }
-    Ok(())
+    Ok(children.into_iter().map(ClaimId::from).collect())
+}
+
+/// 父結案級聯的 reject 單元（§11.2 第 6 點）：先寫 Core 的 `Reject{reason: "parent_closed:<parent>"}`
+/// decision（含 decision_clock），再以該 decision id 為 `decided_by` 結案。
+fn reject_for_parent_closed_tx(
+    tx: &Transaction<'_>,
+    parent: &ClaimId,
+    child: &ClaimId,
+    closure_unix: i64,
+    retain_until: i64,
+) -> Result<(), StoreError> {
+    let reason = NonEmptyString::new(&format!("parent_closed:{parent}"))
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let seq = allocate_seq(tx)?;
+    let decision = Decision {
+        id: DecisionId::from(format!("cascade-{child}-{seq}")),
+        claim: Some(child.clone()),
+        kind: DecisionKind::Reject {
+            reason: reason.clone(),
+        },
+        seq: seq_value(seq)?,
+    };
+    insert_decision_with_origin_tx(tx, &decision, Some("core"))?;
+    close_claim_tx(
+        tx,
+        child,
+        &Closure::Reject {
+            reason,
+            decided_by: decision.id,
+        },
+        closure_unix,
+        retain_until,
+    )
+}
+
+/// 子 claim 在就緒 candidate 上成功的 closing 操作，與 domain merge 對帳推出 `Close` 時同一規則（plan 要求的
+/// 種類、成功、屬本 claim；`CreateCandidateRef` 須綁該 candidate；依 requested_seq、id 排序）。
+fn closing_operations_on(facts: &ClaimFacts, output: &CandidateId) -> Vec<OperationId> {
+    let Some(plan) = facts.plan.as_ref() else {
+        return Vec::new();
+    };
+    let mut operations = facts
+        .git_operations
+        .iter()
+        .filter(|operation| {
+            plan.required_closing_operations.contains(&operation.kind)
+                && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+                && operation.claim == facts.claim.id
+                && (operation.kind != GitOperationKind::CreateCandidateRef
+                    || operation.candidate.as_ref() == Some(output))
+        })
+        .collect::<Vec<_>>();
+    operations.sort_by(|left, right| {
+        (left.requested_seq, &left.id).cmp(&(right.requested_seq, &right.id))
+    });
+    operations
+        .into_iter()
+        .map(|operation| operation.id.clone())
+        .collect()
 }
 
 // ---- forge issue 讀回（§11.1 第 5 點 (e)；r6 N2）----

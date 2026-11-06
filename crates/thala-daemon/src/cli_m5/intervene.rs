@@ -1042,26 +1042,7 @@ fn parse_actions(raw: &[String]) -> Result<BTreeSet<InterventionActionKind>, Cli
 
 /// 校驗並解析 `--claim`（沿用 cli.rs 的格式守則）。
 fn validate_claim(raw: &str) -> Result<ClaimId, CliError> {
-    let safe_component = |value: &str| {
-        !value.is_empty()
-            && !value.starts_with('.')
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    };
-    let valid_root = !raw.contains('~') && safe_component(raw);
-    let valid_child = raw.split_once('~').is_some_and(|(parent, name)| {
-        !name.contains('~')
-            && safe_component(parent)
-            && !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    });
-    if raw.len() > 128 || (!valid_root && !valid_child) {
-        return Err(CliError::Input("claim id 格式不安全"));
-    }
+    crate::cli::validate_claim_id(raw)?;
     Ok(ClaimId::from(raw))
 }
 
@@ -1114,25 +1095,67 @@ mod tests {
 
     #[test]
     fn m5_wp5_claim_validation_accepts_canonical_child_claim_ids() {
-        let claim = validate_claim("parent-claim~research").expect("canonical child claim id");
-        assert_eq!(claim.as_ref(), "parent-claim~research");
+        let claim = validate_claim("parent-claim+research").expect("canonical child claim id");
+        assert_eq!(claim.as_ref(), "parent-claim+research");
 
         // Keep the original root id restrictions and the §4.3a child-name bounds.
         for invalid in [
             "",
-            ".parent~research",
-            "parent~",
-            "parent~research/extra",
-            "parent~~research",
-            "parent~research~nested",
-            &format!("parent~{}", "r".repeat(65)),
+            ".parent+research",
+            "parent+",
+            "parent+research/extra",
+            "parent++research",
+            "parent+research+nested",
+            &format!("parent+{}", "r".repeat(65)),
         ] {
             assert!(
                 validate_claim(invalid).is_err(),
                 "accepted unsafe id {invalid:?}"
             );
         }
-        assert!(validate_claim(&format!("{}~research", "p".repeat(121))).is_err());
+        assert!(validate_claim(&format!("{}+research", "p".repeat(121))).is_err());
+    }
+
+    #[test]
+    fn m5_wp16_child_claim_id_is_legal_in_git_candidate_ref_and_job_branch() {
+        let claim = validate_claim("parent-claim+research").expect("canonical child claim id");
+        let candidate_ref = format!("refs/thala/candidates/{claim}/candidate-1");
+        let job_branch = format!("thala/{claim}/build/1");
+        let repository = tempfile::tempdir().expect("temporary repository");
+
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repository.path())
+                .output()
+                .expect("git command")
+        };
+        assert!(git(&["init", "--quiet"]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "seed"
+        ])
+        .status
+        .success());
+        assert!(git(&["check-ref-format", &candidate_ref]).status.success());
+        assert!(git(&["check-ref-format", "--branch", &job_branch])
+            .status
+            .success());
+        assert!(git(&["update-ref", &candidate_ref, "HEAD"])
+            .status
+            .success());
+        assert!(
+            git(&["update-ref", &format!("refs/heads/{job_branch}"), "HEAD"])
+                .status
+                .success()
+        );
     }
 
     /// §6.5 第 1 點：`--occurred` ≤ now 且 ≥ now−7 天；窗口邊界含端點。

@@ -89,6 +89,7 @@ pub fn dispatch_record(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from(format!("reservation-{job_name}-{attempt}")),
         generation: 1,

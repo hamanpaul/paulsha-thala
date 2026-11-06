@@ -667,6 +667,7 @@ fn check_codex_quota_collection(root_mode: bool) {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     launch.claim = facts.claim.id.clone();
     launch.stage = stage.id.clone();

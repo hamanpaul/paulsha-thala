@@ -1517,6 +1517,7 @@ fn derived_view_action_attempts_follow_ready_jobs_and_default_legacy_json() {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     let ready = |stage: &str, attempt| {
         NextAction::ReadyJob(ReadyJob {
@@ -2892,6 +2893,7 @@ fn job_result_from_terminal_priority_rows_preserve_only_matching_actual_build() 
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     let reviewer_location = harness_build_location(&builder);
     let reviewer_build = actual_build_from_location(&reviewer_location).unwrap();

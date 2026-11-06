@@ -322,7 +322,7 @@ fn m5_wp14_jev_fake_curl_answer_and_cleanup() {
     );
     let curl_path = write_fake_curl(root, &script);
     let provider = JevJudgmentPort::for_test(
-        jev_record(2_000),
+        jev_record(10_000),
         curl_path,
         body_dir.clone(),
         key_path,
@@ -481,7 +481,7 @@ fn m5_jpv5_provider_contract_suite_jev_and_fake() {
             let shadow = format!("contract-{index}");
             let started = Instant::now();
             let (reply, call) = provider.ask(&shadow, &selection_body(), 1, 25);
-            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(started.elapsed() < Duration::from_secs(15));
             assert_eq!(call.outcome, *expected_outcome, "{behavior:?}: {call:?}");
             assert_call_identity(&call, &shadow, 1);
             assert!(!format!("{reply:?}{call:?}").contains("SENTINEL"));

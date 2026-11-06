@@ -2373,7 +2373,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2390,6 +2390,26 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertIn("thala-ctl rollback-image", result.stdout)
         self.assertNotIn("not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
+
+    def test_m5_sh_exit_gate_and_aud11_dispatch_to_fake_docker_host_runner(self):
+        expected = {
+            "F-CZ1": "s17f_6_exit_gate_reports_four_numbers_and_exit_code",
+            "F-CZ2": "s17f_6_exit_gate_refuses_with_active_jobs",
+            "F-CZ3": "s17f_6_temporary_ref_classification_matches_plan",
+            "F-CZ4": "s17f_6_candidate_ref_unaccounted_fails",
+            "F-AUD11": "m5_aud11_exec_root_m5_items_fixed_argv_no_free_params",
+        }
+        for case, fixture in expected.items():
+            with self.subTest(case=case):
+                result = self.run_m5("--case", case)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"FAIL {case} {fixture}", result.stdout)
+                self.assertNotIn("not_implemented", result.stdout)
+                self.assertNotIn("PASS", result.stdout)
+                # The host fixture was launched and pinned both images, then
+                # FakeDocker's deliberate wrong test-image flavor failed closed.
+                self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+                self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
 
     def test_m5_sh_inj11_and_aud6_fail_closed_on_the_wrong_image(self):
         for case in ("F-INJ-11", "F-AUD6"):
@@ -5251,6 +5271,56 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         self.assertTrue(all(row["result"] == "PASS" and row["build"] == self.NEW for row in data["results"]))
 
 
+class ExitGateContainerTests(unittest.TestCase):
+    """F-CZ1/3/4: the container fixture asserts real doctor output and exit status."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_exit_gate", FAULT_GATE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    @staticmethod
+    def output(verdict, *, branches=0, temporary=0, retained=0, unaccounted=0, active=0):
+        return (f"{verdict}\n"
+                f"orphan_worktrees=0\nresidual_local_branches={branches}\n"
+                f"residual_temporary_refs={temporary}\ncandidate_refs_retained={retained}\n"
+                f"candidate_refs_unaccounted={unaccounted}\nactive_jobs={active}\n")
+
+    def run_fixture(self, case, doctors):
+        git_calls = []
+        def git(*args, **kwargs):
+            git_calls.append(args[-2:])
+            return subprocess.CompletedProcess(args, 0, "a" * 40 + "\n", "")
+        stdout = io.StringIO()
+        with patch.object(self.module, "_core_run", side_effect=git), \
+                patch.object(self.module, "_thala", side_effect=doctors), \
+                contextlib.redirect_stdout(stdout):
+            rc = self.module.exit_gate(case)
+        self.assertEqual(rc, 0, stdout.getvalue())
+        self.assertIn(f"OK {case} exit-gate", stdout.getvalue())
+        return git_calls, stdout.getvalue()
+
+    def test_cz1_requires_four_clean_counts_and_residual_branch_exit_three(self):
+        clean = self.output("PASS")
+        dirty = self.output("FAIL", branches=1)
+        calls, output = self.run_fixture("F-CZ1", [
+            subprocess.CompletedProcess([], 0, clean, ""),
+            subprocess.CompletedProcess([], 3, dirty, "")])
+        self.assertIn("residual_local_branches=1", output)
+        self.assertEqual(len(calls), 2)  # read tip and plant a real local-ref request
+
+    def test_cz3_and_cz4_ref_classification_counts(self):
+        cases = (
+            ("F-CZ3", self.output("FAIL", temporary=3, unaccounted=1)),
+            ("F-CZ4", self.output("FAIL", unaccounted=1)),
+        )
+        for case, output in cases:
+            with self.subTest(case=case):
+                calls, summary = self.run_fixture(case, [subprocess.CompletedProcess([], 3, output, "")])
+                self.assertIn("exit-gate", summary)
+                self.assertGreaterEqual(len(calls), 2)
+
+
 class Aud6DecisionTests(unittest.TestCase):
     """F-AUD6: gc-readback is NotCounted; a whitelist miss is REFUSED and recorded."""
 
@@ -5340,6 +5410,24 @@ class Aud6ContainerTests(unittest.TestCase):
         payload_path = self.docker.state / "aud6-payloads.json"
         payloads = json.loads(payload_path.read_text()) if payload_path.exists() else []
         self.assertNotIn(["admin", "nope"], payloads)
+
+    def test_aud11_exec_root_fixed_argv_refuses_free_arguments(self):
+        denied_uid = self.run_ctl("exec-root", "m5", "uid-probe", "/etc/shadow")
+        denied_gc = self.run_ctl("exec-root", "m5", "gc-readback", "--x")
+        self.assertEqual(denied_uid.returncode, 3, denied_uid.stdout + denied_uid.stderr)
+        self.assertEqual(denied_gc.returncode, 3, denied_gc.stdout + denied_gc.stderr)
+        self.assertIn("REFUSED 不在 exec-root 白名單", denied_uid.stdout)
+        self.assertIn("REFUSED 不在 exec-root 白名單", denied_gc.stdout)
+        payload_path = self.docker.state / "aud6-payloads.json"
+        self.assertFalse(payload_path.exists())
+
+        # The exact allowlisted command reaches the product subcommand. Its
+        # precheck refuses in this fake runtime, but no caller-supplied argv is passed.
+        exact = self.run_ctl("exec-root", "m5", "gc-readback")
+        self.assertEqual(exact.returncode, 3, exact.stdout + exact.stderr)
+        self.assertIn("REFUSED", exact.stdout + exact.stderr)
+        payloads = json.loads(payload_path.read_text(encoding="utf-8"))
+        self.assertEqual(payloads, [["m5", "gc-readback"]])
 
     def test_aud6_foreign_exec_root_is_logged_without_payload_execution(self):
         audit = self.host / "audit" / "ops.jsonl"

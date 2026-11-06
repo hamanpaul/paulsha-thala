@@ -59,6 +59,11 @@ import time
 import uuid
 
 FIXTURE_CASES = {
+    "F-CZ1": "s17f_6_exit_gate_reports_four_numbers_and_exit_code",
+    "F-CZ2": "s17f_6_exit_gate_refuses_with_active_jobs",
+    "F-CZ3": "s17f_6_temporary_ref_classification_matches_plan",
+    "F-CZ4": "s17f_6_candidate_ref_unaccounted_fails",
+    "F-AUD11": "m5_aud11_exec_root_m5_items_fixed_argv_no_free_params",
     "F-INJ-12": "m5_inj12_precondition_not_met_means_not_counted_as_pass",
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
     "F-AUD6": "m5_aud6_declared_purpose_exec_root_not_counted",
@@ -110,7 +115,7 @@ SOURCE_TREE_LABEL = "org.opencontainers.image.revision"
 BASE_BRANCHES = ("main", "m5-trial", "m5-inject")
 COHORT_CLAIM = "m5-inj12-cohort"
 GC_CASES = frozenset({"F-GC2", "F-GC4"})
-TREE_CASES = frozenset({"F-INJ-12", "F-AUD6", *GC_CASES})
+TREE_CASES = frozenset({"F-INJ-12", "F-AUD6", "F-AUD11", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", *GC_CASES})
 GC_CLAIM = "m5-gc-cohort"
 GC_SCRIPT = HOST_DIR / "m5_gc_readback.py"
 GC_DIR = Path("/claim/m5-gc")
@@ -990,6 +995,65 @@ def _not_counted(record: dict, kind: str) -> bool:
             and record.get("exit_gate") != "pass")
 
 
+def exit_gate(case: str = "F-CZ1") -> int:
+    """F-CZ1/3/4: exercise the product doctor against refs in its managed repo."""
+    def git(*args: str) -> str:
+        result = _core_run(GIT, "-C", str(REPO), *args)
+        if result.returncode:
+            raise _Failure(f"git {args[0]} 失敗：{result.stderr.strip()[-200:]}")
+        return result.stdout.strip()
+
+    def doctor():
+        return _thala("doctor", "--exit-gate")
+
+    def counts(output: str) -> dict[str, int]:
+        parsed = {}
+        for name in ("orphan_worktrees", "residual_local_branches", "residual_temporary_refs",
+                     "candidate_refs_retained", "candidate_refs_unaccounted", "active_jobs"):
+            found = re.findall(rf"^{name}=(\d+)$", output, re.MULTILINE)
+            if len(found) != 1:
+                raise _Failure(f"doctor --exit-gate 缺少唯一 {name}")
+            parsed[name] = int(found[0])
+        return parsed
+
+    def body():
+        if case == "F-CZ1":
+            clean = doctor()
+            if clean.returncode != 0 or not clean.stdout.startswith("PASS\n") \
+                    or any(counts(clean.stdout).values()):
+                raise _Failure("乾淨 repo 未回報零計數與退出碼 0")
+            tip = git("rev-parse", "HEAD")
+            git("update-ref", "refs/heads/thala/exit-gate-fixture", tip)
+            dirty = doctor()
+            values = counts(dirty.stdout)
+            if dirty.returncode != 3 or not dirty.stdout.startswith("FAIL\n") \
+                    or values["residual_local_branches"] != 1:
+                raise _Failure("殘留 branch 未以退出碼 3 和原因拒絕")
+            return "clean_exit=0 residual_branch_exit=3 residual_local_branches=1"
+        tip = git("rev-parse", "HEAD")
+        if case == "F-CZ3":
+            for reference in ("refs/thala/audit/fixture", "refs/thala/ship/missing/fixture",
+                              "refs/thala/unknown/fixture",
+                              "refs/thala/candidates/missing/fixture"):
+                git("update-ref", reference, tip)
+            result = doctor()
+            values = counts(result.stdout)
+            if (result.returncode != 3 or values["residual_temporary_refs"] != 3
+                    or values["candidate_refs_retained"] != 0
+                    or values["candidate_refs_unaccounted"] != 1):
+                raise _Failure("temporary ref 分類計數與 §11.4 不符")
+            return "residual_temporary_refs=3 candidate_refs_unaccounted=1"
+        if case == "F-CZ4":
+            git("update-ref", "refs/thala/candidates/missing/fixture", tip)
+            result = doctor()
+            values = counts(result.stdout)
+            if result.returncode != 3 or values["candidate_refs_unaccounted"] != 1:
+                raise _Failure("無主 candidate ref 未使出關失敗")
+            return "candidate_refs_unaccounted=1 exit=3"
+        raise _Failure("exit-gate fixture case 不支援")
+    return _run_mode(case, "exit-gate", body)
+
+
 class _Run:
     """Owned containers and volumes of one host run; cleanup removes all of them."""
 
@@ -1512,6 +1576,26 @@ class _GcRun(_Inj12Run):
             print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
             raise _Failure("exit-gate 不是帶未登記分支的 Fail")
 
+    def drive_exit_gate(self, image_id: str, tree: str, pack: bytes) -> str:
+        """F-CZ2: the real exit gate must refuse while a builder job is active."""
+        self.write_daemon(image_id)
+        self.add_inputs()
+        self.initialize(image_id)
+        self.seed_repo(image_id, tree, pack)
+        self.materialize(image_id)
+        self.attach_inputs()
+        self.boot_env = ("--env", "THALA_CLAUDE_BIN=" + str(GC_DIR / "claude"))
+        self.boot(image_id)
+        self.wait("core-ready")
+        self.submit_cohort()
+        self.wait_running()
+        result = self.ctl("exec", "doctor", "--exit-gate")
+        output = result.stdout + result.stderr
+        if result.returncode != 3 or "REFUSED" not in output or "active_jobs=1" not in output:
+            print(output, end="", file=sys.stderr, flush=True)
+            raise _Failure("active job 未使 doctor --exit-gate 以 RefusedActiveJobs／退出碼 3 結束")
+        return "active_jobs=1 exit=3"
+
     def drive(self, image_id: str, tree: str, pack: bytes) -> str:
         self.write_daemon(image_id)
         self.add_inputs()
@@ -1538,6 +1622,51 @@ class _GcRun(_Inj12Run):
         self.retained(oid)
         exit_kind = "script_exit=3" if self.case == "F-GC2" else "subcommand_exit=3"
         return f"active_job=1 exit_gate=fail object=retained {exit_kind}"
+
+
+class _ExitGateRun(_GcRun):
+    """F-CZ1/3/4: seed the managed repo, then run the product exit-gate fixture."""
+
+    def drive(self, image_id: str, tree: str, pack: bytes) -> str:
+        self.initialize(image_id)
+        self.seed_repo(image_id, tree, pack)
+        self.boot(image_id)
+        self.wait("core-ready")
+        result = self.exec("exit-gate")
+        self.expect(result, "exit-gate", "doctor --exit-gate assertions")
+        return result.stdout.splitlines()[0]
+
+
+class _Aud11Run(_GcRun):
+    """F-AUD11: exact exec-root argv is enforced before any container execution."""
+
+    def drive(self, image_id: str, tree: str, pack: bytes) -> str:
+        self.initialize(image_id)
+        self.seed_repo(image_id, tree, pack)
+        self.boot(image_id)
+        self.wait("core-ready")
+        denied = (("exec-root", "m5", "uid-probe", "/etc/shadow"),
+                  ("exec-root", "m5", "gc-readback", "--x"))
+        for argv in denied:
+            result = self.ctl(*argv)
+            if (result.returncode != 3 or "REFUSED 不在 exec-root 白名單" not in result.stdout + result.stderr):
+                raise _Failure(f"exec-root {' '.join(argv[1:])} 未拒絕自由參數")
+        allowed = self.ctl("exec-root", "m5", "gc-readback")
+        output = allowed.stdout + allowed.stderr
+        if (allowed.returncode != 3 or "REFUSED" not in output
+                or "不在 exec-root 白名單" in output):
+            raise _Failure("固定 gc-readback argv 未執行容器內前置檢查並拒絕")
+        audit = self.host_root / "audit" / "ops.jsonl"
+        try:
+            rows = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+        except (OSError, ValueError):
+            raise _Failure("exec-root ops 紀錄無法讀取") from None
+        commands = [row.get("command") for row in rows]
+        expected = ["exec-root m5 uid-probe", "exec-root m5 gc-readback",
+                    "exec-root m5 gc-readback"]
+        if commands[-3:] != expected:
+            raise _Failure("ops 紀錄未保留 uid-probe 與 gc-readback 的白名單判定")
+        return "extra_args_refused=true fixed_argv_checked=true"
 
 
 class _Aud6Run(_GcRun):
@@ -1629,8 +1758,12 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     env.update(HOME=str(work), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1")
     if case == "F-AUD6":
         run = _Aud6Run(docker, env, case, work)
-    elif case in GC_CASES:
+    elif case == "F-AUD11":
+        run = _Aud11Run(docker, env, case, work)
+    elif case in GC_CASES or case == "F-CZ2":
         run = _GcRun(docker, env, case, work)
+    elif case in {"F-CZ1", "F-CZ3", "F-CZ4"}:
+        run = _ExitGateRun(docker, env, case, work)
     elif case == "F-INJ-12":
         run = _Inj12Run(docker, env, case, work)
     else:
@@ -1639,13 +1772,15 @@ def host(release: str, test: str, case: str = "F-INJ-13") -> int:
     # KeyboardInterrupt (and SIGTERM) still remove the owned resources (wp14.py).
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        if case in GC_CASES or case in {"F-INJ-12", "F-AUD6"}:
+        if case in GC_CASES or case in {"F-INJ-12", "F-AUD6", "F-AUD11", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4"}:
             release_id, release_labels = _pin_image(docker, env, release, RELEASE_FLAVOR, "release")
             test_id, test_labels = _pin_image(docker, env, test, TEST_FLAVOR, "test")
             tree = _source_tree(release_labels, test_labels)
             pack = _source_pack(tree, work)
-            if case in GC_CASES or case == "F-AUD6":
+            if case in GC_CASES or case in {"F-AUD6", "F-AUD11", "F-CZ1", "F-CZ3", "F-CZ4"}:
                 summary = run.drive(test_id, tree, pack)
+            elif case == "F-CZ2":
+                summary = run.drive_exit_gate(test_id, tree, pack)
             else:
                 summary = run.drive(release_id, test_id, tree, pack)
             detail = f"image_id={release_id} test_id={test_id} {summary}"
@@ -1684,7 +1819,7 @@ def aud6_fixture(release: str, test: str, case: str) -> int:
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
                    "pause": pause, "inside": inside, "runtime-pids": runtime_pids,
                    "gc-material": gc_material, "gc-jobs": gc_jobs, "gc-object": gc_object,
-                   "gc-branch": gc_branch}
+                   "gc-branch": gc_branch, "exit-gate": exit_gate}
 
 # F-RC4 / --rc-subset. The frozen list comes from `thala trial freeze status`.
 # A missing container entry fails that item. Rollback is printed, never executed.

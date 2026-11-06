@@ -372,7 +372,7 @@ fn check_route(
     connection: &Connection,
 ) -> Result<(), CliError> {
     match freeze.route_version {
-        RouteVersionKind::Full => {
+        RouteVersionKind::Full | RouteVersionKind::FullWithCodex => {
             let (observations, _) = thala_store::facts::load_runtime_agent_observations(connection)
                 .map_err(|_| CliError::Store)?;
             if !copilot_ready(&observations) {

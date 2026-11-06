@@ -274,6 +274,23 @@ if draft_path.is_file() and not draft_path.is_symlink():
     else:
         facts["freeze_draft"] = "invalid"
 
+# WP10-10：登記載體僅在 host 讀。只傳七個契約欄位；壞檔傳標記，preflight fail-closed。
+# Full／NoCopilot 不讀登記檔；路由以凍結選定，不因檔案出現動態改變。
+if isinstance(facts.get("freeze_draft"), dict) and facts["freeze_draft"].get("route_version") == "full_with_codex":
+    acceptance_path = exit_dir / "codex-acceptance.json"
+    if acceptance_path.exists():
+        try:
+            if acceptance_path.is_symlink():
+                raise ValueError("symlink")
+            acceptance = json.loads(acceptance_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            acceptance = None
+        keys = ("rc_build_id", "f_cdx4", "uid_recheck", "f_egr9", "evidence_digest", "registered_by", "registered_at")
+        if isinstance(acceptance, dict) and not tainted(json.dumps(acceptance, ensure_ascii=False)):
+            facts["codex_acceptance"] = {key: acceptance[key] for key in keys if key in acceptance}
+        else:
+            facts["codex_acceptance"] = "invalid"
+
 status = read("follow_up_probe_status")
 if re.fullmatch(r"[1-5][0-9]{2}", status):
     facts["follow_up_probe_status"] = int(status)

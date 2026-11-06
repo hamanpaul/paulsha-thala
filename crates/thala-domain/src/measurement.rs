@@ -92,8 +92,9 @@ pub enum StatDefinitionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteVersionKind {
-    Full,      // reviewer／builder 可含 copilot mai-code-1.1-flash（m5-owner-35）
-    NoCopilot, // 只含 claude 與 pi；僅在 owner 依 Q-D13 豁免時可安裝
+    Full,          // reviewer／builder 可含 copilot mai-code-1.1-flash（m5-owner-35）
+    NoCopilot,     // 只含 claude 與 pi；僅在 owner 依 Q-D13 豁免時可安裝
+    FullWithCodex, // m5-owner-69：Full 的 builder 加 codex luna；須先登記 RC 驗收
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

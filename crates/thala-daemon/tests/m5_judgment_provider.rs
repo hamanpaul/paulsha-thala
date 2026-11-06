@@ -415,3 +415,216 @@ fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
     );
     assert_eq!(std::fs::read_dir(&body_dir).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn m5_jpv5_provider_contract_suite_jev_and_fake() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use thala_daemon::judgment_provider::fake::{FakeJudgmentBehaviorKind, FakeJudgmentPort};
+    use thala_daemon::judgment_provider::{JevJudgmentPort, JudgmentProviderPort};
+    use thala_domain::judgment::QualificationKey;
+    use thala_domain::judgment_provider::{JudgmentCallOutcomeKind, JudgmentProviderCallRecord};
+
+    #[derive(Debug, Clone, Copy)]
+    enum Behavior {
+        Answer,
+        Timeout,
+        Unavailable,
+        NotQualified,
+        TransportError,
+        HttpError,
+        RateLimited,
+        MalformedReply,
+        ProxyRefused,
+    }
+
+    fn qualification() -> QualificationKey {
+        QualificationKey {
+            model_rev: "jev-latest".to_owned(),
+            criteria_rev: "c1".to_owned(),
+            schema_rev: "s1".to_owned(),
+            domain: "thala".to_owned(),
+            dataset_rev: "d1".to_owned(),
+        }
+    }
+
+    fn assert_call_identity(call: &JudgmentProviderCallRecord, shadow: &str, attempt: u32) {
+        assert_eq!(call.provider_id, "jev-contract");
+        assert_eq!(call.shadow, shadow);
+        assert_eq!(call.attempt, attempt);
+        assert!(call.started_unix_ms <= call.finished_unix_ms);
+        assert_eq!(call.endpoint_host, "api.typesafe.ai");
+    }
+
+    // The exact same assertions exercise each implementation through its public port.
+    fn contract_suite(
+        make: impl Fn(Behavior) -> Arc<dyn JudgmentProviderPort>,
+        expected: &[(Behavior, JudgmentCallOutcomeKind)],
+    ) {
+        let qualification = qualification();
+        let point = JudgmentPoint::AgentModelSelection;
+        for (index, (behavior, expected_outcome)) in expected.iter().enumerate() {
+            let provider = make(*behavior);
+            assert!(provider.supports(point));
+            assert_eq!(
+                provider.declared_qualification(point),
+                Some(qualification.clone())
+            );
+            assert!(!provider.supports(JudgmentPoint::ConflictResolutionScope));
+            assert_eq!(
+                provider.declared_qualification(JudgmentPoint::ConflictResolutionScope),
+                None
+            );
+            let shadow = format!("contract-{index}");
+            let started = Instant::now();
+            let (reply, call) = provider.ask(&shadow, &selection_body(), 1, 25);
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert_eq!(call.outcome, *expected_outcome, "{behavior:?}: {call:?}");
+            assert_call_identity(&call, &shadow, 1);
+            assert!(!format!("{reply:?}{call:?}").contains("SENTINEL"));
+            match expected_outcome {
+                JudgmentCallOutcomeKind::Answer => {
+                    assert!(matches!(reply, JudgmentReply::Answer { .. }));
+                }
+                JudgmentCallOutcomeKind::NotQualified => {
+                    assert_eq!(reply, JudgmentReply::NotQualified);
+                }
+                _ => assert_eq!(reply, JudgmentReply::Unavailable),
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let fake_cases = [
+        (Behavior::Answer, JudgmentCallOutcomeKind::Answer),
+        (Behavior::Timeout, JudgmentCallOutcomeKind::Timeout),
+        (
+            Behavior::TransportError,
+            JudgmentCallOutcomeKind::TransportError,
+        ),
+        (Behavior::HttpError, JudgmentCallOutcomeKind::HttpError),
+        (Behavior::RateLimited, JudgmentCallOutcomeKind::RateLimited),
+        (
+            Behavior::MalformedReply,
+            JudgmentCallOutcomeKind::MalformedReply,
+        ),
+        (
+            Behavior::ProxyRefused,
+            JudgmentCallOutcomeKind::ProxyRefused,
+        ),
+        (Behavior::Unavailable, JudgmentCallOutcomeKind::Unavailable),
+        (
+            Behavior::NotQualified,
+            JudgmentCallOutcomeKind::NotQualified,
+        ),
+    ];
+    contract_suite(
+        |behavior| {
+            let fake_behavior = match behavior {
+                Behavior::Answer => FakeJudgmentBehaviorKind::Reply {
+                    reply: JudgmentReply::Answer {
+                        value: json!({"pick": "codex:gpt-6.1-sol"}),
+                        qualification: qualification(),
+                    },
+                    outcome: JudgmentCallOutcomeKind::Answer,
+                    http_status: Some(200),
+                    input_tokens: Some(433),
+                    output_tokens: Some(75),
+                },
+                Behavior::Timeout => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::Timeout)
+                }
+                Behavior::TransportError => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::TransportError)
+                }
+                Behavior::HttpError => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::HttpError)
+                }
+                Behavior::RateLimited => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::RateLimited)
+                }
+                Behavior::MalformedReply => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::MalformedReply)
+                }
+                Behavior::ProxyRefused => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::ProxyRefused)
+                }
+                Behavior::Unavailable => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::Unavailable)
+                }
+                Behavior::NotQualified => {
+                    FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::NotQualified)
+                }
+            };
+            Arc::new(FakeJudgmentPort::new(
+                "jev-contract",
+                BTreeSet::from([JudgmentPoint::AgentModelSelection]),
+                qualification(),
+                [fake_behavior],
+            ))
+        },
+        &fake_cases,
+    );
+
+    let jev_cases = [
+        (Behavior::Answer, JudgmentCallOutcomeKind::Answer),
+        (Behavior::Unavailable, JudgmentCallOutcomeKind::Unavailable),
+        (
+            Behavior::TransportError,
+            JudgmentCallOutcomeKind::TransportError,
+        ),
+        (Behavior::HttpError, JudgmentCallOutcomeKind::HttpError),
+        (Behavior::RateLimited, JudgmentCallOutcomeKind::RateLimited),
+        (
+            Behavior::MalformedReply,
+            JudgmentCallOutcomeKind::MalformedReply,
+        ),
+        (
+            Behavior::ProxyRefused,
+            JudgmentCallOutcomeKind::ProxyRefused,
+        ),
+        (Behavior::Timeout, JudgmentCallOutcomeKind::Timeout),
+    ];
+    contract_suite(
+        |behavior| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static CASE_ID: AtomicUsize = AtomicUsize::new(0);
+            let case_dir = root
+                .path()
+                .join(format!("jev-{}", CASE_ID.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir(&case_dir).expect("case directory");
+            let body_dir = case_dir.join("body");
+            std::fs::create_dir(&body_dir).expect("body directory");
+            let key_path = case_dir.join("key");
+            if !matches!(behavior, Behavior::Unavailable) {
+                std::fs::write(&key_path, "SENTINELabcdefgh1234\n").expect("fake key");
+            }
+            let script_body = match behavior {
+                Behavior::Answer => "printf '%s\\n' '{\"model\":\"jev-1.14.0\",\"usage\":{\"input_tokens\":433,\"output_tokens\":75},\"answers\":{\"pick\":{\"type\":\"choice\",\"choice\":\"codex:gpt-6.1-sol\",\"confidence\":0.88,\"probabilities\":{}},\"usage_over_budget\":{\"type\":\"noul\",\"noul\":0.49}}}'\nprintf '127.0.0.1:43210 200 200'",
+                Behavior::Timeout => "sleep 10",
+                Behavior::Unavailable => "exit 0",
+                Behavior::TransportError => "exit 7",
+                Behavior::HttpError => "printf 'HTTP error'\nprintf '\\n127.0.0.1:43210 200 500'",
+                Behavior::RateLimited => "printf 'rate limited'\nprintf '\\n127.0.0.1:43210 200 429'",
+                Behavior::MalformedReply => "printf 'not-json'\nprintf '\\n127.0.0.1:43210 200 200'",
+                Behavior::ProxyRefused => "printf '\\n127.0.0.1:43210 403 000'",
+                Behavior::NotQualified => unreachable!(),
+            };
+            let curl_path = write_fake_curl(&case_dir, script_body);
+            let mut record = jev_record(25);
+            record.provider_id = "jev-contract".to_owned();
+            Arc::new(JevJudgmentPort::for_test(
+                record,
+                curl_path,
+                body_dir,
+                key_path,
+                Vec::new(),
+                None,
+            ))
+        },
+        &jev_cases,
+    );
+}

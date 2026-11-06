@@ -1468,6 +1468,7 @@ pub(super) fn daemon_config(
         shadow_queue_capacity: 1024,
         price_table_path: None,
         owner_git_identities: Vec::new(),
+        child_allowance_cap: None,
     })
 }
 

@@ -830,6 +830,7 @@ fn record_semantic_review_failure(facts: &mut ClaimFacts, agent_model: AgentMode
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     let envelope = RuntimeEnvelope {
         runtime_instance_id: facts.current_runtime_instance_id.clone(),

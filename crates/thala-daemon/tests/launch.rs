@@ -586,6 +586,7 @@ fn s11_7_launch_build_input_is_derived_from_job_input() {
         ship_candidate_input,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
 
     assert_eq!(

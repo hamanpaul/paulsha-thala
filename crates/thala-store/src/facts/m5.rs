@@ -18,8 +18,8 @@ use thala_domain::digest::Digest;
 use thala_domain::evidence::{ModelEvidenceView, QualityCaptureKind, ReviewQualityRecord};
 use thala_domain::facts::IsolationIncidentRecord;
 use thala_domain::ids::{
-    BudgetId, ChildName, ClaimId, DecisionId, EvidenceId, JobId, LedgerEntryId, NonEmptyString,
-    ReservationId, Seq, ShipCandidateId, StageId,
+    BudgetId, CandidateId, ChildName, ClaimId, DecisionId, EvidenceId, JobId, LedgerEntryId,
+    NonEmptyString, ReservationId, Seq, ShipCandidateId, StageId,
 };
 use thala_domain::intervention::{
     counted_intervention_kinds, FollowUpFetchKind, FollowUpIssueCheckRecord,
@@ -1626,13 +1626,54 @@ pub fn load_child_spawns(
     connection: &Connection,
     parent: &ClaimId,
 ) -> Result<Vec<ChildClaimSpawnRecord>, StoreError> {
-    let mut statement = connection.prepare(
+    child_spawn_rows(
+        connection,
+        "parent_claim_id = ?1 ORDER BY recorded_seq, child_claim_id",
+        parent,
+    )
+}
+
+/// §13.5 第 33 列（m5-owner-64）：本 claim 是 Core 建立的子 claim 時的 spawn 列（`ClaimFacts.spawn_record`）；
+/// 根 claim 與沒有 spawn 列的 M1～M4 舊子 claim 為 None。
+pub(crate) fn load_spawn_record(
+    connection: &Connection,
+    child: &ClaimId,
+) -> Result<Option<ChildClaimSpawnRecord>, StoreError> {
+    Ok(child_spawn_rows(connection, "child_claim_id = ?1", child)?.pop())
+}
+
+/// §13.5 第 33 列（m5-owner-64）：父端 `ClaimFacts.child_outputs`。對每個未結案、有 spawn 列的子 claim 以同一
+/// 交易載入其 facts（深度 1：不推導子 claim 自己的 child_outputs），呼叫與子 claim 端相同的 `child_output_ready`；
+/// 每次載入重新推導，不持久化。
+pub(crate) fn load_child_outputs(
+    connection: &Connection,
+    spawns: &[ChildClaimSpawnRecord],
+) -> Result<BTreeMap<ClaimId, CandidateId>, StoreError> {
+    let mut outputs = BTreeMap::new();
+    for spawn in spawns {
+        if claim_row(connection, &spawn.child)?.closure.is_some() {
+            continue;
+        }
+        let facts = super::load_claim_facts_without_child_outputs(connection, &spawn.child)?;
+        if let Some(candidate) = thala_domain::child_claim::child_output_ready(&facts) {
+            outputs.insert(spawn.child.clone(), candidate);
+        }
+    }
+    Ok(outputs)
+}
+
+fn child_spawn_rows(
+    connection: &Connection,
+    filter: &str,
+    key: &ClaimId,
+) -> Result<Vec<ChildClaimSpawnRecord>, StoreError> {
+    let mut statement = connection.prepare(&format!(
         "SELECT child_claim_id, child_name, source, decision_id, child_authorization_digest,
                 parent_authorization_version, budget_units, parent_reservation_id, intent_digest,
-                recorded_unix, recorded_seq
-         FROM child_claim_spawns WHERE parent_claim_id = ?1 ORDER BY recorded_seq, child_claim_id",
-    )?;
-    let rows = statement.query_map([parent.as_ref()], |row| {
+                recorded_unix, recorded_seq, parent_claim_id
+         FROM child_claim_spawns WHERE {filter}"
+    ))?;
+    let rows = statement.query_map([key.as_ref()], |row| {
         Ok((
             [
                 row.get::<_, String>(0)?,
@@ -1642,6 +1683,7 @@ pub fn load_child_spawns(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, String>(11)?,
             ],
             (row.get::<_, u32>(5)?, row.get::<_, i64>(6)?),
             (row.get::<_, i64>(9)?, row.get::<_, i64>(10)?),
@@ -1649,13 +1691,13 @@ pub fn load_child_spawns(
     })?;
     rows.map(|row| {
         let (
-            [child, name, source, decision, auth_digest, reservation, intent],
+            [child, name, source, decision, auth_digest, reservation, intent, parent],
             (version, units),
             (unix, seq),
         ) = row?;
         Ok(ChildClaimSpawnRecord {
             child: ClaimId::from(child),
-            parent: parent.clone(),
+            parent: ClaimId::from(parent),
             name: ChildName::from(name),
             source: untag!(&source)?,
             decision: DecisionId::from(decision),

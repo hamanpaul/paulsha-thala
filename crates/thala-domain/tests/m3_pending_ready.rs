@@ -59,6 +59,7 @@ fn manifest() -> InputManifest {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     }
 }
 
@@ -150,6 +151,7 @@ fn m2_failed_review(
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     let job_ref = JobRef {
         job: JobId::from("m2-selection-golden-failed-review"),
@@ -2143,6 +2145,7 @@ mod launch_recheck_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: Default::default(),
             },
             reservation: ReservationId::from("reservation-launch-recheck"),
             generation: 1,

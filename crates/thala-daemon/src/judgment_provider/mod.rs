@@ -24,6 +24,7 @@ mod hardening;
 mod jev;
 pub use jev::JevJudgmentPort;
 mod key;
+pub mod proxy;
 mod scan;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod worker;

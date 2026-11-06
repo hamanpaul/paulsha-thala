@@ -42,6 +42,8 @@ def main() -> int:
         ("THALA_DISCOVERY_UID", "thala-discovery"),
         ("THALA_FORGE_UID", "thala-forge"),
         ("THALA_RELEASE_PROBE_UID", "thala-release-probe"),
+        ("THALA_JUDGMENT_UID", "thala-judgment"),
+        ("THALA_JUDGMENT_PROXY_UID", "thala-judgment-proxy"),
     ]
     pools = (
         ("THALA_PLANNER_UIDS", "thala-planner"),

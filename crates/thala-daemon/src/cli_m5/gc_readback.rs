@@ -12,8 +12,6 @@ use thala_domain::measurement::ExitGateVerdict;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
-// WP17-13 待 WP8 的 m5_root 分派合併後接線。
-#[allow(dead_code)]
 pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     #[cfg(unix)]
     let is_root = crate::platform::unix::is_root();

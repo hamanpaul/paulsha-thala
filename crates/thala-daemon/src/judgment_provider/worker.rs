@@ -1,11 +1,12 @@
-//! M5 shadow worker 單次呼叫執行器（規格 §10.5 第 4 點、I-JP10、F-JPV5）。
+//! M5 shadow worker（規格 §10.5、I-JP2／I-JP10、F-JPV5）。
 //!
-//! WP14-11：專用執行緒、`catch_unwind`、看門狗逾時與放棄計數、回傳紀錄逐欄覆核、成本重算與連續非 Answer 降級告警。
-//! 輪詢、延後判定、代理事件配對與 store 寫入在 WP14-12。
+//! 專用執行緒持有獨立 store 連線，輪詢 facts 並冪等寫入輸入，呼叫期間不持有交易。
+//! 呼叫以 `catch_unwind` 與看門狗隔離，覆核回傳紀錄、重算成本並回報 doctor。
+//! daemon 啟停接線留給 WP14-29；Core 不參與 shadow 寫入。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -51,14 +52,213 @@ pub(crate) struct WorkerState {
 }
 
 /// Runtime inputs are injected so polling and cap behavior can be tested without host state.
-pub(crate) struct WorkerEnv<'a> {
+pub(crate) struct WorkerEnv {
     pub(crate) now_unix_ms: u64,
     pub(crate) result_deadline_secs: u64,
-    pub(crate) prices: &'a [PriceRecord],
-    pub(crate) priced_models: &'a BTreeSet<String>,
-    pub(crate) scan_ctx: &'a SecretScanContext,
-    pub(crate) credential_ok: &'a dyn Fn() -> bool,
-    pub(crate) proxy_ok: &'a dyn Fn() -> bool,
+    pub(crate) prices: Vec<PriceRecord>,
+    pub(crate) priced_models: BTreeSet<String>,
+    pub(crate) scan_ctx: SecretScanContext,
+    pub(crate) credential_ok: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) proxy_ok: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// daemon 專用執行緒；doctor 的儲存位置由呼叫端決定。佇列已依編排者裁決取消。
+#[allow(dead_code)] // WP14-29 才接 daemon 啟停。
+pub(crate) fn spawn_shadow_worker(
+    config: &crate::config::DaemonConfig,
+    table: ProviderTable,
+    mut env: WorkerEnv,
+    stop: Arc<AtomicBool>,
+    mut doctor_sink: impl FnMut(Vec<DoctorEntry>) + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let path = std::path::PathBuf::from(&config.paths.state_db);
+    let poll = Duration::from_secs(config.shadow_poll_secs.max(1));
+    let call_enabled = config.shadow_recording && !table.ports.is_empty();
+    env.result_deadline_secs = config.shadow_result_deadline_secs;
+    thread::Builder::new()
+        .name("shadow-worker".into())
+        .spawn(move || {
+            // 連線由 worker 自開；open 失敗也留待下一輪重試，不讓 worker 結束。
+            let mut connection = None;
+            let mut state = WorkerState::default();
+            while !stop.load(Ordering::Acquire) {
+                let started = std::time::Instant::now();
+                let mut doctors = Vec::new();
+                if connection.is_none() {
+                    match thala_store::connection::open_checked(
+                        &path,
+                        &crate::cli::current_schema_range(),
+                        true,
+                    ) {
+                        Ok(opened) => connection = Some(opened),
+                        Err(_) => doctors.push(worker_doctor(
+                            thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                            "無法開啟判斷輸入的 store 連線",
+                        )),
+                    }
+                }
+                if let Some(connection) = connection.as_ref() {
+                    env.now_unix_ms = current_unix_ms();
+                    let (inputs, errors) = derive_store_inputs(connection, &env);
+                    doctors.extend(errors);
+                    if call_enabled {
+                        doctors.extend(worker_tick(connection, &table, &inputs, &mut state, &env));
+                    } else {
+                        // 停用呼叫仍寫輸入，保留 missing 分母，且不檢查憑證／代理。
+                        for input in inputs {
+                            if thala_store::write::record_shadow_input(connection, &input).is_err()
+                            {
+                                doctors.push(worker_doctor(
+                                    thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                                    "無法寫入推導的判斷輸入",
+                                ));
+                            }
+                        }
+                    }
+                }
+                doctor_sink(doctors);
+                while !stop.load(Ordering::Acquire) && started.elapsed() < poll {
+                    thread::sleep(
+                        poll.saturating_sub(started.elapsed())
+                            .min(Duration::from_millis(50)),
+                    );
+                }
+            }
+        })
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// 所有讀取交易在推導／provider 呼叫之前結束。缺 facts 時不猜 actual，下輪重試。
+fn derive_store_inputs(
+    connection: &rusqlite::Connection,
+    env: &WorkerEnv,
+) -> (Vec<ShadowInputRecord>, Vec<DoctorEntry>) {
+    use thala_store::facts;
+    let mut inputs = Vec::new();
+    let mut doctors = Vec::new();
+    let mut failed = || {
+        doctors.push(worker_doctor(
+            thala_domain::projection::DoctorKind::ShadowWriteFailed,
+            "無法讀取推導判斷輸入所需的 facts",
+        ))
+    };
+    let qualities = match facts::load_review_quality(connection) {
+        Ok(qualities) => qualities,
+        Err(_) => {
+            failed();
+            Vec::new()
+        }
+    };
+    let mut claims = BTreeSet::new();
+    match facts::load_open_claims(connection) {
+        Ok(open) => claims.extend(open.into_iter().map(|claim| claim.id)),
+        Err(_) => failed(),
+    }
+    match facts::load_terminal_claim_ids(connection) {
+        Ok(terminal) => claims.extend(terminal),
+        Err(_) => failed(),
+    }
+    // 價格只取呼叫端提供的同一份已驗證 entries；推導不使用表的描述欄。
+    let prices = thala_domain::measurement::PriceTableRecord {
+        revision: String::new(),
+        effective_date: String::new(),
+        currency: "USD".into(),
+        entries: env.prices.clone(),
+    };
+    for id in claims {
+        let claim = match facts::load_claim_facts(connection, &id) {
+            Ok(claim) => claim,
+            Err(_) => {
+                failed();
+                continue;
+            }
+        };
+        let stamp = (env.now_unix_ms / 1_000, claim.observed_seq);
+        for job in &claim.jobs {
+            let trace = match facts::load_job_selection_trace(connection, &job.r#ref) {
+                Ok(Some(trace)) => trace,
+                Ok(None) => continue,
+                Err(_) => {
+                    failed();
+                    continue;
+                }
+            };
+            let usage = match facts::load_job_usage(connection, &job.r#ref) {
+                Ok(usage) => usage,
+                Err(_) => {
+                    failed();
+                    continue;
+                }
+            };
+            let actual = usage.as_ref().and_then(|usage| {
+                thala_domain::budget::usage_units(
+                    thala_domain::budget::BudgetUnitKind::KiloTokens,
+                    usage,
+                )
+            });
+            let reserved = job_reserved_tokens(&claim, &job.r#ref);
+            inputs.extend(crate::shadow::derive_selection_input(
+                job,
+                &trace,
+                actual.zip(reserved),
+                stamp,
+            ));
+            inputs.extend(crate::shadow::derive_cost_control_input(
+                job, &trace, &prices, stamp,
+            ));
+        }
+        let qualities: Vec<_> = qualities
+            .iter()
+            .filter(|quality| quality.claim == id)
+            .cloned()
+            .collect();
+        inputs.extend(crate::shadow::derive_capability_inputs(
+            &qualities,
+            &claim.evidence,
+            &claim.evidence_seq,
+            stamp,
+        ));
+        // 現有 ClaimFacts 沒有實際修改行數；不得把 touched_paths 或估值當實際 diff。
+        inputs.extend(crate::shadow::derive_sizing_input(
+            &claim.claim,
+            &claim.spec,
+            "m5-size-1",
+            None,
+            None,
+            stamp,
+        ));
+    }
+    (inputs, doctors)
+}
+
+fn job_reserved_tokens(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &thala_domain::job::JobRef,
+) -> Option<thala_domain::budget::Units> {
+    use thala_domain::budget::{BudgetScope, LedgerKind};
+    let bind = facts.ledger.iter().find(|entry| {
+        entry.kind == LedgerKind::Bind
+            && entry.job.as_ref() == Some(job)
+            && facts
+                .budgets
+                .iter()
+                .any(|budget| budget.id == entry.budget && budget.scope == BudgetScope::Api)
+    })?;
+    facts
+        .ledger
+        .iter()
+        .find(|entry| {
+            entry.kind == LedgerKind::Reserve
+                && entry.reservation == bind.reservation
+                && entry.budget == bind.budget
+        })
+        .map(|entry| entry.amount)
 }
 
 /// Persist this round's fact-derived drafts and process at most one routed input. The Core never
@@ -68,7 +268,7 @@ pub(crate) fn worker_tick(
     table: &ProviderTable,
     derived_inputs: &[ShadowInputRecord],
     state: &mut WorkerState,
-    env: &WorkerEnv<'_>,
+    env: &WorkerEnv,
 ) -> Vec<DoctorEntry> {
     let mut doctors = Vec::new();
     for input in derived_inputs {
@@ -155,8 +355,8 @@ pub(crate) fn worker_tick(
         &state.backoff,
         (env.credential_ok)(),
         (env.proxy_ok)(),
-        env.priced_models,
-        env.scan_ctx,
+        &env.priced_models,
+        &env.scan_ctx,
     );
 
     match decision {
@@ -882,6 +1082,153 @@ fn doctor(provider_id: &str, reason: &str) -> DoctorEntry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m5_wp14_worker_thread_stops_and_survives_errors() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        for shadow_recording in [false, true] {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let path = dir.path().join("state.db");
+            let connection = thala_store::connection::open_path(&path).unwrap();
+            let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
+                .accepted_candidate("tree-shadow-thread", "base")
+                .build();
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+            let job = &facts.jobs[0];
+            let other = thala_domain::authorization::AgentModel {
+                harness: "pi".into(),
+                model: "other".into(),
+            };
+            let trace = thala_domain::resource::FallbackTrace {
+                candidates: vec![job.agent_model.clone(), other.clone()],
+                excluded: vec![],
+                reason: None,
+                skipped: vec![],
+                selected: Some(job.agent_model.clone()),
+                entered_api: true,
+                api_budget_remaining: Some(thala_domain::budget::Units(100)),
+                api_estimate: Some(thala_domain::budget::Units(2)),
+                refusal: None,
+                tier: None,
+            };
+            connection
+                .execute(
+                    "INSERT INTO job_selection_traces(job_id,attempt,trace_json) VALUES (?1,?2,?3)",
+                    rusqlite::params![
+                        job.r#ref.job.as_ref(),
+                        job.r#ref.attempt,
+                        serde_json::to_string(&trace).unwrap()
+                    ],
+                )
+                .unwrap();
+            let prices = [job.agent_model.clone(), other]
+                .into_iter()
+                .map(|agent_model| PriceRecord {
+                    agent_model,
+                    input_micros_per_mtok: 1,
+                    output_micros_per_mtok: 1,
+                    cache_read_micros_per_mtok: 0,
+                    cache_write_micros_per_mtok: 0,
+                    per_request_micros: Some(1),
+                })
+                .collect();
+            // 第一輪後破壞讀取 facts；錯誤回報後修復，確認下一輪繼續。
+            let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(dir.path(), dir.path()),
+            "repo_dir": "repo", "harness_tables": [], "persona_uids": {},
+            "core_uid": [23004,23004], "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+            "worktree_capacity": 1, "job_git_identity": ["Test","test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "shadow_poll_secs": 1, "shadow_recording": shadow_recording
+        }))
+        .unwrap();
+            config.paths.state_db = path.to_string_lossy().into_owned();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let env = WorkerEnv {
+                now_unix_ms: 0,
+                result_deadline_secs: 3600,
+                prices,
+                priced_models: BTreeSet::new(),
+                scan_ctx: scan_context(),
+                credential_ok: Arc::new(|| panic!("停用記錄仍呼叫 provider")),
+                proxy_ok: Arc::new(|| panic!("停用記錄仍檢查代理")),
+            };
+            let mut rounds = 0;
+            let mut record = provider_record(1_000);
+            record.points = BTreeSet::from([JudgmentPoint::CostControlOptionEvaluation]);
+            let fake = Arc::new(crate::judgment_provider::fake::FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [],
+            ));
+            // false + 已註冊、true + 未註冊，兩條停用路徑都必須繼續記錄分母。
+            let table = crate::judgment_provider::ProviderTable::for_test(
+                if shadow_recording {
+                    vec![]
+                } else {
+                    vec![(Arc::clone(&fake) as Arc<dyn JudgmentProviderPort>, record)]
+                },
+                BTreeMap::from([(JudgmentPoint::CostControlOptionEvaluation, "jev".into())]),
+            );
+            let handle = super::spawn_shadow_worker(
+                &config,
+                table,
+                env,
+                Arc::clone(&stop),
+                move |doctors| {
+                    if rounds == 0 {
+                        connection
+                            .execute_batch("ALTER TABLE review_quality RENAME TO saved_quality")
+                            .unwrap();
+                    } else if rounds == 1 {
+                        connection
+                            .execute_batch("ALTER TABLE saved_quality RENAME TO review_quality")
+                            .unwrap();
+                    }
+                    // 即使停用呼叫也寫輸入；多輪重播不重複寫入。
+                    assert_eq!(
+                        thala_store::facts::load_shadow_inputs(&connection)
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    assert!(
+                        thala_store::facts::load_judgment_provider_calls(&connection)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    rounds += 1;
+                    sender.send(doctors).unwrap();
+                },
+            )
+            .unwrap();
+            // workspace 並行測試時開庫與 facts fixture 載入可能超過兩秒；
+            // 這不是停止延遲，停止本身仍在下方嚴格驗兩秒。
+            let first = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(first.is_empty(), "{first:?}");
+            let second = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(second
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::ShadowWriteFailed));
+            let third = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(third.is_empty(), "{third:?}");
+            let started = Instant::now();
+            stop.store(true, Ordering::Release);
+            while !handle.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(handle.is_finished(), "停止旗標後兩秒內應結束");
+            handle.join().unwrap();
+            assert_eq!(fake.call_count(), 0);
+        }
+    }
+
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1862,11 +2209,11 @@ mod tests {
         let env = WorkerEnv {
             now_unix_ms: now,
             result_deadline_secs: 10_000,
-            prices: &[],
-            priced_models: &priced,
-            scan_ctx: &scan,
-            credential_ok: &|| true,
-            proxy_ok: &|| true,
+            prices: vec![],
+            priced_models: priced,
+            scan_ctx: scan,
+            credential_ok: Arc::new(|| true),
+            proxy_ok: Arc::new(|| true),
         };
 
         let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
@@ -1927,11 +2274,11 @@ mod tests {
         let env = WorkerEnv {
             now_unix_ms: now,
             result_deadline_secs: 10_000,
-            prices: &[],
-            priced_models: &priced,
-            scan_ctx: &scan,
-            credential_ok: &|| true,
-            proxy_ok: &|| true,
+            prices: vec![],
+            priced_models: priced,
+            scan_ctx: scan,
+            credential_ok: Arc::new(|| true),
+            proxy_ok: Arc::new(|| true),
         };
 
         let mut first_process = WorkerState::default();
@@ -2040,11 +2387,11 @@ mod tests {
         let env = WorkerEnv {
             now_unix_ms: now,
             result_deadline_secs: 10_000,
-            prices: std::slice::from_ref(&price),
-            priced_models: &priced,
-            scan_ctx: &scan,
-            credential_ok: &|| true,
-            proxy_ok: &|| true,
+            prices: vec![price],
+            priced_models: priced,
+            scan_ctx: scan,
+            credential_ok: Arc::new(|| true),
+            proxy_ok: Arc::new(|| true),
         };
         let mut state = WorkerState::default();
 
@@ -2132,11 +2479,11 @@ mod tests {
         let env = WorkerEnv {
             now_unix_ms: now,
             result_deadline_secs: 10_000,
-            prices: &[],
-            priced_models: &priced,
-            scan_ctx: &scan,
-            credential_ok: &|| true,
-            proxy_ok: &|| true,
+            prices: vec![],
+            priced_models: priced,
+            scan_ctx: scan,
+            credential_ok: Arc::new(|| true),
+            proxy_ok: Arc::new(|| true),
         };
         let mut state = WorkerState::default();
 

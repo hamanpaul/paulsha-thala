@@ -803,6 +803,40 @@ fn intervention(
 }
 
 #[test]
+fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let issues = registry(&[7, 8, 9]);
+    let mut ids = Vec::new();
+    for (id, issue) in [
+        ("terminal-z", "#7"),
+        ("terminal-a", "#8"),
+        ("still-open", "#9"),
+    ] {
+        let input = frozen(
+            submission(id, workflow_fixture("sud"), Some(issue), "m5-trial"),
+            &freeze,
+        );
+        ids.push(submit(&conn, &input, &SubmitPlacementRecord::default(), &issues).unwrap());
+    }
+    assert!(facts::load_terminal_claim_ids(&conn).unwrap().is_empty());
+    for id in &ids[..2] {
+        write::cancel_claim(&conn, id, "結案查詢測試", 1_100, 60).unwrap();
+    }
+    let mut expected = ids[..2].to_vec();
+    expected.sort();
+    assert_eq!(facts::load_terminal_claim_ids(&conn).unwrap(), expected);
+    assert_eq!(
+        facts::load_open_claims(&conn)
+            .unwrap()
+            .iter()
+            .map(|claim| &claim.id)
+            .collect::<Vec<_>>(),
+        vec![&ids[2]]
+    );
+}
+
+#[test]
 fn m5_rpt8_withdrawn_derived_from_cancel_decision() {
     let conn = open_in_memory().unwrap();
     let freeze = installed(&conn);

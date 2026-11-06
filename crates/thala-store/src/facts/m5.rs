@@ -1550,6 +1550,17 @@ pub fn load_capability_tier_sets(
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
+/// 已結案 claim 的穩定清單，供 daemon 事後推導 shadow 輸入。
+pub fn load_terminal_claim_ids(connection: &Connection) -> Result<Vec<ClaimId>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT claim_id FROM claims WHERE closure_kind IS NOT NULL ORDER BY claim_id")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|row| row.map(ClaimId::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
 /// 全部 review quality 列（依 recorded_seq）。
 pub fn load_review_quality(
     connection: &Connection,

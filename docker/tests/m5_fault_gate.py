@@ -1007,26 +1007,34 @@ def exit_gate(case: str = "F-CZ1") -> int:
         return _thala("doctor", "--exit-gate")
 
     def counts(output: str) -> dict[str, int]:
+        document = _json_body(output)
+        view = document.get("view") if isinstance(document, dict) else None
+        if not isinstance(view, dict):
+            raise _Failure("doctor --exit-gate 輸出不是 JSON view")
         parsed = {}
         for name in ("orphan_worktrees", "residual_local_branches", "residual_temporary_refs",
                      "candidate_refs_retained", "candidate_refs_unaccounted", "active_jobs"):
-            found = re.findall(rf"^{name}=(\d+)$", output, re.MULTILINE)
-            if len(found) != 1:
-                raise _Failure(f"doctor --exit-gate 缺少唯一 {name}")
-            parsed[name] = int(found[0])
+            if type(view.get(name)) is not int:
+                raise _Failure(f"doctor --exit-gate 缺少整數 {name}")
+            parsed[name] = view[name]
         return parsed
+
+    def verdict(output: str):
+        document = _json_body(output)
+        return document.get("verdict") if isinstance(document, dict) else None
 
     def body():
         if case == "F-CZ1":
             clean = doctor()
-            if clean.returncode != 0 or not clean.stdout.startswith("PASS\n") \
+            if clean.returncode != 0 or verdict(clean.stdout) != "pass" \
                     or any(counts(clean.stdout).values()):
                 raise _Failure("乾淨 repo 未回報零計數與退出碼 0")
             tip = git("rev-parse", "HEAD")
             git("update-ref", "refs/heads/thala/exit-gate-fixture", tip)
             dirty = doctor()
             values = counts(dirty.stdout)
-            if dirty.returncode != 3 or not dirty.stdout.startswith("FAIL\n") \
+            if dirty.returncode != 3 or not isinstance(verdict(dirty.stdout), dict) \
+                    or "fail" not in verdict(dirty.stdout) \
                     or values["residual_local_branches"] != 1:
                 raise _Failure("殘留 branch 未以退出碼 3 和原因拒絕")
             return "clean_exit=0 residual_branch_exit=3 residual_local_branches=1"
@@ -1591,7 +1599,12 @@ class _GcRun(_Inj12Run):
         self.wait_running()
         result = self.ctl("exec", "doctor", "--exit-gate")
         output = result.stdout + result.stderr
-        if result.returncode != 3 or "REFUSED" not in output or "active_jobs=1" not in output:
+        document = _json_body(result.stdout)
+        view = document.get("view") if isinstance(document, dict) else None
+        active = view.get("active_jobs") if isinstance(view, dict) else None
+        if result.returncode != 3 or "REFUSED" not in output \
+                or not isinstance(document, dict) \
+                or document.get("verdict") != "refused_active_jobs" or active != 1:
             print(output, end="", file=sys.stderr, flush=True)
             raise _Failure("active job 未使 doctor --exit-gate 以 RefusedActiveJobs／退出碼 3 結束")
         return "active_jobs=1 exit=3"

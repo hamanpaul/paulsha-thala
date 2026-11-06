@@ -5615,10 +5615,13 @@ class ExitGateContainerTests(unittest.TestCase):
 
     @staticmethod
     def output(verdict, *, branches=0, temporary=0, retained=0, unaccounted=0, active=0):
-        return (f"{verdict}\n"
-                f"orphan_worktrees=0\nresidual_local_branches={branches}\n"
-                f"residual_temporary_refs={temporary}\ncandidate_refs_retained={retained}\n"
-                f"candidate_refs_unaccounted={unaccounted}\nactive_jobs={active}\n")
+        # Same shape as `thala doctor --exit-gate` (JSON): {"view": ..., "verdict": ...}.
+        view = {"orphan_worktrees": 0, "residual_local_branches": branches,
+                "residual_temporary_refs": temporary, "candidate_refs_retained": retained,
+                "candidate_refs_unaccounted": unaccounted, "active_jobs": active}
+        kinds = {"PASS": "pass", "REFUSED": "refused_active_jobs",
+                 "FAIL": {"fail": {"reasons": ["x=1"]}}}
+        return json.dumps({"view": view, "verdict": kinds[verdict]}, separators=(",", ":")) + "\n"
 
     def run_fixture(self, case, doctors):
         git_calls = []
@@ -5653,6 +5656,44 @@ class ExitGateContainerTests(unittest.TestCase):
                 calls, summary = self.run_fixture(case, [subprocess.CompletedProcess([], 3, output, "")])
                 self.assertIn("exit-gate", summary)
                 self.assertGreaterEqual(len(calls), 2)
+
+
+class ExitGateActiveJobContainerTests(unittest.TestCase):
+    """F-CZ2: drive_exit_gate parses the JSON view behind thala-ctl's REFUSED heading."""
+
+    def drive(self, result):
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_cz2", FAULT_GATE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        run = object.__new__(module._GcRun)
+        for step in ("write_daemon", "add_inputs", "initialize", "seed_repo", "materialize",
+                     "attach_inputs", "boot", "wait", "submit_cohort", "wait_running"):
+            setattr(run, step, lambda *args, **kwargs: None)
+        run.ctl = lambda *args: result
+        return module, run.drive_exit_gate("image", "tree", b"")
+
+    def refused(self, document, rc=3):
+        body = "REFUSED thala 命令拒絕\n  " + json.dumps(document, separators=(",", ":")) + "\n"
+        return subprocess.CompletedProcess([], rc, body, "")
+
+    def test_cz2_accepts_real_refused_active_jobs_output(self):
+        document = json.loads(ExitGateContainerTests.output("REFUSED", active=1))
+        _, summary = self.drive(self.refused(document))
+        self.assertEqual(summary, "active_jobs=1 exit=3")
+
+    def test_cz2_rejects_other_verdicts_counts_and_exit_codes(self):
+        refused = json.loads(ExitGateContainerTests.output("REFUSED", active=1))
+        bad = {
+            "pass verdict": self.refused(json.loads(ExitGateContainerTests.output("PASS", active=1))),
+            "no active job": self.refused(json.loads(ExitGateContainerTests.output("REFUSED", active=0))),
+            "wrong exit": self.refused(refused, rc=0),
+            "text output": subprocess.CompletedProcess(
+                [], 3, "REFUSED active_jobs=1\nactive_jobs=1\n", ""),
+        }
+        for label, result in bad.items():
+            with self.subTest(label), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(Exception):
+                    self.drive(result)
 
 
 class Aud6DecisionTests(unittest.TestCase):

@@ -1901,6 +1901,7 @@ fn linux_m3_wp7_daemon_cancels_running_local_gate_from_sqlite_without_harness_ta
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: reservation.clone(),
         generation: 1,

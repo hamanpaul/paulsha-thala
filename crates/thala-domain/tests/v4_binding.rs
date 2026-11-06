@@ -368,6 +368,7 @@ fn v4_build_id_fixture(actual_matches: bool) -> common::Fixture {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: Some(expected),
+        child_inputs: Default::default(),
     };
     let stage_contract_digest = stage.contract_digest();
     let job = Job {

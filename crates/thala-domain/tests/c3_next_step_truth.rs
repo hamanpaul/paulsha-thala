@@ -545,6 +545,7 @@ fn c3_rereview_then_new_pass_satisfies_the_same_subject() {
         memory_bundle: None,
 
         expected_build: None,
+        child_inputs: Default::default(),
     };
     let origin_job = Job {
         r#ref: pass_origin.clone(),
@@ -739,6 +740,7 @@ fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) ->
         memory_bundle: None,
 
         expected_build: None,
+        child_inputs: Default::default(),
     };
     let job = Job {
         r#ref: reference.clone(),

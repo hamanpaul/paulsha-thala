@@ -1521,6 +1521,7 @@ fn c2_501_contract_columns_immutable_store() {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: Some(BuildId::of_candidate(&source.identity)),
+            child_inputs: Default::default(),
         };
         let job = Job {
             r#ref: origin.clone(),

@@ -395,7 +395,8 @@ pub fn validate_submit_m5(
         let Some(claim) = spec_inputs.iter().find(|claim| &claim.id == input) else {
             return refuse();
         };
-        if !matches!(claim.closure, Some(crate::closure::Closure::Done(_)))
+        if claim.parent.is_some()
+            || !matches!(claim.closure, Some(crate::closure::Closure::Done(_)))
             || is_satisfy_until_done(&claim.workflow)
         {
             return refuse();
@@ -1654,6 +1655,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn m5_wp16_done_child_is_not_spec_input() {
+        let record = submit_record(None, WorkflowKind::SatisfyUntilDone, None, "main");
+        let placement = SubmitPlacementRecord {
+            lane: None,
+            spec_inputs: vec![ClaimId::from("parent+research")],
+        };
+        let mut input = crate::facts::tests::test_claim_facts().claim;
+        input.id = ClaimId::from("parent+research");
+        input.workflow = serde_json::from_str::<crate::workflow::Workflow>(include_str!(
+            "../tests/fixtures/workflow/multi_producer_integrate.json"
+        ))
+        .unwrap()
+        .identity();
+        input.closure = Some(crate::closure::Closure::Done(crate::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship"),
+            merge_operation: crate::ids::OperationId::from("merge"),
+            merge_commit: crate::ids::CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        }));
+
+        assert!(validate_submit_m5(
+            &record,
+            &placement,
+            None,
+            None,
+            0,
+            None,
+            0,
+            &[input.clone()]
+        )
+        .is_ok());
+
+        input.parent = Some(ClaimId::from("parent"));
+        assert!(validate_submit_m5(&record, &placement, None, None, 0, None, 0, &[input]).is_err());
+    }
+
+    #[test]
     fn s18_1_reopened_issue_merges_into_one_cohort_item() {
         let expected = Some(CohortItemKey {
             repo: "owner/repo".into(),
@@ -2497,7 +2535,7 @@ pub(crate) mod tests {
         let item = CohortItemView {
             item: cohort_item_key("owner/repo", "1").unwrap(),
             claims: vec![ClaimId::from("root")],
-            child_claims: vec![ClaimId::from("root~a"), ClaimId::from("root~b")],
+            child_claims: vec![ClaimId::from("root+a"), ClaimId::from("root+b")],
             outcome: CohortOutcomeKind::Merged,
             first_claim_outcome: CohortOutcomeKind::Merged,
             reopen_count: 0,

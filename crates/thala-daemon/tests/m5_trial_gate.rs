@@ -1650,7 +1650,7 @@ fn m5_lne8_lane_open_requires_signoff_reference() {
 }
 
 /// 子 claim 的 spec 模板（佔位符 `{parent_claim}`、`{child_name}`）。
-const CHILD_TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+const CHILD_TEMPLATE: &str = r#"{"id":"{parent_claim}+{child_name}","version":1,"goal":"research","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
 
 /// 父 workflow：宣告一個子名稱 `research`（其餘與 `workflow` 相同）。
 fn with_child_declaration(workflow: &Workflow) -> Workflow {
@@ -3950,6 +3950,7 @@ fn trial_job_with_usage_source(
     let stage_digest = Digest::of("stage");
     let skill_digest = Digest::of("skills");
     let input = thala_domain::job::InputManifest {
+        child_inputs: Default::default(),
         skill_list_digest: skill_digest,
         required_skill_digests: BTreeSet::new(),
         seed_inputs: BTreeMap::new(),
@@ -5644,6 +5645,7 @@ fn wp6_pair_reservation(site: &Site, claim: &ClaimId, harness: &str, amount: u64
         shell: Shell::Bash,
         stage_contract_digest: Digest::of("wp6-stage"),
         input: InputManifest {
+            child_inputs: Default::default(),
             skill_list_digest: skills.list_digest(),
             required_skill_digests: BTreeSet::new(),
             seed_inputs: BTreeMap::new(),

@@ -4,11 +4,14 @@
 
 use crate::authorization::Authorization;
 use crate::budget::{BudgetOwner, BudgetScope, Units};
+use crate::candidate::{CandidateIdentity, CandidateOrigin};
 use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::facts::ClaimFacts;
 use crate::git_operation::GitOperationKind;
-use crate::ids::{ChildName, ClaimId, DecisionId, ReservationId, Seq};
+use crate::ids::{CandidateId, ChildName, ClaimId, DecisionId, ReservationId, Seq};
+use crate::job::JobState;
+use crate::plan::{Plan, StageInput};
 use crate::workflow::WorkflowIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -38,7 +41,7 @@ pub enum ChildAuthorizationSourceKind {
 pub struct ChildClaimIntent {
     pub parent: ClaimId,
     pub root: ClaimId,  // = 父 claim 的 root
-    pub child: ClaimId, // = child_claim_id(parent, name)，即 "<parent>~<name>"
+    pub child: ClaimId, // = child_claim_id(parent, name)，即 "<parent>+<name>"
     pub name: ChildName,
     pub workflow: WorkflowIdentity, // 取自父 workflow.children 的宣告
     pub spec_template_digest: Digest, // = Digest::of(宣告的 spec_template)
@@ -89,14 +92,34 @@ pub struct ChildClaimSpawnRecord {
 
 pub const CHILD_CLAIM_MAX_DEPTH: u32 = 1;
 
-/// 確定性子 claim id："<parent>~<name>"；名稱不合字元集或結果過長 → None（ChildNameInvalid）。
+/// Whether an integrator stage in the plan declares this child's output as an input.
+pub fn plan_declares_child_output(plan: &Plan, child_name: &ChildName) -> bool {
+    plan.stages.iter().any(|stage| {
+        stage
+            .inputs
+            .iter()
+            .any(|input| matches!(input, StageInput::ChildOutput(name) if name == child_name))
+    })
+}
+
+/// 確定性子 claim id："<parent>+<name>"；名稱不合字元集、父 id 含 `+` 或結果過長 → None（ChildNameInvalid）。
 pub fn child_claim_id(parent: &ClaimId, name: &ChildName) -> Option<ClaimId> {
+    let safe_root = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('.')
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if !safe_root(parent.as_ref()) {
+        return None;
+    }
     let name = name.as_ref();
     let charset_ok = (1..=CHILD_NAME_MAX_LEN).contains(&name.len())
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    let id = format!("{parent}~{name}");
+    let id = format!("{parent}+{name}");
     (charset_ok && id.len() <= CLAIM_ID_MAX_LEN).then_some(ClaimId(id))
 }
 
@@ -369,6 +392,130 @@ pub fn approve_allowance_for(
     Some(clamp(next))
 }
 
+/// 與 `derive_next_step` 相同：claim 尚未改採但內容已載入的最新授權版本優先。
+fn effective_authorization(facts: &ClaimFacts) -> &Authorization {
+    facts
+        .latest_authorization
+        .as_ref()
+        .filter(|latest| {
+            facts.authorization_latest_version > facts.claim.authorization_version
+                && latest.version == facts.authorization_latest_version
+        })
+        .unwrap_or(&facts.authorization)
+}
+
+/// r7c（m5-owner-64）：子 claim 端可交父整合的 candidate（§4.3a）。Some(c) 當且僅當：spawn_record 為 Some；
+/// definitions ok；驗收標準全滿足（與 merge 後 Close 同一判定）；current source＝最新已採信 candidate＝c；
+/// 沒有 current 的 Ready／Launched job；沒有未對帳的 git 操作；不在 merge queue；plan 的
+/// required_closing_operations ⊆ {CreateCandidateRef} 且其中要求者已在 c 上成功；c 為 Git candidate 時
+/// plan 要求且授權含 CreateCandidateRef、並有 live candidate ref。
+pub fn child_output_ready(facts: &ClaimFacts) -> Option<CandidateId> {
+    facts.spawn_record.as_ref()?;
+    let reconciled = crate::next_step::reconcile_from_facts(facts);
+    let definitions = crate::next_step::check_definitions(facts, &reconciled, None);
+    if !definitions.ok {
+        return None;
+    }
+    // ＝evaluate_criteria_for_progress（同一 reconcile 與 definitions）。
+    let evaluations = crate::next_step::evaluate_criteria(facts, &reconciled, &definitions);
+    if !crate::next_step::criteria_all_satisfied(facts, &evaluations) {
+        return None;
+    }
+    let latest = facts
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.claim == facts.claim.id)
+        .filter_map(|candidate| Some((candidate.accepted.as_ref()?.seq, candidate)))
+        .max_by(|left, right| (left.0, &left.1.id).cmp(&(right.0, &right.1.id)))
+        .map(|(_, candidate)| candidate)?;
+    if reconciled.current_source.as_ref() != Some(&latest.id) {
+        return None;
+    }
+    let busy = facts
+        .jobs
+        .iter()
+        .any(|job| job.current && matches!(job.state, JobState::Ready | JobState::Launched(_)));
+    if busy || !reconciled.pending_git_ops.is_empty() || facts.merge_queue.position.is_some() {
+        return None;
+    }
+    let required = &facts.plan.as_ref()?.required_closing_operations;
+    if required
+        .iter()
+        .any(|kind| *kind != GitOperationKind::CreateCandidateRef)
+    {
+        return None;
+    }
+    let succeeded = crate::next_step::successful_closing_operations(facts, &latest.id);
+    if !required
+        .iter()
+        .all(|kind| succeeded.iter().any(|operation| operation.kind == *kind))
+    {
+        return None;
+    }
+    if matches!(latest.identity, CandidateIdentity::Git { .. }) {
+        let ref_allowed = required.contains(&GitOperationKind::CreateCandidateRef)
+            && effective_authorization(facts)
+                .allowed_git_operations
+                .contains(&GitOperationKind::CreateCandidateRef);
+        let live_ref = facts
+            .candidate_refs
+            .iter()
+            .any(|reference| reference.candidate == latest.id && reference.recycled_by.is_none());
+        if !ref_allowed || !live_ref {
+            return None;
+        }
+    }
+    Some(latest.id.clone())
+}
+
+/// r7c（m5-owner-64）：父端自 from 沿 lineage 回溯是否到達 output（§4.3a）。走訪：JobOutput(job) → 該 job 的
+/// input.candidate_input 與 input.child_inputs；Resync／ConflictResolution／Archive → from；legacy
+/// ChildOutput(child) → 該子 claim 的 terminal candidate；Imported → 停止。不走 selection
+/// （CandidateSelected 的未選中→選中不是內容祖先），也不讀 lineage.parent。
+pub fn child_output_integrated(
+    parent: &ClaimFacts,
+    from: &CandidateId,
+    output: &CandidateId,
+) -> bool {
+    let mut pending = vec![from.clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if &id == output {
+            return true;
+        }
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let Some(candidate) = parent
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == id)
+        else {
+            continue;
+        };
+        match &candidate.lineage.origin {
+            CandidateOrigin::JobOutput(job) => {
+                if let Some(job) = parent.jobs.iter().find(|record| &record.r#ref == job) {
+                    pending.extend(job.input.candidate_input.iter().cloned());
+                    pending.extend(job.input.child_inputs.values().cloned());
+                }
+            }
+            CandidateOrigin::Resync { from, .. }
+            | CandidateOrigin::ConflictResolution { from, .. }
+            | CandidateOrigin::Archive { from } => pending.push(from.clone()),
+            CandidateOrigin::ChildOutput(child) => pending.extend(
+                parent
+                    .children
+                    .iter()
+                    .filter(|fact| &fact.id == child)
+                    .filter_map(|fact| fact.terminal_candidate.clone()),
+            ),
+            CandidateOrigin::Imported => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +540,7 @@ mod tests {
         GitOperationKind::Resync,
     ];
 
-    const TEMPLATE: &str = r#"{"id":"{parent_claim}~{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
+    const TEMPLATE: &str = r#"{"id":"{parent_claim}+{child_name}","version":1,"goal":"research for {issue}","scope":"scope","non_goals":[],"constraints":[],"acceptance_criteria":[{"id":"ac","statement":"statement","verification":{"review":{"independence":"none"}},"gherkin":[]}],"derived_from":null,"jev_fields":{"task_class":null,"sizing_inputs":null,"uncertainty":null,"candidate_context":null,"agent_model_context":[]}}"#;
 
     fn workflow_identity(json: &str) -> WorkflowIdentity {
         serde_json::from_str::<Workflow>(json).unwrap().identity()
@@ -485,11 +632,16 @@ mod tests {
         let parent = ClaimId::from("claim");
         assert_eq!(
             child_claim_id(&parent, &name("research")),
-            Some(ClaimId::from("claim~research"))
+            Some(ClaimId::from("claim+research"))
         );
         assert_eq!(
             child_claim_id(&parent, &name("a.B_9-")),
-            Some(ClaimId::from("claim~a.B_9-"))
+            Some(ClaimId::from("claim+a.B_9-"))
+        );
+        assert_eq!(
+            child_claim_id(&ClaimId::from("claim+invalid"), &name("research")),
+            None,
+            "根 claim ID 不得包含子 claim 分隔符"
         );
         for bad in ["", "bad/name", "a b", "é", "a~b"] {
             assert_eq!(child_claim_id(&parent, &name(bad)), None, "{bad:?}");
@@ -510,7 +662,7 @@ mod tests {
         let intent = child_spawn_evaluation(&facts, &name("research")).unwrap();
         assert_eq!(intent.parent, facts.claim.id);
         assert_eq!(intent.root, facts.claim.root);
-        assert_eq!(intent.child, ClaimId::from("claim~research"));
+        assert_eq!(intent.child, ClaimId::from("claim+research"));
         assert_eq!(intent.workflow, research_identity());
         assert_eq!(intent.spec_template_digest, Digest::of(TEMPLATE));
         assert_eq!(intent.source, ChildAuthorizationSourceKind::ParentAllowance);
@@ -580,7 +732,7 @@ mod tests {
             id: DecisionId::from("approve-det"),
             claim: Some(deterministic.claim.id.clone()),
             kind: DecisionKind::ChildClaimAuthorized {
-                child: ClaimId::from("claim~other"),
+                child: ClaimId::from("claim+other"),
                 name: name("other"),
             },
             seq: Seq(21),
@@ -793,13 +945,13 @@ mod tests {
         let reason = BlockedReason::ChildClaim {
             name: name("research"),
             reason: ChildClaimRefusalReason::ChildNotDone {
-                child: ClaimId::from("claim~research"),
+                child: ClaimId::from("claim+research"),
             },
         };
         let json = serde_json::to_value(&reason).unwrap();
         assert_eq!(
             json["child_claim"]["reason"]["child_not_done"]["child"],
-            "claim~research"
+            "claim+research"
         );
         assert_eq!(
             serde_json::from_value::<BlockedReason>(json).unwrap(),

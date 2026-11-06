@@ -196,6 +196,7 @@ fn m2_stage_required_skill_digests_retire_superseded_name_resolutions() {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         }
     }
 

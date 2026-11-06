@@ -2268,6 +2268,18 @@ pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
+    let mut facts = load_claim_facts_without_child_outputs(connection, id)?;
+    // §13.5 第 33 列（m5-owner-64）：只有 Core 建立的子 claim（spawn 列）參與；M1～M4 的 claim 恆為空。
+    facts.child_outputs = m5::load_child_outputs(connection, &facts.child_spawns)?;
+    Ok(facts)
+}
+
+/// Same as `load_claim_facts_in_transaction` without deriving `child_outputs`: child facts are
+/// loaded one level deep only (§13.5 row 33), so a child load never recurses into its own spawns.
+pub(crate) fn load_claim_facts_without_child_outputs(
+    connection: &Connection,
+    id: &ClaimId,
+) -> Result<ClaimFacts, StoreError> {
     // The first read pins a single WAL snapshot for every fact assembled below.
     let observed_seq: i64 = connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -2334,6 +2346,31 @@ pub(crate) fn load_claim_facts_in_transaction(
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
     let child_spawns = m5::load_child_spawns(connection, id)?;
+    let spawn_record = if claim.parent.is_some() {
+        m5::load_spawn_record(connection, id)?
+    } else {
+        None
+    };
+    let parent_declares_child_output = match spawn_record.as_ref() {
+        Some(spawn) => {
+            let parent_plan_json: Option<String> = connection
+                .query_row(
+                    "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+                    [spawn.parent.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Some(
+                parent_plan_json
+                    .as_deref()
+                    .and_then(|json| decode::<Plan>(json).ok())
+                    .is_some_and(|plan| {
+                        thala_domain::child_claim::plan_declares_child_output(&plan, &spawn.name)
+                    }),
+            )
+        }
+        None => None,
+    };
     let unresolved_isolation_incidents =
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
@@ -2399,6 +2436,9 @@ pub(crate) fn load_claim_facts_in_transaction(
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
+        spawn_record,
+        child_outputs: BTreeMap::new(),
+        parent_declares_child_output,
         unresolved_isolation_incidents,
         isolation_retried_attempts,
     })
@@ -2407,6 +2447,7 @@ pub(crate) fn load_claim_facts_in_transaction(
 /// Collect references that can outlive the currently loaded claim's local job/child facts.
 /// This is intentionally separate from `jobs`: dispatch remains claim-scoped while cleanup sees
 /// current jobs in other claims and an accepted child output exposed to an open parent claim.
+/// M5（§13.5 row 33, m5-owner-64）: an integrator's `child_inputs` are references too.
 fn load_cleanup_candidate_references(
     connection: &Connection,
     claim_id: &ClaimId,
@@ -2425,7 +2466,14 @@ fn load_cleanup_candidate_references(
            ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
          WHERE j.claim_id <> ?1 AND j.is_current = 1
            AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
-           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
+           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'
+         UNION
+         SELECT input.value
+         FROM jobs j, json_each(j.input_manifest_json, '$.child_inputs') input
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
+           AND json_type(j.input_manifest_json, '$.child_inputs') = 'object'
+           AND input.type = 'text'",
     )?;
     for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {
         references.insert(CandidateId::from(row?));

@@ -24,10 +24,10 @@ use thala_domain::projection::DoctorEntry;
 
 use super::{
     scan::{outbound_secret_scan, SecretScanContext},
-    JudgmentProviderPort,
+    JudgmentProviderPort, ProviderTable,
 };
 
-/// Pure decision for one queued shadow input; callers persist only the returned terminal/call step.
+/// Pure decision for one durable shadow input; callers persist only the returned step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerStep {
     Skip(JudgmentCallDeferralReason),
@@ -41,6 +41,337 @@ pub(crate) enum WorkerStep {
         attempt: u32,
         body: JudgmentOutboundRecord,
     },
+}
+
+/// Stateful data retained between shadow worker polling rounds.
+#[derive(Debug, Default)]
+pub(crate) struct WorkerState {
+    pub(crate) backoff: BackoffState,
+    pub(crate) calls: CallGuardState,
+}
+
+/// Runtime inputs are injected so polling and cap behavior can be tested without host state.
+pub(crate) struct WorkerEnv<'a> {
+    pub(crate) now_unix_ms: u64,
+    pub(crate) result_deadline_secs: u64,
+    pub(crate) prices: &'a [PriceRecord],
+    pub(crate) priced_models: &'a BTreeSet<String>,
+    pub(crate) scan_ctx: &'a SecretScanContext,
+    pub(crate) credential_ok: &'a dyn Fn() -> bool,
+    pub(crate) proxy_ok: &'a dyn Fn() -> bool,
+}
+
+/// Persist this round's fact-derived drafts and process at most one routed input. The Core never
+/// opens a shadow transaction; a store failure is reported without affecting dispatch.
+pub(crate) fn worker_tick(
+    connection: &rusqlite::Connection,
+    table: &ProviderTable,
+    derived_inputs: &[ShadowInputRecord],
+    state: &mut WorkerState,
+    env: &WorkerEnv<'_>,
+) -> Vec<DoctorEntry> {
+    let mut doctors = Vec::new();
+    for input in derived_inputs {
+        if thala_store::write::record_shadow_input(connection, input).is_err() {
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                "無法寫入推導的判斷輸入",
+            ));
+        }
+    }
+    let mut candidates = Vec::new();
+
+    // Read one oldest input for each configured route, then choose the globally oldest candidate.
+    // This bounds the round to one provider call even when several points are routed.
+    for (&point, provider_id) in &table.routes {
+        let inputs =
+            match thala_store::facts::load_unconverged_shadow_inputs(connection, provider_id, 1) {
+                Ok(inputs) => inputs,
+                Err(_) => {
+                    doctors.push(worker_doctor(
+                        thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                        "無法讀取未收斂的判斷輸入",
+                    ));
+                    continue;
+                }
+            };
+        if let Some(input) = inputs
+            .into_iter()
+            .next()
+            .filter(|input| input.request.point == point)
+        {
+            candidates.push((input, (point, provider_id.clone())));
+        }
+    }
+    candidates
+        .sort_by_key(|(input, (point, provider))| (input.recorded_seq, *point, provider.clone()));
+    let Some((input, (point, provider_id))) = candidates.into_iter().next() else {
+        return doctors;
+    };
+
+    let calls = match thala_store::facts::load_judgment_provider_calls(connection) {
+        Ok(calls) => calls,
+        Err(_) => {
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                "無法讀取判斷提供者呼叫紀錄",
+            ));
+            return doctors;
+        }
+    };
+    let matching_calls: Vec<_> = calls
+        .iter()
+        .filter(|call| call.shadow == input.id && call.provider_id == provider_id)
+        .cloned()
+        .collect();
+    let route = table.route(point);
+    let route = match route {
+        Ok(_) if state.calls.is_disabled(&provider_id) => {
+            Err(JudgmentCallDeferralReason::ProviderNotRegistered)
+        }
+        other => other,
+    };
+    let (usage_calls, usage_cost) = match thala_store::facts::judgment_provider_usage(
+        connection,
+        &provider_id,
+        env.now_unix_ms,
+    ) {
+        Ok(usage) => usage,
+        Err(_) => {
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                "無法讀取判斷提供者用量",
+            ));
+            return doctors;
+        }
+    };
+    let decision = next_step_for_input(
+        &input,
+        route,
+        &matching_calls,
+        (usage_calls, usage_cost),
+        env.now_unix_ms / 1_000,
+        env.result_deadline_secs,
+        &state.backoff,
+        (env.credential_ok)(),
+        (env.proxy_ok)(),
+        env.priced_models,
+        env.scan_ctx,
+    );
+
+    match decision {
+        WorkerStep::Skip(reason) => {
+            state.backoff.record_deferral(&input.id, reason);
+        }
+        WorkerStep::WriteExpired { deferral } => {
+            let Some((_, record)) = table.route(point).ok() else {
+                return doctors;
+            };
+            let now = env.now_unix_ms;
+            let mut call =
+                terminal_call(record, &input.id, JudgmentCallOutcomeKind::Expired, 0, now);
+            call.deferral = Some(deferral);
+            let result = unavailable_result(&input, record, now / 1_000);
+            if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
+                .is_err()
+            {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                    "無法記錄已逾期的判斷輸入",
+                ));
+            } else {
+                state.backoff.clear_deferral(&input.id);
+            }
+        }
+        WorkerStep::WritePayloadRefused { .. } => {
+            let Some((_, record)) = table.route(point).ok() else {
+                return doctors;
+            };
+            let now = env.now_unix_ms;
+            let call = terminal_call(
+                record,
+                &input.id,
+                JudgmentCallOutcomeKind::PayloadRefused,
+                0,
+                now,
+            );
+            let result = unavailable_result(&input, record, now / 1_000);
+            if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
+                .is_err()
+            {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                    "無法記錄拒絕外送的判斷輸入",
+                ));
+            } else {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::ShadowPayloadRefused,
+                    "判斷輸入未通過外送檢查",
+                ));
+                state.backoff.clear_deferral(&input.id);
+            }
+        }
+        WorkerStep::Call { attempt, body } => {
+            let Some(port) = table.ports.get(&provider_id).cloned() else {
+                state
+                    .backoff
+                    .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
+                return doctors;
+            };
+            let Some(record) = table.records.get(&provider_id) else {
+                state
+                    .backoff
+                    .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
+                return doctors;
+            };
+            let price = env.prices.iter().find(|price| {
+                price.agent_model.harness == "jev" && price.agent_model.model == record.model
+            });
+            let (mut call, reply, call_doctors) = execute_call(
+                port,
+                record,
+                &input.id,
+                &body,
+                attempt,
+                price,
+                &mut state.calls,
+                || env.now_unix_ms,
+            );
+            doctors.extend(call_doctors);
+            if call.outcome == JudgmentCallOutcomeKind::Answer {
+                match matching_proxy_event(connection, &call) {
+                    Ok(Some(event)) => call.proxy_event = Some(event),
+                    _ => {
+                        call.outcome = JudgmentCallOutcomeKind::MalformedReply;
+                        call.http_status = None;
+                        call.proxy_event = None;
+                    }
+                }
+            }
+            state.backoff.clear_deferral(&input.id);
+            state.backoff.record_failure(
+                &input.id,
+                &provider_id,
+                env.now_unix_ms / 1_000,
+                call.outcome,
+                call.http_status,
+            );
+            let mut updated_calls = matching_calls;
+            updated_calls.push(call.clone());
+            if thala_domain::judgment_provider::shadow_result_final(&updated_calls, record) {
+                let result = thala_domain::capability::ShadowResultRecord {
+                    shadow: input.id.clone(),
+                    provider_id: provider_id.to_owned(),
+                    final_call: call.call_id.clone(),
+                    requested: record.qualification.clone(),
+                    reply: if call.outcome == JudgmentCallOutcomeKind::Answer
+                        || call.outcome == JudgmentCallOutcomeKind::NotQualified
+                    {
+                        reply
+                    } else {
+                        JudgmentReply::Unavailable
+                    },
+                    agrees: None,
+                    evaluated_unix: env.now_unix_ms / 1_000,
+                    recorded_seq: Seq(0),
+                };
+                if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
+                    .is_err()
+                {
+                    doctors.push(worker_doctor(
+                        thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                        "無法記錄判斷呼叫與收斂結果",
+                    ));
+                }
+            } else if thala_store::write::record_judgment_provider_call(connection, &call).is_err()
+            {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                    "無法記錄判斷提供者呼叫",
+                ));
+            }
+        }
+    }
+    doctors
+}
+
+fn terminal_call(
+    record: &JudgmentProviderRecord,
+    shadow: &str,
+    outcome: JudgmentCallOutcomeKind,
+    attempt: u32,
+    now_unix_ms: u64,
+) -> JudgmentProviderCallRecord {
+    JudgmentProviderCallRecord {
+        call_id: format!("jpc-{attempt}"),
+        provider_id: record.provider_id.clone(),
+        kind: record.kind,
+        shadow: shadow.to_owned(),
+        attempt,
+        outcome,
+        http_status: None,
+        started_unix_ms: now_unix_ms,
+        finished_unix_ms: now_unix_ms,
+        local_addr: None,
+        proxy_event: None,
+        endpoint_host: JEV_ENDPOINT_HOST.to_owned(),
+        model: record.model.clone(),
+        input_tokens: None,
+        output_tokens: None,
+        cost_micros: 0,
+        cost_estimated: false,
+        deferral: None,
+        recorded_seq: Seq(0),
+    }
+}
+
+fn unavailable_result(
+    input: &ShadowInputRecord,
+    record: &JudgmentProviderRecord,
+    evaluated_unix: u64,
+) -> thala_domain::capability::ShadowResultRecord {
+    thala_domain::capability::ShadowResultRecord {
+        shadow: input.id.clone(),
+        provider_id: record.provider_id.clone(),
+        final_call: String::new(),
+        requested: record.qualification.clone(),
+        reply: JudgmentReply::Unavailable,
+        agrees: None,
+        evaluated_unix,
+        recorded_seq: Seq(0),
+    }
+}
+
+fn worker_doctor(kind: thala_domain::projection::DoctorKind, detail: &str) -> DoctorEntry {
+    DoctorEntry {
+        kind,
+        claim: None,
+        job: None,
+        detail: detail.to_owned(),
+    }
+}
+
+fn matching_proxy_event(
+    connection: &rusqlite::Connection,
+    call: &JudgmentProviderCallRecord,
+) -> Result<Option<String>, ()> {
+    let Some(local_addr) = call.local_addr.as_deref() else {
+        return Ok(None);
+    };
+    let events = thala_store::facts::load_judgment_proxy_events(connection).map_err(|_| ())?;
+    let mut matches = events.into_iter().filter(|event| {
+        event.peer_addr == local_addr
+            && event.opened_unix_ms <= call.finished_unix_ms
+            && event.closed_unix_ms >= call.started_unix_ms
+            && event.refusal.is_none()
+    });
+    let Some(event) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(event.event_id))
 }
 
 /// In-memory scheduling facts. Deferrals are keyed by input; failure backoff is per input/provider.
@@ -576,7 +907,10 @@ mod tests {
     };
     use crate::judgment_provider::JudgmentProviderPort;
 
-    use super::{execute_call, next_step_for_input, BackoffState, CallGuardState, WorkerStep};
+    use super::{
+        execute_call, next_step_for_input, worker_tick, BackoffState, CallGuardState, WorkerEnv,
+        WorkerState, WorkerStep,
+    };
 
     fn now_unix_ms() -> u64 {
         SystemTime::now()
@@ -1472,6 +1806,382 @@ mod tests {
         assert_eq!(doctors.len(), 1);
         assert_eq!(doctors[0].kind, DoctorKind::JudgmentProxyRefused);
         assert!(doctors[0].detail.contains("3"));
+    }
+
+    #[test]
+    fn m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch() {
+        use std::collections::BTreeMap;
+
+        use crate::judgment_provider::fake::{FakeJudgmentBehaviorKind, FakeJudgmentPort};
+        use crate::judgment_provider::ProviderTable;
+
+        let connection = thala_store::connection::open_in_memory().expect("store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .expect("write claim fixture");
+        let now = now_unix_ms();
+        let mut input = sizing_input(now / 1_000 - 1);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id);
+        input.request_digest = Digest::of(&input.request);
+        let recorded = thala_store::write::record_shadow_input(&connection, &input)
+            .expect("write input")
+            .expect("new input");
+        let mut record = provider_record(1_000);
+        record.max_attempts = 1;
+        let fake = Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [FakeJudgmentBehaviorKind::Outcome(
+                    JudgmentCallOutcomeKind::Unavailable,
+                )],
+            )
+            .with_local_addr(Some("127.0.0.1:43210".to_owned())),
+        );
+        let table = ProviderTable::for_test(
+            vec![(Arc::clone(&fake) as Arc<dyn JudgmentProviderPort>, record)],
+            BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]),
+        );
+        assert_eq!(table.routes.len(), 1);
+        assert_eq!(
+            thala_store::facts::load_shadow_inputs(&connection).unwrap()[0]
+                .request
+                .point,
+            JudgmentPoint::SizingAndUsageForecast
+        );
+        assert_eq!(
+            thala_store::facts::load_unconverged_shadow_inputs(&connection, "jev", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        let scan = scan_context();
+        let priced = priced_models();
+        let env = WorkerEnv {
+            now_unix_ms: now,
+            result_deadline_secs: 10_000,
+            prices: &[],
+            priced_models: &priced,
+            scan_ctx: &scan,
+            credential_ok: &|| true,
+            proxy_ok: &|| true,
+        };
+
+        let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
+
+        assert!(doctors.is_empty());
+        assert_eq!(fake.call_count(), 1);
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].shadow, recorded.id);
+        assert_eq!(calls[0].attempt, 1);
+        assert_eq!(calls[0].outcome, JudgmentCallOutcomeKind::Unavailable);
+        let audit = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        let sizing = audit
+            .iter()
+            .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+            .unwrap();
+        assert_eq!(sizing.unavailable, 1);
+        assert_eq!(sizing.agreements + sizing.disagreements, 0);
+        assert_eq!(sizing.pending_results, 0);
+    }
+
+    #[test]
+    fn m5_jpv10_worker_restart_no_duplicate_attempts() {
+        use std::collections::BTreeMap;
+
+        use crate::judgment_provider::fake::{FakeJudgmentBehaviorKind, FakeJudgmentPort};
+        use crate::judgment_provider::ProviderTable;
+
+        let connection = thala_store::connection::open_in_memory().expect("store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .expect("write claim fixture");
+        let now = now_unix_ms();
+        let mut input = sizing_input(now / 1_000 - 1);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id);
+        input.request_digest = Digest::of(&input.request);
+        let input = thala_store::write::record_shadow_input(&connection, &input)
+            .expect("write input")
+            .expect("new input");
+        let mut record = provider_record(1_000);
+        record.max_attempts = 2;
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            record.points.clone(),
+            record.qualification.clone(),
+            [
+                FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::RateLimited),
+                FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::Unavailable),
+            ],
+        ));
+        let table = ProviderTable::for_test(
+            vec![(Arc::clone(&fake) as Arc<dyn JudgmentProviderPort>, record)],
+            BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]),
+        );
+        let scan = scan_context();
+        let priced = priced_models();
+        let env = WorkerEnv {
+            now_unix_ms: now,
+            result_deadline_secs: 10_000,
+            prices: &[],
+            priced_models: &priced,
+            scan_ctx: &scan,
+            credential_ok: &|| true,
+            proxy_ok: &|| true,
+        };
+
+        let mut first_process = WorkerState::default();
+        assert!(worker_tick(&connection, &table, &[], &mut first_process, &env).is_empty());
+        drop(first_process);
+        let mut restarted = WorkerState::default();
+        assert!(worker_tick(&connection, &table, &[], &mut restarted, &env).is_empty());
+
+        assert_eq!(fake.call_count(), 2);
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].shadow, input.id);
+        assert_eq!((calls[0].attempt, calls[1].attempt), (1, 2));
+        assert!(calls
+            .iter()
+            .all(|call| call.outcome == JudgmentCallOutcomeKind::RateLimited
+                || call.outcome == JudgmentCallOutcomeKind::Unavailable));
+        let audit = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        let sizing = audit
+            .iter()
+            .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+            .unwrap();
+        assert_eq!(sizing.pending_results, 0);
+        assert_eq!(sizing.unavailable, 1);
+    }
+
+    #[test]
+    fn m5_jpv11_provider_cost_recorded_and_caps_enforced() {
+        use std::collections::BTreeMap;
+
+        use crate::judgment_provider::fake::{FakeJudgmentBehaviorKind, FakeJudgmentPort};
+        use crate::judgment_provider::ProviderTable;
+        use thala_domain::capability::ShadowInputRecord;
+        use thala_domain::judgment_provider::JudgmentProxyEventRecord;
+
+        let connection = thala_store::connection::open_in_memory().expect("store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .expect("write claim fixture");
+        let now = now_unix_ms();
+        let mut first_input = sizing_input(now / 1_000 - 1);
+        first_input.claim = facts.claim.id.clone();
+        first_input.request.claim = Some(facts.claim.id.clone());
+        first_input.request_digest = Digest::of(&first_input.request);
+        let first_input = thala_store::write::record_shadow_input(&connection, &first_input)
+            .expect("write input")
+            .expect("new input");
+        let mut second_input: ShadowInputRecord = sizing_input(now / 1_000 - 1);
+        second_input.claim = facts.claim.id.clone();
+        second_input.request.claim = Some(facts.claim.id);
+        if let JudgmentInput::Sizing(fields) = &mut second_input.request.input {
+            fields.sizing_inputs.as_mut().unwrap().criteria_count += 1;
+        }
+        second_input.request_digest = Digest::of(&second_input.request);
+        thala_store::write::record_shadow_input(&connection, &second_input)
+            .expect("write second input")
+            .expect("distinct input");
+
+        let mut record = provider_record(1_000);
+        record.max_attempts = 1;
+        record.monthly_cost_cap_micros = Some(19);
+        let answer = JudgmentReply::Answer {
+            value: serde_json::json!({"size": 1}),
+            qualification: record.qualification.clone(),
+        };
+        let fake = Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [FakeJudgmentBehaviorKind::Reply {
+                    reply: answer,
+                    outcome: JudgmentCallOutcomeKind::Answer,
+                    http_status: Some(200),
+                    input_tokens: Some(433),
+                    output_tokens: Some(75),
+                }],
+            )
+            .with_local_addr(Some("127.0.0.1:43210".to_owned())),
+        );
+        let table = ProviderTable::for_test(
+            vec![(Arc::clone(&fake) as Arc<dyn JudgmentProviderPort>, record)],
+            BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]),
+        );
+        thala_store::write::record_judgment_proxy_event(
+            &connection,
+            &JudgmentProxyEventRecord {
+                event_id: String::new(),
+                peer_addr: "127.0.0.1:43210".to_owned(),
+                peer_uid: Some(23_013),
+                target: Some("api.typesafe.ai:443".to_owned()),
+                refusal: None,
+                upstream_local_addr: Some("172.18.0.2:39443".to_owned()),
+                upstream_remote_addr: Some("93.184.216.34:443".to_owned()),
+                opened_unix_ms: now.saturating_sub(1_000),
+                closed_unix_ms: now.saturating_add(1_000),
+                bytes_up: 1,
+                bytes_down: 1,
+                recorded_seq: Seq(0),
+            },
+        )
+        .expect("record fake proxy event");
+        let scan = scan_context();
+        let priced = priced_models();
+        let price = jev_price();
+        let env = WorkerEnv {
+            now_unix_ms: now,
+            result_deadline_secs: 10_000,
+            prices: std::slice::from_ref(&price),
+            priced_models: &priced,
+            scan_ctx: &scan,
+            credential_ok: &|| true,
+            proxy_ok: &|| true,
+        };
+        let mut state = WorkerState::default();
+
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].shadow, first_input.id);
+        assert_eq!(calls[0].cost_micros, 19);
+        assert!(!calls[0].cost_estimated);
+        assert!(calls[0].proxy_event.is_some());
+        assert_eq!(
+            thala_store::facts::judgment_provider_cost_total(&connection).unwrap(),
+            19
+        );
+
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        assert_eq!(fake.call_count(), 1);
+        assert_eq!(
+            thala_store::facts::load_judgment_provider_calls(&connection)
+                .unwrap()
+                .len(),
+            1,
+            "月上限達到後不新增連網列"
+        );
+        assert_eq!(
+            state
+                .backoff
+                .pending_by_deferral()
+                .get(&JudgmentCallDeferralReason::MonthlyCapReached),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn m5_jpv12_deferral_writes_no_rows_and_resumes() {
+        use std::collections::BTreeMap;
+
+        use crate::judgment_provider::fake::{FakeJudgmentBehaviorKind, FakeJudgmentPort};
+        use crate::judgment_provider::ProviderTable;
+
+        let connection = thala_store::connection::open_in_memory().expect("store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .expect("write claim fixture");
+        let now = now_unix_ms();
+        let mut input = sizing_input(now / 1_000 - 1);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id);
+        input.request_digest = Digest::of(&input.request);
+        let input = thala_store::write::record_shadow_input(&connection, &input)
+            .expect("write input")
+            .expect("new input");
+
+        let mut first_record = provider_record(1_000);
+        first_record.max_attempts = 2;
+        first_record.max_calls_per_hour = 1;
+        let mut prior_call = super::terminal_call(
+            &first_record,
+            &input.id,
+            JudgmentCallOutcomeKind::RateLimited,
+            1,
+            now,
+        );
+        prior_call.http_status = Some(429);
+        thala_store::write::record_judgment_provider_call(&connection, &prior_call)
+            .expect("seed prior attempt");
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            first_record.points.clone(),
+            first_record.qualification.clone(),
+            [FakeJudgmentBehaviorKind::Outcome(
+                JudgmentCallOutcomeKind::Unavailable,
+            )],
+        ));
+        let routes = BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]);
+        let first_table = ProviderTable::for_test(
+            vec![(
+                Arc::clone(&fake) as Arc<dyn JudgmentProviderPort>,
+                first_record,
+            )],
+            routes.clone(),
+        );
+        let scan = scan_context();
+        let priced = priced_models();
+        let env = WorkerEnv {
+            now_unix_ms: now,
+            result_deadline_secs: 10_000,
+            prices: &[],
+            priced_models: &priced,
+            scan_ctx: &scan,
+            credential_ok: &|| true,
+            proxy_ok: &|| true,
+        };
+        let mut state = WorkerState::default();
+
+        assert!(worker_tick(&connection, &first_table, &[], &mut state, &env).is_empty());
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(
+            thala_store::facts::load_judgment_provider_calls(&connection)
+                .unwrap()
+                .len(),
+            1,
+            "延後不得新增呼叫列或消耗 attempt"
+        );
+        assert_eq!(
+            state
+                .backoff
+                .pending_by_deferral()
+                .get(&JudgmentCallDeferralReason::HourlyCapReached),
+            Some(&1)
+        );
+
+        let mut resumed_record = provider_record(1_000);
+        resumed_record.max_attempts = 2;
+        resumed_record.max_calls_per_hour = 2;
+        let resumed_table = ProviderTable::for_test(
+            vec![(
+                fake.clone() as Arc<dyn JudgmentProviderPort>,
+                resumed_record,
+            )],
+            routes,
+        );
+        assert!(worker_tick(&connection, &resumed_table, &[], &mut state, &env).is_empty());
+        assert_eq!(fake.call_count(), 1);
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].attempt, 2);
+        assert_eq!(calls[1].outcome, JudgmentCallOutcomeKind::Unavailable);
+        assert_eq!(
+            thala_store::facts::load_shadow_audit(&connection)
+                .unwrap()
+                .iter()
+                .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+                .unwrap()
+                .pending_results,
+            0
+        );
     }
 
     #[test]

@@ -1467,6 +1467,7 @@ pub(super) fn daemon_config(
         judgment_proxy_port: 39_443,
         shadow_queue_capacity: 1024,
         price_table_path: None,
+        owner_git_identities: Vec::new(),
     })
 }
 

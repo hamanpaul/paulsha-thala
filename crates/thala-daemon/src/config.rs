@@ -223,6 +223,9 @@ pub struct DaemonConfig {
     /// M5 owner 裁決 6：價格表路徑由執行環境注入；缺省時不提供價格表。
     #[serde(default)]
     pub price_table_path: Option<PathBuf>,
+    /// Owner commit author emails allowed to validate batched M5 signoffs.
+    #[serde(default)]
+    pub owner_git_identities: Vec<String>,
 }
 
 /// §10.1 第 3 點：tier 表的結構驗證。revision 與每列 evidence_revision 去空白後非空、
@@ -793,6 +796,26 @@ mod tests {
         let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
         assert_eq!(config.concurrency_limits, None);
         assert_eq!(config.repo_dir, "/repo/thala-test");
+    }
+
+    #[test]
+    fn owner_git_identities_load_with_deny_unknown_fields_and_default_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let mut value = legacy_config_json();
+        value["owner_git_identities"] = json!(["owner@example.invalid"]);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let config = load_config(&path).expect("設定檔應接受授權欄位");
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["owner_git_identities"],
+            json!(["owner@example.invalid"])
+        );
+
+        let absent: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(
+            serde_json::to_value(absent).unwrap()["owner_git_identities"],
+            json!([])
+        );
     }
 
     #[test]

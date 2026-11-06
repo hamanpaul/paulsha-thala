@@ -181,7 +181,7 @@ fn m5_cdx5_generator_requires_complete_codex_acceptance() {
         assert_eq!(codex.len(), usize::from(enabled), "{label}");
         if enabled {
             assert_eq!(codex[0].agent_model.model, "gpt-6-luna");
-            assert_eq!(codex[0].tier, CapabilityTierKind::Tier2);
+            assert_eq!(codex[0].tier, CapabilityTierKind::Tier1);
         }
         let tier3: Vec<_> = entries
             .iter()

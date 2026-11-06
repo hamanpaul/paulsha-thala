@@ -219,37 +219,30 @@ fn queue_claim_files_with_resync(
             result: None,
         };
         form.result = Some(fixture.cli.execute(&form).unwrap());
-        let surfaces = ship
-            .surfaces(&facts.candidates[0], facts.spec.content_digest())
-            .surfaces;
+        let ship_id = ship.id.clone();
+        facts.ship_candidates.push(ship);
         let template = facts.evidence[0].clone();
-        for gate in facts
+        let ship_gate_evidence: Vec<_> = facts
             .gates
             .iter()
             .filter(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
-        {
-            let mut evidence = template.clone();
-            evidence.id = EvidenceId::from(format!("{name}-ship-{}", gate.id));
-            evidence.subject = EvidenceSubject::ShipCandidate(ship.id.clone());
-            evidence.producer = EvidenceProducer::Gate {
-                identity: gate.identity(),
-            };
-            evidence.criteria = facts
-                .spec
-                .acceptance_criteria
-                .iter()
-                .filter(|criterion| {
-                    matches!(&criterion.verification,
-                        thala_domain::spec::VerificationKind::MachineGate { gate: id } if id == &gate.id)
-                })
-                .map(|criterion| criterion.id.clone())
-                .collect();
-            evidence.required_surfaces = ship_gate_surfaces(&surfaces);
-            evidence.verdict = EvidenceVerdict::Pass;
-            evidence.origin.job = JobId::from(format!("{name}-ship-{}-job", gate.id));
-            facts.evidence.push(evidence);
-        }
-        facts.ship_candidates.push(ship);
+            .map(|gate| {
+                // 已跑完的 ship gate：evidence 走 production 形狀；origin job 由 fixture writer 依 evidence 補。
+                let mut origin = facts.jobs[0].clone();
+                origin.r#ref = JobRef {
+                    job: JobId::from(format!("{name}-ship-{}-job", gate.id)),
+                    attempt: template.origin.attempt,
+                };
+                origin.persona = template.provenance.persona;
+                origin.agent_model = template.provenance.agent_model.clone();
+                origin.input.candidate_input = None;
+                origin.input.ship_candidate_input = Some(ship_id.clone());
+                let mut evidence = production_gate_evidence(&facts, &origin, gate, 0);
+                evidence.id = EvidenceId::from(format!("{name}-ship-{}", gate.id));
+                evidence
+            })
+            .collect();
+        facts.evidence.extend(ship_gate_evidence);
         facts.git_operations.push(form);
     }
     if approved {
@@ -275,14 +268,73 @@ fn queue_claim_files_with_resync(
     thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap()
 }
 
-/// ship gate evidence 綁 integration tree 與 base（`ship_eligibility` 的適用性要求兩者）。
-fn ship_gate_surfaces(
-    surfaces: &std::collections::BTreeMap<Surface, Digest>,
-) -> std::collections::BTreeMap<Surface, Digest> {
-    [Surface::IntegrationTree, Surface::Base]
-        .into_iter()
-        .filter_map(|surface| surfaces.get(&surface).map(|digest| (surface, *digest)))
-        .collect()
+/// 以 production `harvest::build_evidence` 組 gate job 以 `terminal_exit` 結束的 evidence（verdict 由退出碼
+/// 決定；evidence 面由 production 依 gate 宣告與 subject 決定，ship candidate 另帶 Base）。launch 只有
+/// gate 身分會被讀到。
+fn production_gate_evidence(
+    facts: &ClaimFacts,
+    job: &Job,
+    gate: &Gate,
+    terminal_exit: i32,
+) -> thala_domain::evidence::Evidence {
+    let runtime_instance_id = "runtime".to_owned();
+    let launch = thala_domain::job::LaunchRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        claim: job.claim.clone(),
+        stage: job.stage.clone(),
+        persona: job.persona,
+        kind: thala_domain::job::LaunchKind::Gate {
+            gate: gate.identity(),
+            command: gate.how_to_execute.clone(),
+            required_environment: gate.required_environment.clone(),
+            runner: None,
+        },
+        agent_model: job.agent_model.clone(),
+        shell: job.shell,
+        shell_program: "bash".into(),
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        skill_list_digest: job.input.skill_list_digest,
+        materialized_skills: Vec::new(),
+        skill_mount: "skills".into(),
+        runtime_instance_id: runtime_instance_id.clone(),
+        nonce: format!("nonce-{}-{}", job.r#ref.job, job.r#ref.attempt),
+        isolation: JobIsolation::UidSeparated,
+        worktree_path: None,
+        job_home: "home".into(),
+        argv: Vec::new(),
+        env: BTreeMap::new(),
+        uid_gid: None,
+        timeout_secs: 60,
+        launch_commit: None,
+        worktrees_before: BTreeSet::new(),
+        seed_digests: job.input.seed_inputs.clone(),
+        checkout_baseline_digest: None,
+        build_input: None,
+    };
+    let result = thala_domain::job::JobResult {
+        binding: thala_domain::job::JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: job.input.expected_build,
+        },
+        outcome: thala_domain::job::JobOutcome::Completed {
+            payload: serde_json::json!({"status": "ok"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(terminal_exit),
+    };
+    crate::harvest::build_evidence(facts, job, &launch, &result).unwrap_or_else(|| {
+        panic!(
+            "production build_evidence 不收 {} 的 gate 結果",
+            job.r#ref.job
+        )
+    })
 }
 
 pub(super) fn tick(
@@ -366,8 +418,9 @@ fn fixture_config(fixture: &RepoFixture, facts: &ClaimFacts) -> DaemonConfig {
 }
 
 /// 以 store API 模擬 gate runner 跑完 ship gate：啟動 Core 派出的 current Ready gate job，
-/// 以指定 verdict 收取其 evidence（同 production 的 harvest 交易）。
-fn harvest_ship_gate(
+/// 以指定 verdict 收取其 evidence（同 production 的 harvest 交易；evidence 由 production
+/// `harvest::build_evidence` 組）。
+pub(super) fn harvest_ship_gate(
     connection: &Connection,
     claim: &ClaimFacts,
     stage: &str,
@@ -415,46 +468,13 @@ fn harvest_ship_gate(
         .find(|ship| ship.id == ship_id)
         .unwrap()
         .clone();
-    let source = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == ship.source)
-        .unwrap();
-    let surfaces = ship.surfaces(source, facts.spec.content_digest()).surfaces;
     let gate = facts
         .gates
         .iter()
         .find(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
         .unwrap();
-    // production 的 harvest::build_evidence 同形（gate verdict 由退出碼決定）。
     let terminal_exit = if pass { 0 } else { 1 };
-    let subject = EvidenceSubject::ShipCandidate(ship.id.clone());
-    let producer = EvidenceProducer::Gate {
-        identity: gate.identity(),
-    };
-    let mut evidence = facts
-        .evidence
-        .iter()
-        .find(|evidence| matches!(evidence.subject, EvidenceSubject::ShipCandidate(_)))
-        .expect("fixture ship evidence template")
-        .clone();
-    evidence.id = EvidenceId::from(format!(
-        "e-{}",
-        &Digest::of(&(&job.r#ref, &subject, &producer, Some(terminal_exit))).to_string()[..16]
-    ));
-    evidence.subject = subject;
-    evidence.producer = producer;
-    evidence.required_surfaces = ship_gate_surfaces(&surfaces);
-    evidence.verdict = thala_domain::agent::gate_verdict_from_exit(Some(terminal_exit), Vec::new());
-    evidence.origin = job.r#ref.clone();
-    evidence.provenance = thala_domain::evidence::Provenance {
-        agent_model: job.agent_model.clone(),
-        persona: job.persona,
-        workflow_kind: facts.workflow.kind,
-        candidate_origin: Some(source.lineage.origin.clone()),
-    };
-    evidence.freshness = None;
-    evidence.accepted = true;
+    let evidence = production_gate_evidence(&facts, &job, gate, terminal_exit);
     let record = thala_store::write::HarvestRecord {
         quality: None,
         job: job.r#ref.clone(),
@@ -1961,9 +1981,29 @@ mod reviewer_launch {
     }
 }
 
-/// 以 production `harvest::build_evidence` 的形狀收取 gate 或 reviewer job 的 Pass evidence。
+/// 收取 gate 或 reviewer job 的 Pass evidence：gate job 直接由 production `harvest::build_evidence` 組，
+/// reviewer job 依其形狀組。
 fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
     let facts = load(connection, claim);
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == job.stage)
+        .unwrap();
+    let gate = stage.outputs.iter().find_map(|output| match output {
+        thala_domain::plan::StageOutput::Evidence { gate } => {
+            facts.gates.iter().find(|definition| &definition.id == gate)
+        }
+        _ => None,
+    });
+    if let Some(gate) = gate {
+        let evidence = production_gate_evidence(&facts, job, gate, 0);
+        harvest_job(connection, claim, job, None, Some(evidence));
+        return;
+    }
     let spec_digest = facts
         .latest_spec
         .as_ref()
@@ -1983,7 +2023,7 @@ fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
                 .unwrap();
             (
                 EvidenceSubject::ShipCandidate(id.clone()),
-                ship_gate_surfaces(&ship.surfaces(source, spec_digest).surfaces),
+                ship.surfaces(source, spec_digest).surfaces,
                 source.lineage.origin.clone(),
             )
         }
@@ -2001,64 +2041,24 @@ fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
             )
         }
     };
-    let stage = facts
-        .plan
-        .as_ref()
-        .unwrap()
-        .stages
-        .iter()
-        .find(|stage| stage.id == job.stage)
-        .unwrap();
-    let gate = stage.outputs.iter().find_map(|output| match output {
-        thala_domain::plan::StageOutput::Evidence { gate } => {
-            facts.gates.iter().find(|definition| &definition.id == gate)
-        }
-        _ => None,
-    });
-    let (producer, required_surfaces, criteria) = match gate {
-        Some(gate) => (
-            EvidenceProducer::Gate {
-                identity: gate.identity(),
-            },
-            surfaces
-                .iter()
-                .filter(|(surface, _)| {
-                    gate.evidence_surfaces.contains(surface)
-                        || (matches!(subject, EvidenceSubject::ShipCandidate(_))
-                            && **surface == Surface::Base)
-                })
-                .map(|(surface, digest)| (*surface, *digest))
-                .collect(),
-            facts
-                .spec
-                .acceptance_criteria
-                .iter()
-                .filter(|criterion| {
-                    matches!(&criterion.verification,
-                        thala_domain::spec::VerificationKind::MachineGate { gate: id } if id == &gate.id)
-                })
-                .map(|criterion| criterion.id.clone())
-                .collect(),
-        ),
-        None => (
-            EvidenceProducer::Reviewer {
-                round: job.r#ref.attempt,
-            },
-            surfaces,
-            facts
-                .spec
-                .acceptance_criteria
-                .iter()
-                .filter(|criterion| {
-                    matches!(
-                        criterion.verification,
-                        thala_domain::spec::VerificationKind::Review { .. }
-                    )
-                })
-                .map(|criterion| criterion.id.clone())
-                .collect(),
-        ),
-    };
+    let (producer, required_surfaces, criteria) = (
+        EvidenceProducer::Reviewer {
+            round: job.r#ref.attempt,
+        },
+        surfaces,
+        facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .filter(|criterion| {
+                matches!(
+                    criterion.verification,
+                    thala_domain::spec::VerificationKind::Review { .. }
+                )
+            })
+            .map(|criterion| criterion.id.clone())
+            .collect(),
+    );
     let mut evidence = facts.evidence[0].clone();
     evidence.id = EvidenceId::from(format!(
         "e-{}",

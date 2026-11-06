@@ -396,6 +396,7 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: Default::default(),
             };
             let old_envelope = RuntimeEnvelope {
                 runtime_instance_id: "runtime-old".to_owned(),

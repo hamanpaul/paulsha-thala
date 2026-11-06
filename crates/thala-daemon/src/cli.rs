@@ -2213,17 +2213,102 @@ fn age_label(observed_unix: u64) -> String {
     format!("{} 秒前觀測", unix_now().saturating_sub(observed_unix))
 }
 
-fn validate_claim_id(claim: &str) -> Result<(), CliError> {
-    if claim.is_empty()
-        || claim.len() > 128
-        || claim.starts_with('.')
-        || !claim
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
+pub(crate) fn validate_claim_id(claim: &str) -> Result<(), CliError> {
+    let valid_component = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    let valid_root = !claim.starts_with('.') && valid_component(claim);
+    let valid_child = claim.split_once('+').is_some_and(|(parent, name)| {
+        !name.contains('+')
+            && !parent.starts_with('.')
+            && valid_component(parent)
+            && (1..=64).contains(&name.len())
+            && valid_component(name)
+    });
+    if claim.len() > 128 || (!valid_root && !valid_child) {
         return Err(CliError::Input("claim id 格式不安全"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cc1d_claim_id_tests {
+    use super::*;
+
+    fn empty_state_config(root: &Path) -> DaemonConfig {
+        let paths = crate::config::runtime_paths_from(root, root);
+        serde_json::from_value(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root,
+            "harness_tables": [],
+            "deployment": "container",
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 3600,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("test daemon config")
+    }
+
+    fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
+        let parsed = Cli::try_parse_from(["thala", "status", "--claim", claim])
+            .expect("status CLI arguments parse");
+        handle_command(&empty_state_config(root), parsed.command, &BTreeMap::new())
+    }
+
+    #[test]
+    fn cc1d_cli_status_accepts_child_claim_id_and_reaches_store_lookup() {
+        let root = tempfile::tempdir().expect("temporary state root");
+        for claim in [
+            "parent-claim+research".to_owned(),
+            format!("parent-claim+{}", "n".repeat(64)),
+            format!("{}+{}", "p".repeat(63), "n".repeat(64)),
+        ] {
+            let result = status_result(root.path(), &claim);
+            assert!(
+                matches!(result, Err(CliError::Store)),
+                "child claim should pass CLI validation and reach the missing-state store lookup; got {result:?} for {claim:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cc1d_cli_status_rejects_malformed_child_claim_ids() {
+        let root = tempfile::tempdir().expect("temporary state root");
+        for claim in [
+            "parent+name+again",
+            "+name",
+            "parent+",
+            "parent+research+",
+            "parent+bad/name",
+            "parent+bad name",
+            &format!("parent+{}", "n".repeat(65)),
+            &format!("{}+{}", "p".repeat(64), "n".repeat(64)),
+        ] {
+            assert!(
+                matches!(
+                    status_result(root.path(), claim),
+                    Err(CliError::Input("claim id 格式不安全"))
+                ),
+                "expected unsafe claim id rejection for {claim:?}"
+            );
+        }
+    }
 }
 
 fn read_json_file(path: &Path) -> Result<serde_json::Value, CliError> {

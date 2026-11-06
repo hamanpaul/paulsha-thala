@@ -590,6 +590,7 @@ fn m5_report_loads_parallel_reservation_and_queue_facts() {
             shell: Shell::Bash,
             stage_contract_digest: Digest([6; 32]),
             input: InputManifest {
+                child_inputs: Default::default(),
                 skill_list_digest: skills.list_digest(),
                 required_skill_digests: BTreeSet::new(),
                 seed_inputs: BTreeMap::new(),
@@ -3176,6 +3177,7 @@ fn x3_restart_lost_job_count_from_c8_events() {
         shell: Shell::Bash,
         stage_contract_digest: Digest([6; 32]),
         input: InputManifest {
+            child_inputs: Default::default(),
             skill_list_digest: skills.list_digest(),
             required_skill_digests: BTreeSet::new(),
             seed_inputs: BTreeMap::new(),
@@ -3338,6 +3340,7 @@ fn m5_rpt10_throttle_suspension_and_side_metrics_in_appendix() {
         shell: Shell::Bash,
         stage_contract_digest: Digest([6; 32]),
         input: InputManifest {
+            child_inputs: Default::default(),
             skill_list_digest: skills.list_digest(),
             required_skill_digests: BTreeSet::new(),
             seed_inputs: BTreeMap::new(),
@@ -5057,6 +5060,7 @@ mod finalize_fixture_tests {
                 shell: Shell::Bash,
                 stage_contract_digest: Digest([6; 32]),
                 input: InputManifest {
+                    child_inputs: Default::default(),
                     skill_list_digest: skills.list_digest(),
                     required_skill_digests: BTreeSet::new(),
                     seed_inputs: BTreeMap::new(),
@@ -6248,6 +6252,7 @@ mod finalize_fixture_tests {
             shell: Shell::Bash,
             stage_contract_digest: Digest([6; 32]),
             input: InputManifest {
+                child_inputs: Default::default(),
                 skill_list_digest: skills.list_digest(),
                 required_skill_digests: BTreeSet::new(),
                 seed_inputs: BTreeMap::new(),

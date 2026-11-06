@@ -124,6 +124,7 @@ fn gate_job_result(
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build,
+        child_inputs: BTreeMap::new(),
     };
     let job = Job {
         r#ref: job_ref.clone(),

@@ -722,6 +722,10 @@ fn run_daemon() -> io::Result<()> {
             doctor_entries.extend(thala_daemon::tier_set::authorization_tier_gap_entries(
                 connection, &config,
             )?);
+            doctor_entries.extend(
+                thala_daemon::core_loop::m5_child_claims::doctor_entries(connection, unix_now())
+                    .map_err(io::Error::other)?,
+            );
             write_daemon_doctor(
                 &config.paths.state_dir,
                 &doctor_entries,

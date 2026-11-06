@@ -696,7 +696,7 @@ CREATE TRIGGER judgment_shadow_results_immutable BEFORE UPDATE ON judgment_shado
 CREATE TRIGGER judgment_shadow_results_no_delete BEFORE DELETE ON judgment_shadow_results
   BEGIN SELECT RAISE(ABORT, 'M5: shadow 結果 append-only'); END;
 
--- 7b. 子 claim 建立紀錄（r4，m5-owner-13）：只由 Core 的 spawn 交易寫入；append-only；子 claim id＝<parent>~<name>
+-- 7b. 子 claim 建立紀錄（r4，m5-owner-13；WP16 CC1c）：只由 Core 的 spawn 交易寫入；append-only；子 claim id＝<parent>+<name>
 -- r5（m5-owner-23）：父預留改為 hold 類 reservation，存 budget_holds（既有 budget_ledger.kind CHECK 只有六值，0006 不改既有表）。
 -- budget.rs 的轉移表（§4.3b）是主要強制層；以下觸發器是 SQL 層的同義核對（store 先算、觸發器再核）。
 CREATE TABLE budget_holds (
@@ -762,7 +762,7 @@ CREATE TABLE child_claim_spawns (
   recorded_unix INTEGER NOT NULL,
   recorded_seq INTEGER NOT NULL,
   UNIQUE (parent_claim_id, child_name),
-  CHECK (child_claim_id = parent_claim_id || '~' || child_name),
+  CHECK (child_claim_id = parent_claim_id || '+' || child_name),
   CHECK (parent_reservation_id = 'hold:' || child_claim_id)
 );
 -- I-CH1／I-CH3／I-CH4：同一交易內必須已寫好子 claim 列（parent、name 相符）、父未結案且本身不是子 claim（深度 1）、

@@ -4214,6 +4214,7 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 11. **2026-10-22，編排者（WP1 r1）：F-JPV5 範圍**。F-JPV5 僅含純函式半邊；provider 端契約與測試不據此視為已交付。
 12. **2026-10-22，編排者（WP1 r1）：DoctorKind 數量更正**。當時 M5 的 `DoctorKind` 實為 19 個變體；工作包表所列 13 是舊數字。
 13. **2026-10-26，編排者：WP8 host egress-verdict 的 WP6 消費邊界**。依 §4.15a WP8 第 3 條，host 正式入口為 `thala-ctl m5 egress-verdict --session ID`；host 讀取紀錄後以 stdin 交容器 `thala exec trial egress-verdict`。daemon 不讀 host audit、不新增掛載。stdin 缺少、為空或格式錯誤，以及 DB 讀取失敗，均須非零退出且不得寫 `Clean`；合法空事件陣列記為 `NoHostEvidence`。判定持久化至 store，相同判定重跑冪等；`egress_suspect` 與 doctor 從歷史事實推導。T2 由編排者定期及報表前執行；WP6 只讀持久結果，daemon tick 只取樣。
+14. **2026-10-27～28，編排者：WP15 throttle 與回應欄位裁決**。日期保留來源範圍，不將個別子項另配日期或 owner 編號。`record_forge_response` 成功後，應 best-effort 記錄 provider throttle；throttle 記錄失敗仍續行，不得使已記錄的 forge 回應流程失敗。回應記錄與 throttle 記錄是兩筆交易，兩者之間存在程序崩潰缺口。以固定基準 `247f3c4` 核對，`service_request_inner` 的正式 forge 路徑在 `record_forge_response` 後直接返回，未接 throttle 記錄；此裁決在該路徑尚未落地，仍待交付，屬程式差異，不在本條宣稱已完成或指定未提供的實作方法。403 的既有 M4 語意保留：`parse_gh_response` 仍將 `retry_after_secs` 與 `reset_unix` 一併放入 `Forbidden`，不以本次裁決覆蓋。`rate_limited`／`issue` 為 additive 欄位裁決；既有 struct literal 只機械補欄或使用 `..` 預設，不改既有斷言。此授權不等於欄位已落地：固定基準的 `ForgeFetchRecord` 仍只有 `response`／`etag`／`body`，相關欄位仍待交付，屬程式差異。
 
 ### 4.16 定稿清單
 

@@ -474,7 +474,7 @@ mod dispatch_tests {
         (facts, step)
     }
 
-    fn intent(step: &NextStep) -> &ChildClaimIntent {
+    pub(super) fn intent(step: &NextStep) -> &ChildClaimIntent {
         let [NextAction::CreateChildClaim(intent)] = step.actions() else {
             panic!("應只建立一個子 claim：{:?}", step.actions());
         };
@@ -1412,6 +1412,868 @@ mod dispatch_tests {
                 Some("op-recycle-open".to_owned()),
                 "父結案後子 ref 應被回收"
             );
+        }
+    }
+
+    mod end_to_end_chain_tests {
+        use super::*;
+        use thala_domain::candidate::{
+            Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+        };
+        use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
+        use thala_domain::evidence::{
+            Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+        };
+        use thala_domain::ids::{CommitId, OperationId, ShipCandidateId, TreeId, WorkDiffId};
+        use thala_domain::next_step::{Derivation, Producer, Question, WaitingCondition};
+
+        #[test]
+        fn m5_wp16_daemon_child_claims_end_to_end_chain() {
+            // (3) 端到端鏈：
+            // plan stage 產出 Producer::CreateChild →
+            // next_step 轉 NextAction::CreateChildClaim →
+            // core_loop m5_child_claim_dispatch 呼叫 store spawn_child（kill 於各點不重複建立）→
+            // 子 claim 走自己的 build／review →
+            // approve 子 claim 時套 child_allowance_cap →
+            // 父 claim 依子 claim 結果繼續（ChildNotDone／hold 子樹終態結算）→
+            // 父 reject 級聯取消子 claim 與 running job →
+            // 子 claim candidate ref 保留到父結案；
+            // doctor 顯示 ChildClaimRefused／ChildHoldPending。
+
+            let dir = tempfile::tempdir().unwrap();
+            let connection = open_path(&dir.path().join("state.sqlite3")).unwrap();
+
+            let survey_name = ChildName::from("survey");
+            let active_name = ChildName::from("active");
+
+            // 1. plan stage 產出 Producer::CreateChild 且 next_step 轉 NextAction::CreateChildClaim
+            seed_parent_with(&connection, "P-E2E", true, |parent| {
+                parent
+                    .authorization
+                    .allowed_git_operations
+                    .insert(thala_domain::git_operation::GitOperationKind::CreateCandidateRef);
+                let plan = parent.plan.as_mut().unwrap();
+                plan.stages.push(thala_domain::plan::Stage {
+                    id: thala_domain::ids::StageId::from("integrator"),
+                    persona: thala_domain::persona::Persona::Builder,
+                    inputs: vec![thala_domain::plan::StageInput::ChildOutput(
+                        thala_domain::ids::ChildName::from("research"),
+                    )],
+                    outputs: vec![thala_domain::plan::StageOutput::Candidate],
+                    required_skill_digests: Default::default(),
+                    required_skill_names: Default::default(),
+                });
+
+                let mut template_child = serde_json::to_value(&parent.spec).unwrap();
+                template_child["id"] = "{parent_claim}+{child_name}".into();
+                let child_wf = parent.workflow.children[0].workflow.clone();
+                let template_str = serde_json::to_string(&template_child).unwrap();
+
+                // 宣告 survey
+                parent.workflow.children.push(ChildClaimDeclaration {
+                    name: survey_name.clone(),
+                    workflow: child_wf.clone(),
+                    spec_template: template_str.clone(),
+                });
+                let survey_crit = AcceptanceCriterionId::from("AC-survey");
+                parent
+                    .spec
+                    .acceptance_criteria
+                    .push(thala_domain::spec::AcceptanceCriterion {
+                        id: survey_crit.clone(),
+                        statement: "survey AC".into(),
+                        verification: VerificationKind::Review {
+                            independence: IndependenceRequirement::DifferentAgentModel,
+                        },
+                        gherkin: Vec::new(),
+                    });
+                parent
+                    .workflow
+                    .bindings
+                    .push(thala_domain::workflow::ArtifactEvidenceBinding {
+                        from: BindingSource::Child(survey_name.clone()),
+                        satisfies: vec![survey_crit.clone()],
+                    });
+                plan.acceptance_mapping.insert(
+                    survey_crit,
+                    AcceptanceProducer::ChildClaim(survey_name.clone()),
+                );
+
+                // 宣告 active
+                parent.workflow.children.push(ChildClaimDeclaration {
+                    name: active_name.clone(),
+                    workflow: child_wf,
+                    spec_template: template_str,
+                });
+                let active_crit = AcceptanceCriterionId::from("AC-active");
+                parent
+                    .spec
+                    .acceptance_criteria
+                    .push(thala_domain::spec::AcceptanceCriterion {
+                        id: active_crit.clone(),
+                        statement: "active AC".into(),
+                        verification: VerificationKind::Review {
+                            independence: IndependenceRequirement::DifferentAgentModel,
+                        },
+                        gherkin: Vec::new(),
+                    });
+                parent
+                    .workflow
+                    .bindings
+                    .push(thala_domain::workflow::ArtifactEvidenceBinding {
+                        from: BindingSource::Child(active_name.clone()),
+                        satisfies: vec![active_crit.clone()],
+                    });
+                plan.acceptance_mapping.insert(
+                    active_crit,
+                    AcceptanceProducer::ChildClaim(active_name.clone()),
+                );
+                parent.claim.workflow = parent.workflow.identity();
+                parent.plan.as_mut().unwrap().workflow = parent.workflow.identity();
+            });
+            let (parent_facts, step) = derive(&connection, "P-E2E");
+            if let Some(plan) = &parent_facts.plan {
+                eprintln!(
+                    "DEBUG validate_plan: {:?}",
+                    thala_domain::plan::validate_plan(
+                        plan,
+                        &parent_facts.spec,
+                        &parent_facts.workflow
+                    )
+                );
+            }
+            eprintln!("DEBUG step.trace.definitions: {:?}", step.trace.definitions);
+            eprintln!("DEBUG step.trace.producers: {:?}", step.trace.producers);
+            eprintln!("DEBUG step.actions: {:?}", step.actions());
+            assert!(
+                step.trace
+                    .producers
+                    .contains(&Producer::CreateChild(ChildName::from("research"))),
+                "鏈條 1: plan stage 產出 Producer::CreateChild"
+            );
+            let intent = step
+                .actions()
+                .iter()
+                .find_map(|act| match act {
+                    NextAction::CreateChildClaim(intent) if intent.name.as_ref() == "research" => {
+                        Some(intent.clone())
+                    }
+                    _ => None,
+                })
+                .expect("鏈條 1: next_step 應轉出 research 的 NextAction::CreateChildClaim");
+            assert_eq!(intent.parent, ClaimId::from("P-E2E"));
+            assert_eq!(intent.child, ClaimId::from("P-E2E+research"));
+
+            assert!(
+                step.actions().iter().any(|act| matches!(
+                    act,
+                    NextAction::AskMainAgent(Question::ApproveChildClaim(name))
+                        if name == &survey_name
+                )),
+                "未授權子 claim 觸發 AskMainAgent(ApproveChildClaim)"
+            );
+
+            // 2. core_loop m5_child_claim_dispatch 呼叫 store spawn_child（kill 於各點不重複建立）
+            super::super::super::m5_child_claim_dispatch(&connection, &parent_facts, &intent)
+                .unwrap();
+            let spawn_count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM child_claim_spawns WHERE parent_claim_id = 'P-E2E'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(spawn_count, 1, "鏈條 2: store 成功記錄 spawn 列");
+            let child_open: bool = connection
+                .query_row(
+                    "SELECT closure_kind IS NULL FROM claims WHERE claim_id = 'P-E2E+research'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(child_open, "鏈條 2: 子 claim 建立並處於 open 狀態");
+            let initial_holds: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM budget_holds WHERE child_claim_id = 'P-E2E+research' AND kind = 'hold'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                initial_holds, 1,
+                "鏈條 2: 父 claim 建立了對應子 claim 的 hold"
+            );
+
+            // 重複 dispatch 模擬重啟/kill 於各點：保證冪等不重複建立
+            super::super::super::m5_child_claim_dispatch(&connection, &parent_facts, &intent)
+                .unwrap();
+            let spawn_count_replay: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM child_claim_spawns WHERE parent_claim_id = 'P-E2E'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(spawn_count_replay, 1, "鏈條 2: kill 於各點不重複建立");
+
+            // 3. 子 claim 走自己的 build／review
+            let child_id = intent.child.clone();
+            let child_facts = thala_store::facts::load_claim_facts(&connection, &child_id).unwrap();
+            // 為子 claim 寫入包含 CreateCandidateRef 的 plan
+            let mut child_plan = parent_facts.plan.clone().unwrap();
+            child_plan.id = thala_domain::ids::PlanId::from("plan-child-e2e");
+            child_plan.claim = child_id.clone();
+            child_plan.spec_version = child_facts.spec.version;
+            child_plan.workflow = child_facts.workflow.identity();
+            child_plan.stages.clear();
+            child_plan.gate_pins.clear();
+            child_plan.acceptance_mapping = [(
+                child_facts.spec.acceptance_criteria[0].id.clone(),
+                AcceptanceProducer::ChildClaim(ChildName::from("research")),
+            )]
+            .into_iter()
+            .collect();
+            child_plan.required_closing_operations =
+                [thala_domain::git_operation::GitOperationKind::CreateCandidateRef]
+                    .into_iter()
+                    .collect();
+            thala_store::write::insert_plan(&connection, &child_plan).unwrap();
+
+            // 寫入子 claim 的 adopted plan，規定 required_closing_operations 包含 CreateCandidateRef
+            let mut template =
+                thala_testkit::builders::ClaimFactsBuilder::new(child_id.as_ref()).build();
+            let mut plan = template.plan.take().unwrap();
+            plan.claim = child_id.clone();
+            plan.spec_version = child_facts.spec.version;
+            plan.workflow = child_facts.workflow.identity();
+            plan.gate_pins.clear();
+            plan.stages = vec![
+                thala_domain::plan::Stage {
+                    id: thala_domain::ids::StageId::from("p1"),
+                    persona: thala_domain::persona::Persona::Builder,
+                    inputs: vec![thala_domain::plan::StageInput::Spec],
+                    outputs: vec![thala_domain::plan::StageOutput::Candidate],
+                    required_skill_digests: Default::default(),
+                    required_skill_names: Default::default(),
+                },
+                thala_domain::plan::Stage {
+                    id: thala_domain::ids::StageId::from("p2"),
+                    persona: thala_domain::persona::Persona::Builder,
+                    inputs: vec![thala_domain::plan::StageInput::Spec],
+                    outputs: vec![thala_domain::plan::StageOutput::Candidate],
+                    required_skill_digests: Default::default(),
+                    required_skill_names: Default::default(),
+                },
+                thala_domain::plan::Stage {
+                    id: thala_domain::ids::StageId::from("integrator"),
+                    persona: thala_domain::persona::Persona::Builder,
+                    inputs: vec![thala_domain::plan::StageInput::CurrentCandidate],
+                    outputs: vec![thala_domain::plan::StageOutput::Candidate],
+                    required_skill_digests: Default::default(),
+                    required_skill_names: Default::default(),
+                },
+            ];
+            plan.acceptance_mapping = [(
+                child_facts.spec.acceptance_criteria[0].id.clone(),
+                thala_domain::plan::AcceptanceProducer::Stage(thala_domain::ids::StageId::from(
+                    "integrator",
+                )),
+            )]
+            .into_iter()
+            .collect();
+            plan.required_closing_operations =
+                [thala_domain::git_operation::GitOperationKind::CreateCandidateRef]
+                    .into_iter()
+                    .collect();
+            thala_store::write::insert_plan(&connection, &plan).unwrap();
+            let decision_id = thala_domain::ids::DecisionId::from("dec-child-adopt");
+            let decision = thala_domain::decision::Decision {
+                id: decision_id.clone(),
+                claim: Some(child_id.clone()),
+                kind: thala_domain::decision::DecisionKind::PlanAdopted {
+                    plan: plan.id.clone(),
+                    revision: plan.revision,
+                    plan_review: None,
+                },
+                seq: Seq(101),
+            };
+            thala_store::write::insert_decision(&connection, &decision).unwrap();
+            thala_store::write::adopt_plan(
+                &connection,
+                &plan.id,
+                plan.revision,
+                &decision.id,
+                &|_| true,
+            )
+            .unwrap();
+
+            let skill_list_digest_str: String = connection
+                .query_row(
+                    "SELECT body_digest FROM snapshots WHERE kind = 'skill_list' LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let skill_list_digest: thala_domain::digest::Digest =
+                serde_json::from_str(&format!("\"{}\"", skill_list_digest_str)).unwrap();
+
+            let build_job_ref = thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("job-child-build"),
+                attempt: 1,
+            };
+            let builder_model = child_facts.authorization.allowed_agent_models[0].clone();
+            let build_job = thala_domain::job::Job {
+                r#ref: build_job_ref.clone(),
+                claim: child_id.clone(),
+                stage: thala_domain::ids::StageId::from("p1"),
+                persona: thala_domain::persona::Persona::Builder,
+                agent_model: builder_model,
+                shell: thala_domain::job::Shell::Bash,
+                stage_contract_digest: thala_domain::digest::Digest([1; 32]),
+                input: thala_domain::job::InputManifest {
+                    seed_inputs: std::collections::BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                    child_inputs: std::collections::BTreeMap::new(),
+                    required_skill_digests: std::collections::BTreeSet::new(),
+                    skill_list_digest,
+                },
+                reservation: thala_domain::ids::ReservationId::from("res-child-build"),
+                generation: 1,
+                state: thala_domain::job::JobState::Terminal { collected: true },
+                last_runtime_envelope: None,
+                current: false,
+            };
+            thala_store::write::insert_job(&connection, &build_job).unwrap();
+
+            let candidate = Candidate::new(
+                child_id.clone(),
+                CandidateIdentity::Git {
+                    tree: TreeId::from("tree-child-e2e"),
+                    base: CommitId::from("base-child-e2e"),
+                    work_diff: WorkDiffId::from("wd-child-e2e"),
+                },
+                child_facts.spec.version,
+                Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::JobOutput(build_job_ref.clone()),
+                },
+                None,
+            );
+            thala_store::write::insert_candidate(&connection, &candidate).unwrap();
+            let checks = CandidateChecks {
+                commit_exists: true,
+                lineage_ok: true,
+                within_allowed_scope: true,
+                branch_rules_ok: true,
+                terminal_collected: true,
+            };
+            let acceptance = thala_domain::candidate::AcceptanceRecord::new(
+                Some(build_job_ref),
+                None,
+                Seq(501),
+                checks,
+            )
+            .unwrap();
+            thala_store::write::accept_candidate(&connection, &candidate.id, &acceptance).unwrap();
+
+            // 在子 claim 建立 candidate ref
+            let op_id = OperationId::from("op-child-cand-ref");
+            let op = thala_domain::git_operation::GitOperation {
+                id: op_id.clone(),
+                claim: child_id.clone(),
+                kind: thala_domain::git_operation::GitOperationKind::CreateCandidateRef,
+                expected_source: Some(CommitId::from("base-child-e2e")),
+                expected_target: None,
+                strategy: None,
+                expected_result: Some(thala_domain::git_operation::ExpectedResult::ResultTree(
+                    TreeId::from("tree-child-e2e"),
+                )),
+                ship_candidate: None,
+                candidate: Some(candidate.id.clone()),
+                child_candidate: None,
+                requested_seq: Seq(2_000),
+                result: None,
+            };
+            thala_store::write::insert_git_operation(&connection, &op).unwrap();
+            thala_store::write::record_git_operation_result(
+                &connection,
+                &op_id,
+                &thala_domain::git_operation::GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(2_001),
+                },
+            )
+            .unwrap();
+            let ref_name = format!("refs/thala/candidates/{}/{}", child_id, candidate.id);
+            let cand_ref = thala_domain::candidate::CandidateRefRecord {
+                claim: child_id.clone(),
+                candidate: candidate.id.clone(),
+                ref_name: ref_name.clone(),
+                created_by: op_id.clone(),
+                recycled_by: None,
+                retain_until_unix: None,
+            };
+            thala_store::write::insert_candidate_ref(&connection, &cand_ref).unwrap();
+
+            let review_job_ref = thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("job-child-review"),
+                attempt: 1,
+            };
+            let reviewer_model = child_facts.authorization.allowed_agent_models[1].clone();
+            let review_job = thala_domain::job::Job {
+                r#ref: review_job_ref.clone(),
+                claim: child_id.clone(),
+                stage: thala_domain::ids::StageId::from("integrator"),
+                persona: thala_domain::persona::Persona::Reviewer,
+                agent_model: reviewer_model.clone(),
+                shell: thala_domain::job::Shell::Bash,
+                stage_contract_digest: thala_domain::digest::Digest([1; 32]),
+                input: thala_domain::job::InputManifest {
+                    seed_inputs: std::collections::BTreeMap::new(),
+                    candidate_input: Some(candidate.id.clone()),
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                    child_inputs: std::collections::BTreeMap::new(),
+                    required_skill_digests: std::collections::BTreeSet::new(),
+                    skill_list_digest,
+                },
+                reservation: thala_domain::ids::ReservationId::from("res-child-job-1"),
+                generation: 1,
+                state: thala_domain::job::JobState::Terminal { collected: true },
+                last_runtime_envelope: None,
+                current: false,
+            };
+            thala_store::write::insert_job(&connection, &review_job).unwrap();
+
+            let mut required_surfaces = std::collections::BTreeMap::new();
+            required_surfaces.insert(
+                thala_domain::candidate::Surface::Spec,
+                child_facts.spec.content_digest(),
+            );
+            let evidence = Evidence::new(
+                Evidence {
+                    id: thala_domain::ids::EvidenceId::from("evi-child-e2e"),
+                    claim: child_id.clone(),
+                    subject: EvidenceSubject::Candidate(candidate.id.clone()),
+                    producer: EvidenceProducer::Reviewer { round: 1 },
+                    criteria: [child_facts.spec.acceptance_criteria[0].id.clone()]
+                        .into_iter()
+                        .collect(),
+                    required_surfaces,
+                    verdict: EvidenceVerdict::Pass,
+                    origin: review_job_ref,
+                    provenance: Provenance {
+                        agent_model: reviewer_model,
+                        persona: thala_domain::persona::Persona::Reviewer,
+                        workflow_kind: child_facts.workflow.kind,
+                        candidate_origin: Some(candidate.lineage.origin.clone()),
+                    },
+                    freshness: None,
+                    accepted: true,
+                },
+                thala_domain::persona::Persona::Reviewer,
+            )
+            .unwrap();
+            thala_store::write::insert_evidence_fixture_accepted(&connection, &evidence).unwrap();
+
+            let child_facts_updated =
+                thala_store::facts::load_claim_facts(&connection, &child_id).unwrap();
+            let (_, _child_step) = derive(&connection, child_id.as_ref());
+            let output_ready = thala_domain::child_claim::child_output_ready(&child_facts_updated);
+            assert_eq!(
+                output_ready,
+                Some(candidate.id.clone()),
+                "鏈條 3: 子 claim 完成 build/review，child_output_ready 產出就緒 candidate"
+            );
+            let Derivation::Continue(child_step) = derive_next_step(
+                &child_facts_updated,
+                &facts_git_for_test(&child_facts_updated),
+                &DeterministicFallback,
+            ) else {
+                panic!("鏈條 3: 子 claim 應繼續維持等待整合");
+            };
+            assert!(
+                child_step.actions().iter().any(|act| matches!(
+                    act,
+                    NextAction::Waiting(WaitingCondition::ParentIntegration(p)) if p == &ClaimId::from("P-E2E")
+                )),
+                "鏈條 3: 子 claim 轉為 Waiting(ParentIntegration)"
+            );
+
+            // 4. approve 子 claim 時套 child_allowance_cap
+            // 父 claim 下未授權子 claim "survey" 觸發 AskMainAgent
+            let (_, ask_step) = derive(&connection, "P-E2E");
+            assert!(
+                ask_step.actions().iter().any(|act| matches!(
+                    act,
+                    NextAction::AskMainAgent(Question::ApproveChildClaim(name))
+                        if name == &survey_name
+                )),
+                "鏈條 4: 未授權子 claim 觸發 AskMainAgent(ApproveChildClaim)"
+            );
+
+            // 主 agent approve 時套用 child_allowance_cap（同時授權 survey 與 active）
+            let req_id = write::request_answer(
+                &connection,
+                &AnswerRequest {
+                    claim: ClaimId::from("P-E2E"),
+                    question: Question::ApproveChildClaim(survey_name.clone()),
+                    answer: AnswerRecord::Approve,
+                    origin: DecisionOrigin::MainAgentCli,
+                },
+            )
+            .unwrap();
+            let cap = ChildClaimAllowanceRecord {
+                allowed_children: [survey_name.clone(), active_name.clone()]
+                    .into_iter()
+                    .collect(),
+                budget_units_per_child: Units(25),
+                total_budget_units: Units(80),
+                max_children: 3,
+            };
+            thala_store::write::apply_answer_request_with_child_allowance_cap(
+                &connection,
+                req_id.as_ref(),
+                &ask_step,
+                Some(&cap),
+            )
+            .unwrap();
+
+            let approved_parent =
+                thala_store::facts::load_claim_facts(&connection, &ClaimId::from("P-E2E")).unwrap();
+            let effective_allowance = approved_parent
+                .latest_authorization
+                .as_ref()
+                .unwrap()
+                .child_claim_allowance
+                .as_ref()
+                .unwrap();
+            assert!(effective_allowance.allowed_children.contains(&survey_name));
+            assert_eq!(
+                effective_allowance.budget_units_per_child,
+                Units(25),
+                "鏈條 4: child_allowance_cap 約束 budget_units_per_child 為 25"
+            );
+
+            // 5. 父 claim 依子 claim 結果繼續（ChildNotDone／hold 子樹終態結算）
+            // 5a: dispatch survey 與 active 子 claim
+            let (approved_parent_facts, dispatch_step) = derive(&connection, "P-E2E");
+            let survey_intent = dispatch_step
+                .actions()
+                .iter()
+                .find_map(|act| match act {
+                    NextAction::CreateChildClaim(intent) if intent.name == survey_name => {
+                        Some(intent.clone())
+                    }
+                    _ => None,
+                })
+                .expect("應轉出 survey 的 CreateChildClaim");
+            let survey_child_id = survey_intent.child.clone();
+            super::super::super::m5_child_claim_dispatch(
+                &connection,
+                &approved_parent_facts,
+                &survey_intent,
+            )
+            .unwrap();
+
+            // 主 agent 同樣 approve active 子 claim
+            let req_active = write::request_answer(
+                &connection,
+                &AnswerRequest {
+                    claim: ClaimId::from("P-E2E"),
+                    question: Question::ApproveChildClaim(active_name.clone()),
+                    answer: AnswerRecord::Approve,
+                    origin: DecisionOrigin::MainAgentCli,
+                },
+            )
+            .unwrap();
+            thala_store::write::apply_answer_request_with_child_allowance_cap(
+                &connection,
+                req_active.as_ref(),
+                &dispatch_step,
+                Some(&cap),
+            )
+            .unwrap();
+
+            let (parent_after_active_approval, step_after_active_approval) =
+                derive(&connection, "P-E2E");
+            let active_intent = step_after_active_approval
+                .actions()
+                .iter()
+                .find_map(|act| match act {
+                    NextAction::CreateChildClaim(intent) if intent.name == active_name => {
+                        Some(intent.clone())
+                    }
+                    _ => None,
+                })
+                .expect("應轉出 active 的 CreateChildClaim");
+            let active_child_id = active_intent.child.clone();
+            super::super::super::m5_child_claim_dispatch(
+                &connection,
+                &parent_after_active_approval,
+                &active_intent,
+            )
+            .unwrap();
+
+            // 為 active 建立 running job（用於後續驗證父 reject 級聯取消）
+            let active_job_ref = thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("job-e2e-running"),
+                attempt: 1,
+            };
+            let active_facts =
+                thala_store::facts::load_claim_facts(&connection, &active_child_id).unwrap();
+            let active_job = thala_domain::job::Job {
+                r#ref: active_job_ref.clone(),
+                claim: active_child_id.clone(),
+                stage: thala_domain::ids::StageId::from("classifier"),
+                persona: thala_domain::persona::Persona::Builder,
+                agent_model: active_facts.authorization.allowed_agent_models[0].clone(),
+                shell: thala_domain::job::Shell::Bash,
+                stage_contract_digest: thala_domain::digest::Digest([1; 32]),
+                input: thala_domain::job::InputManifest {
+                    seed_inputs: std::collections::BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                    child_inputs: std::collections::BTreeMap::new(),
+                    required_skill_digests: std::collections::BTreeSet::new(),
+                    skill_list_digest,
+                },
+                reservation: thala_domain::ids::ReservationId::from("res-active-job"),
+                generation: 1,
+                state: thala_domain::job::JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            thala_store::write::insert_job(&connection, &active_job).unwrap();
+            assert!(thala_store::write::begin_launch(
+                &connection,
+                &active_job_ref,
+                thala_domain::job::JobIsolation::UidSeparated
+            )
+            .unwrap());
+            let envelope = thala_domain::job::RuntimeEnvelope {
+                runtime_instance_id: "runtime-e2e".into(),
+                pid: 801,
+                process_start_time: 802,
+                process_group_id: 803,
+                nonce: "nonce-e2e".into(),
+            };
+            thala_store::write::launch_job(&connection, &active_job_ref, &envelope, 12).unwrap();
+
+            // 子 claim survey 存在未釋放的 reservation，會導致 hold 暫時無法結算
+            thala_store::write::insert_ledger_entry(
+                &connection,
+                &thala_domain::budget::LedgerEntry {
+                    id: thala_domain::ids::LedgerEntryId::from("survey-ledger-reserve"),
+                    budget: thala_domain::ids::BudgetId::from(format!("{survey_child_id}:budget")),
+                    reservation: thala_domain::ids::ReservationId::from("survey-res-open"),
+                    kind: thala_domain::budget::LedgerKind::Reserve,
+                    amount: thala_domain::budget::Units(10),
+                    job: None,
+                    settlement_key: None,
+                    seq: Seq(900),
+                },
+            )
+            .unwrap();
+
+            // 結案 survey 為 Reject
+            let reject_closure = Closure::Reject {
+                reason: NonEmptyString::new("survey rejected").unwrap(),
+                decided_by: DecisionId::from("dec-reject-survey"),
+            };
+            thala_store::write::close_claim(
+                &connection,
+                &survey_child_id,
+                &reject_closure,
+                1_020,
+                60,
+            )
+            .unwrap();
+            let (_, child_not_done_step) = derive(&connection, "P-E2E");
+            assert!(
+                child_not_done_step.actions().iter().any(|act| matches!(
+                    act,
+                    NextAction::Blocked {
+                        reason: BlockedReason::ChildClaim {
+                            reason: ChildClaimRefusalReason::ChildNotDone { child },
+                            ..
+                        }
+                    } if child == &survey_child_id
+                )),
+                "鏈條 5a: 子 claim 被 reject 後，父 claim 轉為 Blocked(ChildNotDone)"
+            );
+
+            // doctor 顯示 ChildClaimRefused（因為子 claim 被 reject 產生 ChildNotDone）
+            let doctor_entries_refused = doctor_entries(&connection, 1_030).unwrap();
+            assert!(
+                doctor_entries_refused.iter().any(|entry| {
+                    entry.kind == DoctorKind::ChildClaimRefused
+                        && entry.claim.as_ref() == Some(&ClaimId::from("P-E2E"))
+                        && entry.detail.contains("survey")
+                }),
+                "鏈條 5a / doctor: 子 claim 結案為 Reject 顯示 ChildClaimRefused(ChildNotDone)"
+            );
+
+            // 5b: doctor 顯示 ChildHoldPending（結案後超過 3600 秒仍未結算）
+            let doctor_hold_pending = doctor_entries(&connection, 5_000).unwrap();
+            assert!(
+                doctor_hold_pending.iter().any(|entry| {
+                    entry.kind == DoctorKind::ChildHoldPending
+                        && entry.claim.as_ref() == Some(&survey_child_id)
+                }),
+                "鏈條 5b / doctor: 超過 3600 秒的未結算 hold 呈現 ChildHoldPending"
+            );
+
+            // 5c: hold 檢查點：釋放未結 reservation 後，settle_holds 順利結算子樹終態 hold
+            thala_store::write::insert_ledger_entry(
+                &connection,
+                &thala_domain::budget::LedgerEntry {
+                    id: thala_domain::ids::LedgerEntryId::from("survey-ledger-release"),
+                    budget: thala_domain::ids::BudgetId::from(format!("{survey_child_id}:budget")),
+                    reservation: thala_domain::ids::ReservationId::from("survey-res-open"),
+                    kind: thala_domain::budget::LedgerKind::Release,
+                    amount: thala_domain::budget::Units(10),
+                    job: None,
+                    settlement_key: None,
+                    seq: Seq(901),
+                },
+            )
+            .unwrap();
+            super::super::super::m5_child_claims::settle_holds(&connection, 5_000).unwrap();
+            let audits = thala_store::facts::load_reservation_audit(&connection, 5_000).unwrap();
+            assert!(
+                audits.iter().all(|audit| !audit
+                    .open_holds
+                    .iter()
+                    .any(|h| h.contains(survey_child_id.as_ref()))),
+                "鏈條 5c: settle_holds 結算終態子樹的 hold"
+            );
+
+            // 6 & 8. 子 claim candidate ref 保留到父結案
+            // 結案 research 子 claim
+            let dummy_done = Closure::Done(thala_domain::closure::DoneRecord {
+                ship_candidate: ShipCandidateId::from("ship-dummy"),
+                merge_operation: OperationId::from("merge-dummy"),
+                merge_commit: CommitId::from("commit-dummy"),
+                closing_operations: Vec::new(),
+            });
+            thala_store::write::close_claim(&connection, &child_id, &dummy_done, 1_000, 60)
+                .unwrap();
+
+            // 驗證父未結案前，子 candidate ref 被保留（不可回收）
+            let recycle_op = OperationId::from("op-recycle-e2e");
+            let recycle_op_row = thala_domain::git_operation::GitOperation {
+                id: recycle_op.clone(),
+                claim: child_id.clone(),
+                kind: thala_domain::git_operation::GitOperationKind::RecycleCandidateRef,
+                expected_source: Some(CommitId::from("base-child-e2e")),
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: Some(candidate.id.clone()),
+                child_candidate: None,
+                requested_seq: Seq(3_000),
+                result: Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(3_001),
+                }),
+            };
+            thala_store::write::insert_git_operation(&connection, &recycle_op_row).unwrap();
+            let recycle_attempt = thala_store::write::recycle_candidate_ref(
+                &connection,
+                &ref_name,
+                &recycle_op,
+                5_000,
+            );
+            assert!(
+                recycle_attempt.is_err(),
+                "鏈條 8: 父 claim 未結案前，子 candidate ref 保留不得回收"
+            );
+            match recycle_attempt {
+                Err(thala_store::connection::StoreError::InvalidData(msg)) => assert!(
+                    msg.contains("ParentClaimOpen"),
+                    "父 open 時回收阻擋原因應為 ParentClaimOpen：{msg}"
+                ),
+                other => panic!("父 open 時回收應失敗：{other:?}"),
+            }
+
+            // 7. 父 reject 級聯取消子 claim 與 running job
+            // 父 claim 關閉為 Reject
+            thala_store::write::cancel_claim(
+                &connection,
+                &ClaimId::from("P-E2E"),
+                "parent rejected in e2e",
+                6_000,
+                0,
+            )
+            .unwrap();
+
+            // 驗證 active 子 claim 被級聯關閉為 Reject
+            let active_facts_after =
+                thala_store::facts::load_claim_facts(&connection, &active_child_id).unwrap();
+            assert!(
+                matches!(
+                    active_facts_after.claim.closure,
+                    Some(Closure::Reject { .. })
+                ),
+                "鏈條 7: 父 reject 級聯取消子 claim"
+            );
+            // 驗證 running job 收到取消請求
+            let cancel_requests: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM job_cancel_requests WHERE job_id = 'job-e2e-running' AND origin = 'core'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(cancel_requests, 1, "鏈條 7: 父 reject 級聯取消 running job");
+
+            // 8. 父結案後：
+            // (a) 子 claim 的 candidate ref 的 retain_until_unix 在資料庫中已設上（解除父 open 保留保護）
+            let retain_until: Option<i64> = connection
+                .query_row(
+                    "SELECT retain_until_unix FROM candidate_refs WHERE ref_name = ?1",
+                    [ref_name.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                retain_until.is_some(),
+                "鏈條 8: 父 claim 結案後，子 candidate ref 設有 retain_until"
+            );
+
+            // (b) 父結案後 ParentClaimOpen 已解除；但由於此 candidate 具 accepted evidence，
+            // 領域層依證據鏈規則永久保留（ReferencedByEvidence），不再是 ParentClaimOpen 阻擋
+            let recycle_after_parent_closed = thala_store::write::recycle_candidate_ref(
+                &connection,
+                &ref_name,
+                &recycle_op,
+                7_000,
+            );
+            match recycle_after_parent_closed {
+                Err(thala_store::connection::StoreError::InvalidData(msg)) => assert!(
+                    msg.contains("ReferencedByEvidence"),
+                    "父結案後回收阻擋原因轉為 ReferencedByEvidence（ParentClaimOpen 已解除）：{msg}"
+                ),
+                other => {
+                    panic!("具 evidence 的 candidate ref 應被 ReferencedByEvidence 保留：{other:?}")
+                }
+            }
         }
     }
 }

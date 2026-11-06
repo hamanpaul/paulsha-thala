@@ -4887,7 +4887,8 @@ mod pi_provider_launch_tests {
         run_case(
             "cooling",
             |connection, now| {
-                record_throttle(connection, ProviderKind::GoogleVertex, now, None, 6);
+                // 長 retry-after 讓 cooling 窗蓋過高負載下的測試耗時（牆鐘偶發修正）。
+                record_throttle(connection, ProviderKind::GoogleVertex, now, Some(3_600), 6);
             },
             true,
             true,

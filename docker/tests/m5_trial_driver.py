@@ -13,9 +13,9 @@ J14 凍結包在 `$THALA_HOST_ROOT/config/m5-exit/`（容器內 /etc/thala/m5-ex
 其中 signoffs.json 的 lane_open 列（subject_ref＝情境，m5-owner-51 批次簽註）。注入 claim 由
 fixtures/m5-fault-gate/inject-claim.json 填入 claim、issue、repo、target 與凍結 digest，寫到
 `$THALA_HOST_ROOT/config/m5-inject/`（容器內 /etc/thala/m5-inject/）後以 `submit --lane` 提交。
-`--fake`（§12.4 第 2 點）只用在拋棄式環境：凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
+`--fake`（§12.4 第 2 點）只用在拋棄式環境：rehearsal 與 fault 的凍結包必須是 ci-test image 的 thala-m5-fake-freeze 產生的
 （fake-bundle.json），沒有 active 凍結時 driver 先安裝這份測試凍結；非 fake 拒絕測試凍結包，並要求
-active 凍結就是這份 J14 凍結。INJ-01／02／03／04／05／06／07／08／09／10 已實作 fake shim 與自身 job 讀回；其他
+active 凍結就是這份 J14 凍結。trial 模式拒絕 `--fake`。INJ-01／02／03／04／05／06／07／08／09／10 已實作 fake shim 與自身 job 讀回；其他
 情境本體由後續子任務補：precondition 未補的情境一律 FAILED（退出 4、
 不呼叫 thala-ctl）；注入未補的情境在非 fake 模式也一樣，fake 模式則只跑到 precondition，滿足後仍
 FAILED（不注入、不寫 evidence），未滿足照實 NOT_COUNTED（F-INJ-12）。
@@ -1946,6 +1946,16 @@ def _run_observe(args, ctl: str) -> int:
     return 0
 
 
+def _run_rehearsal(args, ctl: str) -> int:
+    # T0 uses a disposable ci-test volume and the image-generated fake freeze.
+    # Never install a fake freeze in the real trial path.
+    if args.fake:
+        _ci_test_container()
+        bundle = _load_bundle(True)
+        _ensure_freeze(ctl, bundle, True)
+    return _run_observe(args, ctl)
+
+
 def _run_id(value: str) -> str:
     if not RUN_ID.fullmatch(value):
         raise argparse.ArgumentTypeError("run id 只能用英數與 . _ -，最長 64 字")
@@ -2284,12 +2294,14 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if (args.mode == "fault") != (args.scenario is not None):
         parser.error("--scenario 只能且必須用於 --mode fault")
-    if args.fake and args.mode != "fault":
-        print("FAILED --fake 的 rehearsal／trial 尚未實作", file=sys.stderr)
+    if args.fake and args.mode == "trial":
+        print("FAILED --mode trial 不允許 --fake", file=sys.stderr)
         return 4
     try:
         if args.mode == "fault":
             return _run_fault(args, args.thala_ctl)
+        if args.mode == "rehearsal":
+            return _run_rehearsal(args, args.thala_ctl)
         return _run_observe(args, args.thala_ctl)
     except _Failure as error:
         print(f"FAILED {error}", file=sys.stderr)

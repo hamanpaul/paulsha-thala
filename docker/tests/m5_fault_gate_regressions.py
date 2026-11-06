@@ -699,11 +699,22 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual({k for k, v in cases.items() if v.requires_no_cohort_active},
                          {"INJ-02", "INJ-03", "INJ-04"})
 
-    def test_fake_mode_not_implemented_fails_before_any_call(self):
-        # --fake used to be accepted and ignored: trial/rehearsal returned 0 after
-        # calling the real thala-ctl path. Only `--mode fault --fake` is implemented.
-        for args in (["--mode", "trial", "--fake"], ["--mode", "rehearsal", "--fake"]):
+    def test_fake_rehearsal_installs_generated_freeze_then_observes_without_claims(self):
+        self.write_bundle(fake=True)
+        self.answers[" ".join(FREEZE_STATUS)] = [ok_text("none"), ok_text(FREEZE_LINE)]
+        self.answers[" ".join(FREEZE_INSTALL)] = ok_text(f"OK freeze={DIGEST} taxonomy=m5-taxonomy-1")
+        rc, output = self.run_driver(["--mode", "rehearsal", "--fake"])
+        self.assertEqual(rc, 0, output)
+        self.assertIn("status active_jobs=0", output)
+        self.assertIn('exit-gate "pass"', output)
+        self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, STATUS, DOCTOR])
+        self.assertFalse(self.claims_dir.exists())
+        self.assertFalse(self.out.exists())
+
+    def test_fake_rehearsal_requires_generated_bundle_and_trial_fake_is_refused(self):
+        for args in (["--mode", "rehearsal", "--fake"], ["--mode", "trial", "--fake"]):
             with self.subTest(args=args):
+                self.write_bundle(fake=False)
                 self.log.unlink(missing_ok=True)
                 rc, output = self.run_driver(args)
                 self.assertEqual(rc, 4)

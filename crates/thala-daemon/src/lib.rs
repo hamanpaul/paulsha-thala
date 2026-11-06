@@ -16,6 +16,7 @@ pub mod envelope_io;
 pub mod gate_runner;
 pub mod gates;
 pub mod github;
+pub mod harness_config;
 pub mod harvest;
 pub mod installer;
 pub mod isolation_run;

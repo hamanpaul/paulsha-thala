@@ -95,6 +95,7 @@ COPY --from=builder /usr/local/cargo /opt/rust/cargo
 COPY docker/uids.env /usr/share/thala/uids.env
 COPY docker/create-accounts.py /usr/share/thala/create-accounts.py
 COPY docker/versions.env /usr/share/thala/versions.env
+COPY --chown=0:0 --chmod=0444 docker/codex/requirements.toml /etc/codex/requirements.toml
 COPY docker/generate-default-config.py /usr/share/thala/generate-default-config.py
 COPY docker/generate-harness-versions.py /usr/share/thala/generate-harness-versions.py
 COPY docker/generate-ci-harness-wrappers.py /usr/share/thala/generate-ci-harness-wrappers.py

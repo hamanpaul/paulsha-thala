@@ -1545,13 +1545,45 @@ fn launch_one_inner(
             doctor_entries,
         ));
     }
-    m5_config_probe_hook();
-    if config.deployment == crate::config::DeploymentKind::Container {
-        if let Some((uid, gid)) = crate::uid_lease::active_lease_identity(connection, &job.r#ref)? {
-            launch.uid_gid = Some((uid, gid));
-            launch.env.insert("USER".into(), uid.to_string());
-            launch.env.insert("LOGNAME".into(), uid.to_string());
+    let lease = if config.deployment == crate::config::DeploymentKind::Container {
+        crate::uid_lease::active_lease_identity(connection, &job.r#ref)?
+    } else {
+        None
+    };
+    let config_lease = if container_root_owner(0).0 == 0 {
+        lease
+    } else {
+        None
+    };
+    let hook_table = matches!(launch.kind, LaunchKind::Harness)
+        .then_some(table)
+        .flatten();
+    if let Err(entry) = m5_config_probe_hook(
+        config,
+        hook_table,
+        job,
+        &job_home,
+        config_lease,
+        &mut launch.env,
+    ) {
+        doctor_entries.push(entry);
+        let config_root = crate::harness_config::config_root_for(config, &job.r#ref);
+        let mut paths = vec![
+            runtime_dir.as_path(),
+            job_home.as_path(),
+            skill_mount.as_path(),
+        ];
+        if path_exists_without_following(&config_root)? {
+            paths.push(config_root.as_path());
         }
+        isolate_unlaunched(connection, config, job, &paths)?;
+        thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
+        return Ok(LaunchStep::Continue);
+    }
+    if let Some((uid, gid)) = lease {
+        launch.uid_gid = Some((uid, gid));
+        launch.env.insert("USER".into(), uid.to_string());
+        launch.env.insert("LOGNAME".into(), uid.to_string());
     }
     crate::crash_point::crash_point(
         crate::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,
@@ -2102,7 +2134,38 @@ fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
 
 /// §13.4「設定檔寫入、探針前置」：cred_grant 授予之後、wrapper 啟動之前（WP10、WP8 實作）。
-fn m5_config_probe_hook() {}
+pub(crate) fn m5_config_probe_hook(
+    config: &crate::config::DaemonConfig,
+    table: Option<&crate::agents::HarnessCommandTable>,
+    job: &Job,
+    job_home: &Path,
+    lease: Option<(u32, u32)>,
+    env: &mut BTreeMap<String, String>,
+) -> Result<Option<PathBuf>, DoctorEntry> {
+    if config.deployment != crate::config::DeploymentKind::Container
+        || job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+    {
+        return Ok(None);
+    }
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    match crate::harness_config::write_job_config_files(config, table, &job.r#ref, job_home, lease)
+    {
+        Ok(Some((key, value))) => {
+            let root = PathBuf::from(&value);
+            env.insert(key, value);
+            Ok(Some(root))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::HarnessConfigWriteFailed,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: format!("harness 設定檔寫入失敗：{error}"),
+        }),
+    }
+}
 
 /// §13.4「prompt 段」：build_prompt 檔尾（WP13 實作）。
 fn m5_prompt_section_hook() {}
@@ -2892,10 +2955,16 @@ fn isolate_unlaunched(
         #[cfg(unix)]
         for path in paths {
             if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-                crate::uid_lease::own_private_tree(path, 0, 0)?;
+                if container_root_owner(0).0 == 0 {
+                    crate::uid_lease::own_private_tree(path, 0, 0)?;
+                }
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
             }
+        }
+        let config_root = crate::harness_config::config_root_for(config, &job.r#ref);
+        if !paths.contains(&config_root.as_path()) && config_root.exists() {
+            let _ = fs::remove_dir_all(&config_root);
         }
     }
     let candidate = Path::new(&config.paths.candidate_test_root)
@@ -4903,5 +4972,442 @@ mod copilot_harness_string_tests {
         assert_eq!(&argv[1..3], ["-p", &prompt_text]);
         assert!(argv.iter().all(|argument| !argument.contains(prompt_body)));
         assert_eq!(parse_harness("copilot"), Some(HarnessKind::Copilot));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, JobId, ReservationId, StageId};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::persona::Persona;
+    #[cfg(target_os = "linux")]
+    use thala_domain::projection::DoctorKind;
+
+    use super::m5_config_probe_hook;
+    use crate::agents::{load_harness_command_table, HarnessCommandTable};
+    use crate::config::{DaemonConfig, DeploymentKind};
+    use crate::harness_config::config_root_for;
+
+    fn test_config(root: &Path, deployment: DeploymentKind) -> DaemonConfig {
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": path("state"),
+                "state_db": path("state/state.db"),
+                "runtime_root": path("runtime"),
+                "worktree_root": path("worktrees"),
+                "isolation_root": path("isolation"),
+                "job_home_root": path("homes"),
+                "skill_mount_root": path("mounts"),
+                "skills_root": path("skills"),
+                "skill_cache_root": path("cache"),
+                "credential_source_home": path("credentials"),
+                "credential_source_dir": path("credential-source"),
+                "credential_cache_dir": path("credential-cache"),
+                "attempt_objects_root": path("attempt-objects"),
+                "candidate_test_root": path("candidate-test"),
+                "job_tmp_root": path("job-tmp"),
+                "monitor_endpoint": path("state/monitor.sock")
+            },
+            "repo_dir": path("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("deserialize minimal daemon config");
+        config.deployment = deployment;
+        config
+    }
+
+    fn codex_table() -> HarnessCommandTable {
+        load_harness_command_table(format!("{}/harness/codex.json", env!("CARGO_MANIFEST_DIR")))
+            .expect("shipped codex table")
+    }
+
+    fn sample_job() -> Job {
+        let digest = Digest::of(&"m5-codex-config-hook");
+        Job {
+            r#ref: JobRef {
+                job: JobId::from("codex-hook-job"),
+                attempt: 2,
+            },
+            claim: ClaimId::from("claim-codex-hook"),
+            stage: StageId::from("stage-codex-hook"),
+            persona: Persona::Builder,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: digest,
+            input: InputManifest {
+                child_inputs: Default::default(),
+                skill_list_digest: digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("res-codex-hook"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        }
+    }
+
+    // F-CDX6 `m5_codex_config_write_failure_refuses_launch`（Linux）：
+    // Container 部署設定（paths 全在 tempdir）、codex 表、預先在 config_root_for 位置放同名檔 →
+    // 呼叫 m5_config_probe_hook 回 Err，DoctorEntry.kind＝HarnessConfigWriteFailed，
+    // env 未新增 CODEX_HOME，同名檔內容不變（反例：照常寫入或覆寫）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m5_codex_config_write_failure_refuses_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path(), DeploymentKind::Container);
+        let table = codex_table();
+        let job = sample_job();
+        let job_home = temp.path().join("home");
+        fs::create_dir_all(&job_home).unwrap();
+
+        let root = config_root_for(&config, &job.r#ref);
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let preexisting_root = "preexisting-root-file-must-stay\n";
+        fs::write(&root, preexisting_root).unwrap();
+
+        let mut env = BTreeMap::from([("HOME".to_owned(), job_home.display().to_string())]);
+        let entry = m5_config_probe_hook(&config, Some(&table), &job, &job_home, None, &mut env)
+            .expect_err("preexisting file at config_root_for must refuse launch");
+
+        assert_eq!(entry.kind, DoctorKind::HarnessConfigWriteFailed);
+        assert_eq!(entry.claim.as_ref(), Some(&job.claim));
+        assert_eq!(entry.job.as_ref(), Some(&job.r#ref));
+        assert!(!entry.detail.trim().is_empty());
+        assert!(!entry.detail.contains(&table.config_files[0].contents));
+        assert!(!entry.detail.contains(preexisting_root));
+        assert!(!env.contains_key("CODEX_HOME"), "{env:?}");
+        assert_eq!(fs::read_to_string(&root).unwrap(), preexisting_root);
+
+        // 同樣驗證 config_root_for 下預先存在同名 config.toml 檔時，不覆寫且拒絕。
+        fs::remove_file(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let config_file = root.join("config.toml");
+        let preexisting_toml = "preexisting-config-toml-must-stay\n";
+        fs::write(&config_file, preexisting_toml).unwrap();
+
+        let entry = m5_config_probe_hook(&config, Some(&table), &job, &job_home, None, &mut env)
+            .expect_err("preexisting config.toml under config_root_for must refuse launch");
+
+        assert_eq!(entry.kind, DoctorKind::HarnessConfigWriteFailed);
+        assert_eq!(entry.claim.as_ref(), Some(&job.claim));
+        assert_eq!(entry.job.as_ref(), Some(&job.r#ref));
+        assert!(!entry.detail.contains(&table.config_files[0].contents));
+        assert!(!entry.detail.contains(preexisting_toml));
+        assert!(!env.contains_key("CODEX_HOME"), "{env:?}");
+        assert_eq!(fs::read_to_string(&config_file).unwrap(), preexisting_toml);
+
+        // 驗證 launch_one_inner 呼叫點接線：預先放同名檔時寫 doctor、isolate_unlaunched（含設定根目錄）、
+        // 清除 launch_pending、不呼叫 spawn_wrapper。
+        verify_launch_one_refuses_on_config_write_failure(&table);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_launch_one_refuses_on_config_write_failure(table: &HarnessCommandTable) {
+        use std::cell::Cell;
+        use std::process::Child;
+        use std::time::Duration;
+
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        use crate::platform::{LaunchError, ProcessTreePort};
+
+        struct NoSpawn(Cell<usize>);
+        impl ProcessTreePort for NoSpawn {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                _: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                self.0.set(self.0.get() + 1);
+                Err(LaunchError::Spawn("unexpected spawn".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("no process to probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("no process to find")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("no process to kill")
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path(), DeploymentKind::Container);
+        let (uid, gid) = crate::platform::unix::current_uid_gid();
+        config.core_uid = Some((uid, gid));
+        config.uid_pools = BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]);
+        config
+            .inherited_env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        config.harness_executables.insert(
+            HarnessKind::Codex,
+            temp.path().join("codex").display().to_string(),
+        );
+        let mut table = table.clone();
+        table.dispatch_enabled = true;
+        table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+        table.skill_usage_reporting = false;
+
+        let connection =
+            thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+        let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+        let plan = facts.plan.as_mut().expect("plan");
+        let skill_list_digest = plan.skill_list_digest;
+        let stage = &mut plan.stages[0];
+        stage.persona = Persona::Planner;
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from("job-cdx6-launch"),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Planner,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                child_inputs: Default::default(),
+                skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("res-cdx6-launch"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        facts.authorization.max_concurrent_jobs_global = 8;
+        facts.authorization.max_concurrent_jobs_per_subscription = 8;
+        if !facts
+            .authorization
+            .allowed_agent_models
+            .contains(&job.agent_model)
+        {
+            facts
+                .authorization
+                .allowed_agent_models
+                .push(job.agent_model.clone());
+        }
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("budget-cdx6-launch"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(10),
+            )
+            .expect("budget"),
+        );
+        facts.ledger.push(LedgerEntry {
+            id: LedgerEntryId::from("reserve-cdx6-launch"),
+            budget: BudgetId::from("budget-cdx6-launch"),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(1),
+        });
+        facts.jobs.push(job);
+        let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+        let job = facts.jobs.last().expect("job").clone();
+
+        let root = config_root_for(&config, &job.r#ref);
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let preexisting = "preexisting-at-config-root\n";
+        fs::write(&root, preexisting).unwrap();
+
+        let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+        let process_tree = NoSpawn(Cell::new(0));
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+
+        let step = super::launch_one_inner(
+            &config,
+            &connection,
+            "runtime-cdx6",
+            JobIsolation::UidSeparated,
+            &job,
+            &facts,
+            Some(&table),
+            &mut doctor,
+            &mut wrappers,
+            &process_tree,
+            Duration::from_millis(1),
+        )
+        .expect("config write failure refuses launch cleanly");
+
+        assert_eq!(step, super::LaunchStep::Continue);
+        assert_eq!(process_tree.0.get(), 0, "must not spawn wrapper");
+        assert!(wrappers.is_empty());
+        assert!(
+            doctor.iter().any(|entry| {
+                entry.kind == DoctorKind::HarnessConfigWriteFailed
+                    && entry.claim.as_ref() == Some(&job.claim)
+                    && entry.job.as_ref() == Some(&job.r#ref)
+            }),
+            "{doctor:?}"
+        );
+        let (state, pending): (String, Option<i64>) = connection
+            .query_row(
+                "SELECT state, launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
+        assert!(
+            pending.is_none(),
+            "launch_pending must be cleared: {pending:?}"
+        );
+        assert!(!super::runtime_directory(&config, &job)
+            .join("launch.json")
+            .exists());
+        assert!(
+            !root.exists(),
+            "isolate_unlaunched moves preexisting config_root into isolation_root"
+        );
+        let isolated_files: Vec<_> = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                path.is_file().then(|| fs::read_to_string(path).unwrap())
+            })
+            .collect();
+        assert_eq!(isolated_files, vec![preexisting.to_owned()]);
+    }
+
+    #[test]
+    fn m5_config_probe_hook_injects_codex_home_for_container_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let container_config =
+            test_config(&temp.path().join("container"), DeploymentKind::Container);
+        fs::create_dir_all(&container_config.paths.runtime_root).unwrap();
+        let table = codex_table();
+        let job = sample_job();
+        let job_home = temp.path().join("container/home");
+        fs::create_dir_all(&job_home).unwrap();
+        let mut container_env = BTreeMap::new();
+
+        let root = m5_config_probe_hook(
+            &container_config,
+            Some(&table),
+            &job,
+            &job_home,
+            None,
+            &mut container_env,
+        )
+        .expect("container hook succeeds")
+        .expect("container codex writes config root");
+
+        let expected_root =
+            std::path::absolute(config_root_for(&container_config, &job.r#ref)).unwrap();
+        assert_eq!(root, expected_root);
+        assert_eq!(
+            container_env.get("CODEX_HOME").map(Path::new),
+            Some(expected_root.as_path())
+        );
+        assert_eq!(
+            fs::read_to_string(expected_root.join("config.toml")).unwrap(),
+            table.config_files[0].contents
+        );
+
+        let local_config = test_config(&temp.path().join("local"), DeploymentKind::Local);
+        fs::create_dir_all(&local_config.paths.runtime_root).unwrap();
+        let local_home = temp.path().join("local/home");
+        fs::create_dir_all(&local_home).unwrap();
+        let mut local_env = BTreeMap::from([("KEEP".to_owned(), "1".to_owned())]);
+        let before = local_env.clone();
+
+        let local_result = m5_config_probe_hook(
+            &local_config,
+            Some(&table),
+            &job,
+            &local_home,
+            None,
+            &mut local_env,
+        )
+        .expect("local hook succeeds");
+
+        assert!(local_result.is_none());
+        assert_eq!(local_env, before);
+        assert!(!config_root_for(&local_config, &job.r#ref).exists());
+        assert!(!Path::new(&local_config.paths.runtime_root)
+            .join("harness-config")
+            .exists());
+
+        // 容器部署下非 Harness（local_gate）也不寫設定檔、不注入 CODEX_HOME。
+        let mut gate_job = sample_job();
+        gate_job.r#ref = JobRef {
+            job: JobId::from("codex-hook-gate"),
+            attempt: 1,
+        };
+        gate_job.agent_model = AgentModel::local_gate();
+        let mut gate_env = BTreeMap::new();
+        let gate_result = m5_config_probe_hook(
+            &container_config,
+            Some(&table),
+            &gate_job,
+            &job_home,
+            None,
+            &mut gate_env,
+        )
+        .expect("gate hook succeeds");
+        assert!(gate_result.is_none());
+        assert!(gate_env.is_empty());
+        assert!(!config_root_for(&container_config, &gate_job.r#ref).exists());
     }
 }

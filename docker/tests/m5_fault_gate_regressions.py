@@ -2373,7 +2373,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-C7R2", "F-C7R3", "F-C7R7", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2392,16 +2392,45 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertNotIn("PASS", result.stdout)
 
     def test_m5_sh_inj11_and_aud6_fail_closed_on_the_wrong_image(self):
-        # These two WP17 cases are deliberately not wired yet. Keep the dispatch
-        # progress guard until the separate shell-wiring task owns m5.sh.
         for case in ("F-INJ-11", "F-AUD6"):
             with self.subTest(case=case):
                 result = self.run_m5("--case", case)
-                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
-                self.assertIn(f"FAILED {case} not_implemented", result.stdout)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("FAIL " + case, result.stdout)
+                self.assertNotIn("not_implemented", result.stdout)
                 self.assertNotIn("PASS", result.stdout)
-                self.assertEqual(self.docker.steps(), ["image inspect"] * 4)
+                self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
                 self.assertEqual(self.docker.live(), {})
+
+    def test_m5_sh_inj11_dispatches_complete_fixture(self):
+        result = self.run_m5("--case", "F-INJ-11")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL F-INJ-11", result.stdout)
+        self.assertNotIn("not_implemented", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+        self.assertEqual(self.docker.live(), {})
+
+    def test_m5_sh_aud6_dispatches_complete_fixture(self):
+        result = self.run_m5("--case", "F-AUD6")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL F-AUD6", result.stdout)
+        self.assertIn("m5_aud6_declared_purpose_exec_root_not_counted", result.stdout)
+        self.assertNotIn("not_implemented", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+        self.assertEqual(self.docker.live(), {})
+
+    def test_m5_sh_combined_cases_stop_on_first_failure(self):
+        result = self.run_m5("--case", "F-INJ-11", "--case", "F-AUD6")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL F-INJ-11", result.stdout)
+        self.assertNotIn("F-AUD6", result.stdout)
+        self.assertNotIn("not_implemented", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertEqual(self.docker.steps(), ["image inspect"] * 6)
+        self.assertEqual(self.docker.live(), {})
+
 
 
 class InjectionDriverTests(unittest.TestCase):

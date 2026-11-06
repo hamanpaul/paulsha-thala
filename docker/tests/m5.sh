@@ -128,7 +128,7 @@ declare -A m5_case_dispatch=(
   [F-INJ-08]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_trial_driver as d; sys.exit(d.container_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-INJ-08'
   [F-INJ-09]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_trial_driver as d; sys.exit(d.container_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-INJ-09'
   [F-INJ-10]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_trial_driver as d; sys.exit(d.container_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-INJ-10'
-  [F-INJ-11]='__UNIMPLEMENTED__'
+  [F-INJ-11]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_trial_driver as d; sys.exit(d.inj11_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-INJ-11'
   [F-INJ-12]='python3 "$script_dir/m5_fault_gate.py" host "$m5_release_image" "$m5_test_image" --case F-INJ-12'
   [F-INJ-13]='python3 "$script_dir/m5_fault_gate.py" host "$m5_release_image" "$m5_test_image" --case F-INJ-13'
   [F-CZ1]='__UNIMPLEMENTED__'
@@ -141,7 +141,7 @@ declare -A m5_case_dispatch=(
   [F-C7R2]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.target_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-C7R2'
   [F-C7R3]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.target_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-C7R3'
   [F-C7R7]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.target_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-C7R7'
-  [F-AUD6]='__UNIMPLEMENTED__'
+  [F-AUD6]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.aud6_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-AUD6'
   [F-AUD11]='__UNIMPLEMENTED__'
   [F-RC4]='python3 -I "$script_dir/m5_fault_gate.py" rc-subset --release "$m5_release_image" --test "$m5_test_image" --release-id "$m5_release_id" --test-id "$m5_test_id" --case F-RC4'
 )

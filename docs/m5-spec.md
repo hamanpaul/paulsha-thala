@@ -4289,6 +4289,11 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
     先紅後綠依同一原子任務完成：以 `python3 -B -` stdin 定義並先執行 `test_wp16_fchd12_pending_semantics`、`test_wp16_rulings_coverage`，確認文件缺漏為紅後只補本文件，使兩者轉綠；不新增測試檔。核對 F-CHD12 的 `m5_chd12_allowed_manifest_matches_verified_live_deviations`、`m5_chd12_allowed_manifest_removal_exposes_corresponding_deviation`，及 production `run_tick` 端到端 `s9_multi_producer_integrate_daemon_e2e_core_spawns_children`、`s9_multi_producer_integrate_daemon_children_wait_for_parent_and_integrator_has_all_inputs`、`s9_multi_producer_integrate_daemon_partial_child_input_blocks_parent_merge`、`s9_multi_producer_integrate_daemon_rejected_child_blocks_parent_no_respawn`、`s9_multi_producer_integrate_daemon_cli_refuses_child_authorization_widening`；正式掛入點是 `crates/thala-daemon/src/core_loop.rs` 的測試模組宣告。須同項先紅後綠、全部 gates 綠才交付。具名 fake harness／一般 gates 不等於 RC、真實模型或容器驗收。
 
     本次文件包驗收：`cargo test -p thala-store --test m5_chd12`；`cargo test -p thala-daemon --lib s9_multi_producer_integrate_daemon_`；`cargo test -p thala-daemon --lib m5_wp16_daemon_child_claims_end_to_end_chain`；`cargo test -p thala-daemon --lib s9_generate_select_daemon_e2e`；`cargo test -p thala-daemon --lib s9_pairwise_compare_daemon_e2e`；`cargo test -p thala-domain --test naming_lint`；`git diff --check`；`git diff --stat`；`bash scripts/gates.sh "$PWD" all`。各具名篩選須實際執行至少一個測試，總 gate 以 `ALL_GATES_OK` 為通過。
+
+17. **2026-11-06～11-08，編排者：F-CHD12 追認——ETXTBSY 有界重試 helper**。`release.rs`、`wp14_release.rs`、`wp14_upgrade.rs`、`wp14d_r4_release.rs`、`wp14d_release.rs` 與 `tests/common/skills.rs` 的 exec 探測改走 ETXTBSY（text file busy）有界重試 helper（`tests/common/skills.rs` 的 `retry_text_file_busy`；暫時性忙碌才重試，其他錯誤與非零輸出不重試，重試耗盡仍失敗），原斷言一律保留。這是允許的 M4 測試變更，已登記於 F-CHD12 允許清單；不屬弱化既有斷言。
+18. **2026-11-06～11-08，編排者：F-CHD12 追認——`advance-target` 交付造成的 M4 測試期望變更**。`m5_ops_hook_scripts.rs` 三處原「`advance-target` 未分派」的期望，改為「由 `advance-target` 參數檢查拒絕（退出碼 2）」；`wp4b_scripts.rs` 的子命令表加入 `advance-target`。兩者都是 §13.2 交付 `thala-ctl advance-target` 的必然結果，不是為迴避失敗而改期望，已登記於 F-CHD12 允許清單。
+19. **2026-11-06～11-08，編排者：F-CHD12 追認——`m5_report.rs` 偶發失敗修正**。`m5_report.rs` 三支偶發測試（aud9 秒邊界、finalize 額外 blocker、host_ops 端到端）的修法是等前置條件成立再執行；斷言未弱化，連跑 25 次全綠，已登記於 F-CHD12 允許清單。與 §4.15a WP17 第 12 條的 `terminal_unix` 未來時間檢查無關，該檢查本身不放寬。
+
 #### WP17 實作期裁決（2026-11-07）
 
 1. **2026-11-07，編排者：`advance-target` 首行契約**。`thala-ctl advance-target` 首行以實際輸出為準：成功為 `OK advance-target branch=…`，拒絕為 `REFUSED advance-target …`；`m5_trial_driver` 認此首行，不改 `advance-target` 輸出（F-C7R2、F-C7R3、F-C7R7、INJ-09 沿用）。
@@ -5534,7 +5539,7 @@ WP11 的實作期授權例外列在第 14、16、21～24 列（實作期修訂�
 
 WP12 的實作期授權例外列在第 2、13、14、16、28 列；`TierUnresolved` 是編排者明示的 additive enum 變體例外，不授權其他新 pub 型別、store API 或 DDL（實作期修訂，見 §4.15a WP12）。
 
-WP16 的 m5-owner-64 追補列在第 29～38 列，第 3、13 列亦有追加（實作期修訂，見 §4.15a WP16）：只授權列出的 additive 欄位、變體、純函式、store 內部掛點與機械補欄位；不授權新 pub 型別、`Closure`／其他 `BlockedReason`／`DoctorKind` 變體或 DDL，`plan.rs`、`workflow.rs` 仍明確不改。工作分支 `74664095`／基底 `0698ef4` 是歷史核對來源；已合併行為以 `247f3c4` 為準。F-CHD12 的預設欄位機械補值與 M1～M4 原斷言不動原則維持；只接受有來源且逐筆列入精確清單的差異，pending 區另標待審、不得視為核准豁免（實作期修訂，見 §4.15a WP16 第 16 條）。
+WP16 的 m5-owner-64 追補列在第 29～38 列，第 3、13 列亦有追加（實作期修訂，見 §4.15a WP16）：只授權列出的 additive 欄位、變體、純函式、store 內部掛點與機械補欄位；不授權新 pub 型別、`Closure`／其他 `BlockedReason`／`DoctorKind` 變體或 DDL，`plan.rs`、`workflow.rs` 仍明確不改。工作分支 `74664095`／基底 `0698ef4` 是歷史核對來源；已合併行為以 `247f3c4` 為準。F-CHD12 的預設欄位機械補值與 M1～M4 原斷言不動原則維持；另追認 ETXTBSY 有界重試 helper、`advance-target` 交付造成的 M4 測試期望變更與 `m5_report.rs` 偶發修正，三者皆已登記於 F-CHD12 允許清單，斷言未弱化（見 §4.15a WP16 第 17～19 條）；只接受有來源且逐筆列入精確清單的差異，pending 區另標待審、不得視為核准豁免（實作期修訂，見 §4.15a WP16 第 16 條）。
 
 WP4 的實作期授權例外列在第 39～41 列（實作期修訂，見 §4.15a WP4）：`cli.rs` 的 submit 接線依編排者 2026-10-22 拆分裁決與 2026-10-27 WP16 開工前 G7；store 的 additive API 與 0006 可空欄依編排者的 WP2／WP3 追補身分授權；不授權新 pub 型別或其他 DDL。行號以本回寫基準 `3349ca7` grep 核對；同小節後續回寫的 WP4 列由其接續編號。
 

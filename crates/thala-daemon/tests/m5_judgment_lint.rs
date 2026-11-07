@@ -1,9 +1,15 @@
 //! F-JPX4 lint 守護（規格 §10.5 第 5 點、§10.6 第 5 點、§12.2）：
 //! 原始碼掃描 `jev.rs`，保證 curl argv、環境與 stdin 寫入強制走 CONNECT 代理，
 //! 且禁止繞過或變更連線目標的旗標。
+//!
+//! WP14-35（規格 §10.3 第 6 點、§10.5 第 2 點；F-SHD3、F-JPV7）：掃描 `crates/` 下所有生產
+//! 原始碼（排除 `tests/` 與 `#[cfg(test)]` 區塊），守護 shadow 表與契約型別的引用白名單、
+//! 端點／curl 子程序／金鑰路徑只在 `jev.rs`（金鑰路徑另允許 `key.rs`）、Core 與
+//! `next_step.rs`／`launch.rs`／`harvest.rs` 不引用 provider 模組、kind→實作只在
+//! `build_provider_table` 本體。
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const FORBIDDEN_FLAGS: &[&str] = &[
     "--noproxy",
@@ -384,5 +390,409 @@ fn m5_wp14_jpx4_lint_detects_injected_flag() {
             .iter()
             .any(|v| v.contains("--proxytunnel")),
         "lint must detect missing --proxytunnel, got: {violations_tunnel:#?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WP14-35：F-SHD3（x8_core_never_reads_shadow_tables_lint）與
+// F-JPV7（m5_jpv7_provider_single_registration_point_lint）原始碼掃描
+// ---------------------------------------------------------------------------
+
+/// 一個生產原始碼檔（`rel` 為相對於 repo 根的 `crates/...` 路徑；`text` 已把
+/// `#[cfg(test)]` 區塊替換為空白，行號與位元組偏移保持不變）。
+struct SourceFile {
+    rel: String,
+    text: String,
+}
+
+/// shadow 表名（`judgment_shadow_*`、`judgment_provider_calls`）。
+const SHADOW_TABLE_TOKENS: &[&str] = &["judgment_shadow_", "judgment_provider_calls"];
+/// shadow 契約型別與 provider 介面名（規格 §10.3 第 6 點）。
+const SHADOW_TYPE_TOKENS: &[&str] = &[
+    "ShadowInputRecord",
+    "ShadowResultRecord",
+    "JudgmentProviderPort",
+];
+/// shadow 表與契約型別允許出現的檔案（規格 §10.3 第 6 點；thala-domain 為契約定義處）。
+const SHADOW_ALLOWED: &[&str] = &[
+    "crates/thala-daemon/src/shadow.rs",
+    "crates/thala-daemon/src/judgment_provider/",
+    "crates/thala-store/src/write.rs",
+    "crates/thala-store/src/facts.rs",
+    "crates/thala-daemon/src/cli_m5/shadow.rs",
+    "crates/thala-daemon/src/cli_m5/report.rs",
+    "crates/thala-domain/",
+];
+/// Core 不得引用的檔案（basename 比對，須位於 `crates/*/src/`）。
+const CORE_FILES: &[&str] = &["next_step.rs", "launch.rs", "harvest.rs"];
+/// `core_loop.rs` 中允許與 shadow 相關的掛點函式名（§13.4；以白名單函式名比對）。
+const CORE_LOOP_HOOKS: &[&str] = &["m5_shadow_worker_lifecycle", "m5_shadow_after_dispatch"];
+/// 端點 URL 字串只允許在 `jev.rs`。
+const ENDPOINT_TOKENS: &[&str] = &["typesafe.ai"];
+/// curl 子程序（字串常數或以 `/curl` 結尾的路徑常數）只允許在 `jev.rs`。
+const CURL_TOKENS: &[&str] = &["\"curl\"", "/curl\""];
+/// 金鑰路徑只允許在 `jev.rs` 與 `key.rs`。
+const KEY_PATH_TOKENS: &[&str] = &["/run/thala/cred/jev", "jev/key"];
+const JEV_FILE: &str = "crates/thala-daemon/src/judgment_provider/jev.rs";
+const KEY_FILE: &str = "crates/thala-daemon/src/judgment_provider/key.rs";
+const PROVIDER_MOD_FILE: &str = "crates/thala-daemon/src/judgment_provider/mod.rs";
+
+/// 收集 `crates/` 下所有 `.rs`，略過 `tests/`、`target/` 與隱藏目錄。
+fn load_crate_sources() -> Vec<SourceFile> {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .to_path_buf();
+    let mut out = Vec::new();
+    collect_rust_sources(&crates_dir, "crates/", &mut out);
+    out
+}
+
+fn collect_rust_sources(dir: &Path, rel_prefix: &str, out: &mut Vec<SourceFile>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read crates directory")
+        .map(|entry| entry.expect("directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if path.is_dir() {
+            if name == "tests" || name == "target" || name.starts_with('.') {
+                continue;
+            }
+            collect_rust_sources(&path, &format!("{rel_prefix}{name}/"), out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let source = std::fs::read_to_string(&path).expect("read rust source");
+            out.push(SourceFile {
+                rel: format!("{rel_prefix}{name}"),
+                text: blank_cfg_test_blocks(&source),
+            });
+        }
+    }
+}
+
+/// 判定 `#[cfg(..)]` 述詞是否為測試專用：去掉字串後含 `test` 識別字，且不含 `not(test`、
+/// 不含 `feature`（含 test-support 的條件保守地保留掃描）。
+fn is_test_only_cfg(attr: &str) -> bool {
+    let mut code = String::new();
+    let mut in_str = false;
+    for ch in attr.chars() {
+        if ch == '"' {
+            in_str = !in_str;
+        } else if !in_str {
+            code.push(ch);
+        }
+    }
+    if code.contains("not(test") || code.contains("feature") {
+        return false;
+    }
+    code.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .any(|word| word == "test")
+}
+
+/// 把所有測試專用 `#[cfg(..)]` 項目（含 `#[cfg(test)] mod tests { .. }`）替換為空白，保留換行，
+/// 使行號與位元組偏移不變。
+fn blank_cfg_test_blocks(source: &str) -> String {
+    let mut bytes = source.as_bytes().to_vec();
+    let mut from = 0;
+    while let Some(pos) = source[from..].find("#[cfg(") {
+        let start = from + pos;
+        let attr_end = source[start..]
+            .find(']')
+            .map_or(source.len(), |p| start + p + 1);
+        if !is_test_only_cfg(&source[start..attr_end]) {
+            from = start + "#[cfg(".len();
+            continue;
+        }
+        let end = find_block_end(source, start).max(attr_end);
+        for byte in &mut bytes[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        from = end;
+    }
+    String::from_utf8(bytes).expect("blanking keeps valid UTF-8")
+}
+
+/// 去掉行尾 `//` 註解；略過字串與字元字面量內的 `//`（例如 `https://`）與 `'"'`。
+fn code_part(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_str => i += 2,
+            b'\''
+                if !in_str
+                    && bytes.get(i + 1) == Some(&b'"')
+                    && bytes.get(i + 2) == Some(&b'\'') =>
+            {
+                i += 3;
+            }
+            b'"' => {
+                in_str = !in_str;
+                i += 1;
+            }
+            b'/' if !in_str && bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+            _ => i += 1,
+        }
+    }
+    line
+}
+
+/// 逐行找出含 `token` 的生產程式碼行（略過註解），回傳 (行號, 行首位元組偏移, 程式碼文字)。
+fn token_hits<'a>(text: &'a str, token: &str) -> Vec<(usize, usize, &'a str)> {
+    let mut hits = Vec::new();
+    let mut offset = 0;
+    for (idx, line) in text.split('\n').enumerate() {
+        let code = code_part(line);
+        if code.contains(token) {
+            hits.push((idx + 1, offset, code));
+        }
+        offset += line.len() + 1;
+    }
+    hits
+}
+
+fn path_allowed(rel: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|entry| {
+        if entry.ends_with('/') {
+            rel.starts_with(entry)
+        } else {
+            rel == *entry
+        }
+    })
+}
+
+fn basename(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn is_core_file(rel: &str) -> bool {
+    rel.contains("/src/") && CORE_FILES.contains(&basename(rel))
+}
+
+/// F-SHD3：shadow 表與契約型別只出現在白名單；Core、`next_step.rs`、`launch.rs`、
+/// `harvest.rs` 不得出現；`core_loop.rs` 只能在 shadow 掛點函式名那一行出現。
+fn check_shadow_tables(files: &[SourceFile]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for file in files {
+        let is_core_loop = file.rel.ends_with("/thala-daemon/src/core_loop.rs");
+        for token in SHADOW_TABLE_TOKENS.iter().chain(SHADOW_TYPE_TOKENS) {
+            for (line_no, _, line) in token_hits(&file.text, token) {
+                let violated = if is_core_file(&file.rel) {
+                    true
+                } else if is_core_loop {
+                    !CORE_LOOP_HOOKS.iter().any(|hook| line.contains(hook))
+                } else {
+                    !path_allowed(&file.rel, SHADOW_ALLOWED)
+                };
+                if violated {
+                    violations.push(format!(
+                        "{}:{line_no}: shadow token {token:?} outside allowed set",
+                        file.rel
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// F-JPV7：端點／curl／金鑰路徑的白名單；Core 不引用 provider 模組；`JudgmentProviderKind`
+/// 的 kind→實作對應只在 `build_provider_table` 本體；`build_provider_table` 唯一定義。
+fn check_provider_registration(files: &[SourceFile]) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for (rule, tokens, allowed) in [
+        ("endpoint URL", ENDPOINT_TOKENS, &[JEV_FILE][..]),
+        ("curl subprocess", CURL_TOKENS, &[JEV_FILE][..]),
+        ("key path", KEY_PATH_TOKENS, &[JEV_FILE, KEY_FILE][..]),
+    ] {
+        for file in files {
+            for token in tokens {
+                for (line_no, _, _) in token_hits(&file.text, token) {
+                    if !path_allowed(&file.rel, allowed) {
+                        violations.push(format!(
+                            "{}:{line_no}: {rule} token {token:?} outside allowed set",
+                            file.rel
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Core 與 next_step／launch／harvest 不引用 provider 模組；core_loop 只允許掛點行。
+    for file in files {
+        let is_core_loop = file.rel.ends_with("/thala-daemon/src/core_loop.rs");
+        if !is_core_file(&file.rel) && !is_core_loop {
+            continue;
+        }
+        for (line_no, _, line) in token_hits(&file.text, "judgment_provider") {
+            let allowed_hook = is_core_loop && CORE_LOOP_HOOKS.iter().any(|h| line.contains(h));
+            if !allowed_hook {
+                violations.push(format!(
+                    "{}:{line_no}: Core must not reference the provider module",
+                    file.rel
+                ));
+            }
+        }
+    }
+
+    // build_provider_table 唯一定義，且位於 mod.rs。
+    let definition = "fn build_provider_table(";
+    let definitions: Vec<&str> = files
+        .iter()
+        .filter(|file| file.text.contains(definition))
+        .map(|file| file.rel.as_str())
+        .collect();
+    if definitions != [PROVIDER_MOD_FILE] {
+        violations.push(format!(
+            "build_provider_table must be defined exactly once in mod.rs, got {definitions:?}"
+        ));
+    }
+    let body = files
+        .iter()
+        .find(|file| file.rel == PROVIDER_MOD_FILE)
+        .and_then(|file| {
+            let start = file.text.find(definition)?;
+            Some((start, find_block_end(&file.text, start)))
+        });
+
+    // kind→實作對應：JevJudgmentPort（實作型別）與 `JudgmentProviderKind::Jev =>` 臂，
+    // 除 jev.rs 自身外，只能出現在 build_provider_table 本體（use 匯出行除外）。
+    let Some((body_start, body_end)) = body else {
+        violations.push("build_provider_table body not found in mod.rs".to_owned());
+        return violations;
+    };
+    for file in files {
+        if file.rel == JEV_FILE {
+            continue;
+        }
+        for token in ["JevJudgmentPort", "JudgmentProviderKind::Jev =>"] {
+            for (line_no, offset, line) in token_hits(&file.text, token) {
+                let trimmed = line.trim_start();
+                let is_reexport = trimmed.starts_with("pub use ") || trimmed.starts_with("use ");
+                let in_body =
+                    file.rel == PROVIDER_MOD_FILE && offset >= body_start && offset < body_end;
+                if !(in_body || (is_reexport && token == "JevJudgmentPort")) {
+                    violations.push(format!(
+                        "{}:{line_no}: kind→implementation token {token:?} outside build_provider_table",
+                        file.rel
+                    ));
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+fn source_by_rel<'a>(files: &'a [SourceFile], rel: &str) -> &'a SourceFile {
+    files
+        .iter()
+        .find(|file| file.rel == rel)
+        .unwrap_or_else(|| panic!("scan must cover {rel}"))
+}
+
+#[test]
+fn x8_core_never_reads_shadow_tables_lint() {
+    let files = load_crate_sources();
+    // 防止路徑錯誤造成空掃描而假綠。
+    for rel in [
+        "crates/thala-daemon/src/core_loop.rs",
+        "crates/thala-daemon/src/launch.rs",
+        "crates/thala-daemon/src/harvest.rs",
+        "crates/thala-domain/src/next_step.rs",
+        "crates/thala-store/src/write.rs",
+        JEV_FILE,
+    ] {
+        source_by_rel(&files, rel);
+    }
+    let violations = check_shadow_tables(&files);
+    assert!(
+        violations.is_empty(),
+        "F-SHD3 shadow-table lint failed: {violations:#?}"
+    );
+}
+
+#[test]
+fn m5_jpv7_provider_single_registration_point_lint() {
+    let files = load_crate_sources();
+    for rel in [
+        JEV_FILE,
+        KEY_FILE,
+        PROVIDER_MOD_FILE,
+        "crates/thala-daemon/src/core_loop.rs",
+    ] {
+        source_by_rel(&files, rel);
+    }
+    let violations = check_provider_registration(&files);
+    assert!(
+        violations.is_empty(),
+        "F-JPV7 provider registration lint failed: {violations:#?}"
+    );
+}
+
+#[test]
+fn m5_wp14_lint_detects_forbidden_reference() {
+    let file = |rel: &str, text: &str| SourceFile {
+        rel: rel.to_owned(),
+        text: text.to_owned(),
+    };
+
+    // 假的 next_step 文字引用 shadow 表必須報違規。
+    let forbidden = [file(
+        "crates/thala-domain/src/next_step.rs",
+        "fn derive() { let _ = \"judgment_shadow_inputs\"; }\n",
+    )];
+    let violations = check_shadow_tables(&forbidden);
+    assert!(
+        violations.iter().any(|v| v.contains("next_step.rs")),
+        "lint must flag shadow table in next_step, got: {violations:#?}"
+    );
+
+    // 同一引用在白名單檔案內不報違規（確認掃描不是全部誤報）。
+    let allowed = [file(
+        "crates/thala-store/src/facts.rs",
+        "const Q: &str = \"SELECT 1 FROM judgment_shadow_inputs\";\n",
+    )];
+    assert!(check_shadow_tables(&allowed).is_empty());
+
+    // harvest 引用 provider 模組必須報違規。
+    let provider_ref = [file(
+        "crates/thala-daemon/src/harvest.rs",
+        "use crate::judgment_provider::build_provider_table;\n",
+    )];
+    assert!(
+        check_provider_registration(&provider_ref)
+            .iter()
+            .any(|v| v.contains("harvest.rs")),
+        "lint must flag provider module reference in harvest"
+    );
+
+    // 測試專用區塊、整行註解與行尾註解不列入掃描；行號保持。
+    let blanked = blank_cfg_test_blocks(
+        "// judgment_shadow_inputs\n#[cfg(all(test, unix))]\nmod tests {\n    const X: &str = \"judgment_shadow_inputs\";\n}\nlet a = 1; // judgment_shadow_inputs\nfn y() {}\n",
+    );
+    assert!(token_hits(&blanked, "judgment_shadow_").is_empty());
+    assert_eq!(blanked.matches('\n').count(), 7);
+
+    // `not(test)` 與 test-support feature 區塊仍是生產程式碼，必須保留掃描。
+    let production = blank_cfg_test_blocks(
+        "#[cfg(not(test))]\nfn p() { let _ = \"judgment_shadow_inputs\"; }\n#[cfg(feature = \"test-support\")]\nfn q() { let _ = \"judgment_shadow_inputs\"; }\n",
+    );
+    assert_eq!(token_hits(&production, "judgment_shadow_").len(), 2);
+
+    // 字串內的 `//`（URL）不可被當成註解切掉。
+    assert_eq!(
+        code_part("let u = \"https://api.typesafe.ai/v1\"; // note"),
+        "let u = \"https://api.typesafe.ai/v1\"; "
     );
 }

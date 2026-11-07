@@ -156,5 +156,66 @@ else:
         self.assertEqual(evidence["snapshot"]["Mounts"][0]["Source"], "<redacted>")
 
 
+class CodexRcRegressions(unittest.TestCase):
+    def test_m5_wp18_codex_rc_self_test_flow_writes_evidence_without_secrets(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "--self-test", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            evidence = json.loads(next(Path(temp_dir).glob("codex-rc-*.json")).read_text())
+            rendered = json.dumps(evidence)
+            self.assertNotRegex(rendered, r"(?i)(sk-[a-z0-9_-]{16,}|bearer\s+|private-hostname)")
+            self.assertEqual(evidence["config_source"], "driver-test-config")
+            self.assertEqual(len(evidence["jobs"]), 3)
+            self.assertGreater(evidence["concurrent_window_ms"], 0)
+
+    def test_m5_wp18_codex_rc_refuses_without_egress_session(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "host", "--prod", "unused", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=10)
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertNotIn("docker run", result.stdout.lower())
+
+    def test_m5_wp18_codex_rc_test_config_enables_only_codex_and_other(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "--self-test", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            evidence = json.loads(next(Path(temp_dir).glob("codex-rc-*.json")).read_text())
+            tables = {row["harness"]: row["dispatch_enabled"]
+                      for row in evidence["test_config"]["harness_tables"]}
+            self.assertEqual(tables, {"codex": True, "claude": True, "agy": False,
+                                      "pi": False, "copilot": False})
+            self.assertGreaterEqual(evidence["test_config"]["concurrency_limits"]["global"], 3)
+            entries = evidence["test_config"]["capability_tiers"]["entries"]
+            self.assertTrue(any(row["agent_model"] == {"harness": "codex", "model": "gpt-6-luna"}
+                                and row["tier"] == "tier1"
+                                and row["evidence_revision"] == "m5-owner-69" for row in entries))
+
+    def test_m5_wp18_codex_rc_cleans_up_on_failure(self):
+        driver_path = ROOT / "docker" / "tests" / "m5_codex_rc.py"
+        spec = importlib.util.spec_from_file_location("m5_codex_rc_cleanup_test", driver_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = module.FakeExecutor(fail_at="after_start")
+            with self.assertRaises(module.DriverFailure):
+                module.run_acceptance(module.Options(
+                    image="sha256:" + "a" * 64, out=Path(temp_dir), egress_session="self-test",
+                    other_harness="claude", credential_source=None, root=ROOT,
+                    self_test=True), runner=runner)
+            self.assertTrue(any("container rm" in " ".join(call) for call in runner.calls))
+            self.assertTrue(any("volume rm" in " ".join(call) for call in runner.calls))
+            self.assertTrue(any("sync-creds --remove" in " ".join(call) for call in runner.calls))
+            self.assertIsNotNone(runner.host_root)
+            self.assertFalse(runner.host_root.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

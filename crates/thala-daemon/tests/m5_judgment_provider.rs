@@ -292,13 +292,28 @@ fn selection_body() -> JudgmentOutboundRecord {
 
 #[cfg(unix)]
 fn write_fake_curl(directory: &Path, script_body: &str) -> std::path::PathBuf {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
+    let temporary_path = directory.join("fake-curl.tmp");
     let path = directory.join("fake-curl");
-    std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{script_body}\n")).expect("write fake curl");
-    let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .expect("create fake curl");
+    file.write_all(format!("#!/bin/sh\nset -eu\n{script_body}\n").as_bytes())
+        .expect("write fake curl");
+    file.sync_all().expect("sync fake curl");
+    drop(file);
+    let mut permissions = std::fs::metadata(&temporary_path)
+        .expect("metadata")
+        .permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(&path, permissions).expect("chmod fake curl");
+    std::fs::set_permissions(&temporary_path, permissions).expect("chmod fake curl");
+    // Publish by rename only after the writable handle is closed: concurrent test threads can
+    // otherwise fork while Linux still has the executable open for writing (ETXTBSY).
+    std::fs::rename(&temporary_path, &path).expect("publish fake curl");
     path
 }
 

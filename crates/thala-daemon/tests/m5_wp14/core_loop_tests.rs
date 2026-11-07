@@ -586,13 +586,26 @@ enum Jpv6Setting {
 /// fake curl：讀完 stdin 的金鑰設定，回一份 JEV 形狀的回覆與 `-w` 的本機位址／狀態碼（等同 fake 端點）。
 #[cfg(all(unix, feature = "test-support"))]
 fn write_fake_curl(directory: &Path, script_body: &str) -> PathBuf {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
+    let temporary_path = directory.join("fake-curl.tmp");
     let path = directory.join("fake-curl");
-    std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{script_body}\n")).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .unwrap();
+    file.write_all(format!("#!/bin/sh\nset -eu\n{script_body}\n").as_bytes())
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let mut permissions = std::fs::metadata(&temporary_path).unwrap().permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::set_permissions(&temporary_path, permissions).unwrap();
+    // Publish by rename only after the writable handle is closed: concurrent test threads can
+    // otherwise fork while Linux still has the executable open for writing (ETXTBSY).
+    std::fs::rename(&temporary_path, &path).unwrap();
     path
 }
 

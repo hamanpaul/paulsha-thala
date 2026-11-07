@@ -3635,7 +3635,7 @@ mod x7_report_fixture_tests {
     }
 
     #[test]
-    fn m5_jpv11_provider_cost_recorded_and_caps_enforced() {
+    fn m5_jpv11_report_lists_judgment_provider_cost() {
         let freeze = sample_freeze("owner/repo");
         let summary = x7_summary(
             &[x7_item("9", "merged", 120, true, 1, 2, 1_400, 0)],

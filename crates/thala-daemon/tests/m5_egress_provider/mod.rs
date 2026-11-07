@@ -998,7 +998,6 @@ fn root_case(
 }
 
 #[test]
-#[ignore = "需 THALA_JUDGMENT_ROOT_ACCEPTANCE=1、THALA_EGRESS_ROOT_ACCEPTANCE=1、root、本地 Python3 image、Docker 與 host 擷取權限"]
 fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
     if !judgment_root_acceptance_ready() {
         return;
@@ -1103,7 +1102,6 @@ fn m5_egr11_provider_host_without_proxy_event_is_flagged() {
 }
 
 #[test]
-#[ignore = "需 THALA_JUDGMENT_ROOT_ACCEPTANCE=1、THALA_EGRESS_ROOT_ACCEPTANCE=1、root、本地 Python3 image、Docker 與 host 擷取權限"]
 fn m5_egr12_daemon_egress_outside_provider_host_detected() {
     if !judgment_root_acceptance_ready() {
         return;

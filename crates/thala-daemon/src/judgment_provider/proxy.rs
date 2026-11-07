@@ -382,7 +382,8 @@ mod server {
             "bytes_down": event.bytes_down,
         });
         if let Ok(mut sink) = ctx.sink.lock() {
-            let _ = writeln!(sink, "{line}");
+            // 單次寫入整行（含換行），避免讀取端看到未完成的 JSON 行。
+            let _ = sink.write_all(format!("{line}\n").as_bytes());
             let _ = sink.flush();
         }
     }

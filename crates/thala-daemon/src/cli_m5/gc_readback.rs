@@ -31,7 +31,12 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                     stage: "打開 Git 倉庫",
                     detail: error.to_string(),
                 })?;
-            gc_readback_with_git(
+            // gc 以 root 重寫 .git/logs 等檔；無論成敗，結束後把擁有者還給 Core UID。
+            #[cfg(unix)]
+            let git_dir = Path::new(&config.repo_dir).join(".git");
+            #[cfg(unix)]
+            let original_owner = owner_of(&git_dir);
+            let result = gc_readback_with_git(
                 &connection,
                 || {
                     run_with_checks(
@@ -55,9 +60,55 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                     })
                 },
                 &mut io::stdout().lock(),
-            )
+            );
+            #[cfg(unix)]
+            if let Some((uid, gid)) = original_owner {
+                restore_owner(&git_dir, uid, gid, &mut |path| {
+                    crate::platform::unix::set_owner(path, uid, gid)
+                })
+                .map_err(|error| CliError::IoAt {
+                    stage: "還原 GC 後擁有者",
+                    detail: error.to_string(),
+                })?;
+            }
+            result
         },
     )
+}
+
+#[cfg(unix)]
+fn owner_of(path: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.uid(), metadata.gid()))
+}
+
+/// 遞迴把擁有者不符的項目交給 `chown`；不跟隨 symlink，競爭消失的項目略過。
+#[cfg(unix)]
+fn restore_owner(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    chown: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if (metadata.uid(), metadata.gid()) != (uid, gid) {
+        chown(path)?;
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            match restore_owner(&entry?.path(), uid, gid, chown) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn runtime_facts(config: &DaemonConfig) -> Result<(bool, u32), CliError> {
@@ -666,6 +717,37 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_gc_readback_restores_owner_after_root_gc() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs = temp.path().join("logs/refs/heads");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("main"), b"x").unwrap();
+        std::os::unix::fs::symlink("main", logs.join("link")).unwrap();
+        let (uid, gid) = owner_of(temp.path()).unwrap();
+
+        // 擁有者已符合：不得呼叫 chown。
+        let mut touched = Vec::new();
+        restore_owner(temp.path(), uid, gid, &mut |path| {
+            touched.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(touched.is_empty());
+
+        // 模擬 root 重寫後擁有者不同：每個非 symlink 項目都要被還原，symlink 不跟隨。
+        let mut touched = Vec::new();
+        restore_owner(temp.path(), uid + 1, gid, &mut |path| {
+            touched.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(touched.contains(&temp.path().to_path_buf()));
+        assert!(touched.contains(&logs.join("main")));
+        assert!(!touched.contains(&logs.join("link")));
     }
 
     #[test]

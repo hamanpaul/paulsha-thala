@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""WP18 F-SEC2 offline regressions; no Docker daemon is used."""
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "docker" / "tests" / "m5_sec2.py"
+BASELINE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
+COMMON = ROOT / "scripts" / "container" / "thala-ctl.d" / "common.sh"
+FIXTURE = "F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privileges_no_docker_sock"
+
+spec = importlib.util.spec_from_file_location("m5_sec2", SCRIPT)
+m5_sec2 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m5_sec2)
+
+
+class FSec2Regressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.baseline_bytes = BASELINE.read_bytes()
+        cls.baseline = json.loads(cls.baseline_bytes)
+
+    def test_m5_wp18_sec2_baseline_matches_thala_ctl_run_args(self):
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c",
+             'source "$1"; unset THALA_DOCKER_NETWORK THALA_MEMORY THALA_PIDS_LIMIT; '
+             'thala_ctl_run_args; printf "%s\\0" "${THALA_CTL_RUN_ARGS[@]}"',
+             "sec2-test", str(COMMON)],
+            check=True, capture_output=True, env={"PATH": "/usr/bin:/bin"})
+        args = [part.decode() for part in result.stdout.split(b"\0") if part]
+        parsed = m5_sec2.snapshot_from_run_args(args)
+        # Runtime Mounts are fixed by §3 and recorded in the same baseline;
+        # this comparison checks the run_args portion of that baseline.
+        for key, value in self.baseline["snapshot"].items():
+            if key != "Mounts":
+                self.assertEqual(parsed[key], value, key)
+
+    def test_m5_wp18_sec2_detects_each_relaxation(self):
+        base = self.baseline["snapshot"]
+        mutations = [
+            ("CapAdd", lambda snap: snap["CapAdd"].append("SYS_ADMIN")),
+            ("SecurityOpt", lambda snap: snap.update(SecurityOpt=[])),
+            ("ReadonlyRootfs", lambda snap: snap.update(ReadonlyRootfs=False)),
+            ("Mounts", lambda snap: snap.update(Mounts=[{
+                "Type": "bind", "Source": "/var/run/docker.sock",
+                "Destination": "/var/run/docker.sock"}])),
+            ("Privileged", lambda snap: snap.update(Privileged=True)),
+            ("PidsLimit", lambda snap: snap.update(PidsLimit=0)),
+        ]
+        for field, mutate in mutations:
+            with self.subTest(field=field):
+                candidate = json.loads(json.dumps(base))
+                mutate(candidate)
+                differences = m5_sec2.compare_snapshot(candidate, self.baseline)
+                self.assertIn(field, differences)
+                self.assertFalse(m5_sec2.snapshot_passes(candidate, self.baseline))
+
+    def test_m5_wp18_sec2_pass_output_names_spec_fixture(self):
+        self.assertEqual(m5_sec2.pass_line(), "PASS " + FIXTURE)
+        result = subprocess.run(["python3", "-I", str(SCRIPT), "--self-test"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.splitlines()[0].startswith("PASS " + FIXTURE))
+
+    def test_m5_wp18_sec2_evidence_has_no_host_identity(self):
+        raw = json.loads(json.dumps(self.baseline["snapshot"]))
+        raw["Mounts"] = [{"Type": "bind", "Source": "/host/private/creds/key",
+                          "Destination": "/run/thala-cred-src"}]
+        differences = m5_sec2.compare_snapshot(raw, self.baseline)
+        evidence = m5_sec2.evidence_document(
+            "sha256:" + "a" * 64, hashlib.sha256(self.baseline_bytes).hexdigest(), raw, differences)
+        rendered = json.dumps(evidence)
+        self.assertNotIn("/host/private/creds/key", rendered)
+        self.assertNotIn("private-hostname", rendered)
+        self.assertEqual(evidence["snapshot"]["Mounts"][0]["Source"], "<redacted>")
+
+
+if __name__ == "__main__":
+    unittest.main()

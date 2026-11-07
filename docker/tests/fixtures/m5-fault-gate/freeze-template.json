@@ -1,0 +1,115 @@
+{
+  "freeze_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "schema_version": 1,
+  "source_repo": "fixture/m5-fake",
+  "rc_build_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "target_repo": "repo",
+  "trial_branch": "m5-trial",
+  "inject_branch": "m5-inject",
+  "evidence_branch": "m5-evidence",
+  "base_commit": "0000000000000000000000000000000000000000",
+  "issue_registry_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "taxonomy_revision": "m5-taxonomy-1",
+  "counted_kinds": [
+    "manual_retry",
+    "manual_agent_switch",
+    "takeover",
+    "manual_git_fix",
+    "data_supplement",
+    "break_glass",
+    "forced_reconcile",
+    "bypass_override",
+    "malfunction_decision"
+  ],
+  "min_cohort_items": 8,
+  "wall_limit_secs": 172800,
+  "wall_clock_policy": "exclude_final_approval_wait",
+  "suspension_clock": "exclude_suspended",
+  "approval_wait_cap_secs": 43200,
+  "deduction_total_cap_secs": 86400,
+  "mean_intervention_max_milli": 1000,
+  "zero_intervention_min_milli": 750,
+  "cost_ratio_max_milli": 1500,
+  "statistic": "nearest_rank",
+  "regression_window_secs": 604800,
+  "parallel_window_secs": 1800,
+  "parallel_min_active_claims": 3,
+  "parallel_gap_tolerance_secs": 300,
+  "price_table_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "control_group_schema_revision": "m5-control-1",
+  "size_rule_revision": "m5-size-1",
+  "route_version": "no_copilot",
+  "tier_set_revision": "",
+  "tier_set_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "command_map": [],
+  "envelope": {
+    "per_harness": [
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon",
+        "profile": "google-vertex",
+        "limit": {
+          "unit": "kilo_tokens",
+          "value": 10000
+        }
+      },
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5",
+        "profile": null,
+        "limit": {
+          "unit": "weekly_quota_basis_points",
+          "value": 10000
+        }
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5",
+        "profile": null,
+        "limit": {
+          "unit": "weekly_quota_basis_points",
+          "value": 10000
+        }
+      }
+    ],
+    "claude_kilo_tokens_per_basis_point": [
+      [
+        {
+          "harness": "claude",
+          "model": "claude-haiku-5-5"
+        },
+        1000
+      ],
+      [
+        {
+          "harness": "claude",
+          "model": "claude-sonnet-5-5"
+        },
+        1000
+      ]
+    ],
+    "per_claim_job_max": 24,
+    "warn_basis_points": 8000,
+    "suspend_basis_points": 10000,
+    "max_consecutive_429": 6,
+    "cooldown_secs": 300,
+    "throttle_suspend_secs": 7200
+  },
+  "lane_caps": {
+    "coverage": 6,
+    "fault_injection": 14
+  },
+  "skip_cap": 1,
+  "break_glass_readiness_threshold": 2,
+  "rc_subset_fixtures": [
+    "F-CT6",
+    "F-EGR8"
+  ],
+  "follow_up_issue_authors": [
+    "fixture-owner"
+  ],
+  "follow_up_check_max_age_secs": 86400,
+  "break_glass_event_gap_secs": 1800,
+  "child_allowance_cap": null,
+  "judgment_outbound_revision": "m5-outbound-1"
+}

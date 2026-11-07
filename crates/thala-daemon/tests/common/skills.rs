@@ -130,24 +130,29 @@ fn create_junction(target: &Path, link: &Path) -> io::Result<()> {
     }
 }
 
-/// Upper bound on `ETXTBSY` retries in `spawn_retrying_text_file_busy`, 10 ms apart.
+/// Upper bound on retries after the initial `ETXTBSY` attempt, 10 ms apart.
 const TEXT_FILE_BUSY_RETRIES: u32 = 50;
+
+/// Retries an operation only for `ETXTBSY`, for at most 51 total attempts.
+pub fn retry_text_file_busy<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match operation() {
+            Err(error) if is_text_file_busy(&error) && retries < TEXT_FILE_BUSY_RETRIES => {
+                retries += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
 
 /// Spawns `command`, retrying only `ETXTBSY`. A fork running on another thread of this process
 /// can inherit the writable descriptor of a script that was just written, and the inherited copy
 /// stays open until that child execs, so the script's own exec can fail briefly. Renaming the
 /// script does not avoid this, because the inherited descriptor refers to the same inode.
 fn spawn_retrying_text_file_busy(command: &mut Command) -> io::Result<Child> {
-    let mut attempts = 0;
-    loop {
-        match command.spawn() {
-            Err(error) if is_text_file_busy(&error) && attempts < TEXT_FILE_BUSY_RETRIES => {
-                attempts += 1;
-                thread::sleep(Duration::from_millis(10));
-            }
-            result => return result,
-        }
-    }
+    retry_text_file_busy(|| command.spawn())
 }
 
 #[cfg(unix)]

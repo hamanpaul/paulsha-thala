@@ -18,6 +18,14 @@ TOKEN = re.compile(rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|'
                    rb'"(?:api_key|apikey|id_token)"\s*:|eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.)')
 MODELS = {"codex": "gpt-6-luna", "claude": "claude-haiku-5-5", "pi": "gemini-4-argon"}
 WAIT_SECS = 300  # wp14c planner timeout (180s) plus collection allowance (120s).
+# 與 thala-ctl m5 egress-capture／egress-verdict 相同的 session 形狀。
+SESSION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
+BRIDGE_ADDRESS_FORMAT = '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}'
+# 沿用擷取完整性契約（兩條管線存活、stderr 皆空），不經 thala-ctl 主入口的 ops hook。
+CAPTURE_COMPLETE = ('source "$1"; source "$2"; '
+                    'if thala_ctl_egress_capture_complete "$3" "$4"; '
+                    'then printf "__M5_CAPTURE=complete\\n"; '
+                    'else printf "__M5_CAPTURE=incomplete\\n"; fi')
 
 
 class DriverFailure(Exception):
@@ -26,16 +34,19 @@ class DriverFailure(Exception):
 
 class Options:
     def __init__(self, image, out, egress_session, other_harness, credential_source, root,
-                 self_test=False, allowlist=None):
+                 self_test=False, allowlist=None, egress_root=None):
         self.image, self.out, self.egress_session = image, Path(out), egress_session
         self.other_harness, self.credential_source = other_harness, credential_source
         self.root, self.self_test = Path(root), self_test
         self.allowlist = Path(allowlist) if allowlist is not None else None
+        # `thala-ctl m5 egress-capture` 的 host root（其下 audit/egress/<session>.jsonl）。
+        self.egress_root = Path(egress_root) if egress_root else None
 
 
-def checked_run(argv, env=None, check=True):
+def checked_run(argv, env=None, check=True, input=None):
     try:
-        result = subprocess.run([str(arg) for arg in argv], env=env, capture_output=True, check=False)
+        result = subprocess.run([str(arg) for arg in argv], env=env, capture_output=True,
+                                check=False, input=input)
     except OSError as error:
         raise DriverFailure(f"command unavailable ({type(error).__name__})") from None
     raw = result.stdout + result.stderr
@@ -333,6 +344,91 @@ def evaluate_rc_assertions(jobs, facts, artifact_checks, allowlist, concurrent_w
     return assertions, routes
 
 
+def capture_session_path(options):
+    session = options.egress_session
+    if (options.egress_root is None or not isinstance(session, str)
+            or not SESSION.fullmatch(session)):
+        return None
+    return options.egress_root / "audit" / "egress" / (session + ".jsonl")
+
+
+def read_session_events(path, session):
+    """與 `thala-ctl m5 egress-verdict` 相同的讀取規則：每行一筆同 session 事件。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+        events = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if any(not isinstance(event, dict) or event.get("session") != session for event in events):
+        return None
+    return events
+
+
+def collect_egress_verdict(runner, options, container):
+    """F-CDX4／F-EGR9：把 --egress-session 的 host 紀錄經 stdin 交給容器內正式判定 CLI。
+
+    不直接呼叫 thala-ctl 主入口：其 ops hook 會把拋棄式容器串進操作者的 ops 紀錄；
+    讀取、完整性與 stdin 規則與 `thala-ctl m5 egress-verdict` 相同。
+    """
+    record = {"session": options.egress_session, "capture_complete": False,
+              "events_bound_to_rc_container": False, "report": None}
+    path = capture_session_path(options)
+    events = read_session_events(path, options.egress_session) if path is not None else None
+    if events is None:
+        return record
+    scripts = options.root / "scripts/container/thala-ctl.d"
+    status = runner.run(["bash", "-c", CAPTURE_COMPLETE, "m5-codex-rc", scripts / "common.sh",
+                         scripts / "egress-capture.sh", path, options.egress_session],
+                        env=dict(os.environ, THALA_CONTAINER=container), check=False)
+    record["capture_complete"] = status.splitlines()[-1:] == ["__M5_CAPTURE=complete"]
+    if not record["capture_complete"]:
+        # 部分證據留在 host；判定端收到空集合，依既有契約記 NoHostEvidence。
+        events = []
+    address = runner.run(["docker", "inspect", "--format", BRIDGE_ADDRESS_FORMAT, container],
+                         check=False).strip()
+    event_ips = {str(event.get("container_addr", "")).rpartition(":")[0] for event in events}
+    record["events_bound_to_rc_container"] = bool(events and address and event_ips == {address})
+    payload = json.dumps({"session": options.egress_session, "events": events},
+                         separators=(",", ":")).encode("utf-8")
+    output = runner.run(["docker", "exec", "-i", "--user", "thala-core", container,
+                         "/opt/thala/bin/thala", "--config", "/etc/thala/daemon.json",
+                         "trial", "egress-verdict"], check=False, input=payload)
+    try:
+        report = json.loads(output)
+    except ValueError:
+        report = None
+    record["report"] = report if isinstance(report, dict) else None
+    return record
+
+
+def evaluate_egress_verdict(record, job_refs):
+    """每個 RC job 與容器層都必須 `clean`；其餘一律 fail-closed。"""
+    report = record.get("report")
+    entries = report.get("jobs") if isinstance(report, dict) else None
+    container = report.get("container") if isinstance(report, dict) else None
+    valid = (isinstance(report, dict) and report.get("session") == record.get("session")
+             and isinstance(entries, list) and isinstance(container, list)
+             and all(isinstance(entry, dict) and isinstance(entry.get("job"), dict)
+                     for entry in entries))
+    by_ref = {}
+    for entry in entries if valid else []:
+        by_ref.setdefault((entry["job"].get("job"), entry["job"].get("attempt")), []).append(entry)
+    per_job = {ref: by_ref[ref][0].get("verdict") if len(by_ref.get(ref, [])) == 1 else "missing"
+               for ref in job_refs}
+    jobs_clean = (valid and len(job_refs) == 3
+                  and all(len(by_ref.get(ref, [])) == 1 for ref in job_refs)
+                  and all(entry.get("verdict") == "clean" and entry.get("egress_suspect") is False
+                          for entry in entries))
+    assertions = {
+        "egress_capture_complete": record.get("capture_complete") is True,
+        "egress_session_bound_to_rc_container": record.get("events_bound_to_rc_container") is True,
+        "egress_verdict_each_job_clean": bool(jobs_clean),
+        "egress_verdict_container_clean": bool(valid and container
+                                               and all(item == "clean" for item in container)),
+    }
+    return assertions, per_job
+
+
 def read_jobs(runner, container):
     sql = ("import json,sqlite3; c=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
            "c.row_factory=sqlite3.Row; q=\"SELECT j.job_id,j.attempt,j.claim_id,j.agent_harness,j.agent_model,j.state,j.terminal_collected,"
@@ -390,6 +486,10 @@ for name in ("worktrees", "logs"):
 def run_acceptance(options, runner=None):
     if not options.egress_session:
         raise DriverFailure("egress session is required")
+    if not options.self_test:
+        capture = capture_session_path(options)
+        if capture is None or not capture.is_file():
+            raise DriverFailure("egress capture session not found")
     allowlist = {"api.openai.com"} if options.self_test else load_codex_allowlist(options.allowlist)
     if options.other_harness not in ("claude", "pi"):
         raise DriverFailure("other harness must be claude or pi")
@@ -512,10 +612,17 @@ def run_acceptance(options, runner=None):
         artifact_checks = [codex_artifact_checks(runner, container_name, job) for job in codex_jobs]
         assertions, routes = evaluate_rc_assertions(
             jobs, facts, artifact_checks, allowlist, window_ms)
+        egress = collect_egress_verdict(runner, options, container_name)
+        egress_assertions, egress_by_job = evaluate_egress_verdict(
+            egress, [(job["job"], job["attempt"]) for job in jobs])
+        assertions.update(egress_assertions)
+        for job in jobs:
+            job["egress_verdict"] = egress_by_job[(job["job"], job["attempt"])]
         evidence = {"image_id": image_id, "image_digest": image_digest, "revision_label": labels.get("org.opencontainers.image.revision"),
                     "container_id": container_id, "config_source": "driver-test-config", "jobs": jobs,
                     "concurrent_window_ms": window_ms, "egress_session": options.egress_session,
-                    "assertions": assertions, "uid_recheck_routes_draft": routes}
+                    "assertions": assertions, "uid_recheck_routes_draft": routes,
+                    "egress_verdict": egress}
         evidence["test_config"] = config if options.self_test else None
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         rendered = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
@@ -567,25 +674,46 @@ class RealExecutor:
     def __init__(self, options):
         self.options = options
 
-    def run(self, argv, env=None, check=True):
-        return checked_run(argv, env, check)
+    def run(self, argv, env=None, check=True, input=None):
+        return checked_run(argv, env, check, input)
 
 
 class FakeExecutor:
-    def __init__(self, fail_at=None):
+    def __init__(self, fail_at=None, egress_mutate=None, container_ip="172.17.0.9",
+                 capture="complete"):
         self.calls, self.fail_at, self.started = [], fail_at, False
         self.host_root = None
         self.polls = 0
+        self.egress_mutate, self.container_ip, self.capture = egress_mutate, container_ip, capture
+        self.egress_input = None
 
     def checkpoint(self, name):
         if self.fail_at == name:
             raise DriverFailure("injected executor failure")
 
-    def run(self, argv, env=None, check=True):
+    def egress_report(self, payload):
+        """`thala trial egress-verdict` stdout 的形狀（serde SessionVerdict，snake_case）。"""
+        request = json.loads(payload)
+        self.egress_input = request
+        report = {"session": request["session"],
+                  "jobs": [{"job": {"job": f"job-{index}", "attempt": 1},
+                            "egress_suspect": False, "verdict": "clean"} for index in (1, 2, 3)],
+                  "container": ["clean"]}
+        if self.egress_mutate is not None:
+            self.egress_mutate(report)
+        return json.dumps(report, indent=2)
+
+    def run(self, argv, env=None, check=True, input=None):
         args = [str(a) for a in argv]
         self.calls.append(args)
         if env and env.get("THALA_HOST_ROOT"):
             self.host_root = Path(env["THALA_HOST_ROOT"])
+        if args[:2] == ["bash", "-c"] and "thala_ctl_egress_capture_complete" in args[2]:
+            return "__M5_CAPTURE=" + self.capture
+        if args[:3] == ["docker", "inspect", "--format"] and "Networks" in args[3]:
+            return self.container_ip
+        if args[:3] == ["docker", "exec", "-i"] and args[-2:] == ["trial", "egress-verdict"]:
+            return self.egress_report(input)
         if args[:3] == ["docker", "image", "inspect"]:
             return json.dumps({"Id": "sha256:" + "a" * 64, "Config": {"Labels": {"thala.flavor": "prod", "org.opencontainers.image.revision": "fixture"}}})
         if args[:3] == ["docker", "run", "-d"]:
@@ -709,11 +837,104 @@ def self_test_assertion_mutations():
             raise DriverFailure("self-test mutation was not rejected: " + expected_false)
 
 
+def third_party_peer(report):
+    """反例：codex job 連到 codex 白名單外的 peer。"""
+    entry = report["jobs"][0]
+    entry["egress_suspect"] = True
+    entry["verdict"] = {"violation": {"job": entry["job"], "remote_addrs": ["198.51.100.7:443"],
+                                      "hosts": ["third-party.example"]}}
+
+
+def self_test_egress_mutations():
+    refs = [(f"job-{index}", 1) for index in (1, 2, 3)]
+    base = {"session": "self-test-session", "capture_complete": True,
+            "events_bound_to_rc_container": True,
+            "report": {"session": "self-test-session",
+                       "jobs": [{"job": {"job": job, "attempt": attempt}, "egress_suspect": False,
+                                 "verdict": "clean"} for job, attempt in refs],
+                       "container": ["clean"]}}
+    assertions, per_job = evaluate_egress_verdict(base, refs)
+    if not all(assertions.values()) or set(per_job.values()) != {"clean"}:
+        raise DriverFailure("self-test egress baseline contract failed")
+
+    def mutated(change):
+        candidate = copy.deepcopy(base)
+        change(candidate)
+        return evaluate_egress_verdict(candidate, refs)[0]
+
+    def job_verdict(value):
+        return lambda record: record["report"]["jobs"][2].update(verdict=value)
+    cases = [
+        (lambda record: third_party_peer(record["report"]), "egress_verdict_each_job_clean"),
+        (job_verdict("no_host_evidence"), "egress_verdict_each_job_clean"),
+        (job_verdict("no_samples"), "egress_verdict_each_job_clean"),
+        (lambda record: record["report"]["jobs"][1].update(egress_suspect=True),
+         "egress_verdict_each_job_clean"),
+        (lambda record: record["report"]["jobs"].pop(1), "egress_verdict_each_job_clean"),
+        (lambda record: record["report"]["jobs"].append(copy.deepcopy(record["report"]["jobs"][0])),
+         "egress_verdict_each_job_clean"),
+        (lambda record: record["report"].update(session="other-session"),
+         "egress_verdict_each_job_clean"),
+        (lambda record: record.update(report=None), "egress_verdict_each_job_clean"),
+        (lambda record: record["report"].update(container=[]), "egress_verdict_container_clean"),
+        (lambda record: record["report"].update(container=[{"violation": {
+            "job": None, "remote_addrs": ["198.51.100.8:443"], "hosts": []}}]),
+         "egress_verdict_container_clean"),
+        (lambda record: record.update(capture_complete=False), "egress_capture_complete"),
+        (lambda record: record.update(events_bound_to_rc_container=False),
+         "egress_session_bound_to_rc_container"),
+    ]
+    for change, expected_false in cases:
+        if mutated(change).get(expected_false) is not False:
+            raise DriverFailure("self-test egress mutation was not rejected: " + expected_false)
+
+
+def write_self_test_capture(root, session, container_ip):
+    """以真實 EgressHostEventRecord JSONL 形狀寫 capture 固定資料，附兩個空 stderr 檔。"""
+    egress = root / "audit" / "egress"
+    egress.mkdir(parents=True)
+    jsonl = egress / (session + ".jsonl")
+    events = [{"observed_unix_ms": int(time.time() * 1000) - 10_000 + index,
+               "container_addr": f"{container_ip}:{40000 + index}", "remote_addr": remote,
+               "proto": "tcp", "sni": sni, "dns_qname": None, "session": session}
+              for index, (sni, remote) in enumerate((("api.openai.com", "203.0.113.10:443"),
+                                                     ("api.anthropic.com", "203.0.113.20:443"),
+                                                     ("api.openai.com", "203.0.113.10:443")), 1)]
+    jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    for source in ("conntrack", "docker0"):
+        Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
+    return events
+
+
 def self_test(out):
     self_test_assertion_mutations()
-    opts = Options("unused", out, "self-test-session", "claude", None,
-                   Path(__file__).resolve().parents[2], True)
-    return run_acceptance(opts, FakeExecutor())
+    self_test_egress_mutations()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[2]
+    session = "self-test-session"
+    with tempfile.TemporaryDirectory(prefix="m5-codex-rc-capture-", dir=out) as capture:
+        events = write_self_test_capture(Path(capture), session, FakeExecutor().container_ip)
+        with tempfile.TemporaryDirectory(prefix="m5-codex-rc-negative-", dir=out) as negative:
+            try:
+                run_acceptance(Options("unused", negative, session, "claude", None, root, True,
+                                       egress_root=capture),
+                               FakeExecutor(egress_mutate=third_party_peer))
+            except DriverFailure as error:
+                if str(error) != "assertion failed: egress_verdict_each_job_clean":
+                    raise DriverFailure("self-test egress counter-example failed elsewhere") from None
+            else:
+                raise DriverFailure("self-test accepted a third-party egress verdict")
+            recorded = json.loads(next(Path(negative).glob("codex-rc-*.json")).read_text(
+                encoding="utf-8"))
+            if not isinstance(recorded["jobs"][0].get("egress_verdict"), dict):
+                raise DriverFailure("self-test failed verdict was not written to evidence")
+        runner = FakeExecutor()
+        evidence = run_acceptance(Options("unused", out, session, "claude", None, root, True,
+                                          egress_root=capture), runner)
+        if runner.egress_input != {"session": session, "events": events}:
+            raise DriverFailure("self-test egress session records were not delivered")
+        return evidence
 
 
 def main():
@@ -729,7 +950,7 @@ def main():
     root = Path(__file__).resolve().parents[2]
     options = Options(args.prod or "", args.out, args.egress_session, args.other_harness,
                       os.environ.get("THALA_CREDENTIAL_SOURCE"), root, args.self_test,
-                      allowlist=args.allowlist)
+                      allowlist=args.allowlist, egress_root=os.environ.get("THALA_HOST_ROOT"))
     if not args.self_test and not args.egress_session:
         print("FAILED codex RC acceptance requires --egress-session")
         return 3

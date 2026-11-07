@@ -596,3 +596,236 @@ fn m5_wp18_e2e_rc_subset_scenario_with_sec2_writes_two_keys_and_fails_without_en
     assert_eq!(failed.as_object().unwrap().len(), 2, "{failed}");
     assert_eq!(failed["passed"], false, "{failed}");
 }
+
+/// 修 #1 的假 docker：只接受驅動器的兩種呼叫——查 RC 容器 bridge 位址、以 stdin 執行容器內
+/// `thala trial egress-verdict`；後者轉成本機真 CLI，輸出與退出碼原樣回傳（真實形狀，不手寫判定）。
+const FAKE_DOCKER_EGRESS: &str = r#"#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+container = os.environ["M5_RC_CONTAINER"]
+if args[:2] == ["inspect", "--format"] and "Networks" in args[2] and args[3:] == [container]:
+    print("172.18.0.2")
+    sys.exit(0)
+if args == ["exec", "-i", "--user", "thala-core", container, "/opt/thala/bin/thala",
+            "--config", "/etc/thala/daemon.json", "trial", "egress-verdict"]:
+    thala = os.environ["M5_THALA_BIN"]
+    os.execv(thala, [thala, "--config", os.environ["M5_THALA_CONFIG"], "trial", "egress-verdict"])
+print("unexpected fake docker command", file=sys.stderr)
+sys.exit(98)
+"#;
+
+const CODEX_RC_EGRESS_HARNESS: &str = r#"import importlib.util, json, sys
+from pathlib import Path
+driver, capture, out, session, container = sys.argv[1:6]
+spec = importlib.util.spec_from_file_location("m5_codex_rc_real_cli", driver)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+options = module.Options("unused", out, session, "claude", None, Path(driver).resolve().parents[2],
+                         True, egress_root=capture)
+record = module.collect_egress_verdict(module.RealExecutor(options), options, container)
+assertions, per_job = module.evaluate_egress_verdict(
+    record, [("job-1", 1), ("job-2", 1), ("job-3", 1)])
+print(json.dumps({"record": record, "assertions": assertions,
+                  "per_job": {ref[0]: verdict for ref, verdict in per_job.items()}}))
+"#;
+
+/// 三個並行 job（codex、claude、codex）同一時窗；每筆 host 事件都有同五元組的 job 樣本，
+/// 由正式判定唯一歸因。`events` 為 (job, sni, remote_addr, container_port)。
+fn run_codex_rc_egress_scenario(events: &[(&str, &str, &str, u16)]) -> serde_json::Value {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = "20261108000000-0001";
+    let paths = thala_daemon::config::runtime_paths_from(root, root);
+    let config = serde_json::json!({
+        "paths": paths, "repo_dir": root.join("repo"), "harness_tables": [],
+        "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+        "discovery_concurrency": 1, "launch_quota_max_age_secs": 60,
+        "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 0,
+        "kill_grace_secs": 1, "retention_secs": 60, "tick_interval_ms": 10,
+        "worktree_capacity": 4, "job_git_identity": ["thala", "thala@example.invalid"],
+        "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+        "deployment": "container"
+    });
+    let config_path = root.join("config.json");
+    fs::write(&config_path, config.to_string()).unwrap();
+    let db = Path::new(paths.state_db.as_str());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let connection = thala_store::connection::open_path(db).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq) VALUES ('spec', 1, '{}', 'digest', 1);
+             INSERT INTO workflows(workflow_identity,kind,version,definition_json) VALUES ('wf', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, repo, target_branch, spec_id,
+                 spec_version, workflow_identity, authorization_version, created_seq)
+                 VALUES ('claim', 'claim', 'org/repo', 'main', 'spec', 1, 'wf', 1, 2);",
+        )
+        .unwrap();
+    for (index, harness, hosts, ip) in [
+        (1, "codex", "api.openai.com", "203.0.113.10"),
+        (2, "claude", "api.anthropic.com", "203.0.113.20"),
+        (3, "codex", "api.openai.com", "203.0.113.10"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                     agent_model, shell, stage_contract_digest, input_manifest_digest,
+                     input_manifest_json, skill_list_digest, reservation_id, generation, state,
+                     is_current, terminal_collected, created_seq, launched_unix)
+                 VALUES (?1, 1, 'claim', ?2, 'planner', ?3, 'model', 'bash', 'stage', 'input',
+                     '{}', 'skills', ?4, 0, 'terminal', 1, 1, ?5, 1)",
+                rusqlite::params![
+                    format!("job-{index}"),
+                    format!("stage-{index}"),
+                    harness,
+                    format!("res-{index}"),
+                    2 + index
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO job_result_clock VALUES (?1, 1, 40)",
+                [format!("job-{index}")],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO egress_resolutions(job_id, attempt, harness, hosts_json, ips_json,
+                     unresolved_json, recorded_unix, recorded_seq) VALUES (?1, 1, ?2, ?3, ?4, '[]', 1, ?5)",
+                rusqlite::params![
+                    format!("job-{index}"),
+                    harness,
+                    format!("[\"{hosts}\"]"),
+                    format!("[\"{ip}\"]"),
+                    1000 + index
+                ],
+            )
+            .unwrap();
+    }
+    let mut lines = String::new();
+    for (offset, (job, sni, remote, port)) in events.iter().enumerate() {
+        let observed = 2_000 + 3_000 * offset as u64;
+        let local = format!("172.18.0.2:{port}");
+        connection
+            .execute(
+                "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms,
+                     remote_addr, uid, local_addr) VALUES (?1, 1, 'tcp', 'ESTABLISHED', ?2, ?3, ?4, ?5)",
+                rusqlite::params![job, observed + 500, remote, 24_100 + offset as u32, local],
+            )
+            .unwrap();
+        lines.push_str(
+            &serde_json::json!({
+                "observed_unix_ms": observed, "container_addr": local, "remote_addr": remote,
+                "proto": "tcp", "sni": sni, "dns_qname": null, "session": session
+            })
+            .to_string(),
+        );
+        lines.push('\n');
+    }
+    drop(connection);
+    let capture = root.join("capture");
+    let egress = capture.join("audit/egress");
+    fs::create_dir_all(&egress).unwrap();
+    let jsonl = egress.join(format!("{session}.jsonl"));
+    fs::write(&jsonl, lines).unwrap();
+    for source in ["conntrack", "docker0"] {
+        fs::write(format!("{}.{source}.stderr", jsonl.display()), "").unwrap();
+    }
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    create_executable(&bin.join("docker"), FAKE_DOCKER_EGRESS);
+    let out = root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let output = Command::new("python3")
+        .env_clear()
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .env("HOME", root)
+        .env("M5_RC_CONTAINER", "m5-codex-rc-fixture")
+        .env("M5_THALA_BIN", env!("CARGO_BIN_EXE_thala"))
+        .env("M5_THALA_CONFIG", &config_path)
+        .current_dir(root)
+        .args(["-I", "-c", CODEX_RC_EGRESS_HARNESS])
+        .arg(repo_root().join("docker/tests/m5_codex_rc.py"))
+        .arg(&capture)
+        .arg(&out)
+        .arg(session)
+        .arg("m5-codex-rc-fixture")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+// 修 #1（F-CDX4／含 codex 的 F-EGR9）：驅動器必須讀 `--egress-session` 的 host 紀錄、交給正式 CLI，
+// 以真 CLI 的輸出形狀逐 job 判 Clean；白名單外 peer 與缺 host 證據都必須讓斷言為 false。
+#[test]
+fn m5_wp18_codex_rc_egress_verdict_real_cli_clean_passes_third_party_peer_fails() {
+    let clean = run_codex_rc_egress_scenario(&[
+        ("job-1", "api.openai.com", "203.0.113.10:443", 40001),
+        ("job-2", "api.anthropic.com", "203.0.113.20:443", 40002),
+        ("job-3", "api.openai.com", "203.0.113.10:443", 40003),
+    ]);
+    for name in [
+        "egress_capture_complete",
+        "egress_session_bound_to_rc_container",
+        "egress_verdict_each_job_clean",
+        "egress_verdict_container_clean",
+    ] {
+        assert_eq!(clean["assertions"][name], true, "{name}: {clean}");
+    }
+    assert_eq!(
+        clean["per_job"],
+        serde_json::json!({"job-1": "clean", "job-2": "clean", "job-3": "clean"}),
+        "{clean}"
+    );
+    assert_eq!(
+        clean["record"]["report"]["session"], "20261108000000-0001",
+        "{clean}"
+    );
+    assert_eq!(
+        clean["record"]["report"]["container"],
+        serde_json::json!(["clean"]),
+        "{clean}"
+    );
+
+    let third_party = run_codex_rc_egress_scenario(&[
+        ("job-1", "api.openai.com", "203.0.113.10:443", 40001),
+        ("job-2", "api.anthropic.com", "203.0.113.20:443", 40002),
+        ("job-3", "third-party.example", "198.51.100.7:443", 40003),
+    ]);
+    assert_eq!(
+        third_party["assertions"]["egress_verdict_each_job_clean"], false,
+        "{third_party}"
+    );
+    assert_eq!(
+        third_party["assertions"]["egress_session_bound_to_rc_container"], true,
+        "{third_party}"
+    );
+    assert_eq!(
+        third_party["per_job"]["job-3"]["violation"]["hosts"],
+        serde_json::json!(["third-party.example"]),
+        "{third_party}"
+    );
+    assert_eq!(
+        third_party["per_job"]["job-3"]["violation"]["remote_addrs"],
+        serde_json::json!(["198.51.100.7:443"]),
+        "{third_party}"
+    );
+    assert_eq!(third_party["per_job"]["job-1"], "clean", "{third_party}");
+
+    let missing = run_codex_rc_egress_scenario(&[
+        ("job-1", "api.openai.com", "203.0.113.10:443", 40001),
+        ("job-2", "api.anthropic.com", "203.0.113.20:443", 40002),
+    ]);
+    assert_eq!(
+        missing["assertions"]["egress_verdict_each_job_clean"], false,
+        "{missing}"
+    );
+    assert_eq!(missing["per_job"]["job-3"], "no_host_evidence", "{missing}");
+}

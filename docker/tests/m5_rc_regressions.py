@@ -340,5 +340,163 @@ class CodexRcRegressions(unittest.TestCase):
             self.assertFalse(runner.host_root.exists())
 
 
+class CodexRcEgressVerdictRegressions(unittest.TestCase):
+    """修 #1：F-CDX4／含 codex 的 F-EGR9 必須逐 job 取得正式判定 Clean，不再以設定比設定。"""
+
+    SESSION = "20261108000000-0001"
+    CONTAINER_IP = "172.17.0.9"
+
+    @classmethod
+    def setUpClass(cls):
+        driver_path = ROOT / "docker" / "tests" / "m5_codex_rc.py"
+        spec = importlib.util.spec_from_file_location("m5_codex_rc_egress_test", driver_path)
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+
+    def write_capture(self, root, events=None, session=None):
+        session = session or self.SESSION
+        egress = Path(root) / "audit" / "egress"
+        egress.mkdir(parents=True)
+        if events is None:
+            events = [
+                {"observed_unix_ms": 1_700_000_001_000, "container_addr": self.CONTAINER_IP + ":40001",
+                 "remote_addr": "203.0.113.10:443", "proto": "tcp", "sni": "api.openai.com",
+                 "dns_qname": None, "session": session},
+                {"observed_unix_ms": 1_700_000_002_000, "container_addr": self.CONTAINER_IP + ":40002",
+                 "remote_addr": "203.0.113.20:443", "proto": "tcp", "sni": "api.anthropic.com",
+                 "dns_qname": None, "session": session},
+            ]
+        jsonl = egress / (session + ".jsonl")
+        jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        for source in ("conntrack", "docker0"):
+            Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
+        return events
+
+    def run_flow(self, runner, capture_root, out):
+        return self.module.run_acceptance(self.module.Options(
+            image="sha256:" + "a" * 64, out=Path(out), egress_session=self.SESSION,
+            other_harness="claude", credential_source=None, root=ROOT, self_test=True,
+            egress_root=capture_root), runner=runner)
+
+    def failing_flow(self, runner, expected_assertion):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            self.write_capture(capture)
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_flow(runner, capture, out)
+            self.assertEqual(str(raised.exception), "assertion failed: " + expected_assertion)
+            evidence = json.loads(next(Path(out).glob("codex-rc-*.json")).read_text(encoding="utf-8"))
+            self.assertIs(evidence["assertions"][expected_assertion], False)
+            self.assertTrue(any("container rm" in " ".join(call) for call in runner.calls))
+            return evidence
+
+    def test_m5_wp18_codex_rc_third_party_peer_verdict_fails_and_is_recorded(self):
+        def third_party(report):
+            entry = report["jobs"][0]
+            entry["egress_suspect"] = True
+            entry["verdict"] = {"violation": {"job": entry["job"],
+                                              "remote_addrs": ["198.51.100.7:443"],
+                                              "hosts": ["third-party.example"]}}
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=third_party),
+                                     "egress_verdict_each_job_clean")
+        self.assertEqual(evidence["jobs"][0]["egress_verdict"]["violation"]["hosts"],
+                         ["third-party.example"])
+        self.assertEqual(evidence["jobs"][1]["egress_verdict"], "clean")
+        self.assertEqual(evidence["egress_verdict"]["report"]["session"], self.SESSION)
+
+    def test_m5_wp18_codex_rc_no_host_evidence_or_no_samples_fails(self):
+        for verdict in ("no_host_evidence", "no_samples"):
+            with self.subTest(verdict=verdict):
+                def mutate(report, verdict=verdict):
+                    report["jobs"][2]["verdict"] = verdict
+                evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=mutate),
+                                             "egress_verdict_each_job_clean")
+                self.assertEqual(evidence["jobs"][2]["egress_verdict"], verdict)
+
+    def test_m5_wp18_codex_rc_container_verdict_must_be_clean(self):
+        def bypass(report):
+            report["container"] = [{"judgment_proxy_bypass": {"local_addrs": ["172.17.0.9:40100"],
+                                                              "hosts": ["api.typesafe.ai"]}}]
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=bypass),
+                                     "egress_verdict_container_clean")
+        self.assertIn("judgment_proxy_bypass", evidence["egress_verdict"]["report"]["container"][0])
+
+    def test_m5_wp18_codex_rc_reads_egress_session_records_into_container_cli(self):
+        runner = self.module.FakeExecutor()
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            events = self.write_capture(capture)
+            evidence = self.run_flow(runner, capture, out)
+        self.assertEqual(runner.egress_input, {"session": self.SESSION, "events": events})
+        cli = [call for call in runner.calls if call[-2:] == ["trial", "egress-verdict"]]
+        self.assertEqual(len(cli), 1)
+        self.assertEqual(cli[0][:5], ["docker", "exec", "-i", "--user", "thala-core"])
+        complete = [call for call in runner.calls
+                    if "thala_ctl_egress_capture_complete" in " ".join(call)]
+        self.assertEqual(len(complete), 1)
+        self.assertTrue(complete[0][-2].endswith("audit/egress/" + self.SESSION + ".jsonl"))
+        self.assertEqual(complete[0][-1], self.SESSION)
+        self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+        for name in ("egress_capture_complete", "egress_session_bound_to_rc_container",
+                     "egress_verdict_each_job_clean", "egress_verdict_container_clean"):
+            self.assertIs(evidence["assertions"][name], True, name)
+
+    def test_m5_wp18_codex_rc_incomplete_capture_sends_empty_events(self):
+        runner = self.module.FakeExecutor(capture="incomplete")
+        self.failing_flow(runner, "egress_capture_complete")
+        self.assertEqual(runner.egress_input["events"], [])
+
+    def test_m5_wp18_codex_rc_session_from_other_container_fails(self):
+        self.failing_flow(self.module.FakeExecutor(container_ip="172.17.0.44"),
+                          "egress_session_bound_to_rc_container")
+
+    def test_m5_wp18_codex_rc_report_for_other_session_or_missing_job_fails(self):
+        def other_session(report):
+            report["session"] = "20261108000000-0002"
+
+        def missing_job(report):
+            del report["jobs"][1]
+
+        def suspect_history(report):
+            report["jobs"][1]["egress_suspect"] = True
+        for mutate in (other_session, missing_job, suspect_history):
+            with self.subTest(mutate=mutate.__name__):
+                self.failing_flow(self.module.FakeExecutor(egress_mutate=mutate),
+                                  "egress_verdict_each_job_clean")
+
+    def test_m5_wp18_codex_rc_session_line_mismatch_is_unreadable(self):
+        record = None
+        with tempfile.TemporaryDirectory() as capture:
+            events = self.write_capture(capture)
+            events[0]["session"] = "20261108000000-0009"
+            jsonl = Path(capture) / "audit" / "egress" / (self.SESSION + ".jsonl")
+            jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+            options = self.module.Options("unused", capture, self.SESSION, "claude", None, ROOT,
+                                          True, egress_root=capture)
+            runner = self.module.FakeExecutor()
+            record = self.module.collect_egress_verdict(runner, options, "m5-codex-rc-fixture")
+        self.assertIsNone(record["report"])
+        self.assertFalse(any(call[-2:] == ["trial", "egress-verdict"] for call in runner.calls))
+        assertions, per_job = self.module.evaluate_egress_verdict(
+            record, [("job-1", 1), ("job-2", 1), ("job-3", 1)])
+        self.assertFalse(any(assertions.values()))
+        self.assertEqual(set(per_job.values()), {"missing"})
+
+    def test_m5_wp18_codex_rc_host_mode_requires_capture_session_file(self):
+        env = {key: value for key, value in os.environ.items() if key != "THALA_HOST_ROOT"}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "host", "--prod", "unused", "--out", temp_dir, "--egress-session", self.SESSION],
+                capture_output=True, text=True, check=False, timeout=10, env=env)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("egress capture session not found", result.stdout)
+            env["THALA_HOST_ROOT"] = temp_dir
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "host", "--prod", "unused", "--out", temp_dir, "--egress-session", "../escape"],
+                capture_output=True, text=True, check=False, timeout=10, env=env)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("egress capture session not found", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

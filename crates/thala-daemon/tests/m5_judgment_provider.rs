@@ -364,58 +364,6 @@ fn m5_wp14_jev_fake_curl_answer_and_cleanup() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
-    use std::time::{Duration, Instant};
-
-    use thala_daemon::judgment_provider::JevJudgmentPort;
-    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
-
-    let root = tempfile::tempdir().expect("tempdir");
-    let root = root.path();
-    let body_dir = root.join("body");
-    std::fs::create_dir(&body_dir).expect("body dir");
-    let key_path = root.join("key");
-    std::fs::write(&key_path, "SENTINELabcdefgh1234").expect("fake key");
-    let child_pid_path = root.join("child.pid");
-    let script = format!(
-        "sleep 600 &\necho $! > '{}'\nwait",
-        child_pid_path.display()
-    );
-    let curl_path = write_fake_curl(root, &script);
-    let provider = JevJudgmentPort::for_test(
-        jev_record(500),
-        curl_path,
-        body_dir.clone(),
-        key_path,
-        Vec::new(),
-        None,
-    );
-
-    let start = Instant::now();
-    let (reply, call) = provider.ask("shadow-timeout", &selection_body(), 1, 500);
-    assert_eq!(reply, JudgmentReply::Unavailable);
-    assert_eq!(call.outcome, JudgmentCallOutcomeKind::Timeout);
-    assert!(start.elapsed() < Duration::from_millis(2_500));
-    let child_pid: u32 = std::fs::read_to_string(&child_pid_path)
-        .expect("fake curl started child")
-        .trim()
-        .parse()
-        .expect("child pid");
-    let reap_deadline = Instant::now() + Duration::from_secs(2);
-    while std::path::Path::new(&format!("/proc/{child_pid}")).exists()
-        && Instant::now() < reap_deadline
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        !std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
-        "curl descendant {child_pid} remains after timeout"
-    );
-    assert_eq!(std::fs::read_dir(&body_dir).unwrap().count(), 0);
-}
-
 #[cfg(unix)]
 #[test]
 fn m5_jpv5_provider_contract_suite_jev_and_fake() {

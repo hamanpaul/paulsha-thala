@@ -78,11 +78,12 @@ pub(crate) fn spawn_shadow_worker(
     thread::Builder::new()
         .name("shadow-worker".into())
         .spawn(move || {
-            // 連線由 worker 自開；open 失敗也留待下一輪重試，不讓 worker 結束。
-            let mut connection = None;
             let mut state = WorkerState::default();
             while !stop.load(Ordering::Acquire) {
                 let started = std::time::Instant::now();
+                // 連線由 worker 每輪自開、輪末釋放：長駐連線會持有 store 的共享維護鎖，擋住備份還原。
+                // open 失敗也留待下一輪重試，不讓 worker 結束。
+                let mut connection = None;
                 let mut doctors = Vec::new();
                 if connection.is_none() {
                     match thala_store::connection::open_checked(
@@ -116,6 +117,7 @@ pub(crate) fn spawn_shadow_worker(
                         }
                     }
                 }
+                drop(connection);
                 doctor_sink(doctors);
                 while !stop.load(Ordering::Acquire) && started.elapsed() < poll {
                     thread::sleep(

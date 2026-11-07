@@ -20,6 +20,9 @@ use thala_domain::projection::{DoctorEntry, DoctorKind};
 use crate::config::DaemonConfig;
 
 mod hardening;
+pub use hardening::{harden_process, install_panic_hook, process_dumpable};
+mod runtime;
+pub use runtime::{JudgmentRuntimeReceipt, PROXY_BINARY};
 #[allow(dead_code)]
 mod jev;
 pub use jev::JevJudgmentPort;

@@ -628,3 +628,132 @@ fn m5_jpv5_provider_contract_suite_jev_and_fake() {
         &jev_cases,
     );
 }
+
+// ---- WP14-29：daemon 啟動接線（記憶體衛生、panic hook、worker 與代理啟停） ----
+
+const WP14_CHILD_ENV: &str = "THALA_WP14_29_CHILD";
+const WP14_SENTINEL: &str = "SENTINEL-KEY-wp14-29-abcdef0123456789";
+
+/// 以同一個測試二進位重跑指定測試作為子行程；子行程只在 `WP14_CHILD_ENV` 設定時執行本體。
+fn run_child(test_name: &str, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test exe"));
+    command
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(WP14_CHILD_ENV, "1");
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    command.output().expect("spawn child")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_wp14_hardening_sets_core_limit_and_dumpable() {
+    if std::env::var_os(WP14_CHILD_ENV).is_some() {
+        thala_daemon::judgment_provider::harden_process().expect("harden");
+        let limits = std::fs::read_to_string("/proc/self/limits").expect("limits");
+        let core = limits
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .expect("core line");
+        let fields: Vec<&str> = core.split_whitespace().collect();
+        // "Max core file size <soft> <hard> bytes"
+        assert_eq!(&fields[4..6], ["0", "0"], "{core}");
+        assert_eq!(
+            thala_daemon::judgment_provider::process_dumpable(),
+            Some(false)
+        );
+        println!("WP14_HARDEN_OK");
+        return;
+    }
+    let output = run_child("m5_wp14_hardening_sets_core_limit_and_dumpable", &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("WP14_HARDEN_OK"));
+    // 父行程未被改動：沒有呼叫 hardening 時 dumpable 仍為預設。
+    assert_ne!(
+        thala_daemon::judgment_provider::process_dumpable(),
+        Some(false)
+    );
+}
+
+#[test]
+fn m5_wp14_panic_hook_never_prints_key() {
+    struct Holder {
+        _key: String,
+    }
+    if std::env::var_os(WP14_CHILD_ENV).is_some() {
+        thala_daemon::judgment_provider::install_panic_hook();
+        let holder = Holder {
+            _key: WP14_SENTINEL.to_owned(),
+        };
+        // 非字串 payload：只能印佔位字樣，不得印 Debug。
+        let _ = std::panic::catch_unwind(|| {
+            std::panic::panic_any(WP14_SENTINEL.len());
+        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inside = &holder;
+            panic!("shadow worker boom");
+        }));
+        eprintln!("CHILD_DONE");
+        return;
+    }
+    let output = run_child(
+        "m5_wp14_panic_hook_never_prints_key",
+        &[("RUST_BACKTRACE", "1")],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("CHILD_DONE"), "{stderr}");
+    assert!(stderr.contains("panicked at"), "{stderr}");
+    assert!(stderr.contains("shadow worker boom"), "{stderr}");
+    assert!(!stderr.contains(WP14_SENTINEL), "{stderr}");
+    assert!(!stderr.contains("stack backtrace"), "{stderr}");
+}
+
+#[test]
+fn m5_wp14_proxy_not_started_without_registered_provider() {
+    use thala_daemon::judgment_provider::JudgmentRuntimeReceipt;
+    let root = tempfile::tempdir().expect("tempdir");
+    let proxy_binary = root.path().join("absent-judgment-proxy");
+    let mut config = daemon_config(root.path(), vec![], json!({}));
+    config.shadow_poll_secs = 1;
+    std::fs::create_dir_all(
+        Path::new(&config.paths.state_db)
+            .parent()
+            .expect("db parent"),
+    )
+    .expect("state dir");
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+        .expect("create store");
+    drop(connection);
+
+    let runtime =
+        JudgmentRuntimeReceipt::start(&config, &Default::default(), &proxy_binary).expect("start");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(!runtime.proxy_started(), "無註冊 provider 不得啟動代理");
+    assert!(runtime.worker_running(), "worker 仍須運作以排空佇列");
+    assert!(
+        runtime
+            .doctor_entries()
+            .iter()
+            .all(|entry| entry.kind != DoctorKind::ShadowWriteFailed),
+        "{:?}",
+        runtime.doctor_entries()
+    );
+    runtime.shutdown();
+
+    // 反例：有已註冊 provider 時才啟動代理（二進位不存在只記 doctor，不 panic）。
+    let registered = daemon_config(
+        root.path(),
+        vec![provider_row("jev")],
+        json!({"agent_model_selection": "jev"}),
+    );
+    let runtime = JudgmentRuntimeReceipt::start(&registered, &Default::default(), &proxy_binary)
+        .expect("start");
+    assert!(runtime.proxy_started());
+    runtime.shutdown();
+}

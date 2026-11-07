@@ -5,10 +5,16 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use thala_domain::judgment_provider::JudgmentPayloadRefusalReason;
+
+use crate::config::DaemonConfig;
+
+/// 短於此長度的 env 值與無目錄的檔名不列入比對：`C`、`1`、`key` 這類值會命中任何 JSON，匯出將永遠被拒。
+const MIN_LISTED_LEN: usize = 8;
 
 /// 容器路徑前綴。job HOME、`THALA_HOST_ROOT` 與 `HOME` 由呼叫端經 `extra_prefixes` 帶入。
 const CONTAINER_PATH_PREFIXES: &[&str] = &["/claim", "/run/thala", "/state"];
@@ -50,6 +56,62 @@ impl SecretScanContext {
             path_prefixes,
             skipped_files,
         }
+    }
+
+    /// 物化憑證的值，加上 job HOME、host 路徑、env 值與憑證檔名。掃描器以子字串比對 `extra_prefixes`，
+    /// 所以 F-SHD7 列管的檔名與 env 值都走同一個入口，不另寫比對。
+    pub(crate) fn for_config(
+        config: &DaemonConfig,
+        environment: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut listed = vec![config.paths.job_home_root.clone()];
+        listed.extend(
+            ["HOME", "THALA_HOST_ROOT"]
+                .iter()
+                .filter_map(|name| environment.get(*name))
+                .filter(|value| value.len() > 1)
+                .cloned(),
+        );
+        listed.extend(
+            environment
+                .values()
+                .chain(config.inherited_env.values())
+                .chain(
+                    config
+                        .api_profiles
+                        .iter()
+                        .flat_map(|profile| profile.provider_env.values()),
+                )
+                .filter(|value| value.len() >= MIN_LISTED_LEN)
+                .cloned(),
+        );
+        let credential_files = config
+            .harness_tables
+            .iter()
+            .flat_map(|table| table.credential_files.iter().map(String::as_str))
+            .chain(
+                config
+                    .api_profiles
+                    .iter()
+                    .map(|profile| profile.key_file.as_str()),
+            )
+            .chain(config.forge.iter().map(|forge| forge.token_file.as_str()))
+            .chain(
+                config
+                    .judgment_providers
+                    .iter()
+                    .filter_map(|row| row.get("credential_file")?.as_str()),
+            );
+        for file in credential_files {
+            if file.contains('/') {
+                listed.push(file.to_owned());
+            }
+            let name = file.rsplit('/').next().unwrap_or(file);
+            if name.len() >= MIN_LISTED_LEN {
+                listed.push(name.to_owned());
+            }
+        }
+        Self::from_dirs(&[&config.paths.credential_cache_dir], &listed)
     }
 
     /// 讀取失敗而略過的檔案數。

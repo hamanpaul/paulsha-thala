@@ -274,7 +274,8 @@ DOCTOR = ["exec", "doctor", "--exit-gate"]
 DRAIN = ["exec", "drain", "status", "--json"]
 READBACK = ["exec-root", "m5", "gc-readback"]
 REPORT = (b'{ "scenarios": {"reject": [{"ref": "refs/thala/candidates/rejected/c1", '
-          b'"tree": "' + b'a' * 40 + b'"}], "squash_merge": [], "child_closed": []}, "missing": [] }\n')
+          b'"tree": "' + b'a' * 40 + b'"}], "squash_merge": [], "child_closed": []}, "missing": [], '
+          b'"empty": false }\n')
 
 
 class GcReadbackTests(unittest.TestCase):
@@ -410,6 +411,50 @@ sys.exit(response['rc'])
         self.assertRegex(files[0].name, r"^\d{8}T\d{12}Z\.json$")
         self.assertEqual(files[0].read_bytes(), REPORT)
         self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+
+    def test_gc_readback_missing_objects_saves_report_and_fails(self):
+        # Real exec-root FAILED output: heading, report line (stdout), then the stderr diagnosis.
+        missing = {"scenarios": json.loads(REPORT)["scenarios"],
+                   "missing": [{"ref": "refs/thala/candidates/rejected/c1", "tree": "a" * 40},
+                               {"ref": "refs/thala/candidates/rejected/c2", "tree": None}],
+                   "empty": False}
+        line = json.dumps(missing, separators=(",", ":"))
+        self.answers[" ".join(READBACK)] = {"rc": 4, "stdout": (
+            "FAILED thala 或 Docker 命令失敗\n" + line + "\n本機資料讀寫失敗\n診斷：GC 讀回：缺少物件\n")}
+        rc, output = self.run_driver()
+        self.assertEqual(rc, 4)
+        self.assertIn("報告已保存", output)
+        files = list((self.out / "gc-readback").glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_bytes()), missing)
+        # Without the marker a rc 4 stays an opaque failure and writes nothing.
+        shutil.rmtree(self.out)
+        self.answers[" ".join(READBACK)]["stdout"] = "FAILED thala 或 Docker 命令失敗\n" + line + "\n"
+        rc, _ = self.run_driver()
+        self.assertEqual(rc, 4)
+        self.assertFalse(self.out.exists())
+
+    def test_gc_readback_empty_report_flag_and_require_nonempty(self):
+        empty = {"scenarios": {"reject": [], "squash_merge": [], "child_closed": []},
+                 "missing": [], "empty": True}
+        self.answers[" ".join(READBACK)] = self.ok(empty)
+        rc, _ = self.run_driver()
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(next((self.out / "gc-readback").glob("*.json")).read_bytes()), empty)
+        shutil.rmtree(self.out)
+        rc, output = self.run_driver(args=["--out", str(self.out), "--require-nonempty"])
+        self.assertEqual(rc, 4)
+        self.assertIn("皆空", output)
+        self.assertEqual(len(list((self.out / "gc-readback").glob("*.json"))), 1)
+        # A non-empty report passes even with the flag; a lying empty flag is rejected.
+        shutil.rmtree(self.out)
+        self.answers[" ".join(READBACK)] = {"rc": 0, "stdout": "OK thala 命令完成\n" + REPORT.decode()}
+        self.assertEqual(self.run_driver(args=["--out", str(self.out), "--require-nonempty"])[0], 0)
+        lying = json.loads(REPORT)
+        lying["empty"] = True
+        self.answers[" ".join(READBACK)] = self.ok(lying)
+        shutil.rmtree(self.out)
+        self.assertEqual(self.run_driver()[0], 4)
 
     def test_gc_readback_command_failure_stops_and_hides_raw_output(self):
         for command, expected in ((DOCTOR, [DOCTOR]), (DRAIN, [DOCTOR, DRAIN]),

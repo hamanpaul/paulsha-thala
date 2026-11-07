@@ -19,6 +19,31 @@ class _Failure(Exception):
     pass
 
 
+class _MissingObjects(_Failure):
+    """GC readback lost objects (T4 FAIL): carries the report line so it can be kept."""
+
+    def __init__(self, raw: bytes):
+        super().__init__("GC 讀回缺少物件")
+        self.raw = raw
+
+
+_MISSING_MARKER = "診斷：GC 讀回：缺少物件".encode()
+
+
+def _missing_report_line(stdout: bytes) -> bytes | None:
+    """Pick the report JSON out of exec-root's FAILED output when the missing marker is present."""
+    if _MISSING_MARKER not in stdout:
+        return None
+    for line in stdout.splitlines():
+        try:
+            document = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(document, dict) and "scenarios" in document and "missing" in document:
+            return line + b"\n"
+    return None
+
+
 def _refusal_reason(stdout: bytes) -> str:
     """Name the product refusal (doctor --exit-gate verdict) so callers can tell it apart."""
     _, _, raw = stdout.partition(b"\n")
@@ -33,7 +58,7 @@ def _refusal_reason(stdout: bytes) -> str:
     return ""
 
 
-def _ctl_json(ctl: str, *args: str) -> tuple[bytes, dict]:
+def _ctl_json(ctl: str, *args: str, report_on_missing: bool = False) -> tuple[bytes, dict]:
     result = subprocess.run(
         [ctl, *args], stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
@@ -41,6 +66,10 @@ def _ctl_json(ctl: str, *args: str) -> tuple[bytes, dict]:
     if result.returncode == 3:
         raise _Refused("thala-ctl 拒絕命令" + _refusal_reason(result.stdout))
     if result.returncode != 0:
+        if result.returncode == 4 and report_on_missing:
+            line = _missing_report_line(result.stdout)
+            if line is not None:
+                raise _MissingObjects(line)
         raise _Failure("thala-ctl 命令失敗")
     heading, separator, raw = result.stdout.partition(b"\n")
     if not separator or heading != "OK thala 命令完成".encode():
@@ -78,13 +107,16 @@ def _snapshot_managed_repo(ctl: str) -> tuple[bytes, dict]:
     # the host backup directory before invoking the container readback command.
     # Keep snapshot and GC under one audited CLI operation so callers cannot
     # accidentally run the destructive half without the backup step.
-    return _ctl_json(ctl, "exec-root", "m5", "gc-readback")
+    return _ctl_json(ctl, "exec-root", "m5", "gc-readback", report_on_missing=True)
 
 
-def _check_evidence(report: dict) -> None:
-    # Consume the existing gc_readback.rs JSON contract without adding fields.
-    if set(report) != {"scenarios", "missing"} or report["missing"] != []:
-        raise _Failure("GC 讀回 evidence 形狀無效或缺少物件")
+def _check_evidence(report: dict, *, failed: bool = False) -> None:
+    # Consume the gc_readback.rs JSON contract: scenarios, missing and the explicit empty flag.
+    if set(report) != {"scenarios", "missing", "empty"} or type(report["empty"]) is not bool:
+        raise _Failure("GC 讀回 evidence 形狀無效")
+    missing = report["missing"]
+    if not isinstance(missing, list) or bool(missing) != failed:
+        raise _Failure("GC 讀回 evidence 缺少物件")
     scenarios = report["scenarios"]
     if not isinstance(scenarios, dict) or set(scenarios) != {"reject", "squash_merge", "child_closed"}:
         raise _Failure("GC 讀回 evidence 缺少情境")
@@ -93,16 +125,22 @@ def _check_evidence(report: dict) -> None:
         r"|sk-(?:ant-|proj-)?[a-z0-9_-]+|gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+"
         r"|/(?:home|users)/|[a-z]:[\\/]users[\\/]", re.IGNORECASE,
     )
-    for rows in scenarios.values():
+    groups = list(scenarios.values()) + [missing]
+    if report["empty"] != (not any(scenarios.values())):
+        raise _Failure("GC 讀回 evidence empty 旗標與情境不符")
+    for rows in groups:
         if not isinstance(rows, list):
             raise _Failure("GC 讀回 evidence 情境形狀無效")
         for row in rows:
+            # An unresolvable ref has tree null; only the missing list may carry that.
+            tree_ok = isinstance(row, dict) and (
+                (isinstance(row.get("tree"), str)
+                 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", row["tree"]))
+                or (rows is missing and row.get("tree") is None))
             if (not isinstance(row, dict) or set(row) != {"ref", "tree"}
                     or not isinstance(row["ref"], str)
                     or not re.fullmatch(r"refs/thala/candidates/[A-Za-z0-9._/-]+", row["ref"])
-                    or sensitive.search(row["ref"])
-                    or not isinstance(row["tree"], str)
-                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", row["tree"])):
+                    or sensitive.search(row["ref"]) or not tree_ok):
                 raise _Failure("GC 讀回 evidence 含無效或敏感資料")
 
 
@@ -129,15 +167,29 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", type=Path, required=True, help="evidence 目錄")
     parser.add_argument("--thala-ctl", default="thala-ctl", help="thala-ctl 執行檔")
+    parser.add_argument("--require-nonempty", action="store_true",
+                        help="三種情境全空時視為失敗（T4 runbook 會帶）")
     args = parser.parse_args(argv)
     try:
         _precheck(args.thala_ctl)
         raw, report = _snapshot_managed_repo(args.thala_ctl)
         _check_evidence(report)
         _save_evidence(args.out, raw)
+        if report["empty"] and args.require_nonempty:
+            raise _Failure("GC 讀回三種情境皆空（已保存 evidence）")
     except _Refused as error:
         print(f"REFUSED {error}", file=sys.stderr)
         return 3
+    except _MissingObjects as error:
+        # Missing objects are T4's real FAIL: keep the report (with the missing list) as evidence.
+        try:
+            _check_evidence(json.loads(error.raw), failed=True)
+            _save_evidence(args.out, error.raw)
+        except (_Failure, ValueError, OSError):
+            print("FAILED GC 讀回缺少物件，但報告無效或無法保存", file=sys.stderr)
+            return 4
+        print("FAILED GC 讀回缺少物件（報告已保存）", file=sys.stderr)
+        return 4
     except _Failure as error:
         print(f"FAILED {error}", file=sys.stderr)
         return 4

@@ -219,17 +219,24 @@ fn gc_readback_with_git(
             missing.push(row);
         }
     }
-    let report = serde_json::to_string(&json!({"scenarios": scenarios, "missing": missing}))
-        .map_err(|_| CliError::Store)?;
+    // 三情境全空時明示 empty，讓 host 腳本可依 --require-nonempty 判定。
+    let empty = scenarios.values().all(Vec::is_empty);
+    let report =
+        serde_json::to_string(&json!({"scenarios": scenarios, "missing": missing, "empty": empty}))
+            .map_err(|_| CliError::Store)?;
     if missing.is_empty() {
         Ok(report)
     } else {
-        // 與 doctor --exit-gate 一樣，拒絕時先印完整結果，再由 CLI 回傳退出碼 3。
+        // 讀回缺物件是 T4 的 FAIL 條件，不是前置拒絕：先印完整報告，再以退出碼 4（FAILED）結束。
+        // host 腳本依 stderr 的「診斷：GC 讀回：缺少物件」辨識並保存報告。
         writeln!(output, "{report}").map_err(|error| CliError::IoAt {
             stage: "輸出 GC 讀回",
             detail: error.to_string(),
         })?;
-        Err(CliError::Rejected("GC 讀回缺少物件"))
+        Err(CliError::IoAt {
+            stage: "GC 讀回",
+            detail: "缺少物件".to_owned(),
+        })
     }
 }
 
@@ -295,11 +302,15 @@ fn tree_readable(
                 .split(|byte| *byte == b'\t')
                 .next()
                 .ok_or(CliError::Io)?;
-            let object = std::str::from_utf8(metadata)
+            let mut fields = std::str::from_utf8(metadata)
                 .map_err(|_| CliError::Io)?
-                .split_ascii_whitespace()
-                .nth(2)
-                .ok_or(CliError::Io)?;
+                .split_ascii_whitespace();
+            let mode = fields.next().ok_or(CliError::Io)?;
+            let object = fields.nth(1).ok_or(CliError::Io)?;
+            // gitlink（子模組，mode 160000）指向別的 repo 的 commit，本庫不含該物件。
+            if mode == "160000" {
+                continue;
+            }
             if !git(&["cat-file", "-e", object])?.status.success() {
                 readable = false;
             }
@@ -607,7 +618,7 @@ mod tests {
                 serde_json::from_str(&result.expect("GC readback should succeed")).unwrap();
             assert_eq!(
                 output,
-                json!({"scenarios": {"reject": [child.clone(), reject], "squash_merge": [squash], "child_closed": [child]}, "missing": []})
+                json!({"scenarios": {"reject": [child.clone(), reject], "squash_merge": [squash], "child_closed": [child]}, "missing": [], "empty": false})
             );
             assert_eq!(repo.cli.for_each_ref("refs/").unwrap(), refs_before);
         }
@@ -632,12 +643,21 @@ mod tests {
                 |args| git(&repo, args),
                 &mut stdout,
             );
-            assert!(matches!(result, Err(CliError::Rejected(_))), "{result:?}");
+            assert!(
+                matches!(
+                    &result,
+                    Err(CliError::IoAt {
+                        stage: "GC 讀回",
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
             let output: Value =
                 serde_json::from_slice(&stdout).expect("rejected readback still prints JSON");
             assert_eq!(
                 output,
-                json!({"scenarios": {"reject": [row.clone()], "squash_merge": [], "child_closed": []}, "missing": [row.clone()]})
+                json!({"scenarios": {"reject": [row.clone()], "squash_merge": [], "child_closed": []}, "missing": [row.clone()], "empty": false})
             );
             assert!(
                 !git(&repo, &["cat-file", "-e", row["tree"].as_str().unwrap()])
@@ -685,8 +705,26 @@ mod tests {
             .unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&output).unwrap(),
-                json!({"scenarios": {"reject": [], "squash_merge": [], "child_closed": []}, "missing": []})
+                json!({"scenarios": {"reject": [], "squash_merge": [], "child_closed": []}, "missing": [], "empty": true})
             );
+        }
+
+        #[test]
+        fn m5_gc_readback_skips_gitlink_entries() {
+            let repo = RepoFixture::init(false);
+            repo.commit_file("plain.txt", b"x", "plain");
+            // 子模組 gitlink 指向本庫沒有的 commit；cat-file -e 必失敗，但不是缺物件。
+            checked_git(
+                &repo,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "160000,1111111111111111111111111111111111111111,sub",
+                ],
+            );
+            let tree = String::from_utf8(checked_git(&repo, &["write-tree"]).stdout).unwrap();
+            assert!(tree_readable(tree.trim(), &mut |args| git(&repo, args)).unwrap());
         }
 
         #[test]

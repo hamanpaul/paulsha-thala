@@ -4300,6 +4300,11 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 2. **2026-11-07，編排者：`thala shadow export` 的憑證檔讀不到時不 fail-closed**。容器內讀不到 root 0400 的物化憑證時，export 不失敗，改在輸出加 `secret_scan_skipped_files` 揭露被略過的檔案（§10.3 第 5 點）。
 3. **2026-11-07，編排者：`outbound_secret_scan` 的掃描範圍（`SecretScanContext`）**。env 值只收長度 ≥8 者；檔名取含 `/` 的相對路徑，加長度 ≥8 的 basename；token 前綴（含 `sk-`）比對要求前一字元非英數或 `_`；憑證檔值去結尾空白後再比對。`judgment_provider/mod.rs` re-export `outbound_secret_scan`，供 `cli_m5/shadow.rs` 共用同一掃描器。
 4. **2026-11-07，編排者：§10.3 第 6 點 lint 白名單補列**。`thala-store/src/schema.rs`、`immutability.rs` 為表與觸發器的定義處；`cli_m5/trial_preflight.rs` 經 facts 讀取；端點 host 的單一定義處為 thala-domain 的 `JEV_ENDPOINT_HOST`，`egress.rs`、`finalize.rs` 引用該常數；`core_loop.rs` 只允許 `m5_shadow_worker_lifecycle`、`m5_shadow_after_dispatch` 兩個掛點名，沒有任何入隊函式（佇列已取消，見 WP8 第 7 條）。
+5. **2026-11-07，編排者：F-SHD4、F-SHD5、F-JPV14 的 daemon 版位置（§12.2）**。三者的 daemon 版放 `crates/thala-daemon/src/judgment_provider/worker.rs` 的 `#[cfg(test)] mod tests`，fixture 名稱不變。
+6. **2026-11-07，編排者：F-JPV6、F-JPV8（Core 半邊）、F-JPV9（Core 半邊）的位置（§13.2）**。比照 WP7 先例放 `crates/thala-daemon/tests/m5_wp14/core_loop_tests.rs`，由 `core_loop.rs` 檔尾一行 `#[cfg(test)]` 加 `#[path]` 的 `mod` 掛載；F-JPV9 的 provider 半邊自 `tests/m5_judgment_provider.rs` 搬入該檔，同名 fixture 全 repo 只有一個函式。
+7. **2026-11-07，編排者：「Core 端」量測的定義（F-JPV8、F-JPV9）**。Core 照常 tick、派工、harvest，worker 執行緒在同一 DB 並行；量測目標是 Core 不受影響。tick 數由測試自計：固定牆鐘內完成的 tick 次數與派工數，比較有／無 worker 交錯的結果，不新增任何欄位。
+8. **2026-11-07，編排者（規格偏差）：F-JPV8 的 p99 判定**。p99 比較採 A／B 交錯取樣，判定為「差 ≤10% 或絕對差 ≤20 ms」，取代原規格的判定條件。
+9. **2026-11-07，編排者：F-JPV6 的比較前正規化**。比較前把所有時間型欄位（名稱以 `_seq`、`_unix`、`_unix_ms`、`_ms`、`_at`、`_secs` 結尾）正規化，其餘欄位必須完全相同。
 
 #### WP17 實作期裁決（2026-11-07）
 

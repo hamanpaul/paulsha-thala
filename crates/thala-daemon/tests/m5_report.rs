@@ -121,6 +121,9 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// 見 `Fixture::settle_daemon_clock`：可容忍的牆鐘倒退幅度上限（秒）。
+const DAEMON_CLOCK_MARGIN_SECS: u64 = 2;
+
 struct Fixture {
     root: TempDir,
     store: StoreConnectionReceipt,
@@ -257,6 +260,34 @@ impl Fixture {
             now() - 10,
         )
         .unwrap();
+    }
+
+    /// `job_result_clock.terminal_unix` 由 `accept_job_result` 當下的牆鐘寫入（表有不可改寫 trigger，
+    /// fixture 無法指定），定稿鎖則把晚於報表 now 的 terminal 視為無效 job 視窗。牆鐘不保證單調：
+    /// 時間同步會把它往回調（WSL2 實測約每 31.6 秒倒退約 0.9 秒），倒退落在寫入 terminal 與報表讀 now
+    /// 之間時，(q)(t) 會整批誤報。因此等牆鐘越過最大 terminal 至少 `DAEMON_CLOCK_MARGIN_SECS` 秒，
+    /// 之後報表即使再遇到小於此幅度的倒退，讀到的 now 也不早於已記錄的 terminal。條件式等待，不是重試。
+    fn settle_daemon_clock(&self) {
+        let latest: Option<u64> = self
+            .store
+            .query_row(
+                "SELECT MAX(terminal_unix) FROM job_result_clock",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let Some(latest) = latest else {
+            return;
+        };
+        let target = latest + DAEMON_CLOCK_MARGIN_SECS;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while now() < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "牆鐘 30 秒內未越過 terminal_unix {latest} + {DAEMON_CLOCK_MARGIN_SECS}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     fn intervene(&self, claim: &str) {
@@ -976,6 +1007,19 @@ fn m5_aud9_report_lists_all_not_counted_op_ids() {
         manual_ids[1],
         InterventionKind::SpecQuestionAnswer,
     );
+    // 未結案 claim 的 raw／adjusted wall 以報表當下牆鐘計算，兩次執行跨秒就會不同；
+    // 結案後改由已存的 closure_unix 決定，bytes 比對才只取決於 store 事實。
+    write::close_claim(
+        &fixture.store,
+        &claim.claim,
+        &Closure::Reject {
+            reason: NonEmptyString::new("closed for deterministic wall clock").unwrap(),
+            decided_by: DecisionId::from("reject-manual-classifications"),
+        },
+        now() as i64,
+        0,
+    )
+    .unwrap();
     let entries = [
         (auto_ids[0], "exec submit", Some("fixed purpose")),
         (auto_ids[1], "exec submit", Some("fixed purpose")),
@@ -5241,6 +5285,8 @@ mod finalize_fixture_tests {
             .unwrap();
         let end = end.max(last_closure.unwrap_or(installed).saturating_mul(1000));
         evidence.write("egress/summary.json", &serde_json::json!({"freeze": fixture.freeze.freeze_digest, "window_ms": [installed * 1000, end], "host_events_digest": Digest::of(&events), "jobs": job_rows, "container": ["clean"]}));
+        // terminal_unix 是 store 寫入時的牆鐘；之後的報表（CLI 或 lock_blockers）必須不早於它。
+        fixture.settle_daemon_clock();
     }
 
     fn evidence_json(evidence: &Evidence, name: &str) -> serde_json::Value {

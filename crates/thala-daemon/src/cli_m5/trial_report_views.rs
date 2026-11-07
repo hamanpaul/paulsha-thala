@@ -1,7 +1,8 @@
 //! M5 WP4-12：試跑報表與唯讀檢視 CLI（規格 §5.8、§4.14）。
 //!
 //! 包括：
-//! - `freeze status`：印出 active 凍結資訊（無 active 印 "none"）；
+//! - `freeze status`：印出 active 凍結資訊（無 active 印 "none"）；含 hot upgrade 後必重跑的
+//!   `rc_subset_fixtures`（§5.7 (f)，rc-subset 的清單來源）；
 //! - `freeze supersede`：將 active 凍結由 1 改為 0（作廢）；無 active 時 REFUSED；
 //! - `throttle status`：以 Core 的冷卻推導印出各 provider 的 ThrottleCondition 與冷卻窗（確定性排序）；
 //! - `parallel-window certify`：印出 ParallelWindowView 清單（JSON 格式，確定性排序）；
@@ -9,7 +10,7 @@
 //!
 //! 唯讀命令皆不寫庫（使用唯讀連線）。
 
-use thala_domain::measurement::ParallelWindowView;
+use thala_domain::measurement::{MeasurementFreezeRecord, ParallelWindowView};
 use thala_domain::trial::{ProviderKind, ThrottleCondition, TrialEnvelopeRecord};
 use thala_store::connection::StoreError;
 
@@ -25,15 +26,21 @@ pub(crate) fn freeze_status(config: &DaemonConfig) -> Result<String, CliError> {
     let Some((freeze, installed_unix)) = loaded else {
         return Ok("none".to_string());
     };
-    Ok(format!(
-        "freeze={} rc_build_id={} trial_branch={} inject_branch={} evidence_branch={} installed_unix={}",
+    Ok(freeze_status_line(&freeze, installed_unix))
+}
+
+/// 空白分隔的 key=value；`rc_subset_fixtures` 以逗號分隔，放最後一欄。
+fn freeze_status_line(freeze: &MeasurementFreezeRecord, installed_unix: u64) -> String {
+    format!(
+        "freeze={} rc_build_id={} trial_branch={} inject_branch={} evidence_branch={} installed_unix={} rc_subset_fixtures={}",
         freeze.freeze_digest,
         freeze.rc_build_id.0,
         freeze.trial_branch,
         freeze.inject_branch,
         freeze.evidence_branch,
         installed_unix,
-    ))
+        freeze.rc_subset_fixtures.join(","),
+    )
 }
 
 /// `thala trial freeze supersede --reason R`。將有效凍結作廢（active 1 -> 0）。
@@ -167,5 +174,40 @@ fn map_store(err: StoreError) -> CliError {
             CliError::Input("用法錯誤")
         }
         _ => CliError::Store,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template() -> MeasurementFreezeRecord {
+        serde_json::from_str(include_str!(
+            "../../../../docker/tests/fixtures/m5-fault-gate/freeze-template.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn m5_rc4_freeze_status_ends_with_the_frozen_subset() {
+        let mut freeze = template();
+        freeze.rc_subset_fixtures = vec!["F-CT6".into(), "F-SEC2".into(), "F-EGR8".into()];
+        let line = freeze_status_line(&freeze, 1_700_000_000);
+        assert_eq!(
+            line,
+            format!(
+                "freeze={} rc_build_id={} trial_branch=m5-trial inject_branch=m5-inject \
+                 evidence_branch=m5-evidence installed_unix=1700000000 \
+                 rc_subset_fixtures=F-CT6,F-SEC2,F-EGR8",
+                freeze.freeze_digest, freeze.rc_build_id.0
+            )
+        );
+    }
+
+    #[test]
+    fn m5_rc4_freeze_status_keeps_the_field_for_an_empty_subset() {
+        let mut freeze = template();
+        freeze.rc_subset_fixtures.clear();
+        assert!(freeze_status_line(&freeze, 1).ends_with(" installed_unix=1 rc_subset_fixtures="));
     }
 }

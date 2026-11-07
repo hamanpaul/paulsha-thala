@@ -53,20 +53,37 @@ impl Fixture {
         }
     }
     fn install(&self, mode: &str) -> ReleaseManifestRecord {
+        self.install_with_probe(mode, |binary| {
+            Command::new(binary).arg("--release-manifest").output()
+        })
+    }
+
+    fn install_with_probe(
+        &self,
+        mode: &str,
+        mut probe: impl FnMut(&Path) -> std::io::Result<std::process::Output>,
+    ) -> ReleaseManifestRecord {
         let binary = self.runtime.root.path().join(mode);
         release::write_fixture_release(Path::new(env!("CARGO_BIN_EXE_thala-core")), &binary, mode)
             .unwrap();
-        let out = Command::new(&binary)
-            .arg("--release-manifest")
-            .output()
-            .unwrap();
+        let out = common::skills::retry_text_file_busy(|| probe(&binary)).unwrap();
         assert!(out.status.success(), "{out:?}");
         let m: ReleaseManifestRecord = serde_json::from_slice(&out.stdout).unwrap();
         let dir = Path::new(&self.config.paths.release_root).join(format!("build-{}", m.release.0));
         fs::create_dir(&dir).unwrap();
-        fs::copy(binary, dir.join("thala-core")).unwrap();
+        let installed_binary = dir.join("thala-core");
+        fs::copy(&binary, &installed_binary).unwrap();
         fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
-        fs::set_permissions(dir.join("thala-core"), fs::Permissions::from_mode(0o555)).unwrap();
+        let installed_out =
+            common::skills::retry_text_file_busy(|| probe(&installed_binary)).unwrap();
+        assert!(installed_out.status.success(), "{installed_out:?}");
+        let installed_manifest: ReleaseManifestRecord =
+            serde_json::from_slice(&installed_out.stdout).unwrap();
+        assert_eq!(
+            installed_manifest, m,
+            "installed release manifest differs from source"
+        );
+        fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(dir.join("manifest.json"), fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
         let c = thala_store::connection::open_path(Path::new(&self.config.paths.state_db)).unwrap();
@@ -77,6 +94,41 @@ impl Fixture {
         common::cli::run(&self.runtime, &self.config, args).unwrap()
     }
 }
+#[test]
+fn s17c_9_r4_install_recovers_from_transient_etxtbsy() {
+    let f = Fixture::new();
+    let mut attempts = 0;
+    let manifest = f.install_with_probe("healthy5", |binary| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+        }
+        Command::new(binary).arg("--release-manifest").output()
+    });
+
+    assert_eq!(
+        attempts, 3,
+        "source probe retries once and installed probe runs once"
+    );
+    let installed_binary = Path::new(&f.config.paths.release_root)
+        .join(format!("build-{}", manifest.release.0))
+        .join("thala-core");
+    let output = Command::new(&installed_binary)
+        .arg("--release-manifest")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let installed_manifest: ReleaseManifestRecord = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(installed_manifest, manifest);
+
+    let connection =
+        thala_store::connection::open_path(Path::new(&f.config.paths.state_db)).unwrap();
+    assert_eq!(
+        thala_store::facts::load_release_manifests(&connection).unwrap(),
+        vec![manifest]
+    );
+}
+
 #[test]
 fn c8_d_new_core_crashloop_rolls_back_pointer_and_status_retains_withdrawn_release() {
     let mut f = Fixture::new();

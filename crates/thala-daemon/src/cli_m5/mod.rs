@@ -21,6 +21,8 @@ mod trial_report_views;
 /// WP5-12：mutation audit 壓縮（doctor compact-audit；整合測試需從 crate 外呼叫）。
 pub mod doctor_compact;
 mod egress;
+pub(crate) mod exit_gate;
+mod gc_readback;
 mod intervene;
 /// ISO-6：隔離事故的 owner 裁決與唯讀列表（`trial isolation resolve|list`）。
 mod isolation;

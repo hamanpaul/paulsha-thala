@@ -2842,7 +2842,7 @@ mod tests {
             },
         )
         .expect("record fake proxy event");
-        let table = provider_table(fake.clone(), provider_record(1_000));
+        let table = provider_table(fake.clone(), provider_record(60_000));
         let env = worker_env(now, BTreeSet::new(), scan_context());
         let mut state = WorkerState::default();
         for _ in 0..100 {

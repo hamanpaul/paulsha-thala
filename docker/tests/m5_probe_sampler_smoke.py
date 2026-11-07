@@ -4,8 +4,9 @@
 Checks (owner ruling 2026-11-08, option B, no new CLI):
   1. thala-isolation-probe fed {"peers":[],"self_dirs":[]} on stdin: rc 0 and a JSON
      object with exactly attempts/denied/leaked/residue_found, attempts == 0.
-  2. `thala --version`: rc 0, non-empty output (stands in for the sampler self-check,
-     which has no entry; a dedicated one is an M6 item).
+  2. `thala health --quiet` (thala has no --version): rc 0 (healthy, empty output) or 2
+     (degraded) proves the binary runs; rc 1 or an exec failure fails. Stands in for the
+     sampler self-check, which has no entry; a dedicated one is an M6 item.
   3. `thala doctor --exit-gate`: output parses as JSON with a `verdict` key (rc 0 or 3).
 One JSON line goes to --out. Any failed check: passed=false, exit 4.
 """
@@ -21,6 +22,7 @@ PROBE_BINARY = "/opt/thala/bin/thala-isolation-probe"
 PROBE_INPUT = '{"peers":[],"self_dirs":[]}'
 PROBE_KEYS = {"attempts", "denied", "leaked", "residue_found"}
 STEP_TIMEOUT_S = 60
+HEALTH_OK_RCS = (0, 2)
 FAILED_EXIT = 4
 USAGE_EXIT = 2
 THALA_SHELL = (
@@ -55,8 +57,8 @@ def run_smoke(container):
     probe = _json(probe_out)
     probe_keys_ok = (probe_rc == 0 and isinstance(probe, dict)
                      and set(probe) == PROBE_KEYS and probe.get("attempts") == 0)
-    version_rc, version_out = _thala(container, "--version")
-    version = version_out.strip() if version_rc == 0 else ""
+    health_rc, _health_out = _thala(container, "health", "--quiet")
+    health_ok = health_rc in HEALTH_OK_RCS
     _doctor_rc, doctor_out = _thala(container, "doctor", "--exit-gate")
     doctor = _json(doctor_out)
     doctor_json_ok = _doctor_rc in (0, 3) and isinstance(doctor, dict) and "verdict" in doctor
@@ -64,9 +66,9 @@ def run_smoke(container):
         "fixture": FIXTURE,
         "probe_rc": probe_rc,
         "probe_keys_ok": bool(probe_keys_ok),
-        "version": version,
+        "health_rc": health_rc,
         "doctor_json_ok": bool(doctor_json_ok),
-        "passed": bool(probe_keys_ok and version and doctor_json_ok),
+        "passed": bool(probe_keys_ok and health_ok and doctor_json_ok),
     }
 
 

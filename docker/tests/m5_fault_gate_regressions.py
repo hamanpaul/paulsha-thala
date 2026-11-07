@@ -6576,29 +6576,31 @@ class ProbeSamplerSmokeTests(unittest.TestCase):
 
     def test_all_checks_pass(self):
         rc, calls, text = self.run_main([
-            (0, PROBE_OK), (0, "thala 1.2.3 (build abc)\n"), (3, '{"verdict":"refused"}')])
+            (0, PROBE_OK), (2, ""), (3, '{"verdict":"refused"}')])
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0][0], ["docker", "exec", "-i", "--user", "thala-core", "box",
                                        "/opt/thala/bin/thala-isolation-probe"])
         self.assertEqual(calls[0][1], '{"peers":[],"self_dirs":[]}')
-        self.assertEqual(calls[1][0][-3:], ["thala", "thala", "--version"])
+        self.assertEqual(calls[1][0][-4:], ["thala", "thala", "health", "--quiet"])
+        self.assertNotIn("--version", calls[1][0])
         self.assertEqual(calls[2][0][-4:], ["thala", "thala", "doctor", "--exit-gate"])
         self.assertTrue(text.endswith("\n") and text.count("\n") == 1)
         self.assertEqual(json.loads(text), {
             "fixture": "m5_wp18_probe_sampler_smoke", "probe_rc": 0, "probe_keys_ok": True,
-            "version": "thala 1.2.3 (build abc)", "doctor_json_ok": True, "passed": True})
+            "health_rc": 2, "doctor_json_ok": True, "passed": True})
 
     def test_each_failed_check_exits_4_with_passed_false(self):
-        good = [(0, PROBE_OK), (0, "thala 1\n"), (0, '{"verdict":"ok"}')]
+        good = [(0, PROBE_OK), (0, ""), (0, '{"verdict":"ok"}')]
         cases = {
             "probe_rc": (0, (1, PROBE_OK)),
             "probe_extra_key": (0, (0, '{"attempts":0,"denied":0,"leaked":0,"residue_found":false,"x":1}')),
             "probe_missing_key": (0, (0, '{"attempts":0,"denied":0,"leaked":0}')),
             "probe_attempts": (0, (0, '{"attempts":2,"denied":0,"leaked":0,"residue_found":false}')),
             "probe_not_json": (0, (0, "not json")),
-            "version_rc": (1, (1, "thala 1\n")),
-            "version_empty": (1, (0, "  \n")),
+            "health_unhealthy": (1, (1, "")),
+            "health_usage_error": (1, (2 + 1, "")),
+            "health_exec_failed": (1, (125, "")),
             "doctor_rc": (2, (1, '{"verdict":"ok"}')),
             "doctor_not_json": (2, (0, "oops")),
             "doctor_no_verdict": (2, (0, '{"other":1}')),

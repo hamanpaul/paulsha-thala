@@ -378,6 +378,49 @@ class CodexRcRegressions(unittest.TestCase):
             self.assertFalse(runner.host_root.exists())
 
 
+    def _load_codex_rc(self, name):
+        spec = importlib.util.spec_from_file_location(name, ROOT / "docker" / "tests" / "m5_codex_rc.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_m5_wp18_codex_rc_host_root_not_under_out(self):
+        module = self._load_codex_rc("m5_codex_rc_hostroot_test")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir)
+            runner = module.FakeExecutor(fail_at="after_start")
+            with self.assertRaises(module.DriverFailure):
+                module.run_acceptance(module.Options(
+                    image="sha256:" + "a" * 64, out=out, egress_session="self-test",
+                    other_harness="claude", credential_source=None, root=ROOT,
+                    self_test=True), runner=runner)
+            self.assertIsNotNone(runner.host_root)
+            self.assertNotIn(out.resolve(), runner.host_root.resolve().parents)
+            self.assertEqual(list(out.glob("m5-codex-rc-*")), [])
+
+    def test_m5_wp18_codex_rc_residue_under_out_fails_fast(self):
+        module = self._load_codex_rc("m5_codex_rc_residue_test")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir)
+            residue = out / "m5-codex-rc-abcd" / "creds" / ".codex"
+            residue.mkdir(parents=True)
+            runner = module.FakeExecutor()
+            with self.assertRaises(module.DriverFailure) as caught:
+                module.run_acceptance(module.Options(
+                    image="sha256:" + "a" * 64, out=out, egress_session="self-test",
+                    other_harness="claude", credential_source=None, root=ROOT,
+                    self_test=True), runner=runner)
+            self.assertIn("residual", str(caught.exception))
+            self.assertEqual(runner.calls, [])
+            self.assertTrue(residue.exists())  # 不替使用者刪除，由人處理
+
+    def test_m5_wp18_codex_rc_static_no_creds_path_under_out(self):
+        text = (ROOT / "docker" / "tests" / "m5_codex_rc.py").read_text(encoding="utf-8")
+        for match in re.finditer(r"tempfile\.(?:TemporaryDirectory|mkdtemp|mkstemp)\(([^)]*)\)", text):
+            self.assertNotRegex(match.group(1), r"dir\s*=\s*(?:options\.)?out\b")
+        self.assertNotRegex(text, r"options\.out\s*/\s*[\"']creds")
+
+
 class CodexRcEgressVerdictRegressions(unittest.TestCase):
     """修 #1：F-CDX4／含 codex 的 F-EGR9 必須逐 job 取得正式判定 Clean，不再以設定比設定。"""
 

@@ -511,6 +511,8 @@ def run_acceptance(options, runner=None):
         raise DriverFailure("credential source is required")
     runner = runner or RealExecutor(options)
     options.out.mkdir(parents=True, exist_ok=True)
+    if any(options.out.glob("m5-codex-rc-*")):
+        raise DriverFailure("residual m5-codex-rc-* found under --out; remove it before running")
     tag = uuid.uuid4().hex
     container_name = "m5-codex-rc-" + tag[:12]
     volume = "m5-codex-rc-" + tag
@@ -518,7 +520,8 @@ def run_acceptance(options, runner=None):
     delivered = ["codex", options.other_harness]
     if options.other_harness == "pi":
         delivered.append("pi-vertex")
-    root_context = tempfile.TemporaryDirectory(prefix="m5-codex-rc-", dir=options.out)
+    # 真憑證只能落在系統暫存；--out 只收 evidence JSON（SIGKILL 不得在 --out 殘留憑證）。
+    root_context = tempfile.TemporaryDirectory(prefix="m5-codex-rc-")
     host_root = Path(root_context.name)
     config_dir = host_root / "config"
     try:
@@ -941,9 +944,9 @@ def self_test(out):
     out.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[2]
     session = "self-test-session"
-    with tempfile.TemporaryDirectory(prefix="m5-codex-rc-capture-", dir=out) as capture:
+    with tempfile.TemporaryDirectory(prefix="m5-codex-rc-capture-") as capture:
         events = write_self_test_capture(Path(capture), session, FakeExecutor().container_ip)
-        with tempfile.TemporaryDirectory(prefix="m5-codex-rc-negative-", dir=out) as negative:
+        with tempfile.TemporaryDirectory(prefix="m5-codex-rc-negative-") as negative:
             try:
                 run_acceptance(Options("unused", negative, session, "claude", None, root, True,
                                        egress_root=capture),

@@ -15,10 +15,12 @@
 # --case F-RC4 is the fake-build test mode: entries come from a scenario file,
 # output stays under rc-subset-test/ and the report never reads it.
 #
-# NOTE (ownership): this file owns ONLY the WP17 container F-codes
-# (F-INJ-*, F-CZ*, F-GC*, F-C7R*, F-AUD6, F-AUD11, F-RC4). Other packages'
-# container F-codes (WP7, WP8, WP14, WP15, WP6, ...) are added by their own
-# owners or the coordinator; this file never writes them.
+# NOTE (ownership): this file owns the WP17 container F-codes (F-INJ-*, F-CZ*,
+# F-GC*, F-C7R*, F-AUD6, F-AUD11, F-RC4) and, by the 10-27 ruling #5, wires the
+# WP15 entry docker/tests/m5_github.py (F-GHR1, F-INT14) as dispatch items only;
+# the script itself stays WP15's and is never edited here. Other packages'
+# container F-codes (WP7, WP8, WP14, WP6, ...) are added by their own owners or
+# the coordinator.
 set -euo pipefail
 
 m5_usage() {
@@ -117,7 +119,7 @@ m5_test_id=$(docker image inspect --format '{{.Id}}' "$m5_test_image" 2>/dev/nul
 export m5_release_id m5_test_id
 printf 'm5.sh release_id=%s test_id=%s\n' "$m5_release_id" "$m5_test_id"
 
-# --- dispatch table: WP17 container F-codes only ---
+# --- dispatch table: WP17 container F-codes plus the WP15 F-GHR1/F-INT14 entries ---
 # Each value is the executor command (run with `bash -c "$body" <case>`).
 # "__UNIMPLEMENTED__" is a placeholder: not wired yet → FAILED, exit 4.
 # Future sub-tasks replace a placeholder with a real `docker exec ...` command.
@@ -147,6 +149,8 @@ declare -A m5_case_dispatch=(
   [F-C7R7]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.target_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-C7R7'
   [F-AUD6]='python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import m5_fault_gate as d; sys.exit(d.aud6_fixture(*sys.argv[2:]))" "$script_dir" "$m5_release_image" "$m5_test_image" F-AUD6'
   [F-AUD11]='python3 -I "$script_dir/m5_fault_gate.py" host "$m5_release_image" "$m5_test_image" --case F-AUD11'
+  [F-GHR1]='python3 -I "$script_dir/m5_github.py" "$m5_release_image"'
+  [F-INT14]='python3 -I "$script_dir/m5_github.py" "$m5_release_image" --int14'
   [F-RC4]='THALA_M5_RC_SCENARIO="${THALA_M5_RC_SCENARIO:-$script_dir/fixtures/m5-fault-gate/rc-subset-scenario.json}" python3 -I "$script_dir/m5_fault_gate.py" rc-subset --release "$m5_release_image" --test "$m5_test_image" --release-id "$m5_release_id" --test-id "$m5_test_id" --case F-RC4'
 )
 

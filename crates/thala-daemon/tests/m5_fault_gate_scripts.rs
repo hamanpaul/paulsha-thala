@@ -420,3 +420,28 @@ fn advance_target_refuses_trial_and_main_branch_host() {
         );
     }
 }
+
+// Guard for the container driver regressions: they stub docker, thala-ctl and
+// the image's tools with shebang scripts, so they are Linux-only like wp14.rs.
+#[test]
+fn m5_fault_gate_regressions_pass() {
+    let work = tempfile::tempdir().expect("isolated HOME");
+    // The regressions derive paths from __file__, so hand them a canonical path (no `..`).
+    let script = repo_root()
+        .join("docker/tests/m5_fault_gate_regressions.py")
+        .canonicalize()
+        .expect("canonical regressions path");
+    let output = Command::new("python3")
+        .arg("-I")
+        .arg(script)
+        .env("HOME", work.path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run m5 fault-gate regressions");
+    assert!(
+        output.status.success(),
+        "m5 fault-gate regressions:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

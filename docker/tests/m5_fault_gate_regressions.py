@@ -2417,9 +2417,25 @@ class M5ShDispatchTests(unittest.TestCase):
                 self.assertEqual(self.docker.steps(), ['image inspect'] * 6)
                 self.assertEqual(self.docker.live(), {})
 
+    def test_m5_sh_github_cases_reach_the_wp15_entry_and_never_pass_on_fake_docker(self):
+        # F-GHR1 / F-INT14 dispatch to m5_github.py (10-27 ruling #5); the fake docker
+        # cannot give it a real container or root, so it must FAIL, never PASS.
+        text = M5_SH.read_text(encoding="utf-8")
+        self.assertIn('[F-GHR1]=\'python3 -I "$script_dir/m5_github.py" "$m5_release_image"\'', text)
+        self.assertIn('[F-INT14]=\'python3 -I "$script_dir/m5_github.py" "$m5_release_image" --int14\'', text)
+        self.assertNotIn("this file never writes them", text)
+        for case in ("F-GHR1", "F-INT14"):
+            with self.subTest(case=case):
+                result = self.run_m5("--case", case)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                combined = result.stdout + result.stderr
+                self.assertRegex(combined, r"FAIL F-GHR1\b")  # m5_github.py labels both cases F-GHR1
+                self.assertNotIn("PASS", combined)
+                self.assertNotIn("not_implemented", combined)
+
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4", "F-GHR1", "F-INT14"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:

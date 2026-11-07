@@ -208,7 +208,7 @@ pub(crate) struct UidRecheck {
     pub(super) routes: Vec<RouteIsolationEvidence>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RouteIsolationEvidence {
     pub(super) agent_model: AgentModel,
@@ -303,26 +303,7 @@ fn trial_evidence_blockers(
     let proxy_events = facts::load_judgment_proxy_events(connection)?;
     let history = facts::load_egress_verdicts(connection, None)?;
     let mut blockers = Vec::new();
-    let mut required = BTreeSet::from([
-        ("pi".to_owned(), "gemini-4-argon".to_owned()),
-        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
-    ]);
-    if matches!(
-        freeze.route_version,
-        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
-    ) {
-        required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
-    }
-    // m5-owner-69／I-CX3：FullWithCodex 的 builder 含 codex:gpt-6-luna，必須有其組合證據。
-    if freeze.route_version == RouteVersionKind::FullWithCodex {
-        required.insert(("codex".into(), "gpt-6-luna".into()));
-    }
-    // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
-    for job in &jobs {
-        if !matches!(job.agent_model.harness.as_str(), "codex" | "local") {
-            required.insert(route_key(&job.agent_model));
-        }
-    }
+    let required = required_routes(freeze, &jobs);
     let uid = read_json::<UidRecheck>(&out.join("uid-recheck.json"));
     let isolation_ok = uid.as_ref().is_some_and(|uid| {
         uid.freeze == freeze.freeze_digest
@@ -480,12 +461,40 @@ fn trial_evidence_blockers(
     Ok(blockers)
 }
 
-fn route_key(model: &AgentModel) -> (String, String) {
+/// finalize (q) 與 evidence-draft 共用的必要路由集合。
+pub(super) fn required_routes(
+    freeze: &MeasurementFreezeRecord,
+    jobs: &[TrialJob],
+) -> BTreeSet<(String, String)> {
+    let mut required = BTreeSet::from([
+        ("pi".to_owned(), "gemini-4-argon".to_owned()),
+        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
+    ]);
+    if matches!(
+        freeze.route_version,
+        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
+    ) {
+        required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
+    }
+    // m5-owner-69／I-CX3：FullWithCodex 的 builder 含 codex:gpt-6-luna，必須有其組合證據。
+    if freeze.route_version == RouteVersionKind::FullWithCodex {
+        required.insert(("codex".into(), "gpt-6-luna".into()));
+    }
+    // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
+    for job in jobs {
+        if !matches!(job.agent_model.harness.as_str(), "codex" | "local") {
+            required.insert(route_key(&job.agent_model));
+        }
+    }
+    required
+}
+
+pub(super) fn route_key(model: &AgentModel) -> (String, String) {
     (model.harness.clone(), model.model.clone())
 }
 
 /// Every required route has a distinct UID active at one common instant (positive overlap).
-fn concurrent_routes(
+pub(super) fn concurrent_routes(
     routes: &[RouteIsolationEvidence],
     required: &BTreeSet<(String, String)>,
 ) -> bool {

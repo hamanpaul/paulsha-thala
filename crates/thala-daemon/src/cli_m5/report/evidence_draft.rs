@@ -11,15 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use thala_domain::digest::Digest;
 use thala_domain::intervention::JobCheckpointKind;
-use thala_domain::measurement::{MeasurementFreezeRecord, RouteVersionKind};
+use thala_domain::measurement::MeasurementFreezeRecord;
 use thala_domain::trial::{
     isolation_verdict, EgressVerdict, IsolationProbeRecord, IsolationVerdict,
 };
 use thala_store::facts;
 
 use super::finalize::{
-    refused, regular_event_directory, trial_jobs, EgressSummary, JobEgressEvidence,
-    RouteIsolationEvidence, TrialJob, UidRecheck,
+    concurrent_routes, refused, regular_event_directory, required_routes, route_key, trial_jobs,
+    EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
 use crate::trial_sampler;
@@ -56,6 +56,65 @@ fn clean_route(job: &TrialJob, probes: &[IsolationProbeRecord]) -> Option<RouteI
         before: before.clone(),
         after: after.clone(),
     })
+}
+
+fn latest_per_route(candidates: &[RouteIsolationEvidence]) -> Vec<RouteIsolationEvidence> {
+    let mut latest: std::collections::BTreeMap<(String, String), &RouteIsolationEvidence> =
+        Default::default();
+    for route in candidates {
+        let key = route_key(&route.agent_model);
+        let newer = latest.get(&key).map_or(true, |kept| {
+            (route.window_ms[0], &route.job.job, route.job.attempt)
+                > (kept.window_ms[0], &kept.job.job, kept.job.attempt)
+        });
+        if newer {
+            latest.insert(key, route);
+        }
+    }
+    latest.into_values().cloned().collect()
+}
+
+/// 以每個候選的 `window_ms[0]` 為錨點，為每個必要路由挑當下 active 且 UID 互異的 job；
+/// 結果必須通過與 finalize 相同的 `concurrent_routes`。
+fn concurrent_combination(
+    candidates: &[RouteIsolationEvidence],
+    required: &BTreeSet<(String, String)>,
+) -> Option<Vec<RouteIsolationEvidence>> {
+    fn pick(
+        keys: &[&(String, String)],
+        active: &[&RouteIsolationEvidence],
+        chosen: &mut Vec<RouteIsolationEvidence>,
+    ) -> bool {
+        let Some((key, rest)) = keys.split_first() else {
+            return true;
+        };
+        for route in active.iter().filter(|r| &route_key(&r.agent_model) == *key) {
+            if chosen.iter().any(|c| c.before.uid == route.before.uid) {
+                continue;
+            }
+            chosen.push((*route).clone());
+            if pick(rest, active, chosen) {
+                return true;
+            }
+            chosen.pop();
+        }
+        false
+    }
+    let keys: Vec<&(String, String)> = required.iter().collect();
+    let mut anchors: Vec<u64> = candidates.iter().map(|c| c.window_ms[0]).collect();
+    anchors.sort_unstable_by(|a, b| b.cmp(a));
+    anchors.dedup();
+    for at in anchors {
+        let active: Vec<&RouteIsolationEvidence> = candidates
+            .iter()
+            .filter(|r| r.window_ms[0] <= at && at < r.window_ms[1])
+            .collect();
+        let mut chosen = Vec::new();
+        if pick(&keys, &active, &mut chosen) && concurrent_routes(&chosen, required) {
+            return Some(chosen);
+        }
+    }
+    None
 }
 
 fn write_new(path: &Path, value: &impl serde::Serialize) -> Result<(), CliError> {
@@ -108,48 +167,32 @@ pub(super) fn run(
     let resolutions = facts::load_egress_resolutions(&tx, None).map_err(store)?;
     let proxy_events = facts::load_judgment_proxy_events(&tx).map_err(store)?;
 
-    // Latest eligible job per (harness, model); BTreeMap keeps the order deterministic.
-    let mut latest: std::collections::BTreeMap<(String, String), RouteIsolationEvidence> =
-        Default::default();
-    for job in &jobs {
-        let Some(route) = clean_route(job, &probes) else {
-            continue;
-        };
-        let key = (
-            job.agent_model.harness.clone(),
-            job.agent_model.model.clone(),
-        );
-        let newer = latest.get(&key).map_or(true, |kept| {
-            (route.window_ms[0], &route.job.job, route.job.attempt)
-                > (kept.window_ms[0], &kept.job.job, kept.job.attempt)
-        });
-        if newer {
-            latest.insert(key, route);
-        }
-    }
-    let mut universe = BTreeSet::from([
-        ("pi".to_owned(), "gemini-4-argon".to_owned()),
-        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
-    ]);
-    if freeze.route_version == RouteVersionKind::Full {
-        universe.insert(("copilot".into(), "mai-code-1.1-flash".into()));
-    }
-    universe.extend(
-        jobs.iter()
-            .filter(|job| !matches!(job.agent_model.harness.as_str(), "codex" | "local"))
-            .map(|job| {
-                (
-                    job.agent_model.harness.clone(),
-                    job.agent_model.model.clone(),
-                )
-            }),
-    );
-    let gaps: Vec<String> = universe
+    let required = required_routes(freeze, &jobs);
+    let candidates: Vec<RouteIsolationEvidence> = jobs
         .iter()
-        .filter(|key| !latest.contains_key(*key))
-        .map(|(harness, model)| format!("{harness}/{model}"))
+        .filter_map(|job| clean_route(job, &probes))
         .collect();
-    let routes: Vec<RouteIsolationEvidence> = latest.into_values().collect();
+    let mut gaps: Vec<String> = required
+        .iter()
+        .filter(|key| {
+            !candidates
+                .iter()
+                .any(|c| &route_key(&c.agent_model) == *key)
+        })
+        .map(|(harness, model)| format!("{harness}/{model} 無可用 Clean 探針的 job"))
+        .collect();
+    let routes = match concurrent_combination(&candidates, &required) {
+        Some(routes) => routes,
+        None => {
+            if gaps.is_empty() {
+                gaps.push(
+                    "必要路由找不到同一瞬間同時 active 且 UID 互異的 Clean job 組合".to_owned(),
+                );
+            }
+            // 無合格組合：退回各路由最新的 Clean job，finalize (q) 仍會擋下。
+            latest_per_route(&candidates)
+        }
+    };
 
     // (t)：與 finalize 相同的 job 視窗、resolution 對應與 container 視窗。
     let last_closure: Option<u64> = tx
@@ -254,9 +297,7 @@ pub(super) fn run(
         summary.jobs.len()
     );
     for gap in &gaps {
-        text.push_str(&format!(
-            "\n缺口 (q)：{gap} 無可用 Clean 探針的 job，未收錄"
-        ));
+        text.push_str(&format!("\n缺口 (q)：{gap}，未收錄"));
     }
     for job in &windowless {
         text.push_str(&format!(

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
@@ -201,46 +201,46 @@ fn letter(blocker: &str) -> char {
 }
 
 // WP6-21: local evidence schemas; existing domain records remain the authority.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UidRecheck {
-    freeze: Digest,
-    routes: Vec<RouteIsolationEvidence>,
+    pub(super) freeze: Digest,
+    pub(super) routes: Vec<RouteIsolationEvidence>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RouteIsolationEvidence {
-    agent_model: AgentModel,
-    job: JobRef,
-    window_ms: [u64; 2],
-    before: IsolationProbeRecord,
-    after: IsolationProbeRecord,
+    pub(super) agent_model: AgentModel,
+    pub(super) job: JobRef,
+    pub(super) window_ms: [u64; 2],
+    pub(super) before: IsolationProbeRecord,
+    pub(super) after: IsolationProbeRecord,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EgressSummary {
-    freeze: Digest,
-    window_ms: [u64; 2],
-    host_events_digest: Digest,
-    jobs: Vec<JobEgressEvidence>,
-    container: Vec<EgressVerdict>,
+    pub(super) freeze: Digest,
+    pub(super) window_ms: [u64; 2],
+    pub(super) host_events_digest: Digest,
+    pub(super) jobs: Vec<JobEgressEvidence>,
+    pub(super) container: Vec<EgressVerdict>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JobEgressEvidence {
-    agent_model: AgentModel,
-    job: JobRef,
-    window_ms: [u64; 2],
-    verdict: EgressVerdict,
+    pub(super) agent_model: AgentModel,
+    pub(super) job: JobRef,
+    pub(super) window_ms: [u64; 2],
+    pub(super) verdict: EgressVerdict,
 }
 
-struct TrialJob {
-    job: JobRef,
-    agent_model: AgentModel,
-    window_ms: Option<[u64; 2]>,
+pub(super) struct TrialJob {
+    pub(super) job: JobRef,
+    pub(super) agent_model: AgentModel,
+    pub(super) window_ms: Option<[u64; 2]>,
 }
 
 fn evidence_unavailable() -> Vec<String> {
@@ -251,7 +251,7 @@ fn evidence_unavailable() -> Vec<String> {
 }
 
 /// The scope includes cohort, lanes and children, with historical attempts retained.
-fn trial_jobs(
+pub(super) fn trial_jobs(
     connection: &Connection,
     freeze: &MeasurementFreezeRecord,
     installed: u64,
@@ -505,7 +505,7 @@ fn suspicious(verdict: &EgressVerdict) -> bool {
     )
 }
 
-fn regular_event_directory(dir: &Path) -> bool {
+pub(super) fn regular_event_directory(dir: &Path) -> bool {
     fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
         && fs::read_dir(dir).is_ok_and(|mut entries| {
             entries.all(|entry| {

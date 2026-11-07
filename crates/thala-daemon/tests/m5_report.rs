@@ -4963,6 +4963,8 @@ mod finalize_fixture_tests {
         disjoint: bool,
         /// WP18-05：不寫該序號 job 的 AgentExited 探針（缺組合探針）。
         skip_after_probe: Option<usize>,
+        /// WP18-09：`FullWithCodex` 下不產生 codex 路由的探針／egress 證據（缺 codex 組合證據）。
+        without_codex: bool,
     }
 
     fn baseline_with(
@@ -5071,8 +5073,15 @@ mod finalize_fixture_tests {
         )
         .unwrap();
         let mut routes = vec![("pi", "gemini-4-argon"), ("claude", "claude-haiku-5-5")];
-        if fixture.freeze.route_version == RouteVersionKind::Full {
+        if matches!(
+            fixture.freeze.route_version,
+            RouteVersionKind::Full | RouteVersionKind::FullWithCodex
+        ) {
             routes.push(("copilot", "mai-code-1.1-flash"));
+        }
+        if fixture.freeze.route_version == RouteVersionKind::FullWithCodex && !faults.without_codex
+        {
+            routes.push(("codex", "gpt-6-luna"));
         }
         if faults.reviewer {
             routes.push(("claude", "claude-sonnet-5-5"));
@@ -5367,6 +5376,71 @@ mod finalize_fixture_tests {
         summary["jobs"].as_array_mut().unwrap().pop();
         evidence.write("egress/summary.json", &summary);
         assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+    }
+
+    /// WP18-09：`FullWithCodex` 的必要組合為 pi、claude、copilot 與 codex；`Full` 仍排除 codex。
+    #[test]
+    fn m5_wp18_finalize_required_set_full_with_codex() {
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::FullWithCodex;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                without_codex: true,
+                ..Default::default()
+            },
+        );
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 'q'), "{blockers:?}");
+
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::FullWithCodex;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new(),
+            "FullWithCodex with codex and copilot evidence has no (q)"
+        );
+    }
+
+    /// WP18-09：`Full` 凍結下必要組合不變（含 copilot、不含 codex）。
+    #[test]
+    fn m5_wp18_finalize_required_set_full_unchanged() {
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::Full;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new()
+        );
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::Full;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                without_codex: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new(),
+            "Full does not require codex evidence"
+        );
     }
 
     #[test]

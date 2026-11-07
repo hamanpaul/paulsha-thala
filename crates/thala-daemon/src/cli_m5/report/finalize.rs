@@ -307,8 +307,15 @@ fn trial_evidence_blockers(
         ("pi".to_owned(), "gemini-4-argon".to_owned()),
         ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
     ]);
-    if freeze.route_version == RouteVersionKind::Full {
+    if matches!(
+        freeze.route_version,
+        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
+    ) {
         required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
+    }
+    // m5-owner-69／I-CX3：FullWithCodex 的 builder 含 codex:gpt-6-luna，必須有其組合證據。
+    if freeze.route_version == RouteVersionKind::FullWithCodex {
+        required.insert(("codex".into(), "gpt-6-luna".into()));
     }
     // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
     for job in &jobs {

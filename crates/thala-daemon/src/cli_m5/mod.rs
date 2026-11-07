@@ -39,9 +39,6 @@ pub mod trial_envelope;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
 
-/// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
-pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
-
 /// stub 子命令接受任意尾隨參數，讓未實作的旗標也回「尚未實作」而非 clap 用法錯誤。
 #[derive(Debug, clap::Args)]
 pub(crate) struct StubArgs {

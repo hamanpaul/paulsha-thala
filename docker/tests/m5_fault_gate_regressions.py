@@ -5473,9 +5473,15 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         # The script's own usage: PROD_IMAGE CI_RELEASE_IMAGE CI_TEST_IMAGE.
         self.assertEqual(argv[-3:], ["prod:tag", "release:tag", "test:tag"])
         self.assertEqual(len(argv), 5)
-        missing, missing_entry = module.rc_entry_command("F-SEC2", "release:tag", "test:tag")
-        self.assertIsNone(missing)
-        self.assertIsNone(missing_entry)
+        with patch.dict(os.environ, {
+                "THALA_M5_EXIT_DIR": str(self.exit_dir),
+                "THALA_CONTAINER": "fixture-runtime"}):
+            argv, entry = module.rc_entry_command("F-SEC2", "release:tag", "test:tag")
+        self.assertEqual(entry, "m5_sec2.py")
+        self.assertEqual(Path(argv[2]).name, "m5_sec2.py")
+        self.assertEqual(argv[3:], [
+            "--release", "release:tag", "--container", "fixture-runtime",
+            "--out", str(self.exit_dir / "rc-subset-details" / "sec2")])
 
     def test_scenario_without_freeze_status_is_refused_without_touching_a_container(self):
         module = self.load_gate()
@@ -5525,10 +5531,11 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         self.assertFalse(any("rollback" in " ".join(argv) for argv in self.docker.argv()))
 
     def test_formal_frozen_fixture_without_entry_fails_by_name(self):
-        rc, output = self.formal({"F-CT6": 0}, fixtures=["F-CT6", "F-SEC2", "F-ISO1", "F-EGR1"])
+        rc, output = self.formal({"F-CT6": 0, "F-SEC2": 0},
+                                 fixtures=["F-CT6", "F-SEC2", "F-ISO1", "F-EGR1"])
         self.assertEqual(rc, 4, output)
         self.assertEqual(self.strict(self.build), {"build": self.build, "passed": False})
-        self.assertIn("fixture=F-SEC2,F-ISO1,F-EGR1", output)
+        self.assertIn("fixture=F-ISO1,F-EGR1", output)
 
     def test_formal_entry_refuses_without_exit_dir_and_runs_nothing(self):
         env = {key: value for key, value in self.env.items() if key != "THALA_M5_EXIT_DIR"}
@@ -5632,9 +5639,13 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         rc, output = self.run_gate("--case", "F-RC4", scenario=path, forbid_subprocess=True)
         self.assertNotEqual(rc, 0, output)
         data = self.detail(self.NEW)
-        self.assertEqual([row["result"] for row in data["results"]], ["PASS", "FAIL", "FAIL", "FAIL", "PASS"])
-        missing = data["results"][1]
-        self.assertEqual(missing["fixture"], "F-SEC2")
+        self.assertEqual([row["result"] for row in data["results"]], ["PASS", "PASS", "FAIL", "FAIL", "PASS"])
+        sec2 = data["results"][1]
+        self.assertEqual(sec2["fixture"], "F-SEC2")
+        self.assertEqual(sec2["entry"], "m5_sec2.py")
+        self.assertEqual(sec2["result"], "PASS")
+        missing = data["results"][2]
+        self.assertEqual(missing["fixture"], "F-ISO1")
         self.assertIsNone(missing["entry"])
         self.assertEqual(missing["reason"], "entry_missing")
         self.assertFalse(data["passed"])

@@ -4,12 +4,17 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docker" / "tests" / "m5_sec2.py"
+M5_SH = ROOT / "docker" / "tests" / "m5.sh"
+FAULT_GATE = ROOT / "docker" / "tests" / "m5_fault_gate.py"
 BASELINE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
 COMMON = ROOT / "scripts" / "container" / "thala-ctl.d" / "common.sh"
 FIXTURE = "F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privileges_no_docker_sock"
@@ -24,6 +29,40 @@ class FSec2Regressions(unittest.TestCase):
     def setUpClass(cls):
         cls.baseline_bytes = BASELINE.read_bytes()
         cls.baseline = json.loads(cls.baseline_bytes)
+
+    def test_m5_wp18_m5_sh_dispatch_table_has_f_sec2(self):
+        script = M5_SH.read_text(encoding="utf-8")
+        dispatch = next((line for line in script.splitlines()
+                         if line.lstrip().startswith("[F-SEC2]=")), None)
+        self.assertIsNotNone(dispatch)
+        self.assertIn('m5_sec2.py', dispatch)
+        self.assertIn('--release "$m5_release_image"', dispatch)
+        self.assertIn('--container "${THALA_CONTAINER:-thala-runtime}"', dispatch)
+        self.assertIn('--out "$sec2_out_dir"', dispatch)
+        self.assertIn("THALA_M5_EXIT_DIR", script)
+        self.assertIn("mktemp -d", script)
+
+    def test_m5_wp18_rc_entry_f_sec2_wired(self):
+        gate_spec = importlib.util.spec_from_file_location("m5_fault_gate_rc_entry", FAULT_GATE)
+        gate = importlib.util.module_from_spec(gate_spec)
+        gate_spec.loader.exec_module(gate)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.dict(os.environ, {
+                    "THALA_M5_EXIT_DIR": temp_dir,
+                    "THALA_CONTAINER": "fixture-runtime"}):
+                argv, entry = gate.rc_entry_command("F-SEC2", "release:tag", "test:tag")
+                recorded = gate._rc_recorded_command(
+                    "F-SEC2", "release:tag", "test:tag", "")
+        self.assertEqual(entry, "m5_sec2.py")
+        self.assertEqual(argv[0:2], [gate.sys.executable, "-I"])
+        self.assertEqual(Path(argv[2]).name, "m5_sec2.py")
+        out_dir = str(Path(temp_dir) / "rc-subset-details" / "sec2")
+        self.assertEqual(argv[3:], [
+            "--release", "release:tag", "--container", "fixture-runtime",
+            "--out", out_dir])
+        self.assertEqual(recorded, [
+            "python3", "-I", "m5_sec2.py", "--release", "release:tag",
+            "--container", "fixture-runtime", "--out", out_dir])
 
     def test_m5_wp18_sec2_baseline_matches_thala_ctl_run_args(self):
         result = subprocess.run(

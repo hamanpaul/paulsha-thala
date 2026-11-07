@@ -103,6 +103,7 @@
   "break_glass_readiness_threshold": 2,
   "rc_subset_fixtures": [
     "F-CT6",
+    "F-SEC2",
     "F-EGR8"
   ],
   "follow_up_issue_authors": [

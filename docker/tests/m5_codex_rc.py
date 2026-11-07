@@ -57,9 +57,11 @@ def checked_run(argv, env=None, check=True, input=None):
     return result.stdout.decode("utf-8", errors="strict").strip()
 
 
-def configure(path, harness_dir, root, other_harness):
+def configure(path, harness_dir, root, other_harness, allowlist):
+    load_codex_allowlist(allowlist, other_harness)
     temp = path.with_suffix(".generated.json")
-    checked_run(["python3", "-I", root / "docker/generate-default-config.py", harness_dir, temp])
+    checked_run(["python3", "-I", root / "docker/generate-default-config.py", harness_dir, temp,
+                 "--egress-allowlist", allowlist])
     config = json.loads(temp.read_text(encoding="utf-8"))
     temp.unlink()
     selected = {"codex", other_harness}
@@ -119,7 +121,7 @@ def mount_run_args(repo_root, host_root, volumes, network="bridge"):
     return run_args, mount_args
 
 
-def load_codex_allowlist(path):
+def load_codex_allowlist(path, other_harness=None):
     if path is None or not path.is_file():
         raise DriverFailure("allowlist_missing")
     try:
@@ -128,13 +130,30 @@ def load_codex_allowlist(path):
         raise DriverFailure("allowlist_missing") from None
     mapping = document.get("egress_allowlist", document) if isinstance(document, dict) else None
     hosts = mapping.get("codex") if isinstance(mapping, dict) else None
+    other_hosts = mapping.get(other_harness) if isinstance(mapping, dict) and other_harness else []
     if (not isinstance(hosts, list) or not hosts
-            or any(not isinstance(host, str) or not host.strip() for host in hosts)):
+            or any(not isinstance(host, str) or not host.strip() for host in hosts)
+            or not isinstance(other_hosts, list) or not other_hosts
+            or any(not isinstance(host, str) or not host.strip() for host in other_hosts)):
         raise DriverFailure("allowlist_missing")
     normalized = {host.strip().rstrip(".").lower() for host in hosts}
     if any("*" in host or "/" in host for host in normalized):
         raise DriverFailure("allowlist_missing")
     return normalized
+
+
+def codex_launch_argv_matches_shipped(argv, job_home):
+    table_path = Path(__file__).resolve().parents[2] / "crates/thala-daemon/harness/codex.json"
+    try:
+        table = json.loads(table_path.read_text(encoding="utf-8"))
+        shipped = table["launch_argv"]
+        if not isinstance(shipped, list) or not all(isinstance(arg, str) for arg in shipped):
+            return False
+        expected = [arg.replace("{model}", MODELS["codex"]).replace("{home}", job_home)
+                    for arg in shipped]
+        return argv == expected
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        return False
 
 
 def read_trial_facts(runner, container, job_refs):
@@ -226,13 +245,6 @@ print(json.dumps(result))
         details = {}
     argv = details.get("argv")
     argv = argv if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv) else []
-    disable_flags = all(
-        any(argv[index] == "--disable" and index + 1 < len(argv)
-            and feature in {item.strip() for item in argv[index + 1].split(",")}
-            for index in range(len(argv)))
-        for feature in ("plugins", "remote_plugin", "apps"))
-    sandbox = any(argv[index:index + 2] == ["--sandbox", "danger-full-access"]
-                  for index in range(len(argv)))
     return {
         "plugins_cache_absent": plugin_absent,
         "config_root_0444_matches_shipped": bool(
@@ -240,7 +252,7 @@ print(json.dumps(result))
             and details.get("config_uid") == 0 and details.get("config_mode") == 0o444
             and details.get("config_matches") and details.get("home_matches")
             and details.get("codex_home_matches") and expected_contents),
-        "launch_argv_hardened": bool(sandbox and disable_flags),
+        "launch_argv_matches_shipped": codex_launch_argv_matches_shipped(argv, job_home),
     }
 
 
@@ -269,7 +281,8 @@ def evaluate_rc_assertions(jobs, facts, artifact_checks, allowlist, concurrent_w
         "concurrent_window_positive": isinstance(concurrent_window_ms, int)
             and concurrent_window_ms > 0,
     }
-    for name in ("plugins_cache_absent", "config_root_0444_matches_shipped", "launch_argv_hardened"):
+    for name in ("plugins_cache_absent", "config_root_0444_matches_shipped",
+                 "launch_argv_matches_shipped"):
         assertions["codex_" + name] = (len(artifact_checks) == 2 and
             all(check.get(name, False) for check in artifact_checks))
     normalized = {}
@@ -490,7 +503,8 @@ def run_acceptance(options, runner=None):
         capture = capture_session_path(options)
         if capture is None or not capture.is_file():
             raise DriverFailure("egress capture session not found")
-    allowlist = {"api.openai.com"} if options.self_test else load_codex_allowlist(options.allowlist)
+    allowlist = ({"api.openai.com"} if options.self_test
+                 else load_codex_allowlist(options.allowlist, options.other_harness))
     if options.other_harness not in ("claude", "pi"):
         raise DriverFailure("other harness must be claude or pi")
     if not options.self_test and not options.credential_source:
@@ -519,7 +533,16 @@ def run_acceptance(options, runner=None):
         runner.run(["docker", "volume", "create", volume])
         harness_dir = options.root / "crates/thala-daemon/harness"
         config_path = config_dir / "daemon.json"
-        config = configure(config_path, harness_dir, options.root, options.other_harness)
+        allowlist_path = options.allowlist
+        if options.self_test:
+            allowlist_path = config_dir / "egress-allowlist.json"
+            other_host = ("api.anthropic.com" if options.other_harness == "claude"
+                          else "generativelanguage.googleapis.com")
+            allowlist_path.write_text(json.dumps({"codex": ["api.openai.com"],
+                                                  options.other_harness: [other_host]}),
+                                      encoding="utf-8")
+        config = configure(config_path, harness_dir, options.root, options.other_harness,
+                           allowlist_path)
         config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         (config_dir / "m5-codex-rc-acceptance").write_text("driver-test-config\n", encoding="utf-8")
         env = dict(os.environ, THALA_HOST_ROOT=str(host_root), THALA_IMAGE=image_id,
@@ -751,10 +774,11 @@ class FakeExecutor:
             launch_path = args[launch_index]
             job_name = Path(launch_path).parent.name.removeprefix("job-")
             job_id, attempt = job_name.rsplit("@", 1)
+            job_home = f"/claim/job-homes/{job_id}@{attempt}"
             return json.dumps({"launch_regular": True, "config_regular": True,
                 "config_uid": 0, "config_mode": 0o444, "config_matches": True,
-                "argv": ["exec", "--sandbox", "danger-full-access", "--disable", "plugins",
-                         "--disable", "remote_plugin", "--disable", "apps"],
+                "argv": ["exec", "--json", "-m", "gpt-6-luna", "--skip-git-repo-check",
+                         "--sandbox", "workspace-write", "--add-dir", job_home, "-"],
                 "home_matches": True, "codex_home_matches": True})
         if "sqlite3" in " ".join(args):
             self.polls += 1
@@ -791,7 +815,7 @@ def self_test_assertion_mutations():
             facts["resolutions"].append({**ref, "harness": "codex",
                                           "hosts_json": '["api.openai.com"]'})
     artifact_checks = [{"plugins_cache_absent": True, "config_root_0444_matches_shipped": True,
-                        "launch_argv_hardened": True} for _ in range(2)]
+                        "launch_argv_matches_shipped": True} for _ in range(2)]
 
     def evaluate(candidate_jobs=None, candidate_facts=None, candidate_artifacts=None,
                  allowlist=None, window=1000):
@@ -811,6 +835,10 @@ def self_test_assertion_mutations():
     changed[0]["config_root_0444_matches_shipped"] = False
     mutations.append((evaluate(candidate_artifacts=changed)[0],
                       "codex_config_root_0444_matches_shipped"))
+    changed = copy.deepcopy(artifact_checks)
+    changed[0]["launch_argv_matches_shipped"] = False
+    mutations.append((evaluate(candidate_artifacts=changed)[0],
+                      "codex_launch_argv_matches_shipped"))
     changed = copy.deepcopy(facts)
     changed["probes"] = [row for row in changed["probes"]
                          if not (row["job_id"] == "job-1" and row["checkpoint"] == "before_agent")]

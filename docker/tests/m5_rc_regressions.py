@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docker" / "tests" / "m5_sec2.py"
+CODEX_RC = ROOT / "docker" / "tests" / "m5_codex_rc.py"
 M5_SH = ROOT / "docker" / "tests" / "m5.sh"
 FAULT_GATE = ROOT / "docker" / "tests" / "m5_fault_gate.py"
 BASELINE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
@@ -24,6 +25,10 @@ FIXTURE = "F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privilege
 spec = importlib.util.spec_from_file_location("m5_sec2", SCRIPT)
 m5_sec2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m5_sec2)
+
+codex_spec = importlib.util.spec_from_file_location("m5_codex_rc", CODEX_RC)
+m5_codex_rc = importlib.util.module_from_spec(codex_spec)
+codex_spec.loader.exec_module(m5_codex_rc)
 
 
 class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
@@ -126,6 +131,39 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             result = self.run_generator(output)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotIn("egress_allowlist", json.loads(output.read_text(encoding="utf-8")))
+
+
+class CodexRcDriverRegressions(unittest.TestCase):
+    def test_m5_wp18_configure_passes_allowlist_into_generated_config(self):
+        sample = {"codex": ["api.openai.com"], "claude": ["api.anthropic.com"]}
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            temp = Path(temp_dir)
+            allowlist = temp / "allowlist.json"
+            allowlist.write_text(json.dumps(sample), encoding="utf-8")
+            output = temp / "driver-test-config.json"
+            config = m5_codex_rc.configure(
+                output, ROOT / "crates/thala-daemon/harness", ROOT, "claude", allowlist)
+            self.assertEqual(config["egress_allowlist"], sample)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["egress_allowlist"], sample)
+
+    def test_m5_wp18_configure_fails_without_other_harness_allowlist(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            temp = Path(temp_dir)
+            allowlist = temp / "allowlist.json"
+            allowlist.write_text(json.dumps({"codex": ["api.openai.com"]}), encoding="utf-8")
+            with self.assertRaises(m5_codex_rc.DriverFailure) as raised:
+                m5_codex_rc.configure(
+                    temp / "driver-test-config.json", ROOT / "crates/thala-daemon/harness",
+                    ROOT, "claude", allowlist)
+            self.assertEqual(str(raised.exception), "allowlist_missing")
+
+    def test_m5_wp18_codex_launch_argv_matches_shipped_expansion_only(self):
+        job_home = "/claim/job-homes/job-1@1"
+        shipped = ["exec", "--json", "-m", "gpt-6-luna", "--skip-git-repo-check",
+                   "--sandbox", "workspace-write", "--add-dir", job_home, "-"]
+        self.assertTrue(m5_codex_rc.codex_launch_argv_matches_shipped(shipped, job_home))
+        self.assertFalse(m5_codex_rc.codex_launch_argv_matches_shipped(
+            ["exec", "--sandbox", "danger-full-access", "--disable", "plugins"], job_home))
 
 
 class FSec2Regressions(unittest.TestCase):

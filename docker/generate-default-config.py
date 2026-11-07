@@ -53,6 +53,38 @@ def codex_acceptance_valid(path):
     )
 
 
+EGRESS_HARNESSES = ("codex", "claude", "agy", "pi", "copilot")
+
+
+def load_egress_allowlist(path):
+    """Load and shape-check a harness -> hostnames JSON file (m5 D-5). No hostnames live here.
+
+    trial_sampler resolves each entry with an exact DNS lookup, so wildcards are rejected.
+    Raises ValueError with a message that never echoes file content beyond key names.
+    """
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read file: {type(error).__name__}") from None
+    if not isinstance(value, dict):
+        raise ValueError("top level must be a JSON object")
+    result = {}
+    for harness, hosts in value.items():
+        if harness not in EGRESS_HARNESSES:
+            raise ValueError(f"unknown harness key: {harness!r}")
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError(f"{harness}: must be a non-empty array")
+        for host in hosts:
+            if (
+                not isinstance(host, str)
+                or re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host) is None
+                or ".." in host
+            ):
+                raise ValueError(f"{harness}: invalid hostname entry")
+        result[harness] = list(hosts)
+    return result
+
+
 def container_harness_table(table, codex_accepted=False):
     """Return the container-deployment view of a shipped harness table."""
     if table.get("harness") != "codex":
@@ -82,6 +114,7 @@ def main() -> int:
     parser.add_argument("harness_dir", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path)
     parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    parser.add_argument("--egress-allowlist", type=pathlib.Path, metavar="FILE")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
     parser.add_argument("--forge-periodic-secs", type=int, default=3600)
@@ -89,6 +122,12 @@ def main() -> int:
     harness_dir = args.harness_dir
     output = args.output
     codex_accepted = codex_acceptance_valid(args.codex_acceptance)
+    egress_allowlist = None
+    if args.egress_allowlist is not None:
+        try:
+            egress_allowlist = load_egress_allowlist(args.egress_allowlist)
+        except ValueError as error:
+            parser.error(f"invalid egress allowlist: {error}")
     for repo_slug in args.forge_repo:
         if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None:
             parser.error(f"invalid forge repo slug: {repo_slug!r}")
@@ -250,6 +289,8 @@ def main() -> int:
         "log_file_max_bytes": 52428800,
         "object_import_timeout_secs": 120,
     }
+    if egress_allowlist is not None:
+        config["egress_allowlist"] = egress_allowlist
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0

@@ -263,3 +263,44 @@ fn m5_wp18_root_entrypoint_skips_provider_half_without_judgment_uid() {
     assert_eq!(skipped, 3, "{value}");
     assert!(!out.status.success(), "有 SKIP 時整體不得視為全 PASS");
 }
+
+#[test]
+fn m5_wp18_generated_config_with_allowlist_loads_as_daemon_config() {
+    use std::collections::BTreeMap;
+    use thala_domain::agent::HarnessKind;
+
+    let root = repo_root();
+    let temp = tempfile::tempdir().unwrap();
+    let allowlist = temp.path().join("allowlist.json");
+    fs::write(
+        &allowlist,
+        r#"{"codex": ["a.example", "b.example"], "pi": ["c.example"]}"#,
+    )
+    .unwrap();
+    let output = temp.path().join("daemon.json");
+    let result = Command::new("python3")
+        .arg("-I")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg(root.join("crates/thala-daemon/harness"))
+        .arg(&output)
+        .arg("--egress-allowlist")
+        .arg(&allowlist)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = thala_daemon::config::load_config(&output).unwrap();
+    assert_eq!(
+        config.egress_allowlist,
+        BTreeMap::from([
+            (
+                HarnessKind::Codex,
+                vec!["a.example".to_owned(), "b.example".to_owned()]
+            ),
+            (HarnessKind::Pi, vec!["c.example".to_owned()]),
+        ])
+    );
+}

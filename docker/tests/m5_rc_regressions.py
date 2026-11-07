@@ -74,6 +74,58 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 
+    def write_allowlist(self, temp_dir, value):
+        path = Path(temp_dir) / "allowlist.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def test_m5_wp18_generate_config_egress_allowlist_from_file(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            sample = {"codex": ["a.example", "b.example"], "pi": ["c.example"]}
+            allowlist = self.write_allowlist(temp_dir, sample)
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--egress-allowlist", str(allowlist))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["egress_allowlist"], sample)
+
+    def test_m5_wp18_generate_config_egress_allowlist_rejects_unknown_harness_or_bad_host(self):
+        bad_inputs = [
+            {"unknown": ["a.example"]},
+            {"codex": []},
+            {"codex": "a.example"},
+            {"codex": ["A.example"]},
+            {"codex": ["*.example"]},
+            {"codex": ["a.example/path"]},
+            {"codex": ["a.example:443"]},
+            {"codex": [""]},
+            {"codex": [1]},
+            [],
+        ]
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            for index, value in enumerate(bad_inputs):
+                output = Path(temp_dir) / f"daemon-{index}.json"
+                allowlist = self.write_allowlist(temp_dir, value)
+                result = self.run_generator(output, "--egress-allowlist", str(allowlist))
+                self.assertEqual(result.returncode, 2, f"{value!r}: {result.stdout}{result.stderr}")
+                self.assertIn("egress allowlist", result.stderr)
+                self.assertFalse(output.exists(), repr(value))
+            broken = Path(temp_dir) / "broken.json"
+            broken.write_text("{", encoding="utf-8")
+            output = Path(temp_dir) / "daemon-broken.json"
+            result = self.run_generator(output, "--egress-allowlist", str(broken))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            missing = self.run_generator(output, "--egress-allowlist", str(Path(temp_dir) / "none.json"))
+            self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+            self.assertFalse(output.exists())
+
+    def test_m5_wp18_generate_config_without_allowlist_unchanged(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("egress_allowlist", json.loads(output.read_text(encoding="utf-8")))
+
 
 class FSec2Regressions(unittest.TestCase):
     @classmethod

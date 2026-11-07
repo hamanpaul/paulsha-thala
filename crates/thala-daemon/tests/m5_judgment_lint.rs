@@ -419,16 +419,20 @@ const SHADOW_ALLOWED: &[&str] = &[
     "crates/thala-daemon/src/judgment_provider/",
     "crates/thala-store/src/write.rs",
     "crates/thala-store/src/facts.rs",
+    "crates/thala-store/src/schema.rs",       // 表定義處
+    "crates/thala-store/src/immutability.rs", // 觸發器定義處
     "crates/thala-daemon/src/cli_m5/shadow.rs",
     "crates/thala-daemon/src/cli_m5/report.rs",
+    "crates/thala-daemon/src/cli_m5/trial_preflight.rs", // CLI 讀取者
     "crates/thala-domain/",
 ];
 /// Core 不得引用的檔案（basename 比對，須位於 `crates/*/src/`）。
 const CORE_FILES: &[&str] = &["next_step.rs", "launch.rs", "harvest.rs"];
 /// `core_loop.rs` 中允許與 shadow 相關的掛點函式名（§13.4；以白名單函式名比對）。
 const CORE_LOOP_HOOKS: &[&str] = &["m5_shadow_worker_lifecycle", "m5_shadow_after_dispatch"];
-/// 端點 URL 字串只允許在 `jev.rs`。
-const ENDPOINT_TOKENS: &[&str] = &["typesafe.ai"];
+/// JEV host 只在 domain 常數定義處出現；呼叫端一律引用該常數。
+const ENDPOINT_TOKENS: &[&str] = &["api.typesafe.ai"];
+const ENDPOINT_HOST_FILE: &str = "crates/thala-domain/src/judgment_provider.rs";
 /// curl 子程序（字串常數或以 `/curl` 結尾的路徑常數）只允許在 `jev.rs`。
 const CURL_TOKENS: &[&str] = &["\"curl\"", "/curl\""];
 /// 金鑰路徑只允許在 `jev.rs` 與 `key.rs`。
@@ -610,7 +614,7 @@ fn check_provider_registration(files: &[SourceFile]) -> Vec<String> {
     let mut violations = Vec::new();
 
     for (rule, tokens, allowed) in [
-        ("endpoint URL", ENDPOINT_TOKENS, &[JEV_FILE][..]),
+        ("endpoint host", ENDPOINT_TOKENS, &[ENDPOINT_HOST_FILE][..]),
         ("curl subprocess", CURL_TOKENS, &[JEV_FILE][..]),
         ("key path", KEY_PATH_TOKENS, &[JEV_FILE, KEY_FILE][..]),
     ] {
@@ -795,4 +799,20 @@ fn m5_wp14_lint_detects_forbidden_reference() {
         code_part("let u = \"https://api.typesafe.ai/v1\"; // note"),
         "let u = \"https://api.typesafe.ai/v1\"; "
     );
+
+    // 定義位置可包含端點常數；其他檔案不可重複寫 host 字面量。
+    let endpoint_definition = [file(
+        ENDPOINT_HOST_FILE,
+        "pub const JEV_ENDPOINT_HOST: &str = \"api.typesafe.ai\";\n",
+    )];
+    assert!(!check_provider_registration(&endpoint_definition)
+        .iter()
+        .any(|v| v.contains("endpoint host")));
+    let duplicated_endpoint = [file(
+        "crates/thala-daemon/src/cli_m5/egress.rs",
+        "const HOST: &str = \"api.typesafe.ai\";\n",
+    )];
+    assert!(check_provider_registration(&duplicated_endpoint)
+        .iter()
+        .any(|v| v.contains("endpoint host")));
 }

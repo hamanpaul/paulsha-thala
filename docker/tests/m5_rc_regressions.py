@@ -25,6 +25,56 @@ m5_sec2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m5_sec2)
 
 
+class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
+    def run_generator(self, output, *flags):
+        return subprocess.run(
+            ["python3", "-I", str(ROOT / "docker" / "generate-default-config.py"),
+             str(ROOT / "crates" / "thala-daemon" / "harness"), str(output), *flags],
+            capture_output=True, text=True, check=False, timeout=30)
+
+    def test_m5_wp18_generate_config_forge_only_when_flag_given(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--forge-repo", "owner/repo", "--forge-repo", "owner/repo")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["forge"], {
+                "repo_slug": "owner/repo",
+                "token_file": "forge/token",
+                "hourly_request_limit": 20,
+                "periodic_secs": 3600,
+            })
+
+            custom_output = Path(temp_dir) / "custom-daemon.json"
+            custom = self.run_generator(
+                custom_output, "--forge-repo", "owner/repo",
+                "--forge-hourly-limit", "7", "--forge-periodic-secs", "900")
+            self.assertEqual(custom.returncode, 0, custom.stdout + custom.stderr)
+            custom_config = json.loads(custom_output.read_text(encoding="utf-8"))
+            self.assertEqual(custom_config["forge"]["hourly_request_limit"], 7)
+            self.assertEqual(custom_config["forge"]["periodic_secs"], 900)
+
+    def test_m5_wp18_generate_config_forge_rejects_bad_slug(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--forge-repo", "owner/repo/extra")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("invalid forge repo slug", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_m5_wp18_generate_config_without_flags_unchanged(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                hashlib.sha256(output.read_bytes()).hexdigest(),
+                "77289e9422b306af03a0853cf704dcea7844ba638c1998dc99a5181bcf8cd343",
+            )
+            self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
+
+
 class FSec2Regressions(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

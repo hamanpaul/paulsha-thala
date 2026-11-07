@@ -82,10 +82,31 @@ def main() -> int:
     parser.add_argument("harness_dir", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path)
     parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
+    parser.add_argument("--forge-hourly-limit", type=int, default=20)
+    parser.add_argument("--forge-periodic-secs", type=int, default=3600)
     args = parser.parse_args()
     harness_dir = args.harness_dir
     output = args.output
     codex_accepted = codex_acceptance_valid(args.codex_acceptance)
+    for repo_slug in args.forge_repo:
+        if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None:
+            parser.error(f"invalid forge repo slug: {repo_slug!r}")
+    forge_repos = set(args.forge_repo)
+    if len(forge_repos) > 1:
+        parser.error("forge config supports only one distinct repository")
+    forge = None
+    if forge_repos:
+        if not 0 <= args.forge_hourly_limit <= 0xFFFFFFFF:
+            parser.error("--forge-hourly-limit must fit an unsigned 32-bit integer")
+        if not 0 <= args.forge_periodic_secs <= 0xFFFFFFFFFFFFFFFF:
+            parser.error("--forge-periodic-secs must fit an unsigned 64-bit integer")
+        forge = {
+            "repo_slug": next(iter(forge_repos)),
+            "token_file": "forge/token",
+            "hourly_request_limit": args.forge_hourly_limit,
+            "periodic_secs": args.forge_periodic_secs,
+        }
     # The container launch path leases from uid_pools; persona_uids alone is Local-only.
     # Use the same image-owned assignments that create-accounts.py consumes.
     uid_pairs = {}
@@ -218,7 +239,7 @@ def main() -> int:
         "storage_probe_secs": 30,
         "quota_reservation_pct": {"planner": 2, "builder": 5, "reviewer": 3},
         "weekly_quota_ttl_secs": 21600,
-        "forge": None,
+        "forge": forge,
         "disk": {
             "warn_bytes": 107374182400,
             "critical_bytes": 10737418240,

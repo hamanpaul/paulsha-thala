@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -259,6 +260,26 @@ else:
 
 
 class CodexRcRegressions(unittest.TestCase):
+    def test_m5_wp18_evidence_outputs_contain_no_credential_shapes(self):
+        token_shapes = re.compile(
+            rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|'
+            rb'access[_-]?token|refresh[_-]?token|authorization\s*[:=]|'
+            rb'(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]|'
+            rb'"(?:api_key|apikey|id_token)"\s*:|'
+            rb'eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.|'
+            rb'/home/[^/\s]+|/Users/[^/\s]+|private-hostname)')
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "--self-test", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            documents = list(Path(temp_dir).rglob("*.json"))
+            self.assertTrue(documents, "self-test must produce JSON evidence")
+            for document in documents:
+                rendered = document.read_bytes()
+                self.assertIsNone(token_shapes.search(rendered), document.name)
+
     def test_m5_wp18_codex_rc_self_test_flow_writes_evidence_without_secrets(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             result = subprocess.run(

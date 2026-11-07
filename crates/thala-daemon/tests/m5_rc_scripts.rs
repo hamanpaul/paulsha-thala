@@ -143,7 +143,7 @@ impl Fake {
 }
 
 #[test]
-fn m5_wp18_root_entrypoint_lists_every_wp18_ignored_fixture() {
+fn m5_wp18_e2e_root_entrypoint_still_lists_every_wp18_fixture() {
     let script = fs::read_to_string(driver()).expect("docker/tests/m5-rc-root.sh 必須存在");
     let names = wp18_ignored_fixture_names();
     assert!(names.len() >= 15, "掃描不到足夠的 WP18 ignore：{names:?}");
@@ -303,4 +303,296 @@ fn m5_wp18_generated_config_with_allowlist_loads_as_daemon_config() {
             (HarnessKind::Pi, vec!["c.example".to_owned()]),
         ])
     );
+}
+
+const FAKE_DOCKER_RC: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+baseline = json.loads(Path(os.environ["M5_SEC2_BASELINE"]).read_text())["snapshot"]
+if args[:2] == ["image", "inspect"]:
+    fmt = args[args.index("--format") + 1]
+    image = args[-1]
+    if "thala.flavor" in fmt:
+        print("ci-release" if image == "R" else "ci-test")
+    elif ".Id" in fmt:
+        print("sha256:" + "a" * 64)
+    else:
+        sys.exit(97)
+elif args[:1] == ["inspect"]:
+    snapshot = dict(baseline)
+    if os.environ.get("M5_SEC2_RELAX") == "1":
+        snapshot["CapAdd"] = list(snapshot["CapAdd"]) + ["SYS_ADMIN"]
+    host = {key: value for key, value in snapshot.items() if key not in ("Mounts", "User")}
+    print(json.dumps([{"Image": "sha256:" + "a" * 64, "HostConfig": host,
+                       "Config": {"User": snapshot["User"]}, "Mounts": snapshot["Mounts"]}]))
+else:
+    print("unexpected fake docker command", file=sys.stderr)
+    sys.exit(98)
+"#;
+
+fn rc_docker_env(temp: &tempfile::TempDir) -> Vec<(String, String)> {
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    create_executable(&docker, FAKE_DOCKER_RC);
+    let baseline = repo_root().join("docker/tests/fixtures/m5-rc/sec2-baseline.json");
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    vec![
+        ("PATH".to_owned(), format!("{}:{path}", bin.display())),
+        (
+            "M5_SEC2_BASELINE".to_owned(),
+            baseline.display().to_string(),
+        ),
+        ("THALA_CONTAINER".to_owned(), "fixture-runtime".to_owned()),
+        (
+            "THALA_M5_EXIT_DIR".to_owned(),
+            temp.path().display().to_string(),
+        ),
+    ]
+}
+
+fn run_m5_with_env(args: &[&str], envs: &[(String, String)]) -> Output {
+    let mut command = Command::new("bash");
+    command
+        .arg(repo_root().join("docker/tests/m5.sh"))
+        .args(args)
+        .env_clear()
+        .envs(envs.iter().cloned());
+    command.output().unwrap()
+}
+
+#[test]
+fn m5_wp18_e2e_regressions_all_green() {
+    let output = Command::new("python3")
+        .arg("-I")
+        .arg(repo_root().join("docker/tests/m5_rc_regressions.py"))
+        .output()
+        .expect("run offline regressions with python3 -I");
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn m5_wp18_e2e_evidence_outputs_contain_no_credential_shapes() {
+    use thala_domain::measurement::{freeze_digest, MeasurementFreezeRecord};
+    use thala_store::connection::open_path;
+    use thala_store::write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut freeze: MeasurementFreezeRecord = serde_json::from_slice(
+        &fs::read(repo_root().join("docker/tests/fixtures/m5-fault-gate/freeze-template.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    let state_db = root.join("state.sqlite");
+    let store = open_path(&state_db).unwrap();
+    write::install_measurement_freeze(&store, &freeze, 1_700_000_000).unwrap();
+    drop(store);
+
+    let mut paths = serde_json::Map::new();
+    for name in [
+        "state_dir",
+        "state_db",
+        "runtime_root",
+        "worktree_root",
+        "isolation_root",
+        "job_home_root",
+        "skill_mount_root",
+        "skills_root",
+        "skill_cache_root",
+        "credential_source_home",
+        "monitor_endpoint",
+    ] {
+        paths.insert(name.into(), serde_json::json!(root));
+    }
+    paths.insert("state_db".into(), serde_json::json!(state_db));
+    let config = serde_json::json!({
+        "paths": paths, "repo_dir": root, "harness_tables": [], "persona_uids": {},
+        "core_uid": null, "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+        "launch_quota_max_age_secs": 0, "job_timeout_secs": {}, "gate_timeout_secs": 0,
+        "straggler_grace_secs": 0, "kill_grace_secs": 0, "retention_secs": 0,
+        "tick_interval_ms": 1, "worktree_capacity": 1, "job_git_identity": ["Test", "test@example.invalid"],
+        "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+    });
+    let config_path = root.join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let host = root.join("host-egress");
+    fs::create_dir(&host).unwrap();
+    let draft = root.join("draft");
+    let output = Command::new(env!("CARGO_BIN_EXE_thala"))
+        .env_clear()
+        .env("HOME", root)
+        .current_dir(root)
+        .arg("--config")
+        .arg(&config_path)
+        .args(["report", "--evidence-draft", "--out"])
+        .arg(&draft)
+        .arg("--host-egress")
+        .arg(&host)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let codex = Command::new("python3")
+        .arg("-I")
+        .arg(repo_root().join("docker/tests/m5_rc_regressions.py"))
+        .arg("CodexRcRegressions.test_m5_wp18_evidence_outputs_contain_no_credential_shapes")
+        .output()
+        .expect("scan codex RC evidence JSON");
+    assert!(
+        codex.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&codex.stdout),
+        String::from_utf8_lossy(&codex.stderr)
+    );
+
+    let scanner = r#"import pathlib, re, sys
+pattern = re.compile(rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|access[_-]?token|refresh[_-]?token|authorization\s*[:=]|(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]|"(?:api_key|apikey|id_token)"\s*:|eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.|/home/[^/\s]+|/Users/[^/\s]+|private-hostname)')
+for name in sys.argv[1:]:
+    data = pathlib.Path(name).read_bytes()
+    if pattern.search(data):
+        print('credential shape in evidence JSON', file=sys.stderr)
+        raise SystemExit(1)
+"#;
+    let summary = draft.join("egress/summary.json");
+    let scanned = Command::new("python3")
+        .args(["-I", "-c", scanner])
+        .arg(draft.join("uid-recheck.json"))
+        .arg(summary)
+        .output()
+        .unwrap();
+    assert!(
+        scanned.status.success(),
+        "evidence JSON scan failed: {}",
+        String::from_utf8_lossy(&scanned.stderr)
+    );
+}
+
+#[test]
+fn m5_wp18_e2e_m5_sh_dispatches_f_sec2_pass_and_relaxation_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let envs = rc_docker_env(&temp);
+    let output = run_m5_with_env(&["R", "T", "--case", "F-SEC2"], &envs);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout={stdout}\nstderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first_pass = stdout.lines().find(|line| line.starts_with("PASS "));
+    assert_eq!(
+        first_pass,
+        Some("PASS F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privileges_no_docker_sock"),
+        "stdout={stdout}"
+    );
+
+    let mut relaxed_env = envs;
+    relaxed_env.push(("M5_SEC2_RELAX".to_owned(), "1".to_owned()));
+    let output = run_m5_with_env(&["R", "T", "--case", "F-SEC2"], &relaxed_env);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("PASS ")),
+        "stdout={stdout}"
+    );
+}
+
+fn write_rc_scenario(path: &Path, include_sec2: bool) {
+    let entry_rc = if include_sec2 {
+        serde_json::json!({"F-SEC2": 0})
+    } else {
+        serde_json::json!({})
+    };
+    let scenario = serde_json::json!({
+        "freeze_status": format!("freeze={} rc_build_id={} trial_branch=m5-trial inject_branch=m5-inject evidence_branch=m5-evidence installed_unix=1700000000 rc_subset_fixtures=F-SEC2", "e".repeat(64), "f".repeat(64)),
+        "entry_rc": entry_rc
+    });
+    fs::write(path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+}
+
+#[test]
+fn m5_wp18_e2e_rc_subset_scenario_with_sec2_writes_two_keys_and_fails_without_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let env_base = rc_docker_env(&temp);
+    let scenario = temp.path().join("scenario.json");
+    write_rc_scenario(&scenario, true);
+    let mut envs = env_base.clone();
+    envs.extend([
+        (
+            "THALA_M5_EXIT_DIR".to_owned(),
+            temp.path().display().to_string(),
+        ),
+        (
+            "THALA_M5_RC_SCENARIO".to_owned(),
+            scenario.display().to_string(),
+        ),
+    ]);
+    let output = run_m5_with_env(&["R", "T", "--case", "F-RC4"], &envs);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evidence_path = fs::read_dir(temp.path().join("rc-subset-test/rc-subset"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .unwrap();
+    let evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(&evidence_path).unwrap()).unwrap();
+    assert_eq!(evidence.as_object().unwrap().len(), 2, "{evidence}");
+    assert!(evidence["build"].as_str().is_some(), "{evidence}");
+    assert_eq!(
+        evidence["build"].as_str(),
+        evidence_path.file_stem().and_then(|name| name.to_str()),
+        "{evidence}"
+    );
+    assert_eq!(evidence["passed"], true, "{evidence}");
+
+    write_rc_scenario(&scenario, false);
+    let output = run_m5_with_env(&["R", "T", "--case", "F-RC4"], &envs);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("rc_subset_passed=false"), "stdout={stdout}");
+    assert!(
+        stdout.contains("thala-ctl exec release rollback"),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("PASS F-SEC2"),
+        "missing F-SEC2 entry must not pass: {stdout}"
+    );
+    let failed_path = fs::read_dir(temp.path().join("rc-subset-test/rc-subset"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .unwrap();
+    let failed: serde_json::Value =
+        serde_json::from_slice(&fs::read(failed_path).unwrap()).unwrap();
+    assert_eq!(failed.as_object().unwrap().len(), 2, "{failed}");
+    assert_eq!(failed["passed"], false, "{failed}");
 }

@@ -74,6 +74,47 @@ fn wp18_ignored_fixture_names() -> Vec<(String, PathBuf)> {
     names
 }
 
+/// 解析 root 入口實際列出的 fixture fn 名稱：container_rows／host_rows 的第二欄，
+/// 以及 `run_script '<label>'` 的 label 內名稱；註解行不算。
+fn listed_fixture_names(script: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut in_rows = false;
+    for line in script.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        if t.ends_with("_rows=(") {
+            in_rows = true;
+            continue;
+        }
+        if in_rows && t == ")" {
+            in_rows = false;
+            continue;
+        }
+        if in_rows {
+            if let Some(row) = t.strip_prefix('\'') {
+                if let Some(name) = row.split('|').nth(1) {
+                    names.insert(name.to_string());
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("run_script '") {
+            if let Some(label) = rest.split('\'').next() {
+                names.extend(label.split_whitespace().map(str::to_string));
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn m5_wp18_listed_fixture_names_ignore_comments() {
+    let script = "# run_script 'only_in_comment_fn'\ncontainer_rows=(\n  'tgt|row_fn|F-X'\n  # 'tgt|commented_fn|F-Y'\n)\nrun_script 'F-A script_fn other_fn' 2 'M' \\\n  bash x\n";
+    let names = listed_fixture_names(script);
+    assert!(names.contains("row_fn") && names.contains("script_fn") && names.contains("other_fn"));
+    assert!(!names.contains("only_in_comment_fn") && !names.contains("commented_fn"));
+}
+
 /// 假工具鏈：cargo 為每個目標回報同一個假測試執行檔；id 回報 root；docker 直接執行其後的假結果。
 struct Fake {
     dir: tempfile::TempDir,
@@ -147,9 +188,10 @@ fn m5_wp18_e2e_root_entrypoint_still_lists_every_wp18_fixture() {
     let script = fs::read_to_string(driver()).expect("docker/tests/m5-rc-root.sh 必須存在");
     let names = wp18_ignored_fixture_names();
     assert!(names.len() >= 15, "掃描不到足夠的 WP18 ignore：{names:?}");
+    let listed = listed_fixture_names(&script);
     let missing: Vec<_> = names
         .iter()
-        .filter(|(name, _)| !script.contains(name.as_str()))
+        .filter(|(name, _)| !listed.contains(name.as_str()))
         .collect();
     assert!(
         missing.is_empty(),

@@ -5610,6 +5610,15 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         for name in frozen:
             self.assertIsNotNone(module.rc_entry_command(name, "r", "t", "p")[0], name)
 
+    def test_rc_subset_excludes_c4_parity_per_d6(self):
+        fixtures = Path(__file__).with_name("fixtures") / "m5-fault-gate"
+        frozen = json.loads((fixtures / "freeze-template.json").read_text())["rc_subset_fixtures"]
+        packaged = json.loads((fixtures / "rc-subset-scenario.json").read_text())
+        self.assertNotIn("F-CT6", frozen)
+        self.assertNotIn("F-CT6", packaged["entry_rc"])
+        self.assertNotIn("F-CT6", packaged["freeze_status"])
+        self.assertIn("F-SEC2", frozen)
+
     def test_packaged_scenario_uses_the_real_status_format_and_template_list(self):
         fixtures = Path(__file__).with_name("fixtures") / "m5-fault-gate"
         frozen = json.loads((fixtures / "freeze-template.json").read_text())["rc_subset_fixtures"]

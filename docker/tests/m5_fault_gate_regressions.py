@@ -2569,7 +2569,7 @@ sys.exit(value.get('rc', 0))
         self.assertIn(DOCTOR, self.calls())
         calls = self.docker_calls()
         self.assertEqual([c['argv'][-1] for c in calls[1:]],
-                         ['install', 'readback', 'release', 'readback', 'restore'])
+                         ['install', 'readback', 'release', 'readback', 'restore', 'readback'])
         self.assertEqual(calls[1]['input']['claim'], self.claim)
         self.assertEqual(calls[3]['input']['job'], 'job-injected@1')
         self.assertTrue(all(c['argv'][1:3] == ['-i', '--user'] for c in calls[1:]))
@@ -4054,6 +4054,10 @@ class HotUpgradeDriverTests(unittest.TestCase):
                 self.assertEqual(rc,4,output)
                 self.assertEqual(self.rc_calls,[])
                 self.assertTrue(all(r['converged_unix'] is None for r in self.records()))
+                self.assertEqual({r['claim']:r['lost_jobs'] for r in self.records()},
+                                 # 'attempt' rewrites (held-0, 1) in place, so that key is gone too.
+                                 {c:int((mutation=='lost' and c==self.claims[2])
+                                        or (mutation=='attempt' and c==self.claims[0])) for c in self.claims})
 
     def test_rc_subset_failure_is_failure_and_rolls_back_without_cancelling_held_jobs(self):
         self.prepare()
@@ -4078,6 +4082,8 @@ class HotUpgradeDriverTests(unittest.TestCase):
                 self.assertEqual(rc,4,output)
                 self.assertFalse(any(c[:2]==['exec','cancel'] for c in self.calls()))
                 self.assertTrue(all(r['converged_unix'] is None for r in self.records()))
+                self.assertEqual({r['claim']:r['lost_jobs'] for r in self.records()},
+                                 {c:int(mutation=='missing' and c==self.claims[0]) for c in self.claims})
 
     def test_upgrade_queues_for_cohort_and_rejects_migration_and_nonfake(self):
         self.prepare()
@@ -4354,6 +4360,18 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         argv, options = self.driver_calls[0]
         self.assertEqual(options['env'].get('THALA_M5_INJ11_TAMPER'), '1')
 
+    def test_container_fixture_job_tamper_passes_env_and_preserves_scene(self):
+        evidence = {}
+        self.driver_rc = 4
+        self.jsonl_row['lost_jobs'] = 1
+        rc, output = self.run_case('F-INJ-06', evidence=evidence, tamper='job')
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(evidence['records'][0]['lost_jobs'], 1)
+        self.assertTrue(Path(evidence['directory']).exists())
+        self.assertTrue(self.docker.live())
+        _, options = self.driver_calls[0]
+        self.assertEqual(options['env'].get('THALA_M5_INJ11_TAMPER'), 'job')
+
     def test_recovery_cases_dispatch_fake_driver_with_owned_restart_volumes(self):
         for case in ('F-INJ-01','F-INJ-02','F-INJ-03'):
             with self.subTest(case=case):
@@ -4571,7 +4589,7 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         calls=self.docker_calls()
         operations=[c['argv'][-1] for c in calls[1:]]
         self.assertLess(operations.index('corrupt'),operations.index('release-control'))
-        self.assertEqual(operations[-1],'restore')
+        self.assertEqual(operations[-2:],['restore','readback'])
         self.assertIn(DOCTOR,self.calls())
         for claim in (self.claim,self.control):
             record=json.loads((self.claims_dir/(claim+'.json')).read_text())
@@ -4618,7 +4636,7 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 rc,output=self.execute('INJ-05')
                 self.assertEqual(rc,4,output)
                 self.assertIsNone(self.records()[0]['converged_unix'])
-                self.assertEqual(self.docker_calls()[-1]['argv'][-1],'restore')
+                self.assertEqual([c['argv'][-1] for c in self.docker_calls()][-2:],['restore','readback'])
                 self.assertIn(DOCTOR,self.calls())
 
     def test_provider_install_and_corruption_errors_fail_closed(self):
@@ -4658,7 +4676,7 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 self.assertEqual(rc,4,output)
                 self.assertIn('FAILED INJ-05',output)
                 self.assertIn(DOCTOR,self.calls())
-                self.assertEqual(self.docker_calls()[-1]['argv'][-1],'restore')
+                self.assertEqual([c['argv'][-1] for c in self.docker_calls()][-2:],['restore','readback'])
 
     def test_provider_refuses_nonfake_release_image_and_other_active_claim(self):
         for mode in ('nonfake','release','cohort'):
@@ -4876,7 +4894,8 @@ key = ' '.join(argv)"""))
         ship = dict(ship_candidate_id='ship-1', claim_id=self.claim, source_candidate_id='source-1',
                     expected_target_commit=self.old, created_seq=30, result_tree='d'*40)
         approval = dict(decision_id='approval-1', claim_id=self.claim, kind='final_approval', created_seq=35)
-        self.ready = dict(jobs=[], results=[], evidence=[], questions=[],
+        self.ready = dict(jobs=[dict(job_id='build-1',attempt=1,claim_id=self.claim,terminal_collected=1)],
+            results=[], evidence=[], questions=[],
             git_operations=[op], ships=[ship], approvals=[approval], candidates=[],
             intents=[dict(operation_id='merge-1',expected_old=self.old,planned_commit='e'*40)],
             cas={'operation':'merge-1'}, target=self.old, trial=self.old, main=self.old, closure=None)
@@ -4894,7 +4913,7 @@ key = ' '.join(argv)"""))
             dict(candidate_id='source-2',claim_id=self.claim,work_diff_id='diff',base_commit=self.move,
                  accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','from':'source-1','new_base':self.move}}))]
         job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,terminal_collected=1)
-        self.final.update(closure='done',target=self.merged,target_marker='M5 target movement',parents=[self.move,'9'*40],jobs=[job],
+        self.final.update(closure='done',target=self.merged,target_marker='M5 target movement',parents=[self.move,'9'*40],jobs=self.final['jobs']+[job],
             results=[dict(job_id='verify-2',attempt=1,acceptance='applied',outcome='completed')],
             evidence=[dict(claim_id=self.claim,subject_kind='ship_candidate',subject_id='ship-2',
                 origin_job_id='verify-2',origin_attempt=1,accepted=1,verdict='pass',producer_kind='gate',
@@ -4941,7 +4960,8 @@ key = ' '.join(argv)"""))
             lambda d:d['evidence'][0].update(subject_id='ship-1'),
             lambda d:d['evidence'][0].update(origin_job_id='another-claim-job'),
             lambda d:d['evidence'][0].update(created_seq=39),
-            lambda d:d['approvals'].append(dict(d['approvals'][0],decision_id='renewed'))]
+            lambda d:d['approvals'].append(dict(d['approvals'][0],decision_id='renewed')),
+            lambda d:d['jobs'].pop(0)]
         for change in mutations:
             with self.subTest(change=change):
                 data=json.loads(json.dumps(self.final));change(data)
@@ -4965,6 +4985,15 @@ key = ' '.join(argv)"""))
                 if phase=='seed':
                     self.assertIn('INJ-09 gate 素材未準備',output)
                     self.assertNotIn(submit('INJ-09'),self.calls())
+
+    def test_target_without_a_job_to_watch_is_not_injected(self):
+        self.prepare()
+        self.ready['jobs']=[]
+        self.spec['readback']=[{'body':self.ready}]
+        rc,output=self.execute('INJ-09')
+        self.assertEqual(rc,3,output)
+        self.assertFalse(self.records()[0]['precondition_met'])
+        self.assertFalse(any(c[0]=='advance-target' and c[-1]==self.move for c in self.calls()))
 
 
 class TargetAdvanceTests(unittest.TestCase):
@@ -5873,6 +5902,233 @@ class Aud6ContainerTests(unittest.TestCase):
             payload_executed=True))
 
 
+MIGRATIONS = FAULT_GATE.parents[2] / "crates" / "thala-store" / "migrations"
+# Runs a real support source or tamper script, with only the state path redirected.
+LOCAL_EXEC_DOCKER = """#!@PYTHON@
+import subprocess, sys
+a = sys.argv[1:]
+if a[:4] != ['exec', '-i', '--user', '0'] or a[5:8] != ['python3', '-I', '-c']:
+ sys.exit(98)
+source = a[8].replace('/state/state.db', @DATABASE@).replace("Path('/claim/runtime')", repr(@RUNTIME@).join(('Path(', ')')))
+sys.exit(subprocess.run([sys.executable, '-I', '-c', source, *a[9:]]).returncode)
+"""
+
+
+class LostJobsMeasurementTests(unittest.TestCase):
+    """F-INJ-11: lost_jobs is the (job, attempt) difference across the injection, never a constant."""
+
+    SCENARIOS = tuple(f'INJ-{number:02d}' for number in range(1, 11))
+
+    def scene(self, scenario):
+        kind = {'INJ-01': CoreKillDriverTests, 'INJ-02': RecoveryDriverTests, 'INJ-03': RecoveryDriverTests,
+                'INJ-04': HotUpgradeDriverTests, 'INJ-05': ProviderCorruptionDriverTests,
+                'INJ-09': TargetMovementTests}.get(scenario, InjectionDriverTests)
+        test = kind()
+        test.setUp()
+        self.addCleanup(test.doCleanups)
+        if scenario == 'INJ-01':
+            test.prepare_core()
+        elif scenario in ('INJ-02', 'INJ-03'):
+            test.prepare(scenario)
+        elif scenario == 'INJ-05':
+            test.prepare_provider()
+        elif scenario in ('INJ-08', 'INJ-10'):
+            test.prepare_build_or_fence(scenario)
+        elif scenario in ('INJ-06', 'INJ-07'):
+            test.prepare(scenario)
+        else:
+            test.prepare()
+        return test
+
+    @staticmethod
+    def run_scene(test, scenario):
+        return test.execute_upgrade() if scenario == 'INJ-04' else test.execute(scenario)
+
+    @staticmethod
+    def drop_row(scenario, body):
+        """Remove one job row that existed before the injection, in this scenario's readback shape."""
+        if scenario == 'INJ-04':
+            body['members'][1]['jobs'].clear()
+        elif scenario == 'INJ-05':
+            body['members'][0]['jobs'].clear()
+        elif scenario == 'INJ-09':
+            body['jobs'] = [job for job in body['jobs'] if job['job_id'] != 'build-1']
+        else:
+            body['jobs'].clear()
+
+    def script_with_last_read(self, scenario, last):
+        """The scenario's real readback order, with `last` answering only the read after exit-gate."""
+        clean = self.scene(scenario)
+        rc, output = self.run_scene(clean, scenario)
+        self.assertEqual(rc, 0, output)
+        reads = [call['argv'][-1] for call in clean.docker_calls()].count('readback')
+        test = self.scene(scenario)
+        script = list(test.spec['readback'])
+        script += [script[-1]] * (reads - 1 - len(script))
+        test.spec['readback'] = script[:reads - 1] + [last(test)]
+        return test
+
+    def test_every_scenario_records_a_job_lost_after_it_converged(self):
+        for scenario in self.SCENARIOS:
+            with self.subTest(scenario=scenario):
+                def late(test):
+                    body = json.loads(json.dumps(test.spec['readback'][-1]['body']))
+                    self.drop_row(scenario, body)
+                    return {'body': body}
+                test = self.script_with_last_read(scenario, late)
+                rc, output = self.run_scene(test, scenario)
+                self.assertEqual(rc, 4, output)
+                self.assertIn('收斂檢查未通過', output)
+                self.assertNotIn('OK ' + scenario, output)
+                rows = test.records()
+                self.assertEqual(sum(row['lost_jobs'] for row in rows), 1)
+                self.assertTrue(all(row['exit_gate'] == 'pass' and row['witness_consistent']
+                                    and row['operator_audit_clean'] and row['converged_unix'] for row in rows))
+
+    def test_every_scenario_records_a_job_lost_before_it_converged(self):
+        for scenario in self.SCENARIOS:
+            with self.subTest(scenario=scenario):
+                test = self.scene(scenario)
+                self.drop_row(scenario, test.spec['readback'][-1]['body'])
+                rc, output = self.run_scene(test, scenario)
+                self.assertEqual(rc, 4, output)
+                self.assertNotIn('OK ' + scenario, output)
+                rows = test.records()
+                self.assertEqual(sum(row['lost_jobs'] for row in rows), 1)
+                self.assertTrue(all(row['converged_unix'] is None for row in rows))
+
+    def test_inj04_charges_the_loss_to_the_claim_that_lost_the_job(self):
+        def late(test):
+            body = json.loads(json.dumps(test.spec['readback'][-1]['body']))
+            body['members'][2]['jobs'].clear()
+            return {'body': body}
+        test = self.script_with_last_read('INJ-04', late)
+        rc, output = self.run_scene(test, 'INJ-04')
+        self.assertEqual(rc, 4, output)
+        self.assertEqual({row['claim']: row['lost_jobs'] for row in test.records()},
+                         {test.claims[0]: 0, test.claims[1]: 0, test.claims[2]: 1})
+
+    def test_inj05_control_job_loss_is_not_hidden_by_its_later_gate_job(self):
+        # The isolation proof only needs the control's results and gate evidence.
+        test = self.scene('INJ-05')
+        test.after['members'][1]['jobs'] = [job for job in test.after['members'][1]['jobs']
+                                            if job['job_id'] != 'job-claude']
+        rc, output = self.run_scene(test, 'INJ-05')
+        self.assertEqual(rc, 4, output)
+        row, = test.records()
+        self.assertIsNotNone(row['converged_unix'])
+        self.assertEqual(row['lost_jobs'], 1)
+
+    def test_unreadable_after_set_counts_every_job_and_never_passes(self):
+        expected = {'INJ-04': 3, 'INJ-05': 2}
+        for scenario in self.SCENARIOS:
+            with self.subTest(scenario=scenario):
+                test = self.script_with_last_read(scenario, lambda test: {'rc': 1})
+                rc, output = self.run_scene(test, scenario)
+                self.assertEqual(rc, 4, output)
+                self.assertIn('注入後 job 集合讀回失敗', output)
+                self.assertNotIn('OK ' + scenario, output)
+                rows = test.records()
+                self.assertEqual(sum(row['lost_jobs'] for row in rows), expected.get(scenario, 1))
+                self.assertFalse(any(row['witness_consistent'] for row in rows))
+
+    def test_malformed_after_set_counts_every_job(self):
+        test = self.script_with_last_read('INJ-06', lambda test: {'body': {'results': []}})
+        rc, output = self.run_scene(test, 'INJ-06')
+        self.assertEqual(rc, 4, output)
+        self.assertEqual(test.records()[0]['lost_jobs'], 1)
+
+    def test_difference_uses_job_and_attempt_and_ignores_new_attempts(self):
+        driver = self.scene('INJ-06').module
+        job = lambda name, attempt: dict(job_id=name, attempt=attempt, claim_id='c-' + name)
+        before = {'jobs': [job('a', 1), job('b', 1)]}
+        for after, lost in (([job('a', 1), job('a', 2), job('b', 1)], []),
+                            ([job('a', 2), job('b', 1)], ['c-a']),
+                            ([job('b', 1)], ['c-a']),
+                            ([], ['c-a', 'c-b'])):
+            with self.subTest(after=after):
+                self.assertEqual(driver._lost_jobs(before, lambda: {'jobs': after}), (lost, None))
+        members = {'members': [{'jobs': [job('a', 1)]}, {'jobs': [job('b', 1)]}]}
+        self.assertEqual(driver._lost_jobs(members, lambda: {'members': [{'jobs': [job('b', 1)]}]}),
+                         (['c-a'], None))
+
+    def test_no_injection_has_nothing_to_compare_and_reads_nothing(self):
+        driver = self.scene('INJ-06').module
+        def unexpected():
+            raise AssertionError('未注入不得讀回')
+        self.assertEqual(driver._lost_jobs(None, unexpected), ([], None))
+
+    def real_state(self):
+        """Real migrations and real readback source behind docker exec; no docker involved."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        database = root / 'state.db'
+        db = sqlite3.connect(database)
+        for migration in sorted(MIGRATIONS.glob('*.sql')):
+            db.executescript(migration.read_text(encoding='utf-8'))
+        for job in ('job-a', 'job-b'):
+            db.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,"
+                       "shell,stage_contract_digest,input_manifest_digest,input_manifest_json,"
+                       "skill_list_digest,reservation_id,state,created_seq) "
+                       "VALUES(?,1,'claim-1','stage','builder','claude','m','bash','d','d','{}','d','r','terminal',1)",
+                       (job,))
+        db.commit()
+        db.close()
+        fake = root / 'bin' / 'docker'
+        fake.parent.mkdir()
+        fake.write_text(LOCAL_EXEC_DOCKER.replace('@PYTHON@', sys.executable)
+                        .replace('@DATABASE@', repr(str(database))).replace('@RUNTIME@', repr(str(root / 'runtime'))))
+        fake.chmod(0o700)
+        env = {'PATH': str(fake.parent) + os.pathsep + os.defpath, 'THALA_CONTAINER': 'ci-injection'}
+        return database, env, self.scene('INJ-06').module
+
+    def test_real_schema_delete_is_measured_through_the_real_readback(self):
+        database, env, driver = self.real_state()
+        value = dict(claim='claim-1', scenario='INJ-06')
+        stdout = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stdout):
+            read = lambda: driver._container('ci-injection', 'readback', value)
+            before = read()
+            self.assertEqual(driver._lost_jobs(before, read), ([], None))
+            os.environ['THALA_M5_INJ11_TAMPER'] = 'job'
+            self.assertEqual(driver._lost_jobs(before, read), (['claim-1'], None))
+        self.assertIn('OK jobs 刪列完成', stdout.getvalue())
+        db = sqlite3.connect(database)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('SELECT job_id FROM jobs').fetchall(), [('job-b',)])
+        # The V1 trigger is back, exactly as it was, after the counterexample.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'V1: jobs append-only'):
+            db.execute('DELETE FROM jobs')
+
+    def test_failed_delete_leaves_no_marker_and_no_measured_loss(self):
+        database, env, driver = self.real_state()
+        value = dict(claim='claim-1', scenario='INJ-06')
+        read = lambda: driver._container('ci-injection', 'readback', value)
+        stdout = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stdout):
+            before = read()
+            for row in before['jobs']:
+                row['job_id'] = 'absent'
+            os.environ['THALA_M5_INJ11_TAMPER'] = 'job'
+            lost, failure = driver._lost_jobs(before, read)
+        self.assertNotIn('OK jobs 刪列完成', stdout.getvalue())
+        self.assertIn('注入後 job 集合讀回失敗', failure)
+        self.assertEqual(lost, ['claim-1'])
+        db = sqlite3.connect(database)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone(), (2,))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'V1: jobs append-only'):
+            db.execute('DELETE FROM jobs')
+
+
+VALID_JOB_TAMPER_OUTPUT = 'OK jobs 刪列完成\nFAILED INJ-06 收斂檢查未通過，現場已保留\n'
+VALID_JOB_RECORDS = [dict(scenario='selection_mismatch', claim='inject-inj-06-fixture',
+                          lane_id='lane-INJ-06', precondition_met=True, converged_unix=123,
+                          exit_gate='pass', lost_jobs=1, witness_consistent=False,
+                          operator_audit_clean=True)]
+
+
 class Inj11ScenarioSequenceTests(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location('inj11_driver', DRIVER)
@@ -6007,8 +6263,14 @@ sys.exit(0)
             operator_audit_clean=True,
         )]
 
-        def make_fixture(tamper_rc=0, driver_rc=4, output=valid_tamper_output, records=valid_records):
+        def make_fixture(tamper_rc=0, driver_rc=4, output=valid_tamper_output, records=valid_records,
+                         job_rc=0, job_driver_rc=4, job_output=VALID_JOB_TAMPER_OUTPUT,
+                         job_records=VALID_JOB_RECORDS):
             def mock_fixture(release, test, case, *, evidence, tamper=False):
+                if tamper == 'job':
+                    evidence.update(driver_returncode=job_driver_rc, output=job_output,
+                                    records=list(job_records), directory='/tmp/job-scene')
+                    return job_rc
                 if tamper:
                     evidence.update(
                         driver_returncode=driver_rc,
@@ -6077,7 +6339,24 @@ sys.exit(0)
             rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
         self.assertEqual(rc, 1)
 
-        # 6. Invalid record fields (witness_consistent=True, lost_jobs!=0, exit_gate!='pass', etc.) fail
+        # 6. The job counterexample needs the real delete and a measured loss in its JSONL
+        for bad in (dict(job_rc=1), dict(job_driver_rc=0), dict(job_driver_rc=3),
+                    dict(job_output=VALID_JOB_TAMPER_OUTPUT.replace('OK jobs 刪列完成\n', '')),
+                    dict(job_output='OK jobs 刪列完成\n'), dict(job_records=[]),
+                    dict(job_records=[dict(VALID_JOB_RECORDS[0], lost_jobs=0)]),
+                    dict(job_records=[dict(VALID_JOB_RECORDS[0], lost_jobs=2)]),
+                    dict(job_records=[dict(VALID_JOB_RECORDS[0], lost_jobs=True)]),
+                    dict(job_records=[dict(VALID_JOB_RECORDS[0], exit_gate='fail')]),
+                    dict(job_records=[dict(VALID_JOB_RECORDS[0], scenario='core_kill')])):
+            with self.subTest(bad=bad):
+                self.module.container_fixture = make_fixture(**bad)
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = self.module.inj11_fixture('release', 'test', 'F-INJ-11')
+                self.assertEqual(rc, 1)
+                self.assertIn('FAIL F-INJ-11', stdout.getvalue())
+
+        # 7. Invalid record fields (witness_consistent=True, lost_jobs!=0, exit_gate!='pass', etc.) fail
         for mutator in (
             lambda r: r.update(witness_consistent=True),
             lambda r: r.update(exit_gate='fail'),
@@ -6098,6 +6377,10 @@ sys.exit(0)
 
         def mock_fixture(release, test, case, *, evidence, tamper=False):
             calls.append((case, tamper))
+            if tamper == 'job':
+                evidence.update(directory='/tmp/test-job', driver_returncode=4,
+                                output=VALID_JOB_TAMPER_OUTPUT, records=list(VALID_JOB_RECORDS))
+                return 0
             scene_dir = Path(f"/tmp/test-{case}-{'tamper' if tamper else 'normal'}")
             evidence.update(
                 directory=str(scene_dir),
@@ -6128,10 +6411,9 @@ sys.exit(0)
         self.assertEqual(rc, 0, stdout.getvalue())
         self.assertIn("PASS F-INJ-11 m5_inj11_each_scenario_converges_exit_gate_witness_ops", stdout.getvalue())
 
-        # Verify calls: 10 positive cases, then exactly one tamper counterexample case
+        # Verify calls: 10 positive cases, then exactly the two tamper counterexample cases
         self.assertEqual([c[0] for c in calls[:10]], [f"F-INJ-{i:02d}" for i in range(1, 11)])
         self.assertFalse(any(c[1] for c in calls[:10]))
-        self.assertEqual(calls[10], ('F-INJ-06', True))
-        self.assertEqual(len(calls), 11)  # Stopped, did not rerun or restart driver
+        self.assertEqual(calls[10:], [('F-INJ-06', True), ('F-INJ-06', 'job')])  # Never reruns a driver
 if __name__ == "__main__":
     unittest.main()

@@ -285,6 +285,59 @@ def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool) -> tuple[dict, 
     return facts, "收斂檢查未通過"
 
 
+def _job_rows(data: dict) -> list:
+    """一次 readback 的 job 列；INJ-04／05 的 readback 依 claim 分在 members 底下。"""
+    return [row for member in data.get("members", [data]) for row in member["jobs"]]
+
+
+def _tamper_lost_job(expected: dict) -> None:
+    """F-INJ-11 反例：只在 fixture 設定時，於注入後讀回前直連 sqlite 刪一筆注入前就有的 job 列。不是 CLI 旗標。
+
+    jobs_no_delete（V1）擋 DELETE，所以在同一 transaction 內拿掉再原樣建回。
+    """
+    if os.environ.get("THALA_M5_INJ11_TAMPER") != "job":
+        return
+    container = os.environ.get("THALA_CONTAINER", "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", container):
+        raise _Failure("job 直連刪列缺少容器")
+    script = (
+        "import sqlite3, sys\n"
+        "db = sqlite3.connect('/state/state.db', isolation_level=None)\n"
+        "db.execute('BEGIN IMMEDIATE')\n"
+        "sql, = db.execute(\"SELECT sql FROM sqlite_master WHERE name = 'jobs_no_delete'\").fetchone()\n"
+        "db.execute('DROP TRIGGER jobs_no_delete')\n"
+        "cur = db.execute('DELETE FROM jobs WHERE job_id = ? AND attempt = ?', (sys.argv[1], int(sys.argv[2])))\n"
+        "if cur.rowcount != 1:\n"
+        "    raise SystemExit(2)\n"
+        "db.execute(sql)\n"
+        "db.execute('COMMIT')\n"
+    )
+    job, attempt = min(expected)
+    result = subprocess.run(
+        ["docker", "exec", "-i", "--user", "0", container, "python3", "-I", "-c", script, job, str(attempt)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=30)
+    if result.returncode:
+        raise _Failure("job 直連刪列失敗")
+    print("OK jobs 刪列完成", flush=True)
+
+
+def _lost_jobs(before, read_after) -> tuple[list, str | None]:
+    """F-INJ-11 丟 job：注入前 readback 有、注入後讀回沒有的 (job, attempt)，每筆回傳所屬 claim。
+
+    before 為 None＝沒有注入，不讀回。讀不回來就無法證明 job 還在：全數計入並回報失敗，不能當 0。
+    此時情境已結束、JSONL 還沒寫，任何例外都收斂成這筆失敗紀錄。
+    """
+    if before is None:
+        return [], None
+    expected = {(row["job_id"], row["attempt"]): row["claim_id"] for row in _job_rows(before)}
+    try:
+        _tamper_lost_job(expected)
+        current = {(row["job_id"], row["attempt"]) for row in _job_rows(read_after())}
+    except Exception as error:  # 含 INJ-09 helpers 另載模組的 _Failure
+        return list(expected.values()), f"注入後 job 集合讀回失敗：{error}"
+    return [claim for key, claim in expected.items() if key not in current], None
+
+
 def _claim_view(status: dict, claim: str):
     for view in status["claims"]:
         if isinstance(view, dict) and view.get("claim") == claim:
@@ -761,7 +814,7 @@ def _run_provider_corruption(args, ctl):
                plans={claim:_injection_plan(claim),control:_injection_plan(control)},
                probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text(),
                wrapper_source=Path(__file__).resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
-    installed,met,injected,converged,failure=False,False,0,None,None
+    installed,met,injected,converged,failure,before=False,False,0,None,None,None
     def call(operation):
         return _container(container,operation,value,support=PROVIDER_SUPPORT)
     try:
@@ -771,7 +824,8 @@ def _run_provider_corruption(args, ctl):
         _submit_claim(ctl,bundle,'INJ-05',lane,args.run_id+'-claude',provider_control=True)
         deadline=time.monotonic()+PRECONDITION_TIMEOUT_S
         while True:
-            jobs=_provider_ready(call('readback'),_status(ctl),claim,control,lane)
+            before=call('readback')
+            jobs=_provider_ready(before,_status(ctl),claim,control,lane)
             if jobs:
                 break
             if time.monotonic()>=deadline:
@@ -835,7 +889,9 @@ def _run_provider_corruption(args, ctl):
     if rc or heading!=OK_HEADING:
         failure=failure or 'drain 未完成'
     gate=_verdict(ctl)
-    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate == 'pass')
+    lost,read_failure=_lost_jobs(before if met else None,lambda:call('readback'))
+    failure=failure or read_failure
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-05'],lane,claim,
@@ -861,7 +917,7 @@ def _run_fake_injection(args, ctl):
     value = dict(claim=claim, scenario=args.scenario, plan=_injection_plan(claim),
                  probe=_probe_source(args.scenario))
     installed, met, injected, converged, failure = False, False, 0, None, None
-    build, paused, promoted, cancelled = None, False, False, False
+    build, paused, promoted, cancelled, before = None, False, False, False, None
     try:
         _container(container, 'install', value)
         installed = True
@@ -875,6 +931,7 @@ def _run_fake_injection(args, ctl):
             if time.monotonic() >= deadline:
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
+        before = data
         value['job'] = f"{job['job_id']}@{job['attempt']}"
         if args.scenario == 'INJ-08':
             import inspect
@@ -974,7 +1031,9 @@ def _run_fake_injection(args, ctl):
     if rc or heading != OK_HEADING:
         failure = failure or 'drain 未完成'
     gate = _verdict(ctl)
-    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate == 'pass')
+    lost, read_failure = _lost_jobs(before if met else None, lambda: _container(container, 'readback', value))
+    failure = failure or read_failure
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out, args.run_id, _record(args.run_id, CASES[args.scenario], lane, claim,
@@ -1134,7 +1193,7 @@ def _run_recovery(args, ctl):
                  material_source=INJECTION_SUPPORT.read_text())
     def call(operation):
         return _container(container, operation, value, support=RECOVERY_SUPPORT)
-    installed, met, injected, converged, failure, rc = False, False, 0, None, None, 4
+    installed, met, injected, converged, failure, rc, before = False, False, 0, None, None, 4, None
     try:
         call('install'); installed = True
         _submit_claim(ctl, bundle, args.scenario, lane, args.run_id)
@@ -1218,7 +1277,9 @@ def _run_recovery(args, ctl):
     if code or heading != OK_HEADING:
         failure, rc = failure or 'drain 未完成', 4
     gate = _verdict(ctl)
-    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate == 'pass')
+    lost, read_failure = _lost_jobs(before if met else None, lambda: call('readback'))
+    failure = failure or read_failure
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,facts))
@@ -1407,13 +1468,11 @@ def _run_core_kill(args, ctl):
         converged, rc = int(time.time()), 0
     except (_Failure,OSError,ValueError,KeyError,TypeError,AssertionError,subprocess.SubprocessError) as error:
         failure = str(error)
-    lost = 0
-    if injected and before is not None and after is not None:
-        originals = {(j['job_id'],j['attempt']) for j in before.get('jobs',[])}
-        current = {(j['job_id'],j['attempt']) for j in after.get('jobs',[])}
-        lost = len(originals-current)
+    lost, read_failure = _lost_jobs(before if met else None, lambda: call('readback'))
+    if read_failure and not failure:
+        failure, rc = read_failure, 4
     gate = ({'fail': {'reasons': [failure]}} if not injected else _verdict(ctl)) if failure else 'pass'
-    facts, audit_failure = _apply_convergence(ctl, lost, ready=not failure and gate == 'pass')
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
     if audit_failure:
         failure, rc = audit_failure, 4
     _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,facts))
@@ -1600,7 +1659,7 @@ def _run_hot_upgrade(args, ctl):
     claims = [base, base+'-2', base+'-3']
     value = _hot_value(base, claims)
     met, injected, converged, failure, rc = False, 0, None, None, 4
-    jobs, before, after = [], None, None
+    jobs, before = [], None
     try:
         _hot_call(container, 'install', value)
         for n, claim in enumerate(claims):
@@ -1642,8 +1701,8 @@ def _run_hot_upgrade(args, ctl):
         if rc0 or heading != OK_HEADING:
             raise _Failure('drain 未完成')
         _hot_call(container, 'release', value)
-        after = _hot_wait(container, value, '本注入 claim 的 job 未正常收取',
-                          lambda d: _hot_same_jobs(jobs, d, collected=True))
+        _hot_wait(container, value, '本注入 claim 的 job 未正常收取',
+                  lambda d: _hot_same_jobs(jobs, d, collected=True))
         for claim in claims:
             r, h, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
             if r or h != OK_HEADING:
@@ -1666,22 +1725,16 @@ def _run_hot_upgrade(args, ctl):
         converged, rc = int(time.time()), 0
     except (_Failure,OSError,ValueError,KeyError,TypeError,AssertionError,subprocess.SubprocessError) as error:
         failure = str(error)
+    lost, read_failure = _lost_jobs(before if met else None, lambda: _hot_call(container, 'readback', value))
+    if read_failure and not failure:
+        failure, rc = read_failure, 4
     gate = {'fail': {'reasons':[failure]}} if failure else 'pass'
-    shared = None
-    if gate == 'pass':
-        shared, audit_failure = _apply_convergence(ctl, 0, ready=True)
-        if audit_failure:
-            failure, rc = audit_failure, 4
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=gate == 'pass')
+    if audit_failure:
+        failure, rc = audit_failure, 4
     for claim in claims:
-        current = next((m for m in (after or {}).get('members',[]) if m.get('claim') == claim), {})
-        missing = sum(j['claim_id']==claim and not any(
-            (r.get('job_id'),r.get('attempt')) == (j['job_id'],j['attempt'])
-            for r in current.get('jobs',[])) for j in (jobs or [])) if after else 0
-        facts = dict(shared, lost_jobs=missing) if shared is not None else dict(NO_FACTS, lost_jobs=missing)
-        if shared is not None and missing and not failure:
-            failure, rc = '收斂檢查未通過', 4
-        _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-04'],lane,claim,
-                                            injected,met,converged,gate,facts))
+        _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-04'],lane,claim,injected,met,converged,gate,
+                                            dict(facts, lost_jobs=lost.count(claim))))
     if failure:
         print(('NOT_COUNTED' if rc == 3 else 'FAILED')+' INJ-04 '+failure+'，現場已保留',file=sys.stderr)
     else:
@@ -1704,7 +1757,7 @@ def _target_ready(claim,status,data):
     try:
         view=_claim_view(status,claim)
         merges=[r for r in data['git_operations'] if r['kind']=='merge']
-        if not view or view.get('closed') is not False or len(merges)!=1:
+        if not view or view.get('closed') is not False or len(merges)!=1 or not data['jobs']:
             return False
         op=merges[0]
         ship=next(s for s in data['ships'] if s['ship_candidate_id']==op['ship_candidate_id'])
@@ -1727,6 +1780,8 @@ def _target_converged(claim,before,after,moved):
             return False
         ops=after['git_operations']
         if any(r['claim_id']!=claim for r in ops+after['ships']+after['candidates']+after['jobs']):
+            return False
+        if {(j['job_id'],j['attempt']) for j in before['jobs']}-{(j['job_id'],j['attempt']) for j in after['jobs']}:
             return False
         first=next(r for r in ops if r['operation_id']==before['cas']['operation'])
         if first['result_kind']!='failed' or json.loads(first['failure_json'])!={'expected_target_mismatch':{'actual':moved}}:
@@ -1794,7 +1849,7 @@ def _run_target_movement(args,ctl):
     value=_target_value(claim)
     def call(operation):
         return helpers._target_call(container,operation,value)
-    met,injected,converged,failure=False,0,None,None
+    met,injected,converged,failure,before=False,0,None,None,None
     try:
         initial=call('readback')
         seed=call('seed')
@@ -1864,7 +1919,9 @@ def _run_target_movement(args,ctl):
         if rc or heading!=OK_HEADING:
             failure='drain 未完成'
     gate=_verdict(ctl)
-    facts, audit_failure = _apply_convergence(ctl, 0, ready=not failure and gate=='pass')
+    lost,read_failure=_lost_jobs(before if met else None,lambda:call('readback'))
+    failure=failure or read_failure
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate=='pass')
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-09'],lane,claim,injected,met,converged,gate,facts))
@@ -2016,7 +2073,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
     scenario = ({'F-CZ6':'INJ-04', **{c:'INJ-09' for c in helpers.C7_CASES}} | {('F-' + key): key for key in
                 ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10')})[case]
     if tamper and scenario != 'INJ-06':
-        raise ValueError('tamper 僅限 INJ-06')
+        raise ValueError('tamper 僅限 INJ-06')  # True＝改 witness 列，'job'＝刪 job 列
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
     if evidence is not None:
         evidence.update(records=[], driver_returncode=None, output='', directory=str(directory))
@@ -2112,7 +2169,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
         run.wait('core-ready')
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)
         if tamper:
-            run.ctl_env['THALA_M5_INJ11_TAMPER'] = '1'
+            run.ctl_env['THALA_M5_INJ11_TAMPER'] = 'job' if tamper == 'job' else '1'
         if case in ('F-CZ6','F-C7R3','F-C7R7'):
             # Test infrastructure entry, no additional product CLI flag.
             saved = dict(os.environ)
@@ -2299,6 +2356,25 @@ def inj11_fixture(release, test, case, *, evidence=None):
             or type(record.get('operator_audit_clean')) is not bool \
             or record['operator_audit_clean'] is not True:
         print(f'FAIL {case} 反例 JSONL 欄位內容不符；現場保留於 {tamper_scene.get("directory", "")}', flush=True)
+        return 1
+
+    # 4. 第二個獨立反例：真的刪一筆注入前就有的 job 列，JSONL 必須量到這筆。witness／ops 不判，
+    #    它們可能一併不符，但本反例要證明的是 lost_jobs 不是常數。
+    job_scene = {}
+    job_result = container_fixture(release, test, 'F-INJ-06', evidence=job_scene, tamper='job')
+    aggregate['job_counterexample'] = job_scene
+    aggregate['scenarios'].append({'case': 'F-INJ-11-job-counterexample', **job_scene})
+    job_records = job_scene.get('records')
+    job_record = job_records[0] if isinstance(job_records, list) and len(job_records) == 1 else None
+    if job_result != 0 or job_scene.get('driver_returncode') != 4 \
+            or 'OK jobs 刪列完成' not in job_scene.get('output', '') \
+            or '收斂檢查未通過' not in job_scene.get('output', '') \
+            or not isinstance(job_record, dict) \
+            or job_record.get('scenario') != CASES['INJ-06'].kind \
+            or job_record.get('precondition_met') is not True \
+            or job_record.get('exit_gate') != 'pass' \
+            or type(job_record.get('lost_jobs')) is not int or job_record['lost_jobs'] != 1:
+        print(f'FAIL {case} 刪 job 反例未量到 lost_jobs；現場保留於 {job_scene.get("directory", "")}', flush=True)
         return 1
 
     print(f'PASS {case} {INJ11_FIXTURE}', flush=True)

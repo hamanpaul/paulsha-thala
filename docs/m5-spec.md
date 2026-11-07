@@ -4289,6 +4289,16 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
     先紅後綠依同一原子任務完成：以 `python3 -B -` stdin 定義並先執行 `test_wp16_fchd12_pending_semantics`、`test_wp16_rulings_coverage`，確認文件缺漏為紅後只補本文件，使兩者轉綠；不新增測試檔。核對 F-CHD12 的 `m5_chd12_allowed_manifest_matches_verified_live_deviations`、`m5_chd12_allowed_manifest_removal_exposes_corresponding_deviation`，及 production `run_tick` 端到端 `s9_multi_producer_integrate_daemon_e2e_core_spawns_children`、`s9_multi_producer_integrate_daemon_children_wait_for_parent_and_integrator_has_all_inputs`、`s9_multi_producer_integrate_daemon_partial_child_input_blocks_parent_merge`、`s9_multi_producer_integrate_daemon_rejected_child_blocks_parent_no_respawn`、`s9_multi_producer_integrate_daemon_cli_refuses_child_authorization_widening`；正式掛入點是 `crates/thala-daemon/src/core_loop.rs` 的測試模組宣告。須同項先紅後綠、全部 gates 綠才交付。具名 fake harness／一般 gates 不等於 RC、真實模型或容器驗收。
 
     本次文件包驗收：`cargo test -p thala-store --test m5_chd12`；`cargo test -p thala-daemon --lib s9_multi_producer_integrate_daemon_`；`cargo test -p thala-daemon --lib m5_wp16_daemon_child_claims_end_to_end_chain`；`cargo test -p thala-daemon --lib s9_generate_select_daemon_e2e`；`cargo test -p thala-daemon --lib s9_pairwise_compare_daemon_e2e`；`cargo test -p thala-domain --test naming_lint`；`git diff --check`；`git diff --stat`；`bash scripts/gates.sh "$PWD" all`。各具名篩選須實際執行至少一個測試，總 gate 以 `ALL_GATES_OK` 為通過。
+#### WP17 實作期裁決（2026-11-07）
+
+1. **2026-11-07，編排者：`advance-target` 首行契約**。`thala-ctl advance-target` 首行以實際輸出為準：成功為 `OK advance-target branch=…`，拒絕為 `REFUSED advance-target …`；`m5_trial_driver` 認此首行，不改 `advance-target` 輸出（F-C7R2、F-C7R3、F-C7R7、INJ-09 沿用）。
+2. **2026-11-07，編排者：F-RC4 rc-subset 來源與鍵**。rc-subset 的子集來源為凍結 facts（`trial freeze status` 輸出含 `rc_subset_fixtures`），不另設來源；寫出的檔只有報表讀取端的 `{build, passed}` 兩鍵。未設 `THALA_M5_EXIT_DIR` 直接 `REFUSED`。
+3. **2026-11-07，編排者：F-INJ-11 的 lost_jobs 量測**。`lost_jobs` 以注入前後 (job, attempt) 集合差計算，每個情境都量，不寫死 0；§11.3「丟 job＝0」是量測後的收斂斷言，不是預設值。
+4. **2026-11-07，編排者：F-CZ1～F-CZ4 容器入口**。容器入口解析 `doctor --exit-gate` 的 JSON 輸出（`CleanupGateView`／`ExitGateVerdict`），不解析人類可讀文字。
+5. **2026-11-07，編排者：故障演練失敗保留現場**。故障演練失敗路徑不 restore、不 drain，與 §11.3「任一 FAIL 保留現場」一致。
+6. **2026-11-07，編排者：F-RC4 測試模式與 WP18 實機清單**。F-RC4 測試模式的情境檔缺 `freeze_status` 時直接 `REFUSED`，不碰真實容器；容器 case 只驗管線，正式 `--rc-subset --build` 實跑列 WP18 實機清單。
+7. **2026-11-07，編排者：`m5.sh` 分派表與 regressions**。`docker/tests/m5.sh` 分派表含 WP15 的 F-GHR1／F-INT14（入口 `docker/tests/m5_github.py`），僅為分派項；regressions 由 cargo 測試 `m5_fault_gate_scripts` 執行。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。

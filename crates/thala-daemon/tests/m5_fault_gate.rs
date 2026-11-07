@@ -16,10 +16,11 @@ use thala_domain::digest::Digest;
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
 };
-use thala_domain::ids::{BuildId, OperationId, Seq};
+use thala_domain::ids::{BuildId, ClaimId, OperationId, Seq};
 use thala_domain::job::RuntimeEnvelope;
 use thala_domain::ports::GitHistoryPort;
 use thala_domain::release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord};
+use thala_domain::snapshot::Snapshot;
 use thala_git::cli::GitCli;
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 use thala_testkit::m5_fake_freeze::fake_freeze_bundle;
@@ -194,6 +195,220 @@ fn s17f_6_candidate_ref_unaccounted_fails() {
     assert_eq!(passed["view"]["candidate_refs_unaccounted"], 0);
     assert_eq!(passed["view"]["candidate_refs_retained"], 1);
     assert_eq!(passed["view"]["residual_temporary_refs"], 0);
+}
+
+/// 結案時刻夠早，`cancel_claim` 寫入的 `retain_until_unix`（結案時刻＋3600）必在現在之前。
+const EXPIRED_CLOSURE_UNIX: i64 = 1_000_000_000;
+
+/// 建立已登記、未回收、retention 已過期的結案 claim candidate ref，並在 Git 建立該 ref。
+/// `keep_evidence` 保留 `accepted_candidate` 附帶、指向該 candidate 的 AC-1／AC-2 evidence；
+/// `parent` 讓此 claim 成為子 claim。回傳 ref 名稱。
+fn expired_candidate_ref(
+    runtime: &TestRuntime,
+    connection: &thala_store::connection::Connection,
+    claim: &str,
+    parent: Option<&ClaimId>,
+    keep_evidence: bool,
+) -> String {
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let tip = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    let tree = git.tree_of(&tip).unwrap();
+    let mut facts = ClaimFactsBuilder::new(claim)
+        .accepted_candidate(tree.as_ref(), tip.as_ref())
+        .build();
+    if !keep_evidence {
+        facts.evidence.clear();
+        facts.evidence_seq.clear();
+    }
+    if let Some(parent) = parent {
+        facts.claim.root = parent.clone();
+        facts.claim.parent = Some(parent.clone());
+    }
+    write_claim_facts_fixture(connection, &facts).unwrap();
+    let candidate = &facts.candidates[0];
+    let operation = OperationId::from(format!("{claim}-create-ref"));
+    thala_store::write::insert_git_operation(
+        connection,
+        &GitOperation {
+            id: operation.clone(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(tip.clone()),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(tree)),
+            ship_candidate: None,
+            candidate: Some(candidate.id.clone()),
+            child_candidate: None,
+            requested_seq: Seq(200),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(201),
+            }),
+        },
+    )
+    .unwrap();
+    let reference = format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id);
+    thala_store::write::insert_candidate_ref(
+        connection,
+        &CandidateRefRecord {
+            claim: facts.claim.id.clone(),
+            candidate: candidate.id.clone(),
+            ref_name: reference.clone(),
+            created_by: operation,
+            recycled_by: None,
+            retain_until_unix: None,
+        },
+    )
+    .unwrap();
+    thala_store::write::cancel_claim(
+        connection,
+        &facts.claim.id,
+        "fixture closed",
+        EXPIRED_CLOSURE_UNIX,
+        3600,
+    )
+    .unwrap();
+    // 前提：已登記、未回收、retention 已過期，且 evidence 引用與否符合要求。
+    let (retain_until, recycled): (Option<i64>, bool) = connection
+        .query_row(
+            "SELECT retain_until_unix, recycled_by IS NOT NULL FROM candidate_refs WHERE ref_name = ?1",
+            [&reference],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(retain_until, Some(EXPIRED_CLOSURE_UNIX + 3600));
+    assert!(!recycled);
+    let referencing_evidence: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM evidence WHERE subject_kind = 'candidate' AND subject_id = ?1",
+            [candidate.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(referencing_evidence > 0, keep_evidence);
+    assert!(git.update_ref_cas(&reference, &tip, None).unwrap());
+    reference
+}
+
+fn exit_gate_view(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    code: i32,
+) -> Value {
+    json_output(
+        &cli::run(runtime, config, &["doctor", "--exit-gate"]).unwrap(),
+        code,
+    )
+}
+
+/// F-CZ4 反例：結案 claim 已登記、未回收、retention 已過期且無 evidence 引用的 candidate ref
+/// 沒有保留理由，經 `doctor --exit-gate` 必須計為 unaccounted 並退出 3；同一 ref 有 evidence
+/// 引用時才計為 retained 並 Pass。doctor 不回收 ref。
+#[test]
+fn s17f_6_candidate_ref_unaccounted_fails_when_expired_unless_evidence_retains() {
+    for keep_evidence in [false, true] {
+        let runtime = TestRuntime::new().unwrap();
+        let config = cli::config(&runtime).unwrap();
+        common::initialize_test_store(&config).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let reference = expired_candidate_ref(
+            &runtime,
+            &connection,
+            "exit-gate-expired",
+            None,
+            keep_evidence,
+        );
+        let (code, retained, unaccounted, verdict) = if keep_evidence {
+            (0, 1, 0, json!("pass"))
+        } else {
+            (
+                3,
+                0,
+                1,
+                json!({"fail": {"reasons": ["candidate_refs_unaccounted=1"]}}),
+            )
+        };
+        let output = exit_gate_view(&runtime, &config, code);
+        assert_eq!(
+            output,
+            json!({
+                "view": {
+                    "orphan_worktrees": 0,
+                    "residual_local_branches": 0,
+                    "residual_temporary_refs": 0,
+                    "candidate_refs_retained": retained,
+                    "candidate_refs_unaccounted": unaccounted,
+                    "active_jobs": 0
+                },
+                "verdict": verdict
+            }),
+            "keep_evidence={keep_evidence}"
+        );
+        let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+        assert!(
+            git.for_each_ref("refs/thala/candidates/")
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &reference),
+            "doctor must not recycle the candidate ref"
+        );
+    }
+}
+
+/// F-CZ4 反例：父 claim 未結案時，子 claim 過期且無 evidence 引用的 candidate ref 仍有保留理由
+/// （retained、Pass）；同一 ref 在父 claim 結案後即無保留理由（unaccounted、退出 3）。
+#[test]
+fn s17f_6_candidate_ref_unaccounted_fails_once_parent_claim_closes() {
+    let runtime = TestRuntime::new().unwrap();
+    let config = cli::config(&runtime).unwrap();
+    common::initialize_test_store(&config).unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    let mut parent = ClaimFactsBuilder::new("exit-gate-parent").build();
+    // 父子 fixture 的 snapshot 內容相同；父 claim 換 observed_seq，snapshot id 才不相撞。
+    for snapshot in parent.snapshots.values_mut() {
+        *snapshot = Snapshot::new(
+            snapshot.kind,
+            Seq(snapshot.observed_seq.0 - 1),
+            snapshot.body.clone(),
+        )
+        .unwrap();
+    }
+    write_claim_facts_fixture(&connection, &parent).unwrap();
+    expired_candidate_ref(
+        &runtime,
+        &connection,
+        "exit-gate-child",
+        Some(&parent.claim.id),
+        false,
+    );
+
+    let retained = exit_gate_view(&runtime, &config, 0);
+    assert_eq!(retained["verdict"], "pass");
+    assert_eq!(retained["view"]["candidate_refs_retained"], 1);
+    assert_eq!(retained["view"]["candidate_refs_unaccounted"], 0);
+    assert_eq!(retained["view"]["residual_temporary_refs"], 0);
+
+    thala_store::write::cancel_claim(
+        &connection,
+        &parent.claim.id,
+        "fixture parent closed",
+        EXPIRED_CLOSURE_UNIX,
+        3600,
+    )
+    .unwrap();
+    let failed = exit_gate_view(&runtime, &config, 3);
+    assert_eq!(failed["view"]["candidate_refs_retained"], 0);
+    assert_eq!(failed["view"]["candidate_refs_unaccounted"], 1);
+    assert_eq!(
+        failed["verdict"],
+        json!({"fail": {"reasons": ["candidate_refs_unaccounted=1"]}})
+    );
 }
 
 #[test]

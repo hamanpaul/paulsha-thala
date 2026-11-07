@@ -2700,7 +2700,9 @@ sys.exit(value.get('rc', 0))
                 self.assertFalse(self.records()[0]['operator_audit_clean'])
                 operations = [row['argv'][-1] for row in self.docker_calls()]
                 if operation != 'install':
-                    self.assertIn('restore', operations)
+                    # §11.3：失敗保留現場，不自動還原、不 drain
+                    self.assertEqual(operations.count('restore'), 1 if operation == 'restore' else 0)
+                self.assertNotIn(['exec', 'drain', '--reason', 'operator'], self.calls())
 
     def test_injection_precondition_never_releases_other_or_terminal_job(self):
         for change in ({'claim_id': 'other'}, {'state': 'terminal'}, {'agent_model': 'wrong-model'}):
@@ -3182,7 +3184,8 @@ sys.exit(value.get('rc', 0))
                 rc, output = self.execute('INJ-08')
                 self.assertEqual(rc, 4, output)
                 self.assertIn(DOCTOR, self.calls())
-                self.assertIn('restore', [r['argv'][-1] for r in self.docker_calls()])
+                self.assertNotIn('restore', [r['argv'][-1] for r in self.docker_calls()])
+                self.assertNotIn(['exec', 'drain', '--reason', 'operator'], self.calls())
 
 
     def test_inj08_equal_candidate_and_core_is_not_counted_or_injected(self):
@@ -5473,6 +5476,13 @@ class X1HotUpgradeBuildRerunsRcSubsetTests(unittest.TestCase):
         missing, missing_entry = module.rc_entry_command("F-SEC2", "release:tag", "test:tag")
         self.assertIsNone(missing)
         self.assertIsNone(missing_entry)
+
+    def test_scenario_without_freeze_status_is_refused_without_touching_a_container(self):
+        module = self.load_gate()
+        with patch.object(module.subprocess, "run", side_effect=AssertionError("docker touched")):
+            text, error = module._rc_read_freeze({"entry_rc": {}})
+        self.assertIsNone(text)
+        self.assertIn("REFUSED", error)
 
     def test_real_freeze_status_line_is_the_source_of_the_list(self):
         module = self.load_gate()

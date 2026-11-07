@@ -1979,6 +1979,7 @@ def _rc_read_freeze(scenario: dict | None) -> tuple[str | None, str | None]:
             return None, str(scenario["_error"])
         if "freeze_status" in scenario:
             return scenario["freeze_status"], None
+        return None, "REFUSED: scenario lacks freeze_status; test mode never touches a real container"
     container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
     try:
         completed = subprocess.run(

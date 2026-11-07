@@ -1016,7 +1016,7 @@ def _run_fake_injection(args, ctl):
                 _wait_build(container, value, build['previous_build'], operation='restore-build')
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure = str(error)
-        if installed:
+        if installed and not failure:
             try:
                 _container(container, 'restore', value)
             except (_Failure, OSError, subprocess.SubprocessError) as error:
@@ -1027,9 +1027,10 @@ def _run_fake_injection(args, ctl):
         rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
         if rc or heading != OK_HEADING:
             failure = '注入 claim 結案失敗'
-    rc, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
-    if rc or heading != OK_HEADING:
-        failure = failure or 'drain 未完成'
+    if not failure:
+        rc, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
+        if rc or heading != OK_HEADING:
+            failure = 'drain 未完成'
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: _container(container, 'readback', value))
     failure = failure or read_failure
@@ -1273,9 +1274,10 @@ def _run_recovery(args, ctl):
                 call('restore')
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure, rc = str(error), 4
-    code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
-    if code or heading != OK_HEADING:
-        failure, rc = failure or 'drain 未完成', 4
+    if not failure:
+        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
+        if code or heading != OK_HEADING:
+            failure, rc = 'drain 未完成', 4
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: call('readback'))
     failure = failure or read_failure
@@ -1617,7 +1619,11 @@ def _hot_rc_subset(build, previous, out, fixtures):
     root = Path(out) / 'rc-subset-test'
     root.mkdir(parents=True, exist_ok=True)
     scenario = root / 'scenario.json'
-    scenario.write_text(json.dumps(dict(promote=dict(build=build, previous_build=previous),
+    freeze_status, freeze_error = _target_helpers()._rc_read_freeze(None)
+    if freeze_error or freeze_status is None:
+        raise _Failure('rc-subset 讀不到凍結狀態')
+    scenario.write_text(json.dumps(dict(freeze_status=freeze_status,
+                                        promote=dict(build=build, previous_build=previous),
                                         entry_rc={name: 0 for name in fixtures})))
     result = subprocess.run(['bash', str(Path(__file__).with_name('m5.sh')), release, test,
                              '--case', 'F-RC4'], capture_output=True, text=True,

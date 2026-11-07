@@ -522,6 +522,7 @@ fn m5_jpx7_listener_owner_checked_before_every_call() {
         "佔用解除後代理應重啟並通過自檢"
     );
     blocked.shutdown();
+    jpx7_root_half_foreign_uid_occupier(&binary, &database);
 }
 
 #[test]
@@ -587,4 +588,409 @@ fn m5_jpx5_missing_binary_reports_doctor_and_stays_unavailable() {
     );
     assert!(!supervisor.proxy_ok(), "binary 缺失時代理維持不可用");
     supervisor.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// WP14-33：Linux root 半邊（規格 F-JPV2、F-JPX2、F-JPX7；需真 UID 切換）。
+// 閘控：THALA_JUDGMENT_ROOT_ACCEPTANCE=1 且以 root 執行；不成立時印 NOT RUN 後返回。
+// 實跑由編排者負責；非 root 路徑只保證可編譯與閘控正確。
+// ---------------------------------------------------------------------------
+
+use serde_json::json;
+use thala_daemon::config::{runtime_paths_from, DaemonConfig};
+use thala_daemon::judgment_provider::proxy::listener_owned_by;
+use thala_daemon::judgment_provider::JudgmentRuntimeReceipt;
+use thala_daemon::platform::unix::run_as_uid;
+
+const JUDGMENT_UID: u32 = 23013;
+const PROXY_UID: u32 = 23014;
+const CORE_UID: u32 = 23003;
+const FORGE_UID: u32 = 23011;
+const LEASE_UID: u32 = 24100;
+const FAKE_KEY: &[u8] = b"fake-judgment-key-0123456789";
+const EVIL_CONNECT: &[u8] = b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n";
+
+fn root_half_ready(fixture: &str) -> bool {
+    if std::env::var("THALA_JUDGMENT_ROOT_ACCEPTANCE").as_deref() != Ok("1") {
+        eprintln!("NOT RUN: {fixture} root 半邊略過（需設定 THALA_JUDGMENT_ROOT_ACCEPTANCE=1）");
+        return false;
+    }
+    if !thala_daemon::platform::unix::is_root() {
+        eprintln!("NOT RUN: {fixture} root 半邊略過（需以 root 執行）");
+        return false;
+    }
+    true
+}
+
+/// 以指定 UID 的子程序連線並交換一次請求；子程序內不 panic，錯誤以 io::Error 回報。
+fn client_exchange_as(uid: u32, addr: SocketAddr, request: &'static [u8]) -> String {
+    run_as_uid(uid, uid, move || -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(6)))?;
+        let _ = stream.write_all(request);
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    })
+    .unwrap_or_else(|error| panic!("uid {uid} 子程序連線失敗：{error}"))
+}
+
+fn proxy_event_count(database: &Path) -> usize {
+    read_proxy_events(database).len()
+}
+
+fn read_proxy_events(database: &Path) -> Vec<JudgmentProxyEventRecord> {
+    let connection = thala_store::connection::open_checked(
+        database,
+        &thala_daemon::cli::current_schema_range(),
+        false,
+    )
+    .unwrap();
+    thala_store::facts::load_judgment_proxy_events(&connection).unwrap()
+}
+
+/// 127.0.0.1 與任何位址上 LISTEN 於 `port` 的列（`/proc/net/tcp`、`tcp6` 皆掃）。
+fn listen_addresses(port: u16) -> Vec<String> {
+    let mut found = Vec::new();
+    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 || fields[3] != "0A" {
+                continue;
+            }
+            let Some((address, local_port)) = fields[1].split_once(':') else {
+                continue;
+            };
+            if u16::from_str_radix(local_port, 16) == Ok(port) {
+                found.push(format!("{file}:{address}"));
+            }
+        }
+    }
+    found
+}
+
+/// 以 `LEASE_UID` 在 127.0.0.1:port LISTEN；`hold` 檔存在期間持續佔埠，父程序刪除後釋放。
+/// `hold` 所在目錄須可穿越（0755），讓 24100 能 stat 該檔。
+struct ForeignOccupier {
+    hold: PathBuf,
+    worker: std::thread::JoinHandle<std::io::Result<i32>>,
+}
+
+fn occupy_port_as_lease_uid(directory: &Path, port: u16) -> ForeignOccupier {
+    let hold = directory.join("occupy.hold");
+    std::fs::write(&hold, b"hold").unwrap();
+    let child_hold = hold.clone();
+    let worker = std::thread::spawn(move || {
+        run_as_uid(LEASE_UID, LEASE_UID, move || -> std::io::Result<i32> {
+            let _listener = StdTcpListener::bind(("127.0.0.1", port))?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while child_hold.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(0)
+        })
+    });
+    ForeignOccupier { hold, worker }
+}
+
+impl ForeignOccupier {
+    fn release(self) {
+        std::fs::remove_file(&self.hold).unwrap();
+        let _ = self.worker.join();
+    }
+}
+
+fn judgment_daemon_config(
+    root: &Path,
+    providers: Vec<serde_json::Value>,
+    routes: serde_json::Value,
+) -> DaemonConfig {
+    let paths = runtime_paths_from(&root.join("home"), &root.join("data"));
+    serde_json::from_value(json!({
+        "paths": paths,
+        "repo_dir": root.join("repo"),
+        "harness_tables": [],
+        "persona_uids": {},
+        "same_uid_execution_enabled": false,
+        "discovery_concurrency": 1,
+        "launch_quota_max_age_secs": 3600,
+        "job_timeout_secs": {},
+        "gate_timeout_secs": 60,
+        "straggler_grace_secs": 1,
+        "kill_grace_secs": 1,
+        "retention_secs": 3600,
+        "tick_interval_ms": 100,
+        "worktree_capacity": 2,
+        "job_git_identity": ["Test Agent", "agent@example.invalid"],
+        "powershell_bin": "pwsh",
+        "inherited_env": {},
+        "toolchain_executables": {},
+        "judgment_providers": providers,
+        "shadow_routes": routes
+    }))
+    .expect("daemon config")
+}
+
+fn jev_provider_row(provider_id: &str) -> serde_json::Value {
+    json!({
+        "provider_id": provider_id,
+        "kind": "jev",
+        "model": "jev-latest",
+        "qualification": {
+            "model_rev": "jev-latest",
+            "criteria_rev": "c1",
+            "schema_rev": "s1",
+            "domain": "thala",
+            "dataset_rev": "d1"
+        },
+        "question_revision": "q1",
+        "credential_file": "jev/key",
+        "points": ["agent_model_selection"],
+        "timeout_ms": 20_000,
+        "connect_timeout_ms": 5_000,
+        "max_attempts": 2,
+        "max_calls_per_hour": 120,
+        "monthly_cost_cap_micros": 5_000_000,
+        "per_call_upper_bound_micros": 20_000
+    })
+}
+
+/// F-JPV2 root 半邊：daemon（root）物化的金鑰檔對任何 job／Core／judgment UID 都不可讀。
+#[test]
+fn m5_jpv2_judgment_key_unreadable_by_job_core_and_judgment_uid() {
+    if !root_half_ready("F-JPV2") {
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    // 根目錄可穿越：子程序的讀取失敗只能來自物化檔與其目錄本身的權限。
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir_all(source.join("jev")).unwrap();
+    std::fs::write(source.join("jev").join("key"), FAKE_KEY).unwrap();
+    let cache = root.path().join("cache");
+
+    let mut config = judgment_daemon_config(
+        root.path(),
+        vec![jev_provider_row("jev")],
+        json!({"agent_model_selection": "jev"}),
+    );
+    config.paths.credential_source_dir = source.to_string_lossy().into_owned();
+    config.paths.credential_cache_dir = cache.to_string_lossy().into_owned();
+    config.shadow_poll_secs = 1;
+    let state = Path::new(&config.paths.state_db);
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    drop(thala_store::connection::open_path(state).unwrap());
+
+    let runtime = JudgmentRuntimeReceipt::start(
+        &config,
+        &Default::default(),
+        &root.path().join("absent-judgment-proxy"),
+    )
+    .expect("start");
+    let key = cache.join("jev").join("key");
+    let materialized = wait_until(Duration::from_secs(10), || key.exists());
+    runtime.shutdown();
+    assert!(materialized, "daemon（root）應物化金鑰檔");
+
+    let file_meta = std::fs::symlink_metadata(&key).unwrap();
+    assert_eq!(file_meta.mode() & 0o777, 0o400, "物化檔須為 0400");
+    assert_eq!(
+        (file_meta.uid(), file_meta.gid()),
+        (0, 0),
+        "物化檔須 root:root"
+    );
+    let dir_meta = std::fs::symlink_metadata(cache.join("jev")).unwrap();
+    assert_eq!(dir_meta.mode() & 0o777, 0o700, "物化目錄須為 0700");
+    assert_eq!(
+        (dir_meta.uid(), dir_meta.gid()),
+        (0, 0),
+        "物化目錄須 root:root"
+    );
+
+    for uid in [LEASE_UID, CORE_UID, JUDGMENT_UID] {
+        let target = key.clone();
+        let errno = run_as_uid(uid, uid, move || -> std::io::Result<i32> {
+            Ok(match std::fs::File::open(&target) {
+                Ok(_) => 0,
+                Err(error) => error.raw_os_error().unwrap_or(-1),
+            })
+        })
+        .expect("子程序讀取");
+        assert_eq!(errno, libc::EACCES, "uid {uid} 不得讀到物化金鑰");
+    }
+    assert!(std::fs::File::open(&key).is_ok(), "root 讀取為正向對照");
+}
+
+/// F-JPX2 root 半邊：真代理（23014）只放行 judgment UID（23013）的對端；其他 UID 與 root 立即關閉。
+#[test]
+fn m5_jpx2_proxy_rejects_non_judgment_peer_uid() {
+    if !root_half_ready("F-JPX2") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let database = prepared_database(dir.path());
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let port = free_port();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let supervisor = spawn_proxy_supervisor_for_test(
+        &proxy_binary(),
+        port,
+        JUDGMENT_UID,
+        PROXY_UID,
+        &database,
+        Arc::clone(&doctors),
+    )
+    .expect("supervisor");
+    assert!(
+        wait_until(Duration::from_secs(10), || supervisor.proxy_ok()),
+        "代理應以 23014 啟動並通過自檢"
+    );
+
+    // 代理不綁 0.0.0.0／::：LISTEN 只能是 127.0.0.1。
+    assert_eq!(
+        listen_addresses(port),
+        vec!["/proc/net/tcp:0100007F".to_owned()],
+        "代理只能 LISTEN 於 127.0.0.1"
+    );
+
+    let rejected = [LEASE_UID, FORGE_UID, CORE_UID, 0];
+    for uid in rejected {
+        let reply = client_exchange_as(uid, addr, EVIL_CONNECT);
+        assert_eq!(reply, "", "uid {uid} 必須在讀取請求前被關閉");
+    }
+    assert!(
+        wait_until(Duration::from_secs(8), || proxy_event_count(&database) >= 4),
+        "每個拒絕的連線都應寫入一列事件"
+    );
+    let recorded = read_proxy_events(&database);
+    assert_eq!(recorded.len(), 4, "{recorded:?}");
+    for (event, uid) in recorded.iter().zip(rejected) {
+        assert_eq!(
+            event.refusal,
+            Some(JudgmentProxyRefusalReason::PeerUidNotAllowed { uid })
+        );
+        assert_eq!(event.peer_uid, Some(uid));
+        assert!(event.target.is_none(), "拒絕於讀請求前，target 必須為 NULL");
+    }
+
+    // judgment UID 放行：進入 CONNECT 判定後才被 host 規則拒絕（403）。
+    let reply = client_exchange_as(JUDGMENT_UID, addr, EVIL_CONNECT);
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
+    assert!(
+        wait_until(Duration::from_secs(8), || proxy_event_count(&database) == 5),
+        "放行的連線也應寫入一列事件"
+    );
+    let accepted = &read_proxy_events(&database)[4];
+    assert_eq!(accepted.peer_uid, Some(JUDGMENT_UID));
+    assert_eq!(
+        accepted.refusal,
+        Some(JudgmentProxyRefusalReason::HostNotAllowed)
+    );
+    assert_eq!(accepted.target.as_deref(), Some("evil.example:443"));
+    supervisor.shutdown();
+}
+
+/// F-JPX7 root 半邊：他 UID（24100）佔住埠 → 代理退出並記 doctor；釋放後監管重啟、代理恢復。
+fn jpx7_root_half_foreign_uid_occupier(binary: &Path, database: &Path) {
+    if !root_half_ready("F-JPX7") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let hold_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(hold_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let port = free_port();
+    let occupier = occupy_port_as_lease_uid(hold_dir.path(), port);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            std::fs::read_to_string("/proc/net/tcp")
+                .map(|text| listener_owned_by(&text, port, LEASE_UID))
+                .unwrap_or(false)
+        }),
+        "24100 應已在 127.0.0.1 LISTEN"
+    );
+    let doctors: Doctors = Arc::new(StdMutex::new(Vec::new()));
+    let blocked = spawn_proxy_supervisor_for_test(
+        binary,
+        port,
+        JUDGMENT_UID,
+        PROXY_UID,
+        database,
+        Arc::clone(&doctors),
+    )
+    .expect("supervisor");
+    assert!(
+        wait_until(Duration::from_secs(10), || has_doctor(
+            &doctors,
+            DoctorKind::JudgmentProxyRefused
+        )),
+        "他 UID 佔埠時應記 doctor JudgmentProxyRefused"
+    );
+    assert!(!blocked.proxy_ok(), "他 UID 佔埠期間 proxy_ok 必須為 false");
+    occupier.release();
+    assert!(
+        wait_until(Duration::from_secs(15), || blocked.proxy_ok()),
+        "釋放後監管應以 23014 重啟代理並通過自檢"
+    );
+    blocked.shutdown();
+}
+
+/// F-JPX2（非 root）：`/proc/net/tcp` 前兩次查無、第三次查到 → 放行（N6：PeerUnresolved 重讀計入）。
+#[test]
+fn m5_jpx2_peer_resolved_on_third_read_is_allowed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<Mutex<SharedBuf>> = Arc::new(Mutex::new(SharedBuf(out.clone())));
+    let client_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (reads_seen, port_seen) = (reads.clone(), client_port.clone());
+    let uid = my_uid();
+    let proxy_port = proxy_addr.port();
+    let reader = Arc::new(move || {
+        let call = reads_seen.fetch_add(1, Ordering::SeqCst);
+        if call < 2 {
+            return Some(String::new());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let known = *port_seen.lock().unwrap();
+            if let Some(port) = known {
+                return Some(format!(
+                    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n   1: 0100007F:{port:04X} 0100007F:{proxy_port:04X} 01 00000000:00000000 00:00000000 00000000 {uid} 0 1 1 0 100 0 0 10 0\n"
+                ));
+            }
+            if Instant::now() > deadline {
+                return Some(String::new());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    std::thread::spawn(move || {
+        serve_for_test(listener, uid, 10, reader, NO_UPSTREAM(), false, sink)
+    });
+
+    let mut stream = TcpStream::connect(proxy_addr).unwrap();
+    *client_port.lock().unwrap() = Some(stream.local_addr().unwrap().port());
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    stream.write_all(EVIL_CONNECT).unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
+
+    assert_eq!(reads.load(Ordering::SeqCst), 3, "第三次查到即停止重讀");
+    let harness = Harness {
+        addr: proxy_addr,
+        out,
+    };
+    let recorded = events(&harness, 1);
+    assert_eq!(recorded[0].peer_uid, Some(uid));
+    assert_eq!(
+        recorded[0].refusal,
+        Some(JudgmentProxyRefusalReason::HostNotAllowed)
+    );
 }

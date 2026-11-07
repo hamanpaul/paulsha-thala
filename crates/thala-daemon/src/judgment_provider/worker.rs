@@ -2568,6 +2568,206 @@ mod tests {
             .expect("count authority rows")
     }
 
+    /// 推導模式 fixture：一個 Terminal job 加上選擇軌跡與價格，worker 能自 store facts 推導輸入。
+    fn derive_fixture() -> (
+        tempfile::TempDir,
+        thala_store::connection::StoreConnectionReceipt,
+        WorkerEnv,
+    ) {
+        let dir = tempfile::tempdir_in(".").expect("temp store directory");
+        let connection = thala_store::connection::open_path(&dir.path().join("state.db"))
+            .expect("open temp store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-shadow-derive", "base")
+            .build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+        let job = &facts.jobs[0];
+        let other = AgentModel {
+            harness: "pi".into(),
+            model: "other".into(),
+        };
+        let trace = thala_domain::resource::FallbackTrace {
+            candidates: vec![job.agent_model.clone(), other.clone()],
+            excluded: vec![],
+            reason: None,
+            skipped: vec![],
+            selected: Some(job.agent_model.clone()),
+            entered_api: true,
+            api_budget_remaining: Some(thala_domain::budget::Units(100)),
+            api_estimate: Some(thala_domain::budget::Units(2)),
+            refusal: None,
+            tier: None,
+        };
+        connection
+            .execute(
+                "INSERT INTO job_selection_traces(job_id,attempt,trace_json) VALUES (?1,?2,?3)",
+                rusqlite::params![
+                    job.r#ref.job.as_ref(),
+                    job.r#ref.attempt,
+                    serde_json::to_string(&trace).unwrap()
+                ],
+            )
+            .unwrap();
+        let prices = [job.agent_model.clone(), other]
+            .into_iter()
+            .map(|agent_model| PriceRecord {
+                agent_model,
+                input_micros_per_mtok: 1,
+                output_micros_per_mtok: 1,
+                cache_read_micros_per_mtok: 0,
+                cache_write_micros_per_mtok: 0,
+                per_request_micros: Some(1),
+            })
+            .collect();
+        let mut env = worker_env(now_unix_ms(), BTreeSet::new(), scan_context());
+        env.prices = prices;
+        (dir, connection, env)
+    }
+
+    fn empty_table() -> ProviderTable {
+        ProviderTable::for_test(vec![], BTreeMap::new())
+    }
+
+    /// Core 原始碼（測試區塊之外）不得有任何 shadow 寫入或 worker 佇列：F-SHD2、F-JPV15 的
+    /// 「Core 不開 shadow 交易、不入隊」。Core 只保留 WP7 預留的空掛點。
+    fn assert_core_never_writes_shadow() {
+        let core = include_str!("../core_loop.rs");
+        let production = core.split("#[cfg(test)]").next().unwrap();
+        for forbidden in [
+            "record_shadow_input",
+            "judgment_shadow_inputs",
+            "record_judgment_shadow_result",
+            "record_judgment_provider_call",
+            "spawn_shadow_worker",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "Core 不得含 {forbidden}（shadow 寫入只在 worker）"
+            );
+        }
+    }
+
+    /// F-JPV15：worker 從 store facts 推導輸入並冪等寫入；重複推導、重啟後重推都不新增列。
+    #[test]
+    fn m5_jpv15_shadow_input_queued_off_core_thread() {
+        let (_dir, connection, env) = derive_fixture();
+        let table = empty_table();
+        assert_core_never_writes_shadow();
+
+        let (derived, errors) = super::derive_store_inputs(&connection, &env);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!derived.is_empty(), "facts 應推導出至少一筆輸入");
+        let mut state = WorkerState::default();
+        assert!(worker_tick(&connection, &table, &derived, &mut state, &env).is_empty());
+        let first = thala_store::facts::load_shadow_inputs(&connection).unwrap();
+        assert_eq!(first.len(), derived.len(), "每筆推導輸入恰好落一列");
+        assert!(first
+            .iter()
+            .any(|row| row.request.point == JudgmentPoint::CostControlOptionEvaluation));
+
+        // 同一 request 重複推導（時間與序號戳記不同）→ 唯一索引合併，不新增列。
+        let mut later = worker_env(env.now_unix_ms + 60_000, BTreeSet::new(), scan_context());
+        later.prices = env.prices.clone();
+        let (again, errors) = super::derive_store_inputs(&connection, &later);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            again
+                .iter()
+                .map(|row| row.request_digest)
+                .collect::<Vec<_>>(),
+            derived
+                .iter()
+                .map(|row| row.request_digest)
+                .collect::<Vec<_>>()
+        );
+        worker_tick(&connection, &table, &again, &mut state, &later);
+        assert_eq!(
+            thala_store::facts::load_shadow_inputs(&connection)
+                .unwrap()
+                .len(),
+            first.len()
+        );
+
+        // 重建 worker 實例（模擬 daemon 重啟）：記憶體狀態全丟，依持久 facts 重推，列數不變。
+        let mut restarted = WorkerState::default();
+        let (rederived, errors) = super::derive_store_inputs(&connection, &later);
+        assert!(errors.is_empty(), "{errors:?}");
+        worker_tick(&connection, &table, &rederived, &mut restarted, &later);
+        let after = thala_store::facts::load_shadow_inputs(&connection).unwrap();
+        assert_eq!(after.len(), first.len());
+        assert_eq!(
+            after.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            first.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            "重推不改寫既有列"
+        );
+        let audit = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        assert!(audit.iter().all(|view| view.inputs_dropped == 0));
+    }
+
+    /// F-SHD2：worker 寫入失敗只回報 doctor 與 `missing_inputs`，不丟失計數；Core 不碰 shadow 表。
+    #[test]
+    fn x8_shadow_write_failure_never_blocks_dispatch() {
+        let (_dir, connection, env) = derive_fixture();
+        let table = empty_table();
+        assert_core_never_writes_shadow();
+        let (derived, errors) = super::derive_store_inputs(&connection, &env);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!derived.is_empty());
+        let audit_before = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        let missing = |audit: &[thala_domain::capability::ShadowAuditView]| -> Vec<u32> {
+            audit.iter().map(|view| view.missing_inputs).collect()
+        };
+
+        // 注入 worker 寫入錯誤：shadow 輸入表拒絕任何 INSERT。
+        connection
+            .execute_batch(
+                "CREATE TRIGGER zz_inject_shadow_failure BEFORE INSERT ON judgment_shadow_inputs
+                 BEGIN SELECT RAISE(ABORT, 'injected shadow write failure'); END;",
+            )
+            .unwrap();
+        let mut state = WorkerState::default();
+        let doctors = worker_tick(&connection, &table, &derived, &mut state, &env);
+        assert!(
+            doctors
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::ShadowWriteFailed),
+            "{doctors:?}"
+        );
+        assert_eq!(store_count(&connection, "judgment_shadow_inputs"), 0);
+        let audit_failed = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        assert_eq!(
+            missing(&audit_failed),
+            missing(&audit_before),
+            "寫入失敗不改變事實數，缺少的輸入仍由 missing_inputs 揭露"
+        );
+        assert!(
+            audit_failed.iter().any(|view| view.missing_inputs > 0),
+            "失敗後 missing_inputs 必須反映缺少的輸入"
+        );
+        assert!(audit_failed.iter().all(|view| view.inputs_dropped == 0));
+
+        // 故障排除後下一輪補寫，missing_inputs 隨之收斂；全程沒有任何 provider 呼叫或 Core 介入。
+        connection
+            .execute_batch("DROP TRIGGER zz_inject_shadow_failure")
+            .unwrap();
+        let doctors = worker_tick(&connection, &table, &derived, &mut state, &env);
+        assert!(doctors.is_empty(), "{doctors:?}");
+        let audit_after = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        assert_eq!(
+            store_count(&connection, "judgment_shadow_inputs"),
+            i64::try_from(derived.len()).unwrap(),
+            "故障排除後下一輪補寫全部推導輸入"
+        );
+        assert!(audit_after
+            .iter()
+            .zip(&audit_failed)
+            .all(
+                |(after, failed)| after.missing_inputs <= failed.missing_inputs
+                    && after.inputs_recorded >= failed.inputs_recorded
+            ),);
+        assert!(audit_after.iter().all(|view| view.inputs_dropped == 0));
+    }
+
     #[test]
     fn x8_shadow_results_never_touch_judgements_or_decisions() {
         let (_dir, connection, facts) = worker_store();

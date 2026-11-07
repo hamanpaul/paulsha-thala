@@ -1353,3 +1353,122 @@ fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
     jpv9_provider_half();
     jpv9_core_half();
 }
+
+// ---- F-SHD1 ----
+
+const SHADOW_TABLES_ALL: [&str; 4] = [
+    "judgment_shadow_inputs",
+    "judgment_shadow_results",
+    "judgment_provider_calls",
+    "judgment_proxy_events",
+];
+
+/// 以 production 的 `spawn_shadow_worker` 跑 `rounds` 輪（無 provider，只推導並寫輸入），回傳每輪的 doctor。
+/// worker 自開連線並於輪末釋放；收齊輪數後以停止旗標結束執行緒。
+fn run_worker_rounds(arm: &CoreArm, rounds: usize) -> Vec<Vec<DoctorEntry>> {
+    let mut config = arm.config.clone();
+    config.shadow_recording = true;
+    config.shadow_poll_secs = 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let table = ProviderTable::for_test(Vec::new(), BTreeMap::new());
+    let handle = crate::judgment_provider::worker::spawn_shadow_worker(
+        &config,
+        table,
+        worker_env(now_unix_ms()),
+        Arc::clone(&stop),
+        move |doctors| {
+            let _ = sender.send(doctors);
+        },
+    )
+    .expect("spawn shadow worker");
+    let collected: Vec<_> = (0..rounds)
+        .map(|_| {
+            receiver
+                .recv_timeout(Duration::from_secs(30))
+                .expect("worker round")
+        })
+        .collect();
+    stop.store(true, Ordering::Release);
+    handle.join().expect("shadow worker thread");
+    collected
+}
+
+fn selection_rows(connection: &Connection) -> Vec<ShadowInputRecord> {
+    thala_store::facts::load_shadow_inputs(connection)
+        .unwrap()
+        .into_iter()
+        .filter(|input| input.request.point == JudgmentPoint::AgentModelSelection)
+        .collect()
+}
+
+/// F-SHD1（2026-11-08 推導模式語意）：派工交易不碰 shadow 表；worker 之後從 store facts 推導並冪等
+/// 寫入，重複輪次不新增列；輸入尚未可推導（job 未結束、無用量）時由 `missing_inputs` 揭露，
+/// 不猜 actual。規格列「同交易或缺」的「缺」即此路徑。
+#[test]
+fn x8_shadow_input_written_after_dispatch_commit() {
+    let mut arm = core_arm();
+    let before = dispatched_jobs(&arm.connection);
+    tick(
+        &arm.connection,
+        &arm.config,
+        &mut arm.fixture,
+        &mut arm.tips,
+    );
+    let dispatched: Vec<_> = dispatched_jobs(&arm.connection)
+        .into_iter()
+        .filter(|(job, _)| !before.contains_key(job))
+        .collect();
+    assert_eq!(dispatched.len(), 1, "固定 fixture 的第一個 tick 派一個 job");
+    // 派工交易本身沒有碰 shadow 表（Core 不開 shadow 交易）。
+    for table in SHADOW_TABLES_ALL {
+        assert_eq!(table_count(&arm.connection, table), 0, "{table}");
+    }
+    let selection_missing = |connection: &Connection| {
+        thala_store::facts::load_shadow_audit(connection)
+            .unwrap()
+            .into_iter()
+            .find(|view| view.point == JudgmentPoint::AgentModelSelection)
+            .unwrap()
+    };
+    let jobs_total = table_count(&arm.connection, "jobs");
+    assert_eq!(
+        i64::from(selection_missing(&arm.connection).missing_inputs),
+        jobs_total
+    );
+
+    let first_rounds = run_worker_rounds(&arm, 2);
+    assert!(
+        first_rounds.iter().all(|doctors| doctors.is_empty()),
+        "{first_rounds:?}"
+    );
+    let rows = thala_store::facts::load_shadow_inputs(&arm.connection).unwrap();
+    // 每列都對應現有 claim，且同一 (claim, point, request_digest) 只一列。
+    let claims: BTreeSet<_> = thala_store::facts::load_open_claims(&arm.connection)
+        .unwrap()
+        .into_iter()
+        .map(|claim| claim.id)
+        .collect();
+    assert!(rows.iter().all(|row| claims.contains(&row.claim)));
+    let keys: BTreeSet<_> = rows
+        .iter()
+        .map(|row| (row.claim.clone(), row.request.point, row.request_digest))
+        .collect();
+    assert_eq!(keys.len(), rows.len());
+    // 剛派工的 job 尚未結束、沒有用量：不推導 AgentModelSelection，missing_inputs 如實揭露、不丟棄。
+    assert!(selection_rows(&arm.connection).is_empty());
+    let audit = selection_missing(&arm.connection);
+    assert_eq!(i64::from(audit.missing_inputs), jobs_total);
+    assert_eq!(audit.inputs_dropped, 0);
+
+    // 再跑一輪 worker：不新增列。
+    run_worker_rounds(&arm, 2);
+    assert_eq!(
+        thala_store::facts::load_shadow_inputs(&arm.connection)
+            .unwrap()
+            .len(),
+        rows.len()
+    );
+    // 派工數不受 worker 影響：不重派、也不少派。
+    assert_eq!(dispatched_jobs(&arm.connection).len(), before.len() + 1);
+}

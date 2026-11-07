@@ -1019,6 +1019,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "SubscriptionAvailability",
     "SubscriptionReservationError",
     "SubscriptionReservationRecord",
+    "SupersededCohortView",
     "Surface",
     "SuspensionCauseKind",
     "SuspensionClockKind",

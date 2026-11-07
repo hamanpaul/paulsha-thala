@@ -551,7 +551,12 @@ fn curl_argv_with_extra(
     url: &str,
     extra_args: &[String],
 ) -> Vec<String> {
+    // Deliberate direct-connect fault injection is available only through the
+    // test-support constructor; production argv always keeps the CONNECT proxy.
+    #[cfg(feature = "test-support")]
     let omit_proxy = extra_args.iter().any(|arg| arg == "omit_proxy");
+    #[cfg(not(feature = "test-support"))]
+    let omit_proxy = false;
     let mut argv = curl_argv(proxy_port, timeout_ms, connect_timeout_ms, body_path, url);
     if omit_proxy {
         argv.drain(1..4);
@@ -684,6 +689,9 @@ fn classify(
     };
     if matches!(status, 429 | 529) {
         return failure(JudgmentCallOutcomeKind::RateLimited);
+    }
+    if (300..400).contains(&status) {
+        return failure(JudgmentCallOutcomeKind::TransportError);
     }
     if !(200..300).contains(&status) {
         return failure(JudgmentCallOutcomeKind::HttpError);

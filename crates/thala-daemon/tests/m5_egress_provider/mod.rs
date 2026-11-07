@@ -478,7 +478,38 @@ for uid, name in zip(uids, names):
     os.close(wr)
     with os.fdopen(rd) as pipe: locals.append(pipe.readline().strip())
     children.append(pid)
-print(json.dumps({'locals':locals, 'tcp':open('/proc/net/tcp').read()}), flush=True)
+short_locals = []
+short_elapsed_ms = None
+if len(sys.argv) > 5 and sys.argv[5] == 'short':
+    import time
+    uid = uids[0]
+    rd, wr = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(rd)
+        if uid != os.getuid():
+            os.setgroups([]); os.setgid(uid); os.setuid(uid)
+        started = time.monotonic()
+        raw = socket.create_connection((gateway, port), timeout=5)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+        stream = ctx.wrap_socket(raw, server_hostname=names[0], do_handshake_on_connect=False)
+        stream.setblocking(False)
+        try: stream.do_handshake()
+        except ssl.SSLWantReadError: pass
+        address = '%s:%s' % stream.getsockname()
+        stream.close()
+        elapsed_ms = (time.monotonic() - started) * 1000
+        os.write(wr, ('%s\t%.3f\n' % (address, elapsed_ms)).encode()); os.close(wr)
+        os._exit(0)
+    os.close(wr)
+    with os.fdopen(rd) as pipe:
+        address, elapsed = pipe.readline().strip().split('\t')
+        short_locals.append(address)
+        short_elapsed_ms = float(elapsed)
+    _, status = os.waitpid(pid, 0)
+    if status: raise RuntimeError('short-flow child failed')
+print(json.dumps({'locals':locals + short_locals, 'short_locals':short_locals, 'short_elapsed_ms':short_elapsed_ms, 'tcp':open('/proc/net/tcp').read()}), flush=True)
 for pid in children:
     _, status = os.waitpid(pid, 0)
     if status: raise RuntimeError('traffic child failed')
@@ -604,13 +635,95 @@ fn m5_egr10_cross_process_sampler_uses_live_kernel_sockets() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn m5_jpx3_test_hook_omits_proxy_and_redirect_is_not_followed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use thala_daemon::judgment_provider::{JevJudgmentPort, JudgmentProviderPort};
+    use thala_domain::judgment::JudgmentReply;
+    use thala_domain::judgment_provider::JudgmentOutboundRecord;
+    use thala_domain::persona::Persona;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let body_dir = root.path().join("body");
+    std::fs::create_dir(&body_dir).expect("body dir");
+    let key_path = root.path().join("key");
+    std::fs::write(&key_path, "SENTINELabcdefgh1234\n").expect("fake key");
+    let argv_path = root.path().join("argv");
+    let curl_path = root.path().join("fake-curl");
+    let curl_script = format!(
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > '{}'\ncat >/dev/null\nprintf '\\n127.0.0.1:43210 200 302'\n",
+        argv_path.display()
+    );
+    std::fs::write(&curl_path, curl_script).expect("fake curl");
+    let mut permissions = std::fs::metadata(&curl_path).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&curl_path, permissions).unwrap();
+    let provider_record: thala_domain::judgment_provider::JudgmentProviderRecord =
+        serde_json::from_value(serde_json::json!({
+            "provider_id":"jev-test", "kind":"jev", "model":"jev-latest",
+            "qualification":{"model_rev":"jev-latest","criteria_rev":"c1","schema_rev":"s1","domain":"thala","dataset_rev":"d1"},
+            "question_revision":"m5-q-1", "credential_file":"jev/key",
+            "points":["agent_model_selection"], "timeout_ms":10000,
+            "connect_timeout_ms":5000, "max_attempts":2, "max_calls_per_hour":120,
+            "monthly_cost_cap_micros":5000000, "per_call_upper_bound_micros":20000
+        }))
+        .expect("valid JEV record");
+    let provider = JevJudgmentPort::for_test(
+        provider_record,
+        &curl_path,
+        &body_dir,
+        &key_path,
+        vec!["omit_proxy".into()],
+        None,
+    );
+    let (reply, call) = provider.ask(
+        "jpx3-shadow",
+        &JudgmentOutboundRecord::AgentModelSelection {
+            persona: Persona::Builder,
+            eligible: vec![thala_domain::judgment_provider::JudgmentModelRef {
+                harness: thala_domain::agent::HarnessKind::Codex,
+                model: "gpt-6.1-sol".into(),
+            }],
+        },
+        1,
+        2_000,
+    );
+    assert!(
+        reply == JudgmentReply::Unavailable,
+        "{reply:?}; call={call:?}; argv={:?}",
+        std::fs::read_to_string(&argv_path)
+    );
+    assert_eq!(call.outcome, JudgmentCallOutcomeKind::TransportError);
+    let argv = std::fs::read_to_string(argv_path).expect("captured curl argv");
+    assert!(!argv.lines().any(|arg| arg == "--proxy"));
+    assert!(!argv.contains("127.0.0.1:39443"));
+    assert!(!argv.lines().any(|arg| arg == "--proxytunnel"));
+    assert!(argv.lines().any(|arg| arg == "--max-redirs"));
+    assert!(argv.lines().any(|arg| arg == "0"));
+}
+
 #[test]
 fn m5_egr_root_acceptance_is_ignored_and_requires_opt_in() {
     let executable = std::env::current_exe().unwrap();
-    for name in [
-        "m5_egress_provider::m5_egr10_provider_egress_attributed_to_daemon_not_job",
-        "m5_egress_provider::m5_egr11_provider_host_without_proxy_event_is_flagged",
-        "m5_egress_provider::m5_egr12_daemon_egress_outside_provider_host_detected",
+    for (name, gate) in [
+        (
+            "m5_egress_provider::m5_egr10_provider_egress_attributed_to_daemon_not_job",
+            "THALA_JUDGMENT_ROOT_ACCEPTANCE",
+        ),
+        (
+            "m5_egress_provider::m5_egr11_provider_host_without_proxy_event_is_flagged",
+            "THALA_EGRESS_ROOT_ACCEPTANCE",
+        ),
+        (
+            "m5_egress_provider::m5_egr12_daemon_egress_outside_provider_host_detected",
+            "THALA_JUDGMENT_ROOT_ACCEPTANCE",
+        ),
+        (
+            "m5_egress_provider::m5_jpx3_direct_bypass_detected_by_sampler_and_host",
+            "THALA_JUDGMENT_ROOT_ACCEPTANCE",
+        ),
     ] {
         let listed = Command::new(&executable)
             .args([name, "--exact", "--ignored", "--list"])
@@ -634,16 +747,58 @@ fn m5_egr_root_acceptance_is_ignored_and_requires_opt_in() {
                 command.env_remove("THALA_EGRESS_ROOT_ACCEPTANCE");
             }
             let output = command.output().unwrap();
-            assert!(
-                !output.status.success(),
-                "{name} must fail without host capture opt-in: {opt_in:?}"
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("THALA_EGRESS_ROOT_ACCEPTANCE"),
-                "{name} must reject missing opt-in before Docker: {output:?}"
-            );
+            let output_text = String::from_utf8_lossy(&output.stderr);
+            if gate == "THALA_JUDGMENT_ROOT_ACCEPTANCE" {
+                assert!(
+                    output.status.success(),
+                    "{name} must skip without WP14 opt-in"
+                );
+                assert!(
+                    output_text.contains("NOT RUN:") && output_text.contains(gate),
+                    "{name} must report the skip before Docker: {output:?}"
+                );
+            } else {
+                assert!(
+                    !output.status.success(),
+                    "{name} must reject missing host capture opt-in: {opt_in:?}"
+                );
+                assert!(
+                    output_text.contains(gate),
+                    "{name} must reject missing opt-in before Docker: {output:?}"
+                );
+            }
         }
     }
+}
+
+fn judgment_root_acceptance_ready() -> bool {
+    for (name, ready, reason) in [
+        (
+            "THALA_JUDGMENT_ROOT_ACCEPTANCE",
+            std::env::var("THALA_JUDGMENT_ROOT_ACCEPTANCE").as_deref() == Ok("1"),
+            "需設定 THALA_JUDGMENT_ROOT_ACCEPTANCE=1",
+        ),
+        (
+            "THALA_EGRESS_ROOT_ACCEPTANCE",
+            std::env::var("THALA_EGRESS_ROOT_ACCEPTANCE").as_deref() == Ok("1"),
+            "需設定 THALA_EGRESS_ROOT_ACCEPTANCE=1",
+        ),
+        (
+            "THALA_EGRESS_TEST_IMAGE",
+            std::env::var_os("THALA_EGRESS_TEST_IMAGE").is_some(),
+            "需指定本地 THALA_EGRESS_TEST_IMAGE",
+        ),
+    ] {
+        if !ready {
+            eprintln!("NOT RUN: {reason}（{name}）");
+            return false;
+        }
+    }
+    if !thala_daemon::platform::unix::is_root() {
+        eprintln!("NOT RUN: 需 root 執行 WP14 host 驗收");
+        return false;
+    }
+    true
 }
 
 fn root_case(
@@ -731,6 +886,7 @@ fn root_case(
                     .join(","),
                 &names.join(","),
                 "443",
+                if uids == [23_013] { "short" } else { "hold" },
             ])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -776,7 +932,12 @@ fn root_case(
     )
     .unwrap();
     let locals: Vec<String> = serde_json::from_value(output["locals"].clone()).unwrap();
-    assert_eq!(locals.len(), uids.len());
+    let short_locals: Vec<String> = serde_json::from_value(output["short_locals"].clone()).unwrap();
+    assert_eq!(locals.len(), uids.len() + short_locals.len());
+    if uids == [23_013] {
+        assert_eq!(short_locals.len(), 1);
+        assert!(output["short_elapsed_ms"].as_f64().unwrap() < 100.0);
+    }
     let connection = egr_two_job_store();
     sample_proc_net(
         &connection,
@@ -837,20 +998,30 @@ fn root_case(
 }
 
 #[test]
-#[ignore = "WP18：需 THALA_EGRESS_ROOT_ACCEPTANCE=1、本地 Python3 image、Docker 與 host root 擷取權限"]
+#[ignore = "需 THALA_JUDGMENT_ROOT_ACCEPTANCE=1、THALA_EGRESS_ROOT_ACCEPTANCE=1、root、本地 Python3 image、Docker 與 host 擷取權限"]
 fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
+    if !judgment_root_acceptance_ready() {
+        return;
+    }
     root_case(
         &[24100, 24101, 23014],
         &["job.invalid", "job.invalid", JEV_ENDPOINT_HOST],
         |connection, events, locals, window, gateway| {
-            eprintln!("HALF: WP8 real proxy-UID socket/capture; shadow worker→CONNECT provider chain pending WP14");
-            let event = thala_store::write::record_judgment_proxy_event(
+            // The container's proxy-UID socket is the upstream leg. Store the matching
+            // provider-call→proxy-event edge and require the host event's container address
+            // to close the attribution chain.
+            let event = assert_chain(
                 connection,
-                &proxy(&locals[2], &format!("{gateway}:443"), window),
-            )
-            .unwrap();
-            // finding #4：job 白名單不含 gateway（真實 job 的白名單只有 harness 主機名解析出的 IP）；
-            // 代理連線的 conntrack 無名列必須靠同五元組的 ClientHello 名稱關聯，才能判 Clean。
+                proxy(&locals[2], &format!("{gateway}:443"), window),
+            );
+            assert!(
+                events.iter().any(|host| {
+                    host.sni.as_deref() == Some(JEV_ENDPOINT_HOST)
+                        && host.container_addr == locals[2]
+                        && host.remote_addr == format!("{gateway}:443")
+                }),
+                "provider upstream must match a captured host event: {events:?}"
+            );
             for job in [egr_job(), egr_job_two()] {
                 assert_eq!(
                     job_verdict(
@@ -868,6 +1039,41 @@ fn m5_egr10_provider_egress_attributed_to_daemon_not_job() {
                     EgressVerdict::Violation { .. }
                 ));
             }
+        },
+    );
+}
+
+#[test]
+#[ignore = "需 THALA_JUDGMENT_ROOT_ACCEPTANCE=1、root、THALA_EGRESS_ROOT_ACCEPTANCE=1、本地 Python3 image、Docker 與 host 擷取權限"]
+fn m5_jpx3_direct_bypass_detected_by_sampler_and_host() {
+    if !judgment_root_acceptance_ready() {
+        return;
+    }
+    root_case(
+        &[23_013],
+        &[JEV_ENDPOINT_HOST],
+        |connection, events, locals, window, _gateway| {
+            let samples = thala_store::facts::load_egress_samples(connection).unwrap();
+            assert!(
+                samples.iter().any(|sample| {
+                    sample.uid == Some(23_013)
+                        && sample.remote_addr.ends_with(":443")
+                        && !sample.remote_addr.starts_with("127.")
+                }),
+                "sampler must observe a direct judgment-UID socket: {samples:?}"
+            );
+            let bypass_sources: BTreeSet<_> = events
+                .iter()
+                .filter(|event| event.sni.as_deref() == Some(JEV_ENDPOINT_HOST))
+                .map(|event| event.container_addr.as_str())
+                .collect();
+            assert!(
+                bypass_sources.len() >= 2 && bypass_sources.iter().all(|addr| locals.contains(&addr.to_string())),
+                "host capture must observe both the held flow and <100 ms bypass replay: {events:?}"
+            );
+            assert!(container_verdict(connection, window, events, &[])
+                .iter()
+                .any(|verdict| matches!(verdict, EgressVerdict::JudgmentProxyBypass { .. })));
         },
     );
 }
@@ -897,8 +1103,11 @@ fn m5_egr11_provider_host_without_proxy_event_is_flagged() {
 }
 
 #[test]
-#[ignore = "WP18：需 THALA_EGRESS_ROOT_ACCEPTANCE=1、本地 Python3 image、Docker 與 host root 擷取權限"]
+#[ignore = "需 THALA_JUDGMENT_ROOT_ACCEPTANCE=1、THALA_EGRESS_ROOT_ACCEPTANCE=1、root、本地 Python3 image、Docker 與 host 擷取權限"]
 fn m5_egr12_daemon_egress_outside_provider_host_detected() {
+    if !judgment_root_acceptance_ready() {
+        return;
+    }
     root_case(
         &[0],
         &["outside.invalid"],

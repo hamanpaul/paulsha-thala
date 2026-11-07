@@ -4294,6 +4294,13 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 18. **2026-11-06～11-08，編排者：F-CHD12 追認——`advance-target` 交付造成的 M4 測試期望變更**。`m5_ops_hook_scripts.rs` 三處原「`advance-target` 未分派」的期望，改為「由 `advance-target` 參數檢查拒絕（退出碼 2）」；`wp4b_scripts.rs` 的子命令表加入 `advance-target`。兩者都是 §13.2 交付 `thala-ctl advance-target` 的必然結果，不是為迴避失敗而改期望，已登記於 F-CHD12 允許清單。
 19. **2026-11-06～11-08，編排者：F-CHD12 追認——`m5_report.rs` 偶發失敗修正**。`m5_report.rs` 三支偶發測試（aud9 秒邊界、finalize 額外 blocker、host_ops 端到端）的修法是等前置條件成立再執行；斷言未弱化，連跑 25 次全綠，已登記於 F-CHD12 允許清單。與 §4.15a WP17 第 12 條的 `terminal_unix` 未來時間檢查無關，該檢查本身不放寬。
 
+#### WP14 實作期裁決（2026-11-07，接續 §4.15a WP8 第 7 條的 WP14 開工契約）
+
+1. **2026-11-07，編排者：`pending_by_deferral` 來源（修正 WP8 第 7 條「從有輸入無收斂結果的 store 列分組」）**。`pending_by_deferral` 的分組只存在 daemon worker 記憶體，store 不存列；`thala shadow audit` 顯示 `pending_results` 總數，`pending_by_deferral` 欄輸出 store 回傳值，並加 `pending_by_deferral_source: "worker_memory"`；文字模式標示「分組僅 daemon 內可得，排查看 doctor」。T4 要求 `pending_results`＝0，分組不影響出關。`inputs_dropped` 在推導模式恆 0，來源 derive（§10.3 第 2 點）。
+2. **2026-11-07，編排者：`thala shadow export` 的憑證檔讀不到時不 fail-closed**。容器內讀不到 root 0400 的物化憑證時，export 不失敗，改在輸出加 `secret_scan_skipped_files` 揭露被略過的檔案（§10.3 第 5 點）。
+3. **2026-11-07，編排者：`outbound_secret_scan` 的掃描範圍（`SecretScanContext`）**。env 值只收長度 ≥8 者；檔名取含 `/` 的相對路徑，加長度 ≥8 的 basename；token 前綴（含 `sk-`）比對要求前一字元非英數或 `_`；憑證檔值去結尾空白後再比對。`judgment_provider/mod.rs` re-export `outbound_secret_scan`，供 `cli_m5/shadow.rs` 共用同一掃描器。
+4. **2026-11-07，編排者：§10.3 第 6 點 lint 白名單補列**。`thala-store/src/schema.rs`、`immutability.rs` 為表與觸發器的定義處；`cli_m5/trial_preflight.rs` 經 facts 讀取；端點 host 的單一定義處為 thala-domain 的 `JEV_ENDPOINT_HOST`，`egress.rs`、`finalize.rs` 引用該常數；`core_loop.rs` 只允許 `m5_shadow_worker_lifecycle`、`m5_shadow_after_dispatch` 兩個掛點名，沒有任何入隊函式（佇列已取消，見 WP8 第 7 條）。
+
 #### WP17 實作期裁決（2026-11-07）
 
 1. **2026-11-07，編排者：`advance-target` 首行契約**。`thala-ctl advance-target` 首行以實際輸出為準：成功為 `OK advance-target branch=…`，拒絕為 `REFUSED advance-target …`；`m5_trial_driver` 認此首行，不改 `advance-target` 輸出（F-C7R2、F-C7R3、F-C7R7、INJ-09 沿用）。

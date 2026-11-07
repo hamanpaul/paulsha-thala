@@ -1231,7 +1231,7 @@ mod tests {
         }
     }
 
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1245,7 +1245,7 @@ mod tests {
     use thala_domain::judgment_provider::{
         JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
         JudgmentPayloadRefusalReason, JudgmentProviderCallRecord, JudgmentProviderKind,
-        JudgmentProviderRecord, JEV_ENDPOINT_HOST,
+        JudgmentProviderRecord, JudgmentProxyEventRecord, JEV_ENDPOINT_HOST,
     };
     use thala_domain::measurement::PriceRecord;
     use thala_domain::projection::{DoctorEntry, DoctorKind};
@@ -1254,7 +1254,7 @@ mod tests {
     use crate::judgment_provider::fake::{
         FakeJudgmentBehaviorKind, FakeJudgmentPort, FakeJudgmentRecordFieldKind,
     };
-    use crate::judgment_provider::JudgmentProviderPort;
+    use crate::judgment_provider::{outbound_secret_scan, JudgmentProviderPort, ProviderTable};
 
     use super::{
         execute_call, next_step_for_input, worker_tick, BackoffState, CallGuardState, WorkerEnv,
@@ -2565,5 +2565,418 @@ mod tests {
         assert_eq!(call.provider_id, "jev");
         assert_eq!(call.attempt, 1);
         assert!(doctors.is_empty());
+    }
+
+    fn worker_store() -> (
+        tempfile::TempDir,
+        thala_store::connection::StoreConnectionReceipt,
+        thala_domain::facts::ClaimFacts,
+    ) {
+        let dir = tempfile::tempdir_in(".").expect("temp store directory");
+        let connection = thala_store::connection::open_path(&dir.path().join("state.db"))
+            .expect("open temp store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .expect("write claim facts");
+        (dir, connection, facts)
+    }
+
+    fn record_sizing_input(
+        connection: &rusqlite::Connection,
+        facts: &thala_domain::facts::ClaimFacts,
+        index: usize,
+        actual: serde_json::Value,
+        model: Option<&str>,
+    ) -> String {
+        let now = now_unix_ms() / 1_000;
+        let mut input = sizing_input(now);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id.clone());
+        if let JudgmentInput::Sizing(fields) = &mut input.request.input {
+            let sizing = fields.sizing_inputs.as_mut().expect("sizing inputs");
+            sizing.criteria_count = u32::try_from(index + 1).unwrap();
+            sizing.touched_areas = vec!["/claim/private/source".into(), "src/private.rs".into()];
+            fields.uncertainty = Some("free-form uncertainty sentinel".into());
+            fields.candidate_context = Some("free-form candidate context".into());
+            if let Some(model) = model {
+                fields.agent_model_context.push(AgentModel {
+                    harness: "pi".into(),
+                    model: model.into(),
+                });
+            }
+        }
+        input.actual = actual;
+        input.request_digest = Digest::of(&input.request);
+        thala_store::write::record_shadow_input(connection, &input)
+            .expect("record shadow input")
+            .expect("unique shadow input")
+            .id
+    }
+
+    fn worker_env(
+        now_ms: u64,
+        priced_models: BTreeSet<String>,
+        scan_ctx: super::super::scan::SecretScanContext,
+    ) -> WorkerEnv {
+        WorkerEnv {
+            now_unix_ms: now_ms,
+            result_deadline_secs: 10_000,
+            prices: vec![],
+            priced_models,
+            scan_ctx,
+            credential_ok: Arc::new(|| true),
+            proxy_ok: Arc::new(|| true),
+        }
+    }
+
+    fn provider_table(
+        fake: Arc<FakeJudgmentPort>,
+        mut record: JudgmentProviderRecord,
+    ) -> ProviderTable {
+        record.max_attempts = 1;
+        ProviderTable::for_test(
+            vec![(fake as Arc<dyn JudgmentProviderPort>, record)],
+            BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".into())]),
+        )
+    }
+
+    fn store_count(connection: &rusqlite::Connection, table: &str) -> i64 {
+        connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count authority rows")
+    }
+
+    #[test]
+    fn x8_shadow_results_never_touch_judgements_or_decisions() {
+        let (_dir, connection, facts) = worker_store();
+        let now = now_unix_ms();
+        let answer = JudgmentReply::Answer {
+            value: serde_json::json!({"value": "provider-disagrees", "agrees": true}),
+            qualification: qualification(),
+        };
+        let outcomes = [
+            FakeJudgmentBehaviorKind::Reply {
+                reply: answer,
+                outcome: JudgmentCallOutcomeKind::Answer,
+                http_status: Some(200),
+                input_tokens: None,
+                output_tokens: None,
+            },
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::NotQualified),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::Unavailable),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::Timeout),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::TransportError),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::HttpError),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::RateLimited),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::MalformedReply),
+            FakeJudgmentBehaviorKind::Outcome(JudgmentCallOutcomeKind::ProxyRefused),
+        ];
+        let mut ids = Vec::new();
+        for index in 0..100 {
+            ids.push(record_sizing_input(
+                &connection,
+                &facts,
+                index,
+                serde_json::json!({"actual": index}),
+                None,
+            ));
+        }
+        let before = [
+            store_count(&connection, "judgements"),
+            store_count(&connection, "decisions"),
+            store_count(&connection, "authorization"),
+        ];
+        let behaviors = (0..100).map(|index| {
+            if index == 0 {
+                outcomes[0].clone()
+            } else {
+                outcomes[1 + (index - 1) % (outcomes.len() - 1)].clone()
+            }
+        });
+        let fake = Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]),
+                qualification(),
+                behaviors,
+            )
+            .with_local_addr(Some("127.0.0.1:43210".into())),
+        );
+        thala_store::write::record_judgment_proxy_event(
+            &connection,
+            &JudgmentProxyEventRecord {
+                event_id: String::new(),
+                peer_addr: "127.0.0.1:43210".into(),
+                peer_uid: Some(23_013),
+                target: Some("api.typesafe.ai:443".into()),
+                refusal: None,
+                upstream_local_addr: Some("127.0.0.1:39443".into()),
+                upstream_remote_addr: Some("93.184.216.34:443".into()),
+                opened_unix_ms: now.saturating_sub(1_000),
+                closed_unix_ms: now.saturating_add(60_000),
+                bytes_up: 1,
+                bytes_down: 1,
+                recorded_seq: Seq(0),
+            },
+        )
+        .expect("record fake proxy event");
+        let table = provider_table(fake.clone(), provider_record(1_000));
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let mut state = WorkerState::default();
+        for _ in 0..100 {
+            worker_tick(&connection, &table, &[], &mut state, &env);
+        }
+        assert_eq!(fake.call_count(), 100);
+        assert_eq!(
+            thala_store::facts::load_shadow_inputs(&connection)
+                .unwrap()
+                .len(),
+            100
+        );
+        assert_eq!(
+            thala_store::facts::load_judgment_provider_calls(&connection)
+                .unwrap()
+                .len(),
+            100
+        );
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 100);
+        assert_eq!(
+            before,
+            [
+                store_count(&connection, "judgements"),
+                store_count(&connection, "decisions"),
+                store_count(&connection, "authorization"),
+            ],
+            "shadow worker must not mutate judgment or authorization authority"
+        );
+        let worker_source = include_str!("worker.rs");
+        let production = worker_source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let writes: BTreeSet<&str> = production
+            .lines()
+            .filter_map(|line| {
+                line.split_once("thala_store::write::")
+                    .map(|(_, tail)| tail)
+            })
+            .map(|tail| {
+                tail.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert!(writes.is_subset(&BTreeSet::from([
+            "record_shadow_input",
+            "record_judgment_proxy_event",
+            "record_judgment_provider_call",
+            "record_judgment_shadow_result",
+        ])));
+
+        let (agrees,): (Option<bool>,) = connection
+            .query_row(
+                "SELECT agrees FROM judgment_shadow_results WHERE shadow_id = ?1",
+                [&ids[0]],
+                |row| Ok((row.get(0)?,)),
+            )
+            .expect("load Thala agreement");
+        assert_eq!(agrees, Some(false));
+    }
+
+    #[test]
+    fn x8_shadow_agreement_computed_by_thala_ignores_provider_claims() {
+        let (_dir, connection, facts) = worker_store();
+        let input_id = record_sizing_input(
+            &connection,
+            &facts,
+            0,
+            serde_json::json!({"actual": "the-actual-answer"}),
+            None,
+        );
+        let now = now_unix_ms();
+        let fake = Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]),
+                qualification(),
+                [FakeJudgmentBehaviorKind::Reply {
+                    reply: JudgmentReply::Answer {
+                        value: serde_json::json!({"answer": "different", "agrees": true}),
+                        qualification: qualification(),
+                    },
+                    outcome: JudgmentCallOutcomeKind::Answer,
+                    http_status: Some(200),
+                    input_tokens: None,
+                    output_tokens: None,
+                }],
+            )
+            .with_local_addr(Some("127.0.0.1:43210".into())),
+        );
+        thala_store::write::record_judgment_proxy_event(
+            &connection,
+            &JudgmentProxyEventRecord {
+                event_id: String::new(),
+                peer_addr: "127.0.0.1:43210".into(),
+                peer_uid: Some(23_013),
+                target: Some("api.typesafe.ai:443".into()),
+                refusal: None,
+                upstream_local_addr: Some("127.0.0.1:39443".into()),
+                upstream_remote_addr: Some("93.184.216.34:443".into()),
+                opened_unix_ms: now.saturating_sub(1_000),
+                closed_unix_ms: now.saturating_add(60_000),
+                bytes_up: 1,
+                bytes_down: 1,
+                recorded_seq: Seq(0),
+            },
+        )
+        .expect("record fake proxy event");
+        let table = provider_table(fake, provider_record(1_000));
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        assert!(
+            worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env).is_empty()
+        );
+        let (agrees,): (Option<bool>,) = connection
+            .query_row(
+                "SELECT agrees FROM judgment_shadow_results WHERE shadow_id = ?1",
+                [&input_id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .expect("load result");
+        assert_eq!(agrees, Some(false));
+        assert_eq!(store_count(&connection, "judgements"), 0);
+        assert_eq!(store_count(&connection, "decisions"), 0);
+    }
+
+    #[test]
+    fn m5_jpv14_outbound_payload_whitelist_and_secret_scan() {
+        let (_dir, connection, facts) = worker_store();
+        let safe_id = record_sizing_input(
+            &connection,
+            &facts,
+            0,
+            serde_json::json!({"finding": "private finding text"}),
+            Some("jev-latest"),
+        );
+        let now = now_unix_ms();
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]),
+            qualification(),
+            [FakeJudgmentBehaviorKind::Outcome(
+                JudgmentCallOutcomeKind::Unavailable,
+            )],
+        ));
+        let table = provider_table(fake.clone(), provider_record(1_000));
+        let env = worker_env(now, BTreeSet::from(["jev-latest".into()]), scan_context());
+        assert!(
+            worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env).is_empty()
+        );
+        assert_eq!(fake.call_count(), 1);
+        let received = fake.received_bodies();
+        let encoded = serde_json::to_vec(&received).unwrap();
+        for private in [
+            "/claim/private/source",
+            "src/private.rs",
+            "free-form uncertainty sentinel",
+            "free-form candidate context",
+            "private finding text",
+        ] {
+            assert!(!String::from_utf8_lossy(&encoded).contains(private));
+        }
+        assert_eq!(
+            outbound_secret_scan(&encoded, &scan_context()),
+            Ok(()),
+            "all fake endpoint bodies pass the same scanner"
+        );
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 1);
+        let safe_outcome: String = connection
+            .query_row(
+                "SELECT outcome FROM judgment_provider_calls WHERE shadow_id = ?1",
+                [&safe_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(safe_outcome, "unavailable");
+
+        for (index, model, secret) in [
+            (1, "model-not-in-price-table", None),
+            (
+                2,
+                "credential-sentinel-jev-123456",
+                Some("credential-sentinel-jev-123456"),
+            ),
+            (3, "/claim/secret/path", None),
+        ] {
+            let id = record_sizing_input(
+                &connection,
+                &facts,
+                index,
+                serde_json::json!({"finding": "must not be sent"}),
+                Some(model),
+            );
+            let secret_dir = tempfile::tempdir_in(".").expect("credential tempdir");
+            if let Some(secret) = secret {
+                std::fs::write(secret_dir.path().join("key"), secret).unwrap();
+            }
+            let scan = super::super::scan::SecretScanContext::from_dirs(
+                &[secret_dir.path()],
+                &[] as &[&str],
+            );
+            let env = worker_env(
+                now,
+                BTreeSet::from(["jev-latest".into(), "credential-sentinel-jev-123456".into()]),
+                scan,
+            );
+            if secret.is_some() {
+                let input = thala_store::facts::load_shadow_inputs(&connection)
+                    .unwrap()
+                    .into_iter()
+                    .find(|input| input.id == id)
+                    .unwrap();
+                let body = thala_domain::judgment_provider::outbound_payload_for(
+                    &input,
+                    &env.priced_models,
+                )
+                .expect("credential sentinel uses an otherwise serializable whitelisted field");
+                let encoded = serde_json::to_vec(&body).unwrap();
+                assert_eq!(
+                    outbound_secret_scan(&encoded, &env.scan_ctx),
+                    Err(JudgmentPayloadRefusalReason::SecretScanHit)
+                );
+            }
+            let calls_before = fake.call_count();
+            let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
+            assert!(doctors
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::ShadowPayloadRefused));
+            assert_eq!(
+                fake.call_count(),
+                calls_before,
+                "refused payload must not reach fake provider"
+            );
+            let (outcome, attempt): (String, u32) = connection
+                .query_row(
+                    "SELECT outcome, attempt FROM judgment_provider_calls WHERE shadow_id = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("payload refusal call");
+            assert_eq!(outcome, "payload_refused");
+            assert_eq!(attempt, 0);
+            let (reply, agrees): (String, Option<bool>) = connection
+                .query_row(
+                    "SELECT reply_kind, agrees FROM judgment_shadow_results WHERE shadow_id = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("payload refusal result");
+            assert_eq!(reply, "unavailable");
+            assert_eq!(agrees, None);
+        }
+        assert_eq!(fake.received_bodies().len(), 1);
+        let all_received = serde_json::to_vec(&fake.received_bodies()).unwrap();
+        assert_eq!(outbound_secret_scan(&all_received, &scan_context()), Ok(()));
     }
 }

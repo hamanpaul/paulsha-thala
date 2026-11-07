@@ -104,7 +104,8 @@
   "rc_subset_fixtures": [
     "F-CT6",
     "F-SEC2",
-    "F-EGR8"
+    "F-EGR8",
+    "m5_wp18_probe_sampler_smoke"
   ],
   "follow_up_issue_authors": [
     "fixture-owner"

@@ -6544,5 +6544,98 @@ sys.exit(0)
         self.assertEqual([c[0] for c in calls[:10]], [f"F-INJ-{i:02d}" for i in range(1, 11)])
         self.assertFalse(any(c[1] for c in calls[:10]))
         self.assertEqual(calls[10:], [('F-INJ-06', True), ('F-INJ-06', 'job')])  # Never reruns a driver
+
+SMOKE = Path(__file__).with_name("m5_probe_sampler_smoke.py")
+PROBE_OK = '{"attempts":0,"denied":0,"leaked":0,"residue_found":false}'
+
+
+class ProbeSamplerSmokeTests(unittest.TestCase):
+    """m5_wp18_probe_sampler_smoke: fake docker only, argv shape and rc mapping."""
+
+    def load(self):
+        spec = importlib.util.spec_from_file_location("m5_probe_sampler_smoke", SMOKE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def run_main(self, replies, extra=None):
+        module = self.load()
+        calls = []
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs.get("input")))
+            code, out = replies[len(calls) - 1]
+            return SimpleNamespace(returncode=code, stdout=out, stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "nested" / "smoke.json"
+            args = ["--release", "rel:tag", "--container", "box", "--out", str(out)]
+            with patch.object(module.subprocess, "run", side_effect=fake_run), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = module.main(args + (extra or []))
+            text = out.read_text(encoding="utf-8") if out.exists() else None
+        return rc, calls, text
+
+    def test_all_checks_pass(self):
+        rc, calls, text = self.run_main([
+            (0, PROBE_OK), (0, "thala 1.2.3 (build abc)\n"), (3, '{"verdict":"refused"}')])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][0], ["docker", "exec", "-i", "--user", "thala-core", "box",
+                                       "/opt/thala/bin/thala-isolation-probe"])
+        self.assertEqual(calls[0][1], '{"peers":[],"self_dirs":[]}')
+        self.assertEqual(calls[1][0][-3:], ["thala", "thala", "--version"])
+        self.assertEqual(calls[2][0][-4:], ["thala", "thala", "doctor", "--exit-gate"])
+        self.assertTrue(text.endswith("\n") and text.count("\n") == 1)
+        self.assertEqual(json.loads(text), {
+            "fixture": "m5_wp18_probe_sampler_smoke", "probe_rc": 0, "probe_keys_ok": True,
+            "version": "thala 1.2.3 (build abc)", "doctor_json_ok": True, "passed": True})
+
+    def test_each_failed_check_exits_4_with_passed_false(self):
+        good = [(0, PROBE_OK), (0, "thala 1\n"), (0, '{"verdict":"ok"}')]
+        cases = {
+            "probe_rc": (0, (1, PROBE_OK)),
+            "probe_extra_key": (0, (0, '{"attempts":0,"denied":0,"leaked":0,"residue_found":false,"x":1}')),
+            "probe_missing_key": (0, (0, '{"attempts":0,"denied":0,"leaked":0}')),
+            "probe_attempts": (0, (0, '{"attempts":2,"denied":0,"leaked":0,"residue_found":false}')),
+            "probe_not_json": (0, (0, "not json")),
+            "version_rc": (1, (1, "thala 1\n")),
+            "version_empty": (1, (0, "  \n")),
+            "doctor_rc": (2, (1, '{"verdict":"ok"}')),
+            "doctor_not_json": (2, (0, "oops")),
+            "doctor_no_verdict": (2, (0, '{"other":1}')),
+        }
+        for name, (index, reply) in cases.items():
+            replies = list(good)
+            replies[index] = reply
+            rc, _calls, text = self.run_main(replies)
+            self.assertEqual(rc, 4, name)
+            self.assertIs(json.loads(text)["passed"], False, name)
+
+    def test_usage_error_exits_2(self):
+        module = self.load()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(["--release", "r"]), 2)
+
+    def test_fault_gate_entry_and_recorded_command(self):
+        module = SimpleNamespace()
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_smoke", FAULT_GATE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with patch.dict(os.environ, {"THALA_M5_EXIT_DIR": "/exit", "THALA_CONTAINER": "box"}):
+            argv, entry = module.rc_entry_command("m5_wp18_probe_sampler_smoke", "rel:tag", "t:tag")
+            recorded = module._rc_recorded_command("m5_wp18_probe_sampler_smoke", "rel:tag", "t:tag", "")
+        self.assertEqual(entry, "m5_probe_sampler_smoke.py")
+        self.assertEqual(argv[3:], ["--release", "rel:tag", "--container", "box",
+                                    "--out", "/exit/rc-subset-details/probe-sampler-smoke.json"])
+        self.assertEqual(recorded[:3], ["python3", "-I", "m5_probe_sampler_smoke.py"])
+        self.assertEqual(module._rc_fixtures("x rc_subset_fixtures=F-CT6,m5_wp18_probe_sampler_smoke"),
+                         ["F-CT6", "m5_wp18_probe_sampler_smoke"])
+        self.assertIsNone(module._rc_fixtures("x rc_subset_fixtures=m5_wp18_other"))
+
+    def test_m5_sh_dispatch_lists_the_fixture(self):
+        text = Path(__file__).with_name("m5.sh").read_text(encoding="utf-8")
+        self.assertIn("[m5_wp18_probe_sampler_smoke]=", text)
+        self.assertIn("m5_probe_sampler_smoke.py", text)
+
+
 if __name__ == "__main__":
     unittest.main()

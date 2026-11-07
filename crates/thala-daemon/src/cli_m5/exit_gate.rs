@@ -11,8 +11,11 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::OptionalExtension;
+use thala_domain::candidate::candidate_ref_recyclable;
+use thala_domain::ids::ClaimId;
 use thala_domain::measurement::{cleanup_gate_verdict, CleanupGateView, ExitGateVerdict};
 use thala_domain::projection::DoctorView;
 
@@ -85,6 +88,11 @@ pub(crate) fn exit_gate_view(
         candidate_refs_unaccounted: 0,
         active_jobs: runtime.active_jobs,
     };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CliError::Io)?
+        .as_secs();
+    let now_unix = i64::try_from(now_unix).map_err(|_| CliError::Io)?;
     let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| CliError::IoAt {
         stage: "打開 Git 倉庫",
         detail: error.to_string(),
@@ -126,10 +134,50 @@ pub(crate) fn exit_gate_view(
                 .map_err(|_| CliError::Store)?,
             None => None,
         };
+        let candidate_ref = match (registration.as_ref(), claim_open) {
+            (Some((claim, recycled)), Some(false)) => {
+                let has_retain_reason = if *recycled {
+                    false
+                } else {
+                    let facts = thala_store::facts::load_claim_facts(
+                        &connection,
+                        &ClaimId::from(claim.clone()),
+                    )
+                    .map_err(|_| CliError::Store)?;
+                    let record = facts
+                        .candidate_refs
+                        .iter()
+                        .find(|record| record.ref_name == reference);
+                    let parent_closed = match facts.claim.parent.as_ref() {
+                        Some(parent) => connection
+                            .query_row(
+                                "SELECT closure_kind IS NOT NULL FROM claims WHERE claim_id = ?1",
+                                [parent.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| CliError::Store)?,
+                        None => None,
+                    };
+                    record.is_some_and(|record| {
+                        candidate_ref_recyclable(record, &facts, parent_closed, now_unix).is_err()
+                    })
+                };
+                Some(CandidateRefRegistration {
+                    recycled: *recycled,
+                    has_retain_reason,
+                })
+            }
+            (Some((_, recycled)), _) => Some(CandidateRefRegistration {
+                recycled: *recycled,
+                has_retain_reason: false,
+            }),
+            (None, _) => None,
+        };
         match classify_temporary_ref(ExitRefInput {
             reference: &reference,
             claim_open,
-            candidate_ref: registration.map(|(_, recycled)| CandidateRefRegistration { recycled }),
+            candidate_ref,
         }) {
             ExitRefClass::TemporaryResidual => {
                 view.residual_temporary_refs = view.residual_temporary_refs.saturating_add(1);
@@ -174,6 +222,7 @@ pub(super) enum ExitRefClass {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CandidateRefRegistration {
     pub(super) recycled: bool,
+    pub(super) has_retain_reason: bool,
 }
 
 pub(super) struct ExitRefInput<'a> {
@@ -187,12 +236,11 @@ pub(super) fn classify_temporary_ref(input: ExitRefInput<'_>) -> ExitRefClass {
         return match input.claim_open {
             Some(true) => ExitRefClass::OpenClaim,
             Some(false) => match input.candidate_ref {
-                Some(CandidateRefRegistration { recycled: false }) => {
-                    ExitRefClass::CandidateRetained
-                }
-                Some(CandidateRefRegistration { recycled: true }) | None => {
-                    ExitRefClass::CandidateUnaccounted
-                }
+                Some(CandidateRefRegistration {
+                    recycled: false,
+                    has_retain_reason: true,
+                }) => ExitRefClass::CandidateRetained,
+                Some(CandidateRefRegistration { .. }) | None => ExitRefClass::CandidateUnaccounted,
             },
             None => ExitRefClass::CandidateUnaccounted,
         };
@@ -348,73 +396,136 @@ mod tests {
     }
 
     #[test]
+    fn s17f_6_expired_unrecycled_registered_candidate_ref_is_unaccounted() {
+        use thala_domain::candidate::CandidateRefRecord;
+        use thala_domain::closure::Closure;
+        use thala_domain::ids::{CandidateId, DecisionId, NonEmptyString, OperationId};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::new("exit-gate-expired-ref").build();
+        facts.claim.closure = Some(Closure::Reject {
+            reason: NonEmptyString::new("fixture closed").unwrap(),
+            decided_by: DecisionId::from("exit-gate-close"),
+        });
+        let now_unix = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let record = CandidateRefRecord {
+            claim: facts.claim.id.clone(),
+            candidate: CandidateId::from("expired-candidate"),
+            ref_name: "refs/thala/candidates/exit-gate-expired-ref/expired-candidate".into(),
+            created_by: OperationId::from("exit-gate-create-expired-ref"),
+            recycled_by: None,
+            retain_until_unix: Some(now_unix - 1),
+        };
+
+        let has_retain_reason = candidate_ref_recyclable(&record, &facts, None, now_unix).is_err();
+        assert!(
+            !has_retain_reason,
+            "expired ref without references is recyclable"
+        );
+        let class = classify_temporary_ref(ExitRefInput {
+            reference: &record.ref_name,
+            claim_open: Some(false),
+            candidate_ref: Some(CandidateRefRegistration {
+                recycled: false,
+                has_retain_reason,
+            }),
+        });
+        assert_eq!(class, ExitRefClass::CandidateUnaccounted);
+    }
+
+    #[test]
     fn s17f_6_temporary_ref_classification_matches_plan() {
         let cases = [
             (
                 "refs/thala/candidates/claim-open/candidate",
                 Some(true),
                 None,
+                false,
                 ExitRefClass::OpenClaim,
             ),
             (
                 "refs/thala/candidates/claim-closed/retained",
                 Some(false),
                 Some(false),
+                true,
                 ExitRefClass::CandidateRetained,
+            ),
+            (
+                "refs/thala/candidates/claim-closed/expired-unrecycled",
+                Some(false),
+                Some(false),
+                false,
+                ExitRefClass::CandidateUnaccounted,
             ),
             (
                 "refs/thala/candidates/claim-closed/unregistered",
                 Some(false),
                 None,
+                false,
                 ExitRefClass::CandidateUnaccounted,
             ),
             (
                 "refs/thala/candidates/claim-closed/recycled",
                 Some(false),
                 Some(true),
+                false,
                 ExitRefClass::CandidateUnaccounted,
             ),
             (
                 "refs/thala/candidates/missing-claim/candidate",
                 None,
                 None,
+                false,
                 ExitRefClass::CandidateUnaccounted,
             ),
             (
                 "refs/thala/ship/claim-open/candidate",
                 Some(true),
                 None,
+                false,
                 ExitRefClass::OpenClaim,
             ),
             (
                 "refs/thala/ship/claim-closed/candidate",
                 Some(false),
                 None,
+                false,
                 ExitRefClass::TemporaryResidual,
             ),
             (
                 "refs/thala/ship/missing-claim/candidate",
                 None,
                 None,
+                false,
                 ExitRefClass::TemporaryResidual,
             ),
             (
                 "refs/thala/audit/session",
                 None,
                 None,
+                false,
                 ExitRefClass::TemporaryResidual,
             ),
             (
                 "refs/thala/unknown/session",
                 None,
                 None,
+                false,
                 ExitRefClass::TemporaryResidual,
             ),
         ];
 
-        for (reference, claim_open, candidate_ref_recycled, expected) in cases {
-            let candidate_ref =
-                candidate_ref_recycled.map(|recycled| CandidateRefRegistration { recycled });
+        for (reference, claim_open, candidate_ref_recycled, has_retain_reason, expected) in cases {
+            let candidate_ref = candidate_ref_recycled.map(|recycled| CandidateRefRegistration {
+                recycled,
+                has_retain_reason,
+            });
             let actual = classify_temporary_ref(ExitRefInput {
                 reference,
                 claim_open,

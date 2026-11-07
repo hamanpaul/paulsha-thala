@@ -1026,10 +1026,10 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
     );
     let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("未知子命令"),
-        "容器在時簽收成功不得中止命令：{combined}"
+        combined.contains("FAILED") && combined.contains("缺少 --repo"),
+        "容器在時仍應由 advance-target 參數檢查拒絕：{combined}"
     );
-    assert_ne!(code, 0, "尚未分派的 advance-target 仍應由主程式拒絕");
+    assert_eq!(code, 2, "advance-target 參數檢查失敗應為 2：{combined}");
     let live_records = live.read_ops_records();
     assert_eq!(live_records.len(), 1, "簽收本身不得再寫一筆 ops 紀錄");
     let live_log = live.docker_log();
@@ -1091,8 +1091,8 @@ fn m5_ops1_pending_receipts_replayed_in_order_stub() {
         );
         let combined = format!("{stdout}{stderr}");
         assert!(
-            combined.contains("未知子命令"),
-            "第 {nth} 次容器不在時必須記待簽並繼續執行命令：code={code} {combined}"
+            combined.contains("FAILED") && combined.contains("缺少 --repo"),
+            "第 {nth} 次容器不在時仍應由 advance-target 參數檢查拒絕：code={code} {combined}"
         );
     }
     let queued_records = queued.read_ops_records();
@@ -1306,8 +1306,8 @@ fn m5_ops1_concurrent_replay_and_append_pending_stub() {
     );
     let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("未知子命令"),
-        "初始化 OP_A 應繼續執行命令：code={code} {combined}"
+        combined.contains("FAILED") && combined.contains("缺少 --repo"),
+        "初始化 OP_A 應先寫入 ops 記錄並由 advance-target 參數檢查拒絕：code={code} {combined}"
     );
     let initial_records = env.read_ops_records();
     assert_eq!(initial_records.len(), 1, "應有一筆 OP_A 紀錄");

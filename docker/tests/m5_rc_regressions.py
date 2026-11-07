@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -63,6 +64,42 @@ class FSec2Regressions(unittest.TestCase):
         self.assertEqual(recorded, [
             "python3", "-I", "m5_sec2.py", "--release", "release:tag",
             "--container", "fixture-runtime", "--out", out_dir])
+
+    def test_m5_wp18_f_sec2_dispatch_maps_inspection_failure_to_gate_exit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_docker = bin_dir / "docker"
+            fake_docker.write_text(f'''#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args[:2] == ["image", "inspect"]:
+    if args[3] == "{{{{ index .Config.Labels \\"thala.flavor\\" }}}}":
+        print("ci-release")
+    elif args[3] == "{{{{.Id}}}}":
+        print("sha256:" + "a" * 64)
+    else:
+        sys.exit(97)
+elif args[:1] == ["run"]:
+    open({str(root / "run-called")!r}, "w").close()
+else:
+    sys.exit(1)
+''', encoding="utf-8")
+            fake_docker.chmod(0o700)
+            home = root / "home"
+            home.mkdir()
+            result = subprocess.run(
+                ["bash", str(M5_SH), "release:tag", "test:tag", "--case", "F-SEC2"],
+                env={"PATH": str(bin_dir) + os.pathsep + str(Path(sys.executable).parent)
+                     + os.pathsep + os.defpath,
+                     "HOME": str(home), "TMPDIR": temp_dir,
+                     "THALA_M5_EXIT_DIR": temp_dir},
+                capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("FAILED F-SEC2 inspection or evidence error", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertFalse((root / "run-called").exists())
 
     def test_m5_wp18_sec2_baseline_matches_thala_ctl_run_args(self):
         result = subprocess.run(

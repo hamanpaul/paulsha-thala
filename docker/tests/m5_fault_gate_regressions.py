@@ -2480,7 +2480,7 @@ class M5ShDispatchTests(unittest.TestCase):
 
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
-        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4", "F-GHR1", "F-INT14"}
+        wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4", "F-GHR1", "F-INT14", "F-SEC2"}
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:

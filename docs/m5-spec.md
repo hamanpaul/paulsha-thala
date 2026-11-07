@@ -4298,6 +4298,11 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 5. **2026-11-07，編排者：故障演練失敗保留現場**。故障演練失敗路徑不 restore、不 drain，與 §11.3「任一 FAIL 保留現場」一致。
 6. **2026-11-07，編排者：F-RC4 測試模式與 WP18 實機清單**。F-RC4 測試模式的情境檔缺 `freeze_status` 時直接 `REFUSED`，不碰真實容器；容器 case 只驗管線，正式 `--rc-subset --build` 實跑列 WP18 實機清單。
 7. **2026-11-07，編排者：`m5.sh` 分派表與 regressions**。`docker/tests/m5.sh` 分派表含 WP15 的 F-GHR1／F-INT14（入口 `docker/tests/m5_github.py`），僅為分派項；regressions 由 cargo 測試 `m5_fault_gate_scripts` 執行。
+8. **2026-11-07，編排者：GC 讀回缺物件的失敗契約**。`thala m5 gc-readback` 發現 missing 時，先輸出 JSON 報告再以 `CliError::IoAt` 退出 4，stderr 第二行為「診斷：GC 讀回：缺少物件」；host `m5_gc_readback.py` 仍驗證並保存含 missing 清單的報告，結果維持 T4 FAIL。前置條件不符仍退出 3（§11.5）。
+9. **2026-11-07，編排者：GC 讀回的空情境語意**。reject、squash merge、child closed 三種情境全空時，報告明確帶 `empty: true`，容器命令成功；host 僅在收到 `--require-nonempty` 時將空結果判為失敗，並在失敗前保存 evidence。T4 runbook 使用此旗標（§11.5）。
+10. **2026-11-07，編排者：gitlink 不列為缺物件**。讀 tree 時略過 mode `160000` 的 gitlink；其 commit 屬其他 repository，不要求本庫持有或能以 `cat-file` 讀回（§11.5）。
+11. **2026-11-07，編排者：root GC 後還原 `.git` 擁有者**。Unix root GC 完成後，不跟隨 symlink，遞迴將 `.git` 內非 symlink 項目還原至 GC 前 `.git` 根目錄所記錄的 UID/GID（部署時為 `core_uid`／`core_gid`）；還原錯誤 fail-closed（§11.5）。
+12. **2026-11-08，編排者：T4 定稿的未來終態時間**。產品將晚於 report 執行時 `now` 的 `terminal_unix` 判為無效並 fail-closed。WSL 時鐘倒退可能令剛結束的 job 在立即執行 `report --finalize` 時暫時被拒；等時鐘追上後重跑即可，操作上不得改時間戳或放寬有效性檢查（§11.5）。
 
 ### 4.16 定稿清單
 
@@ -4896,8 +4901,11 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 
 1. **時點**：T4，cohort 與注入全部結案、`thala-ctl exec drain` 後 0 active job（`--prune=now` 會清未被 ref 引用的物件，並行中不得執行；RK-10）。
 2. **位置與入口**：容器受管 repo（`/git/repo`）；`docker/tests/m5_gc_readback.py` 經 `thala-ctl exec-root m5 gc-readback`（新白名單項，N-3；ops 紀錄 `declared_purpose=gc_readback`，由 hook 固定產生，不計介入，F-AUD6）。r2（finding 15）：白名單 argv 恰為 `m5 gc-readback`（`$# -eq 2`，無自由參數）；容器內子命令 `thala m5 gc-readback` 自己做前置檢查——drain 已完成、`doctor --exit-gate` 為 `Pass`、`active_jobs==0`，任一不符即退出 3（`REFUSED`），不依賴外層腳本先檢查（F-GC4）；受管 repo 路徑與 ref 清單由子命令從 store 讀出，不收參數。
-3. **步驟**：先以既有備份流程（`scripts/container/thala-ctl.d/restore-backup.sh` 對應的備份）取受管 repo 快照（S-44）→ 列出 cohort 期間 reject、squash merge、子 claim 結案三種情境的 candidate ref 與 tree id → 前置檢查（子命令內，見上；F-GC2、F-GC4）→ `git gc --prune=now` → 逐一 `git cat-file -p <tree>` 遞迴讀回（F-GC3）。
-4. **父開子關**：沿用 `thala-git/tests/gc_readback.rs:195` 的情境，升級為 daemon 級（F-GC1）。
+3. **步驟**：經正式 host 入口時，`thala-ctl exec-root m5 gc-readback` 先將受管 repo 快照存到 host 備份目錄，再呼叫容器命令；容器子命令先檢查 root、drain、active jobs 與 exit-gate，通過後才列出 cohort 期間 reject、squash merge、子 claim 結案三種情境的 candidate ref 與 tree id，並在 `git gc --prune=now` 前重做前置檢查（F-GC2、F-GC4）。GC 後逐一遞迴讀回 tree 與其中非 gitlink 物件（F-GC3）。注意 host 快照發生在容器內前置檢查之前；其保留與還原缺口列 §14.6 WP17-01。
+4. **讀回失敗**：任一 tree／非 gitlink 物件缺失時，容器先在 stdout 輸出含完整 `scenarios`、`missing` 與 `empty` 的 JSON 報告，再以退出碼 4 結束；stderr 第二行診斷為「診斷：GC 讀回：缺少物件」。host 腳本辨識此失敗仍將含 missing 清單的報告存入 `gc-readback/`，然後以 4 報告 T4 FAIL；前置檢查拒絕仍是退出碼 3，兩者不可混淆。
+5. **空情境與 gitlink**：三個情境清單皆空時報告 `empty: true`，這本身不是容器讀回失敗；host `m5_gc_readback.py --require-nonempty` 才將空報告判為失敗，且先保存 evidence。T4 runbook 執行時帶此參數。遍歷 tree 時略過 mode `160000` 的 gitlink，因其 commit 物件屬於另一個 repository，不以本庫 `cat-file` 缺失判讀為遺失。
+6. **root GC 後擁有者**：Unix 上 root 執行 GC 後，依 GC 前 `.git` 目錄的 UID/GID，遞迴還原 `.git` 內非 symlink 項目的擁有者（執行環境中應為 `core_uid`／`core_gid`）；不跟隨 symlink。還原失敗以退出碼 4 回報。
+7. **T4 時鐘倒退**：報表把晚於執行時 `now` 的 `terminal_unix` 視為無效並 fail-closed。WSL 時鐘倒退時，job 剛結束即執行 `report --finalize` 可能暫時因終態時間在未來而遭拒；等時鐘追上後重跑可通過，不得為此改寫時間戳或放寬檢查。父開子關沿用 `thala-git/tests/gc_readback.rs:195` 的情境，升級為 daemon 級（F-GC1）。
 
 ---
 
@@ -5881,6 +5889,14 @@ WP4 的實作期回寫以 WP4 合併提交 `f1681bf`（本回寫基準 `3349ca7`
 | WP4-08 | Claude 週額度的 `trial_used_basis_points` 口徑 | 2026-10-26 再審 #7 寫「`trial_used_basis_points`＝token 合計 ÷ 換算值，向上取整」；程式先以千 token ÷ 換算值向上取整得週額度 basis point 用量，再依 §4.8 欄位語意除以包絡列上限換算為占比（萬分比），可行性閘同樣以前者比對上限。依程式記錄，兩者對上限的判定一致。 |
 | WP4-09 | report／exit-gate 未驗 `preflight_digest` | r80 裁決接受 low-backlog：digest 只在 freeze install 的 ops 列記錄；report 與 exit-gate 不驗證該 digest。ops hook 僅在 `--file` 位於 `/etc/thala/` bind 路徑時取證，其他路徑不帶 digest。未擴張為定稿阻擋條件。 |
 | WP4-10 | preflight 證據未綁凍結 digest | r80 裁決接受此已知限制並列 low-backlog。install 驗最新證據 `ready`、`evaluate_readiness(checks)` 一致及 `build_id == rc_build_id`；ops install 列記錄該證據 bytes 的 digest，但凍結紀錄本身沒有該 digest 欄位，report／exit-gate 也不驗證。 |
+
+WP17 合併後核對（實作期修訂，見 §4.15a WP17）：
+
+| ID | 偏差／缺口 | 處置（編排者裁決與程式核對） |
+|---|---|---|
+| WP17-01 | host `exec-root m5 gc-readback` 的受管 repo 快照在容器內 root／drain／active jobs／exit-gate 前置檢查之前建立；快照無保留上限，也沒有對應還原路徑 | `scripts/container/thala-ctl.d/exec.sh::thala_ctl_exec_root` 在呼叫容器子命令前執行 `thala_ctl_snapshot_managed_repo`，快照留在 `$THALA_HOST_ROOT/backups`。編排者 2026-11-08 標記 low-backlog，先記錄現況，不改程式、不宣稱有容量上限或復原流程；§11.5 已按此描述實際順序。 |
+| WP17-02 | ReleaseSwitch 期間若仍有殘留計數，exit-gate 的 Fail 原因不含 `git_effects_gate_closed` | `final_exit_gate_verdict` 只在 cleanup 數值原本為 Pass 時追加 `git_effects_gate_closed`；若殘留已令 cleanup Fail，原因只列 cleanup 項目。編排者 2026-11-08 標記 low-backlog，保留現行行為，不改程式。 |
+| WP17-03 | WSL 時鐘倒退時，剛結束的 job 可能因 `terminal_unix > report now` 暫時被視為無效 | `report::run` 以當下系統時間傳入定稿路徑；`trial_jobs` 只把 `start <= terminal <= now` 的終態時間接受為有效。依編排者 2026-11-08 裁決維持 fail-closed，T4 操作上待時鐘追上後重跑，不回寫終態時間或放寬判定（§11.5 第 7 點）。 |
 
 WP8 合併後核對（實作期修訂，見 §4.15a WP8）：
 

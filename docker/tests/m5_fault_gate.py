@@ -1537,7 +1537,8 @@ class _GcRun(_Inj12Run):
     def retained(self, oid: str) -> None:
         self.expect(self.exec("gc-object", "--oid", oid), "gc-object", "確認不可達 object 仍在")
 
-    def refuse(self) -> None:
+    def refuse(self, reason: str) -> None:
+        """gc-readback must refuse for `reason`, not for a host snapshot or script gap."""
         if self.case == "F-GC2":
             try:
                 result = subprocess.run(
@@ -1553,10 +1554,12 @@ class _GcRun(_Inj12Run):
         print(output, end="", file=sys.stderr, flush=True)
         if "缺受管 repo 快照入口" in output:
             raise _Failure("gc-readback 停在缺受管 repo 快照入口，不是前置拒絕")
-        if self.case == "F-GC2" and "REFUSED" not in result.stderr:
-            raise _Failure(f"gc-readback 未以退出碼 3 拒絕（退出碼 {result.returncode}）")
         if result.returncode != 3:
             raise _Failure(f"gc-readback 未以退出碼 3 拒絕（退出碼 {result.returncode}）")
+        if self.case == "F-GC2" and "REFUSED" not in result.stderr:
+            raise _Failure("gc-readback 腳本未輸出 REFUSED")
+        if not refusal_has_reason(output, reason):
+            raise _Failure(f"gc-readback 的拒絕原因不是 {reason}")
 
     def cancel_claim(self) -> None:
         result = self.ctl("exec", "cancel", GC_CLAIM, "--reason", GC_CANCEL_REASON)
@@ -1624,14 +1627,14 @@ class _GcRun(_Inj12Run):
         self.open_drain()
         self.confirm_blocked()
         oid = self.plant()
-        self.refuse()
+        self.refuse("active_jobs")
         self.retained(oid)
         self.cancel_claim()
         self.wait_idle()
         self.expect(self.exec("gc-branch"), "gc-branch", "留下未登記分支")
         self.confirm_exit_gate()
         oid = self.plant()
-        self.refuse()
+        self.refuse("exit_gate_not_pass")
         self.retained(oid)
         exit_kind = "script_exit=3" if self.case == "F-GC2" else "subcommand_exit=3"
         return f"active_job=1 exit_gate=fail object=retained {exit_kind}"
@@ -1667,8 +1670,10 @@ class _Aud11Run(_GcRun):
         allowed = self.ctl("exec-root", "m5", "gc-readback")
         output = allowed.stdout + allowed.stderr
         if (allowed.returncode != 3 or "REFUSED" not in output
-                or "不在 exec-root 白名單" in output):
-            raise _Failure("固定 gc-readback argv 未執行容器內前置檢查並拒絕")
+                or "不在 exec-root 白名單" in output
+                or not refusal_has_reason(output, "drain_gate_inactive")):
+            print(output, end="", file=sys.stderr, flush=True)
+            raise _Failure("固定 gc-readback argv 未由容器內前置檢查以 drain_gate_inactive 拒絕")
         audit = self.host_root / "audit" / "ops.jsonl"
         try:
             rows = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
@@ -1703,7 +1708,8 @@ class _Aud6Run(_GcRun):
         prefix, before = self.read_ops(audit)
         result = self.ctl("exec-root", "m5", "gc-readback")
         output = result.stdout + result.stderr
-        if result.returncode != 3 or "REFUSED" not in output:
+        if (result.returncode != 3 or "REFUSED" not in output
+                or not refusal_has_reason(output, "active_jobs")):
             print(output, end="", file=sys.stderr, flush=True)
             raise _Failure(f"gc-readback 未因 active job 拒絕（退出碼 {result.returncode}）")
         try:
@@ -1754,6 +1760,19 @@ class _Aud6Run(_GcRun):
         self.confirm_blocked()
         record = self.audited_readback()
         return f"active_job=1 op_id={record['op_id']} purpose=gc_readback not_counted=true gc=not_run"
+
+
+def refusal_has_reason(output: str, reason: str) -> bool:
+    """True only for a container-side refusal naming `reason`.
+
+    The reason is the token the product subcommand prints (`active_jobs` ...). The host
+    snapshot step prints `REFUSED 受管 repo ...` with no such token, so a missing volume
+    or failed snapshot can never satisfy this check.
+    """
+    if "受管 repo" in output:
+        return False
+    return any(line.strip() == reason for line in output.splitlines()) \
+        or f"（{reason}）" in output
 
 
 def host(release: str, test: str, case: str = "F-INJ-13") -> int:

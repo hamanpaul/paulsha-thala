@@ -11,11 +11,15 @@ thala_ctl_exec() {
 
 thala_ctl_snapshot_managed_repo() {
   [[ -n "${THALA_HOST_ROOT:-}" ]] || thala_ctl_refused "缺少受管 repo 快照目錄"
-  local backup_dir="$THALA_HOST_ROOT/backups" running temporary basename final
+  local backup_dir="$THALA_HOST_ROOT/backups" running temporary basename final git_volume
   running="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null)" \
     || thala_ctl_refused "無法確認受管 repo 快照來源"
   [[ "$running" == "true" ]] || thala_ctl_refused "受管 repo 快照來源未執行"
-  docker volume inspect thala-git >/dev/null 2>&1 \
+  # volume 名稱由容器的 /git mount 讀出，不寫死 thala-git（測試容器使用 <run>-git）。
+  git_volume="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/git"}}{{.Name}}{{end}}{{end}}' \
+    "$THALA_CONTAINER" 2>/dev/null)" || thala_ctl_refused "無法讀出受管 repo volume"
+  [[ -n "$git_volume" ]] || thala_ctl_refused "受管 repo volume 不存在"
+  docker volume inspect "$git_volume" >/dev/null 2>&1 \
     || thala_ctl_refused "受管 repo volume 不存在"
   thala_ctl_stable_dir "$backup_dir" 0700
   chmod 0700 -- "$backup_dir" || thala_ctl_refused "無法保護受管 repo 快照目錄"

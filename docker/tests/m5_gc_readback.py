@@ -19,13 +19,27 @@ class _Failure(Exception):
     pass
 
 
+def _refusal_reason(stdout: bytes) -> str:
+    """Name the product refusal (doctor --exit-gate verdict) so callers can tell it apart."""
+    _, _, raw = stdout.partition(b"\n")
+    try:
+        verdict = json.loads(raw).get("verdict")
+    except (ValueError, UnicodeError, AttributeError):
+        return ""
+    if verdict == "refused_active_jobs":
+        return "（active_jobs）"
+    if isinstance(verdict, dict) and "fail" in verdict:
+        return "（exit_gate_not_pass）"
+    return ""
+
+
 def _ctl_json(ctl: str, *args: str) -> tuple[bytes, dict]:
     result = subprocess.run(
         [ctl, *args], stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if result.returncode == 3:
-        raise _Refused("thala-ctl 拒絕命令")
+        raise _Refused("thala-ctl 拒絕命令" + _refusal_reason(result.stdout))
     if result.returncode != 0:
         raise _Failure("thala-ctl 命令失敗")
     heading, separator, raw = result.stdout.partition(b"\n")

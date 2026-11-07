@@ -97,7 +97,14 @@ if args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
     sys.exit(0)
 if args[:1] == ["exec"] and "exec thala trial freeze status" in args[-1]:
     finish(respond("freeze-status"))
+if args[:1] == ["inspect"] and len(args) >= 3 and args[1] == "--format" and ".Mounts" in args[2]:
+    # Real docker prints the volume mounted at /git; "mount_volume" selects it.
+    finish({"stdout": spec.get("mount_volume", "thala-git") + "\n"})
 if args[:2] == ["volume", "inspect"]:
+    known = spec.get("inspect_volumes")
+    if known is not None and args[-1] not in known:
+        sys.stderr.write("Error: No such volume: " + args[-1] + "\n")
+        sys.exit(1)
     finish({"stdout": "thala-git\\n"})
 if args[:2] == ["image", "inspect"]:
     image = spec.get("images", {}).get(args[-1], spec["image"])
@@ -1667,7 +1674,8 @@ class FaultGateGcHostTests(unittest.TestCase):
             "gc-material": {"stdout": f"{case} claim={GC_CLAIM}\nOK {case} gc-material\n"},
             "config": {"stdout": json.dumps(GC_CONFIG)},
             "gc-object": [{"stdout": oid_line}, {"stdout": kept}, {"stdout": oid_line}, {"stdout": kept}],
-            "gc-readback": {"rc": 3, "stdout": "REFUSED active job\n"}})
+            "gc-readback": [{"rc": 3, "stdout": "active_jobs\n"},
+                            {"rc": 3, "stdout": "exit_gate_not_pass\n"}]})
         reason = self.module.GC_CANCEL_REASON
         self.ctl_spec = {
             f"exec submit --file /etc/thala/m5-gc/{GC_CLAIM}.json": {
@@ -1680,7 +1688,13 @@ class FaultGateGcHostTests(unittest.TestCase):
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
                 {"rc": 0, "stdout": gc_ok(gc_drain(0))}],
             "exec drain": {"rc": 0, "stdout": "OK thala 命令完成\nopened=true\n排空閘門：operator\n"},
-            "exec doctor --exit-gate": {"rc": 3, "stdout": gc_refused(gc_fail())},
+            # F-GC2's script runs doctor first (active job), then the confirmation and the
+            # second script run (exit gate fail); F-GC4 only runs the confirmation.
+            "exec doctor --exit-gate": ([
+                {"rc": 3, "stdout": gc_refused({"view": {"active_jobs": 1},
+                                                "verdict": "refused_active_jobs"})},
+                {"rc": 3, "stdout": gc_refused(gc_fail())}] if case == "F-GC2"
+                else {"rc": 3, "stdout": gc_refused(gc_fail())}),
             f"exec cancel {GC_CLAIM} --reason {reason}": {
                 "rc": 0, "stdout": gc_ok({"claim": GC_CLAIM, "訊息": "已結案，取消要求已寫入"})}}
 
@@ -1862,7 +1876,9 @@ class FaultGateGcHostTests(unittest.TestCase):
         for label, bad in cases.items():
             with self.subTest(label):
                 self.arm("F-GC2")
-                self.ctl_spec["exec doctor --exit-gate"] = [good, bad]
+                active = {"rc": 3, "stdout": gc_refused(
+                    {"view": {"active_jobs": 1}, "verdict": "refused_active_jobs"})}
+                self.ctl_spec["exec doctor --exit-gate"] = [active, bad]
                 rc, stdout, stderr = self.run_host()
                 self.assertNotEqual(rc, 0, stdout + stderr)
                 self.assertIn("exit-gate", stdout)
@@ -5775,7 +5791,9 @@ class Aud6ContainerTests(unittest.TestCase):
                         HOME=str(self.home), THALA_HOST_ROOT=str(self.host),
                         THALA_CONTAINER="aud6-fixture")
         self.docker.spec.update({
-            "aud6-gc": {"rc": 103, "stdout": "REFUSED active job\n"},
+            # The test container's volume is not named thala-git; only the mount-derived name exists.
+            "mount_volume": "aud6-run-git", "inspect_volumes": ["aud6-run-git"],
+            "aud6-gc": {"rc": 103, "stdout": "active_jobs\n"},
             "aud6-classify": {"rc": 103, "stdout": (
                 "op 已分類、不是變更動作，或依映射自動不計入\n"
                 "此動作不需人工歸類（REFUSED）\n")},
@@ -5848,6 +5866,35 @@ class Aud6ContainerTests(unittest.TestCase):
         self.assertEqual(snapshots[0].stat().st_mode & 0o777, 0o600)
         with tarfile.open(snapshots[0], "r:gz") as archive:
             self.assertIn("repo/.git", archive.getnames())
+
+    def test_snapshot_volume_comes_from_container_mount_not_fixed_name(self):
+        # Only the mount-derived volume exists; a hardcoded thala-git would refuse here.
+        exact = self.run_ctl("exec-root", "m5", "gc-readback")
+        self.assertEqual(exact.returncode, 3, exact.stdout + exact.stderr)
+        output = exact.stdout + exact.stderr
+        self.assertNotIn("受管 repo volume 不存在", output)
+        self.assertTrue(self.module.refusal_has_reason(output, "active_jobs"), output)
+        self.assertEqual(len(list((self.host / "backups").glob("m5-gc-readback-*.tar.gz"))), 1)
+
+    def test_missing_mount_volume_is_host_refusal_not_container_reason(self):
+        self.docker.spec["inspect_volumes"] = []
+        self.docker.write_spec()
+        result = self.run_ctl("exec-root", "m5", "gc-readback")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 3, output)
+        self.assertIn("REFUSED 受管 repo volume 不存在", output)
+        self.assertFalse(self.module.refusal_has_reason(output, "active_jobs"))
+        self.assertFalse((self.docker.state / "aud6-payloads.json").exists())
+
+    def test_refusal_reason_needs_container_side_token(self):
+        check = self.module.refusal_has_reason
+        self.assertTrue(check("REFUSED thala 命令拒絕\nactive_jobs\n", "active_jobs"))
+        self.assertTrue(check("REFUSED thala-ctl 拒絕命令（exit_gate_not_pass）\n", "exit_gate_not_pass"))
+        self.assertFalse(check("REFUSED thala 命令拒絕\nactive_jobs\n", "exit_gate_not_pass"))
+        self.assertFalse(check("REFUSED thala-ctl 拒絕命令\n", "active_jobs"))
+        self.assertFalse(check("REFUSED 受管 repo 快照失敗\nactive_jobs\n", "active_jobs"))
+        self.assertTrue(check("active_jobs\n", "active_jobs"))
+        self.assertFalse(check("REFUSED 受管 repo volume 不存在\n", "active_jobs"))
 
     def test_aud11_snapshot_failure_refuses_before_gc_and_removes_partial_archive(self):
         self.docker.spec["snapshot"] = {

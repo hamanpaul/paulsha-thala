@@ -49,6 +49,14 @@ pub(crate) enum WorkerStep {
 pub(crate) struct WorkerState {
     pub(crate) backoff: BackoffState,
     pub(crate) calls: CallGuardState,
+    pending_call_write: Option<PendingCallWrite>,
+}
+
+/// A provider reply already received whose durable write must be retried without asking again.
+#[derive(Debug, Clone)]
+struct PendingCallWrite {
+    call: JudgmentProviderCallRecord,
+    result: Option<thala_domain::capability::ShadowResultRecord>,
 }
 
 /// Runtime inputs are injected so polling and cap behavior can be tested without host state.
@@ -276,6 +284,18 @@ pub(crate) fn worker_tick(
     env: &WorkerEnv,
 ) -> Vec<DoctorEntry> {
     let mut doctors = Vec::new();
+    // A call that returned but could not be persisted is still an issued attempt. Retry only its
+    // write on this round; once it is durable, a later round may process the input again.
+    if let Some(pending) = state.pending_call_write.take() {
+        if persist_call_write(connection, &pending).is_err() {
+            state.pending_call_write = Some(pending);
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                "無法重試記錄先前的判斷提供者呼叫",
+            ));
+        }
+        return doctors;
+    }
     for input in derived_inputs {
         if thala_store::write::record_shadow_input(connection, input).is_err() {
             doctors.push(worker_doctor(
@@ -513,7 +533,7 @@ pub(crate) fn worker_tick(
                 call.outcome,
                 call.http_status,
             );
-            if current_call_completes_shadow(&call, record) {
+            let pending = if current_call_completes_shadow(&call, record) {
                 let result = thala_domain::capability::ShadowResultRecord {
                     shadow: input.id.clone(),
                     provider_id: provider_id.to_owned(),
@@ -530,24 +550,38 @@ pub(crate) fn worker_tick(
                     evaluated_unix: env.now_unix_ms / 1_000,
                     recorded_seq: Seq(0),
                 };
-                if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
-                    .is_err()
-                {
-                    doctors.push(worker_doctor(
-                        thala_domain::projection::DoctorKind::ShadowWriteFailed,
-                        "無法記錄判斷呼叫與收斂結果",
-                    ));
+                PendingCallWrite {
+                    call,
+                    result: Some(result),
                 }
-            } else if thala_store::write::record_judgment_provider_call(connection, &call).is_err()
-            {
+            } else {
+                PendingCallWrite { call, result: None }
+            };
+            if persist_call_write(connection, &pending).is_err() {
+                state.pending_call_write = Some(pending);
                 doctors.push(worker_doctor(
                     thala_domain::projection::DoctorKind::ShadowWriteFailed,
-                    "無法記錄判斷提供者呼叫",
+                    "無法記錄已完成的判斷提供者呼叫",
                 ));
             }
         }
     }
     doctors
+}
+
+fn persist_call_write(
+    connection: &rusqlite::Connection,
+    pending: &PendingCallWrite,
+) -> Result<(), ()> {
+    if let Some(result) = &pending.result {
+        thala_store::write::record_judgment_shadow_result(connection, &pending.call, result)
+            .map(|_| ())
+            .map_err(|_| ())
+    } else {
+        thala_store::write::record_judgment_provider_call(connection, &pending.call)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
 }
 
 /// 到期終態列需要的識別資料：provider 已註冊（含停用）用設定列；未註冊或無路由時用固定佔位。
@@ -3626,6 +3660,61 @@ mod tests {
             )
             .expect("load result");
         (outcome, agrees)
+    }
+
+    /// 呼叫已回覆但寫庫失敗時，下一輪只重試寫入，不得再次呼叫 provider。
+    #[test]
+    fn m5_wp14_worker_retries_failed_call_write_without_resending() {
+        use std::collections::BTreeSet;
+
+        let (_dir, connection, facts) = worker_store();
+        let input_id = record_sizing_input(
+            &connection,
+            &facts,
+            0,
+            serde_json::json!({"actual": "the-actual-answer"}),
+            None,
+        );
+        let now = now_unix_ms();
+        let (fake, table) = answer_fixture(&connection, now);
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let mut state = WorkerState::default();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER zz_inject_judgment_call_write_failure
+                 BEFORE INSERT ON judgment_provider_calls
+                 BEGIN SELECT RAISE(ABORT, 'injected call write failure'); END;",
+            )
+            .unwrap();
+
+        let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+        assert!(doctors
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::ShadowWriteFailed));
+        assert_eq!(fake.call_count(), 1, "provider 已回覆一次");
+        assert_eq!(store_count(&connection, "judgment_provider_calls"), 0);
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 0);
+
+        connection
+            .execute_batch("DROP TRIGGER zz_inject_judgment_call_write_failure")
+            .unwrap();
+        let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+        assert!(
+            doctors.is_empty(),
+            "pending write should now persist: {doctors:?}"
+        );
+        assert_eq!(fake.call_count(), 1, "重試只寫庫，不能重送 provider 呼叫");
+        assert_eq!(store_count(&connection, "judgment_provider_calls"), 1);
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 1);
+        assert_eq!(
+            shadow_outcome_and_agrees(&connection, &input_id).0,
+            "answer"
+        );
+
+        // 後續輪次看到已收斂結果，也不再發送同一輸入。
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        assert_eq!(fake.call_count(), 1);
+        assert_eq!(store_count(&connection, "judgment_provider_calls"), 1);
     }
 
     #[test]

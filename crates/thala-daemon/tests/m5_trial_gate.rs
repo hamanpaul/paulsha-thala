@@ -2775,16 +2775,11 @@ fn m5_pre6_trial_branch_requires_tips_and_branch_protection_signoff() {
     let view = preflight_view(&site, &host);
     assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
 
-    let cases: [(&str, Value); 5] = [
+    // D-9：簽註相關反例（無簽註、主題不符）移至 target＝main 的測試；專用 m5-trial 免簽註。
+    let cases: [(&str, Value); 3] = [
         ("inject 分支 tip 不同", json!(OTHER_COMMIT)),
         ("GitHub m5-trial tip 不同", json!(OTHER_COMMIT)),
         ("trial tip 缺失", Value::Null),
-        ("無 BranchProtection 簽註", json!([])),
-        (
-            "簽註主題不符",
-            json!([{ "signoff_id": "so-x", "subject": "lane_open", "subject_ref": "m5-trial",
-                     "note": "錯誤主題", "signed_date": "2026-10-20" }]),
-        ),
     ];
     for (case, value) in cases {
         let mut invalid = host.clone();
@@ -2792,11 +2787,50 @@ fn m5_pre6_trial_branch_requires_tips_and_branch_protection_signoff() {
             "inject 分支 tip 不同" => invalid["inject_branch_tip"] = value,
             "GitHub m5-trial tip 不同" => invalid["github_trial_tip"] = value,
             "trial tip 缺失" => invalid["trial_branch_tip"] = value,
-            _ => invalid["branch_protection_signoffs"] = value,
+            _ => unreachable!(),
         }
         let view = preflight_view(&site, &invalid);
         assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{case}");
     }
+}
+
+#[test]
+fn m5_pre6_trial_branch_newly_cut_needs_no_branch_protection_signoff() {
+    // D-9：target＝專用 m5-trial 且三個 tip 皆＝base_commit → 免 BranchProtection 簽註（不靠額外 host 欄位）。
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "trial 分支合格");
+    let mut host = preflight_host(&site);
+    host["branch_protection_signoffs"] = json!([]);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+
+    // 反例：m5-trial 但 tip≠base_commit → 仍 FAIL（第 13 項）。
+    host["github_trial_tip"] = json!(OTHER_COMMIT);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{view}");
+}
+
+#[test]
+fn m5_pre6_trial_branch_existing_target_still_needs_branch_protection_signoff() {
+    // target＝main（既有分支）、無簽註 → FAIL。
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.trial_branch = "main".into();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let mut host = preflight_host(&site);
+    host["branch_protection_signoffs"] = json!([]);
+    let view = preflight_view(&site, &host);
+    let (status, detail) = preflight_check(&view, "trial_branch");
+    assert_eq!(status, "fail", "{view}");
+    assert!(detail.contains("既有分支"), "{detail}");
+
+    // 主題不符的簽註仍 FAIL。
+    host["branch_protection_signoffs"] = json!([{ "signoff_id": "so-x", "subject": "lane_open",
+        "subject_ref": "main", "note": "錯誤主題", "signed_date": "2026-10-20" }]);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{view}");
 }
 
 #[test]

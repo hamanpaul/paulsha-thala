@@ -1868,7 +1868,8 @@ RC_ENTRY_TIMEOUT_S = 14400
 RC_REFUSED_EXIT = 3
 RC_TEST_DIR = "rc-subset-test"
 RC_PROD_IMAGE_ENV = "THALA_M5_PROD_IMAGE"
-RC_FIXTURE_ID = re.compile(r"F-[A-Z0-9-]+")
+RC_SMOKE_FIXTURE = "m5_wp18_probe_sampler_smoke"
+RC_FIXTURE_ID = re.compile(r"F-[A-Z0-9-]+|" + RC_SMOKE_FIXTURE)
 RC_FREEZE_STATUS = """
 if [ -f /etc/thala/daemon.json ]; then
   THALA_CONFIG=/etc/thala/daemon.json
@@ -1888,6 +1889,20 @@ def rc_entry_command(fixture: str, release: str, test: str,
     if fixture == "F-EGR8":
         script = HOST_DIR / "m5-isolation-egress.sh"
         return ["bash", str(script), prod, release, test], script.name
+    if fixture == "F-SEC2":
+        script = HOST_DIR / "m5_sec2.py"
+        container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
+        exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
+        out_dir = exit_dir / "rc-subset-details" / "sec2"
+        return [sys.executable, "-I", str(script), "--release", release,
+                "--container", container, "--out", str(out_dir)], script.name
+    if fixture == RC_SMOKE_FIXTURE:
+        script = HOST_DIR / "m5_probe_sampler_smoke.py"
+        container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
+        exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
+        out_file = exit_dir / "rc-subset-details" / "probe-sampler-smoke.json"
+        return [sys.executable, "-I", str(script), "--release", release,
+                "--container", container, "--out", str(out_file)], script.name
     return None, None
 
 
@@ -1896,6 +1911,18 @@ def _rc_recorded_command(fixture: str, release: str, test: str, prod: str) -> li
         return ["python3", "-I", "wp14.py", "host", release, test]
     if fixture == "F-EGR8":
         return ["bash", "m5-isolation-egress.sh", prod, release, test]
+    if fixture == "F-SEC2":
+        container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
+        exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
+        out_dir = exit_dir / "rc-subset-details" / "sec2"
+        return ["python3", "-I", "m5_sec2.py", "--release", release,
+                "--container", container, "--out", str(out_dir)]
+    if fixture == RC_SMOKE_FIXTURE:
+        container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
+        exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
+        out_file = exit_dir / "rc-subset-details" / "probe-sampler-smoke.json"
+        return ["python3", "-I", "m5_probe_sampler_smoke.py", "--release", release,
+                "--container", container, "--out", str(out_file)]
     return None
 
 

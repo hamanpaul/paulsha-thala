@@ -477,7 +477,10 @@ fn judgment_readiness(
 }
 
 /// §1.7 第 13 項：受管 repo 的 trial／inject 分支 tip 與 GitHub `m5-trial` tip 皆等於凍結 base_commit，
-/// 且 owner 的 `BranchProtection` 簽註存在（subject_ref＝trial 分支名）。
+/// 且（D-9）target 為既有分支時，owner 的 `BranchProtection` 簽註存在（subject_ref＝trial 分支名）；
+/// target 是 Thala 本次新切的 trial 分支（tip＝base_commit，只由 Thala fast-forward 推送）則不需簽註。
+const DEDICATED_TRIAL_BRANCH: &str = "m5-trial";
+
 fn trial_branch_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
@@ -497,6 +500,14 @@ fn trial_branch_readiness(
             None => return (Fail, format!("缺少 {name} 分支 tip")),
         }
     }
+    // D-9：凍結的 target 分支名＝專用 trial 分支名，且三個 tip 皆＝base_commit（上方已驗）→ 視為新切分支。
+    if freeze.trial_branch == DEDICATED_TRIAL_BRANCH {
+        return (
+            Pass,
+            "trial／inject／GitHub m5-trial tip 皆等於凍結 base_commit；trial 為本次新切分支，免 BranchProtection 簽註"
+                .into(),
+        );
+    }
     let protected = host
         .branch_protection_signoffs
         .iter()
@@ -512,7 +523,10 @@ fn trial_branch_readiness(
                 .into(),
         )
     } else {
-        (Fail, "缺少 trial 分支的 BranchProtection 簽註".into())
+        (
+            Fail,
+            "target 為既有分支，缺少 trial 分支的 BranchProtection 簽註".into(),
+        )
     }
 }
 

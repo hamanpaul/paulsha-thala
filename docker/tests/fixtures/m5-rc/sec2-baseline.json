@@ -1,0 +1,23 @@
+{
+  "description": "F-SEC2 M4 container security baseline from feature/m4-core commit 16662a7; security options match common.sh thala_ctl_run_args and runtime mounts match §3.",
+  "snapshot": {
+    "Privileged": false,
+    "ReadonlyRootfs": true,
+    "CapDrop": ["ALL"],
+    "CapAdd": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"],
+    "SecurityOpt": ["no-new-privileges"],
+    "PidMode": "",
+    "PidsLimit": 4096,
+    "Devices": [],
+    "Mounts": [
+      {"Type": "volume", "Source": "thala-state", "Destination": "/state"},
+      {"Type": "volume", "Source": "thala-git", "Destination": "/git"},
+      {"Type": "volume", "Source": "thala-claim", "Destination": "/claim"},
+      {"Type": "volume", "Source": "thala-releases", "Destination": "/releases"},
+      {"Type": "bind", "Source": "$THALA_HOST_ROOT/skills", "Destination": "/skills"},
+      {"Type": "bind", "Source": "$THALA_HOST_ROOT/creds", "Destination": "/run/thala-cred-src"},
+      {"Type": "bind", "Source": "$THALA_HOST_ROOT/config", "Destination": "/etc/thala"}
+    ],
+    "User": ""
+  }
+}

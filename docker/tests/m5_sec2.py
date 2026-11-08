@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""F-SEC2 host checker for the M4 container security parameter baseline."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+FIXTURE = "F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privileges_no_docker_sock"
+ROOT = Path(__file__).resolve().parents[2]
+COMMON_SH = ROOT / "scripts" / "container" / "thala-ctl.d" / "common.sh"
+BASELINE_FILE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
+FIELDS = ("Privileged", "ReadonlyRootfs", "CapDrop", "CapAdd", "SecurityOpt",
+          "PidMode", "PidsLimit", "Devices", "Mounts", "User")
+
+
+def _unique_sorted(values):
+    return sorted({str(value) for value in (values or [])})
+
+
+def _security_options(values):
+    normalized = set()
+    for value in values or []:
+        text = str(value)
+        if text == "no-new-privileges" or text.startswith("no-new-privileges:"):
+            text = "no-new-privileges"
+        normalized.add(text)
+    return sorted(normalized)
+
+
+def _normalize_devices(devices):
+    result = []
+    for device in devices or []:
+        result.append({
+            "PathOnHost": str(device.get("PathOnHost", "")),
+            "PathInContainer": str(device.get("PathInContainer", "")),
+            "CgroupPermissions": str(device.get("CgroupPermissions", "")),
+        })
+    return sorted({json.dumps(item, sort_keys=True): item for item in result}.values(),
+                  key=lambda item: (item["PathInContainer"], item["PathOnHost"], item["CgroupPermissions"]))
+
+
+def _normalize_mounts(mounts):
+    result = []
+    for mount in mounts or []:
+        mount_type = str(mount.get("Type", ""))
+        source = str(mount.get("Name") or mount.get("Source", ""))
+        destination = str(mount.get("Destination", ""))
+        if mount_type == "bind" and source.startswith("/"):
+            for suffix in ("/skills", "/creds", "/config"):
+                if source.endswith(suffix):
+                    source = "$THALA_HOST_ROOT" + suffix
+                    break
+        result.append({"Type": mount_type, "Source": source,
+                       "Destination": destination})
+    return sorted({json.dumps(item, sort_keys=True): item for item in result}.values(),
+                  key=lambda item: (item["Destination"], item["Type"], item["Source"]))
+
+
+def normalize_snapshot(snapshot):
+    """Normalize either docker inspect output or the canonical snapshot form."""
+    if "HostConfig" in snapshot:
+        host = snapshot.get("HostConfig") or {}
+        config = snapshot.get("Config") or {}
+        mounts = snapshot.get("Mounts") or []
+    else:
+        host = snapshot
+        config = {"User": snapshot.get("User", "")}
+        mounts = snapshot.get("Mounts") or []
+    try:
+        pids_limit = int(host.get("PidsLimit", 0) or 0)
+    except (TypeError, ValueError):
+        pids_limit = 0
+    return {
+        "Privileged": bool(host.get("Privileged", False)),
+        "ReadonlyRootfs": bool(host.get("ReadonlyRootfs", False)),
+        "CapDrop": _unique_sorted(host.get("CapDrop", [])),
+        "CapAdd": _unique_sorted(host.get("CapAdd", [])),
+        "SecurityOpt": _security_options(host.get("SecurityOpt", [])),
+        "PidMode": str(host.get("PidMode", "") or ""),
+        "PidsLimit": pids_limit,
+        "Devices": _normalize_devices(host.get("Devices", [])),
+        "Mounts": _normalize_mounts(mounts),
+        "User": str(config.get("User", "") or ""),
+    }
+
+
+def snapshot_from_run_args(args):
+    """Translate common.sh's run-argument array into the inspect snapshot fields."""
+    snapshot = {"Privileged": False, "ReadonlyRootfs": False, "CapDrop": [],
+                "CapAdd": [], "SecurityOpt": [], "PidMode": "", "PidsLimit": 0,
+                "Devices": [], "Mounts": [], "User": ""}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--read-only":
+            snapshot["ReadonlyRootfs"] = True
+        elif arg.startswith("--cap-drop="):
+            snapshot["CapDrop"].append(arg.split("=", 1)[1])
+        elif arg == "--cap-drop" and i + 1 < len(args):
+            i += 1
+            snapshot["CapDrop"].append(args[i])
+        elif arg.startswith("--cap-add="):
+            snapshot["CapAdd"].append(arg.split("=", 1)[1])
+        elif arg == "--cap-add" and i + 1 < len(args):
+            i += 1
+            snapshot["CapAdd"].append(args[i])
+        elif arg == "--security-opt" and i + 1 < len(args):
+            i += 1
+            snapshot["SecurityOpt"].append(args[i])
+        elif arg.startswith("--security-opt="):
+            snapshot["SecurityOpt"].append(arg.split("=", 1)[1])
+        elif arg == "--pids-limit" and i + 1 < len(args):
+            i += 1
+            snapshot["PidsLimit"] = int(args[i])
+        elif arg.startswith("--pids-limit="):
+            snapshot["PidsLimit"] = int(arg.split("=", 1)[1])
+        elif arg == "--privileged":
+            snapshot["Privileged"] = True
+        elif arg == "--pid" and i + 1 < len(args):
+            i += 1
+            snapshot["PidMode"] = args[i]
+        elif arg.startswith("--pid="):
+            snapshot["PidMode"] = arg.split("=", 1)[1]
+        elif arg == "--device" and i + 1 < len(args):
+            i += 1
+            host_path, _, rest = args[i].partition(":")
+            target, _, permissions = rest.partition(":")
+            snapshot["Devices"].append({"PathOnHost": host_path, "PathInContainer": target,
+                                        "CgroupPermissions": permissions or "rwm"})
+        i += 1
+    return normalize_snapshot(snapshot)
+
+
+def _load_baseline():
+    data = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
+    expected = data["snapshot"]
+    if set(expected) != set(FIELDS):
+        raise ValueError("invalid baseline fields")
+    return data, normalize_snapshot(expected), hashlib.sha256(BASELINE_FILE.read_bytes()).hexdigest()
+
+
+def compare_snapshot(actual, baseline):
+    """Return field-level differences, including security invariants."""
+    snapshot = normalize_snapshot(actual)
+    expected = normalize_snapshot(baseline["snapshot"] if "snapshot" in baseline else baseline)
+    differences = {}
+    for field in FIELDS:
+        if snapshot[field] != expected[field]:
+            differences[field] = {"expected": expected[field], "actual": snapshot[field]}
+
+    if snapshot["Privileged"]:
+        differences.setdefault("Privileged", {"expected": False, "actual": True})
+    if not snapshot["ReadonlyRootfs"]:
+        differences.setdefault("ReadonlyRootfs", {"expected": True, "actual": False})
+    if "no-new-privileges" not in snapshot["SecurityOpt"]:
+        differences.setdefault("SecurityOpt", {"required": "no-new-privileges",
+                                               "actual": snapshot["SecurityOpt"]})
+    allowed_caps = set(expected["CapAdd"])
+    extra_caps = sorted(set(snapshot["CapAdd"]) - allowed_caps)
+    if extra_caps:
+        differences.setdefault("CapAdd", {"allowed": sorted(allowed_caps), "extra": extra_caps})
+    if snapshot["PidMode"].lower() == "host":
+        differences.setdefault("PidMode", {"required_not": "host", "actual": "host"})
+    if snapshot["PidsLimit"] <= 0:
+        differences.setdefault("PidsLimit", {"required_min": 1, "actual": snapshot["PidsLimit"]})
+    docker_mounts = [mount for mount in snapshot["Mounts"]
+                     if any(marker in (mount["Source"] + " " + mount["Destination"]).lower()
+                            for marker in ("docker.sock", "/var/run/docker"))]
+    if docker_mounts:
+        differences.setdefault("Mounts", {"forbidden": "docker.sock", "count": len(docker_mounts)})
+    return differences
+
+
+def snapshot_passes(actual, baseline):
+    return not compare_snapshot(actual, baseline)
+
+
+def pass_line():
+    return "PASS " + FIXTURE
+
+
+def _redact_mount_sources(value):
+    if isinstance(value, dict):
+        return {key: ("<redacted>" if key == "Source" else _redact_mount_sources(item))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_mount_sources(item) for item in value]
+    return value
+
+
+def evidence_document(image_id, baseline_digest, snapshot, differences):
+    safe_snapshot = _redact_mount_sources(normalize_snapshot(snapshot))
+    return {"fixture": FIXTURE, "image_id": str(image_id),
+            "baseline_digest": baseline_digest, "snapshot": safe_snapshot,
+            "differences": _redact_mount_sources(differences)}
+
+
+def _run_args_from_common():
+    command = (
+        'source "$1"; unset THALA_DOCKER_NETWORK THALA_MEMORY THALA_PIDS_LIMIT; '
+        'thala_ctl_run_args; printf "%s\\0" "${THALA_CTL_RUN_ARGS[@]}"'
+    )
+    env = {"PATH": "/usr/bin:/bin"}
+    try:
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-c", command,
+                                 "m5-sec2", str(COMMON_SH)], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("common.sh run arguments unavailable") from None
+    if result.returncode != 0:
+        raise RuntimeError("common.sh run arguments unavailable")
+    return [part.decode("utf-8", errors="strict") for part in result.stdout.split(b"\0") if part]
+
+
+def _docker_inspect(container):
+    try:
+        result = subprocess.run(["docker", "inspect", "--type", "container", container],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("docker inspect unavailable") from None
+    if result.returncode != 0:
+        raise RuntimeError("container inspect failed")
+    try:
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError
+        data = rows[0]
+        image_id = data.get("Image")
+        if (not isinstance(image_id, str) or len(image_id) != 71
+                or not image_id.startswith("sha256:")
+                or any(char not in "0123456789abcdef" for char in image_id[7:])):
+            raise ValueError
+        return image_id, normalize_snapshot(data)
+    except (ValueError, TypeError, KeyError):
+        raise RuntimeError("container inspect data invalid") from None
+
+
+def _start_throwaway(image):
+    name = "thala-m5-sec2-" + uuid.uuid4().hex
+    run_args = _run_args_from_common()
+    # Network isolation is mandatory even if the common function is later extended.
+    try:
+        result = subprocess.run(["docker", "run", "-d", *run_args, "--name", name,
+                                 "--network", "none", "--entrypoint", "sleep", image, "infinity"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+        if result.returncode != 0:
+            _remove_throwaway(name)
+            raise RuntimeError("temporary container launch failed")
+    except (OSError, subprocess.SubprocessError):
+        _remove_throwaway(name)
+        raise RuntimeError("temporary container launch failed") from None
+    return name
+
+
+def _remove_throwaway(name):
+    try:
+        result = subprocess.run(["docker", "rm", "-f", name], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=30, check=False)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _self_test():
+    data, expected, _ = _load_baseline()
+    if not snapshot_passes(expected, data):
+        print("FAILED F-SEC2 baseline self-test")
+        return 1
+    print(pass_line())
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="F-SEC2 M4 container security snapshot check")
+    parser.add_argument("--release", metavar="IMAGE")
+    parser.add_argument("--container", metavar="NAME")
+    parser.add_argument("--out", metavar="DIR")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    if not args.release or not args.out:
+        parser.error("--release IMAGE and --out DIR are required unless --self-test")
+
+    throwaway = None
+    status = 1
+    output = "FAILED F-SEC2 inspection or evidence error"
+    try:
+        _, _, baseline_digest = _load_baseline()
+        container = args.container
+        if container is None:
+            throwaway = _start_throwaway(args.release)
+            container = throwaway
+        image_id, snapshot = _docker_inspect(container)
+        _, baseline, _ = _load_baseline()
+        comparison_baseline = {"snapshot": dict(baseline)}
+        if throwaway is not None:
+            # The disposable image probe has no runtime data/config mounts.
+            comparison_baseline["snapshot"]["Mounts"] = []
+        differences = compare_snapshot(snapshot, comparison_baseline)
+        document = evidence_document(image_id, baseline_digest, snapshot, differences)
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        image_short = image_id.removeprefix("sha256:")[:12]
+        evidence_path = out_dir / f"f-sec2-{image_short}.json"
+        evidence_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if differences:
+            output = "FAILED F-SEC2 snapshot differences: " + ", ".join(sorted(differences))
+        else:
+            status = 0
+            output = pass_line()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        if throwaway is not None and not _remove_throwaway(throwaway):
+            status = 1
+            output = "FAILED F-SEC2 temporary container cleanup failed"
+    print(output)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

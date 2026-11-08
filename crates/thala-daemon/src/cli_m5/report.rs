@@ -4,6 +4,7 @@ mod appendix;
 mod assemble;
 mod audit;
 mod bypass;
+mod evidence_draft;
 /// WP6-14：定稿鎖的報表外事實（整合測試需從 crate 外呼叫）。
 pub mod finalize;
 mod follow_up;
@@ -37,7 +38,7 @@ use crate::config::DaemonConfig;
 
 /// `thala report` 的參數；cohort 與定稿必須恰選一個，不提供排除或篩選入口。
 #[derive(Debug, clap::Args)]
-#[command(group(clap::ArgGroup::new("report_mode").required(true).args(["cohort", "finalize"])))]
+#[command(group(clap::ArgGroup::new("report_mode").required(true).args(["cohort", "finalize", "evidence_draft"])))]
 pub(crate) struct ReportArgs {
     /// 產生完整 cohort 報表。
     #[arg(long)]
@@ -45,6 +46,9 @@ pub(crate) struct ReportArgs {
     /// 檢查定稿鎖並輸出 evidence。
     #[arg(long)]
     finalize: bool,
+    /// 由試跑事實彙整 uid-recheck.json 與 egress/summary.json 草稿（不覆寫既有檔）。
+    #[arg(long)]
+    evidence_draft: bool,
     /// 報表輸出格式。
     #[arg(long, value_parser = ["json", "text"], default_value = "text")]
     format: String,
@@ -54,8 +58,8 @@ pub(crate) struct ReportArgs {
     /// owner 簽註檔。
     #[arg(long, value_name = "FILE")]
     signoffs: Option<PathBuf>,
-    /// host 外連 evidence 目錄。
-    #[arg(long, value_name = "DIR")]
+    /// host 外連 evidence 目錄；--evidence-draft 必填。
+    #[arg(long, value_name = "DIR", required_if_eq("evidence_draft", "true"))]
     host_egress: Option<PathBuf>,
     /// 執行 merge bypass 稽核。
     #[arg(long)]
@@ -66,13 +70,12 @@ pub(crate) struct ReportArgs {
     /// 等待 forge worker 完成 follow-up 讀回的秒數。
     #[arg(long, value_name = "N", default_value_t = 120)]
     forge_wait_secs: u64,
-    /// 定稿 evidence 目錄；只搭配 --finalize 且必填。
+    /// evidence 目錄；只搭配 --finalize 或 --evidence-draft 且必填。
     #[arg(
         long,
         value_name = "DIR",
-        requires = "finalize",
         conflicts_with = "cohort",
-        required_if_eq("finalize", "true")
+        required_if_eq_any([("finalize", "true"), ("evidence_draft", "true")])
     )]
     out: Option<PathBuf>,
     /// cohort 價格表；未給時成本面不可判。定稿固定讀取 <out>/price-table.json。
@@ -93,11 +96,23 @@ pub(crate) fn run(
         .map_err(|_| CliError::Store)?;
     // Refuse a missing freeze, a non-trial audit target or a trial/inject checkout before the sole
     // write exception (follow-up refresh requests).
-    let Some((active, _)) =
+    let Some((active, installed_at)) =
         load_active_measurement_freeze(&connection).map_err(|_| CliError::Store)?
     else {
+        if args.evidence_draft {
+            return Err(finalize::refused(&["缺少 active 量測凍結".to_owned()]));
+        }
         return Err(CliError::Input("REFUSED：缺少 active 量測凍結"));
     };
+    if args.evidence_draft {
+        return evidence_draft::run(
+            &connection,
+            &active,
+            installed_at,
+            args.out.as_deref(),
+            args.host_egress.as_deref(),
+        );
+    }
     if args.bypass_audit {
         bypass::check_target_ref(args.target_ref.as_deref(), &active)?;
     }

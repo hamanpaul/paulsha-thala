@@ -153,19 +153,67 @@ fn verify_builtin_release_includes_isolation_probe() {
         builtin_dir.join("manifest.json").exists(),
         "manifest.json must be generated"
     );
-    // M5 B-1：schema_version 必須取自 thala-core --release-manifest，不得寫死。
+    // M5 B-2：內建 release 的 schema 必須等於一般初始化（MIGRATIONS）建出的 DB 版本。
     let manifest: serde_json::Value = serde_json::from_slice(
         &fs::read(builtin_dir.join("manifest.json")).expect("read manifest.json"),
     )
     .expect("parse manifest.json");
+    let real_schema = thala_store::migrate::MIGRATIONS
+        .last()
+        .map(|migration| migration.0)
+        .expect("MIGRATIONS 不可為空");
     assert_eq!(
-        manifest["schema_version"], 6,
-        "schema_version 要跟 thala-core --release-manifest 一致"
+        manifest["schema_version"], real_schema,
+        "內建 release 的 schema_version 必須等於 MIGRATIONS 的最新版本"
     );
     assert!(
-        !generator.contains("schema_version=5"),
-        "builtin release 產生器不得寫死 schema_version"
+        generator.contains(&format!("SCHEMA_VERSION = {real_schema}\n")),
+        "產生器的 SCHEMA_VERSION 要跟 thala_store::migrate::MIGRATIONS 同步"
     );
+    // test-support 的 thala-core 自報 schema 含 fixture 7；內建 release 仍須是一般初始化的版本。
+    let fake_test_support = format!(
+        "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":{},\"daemon_protocol\":1,\"monitor_wire\":2,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"test_support\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}}'\n",
+        real_schema + 1
+    );
+    let test_support_root = tempfile::tempdir().expect("create tempdir");
+    let test_support_bin = test_support_root.path().join("bin");
+    fs::create_dir_all(&test_support_bin).expect("create bin dir");
+    fs::write(test_support_bin.join("thala-core"), fake_test_support).expect("write fake core");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            test_support_bin.join("thala-core"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .expect("chmod fake core");
+    }
+    fs::write(
+        test_support_root.path().join("harness-versions.json"),
+        b"{}",
+    )
+    .expect("write harness-versions.json");
+    let output = Command::new("python3")
+        .args(["-c", generator])
+        .arg(test_support_root.path())
+        .output()
+        .expect("run generator for test-support");
+    assert!(
+        output.status.success(),
+        "test-support generator failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let test_support_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            test_support_root
+                .path()
+                .join("builtin-release/manifest.json"),
+        )
+        .expect("read test-support manifest"),
+    )
+    .expect("parse test-support manifest");
+    assert_eq!(test_support_manifest["schema_version"], real_schema);
+    assert_eq!(test_support_manifest["build_flavor"], "test_support");
     assert!(
         builtin_dir.join("image-build-id").exists(),
         "image-build-id must be generated"

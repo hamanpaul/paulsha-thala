@@ -184,8 +184,9 @@ def inside_check(fixture):
         info = Path('/state/state.db').stat()
         assert (info.st_uid, stat.S_IMODE(info.st_mode)) == (CORE, 0o600)
         with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as db:
-            assert db.execute('PRAGMA user_version').fetchone() == (5,)
-            for table in ('schema_compat', 'volume_identity', 'release_records',
+            assert db.execute('PRAGMA user_version').fetchone() == (6,)
+            assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+            for table in ('volume_identity', 'release_records',
                           'image_builtin_releases', 'image_adoptions', 'dispatch_gates'):
                 assert db.execute('SELECT count(*) FROM ' + table).fetchone() == (1,), table
             assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone() == (1,)

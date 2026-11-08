@@ -660,6 +660,15 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         self.assertFalse(any(assertions.values()))
         self.assertEqual(set(per_job.values()), {"missing"})
 
+    def test_m5_wp18_codex_rc_help_explains_state_container_binding(self):
+        result = subprocess.run(
+            ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"), "--help"],
+            capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        flat = " ".join(result.stdout.split())
+        self.assertIn(".state", flat)
+        self.assertIn("container_addr", flat)
+
     def test_m5_wp18_codex_rc_host_mode_requires_capture_session_file(self):
         env = {key: value for key, value in os.environ.items() if key != "THALA_HOST_ROOT"}
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -2862,6 +2862,40 @@ fn m5_pre6_trial_branch_existing_target_still_needs_branch_protection_signoff() 
 }
 
 #[test]
+fn m5_pre6_trial_branch_existing_target_with_matching_signoff_passes() {
+    // 修 astra#2 #2：target＝main（既有分支）、BranchProtection/main 簽註 → pass；
+    // BranchProtection/m5-trial 簽註對 main 不適用 → fail。
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.trial_branch = "main".into();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let mut host = preflight_host(&site);
+    let mut main_signoff = branch_protection_signoff();
+    main_signoff["subject_ref"] = json!("main");
+    host["branch_protection_signoffs"] = json!([main_signoff]);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+
+    host["branch_protection_signoffs"] = json!([branch_protection_signoff()]);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{view}");
+
+    // 專用 m5-trial：簽註有無（含 BranchProtection/main）皆不影響結果。
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "trial 分支合格");
+    let mut host = preflight_host(&site);
+    let mut other = branch_protection_signoff();
+    other["subject_ref"] = json!("main");
+    for signoffs in [json!([]), json!([other])] {
+        host["branch_protection_signoffs"] = signoffs;
+        let view = preflight_view(&site, &host);
+        assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+    }
+}
+
+#[test]
 fn m5_pre7_preflight_follow_up_policy_needs_whitelist_and_issues_read() {
     let site = Site::new(true);
     let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));

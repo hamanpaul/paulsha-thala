@@ -486,6 +486,24 @@ fn m5_pre4_host_script_output_has_no_credential_stub() {
 }
 
 #[test]
+fn m5_preflight_trial_branch_remedy_separates_dedicated_and_existing_branch() {
+    // 修 astra#2 #3：專用 m5-trial 只需對齊 tip；BranchProtection 簽註僅既有分支需要。
+    let ctl = ctl_path();
+    let body = fs::read_to_string(ctl.parent().unwrap().join("thala-ctl.d/m5.sh")).unwrap();
+    let line = body
+        .lines()
+        .find(|line| line.contains("\"trial_branch\":"))
+        .expect("trial_branch 補救提示");
+    assert!(line.contains("m5-trial"), "{line}");
+    assert!(
+        line.contains("base_commit") || line.contains("base commit"),
+        "{line}"
+    );
+    assert!(line.contains("既有分支"), "{line}");
+    assert!(line.contains("BranchProtection"), "{line}");
+}
+
+#[test]
 fn m5_preflight_uses_oci_revision_and_derives_build_id() {
     let dir = tempfile::tempdir().unwrap();
     let run = run_m5(dir.path(), &["m5", "preflight"]);

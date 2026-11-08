@@ -404,7 +404,7 @@ PY
 thala_ctl_m5_check_flaky() {
   # 不設固定歷史深度：只列出 merge commit，且只以「主旨」比對 WP-F 名稱（內文提及不算），
   # 逐一以 merge-base --is-ancestor 確認在 HEAD 祖先鏈上。host 與容器兩側規則一致。
-  local merged="false" sha="" subject="" out=""
+  local merged="false" sha="" subject="" out="" managed_repo="/git/repo"
 
   while IFS=' ' read -r sha subject; do
     [[ -n "$sha" ]] || continue
@@ -421,14 +421,15 @@ thala_ctl_m5_check_flaky() {
   if [[ "$merged" != "true" ]]; then
     # 容器側以輸出內容（merged 字樣）判定，不依賴 docker exec 退出碼。
     out="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
-      git -C /git log --all --merges --format="%H %s" 2>/dev/null | while read -r sha subject; do
+      managed_repo="$1"
+      git -C "$managed_repo" log --all --merges --format="%H %s" 2>/dev/null | while read -r sha subject; do
         case "$subject" in
           *m5-flaky-carryover*WP-F* | *WP-F*m5-flaky-carryover*)
-            if git -C /git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then echo merged; break; fi
+            if git -C "$managed_repo" merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then echo merged; break; fi
             ;;
         esac
       done
-    ' 2>/dev/null || true)"
+    ' sh "$managed_repo" 2>/dev/null || true)"
     if [[ "$(printf '%s' "$out" | tail -n 1)" == "merged" ]]; then
       merged="true"
     fi

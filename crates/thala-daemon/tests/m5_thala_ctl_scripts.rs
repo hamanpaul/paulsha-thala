@@ -1096,6 +1096,31 @@ fn m5_check_flaky_container_branch_uses_output_not_exit_code() {
 }
 
 #[test]
+fn m5_check_flaky_container_fallback_uses_managed_repo_for_both_git_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    git_init_repo(dir.path());
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", "chore: base"],
+    );
+    let docker = r##"#!/usr/bin/env bash
+command="$*"
+if [[ "$command" == *'managed_repo="$1"'* &&
+      "$command" == *'git -C "$managed_repo" log'* &&
+      "$command" == *'git -C "$managed_repo" merge-base'* &&
+      "$command" == *'/git/repo'* ]]; then
+  printf '%s\n' merged
+fi
+exit 0
+"##;
+    assert_eq!(
+        run_check_flaky(dir.path(), docker),
+        "true",
+        "容器備援的 log 與 merge-base 必須共用 /git/repo 受管 repo 變數"
+    );
+}
+
+#[test]
 fn m5_pre_collector_detects_flaky_and_judgment_sources() {
     // 成功路徑：git 含 WP-F commit，且 host 有合法形狀的 JEV 金鑰
     let dir = tempfile::tempdir().unwrap();

@@ -236,7 +236,7 @@ def inside_configure(case):
     # 容器部署還會啟用 reviewer tier 規則（m5-owner-63）；這兩項由 M5 套件（m5_codex_rc、m5_tier_selection）另外測。
     # M4 fixture 以 codex fake 當 planner，所以這裡改回 M4 相容的 Disabled，並開啟 codex 派工。
     config['reviewer_tier_rule'] = 'disabled'
-    for table in config['harness_tables']:
+    for table in config.get('harness_tables', []):
         if table['harness'] == 'codex':
             table['dispatch_enabled'] = True
     for name in ('codex', 'claude'):

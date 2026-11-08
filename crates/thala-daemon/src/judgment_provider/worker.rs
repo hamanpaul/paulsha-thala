@@ -287,8 +287,10 @@ pub(crate) fn worker_tick(
     doctors.extend(expire_unrouted_inputs(connection, table, state, env));
     let mut candidates = Vec::new();
 
-    // Read one oldest input for each configured route, then choose the globally oldest candidate.
-    // This bounds the round to one provider call even when several points are routed.
+    // Keep one oldest input matching each configured point, then choose the globally oldest
+    // candidate. The store applies LIMIT before returning rows and has no point argument, so read
+    // all unresolved rows here; a smaller limit could let another point or cancelled route hide
+    // this provider's oldest eligible input. This still bounds the round to one provider call.
     for (&point, provider_id) in &table.routes {
         let inputs = match thala_store::facts::load_unconverged_shadow_inputs(
             connection,
@@ -2691,6 +2693,132 @@ mod tests {
         let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
         assert!(calls.iter().all(|call| call.shadow == routed_id));
         assert_eq!(store_count(&connection, "judgment_shadow_results"), 1);
+    }
+
+    /// A stale, partially removed route must not consume the per-provider LIMIT before the
+    /// worker filters by the point currently routed to that provider.
+    #[test]
+    fn m5_wp14_worker_interleaved_points_skip_cancelled_route_before_provider_selection() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        use thala_domain::digest::Digest;
+        use thala_domain::ids::Seq;
+        use thala_domain::judgment::{JudgmentInput, JudgmentPoint, JudgmentRequest};
+        use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+        use thala_domain::persona::Persona;
+
+        let (_dir, connection, facts) = worker_store();
+        let now = now_unix_ms();
+        let insert = |id: &str, point: JudgmentPoint| {
+            let request = JudgmentRequest {
+                point,
+                claim: Some(facts.claim.id.clone()),
+                input: match point {
+                    JudgmentPoint::AgentModelSelection => JudgmentInput::AgentSelection {
+                        persona: Persona::Builder,
+                        eligible: Vec::new(),
+                    },
+                    _ => JudgmentInput::Opaque(serde_json::json!({})),
+                },
+            };
+            let input = thala_domain::capability::ShadowInputRecord {
+                id: id.to_owned(),
+                claim: facts.claim.id.clone(),
+                job: None,
+                request_digest: Digest::of(&request),
+                request,
+                actual: serde_json::json!({"value": id}),
+                feature_schema_revision: "f1".into(),
+                recorded_unix: now / 1_000,
+                recorded_seq: Seq(0),
+            };
+            thala_store::write::record_shadow_input(&connection, &input)
+                .unwrap()
+                .unwrap()
+        };
+
+        // The oldest point is routed to provider-a and a cancelled point remains between it and
+        // provider-b's input. Once provider-a converges, neither older row may consume provider-b's
+        // LIMIT before the worker filters the point.
+        let first_target =
+            record_sizing_input(&connection, &facts, 0, serde_json::json!({"size": 1}), None);
+        let cancelled = insert("cancelled-route", JudgmentPoint::ModelCapabilityEvidence);
+        let target = insert("selection-target", JudgmentPoint::AgentModelSelection);
+
+        let mut first_record = provider_record(1_000);
+        first_record.provider_id = "provider-a".into();
+        first_record.points = BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]);
+        let first = Arc::new(FakeJudgmentPort::new(
+            "provider-a",
+            first_record.points.clone(),
+            first_record.qualification.clone(),
+            [FakeJudgmentBehaviorKind::Outcome(
+                JudgmentCallOutcomeKind::Unavailable,
+            )],
+        ));
+        let mut second_record = provider_record(1_000);
+        second_record.provider_id = "provider-b".into();
+        second_record.points = BTreeSet::from([JudgmentPoint::AgentModelSelection]);
+        let second = Arc::new(FakeJudgmentPort::new(
+            "provider-b",
+            second_record.points.clone(),
+            second_record.qualification.clone(),
+            [FakeJudgmentBehaviorKind::Outcome(
+                JudgmentCallOutcomeKind::Unavailable,
+            )],
+        ));
+        let table = ProviderTable::for_test(
+            vec![
+                (first.clone() as Arc<dyn JudgmentProviderPort>, first_record),
+                (
+                    second.clone() as Arc<dyn JudgmentProviderPort>,
+                    second_record,
+                ),
+            ],
+            BTreeMap::from([
+                (JudgmentPoint::SizingAndUsageForecast, "provider-a".into()),
+                (JudgmentPoint::AgentModelSelection, "provider-b".into()),
+                // ModelCapabilityEvidence is intentionally absent after a partial route cancel.
+            ]),
+        );
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let mut state = WorkerState::default();
+
+        let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+        assert!(doctors.is_empty(), "{doctors:?}");
+        assert_eq!(
+            first.call_count(),
+            1,
+            "provider-a's oldest input runs first"
+        );
+        assert_eq!(second.call_count(), 0);
+
+        let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+        assert!(doctors.is_empty(), "{doctors:?}");
+
+        assert_eq!(
+            second.call_count(),
+            1,
+            "provider-b must skip the older cancelled point"
+        );
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].provider_id, "provider-a");
+        assert_eq!(calls[0].shadow, first_target);
+        assert_eq!(calls[1].provider_id, "provider-b");
+        assert_eq!(calls[1].shadow, target.id);
+        assert_ne!(calls[1].shadow, cancelled.id);
+        let results: Vec<String> = connection
+            .prepare("SELECT shadow_id FROM judgment_shadow_results ORDER BY shadow_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.contains(&first_target));
+        assert!(results.contains(&target.id));
     }
 
     /// 正式 worker 執行緒：沒有任何已註冊 provider 時也要跑到期掃描。

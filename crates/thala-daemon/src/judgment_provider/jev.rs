@@ -592,24 +592,7 @@ fn curl_argv_with_extra(
 
 #[cfg(unix)]
 fn kill_process_group(process_id: u32) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-
-    let mut command = std::process::Command::new("/bin/kill");
-    command
-        .args(["-KILL", "--", &format!("-{process_id}")])
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
-    let status = command.status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "failed to terminate curl process group",
-        ))
-    }
+    crate::platform::unix::kill_process_group(process_id)
 }
 
 fn parse_write_out(s: &str) -> (Option<String>, Option<u16>, Option<u16>) {

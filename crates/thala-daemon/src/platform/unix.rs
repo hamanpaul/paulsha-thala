@@ -337,6 +337,16 @@ pub fn kill_session(session_id: u32, nonce: &str, grace_secs: u64) -> io::Result
     Ok(())
 }
 
+/// 對整個程序群組直接送 SIGKILL（不另起程序）；失敗回 `io::Error`。
+pub(crate) fn kill_process_group(group_id: u32) -> io::Result<()> {
+    // SAFETY: 呼叫端傳入自己以 process_group(0) 建立的子程序群組，只對群組發訊號。
+    if unsafe { libc::kill(-(group_id as i32), libc::SIGKILL) } == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(feature = "test-support")]
 pub fn kill_test_process_group(group_id: u32) -> io::Result<()> {
     // SAFETY: this test-only helper receives the isolated process group created

@@ -1212,7 +1212,7 @@ fn m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch() {
 /// F-JPV9 Core 半邊的 provider 逾時：curl 程序組在 `timeout_ms`＋1.9 秒被終止，worker 看門狗在＋3 秒。
 /// 取 10 秒讓整個 Core 腳本在主機負載下也落在掛住期間內。
 #[cfg(all(target_os = "linux", feature = "test-support"))]
-const HANG_TIMEOUT_MS: u32 = 10_000;
+const HANG_TIMEOUT_MS: u32 = 30_000;
 
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 fn process_alive(pid: u32) -> bool {
@@ -1323,7 +1323,10 @@ fn jpv9_core_half() {
             &table,
             &[input],
             &mut WorkerState::default(),
-            &worker_env(now),
+            &WorkerEnv {
+                call_clock: Arc::new(now_unix_ms),
+                ..worker_env(now)
+            },
         );
         (doctors, Instant::now())
     });
@@ -1376,14 +1379,9 @@ fn jpv9_core_half() {
     let calls = thala_store::facts::load_judgment_provider_calls(&arm.connection).unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].attempt, 1);
-    // 規格要 `Timeout`（provider 半邊已直接驗 JevJudgmentPort 回 Timeout）。worker 端目前會改記
-    // `MalformedReply`：`worker_tick` 傳給 `execute_call` 的時鐘固定為 `env.now_unix_ms`，超過 1 秒的
-    // 呼叫在時窗覆核被判不符（spec_gaps 回報，非測試碼不在本任務授權內）。修正後此處應收緊為只收 Timeout。
-    assert!(
-        matches!(
-            calls[0].outcome,
-            JudgmentCallOutcomeKind::Timeout | JudgmentCallOutcomeKind::MalformedReply
-        ),
+    assert_eq!(
+        calls[0].outcome,
+        JudgmentCallOutcomeKind::Timeout,
         "{calls:?}"
     );
     let audit = thala_store::facts::load_shadow_audit(&arm.connection).unwrap();

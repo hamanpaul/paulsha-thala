@@ -436,16 +436,44 @@ pub(crate) fn worker_tick(
                     .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
                 return doctors;
             };
-            let price = env.prices.iter().find(|price| {
+            // `load_price_state` only supplies entries after verifying the active freeze digest.
+            // Require the provider's own row here even when the outbound sizing payload has no
+            // model references; otherwise an invalid/empty price state could still reach JEV.
+            let Some(price) = env.prices.iter().find(|price| {
                 price.agent_model.harness == "jev" && price.agent_model.model == record.model
-            });
+            }) else {
+                let now = env.now_unix_ms;
+                let call = terminal_call(
+                    record,
+                    &input.id,
+                    JudgmentCallOutcomeKind::PayloadRefused,
+                    0,
+                    now,
+                );
+                let result = unavailable_result(&input, record, now / 1_000);
+                if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
+                    .is_err()
+                {
+                    doctors.push(worker_doctor(
+                        thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                        "無法記錄缺少凍結價格的判斷輸入",
+                    ));
+                } else {
+                    doctors.push(worker_doctor(
+                        thala_domain::projection::DoctorKind::ShadowPayloadRefused,
+                        "判斷提供者缺少有效凍結價格列",
+                    ));
+                    state.backoff.clear_deferral(&input.id);
+                }
+                return doctors;
+            };
             let (mut call, reply, call_doctors) = execute_call(
                 port,
                 record,
                 &input.id,
                 &body,
                 attempt,
-                price,
+                Some(price),
                 &mut state.calls,
                 || (env.call_clock)(),
             );
@@ -2322,7 +2350,7 @@ mod tests {
             now_unix_ms: now,
             call_clock: Arc::new(move || now),
             result_deadline_secs: 10_000,
-            prices: vec![],
+            prices: vec![jev_price()],
             priced_models: priced,
             scan_ctx: scan,
             credential_ok: Arc::new(|| true),
@@ -2431,7 +2459,7 @@ mod tests {
             now_unix_ms: now,
             call_clock: Arc::new(move || now),
             result_deadline_secs: 10_000,
-            prices: vec![],
+            prices: vec![jev_price()],
             priced_models: priced_models(),
             scan_ctx: scan_context(),
             credential_ok: Arc::new(|| true),
@@ -2633,7 +2661,7 @@ mod tests {
             now_unix_ms: now,
             call_clock: Arc::new(move || now),
             result_deadline_secs: 10_000,
-            prices: vec![],
+            prices: vec![jev_price()],
             priced_models: priced,
             scan_ctx: scan,
             credential_ok: Arc::new(|| true),
@@ -3072,7 +3100,7 @@ mod tests {
             now_unix_ms: now_ms,
             call_clock: Arc::new(move || now_ms),
             result_deadline_secs: 10_000,
-            prices: vec![],
+            prices: vec![jev_price()],
             priced_models,
             scan_ctx,
             credential_ok: Arc::new(|| true),
@@ -3752,5 +3780,70 @@ mod tests {
         assert_eq!(fake.received_bodies().len(), 1);
         let all_received = serde_json::to_vec(&fake.received_bodies()).unwrap();
         assert_eq!(outbound_secret_scan(&all_received, &scan_context()), Ok(()));
+    }
+
+    fn assert_frozen_jev_price_required(prices: Vec<PriceRecord>, priced_models: BTreeSet<String>) {
+        let (_dir, connection, facts) = worker_store();
+        let id = record_sizing_input(
+            &connection,
+            &facts,
+            0,
+            serde_json::json!({"estimate": 1}),
+            None,
+        );
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]),
+            qualification(),
+            [],
+        ));
+        let table = provider_table(fake.clone(), provider_record(1_000));
+        let mut env = worker_env(now_unix_ms(), priced_models, scan_context());
+        env.prices = prices;
+
+        let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
+
+        assert!(doctors
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::ShadowPayloadRefused));
+        assert_eq!(fake.call_count(), 0, "unpriced provider must not be called");
+        let (outcome, attempt): (String, u32) = connection
+            .query_row(
+                "SELECT outcome, attempt FROM judgment_provider_calls WHERE shadow_id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("record rejected provider call");
+        assert_eq!(outcome, "payload_refused");
+        assert_eq!(attempt, 0);
+        let reply: String = connection
+            .query_row(
+                "SELECT reply_kind FROM judgment_shadow_results WHERE shadow_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .expect("record unavailable result");
+        assert_eq!(reply, "unavailable");
+    }
+
+    #[test]
+    fn m5_jpv14_empty_sizing_models_still_require_frozen_jev_price() {
+        assert_frozen_jev_price_required(vec![], BTreeSet::new());
+    }
+
+    #[test]
+    fn m5_jpv14_missing_jev_price_row_refuses_before_call() {
+        let mut non_jev_price = jev_price();
+        non_jev_price.agent_model.harness = "pi".to_owned();
+        assert_frozen_jev_price_required(
+            vec![non_jev_price],
+            BTreeSet::from(["jev-latest".to_owned()]),
+        );
+    }
+
+    #[test]
+    fn m5_jpv14_price_digest_mismatch_refuses_before_call() {
+        // `load_price_state` represents a missing/mismatched frozen digest as an empty price set.
+        assert_frozen_jev_price_required(vec![], BTreeSet::from(["jev-latest".to_owned()]));
     }
 }

@@ -24,6 +24,7 @@ use thala_domain::judgment::{JudgmentInput, JudgmentPoint, JudgmentRequest, Qual
 use thala_domain::judgment_provider::{
     JudgmentCallOutcomeKind, JudgmentProviderKind, JudgmentProviderRecord,
 };
+use thala_domain::measurement::PriceRecord;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_domain::spec::{JevTypedFields, SizingInputs};
 use thala_git::fixture::RepoFixture;
@@ -160,7 +161,17 @@ fn worker_env(now_unix_ms: u64) -> WorkerEnv {
         now_unix_ms,
         call_clock: Arc::new(move || now_unix_ms),
         result_deadline_secs: 10_000,
-        prices: Vec::new(),
+        prices: vec![PriceRecord {
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "jev".to_owned(),
+                model: "jev-latest".to_owned(),
+            },
+            input_micros_per_mtok: 42_000,
+            output_micros_per_mtok: 0,
+            cache_read_micros_per_mtok: 0,
+            cache_write_micros_per_mtok: 0,
+            per_request_micros: None,
+        }],
         priced_models: BTreeSet::new(),
         scan_ctx: SecretScanContext::from_dirs::<&str, &str>(&[], &[]),
         credential_ok: Arc::new(|| true),

@@ -2395,6 +2395,29 @@ fn preflight_check(view: &Value, kind: &str) -> (String, String) {
 
 #[test]
 fn m5_pre1_host_collector_uses_frozen_repo_and_branch_names() {
+    collector_frozen_names_case("/git/repo");
+}
+
+/// 反例：fake docker 只認 `/git`（錯路徑）時，採集器用 `/git/repo`，分支 tip 必須採集失敗（檔案為空）。
+#[test]
+fn m5_pre1_host_collector_wrong_repo_path_fails_branch_tip_capture() {
+    let root = collector_frozen_names_run("/git");
+    let work = root.path().join("work");
+    assert_eq!(
+        fs::read_to_string(work.join("in/trial_branch_tip")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("in/inject_branch_tip")).unwrap(),
+        ""
+    );
+}
+
+fn collector_frozen_names_case(fake_repo: &str) {
+    collector_frozen_names_run(fake_repo);
+}
+
+fn collector_frozen_names_run(fake_repo: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     let docs = project.join("docs/m5-exit");
@@ -2432,8 +2455,8 @@ docker() {
   printf 'docker|%s\n' "$*" >> "$THALA_TEST_CALL_LOG"
   case "$*" in
     'exec --user thala-core fixture-container date +%s') printf '2000000000\n' ;;
-    *"git -C /git rev-parse $THALA_TEST_TRIAL_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
-    *"git -C /git rev-parse $THALA_TEST_INJECT_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *"git -C $THALA_TEST_FAKE_REPO rev-parse $THALA_TEST_TRIAL_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *"git -C $THALA_TEST_FAKE_REPO rev-parse $THALA_TEST_INJECT_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
     *) return 1 ;;
   esac
 }
@@ -2471,6 +2494,7 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         .env("THALA_CONTAINER", "fixture-container")
         .env("THALA_IMAGE", "")
         .env("THALA_TEST_CALL_LOG", &call_log)
+        .env("THALA_TEST_FAKE_REPO", fake_repo)
         .env("THALA_TEST_SOURCE_REPO", source_repo)
         .env("THALA_TEST_TRIAL_BRANCH", trial_branch)
         .env("THALA_TEST_INJECT_BRANCH", inject_branch)
@@ -2482,6 +2506,9 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         "collector stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if fake_repo != "/git/repo" {
+        return root;
+    }
 
     let facts: Value = serde_json::from_slice(&fs::read(work.join("facts.json")).unwrap()).unwrap();
     assert_eq!(
@@ -2511,7 +2538,7 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
     for branch in [trial_branch, inject_branch] {
         assert!(
             calls.contains(&format!(
-                "docker|exec --user thala-core fixture-container git -C /git rev-parse {branch}"
+                "docker|exec --user thala-core fixture-container git -C /git/repo rev-parse {branch}"
             )),
             "collector must inspect frozen branch {branch}"
         );
@@ -2528,6 +2555,7 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         fs::read_to_string(work.join("in/github_trial_tip")).unwrap(),
         base_commit
     );
+    root
 }
 
 #[test]
@@ -2831,6 +2859,40 @@ fn m5_pre6_trial_branch_existing_target_still_needs_branch_protection_signoff() 
         "subject_ref": "main", "note": "錯誤主題", "signed_date": "2026-10-20" }]);
     let view = preflight_view(&site, &host);
     assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{view}");
+}
+
+#[test]
+fn m5_pre6_trial_branch_existing_target_with_matching_signoff_passes() {
+    // 修 astra#2 #2：target＝main（既有分支）、BranchProtection/main 簽註 → pass；
+    // BranchProtection/m5-trial 簽註對 main 不適用 → fail。
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.trial_branch = "main".into();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let mut host = preflight_host(&site);
+    let mut main_signoff = branch_protection_signoff();
+    main_signoff["subject_ref"] = json!("main");
+    host["branch_protection_signoffs"] = json!([main_signoff]);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+
+    host["branch_protection_signoffs"] = json!([branch_protection_signoff()]);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{view}");
+
+    // 專用 m5-trial：簽註有無（含 BranchProtection/main）皆不影響結果。
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "trial 分支合格");
+    let mut host = preflight_host(&site);
+    let mut other = branch_protection_signoff();
+    other["subject_ref"] = json!("main");
+    for signoffs in [json!([]), json!([other])] {
+        host["branch_protection_signoffs"] = signoffs;
+        let view = preflight_view(&site, &host);
+        assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+    }
 }
 
 #[test]
@@ -3572,23 +3634,42 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let repo_dir = &site.runtime.repo_dir;
 
     // 1. 在 repo_dir 下 commit WP-F
-    let git_commit = |msg: &str| {
-        let _ = Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(repo_dir)
-            .output();
-        let _ = Command::new("git")
-            .args(["config", "user.name", "test"])
-            .current_dir(repo_dir)
-            .output();
+    let git = |args: &[&str]| {
         let out = Command::new("git")
-            .args(["commit", "--allow-empty", "-m", msg])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .current_dir(repo_dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git commit failed: {:?}", out);
+        assert!(out.status.success(), "git {args:?} failed: {:?}", out);
     };
-    git_commit("merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）");
+    // 建立 side 分支並以 --no-ff 合併，產生真正的 merge commit（主旨符合 WP-F 樣式）。
+    let base = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        .unwrap();
+    let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+    git(&["checkout", "-q", "-b", "wpf-side"]);
+    git(&[
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-m",
+        "chore: wpf side work",
+    ]);
+    git(&["checkout", "-q", &base]);
+    git(&[
+        "merge",
+        "--no-ff",
+        "-q",
+        "-m",
+        "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）",
+        "wpf-side",
+    ]);
 
     // 2. 建立 JEV key (32 字元合格 shape)
     let host_dir = repo_dir.join("host");
@@ -3597,41 +3678,42 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     fs::write(&jev_key, "0123456789abcdef0123456789abcdef\n").unwrap();
 
     // 呼叫 host collector 腳本取得 HostFacts
-    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb| -> Value {
-        let work_tmp = tempfile::tempdir().unwrap();
-        let in_dir = work_tmp.path().join("in");
-        fs::create_dir_all(&in_dir).unwrap();
+    let run_collector_cap =
+        |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb, cap: Value| -> Value {
+            let work_tmp = tempfile::tempdir().unwrap();
+            let in_dir = work_tmp.path().join("in");
+            fs::create_dir_all(&in_dir).unwrap();
 
-        // 只在 tempdir 準備容器路徑；執行真正的 Python 檢查，不固定回覆 ok。
-        let container_root = work_tmp.path().join("container");
-        let config_dir = container_root.join("etc/thala");
-        let state_dir = container_root.join("state");
-        fs::create_dir_all(&config_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::write(
-            config_dir.join("daemon.json"),
-            json!({
-                "judgment_providers": [{"monthly_cost_cap_micros": 1}],
-                "shadow_routes": {
-                    "agent_model_selection": "jev", "sizing_and_usage_forecast": "jev",
-                    "cost_control_option_evaluation": "jev", "model_capability_evidence": "jev"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let mut conn = Connection::open(state_dir.join("state.db")).unwrap();
-        thala_store::migrate::migrate(&mut conn).unwrap();
-        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
-        seed_judgment_db(&conn, db);
-        drop(conn);
+            // 只在 tempdir 準備容器路徑；執行真正的 Python 檢查，不固定回覆 ok。
+            let container_root = work_tmp.path().join("container");
+            let config_dir = container_root.join("etc/thala");
+            let state_dir = container_root.join("state");
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::write(
+                config_dir.join("daemon.json"),
+                json!({
+                    "judgment_providers": [{"monthly_cost_cap_micros": cap}],
+                    "shadow_routes": {
+                        "agent_model_selection": "jev", "sizing_and_usage_forecast": "jev",
+                        "cost_control_option_evaluation": "jev", "model_capability_evidence": "jev"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut conn = Connection::open(state_dir.join("state.db")).unwrap();
+            thala_store::migrate::migrate(&mut conn).unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            seed_judgment_db(&conn, db);
+            drop(conn);
 
-        let bin_dir = work_tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let docker_stub = bin_dir.join("docker");
-        fs::write(
-            &docker_stub,
-            r#"#!/usr/bin/env python3
+            let bin_dir = work_tmp.path().join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let docker_stub = bin_dir.join("docker");
+            fs::write(
+                &docker_stub,
+                r#"#!/usr/bin/env python3
 import os, pathlib, sys
 
 args = sys.argv[1:]
@@ -3659,19 +3741,19 @@ for path in ("/etc/thala/daemon.json", "/opt/thala/daemon.default.json", "/state
     program = program.replace(path, str(root / path.lstrip("/")))
 exec(compile(program, "<container judgment check>", "exec"))
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(
-            &docker_stub,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+            )
+            .unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(
+                &docker_stub,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
 
-        let host_root_str = jev_dir.map(|p| p.display().to_string()).unwrap_or_default();
+            let host_root_str = jev_dir.map(|p| p.display().to_string()).unwrap_or_default();
 
-        let script = format!(
-            r#"
+            let script = format!(
+                r#"
             export PATH="{}:$PATH"
             source "{}/thala-ctl.d/common.sh" 2>/dev/null || true
             source "{}/thala-ctl.d/m5.sh"
@@ -3682,29 +3764,50 @@ exec(compile(program, "<container judgment check>", "exec"))
             thala_ctl_m5_check_judgment > "$work/in/judgment"
             thala_ctl_m5_write_facts "$work"
             "#,
-            bin_dir.display(),
-            ctl_root.display(),
-            ctl_root.display(),
-            work_tmp.path().display(),
-            host_root_str,
-            work_repo.display()
-        );
-        let out = Command::new("bash")
-            .arg("-c")
-            .arg(&script)
-            .env("HOME", work_tmp.path())
-            .env("THALA_TEST_JUDGMENT_ROOT", &container_root)
-            .current_dir(work_repo)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "collector stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
+                bin_dir.display(),
+                ctl_root.display(),
+                ctl_root.display(),
+                work_tmp.path().display(),
+                host_root_str,
+                work_repo.display()
+            );
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .env("HOME", work_tmp.path())
+                .env("THALA_TEST_JUDGMENT_ROOT", &container_root)
+                .current_dir(work_repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "collector stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
 
+    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb| -> Value {
+        run_collector_cap(work_repo, jev_dir, db, json!(1))
+    };
+    // m5-owner-58：cap 接受正整數或字串 "unlimited"；0、負數、其他字串一律關閉。
+    for (cap, expect) in [
+        (json!("unlimited"), true),
+        (json!(5_000_000), true),
+        (json!(0), false),
+        (json!(-1), false),
+        (json!("Unlimited"), false),
+        (json!(""), false),
+        (json!("1"), false),
+        (json!(true), false),
+    ] {
+        let facts = run_collector_cap(repo_dir, Some(&host_dir), JudgmentDb::Answer, cap.clone());
+        assert_eq!(
+            facts.get("judgment"),
+            Some(&json!(expect)),
+            "cap={cap}: {facts}"
+        );
+    }
     let collector_facts = run_collector(repo_dir, Some(&host_dir), JudgmentDb::Answer);
     assert_eq!(
         collector_facts.get("flaky_prerequisite_merged"),
@@ -9278,4 +9381,107 @@ fn m5_frz_install_requires_ready_preflight_matching_build() {
     ]);
     let (output, rows) = attempt(&site, &bundle);
     assert_installed(&output, rows, "J13 全 PASS 後安裝");
+}
+
+/// WP-F merge 在 HEAD 之前超過 500 個 commit 時，flaky 採集仍須判 true（不得設固定深度）；
+/// 反例：歷史中沒有 WP-F merge 時判 false。
+#[test]
+fn m5_pre1_flaky_collector_has_no_fixed_history_depth() {
+    let ctl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
+    let run = |with_wpf: bool| -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let docker_stub = bin_dir.join("docker");
+        fs::write(&docker_stub, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &docker_stub,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        // 以 fast-import 一次建立約 700 個 commit：根 commit、side 分支 commit，
+        // 再於 main 建立真正的 merge commit（兩個 parent），其後接 697 個一般 commit。
+        // 正例：merge 主旨含 WP-F 名稱；反例：merge 只在內文提及 WP-F，主旨不符。
+        let mut stream = String::new();
+        let commit = |branch: &str, mark: Option<u32>, ts: u64, msg: &str, extra: &str| {
+            let mark_line = mark.map(|m| format!("mark :{m}\n")).unwrap_or_default();
+            format!(
+                "commit refs/heads/{branch}\n{mark_line}committer t <t@example.com> {ts} +0000\ndata {}\n{msg}\n{extra}\n",
+                msg.len()
+            )
+        };
+        stream.push_str(&commit("main", Some(1), 1_700_000_000, "chore: root", ""));
+        stream.push_str(&commit(
+            "side",
+            Some(2),
+            1_700_000_001,
+            "chore: side work",
+            "from :1\n",
+        ));
+        let merge_msg = if with_wpf {
+            "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）".to_string()
+        } else {
+            "merge: unrelated side work\n\n內文提及 m5-flaky-carryover 與 WP-F 但主旨不符"
+                .to_string()
+        };
+        stream.push_str(&commit(
+            "main",
+            None,
+            1_700_000_002,
+            &merge_msg,
+            "from :1\nmerge :2\n",
+        ));
+        for i in 3..700u64 {
+            stream.push_str(&commit(
+                "main",
+                None,
+                1_700_000_000 + i,
+                &format!("chore: filler {i}"),
+                "",
+            ));
+        }
+        let run_git = |args: &[&str], input: Option<&str>| {
+            let mut cmd = Command::new("git");
+            cmd.args(args).current_dir(&repo).env("HOME", tmp.path());
+            if let Some(input) = input {
+                use std::io::Write;
+                cmd.stdin(std::process::Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success(), "git {args:?} failed");
+            } else {
+                assert!(cmd.output().unwrap().status.success());
+            }
+        };
+        run_git(&["init", "-q", "-b", "main"], None);
+        run_git(&["fast-import", "--quiet"], Some(&stream));
+        run_git(&["reset", "-q", "--hard", "main"], None);
+        let script = format!(
+            "export PATH=\"{}:$PATH\"; source \"{}/thala-ctl.d/m5.sh\"; cd \"{}\"; thala_ctl_m5_check_flaky",
+            bin_dir.display(),
+            ctl_root.display(),
+            repo.display()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(
+        run(true),
+        "true",
+        "WP-F merge 深於 500 個 commit 仍須判 true"
+    );
+    assert_eq!(run(false), "false", "歷史無 WP-F merge 必須判 false");
 }

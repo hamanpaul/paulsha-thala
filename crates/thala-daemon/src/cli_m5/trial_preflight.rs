@@ -481,6 +481,12 @@ fn judgment_readiness(
 /// target 是 Thala 本次新切的 trial 分支（tip＝base_commit，只由 Thala fast-forward 推送）則不需簽註。
 const DEDICATED_TRIAL_BRANCH: &str = "m5-trial";
 
+/// D-9 共用判定（preflight 與 report 簽核表）：凍結的 target 分支名＝專用 trial 分支名即視為新切分支，
+/// 免 `BranchProtection` 簽註（三個 tip＝base_commit 由 preflight 以 host facts 另驗）。
+pub(super) fn trial_branch_is_fresh(trial_branch: &str) -> bool {
+    trial_branch == DEDICATED_TRIAL_BRANCH
+}
+
 fn trial_branch_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
@@ -501,7 +507,7 @@ fn trial_branch_readiness(
         }
     }
     // D-9：凍結的 target 分支名＝專用 trial 分支名，且三個 tip 皆＝base_commit（上方已驗）→ 視為新切分支。
-    if freeze.trial_branch == DEDICATED_TRIAL_BRANCH {
+    if trial_branch_is_fresh(&freeze.trial_branch) {
         return (
             Pass,
             "trial／inject／GitHub m5-trial tip 皆等於凍結 base_commit；trial 為本次新切分支，免 BranchProtection 簽註"

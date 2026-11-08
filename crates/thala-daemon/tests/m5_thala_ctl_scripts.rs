@@ -808,6 +808,141 @@ thala_ctl_m5_check_flaky"#,
     );
 }
 
+fn git_ok(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_init_repo(dir: &Path) {
+    git_ok(dir, &["init", "-q", "-b", "main"]);
+    git_ok(dir, &["config", "user.email", "test@example.com"]);
+    git_ok(dir, &["config", "user.name", "test"]);
+}
+
+const FLAKY_SUBJECT: &str = "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）";
+
+/// 在暫存目錄跑 `thala_ctl_m5_check_flaky`；docker stub 以 `docker_body` 決定 exec 行為。
+fn run_check_flaky(dir: &Path, docker_body: &str) -> String {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_exe(&bin.join("docker"), docker_body);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
+    let script = format!(
+        "source \"{0}/thala-ctl.d/common.sh\" 2>/dev/null || true\nsource \"{0}/thala-ctl.d/m5.sh\"\nthala_ctl_m5_check_flaky",
+        root.display()
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn m5_check_flaky_true_when_wp_f_merge_is_deep_ancestor_of_head() {
+    let dir = tempfile::tempdir().unwrap();
+    git_init_repo(dir.path());
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", FLAKY_SUBJECT],
+    );
+    // 真實形狀：WP-F merge 之後還有超過 500 個 commit（舊實作只看最近 500 個會誤判 false）。
+    let mut parent = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let tree = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD^{tree}"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    for n in 0..600 {
+        let out = Command::new("git")
+            .args(["commit-tree", &tree, "-p", &parent, "-m", &format!("c{n}")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        parent = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    }
+    git_ok(dir.path(), &["reset", "-q", "--hard", &parent]);
+    assert_eq!(
+        run_check_flaky(dir.path(), "#!/usr/bin/env bash\nexit 0\n"),
+        "true",
+        "WP-F merge 在 HEAD 祖先鏈（深於 500）上應為 true"
+    );
+}
+
+#[test]
+fn m5_check_flaky_false_when_wp_f_merge_only_on_other_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    git_init_repo(dir.path());
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", "chore: base"],
+    );
+    git_ok(dir.path(), &["checkout", "-q", "-b", "other"]);
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", FLAKY_SUBJECT],
+    );
+    git_ok(dir.path(), &["checkout", "-q", "main"]);
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", "chore: main only"],
+    );
+    assert_eq!(
+        run_check_flaky(dir.path(), "#!/usr/bin/env bash\nexit 0\n"),
+        "false",
+        "WP-F merge 只在別的分支、不在 HEAD 祖先時應為 false（docker exec 成功但無輸出亦同）"
+    );
+}
+
+#[test]
+fn m5_check_flaky_container_branch_uses_output_not_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    git_init_repo(dir.path());
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", "chore: base"],
+    );
+    let merged = "#!/usr/bin/env bash\n[[ \"$1\" == exec ]] && printf '%s\\n' merged\nexit 0\n";
+    assert_eq!(run_check_flaky(dir.path(), merged), "true");
+    let not_merged = "#!/usr/bin/env bash\nexit 0\n";
+    assert_eq!(run_check_flaky(dir.path(), not_merged), "false");
+}
+
 #[test]
 fn m5_pre_collector_detects_flaky_and_judgment_sources() {
     // 成功路徑：git 含 WP-F commit，且 host 有合法形狀的 JEV 金鑰

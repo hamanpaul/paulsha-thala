@@ -468,9 +468,7 @@ pub(crate) fn worker_tick(
                 call.outcome,
                 call.http_status,
             );
-            let mut updated_calls = matching_calls;
-            updated_calls.push(call.clone());
-            if thala_domain::judgment_provider::shadow_result_final(&updated_calls, record) {
+            if current_call_completes_shadow(&call, record) {
                 let result = thala_domain::capability::ShadowResultRecord {
                     shadow: input.id.clone(),
                     provider_id: provider_id.to_owned(),
@@ -615,6 +613,21 @@ fn terminal_call(
         deferral: None,
         recorded_seq: Seq(0),
     }
+}
+
+/// A not-yet-persisted call has no durable sequence ordering; decide convergence from that call.
+fn current_call_completes_shadow(
+    call: &JudgmentProviderCallRecord,
+    record: &JudgmentProviderRecord,
+) -> bool {
+    matches!(
+        call.outcome,
+        JudgmentCallOutcomeKind::Answer
+            | JudgmentCallOutcomeKind::NotQualified
+            | JudgmentCallOutcomeKind::Unavailable
+            | JudgmentCallOutcomeKind::PayloadRefused
+            | JudgmentCallOutcomeKind::Expired
+    ) || call.attempt >= record.max_attempts
 }
 
 fn unavailable_result(
@@ -2289,7 +2302,7 @@ mod tests {
             .expect("write input")
             .expect("new input");
         let mut record = provider_record(1_000);
-        record.max_attempts = 2;
+        record.max_attempts = 3;
         let fake = Arc::new(FakeJudgmentPort::new(
             "jev",
             record.points.clone(),
@@ -2338,6 +2351,110 @@ mod tests {
             .unwrap();
         assert_eq!(sizing.pending_results, 0);
         assert_eq!(sizing.unavailable, 1);
+    }
+
+    #[test]
+    fn m5_jpv16_retry_answer_converges_before_attempt_limit() {
+        use std::collections::BTreeMap;
+
+        use crate::judgment_provider::fake::{FakeJudgmentBehaviorKind, FakeJudgmentPort};
+        use crate::judgment_provider::ProviderTable;
+        use thala_domain::judgment_provider::JudgmentProxyEventRecord;
+
+        let connection = thala_store::connection::open_in_memory().expect("store");
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+            .expect("write claim fixture");
+        let now = now_unix_ms();
+        let mut input = sizing_input(now / 1_000 - 1);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id);
+        input.request_digest = Digest::of(&input.request);
+        let input = thala_store::write::record_shadow_input(&connection, &input)
+            .expect("write input")
+            .expect("new input");
+        let mut record = provider_record(1_000);
+        record.max_attempts = 3;
+        let mut prior_call = super::terminal_call(
+            &record,
+            &input.id,
+            JudgmentCallOutcomeKind::RateLimited,
+            1,
+            now,
+        );
+        prior_call.http_status = Some(429);
+        thala_store::write::record_judgment_provider_call(&connection, &prior_call)
+            .expect("seed rate-limited attempt");
+
+        let reply = JudgmentReply::Answer {
+            value: serde_json::json!({"size": 1}),
+            qualification: record.qualification.clone(),
+        };
+        let fake = Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [FakeJudgmentBehaviorKind::Reply {
+                    reply,
+                    outcome: JudgmentCallOutcomeKind::Answer,
+                    http_status: Some(200),
+                    input_tokens: None,
+                    output_tokens: None,
+                }],
+            )
+            .with_local_addr(Some("127.0.0.1:43210".to_owned())),
+        );
+        let table = ProviderTable::for_test(
+            vec![(fake.clone() as Arc<dyn JudgmentProviderPort>, record)],
+            BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]),
+        );
+        thala_store::write::record_judgment_proxy_event(
+            &connection,
+            &JudgmentProxyEventRecord {
+                event_id: String::new(),
+                peer_addr: "127.0.0.1:43210".to_owned(),
+                peer_uid: Some(23_013),
+                target: Some("api.typesafe.ai:443".to_owned()),
+                refusal: None,
+                upstream_local_addr: Some("172.18.0.2:39443".to_owned()),
+                upstream_remote_addr: Some("93.184.216.34:443".to_owned()),
+                opened_unix_ms: now.saturating_sub(1_000),
+                closed_unix_ms: now.saturating_add(1_000),
+                bytes_up: 1,
+                bytes_down: 1,
+                recorded_seq: Seq(0),
+            },
+        )
+        .expect("record fake proxy event");
+        let env = WorkerEnv {
+            now_unix_ms: now,
+            call_clock: Arc::new(move || now),
+            result_deadline_secs: 10_000,
+            prices: vec![],
+            priced_models: priced_models(),
+            scan_ctx: scan_context(),
+            credential_ok: Arc::new(|| true),
+            proxy_ok: Arc::new(|| true),
+        };
+
+        assert!(
+            worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env).is_empty()
+        );
+
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].attempt, calls[1].attempt), (1, 2));
+        assert_eq!(calls[0].outcome, JudgmentCallOutcomeKind::RateLimited);
+        assert_eq!(calls[1].outcome, JudgmentCallOutcomeKind::Answer);
+        let sizing = thala_store::facts::load_shadow_audit(&connection)
+            .unwrap()
+            .into_iter()
+            .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+            .unwrap();
+        assert_eq!(sizing.pending_results, 0);
+        assert_eq!(sizing.results_recorded, 1);
+        assert_eq!(fake.call_count(), 1);
     }
 
     #[test]

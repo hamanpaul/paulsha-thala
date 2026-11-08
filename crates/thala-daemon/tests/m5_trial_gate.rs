@@ -623,24 +623,28 @@ fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
                     model: Some("gemini-4-argon".into()),
                     profile: Some("vertex".into()),
                     limit: EnvelopeLimitKind::KiloTokens(10_000),
+                    share_basis_points: None,
                 },
                 HarnessEnvelopeRecord {
                     harness: HarnessKind::Claude,
                     model: Some("claude-haiku-5-5".into()),
                     profile: None,
                     limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+                    share_basis_points: None,
                 },
                 HarnessEnvelopeRecord {
                     harness: HarnessKind::Claude,
                     model: Some("claude-sonnet-5-5".into()),
                     profile: None,
                     limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+                    share_basis_points: None,
                 },
                 HarnessEnvelopeRecord {
                     harness: HarnessKind::Copilot,
                     model: Some("mai-code-1.1-flash".into()),
                     profile: None,
                     limit: EnvelopeLimitKind::Requests(100_000),
+                    share_basis_points: None,
                 },
             ],
             per_claim_job_max: 24,
@@ -1270,6 +1274,7 @@ fn s18_1_freeze_install_accepts_envelope_boundaries_and_no_copilot_zero_limit() 
             for row in &mut bundle.freeze.envelope.per_harness {
                 if row.harness == HarnessKind::Copilot {
                     row.limit = EnvelopeLimitKind::Requests(0);
+                    row.share_basis_points = Some(0);
                 }
             }
         }
@@ -1448,6 +1453,7 @@ fn lane_freeze(
                 model: Some("gemini-4-argon".into()),
                 profile: Some("vertex".into()),
                 limit: EnvelopeLimitKind::KiloTokens(10_000),
+                share_basis_points: None,
             }],
             per_claim_job_max: 24,
             warn_basis_points: 8_000,
@@ -2668,6 +2674,11 @@ fn m5_pre2_copilot_owner_disabled_fails_unless_waived_route() {
 
     let mut bundle = FreezeBundle::valid(&site);
     bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    for row in &mut bundle.freeze.envelope.per_harness {
+        if row.harness == HarnessKind::Copilot {
+            row.share_basis_points = Some(0);
+        }
+    }
     bundle.reseal();
     install_freeze_direct(&site, &bundle.freeze);
     record_egress_sample(&site, unix_ms());
@@ -3082,6 +3093,7 @@ fn m5_cdx5_preflight_full_with_codex_requires_matching_registration() {
         model: Some("gpt-6-luna".into()),
         profile: None,
         limit: EnvelopeLimitKind::Requests(100_000),
+        share_basis_points: None,
     });
     freeze.freeze_digest = freeze_digest(&freeze);
     host["freeze_draft"] = serde_json::to_value(&freeze).unwrap();
@@ -3633,23 +3645,37 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let ctl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
     let repo_dir = &site.runtime.repo_dir;
 
+    // A user-level hooksPath must not affect fixture checkout or merge operations.
+    #[cfg(unix)]
+    let external_hook_marker = {
+        use std::os::unix::fs::PermissionsExt;
+        let home = site.runtime.root.path().join("home");
+        let hook_dir = site.runtime.root.path().join("external-hooks");
+        let marker = site.runtime.root.path().join("external-hook-ran");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hook_dir.display()),
+        )
+        .unwrap();
+        let hook = hook_dir.join("post-checkout");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        marker
+    };
+
     // 1. 在 repo_dir 下 commit WP-F
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .current_dir(repo_dir)
-            .output()
-            .unwrap();
+        let out = git_command(&site.runtime, args).output().unwrap();
         assert!(out.status.success(), "git {args:?} failed: {:?}", out);
     };
     // 建立 side 分支並以 --no-ff 合併，產生真正的 merge commit（主旨符合 WP-F 樣式）。
-    let base = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(repo_dir)
+    let base = git_command(&site.runtime, &["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .unwrap();
     let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
@@ -3670,6 +3696,11 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
         "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）",
         "wpf-side",
     ]);
+    #[cfg(unix)]
+    assert!(
+        !external_hook_marker.exists(),
+        "checkout/merge 不得執行 HOME 全域 hooksPath 的 hook"
+    );
 
     // 2. 建立 JEV key (32 字元合格 shape)
     let host_dir = repo_dir.join("host");
@@ -3849,26 +3880,60 @@ exec(compile(program, "<container judgment check>", "exec"))
 
     // 失敗鏈路 A：無 WP-F commit 時退化為 fail
     let clean_repo = tempfile::tempdir().unwrap();
-    Command::new("git")
-        .args(["init"])
-        .current_dir(clean_repo.path())
-        .output()
+    let clean_repo_path = clean_repo.path().to_str().unwrap();
+    #[cfg(unix)]
+    let external_pre_commit_marker = {
+        use std::os::unix::fs::PermissionsExt;
+        let home = site.runtime.root.path().join("home");
+        let hook_dir = site.runtime.root.path().join("negative-fixture-hooks");
+        let marker = site.runtime.root.path().join("negative-fixture-hook-ran");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hook_dir.display()),
+        )
         .unwrap();
-    Command::new("git")
-        .args(["config", "user.email", "test@example.com"])
-        .current_dir(clean_repo.path())
-        .output()
+        let hook = hook_dir.join("pre-commit");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
         .unwrap();
-    Command::new("git")
-        .args(["config", "user.name", "test"])
-        .current_dir(clean_repo.path())
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "--allow-empty", "-m", "chore: ordinary commit"])
-        .current_dir(clean_repo.path())
-        .output()
-        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        marker
+    };
+    for args in [
+        vec!["-C", clean_repo_path, "init"],
+        vec![
+            "-C",
+            clean_repo_path,
+            "config",
+            "user.email",
+            "test@example.com",
+        ],
+        vec!["-C", clean_repo_path, "config", "user.name", "test"],
+        vec![
+            "-C",
+            clean_repo_path,
+            "commit",
+            "--allow-empty",
+            "-m",
+            "chore: ordinary commit",
+        ],
+    ] {
+        let output = git_command(&site.runtime, &args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "isolated git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[cfg(unix)]
+    assert!(
+        !external_pre_commit_marker.exists(),
+        "negative fixture init/config/commit must not run HOME core.hooksPath"
+    );
 
     let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir), JudgmentDb::Answer);
     assert_eq!(
@@ -3983,6 +4048,7 @@ fn complete_route_envelope_rows(
                 model: Some(model.into()),
                 profile: profile.map(str::to_owned),
                 limit,
+                share_basis_points: None,
             });
         }
     }
@@ -4016,6 +4082,7 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
         model: Some("gemini-4-argon".into()),
         profile: Some("vertex".into()),
         limit,
+        share_basis_points: None,
     };
     // (8 + 4) * 125 jobs * 80 tokens * 2 arms * 1.3 = 312,000 tokens.
     let (outcome, detail) = check(
@@ -4041,9 +4108,10 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
 
     let copilot_envelope = |limit| HarnessEnvelopeRecord {
         harness: HarnessKind::Copilot,
-        model: Some("gpt-5.4".into()),
+        model: Some("mai-code-1.1-flash".into()),
         profile: None,
         limit,
+        share_basis_points: None,
     };
     let (outcome, _) = check(
         vec![copilot_envelope(EnvelopeLimitKind::Requests(3_899))],
@@ -4058,26 +4126,22 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     );
     assert_eq!(outcome, "pass", "Requests 邊界相等應通過");
 
+    let mut no_copilot_row = copilot_envelope(EnvelopeLimitKind::Requests(0));
+    no_copilot_row.share_basis_points = Some(0);
     let (outcome, _) = check(
         vec![
             pi_envelope(EnvelopeLimitKind::KiloTokens(312)),
-            copilot_envelope(EnvelopeLimitKind::Requests(0)),
+            no_copilot_row,
         ],
         RouteVersionKind::NoCopilot,
         Some(json!([copilot_route_waiver()])),
     );
     assert_eq!(outcome, "pass", "NoCopilot 路由的 Copilot 不計入");
 
-    let (outcome, detail) = check(
-        vec![HarnessEnvelopeRecord {
-            harness: HarnessKind::Claude,
-            model: Some("haiku".into()),
-            profile: None,
-            limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(6_000),
-        }],
-        RouteVersionKind::Full,
-        None,
-    );
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.envelope.claude_kilo_tokens_per_basis_point.clear();
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({}));
     assert_eq!(outcome, "fail", "未定義轉換必須 fail-closed");
     assert!(detail.contains("WeeklyQuotaBasisPoints"), "{detail}");
 
@@ -4095,6 +4159,267 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
         "缺少 Sonnet reviewer 包絡列應使 preflight 失敗：{view}"
     );
     assert!(detail.contains("claude-sonnet-5-5"), "{detail}");
+}
+
+fn quota_readiness_for_freeze(
+    mut freeze: MeasurementFreezeRecord,
+    host_overrides: Value,
+) -> (String, String) {
+    let site = Site::new(true);
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    record_egress_sample(&site, unix_ms());
+    let mut host = preflight_host(&site);
+    if let (Some(dst), Some(src)) = (host.as_object_mut(), host_overrides.as_object()) {
+        dst.extend(src.clone());
+    }
+    let view = preflight_view(&site, &host);
+    preflight_check(&view, "quota_snapshot")
+}
+
+fn no_copilot_two_share_freeze(pi_share: u16, claude_share: u16) -> MeasurementFreezeRecord {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.route_version = RouteVersionKind::NoCopilot;
+    freeze.envelope.per_harness.retain(|row| {
+        row.harness != HarnessKind::Copilot
+            && !(row.harness == HarnessKind::Claude
+                && row.model.as_deref() == Some("claude-sonnet-5-5"))
+    });
+    for row in &mut freeze.envelope.per_harness {
+        if row.harness == HarnessKind::Claude {
+            // A shared Claude row covers the frozen Haiku and Sonnet routes.
+            let mut row_wire = serde_json::to_value(&*row).unwrap();
+            row_wire["model"] = Value::Null;
+            *row = serde_json::from_value(row_wire).unwrap();
+        }
+    }
+    for rate in freeze
+        .envelope
+        .claude_kilo_tokens_per_basis_point
+        .values_mut()
+    {
+        *rate = 100;
+    }
+    let mut wire = serde_json::to_value(&freeze).unwrap();
+    let rows = wire["envelope"]["per_harness"].as_array_mut().unwrap();
+    for row in rows {
+        let share = if row["harness"] == "pi" {
+            pi_share
+        } else {
+            claude_share
+        };
+        row["share_basis_points"] = json!(share);
+    }
+    let mut freeze: MeasurementFreezeRecord = serde_json::from_value(wire).unwrap();
+    freeze.envelope.per_harness.iter_mut().for_each(|row| {
+        if row.harness == HarnessKind::Pi {
+            row.limit = EnvelopeLimitKind::KiloTokens(156);
+        } else {
+            row.limit = EnvelopeLimitKind::WeeklyQuotaBasisPoints(2);
+        }
+    });
+    freeze.freeze_digest = freeze_digest(&freeze);
+    freeze
+}
+
+#[test]
+fn m5_wp18_envelope_share_per_row_pass_and_fail() {
+    let pass = no_copilot_two_share_freeze(5_000, 5_000);
+    let (outcome, detail) = quota_readiness_for_freeze(pass, json!({}));
+    assert_eq!(outcome, "pass", "各列只比較自己一半需求：{detail}");
+    assert!(detail.contains("5000"), "需列明份量：{detail}");
+
+    let fail = no_copilot_two_share_freeze(8_000, 2_000);
+    let (outcome, detail) = quota_readiness_for_freeze(fail, json!({}));
+    assert_eq!(outcome, "fail", "80% 的 Pi 需求超過該列上限：{detail}");
+    assert!(detail.contains("pi"), "需指出失敗列：{detail}");
+    assert!(detail.contains("8000"), "需列明份量：{detail}");
+
+    let mut weekly_quota = no_copilot_two_share_freeze(2_000, 8_000);
+    weekly_quota
+        .envelope
+        .per_harness
+        .iter_mut()
+        .find(|row| row.harness == HarnessKind::Claude)
+        .unwrap()
+        .limit = EnvelopeLimitKind::WeeklyQuotaBasisPoints(3);
+    weekly_quota.freeze_digest = freeze_digest(&weekly_quota);
+    let (outcome, detail) = quota_readiness_for_freeze(weekly_quota, json!({}));
+    assert_eq!(outcome, "pass", "312000 tokens × 80% 應需求 3 bp：{detail}");
+    assert!(
+        detail.contains("claude:<shared> share_basis_points=8000 demand=3 weekly_quota_basis_points limit=3 weekly_quota_basis_points"),
+        "Claude 週額度必須先縮放千 token 需求，再換算週額度：{detail}"
+    );
+
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    for row in &mut freeze.envelope.per_harness {
+        row.limit = match row.limit {
+            EnvelopeLimitKind::KiloTokens(_) => EnvelopeLimitKind::KiloTokens(156),
+            EnvelopeLimitKind::Requests(_) => EnvelopeLimitKind::Requests(1_000),
+            EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
+                EnvelopeLimitKind::WeeklyQuotaBasisPoints(2)
+            }
+        };
+    }
+    let mut wire = serde_json::to_value(&freeze).unwrap();
+    for row in wire["envelope"]["per_harness"].as_array_mut().unwrap() {
+        row["share_basis_points"] = json!(2_500);
+    }
+    let freeze = serde_json::from_value(wire).unwrap();
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({}));
+    assert_eq!(
+        outcome, "pass",
+        "copilot Requests 應依 25% 份量計算：{detail}"
+    );
+    assert!(
+        detail.contains("copilot:mai-code-1.1-flash share_basis_points=2500 demand=975 requests limit=1000 requests"),
+        "Requests 須列份量、需求和上限：{detail}"
+    );
+}
+
+#[test]
+fn m5_wp18_envelope_share_sum_below_10000_fails() {
+    let freeze = no_copilot_two_share_freeze(4_000, 4_000);
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({}));
+    assert_eq!(outcome, "fail", "份量總和不足必須阻擋：{detail}");
+    assert!(detail.contains("2000"), "訊息需明示缺少份量：{detail}");
+}
+
+#[test]
+fn m5_wp18_envelope_route_token_p90_overrides_global() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze
+        .envelope
+        .per_harness
+        .iter_mut()
+        .find(|row| row.harness == HarnessKind::Pi)
+        .unwrap()
+        .limit = EnvelopeLimitKind::KiloTokens(500);
+    let freeze = freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({"tokens_per_job_p90_by_route":{"pi:gemini-4-argon":200}}),
+    );
+    assert_eq!(outcome, "fail", "route p90=200 應覆蓋全域 80：{detail}");
+    assert!(
+        detail.contains("demand=780 kilo_tokens"),
+        "應列出 route p90 對應需求：{detail}"
+    );
+
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze
+        .envelope
+        .per_harness
+        .iter_mut()
+        .find(|row| row.harness == HarnessKind::Pi)
+        .unwrap()
+        .limit = EnvelopeLimitKind::KiloTokens(312);
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({"tokens_per_job_p90_by_route":{"pi:gemini-4-argon":0}}),
+    );
+    assert_eq!(outcome, "pass", "無效 route p90 應回退有效全域值：{detail}");
+    assert!(
+        detail.contains("pi:gemini-4-argon") && detail.contains("回退全域值"),
+        "需記錄無效 route p90 鍵並指出回退：{detail}"
+    );
+    assert!(
+        detail.contains("demand=312 kilo_tokens") && detail.contains("limit=312 kilo_tokens"),
+        "有效全域 p90=80 應形成 312 kt 需求並通過：{detail}"
+    );
+
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({
+            "tokens_per_job_p90": 0,
+            "tokens_per_job_p90_by_route":{"pi:gemini-4-argon":80}
+        }),
+    );
+    assert_eq!(
+        outcome, "fail",
+        "全域 token p90=0 必須 fail-closed：{detail}"
+    );
+    assert!(
+        detail.contains("tokens_per_job_p90=0"),
+        "需指出全域零值：{detail}"
+    );
+
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({
+            "tokens_per_job_p90": 0,
+            "tokens_per_job_p90_by_route":{"pi:gemini-4-argon":"invalid"}
+        }),
+    );
+    assert_eq!(
+        outcome, "fail",
+        "無效 route override 且全域回退 p90=0 必須 fail-closed：{detail}"
+    );
+    assert!(
+        detail.contains("tokens_per_job_p90=0") && detail.contains("pi:gemini-4-argon"),
+        "需列出零回退值與無效 route 鍵：{detail}"
+    );
+
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({"jobs_per_item_p90":0}));
+    assert_eq!(
+        outcome, "fail",
+        "全域 jobs p90=0 必須 fail-closed：{detail}"
+    );
+    assert!(
+        detail.contains("jobs_per_item_p90=0"),
+        "需指出全域零值：{detail}"
+    );
+}
+
+#[test]
+fn m5_wp18_envelope_rejects_share_outside_frozen_roster() {
+    let mut freeze = no_copilot_two_share_freeze(5_000, 5_000);
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Agy,
+        model: Some("outside-roster".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::KiloTokens(100_000),
+        share_basis_points: Some(10_000),
+    });
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({}));
+    assert_eq!(
+        outcome, "fail",
+        "roster 外份量不得補足凍結路由需求：{detail}"
+    );
+    assert!(
+        detail.contains("agy:outside-roster"),
+        "需列出 roster 外列：{detail}"
+    );
+}
+
+#[test]
+fn m5_wp18_envelope_legacy_freeze_without_share_unchanged() {
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let legacy_wire = serde_json::to_value(&freeze).unwrap();
+    assert!(legacy_wire["envelope"]["per_harness"][0]
+        .get("share_basis_points")
+        .is_none());
+    let legacy_freeze: MeasurementFreezeRecord =
+        serde_json::from_value(legacy_wire).expect("舊凍結缺少 share 欄仍可載入");
+    assert!(legacy_freeze
+        .envelope
+        .per_harness
+        .iter()
+        .all(|row| row.share_basis_points.is_none()));
+    let (outcome, detail) = quota_readiness_for_freeze(legacy_freeze, json!({}));
+    assert_eq!(outcome, "pass", "舊凍結未帶欄位應沿用 10000：{detail}");
+    assert!(detail.contains("10000"), "需明示 legacy 份量：{detail}");
 }
 
 #[test]
@@ -4702,6 +5027,7 @@ fn account_envelope_rows() -> Vec<HarnessEnvelopeRecord> {
         model: Some(model.into()),
         profile: profile.map(str::to_owned),
         limit: EnvelopeLimitKind::Requests(100),
+        share_basis_points: None,
     })
     .collect()
 }
@@ -5134,6 +5460,7 @@ fn claude_marker_exhausted(snapshot: Option<(Option<u8>, Option<u64>)>, marker_u
         model: Some("claude-haiku-5-5".into()),
         profile: None,
         limit: EnvelopeLimitKind::Requests(100),
+        share_basis_points: None,
     }];
     bundle.reseal();
     install_freeze_direct(&site, &bundle.freeze);
@@ -5209,12 +5536,14 @@ fn m5_env_copilot_zero_limit_skipped_under_no_copilot() {
             model: Some("gemini-4-argon".into()),
             profile: Some("vertex".into()),
             limit: EnvelopeLimitKind::Requests(100),
+            share_basis_points: None,
         },
         HarnessEnvelopeRecord {
             harness: HarnessKind::Copilot,
             model: Some("mai-code-1.1-flash".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(0),
+            share_basis_points: None,
         },
     ];
     freeze.freeze_digest = freeze_digest(&freeze);
@@ -5321,6 +5650,7 @@ fn m5_env_no_copilot_job_usage_refuses_and_closes_gates_with_or_without_row() {
                 model: Some("mai-code-1.1-flash".into()),
                 profile: None,
                 limit: EnvelopeLimitKind::Requests(0),
+                share_basis_points: None,
             });
         }
         freeze.freeze_digest = freeze_digest(&freeze);
@@ -6019,6 +6349,7 @@ fn m5_bm3_unobservable_claude_control_uses_subscription_reservation() {
         model: None,
         profile: None,
         limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(1_000),
+        share_basis_points: None,
     }];
     let model = AgentModel {
         harness: "claude".into(),
@@ -6052,6 +6383,7 @@ fn m5_bm3_unobservable_copilot_control_uses_reserved_request_not_sample_counter(
         model: None,
         profile: None,
         limit: EnvelopeLimitKind::Requests(10),
+        share_basis_points: None,
     }];
     freeze.freeze_digest = freeze_digest(&freeze);
     install_freeze_direct(&site, &freeze);
@@ -7218,12 +7550,14 @@ fn m5_env6_cli_status_detects_account_exhaustion_and_auto_suspends() {
             model: Some("claude-haiku-5-5".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(100),
+            share_basis_points: None,
         },
         HarnessEnvelopeRecord {
             harness: HarnessKind::Copilot,
             model: Some("mai-code-1.1-flash".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(100),
+            share_basis_points: None,
         },
     ]);
     bundle.reseal();
@@ -7310,6 +7644,7 @@ fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
         model: Some("claude-haiku-5-5".into()),
         profile: None,
         limit: EnvelopeLimitKind::Requests(100),
+        share_basis_points: None,
     }];
     bundle
         .freeze
@@ -7320,6 +7655,7 @@ fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
             model: Some("gemini-4-argon".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(100),
+            share_basis_points: None,
         });
     // Copilot 耗盡標記的 job 用量也須有對應列。
     bundle
@@ -7331,6 +7667,7 @@ fn m5_env6_cli_status_claude_quota_snapshot_exhausted_triggers_suspend() {
             model: Some("mai-code-1.1-flash".into()),
             profile: None,
             limit: EnvelopeLimitKind::Requests(100),
+            share_basis_points: None,
         });
     bundle.reseal();
     install_freeze_direct(&site, &bundle.freeze);
@@ -8245,6 +8582,7 @@ fn claude_weekly_freeze(
         model: Some("claude-haiku-5-5".into()),
         profile: None,
         limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit),
+        share_basis_points: None,
     }];
     freeze.envelope.claude_kilo_tokens_per_basis_point.clear();
     if let Some(rate) = rate {
@@ -8313,6 +8651,7 @@ fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
         model: Some("gemini-4-argon".into()),
         profile: Some("vertex".into()),
         limit: EnvelopeLimitKind::Requests(100),
+        share_basis_points: None,
     });
     // 隔離計量的反例 job 也須有自己的包絡列；各為 10%，不得併入第一列或觸發暫停。
     freeze.envelope.per_harness.extend([
@@ -8321,12 +8660,14 @@ fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
             model: Some("reviewer-model".into()),
             profile: None,
             limit: EnvelopeLimitKind::KiloTokens(10_000),
+            share_basis_points: None,
         },
         HarnessEnvelopeRecord {
             harness: HarnessKind::Pi,
             model: Some("claude-haiku-5-5".into()),
             profile: None,
             limit: EnvelopeLimitKind::KiloTokens(10_000),
+            share_basis_points: None,
         },
     ]);
     freeze.freeze_digest = freeze_digest(&freeze);
@@ -8478,6 +8819,7 @@ fn m5_env4_distinct_claude_model_rows_keep_separate_high_water() {
         model: Some("claude-sonnet-5-5".into()),
         profile: None,
         limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(100),
+        share_basis_points: None,
     });
     freeze.freeze_digest = freeze_digest(&freeze);
     install_freeze_direct(&site, &freeze);
@@ -8526,6 +8868,7 @@ fn m5_env3_resume_keeps_distinct_claude_model_high_water_separate() {
         model: Some("claude-sonnet-5-5".into()),
         profile: None,
         limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(100),
+        share_basis_points: None,
     });
     freeze.freeze_digest = freeze_digest(&freeze);
     install_freeze_direct(&site, &freeze);

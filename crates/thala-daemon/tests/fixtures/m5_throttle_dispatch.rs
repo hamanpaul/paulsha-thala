@@ -366,6 +366,7 @@ fn m5_thr4_core_tick_crosses_suspend_threshold_without_new_terminal_once() {
         model: Some("claude-haiku-5-5".into()),
         profile: None,
         limit: EnvelopeLimitKind::KiloTokens(10_000),
+        share_basis_points: None,
     });
     freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
     // Historical terminal time lets the real tick advance by at least two

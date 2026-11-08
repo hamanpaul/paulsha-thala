@@ -1303,6 +1303,7 @@ mod usage_attribution_tests {
             model: model.map(str::to_string),
             profile: profile.map(str::to_string),
             limit: EnvelopeLimitKind::KiloTokens(10_000),
+            share_basis_points: None,
         }
     }
 

@@ -688,6 +688,62 @@ fn m5_pre4_vertex_key_shape_check_reports_bool_only() {
 }
 
 #[test]
+fn m5_wp18_host_loads_optional_route_token_p90_values() {
+    for (name, route_values, expected) in [
+        (
+            "present",
+            Some(serde_json::json!({"pi:gemini-4-argon": 160})),
+            Some(serde_json::json!({"pi:gemini-4-argon": 160})),
+        ),
+        ("missing", None, None),
+        (
+            "invalid",
+            Some(serde_json::json!({
+                "pi:gemini-4-argon": 0,
+                "codex:gpt-6-luna": "bad"
+            })),
+            Some(serde_json::json!({
+                "pi:gemini-4-argon": 0,
+                "codex:gpt-6-luna": "bad"
+            })),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("prj_pri/thala-model-eval/v1");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("summary.json"),
+            serde_json::json!({
+                "jobs_per_item_p90": 125,
+                "tokens_per_job_p90": 80
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut p90 = serde_json::json!({
+            "jobs_per_item_p90": 125,
+            "tokens_per_job_p90": 80
+        });
+        if let Some(values) = route_values {
+            p90["tokens_per_job_p90_by_route"] = values;
+        }
+        fs::write(model_dir.join("p90.json"), p90.to_string()).unwrap();
+
+        let run = run_m5(dir.path(), &["m5", "preflight"]);
+        assert_eq!(run.code, 3, "{name}: {} {}", run.stdout, run.stderr);
+        let facts: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("docker.stdin")).unwrap()).unwrap();
+        assert_eq!(
+            facts.get("tokens_per_job_p90_by_route"),
+            expected.as_ref(),
+            "{name}: route-specific p90 should be forwarded unchanged for daemon validation: {facts}"
+        );
+        assert_eq!(facts["jobs_per_item_p90"], 125, "{name}");
+        assert_eq!(facts["tokens_per_job_p90"], 80, "{name}");
+    }
+}
+
+#[test]
 fn m5_ctl_pair_run_reports_not_implemented() {
     let dir = tempfile::tempdir().unwrap();
     let run = run_m5(dir.path(), &["m5", "pair-run", "--issue", "1"]);

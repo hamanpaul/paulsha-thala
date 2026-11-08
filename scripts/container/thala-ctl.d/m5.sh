@@ -218,6 +218,8 @@ if registry_path.is_file():
         facts["issue_registry"] = registry
 
 home = pathlib.Path.home()
+route_tokens_by_route = {}
+has_route_tokens_by_route = False
 for name in ("summary.json", "p90.json"):
     path = home / "prj_pri" / "thala-model-eval" / "v1" / name
     if not path.is_file() or path.is_symlink():
@@ -230,9 +232,16 @@ for name in ("summary.json", "p90.json"):
         continue
     jobs, tokens = data.get("jobs_per_item_p90"), data.get("tokens_per_job_p90")
     if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0 and isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
-        facts["jobs_per_item_p90"] = jobs
-        facts["tokens_per_job_p90"] = tokens
-        break
+        facts.setdefault("jobs_per_item_p90", jobs)
+        facts.setdefault("tokens_per_job_p90", tokens)
+    route_tokens = data.get("tokens_per_job_p90_by_route")
+    if isinstance(route_tokens, dict):
+        # Keep entries intact so the daemon can ignore invalid per-route values, fall back
+        # to the global p90 and report which key was invalid. Summary and p90 may each add keys.
+        route_tokens_by_route.update(route_tokens)
+        has_route_tokens_by_route = True
+if has_route_tokens_by_route:
+    facts["tokens_per_job_p90_by_route"] = route_tokens_by_route
 
 egress = read("egress_status")
 start = egress.find("{")

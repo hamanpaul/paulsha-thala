@@ -75,7 +75,8 @@ pub(crate) fn spawn_shadow_worker(
 ) -> std::io::Result<thread::JoinHandle<()>> {
     let path = std::path::PathBuf::from(&config.paths.state_db);
     let poll = Duration::from_secs(config.shadow_poll_secs.max(1));
-    let call_enabled = config.shadow_recording && !table.ports.is_empty();
+    // 無已註冊 provider 時仍跑 worker_tick：輸入到期收尾不依賴可呼叫的 provider（§10.3(4)、§10.5(3)）。
+    let call_enabled = config.shadow_recording;
     env.result_deadline_secs = config.shadow_result_deadline_secs;
     thread::Builder::new()
         .name("shadow-worker".into())
@@ -283,26 +284,30 @@ pub(crate) fn worker_tick(
             ));
         }
     }
+    doctors.extend(expire_unrouted_inputs(connection, table, state, env));
     let mut candidates = Vec::new();
 
     // Read one oldest input for each configured route, then choose the globally oldest candidate.
     // This bounds the round to one provider call even when several points are routed.
     for (&point, provider_id) in &table.routes {
-        let inputs =
-            match thala_store::facts::load_unconverged_shadow_inputs(connection, provider_id, 1) {
-                Ok(inputs) => inputs,
-                Err(_) => {
-                    doctors.push(worker_doctor(
-                        thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                        "無法讀取未收斂的判斷輸入",
-                    ));
-                    continue;
-                }
-            };
+        let inputs = match thala_store::facts::load_unconverged_shadow_inputs(
+            connection,
+            provider_id,
+            u32::MAX,
+        ) {
+            Ok(inputs) => inputs,
+            Err(_) => {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                    "無法讀取未收斂的判斷輸入",
+                ));
+                continue;
+            }
+        };
+        // 較舊的其他決策點（例如無路由、等待到期者）不得擋住本路由的輸入。
         if let Some(input) = inputs
             .into_iter()
-            .next()
-            .filter(|input| input.request.point == point)
+            .find(|input| input.request.point == point)
         {
             candidates.push((input, (point, provider_id.clone())));
         }
@@ -335,6 +340,7 @@ pub(crate) fn worker_tick(
         }
         other => other,
     };
+    let route_callable = route.is_ok();
     let (usage_calls, usage_cost) = match thala_store::facts::judgment_provider_usage(
         connection,
         &provider_id,
@@ -357,8 +363,9 @@ pub(crate) fn worker_tick(
         env.now_unix_ms / 1_000,
         env.result_deadline_secs,
         &state.backoff,
-        (env.credential_ok)(),
-        (env.proxy_ok)(),
+        // 無可呼叫 provider 時不檢查憑證與代理（兩者只在要連網時才有意義）。
+        route_callable && (env.credential_ok)(),
+        route_callable && (env.proxy_ok)(),
         &env.priced_models,
         &env.scan_ctx,
     );
@@ -368,9 +375,8 @@ pub(crate) fn worker_tick(
             state.backoff.record_deferral(&input.id, reason);
         }
         WorkerStep::WriteExpired { deferral } => {
-            let Some((_, record)) = table.route(point).ok() else {
-                return doctors;
-            };
+            // 無已註冊 provider 時用佔位身分收尾，輸入不會永久 pending。
+            let record = &expiry_record(table, &provider_id);
             let now = env.now_unix_ms;
             let mut call =
                 terminal_call(record, &input.id, JudgmentCallOutcomeKind::Expired, 0, now);
@@ -498,6 +504,86 @@ pub(crate) fn worker_tick(
     }
     doctors
 }
+
+/// 到期終態列需要的識別資料：provider 已註冊（含停用）用設定列；未註冊或無路由時用固定佔位。
+/// 佔位只填 CHECK 要求的非空欄位（kind 只有 `jev`），不代表任何可呼叫的 provider。
+fn expiry_record(table: &ProviderTable, provider_id: &str) -> JudgmentProviderRecord {
+    if let Some(record) = table.records.get(provider_id) {
+        return record.clone();
+    }
+    let placeholder = "unregistered".to_owned();
+    JudgmentProviderRecord {
+        provider_id: provider_id.to_owned(),
+        kind: thala_domain::judgment_provider::JudgmentProviderKind::Jev,
+        endpoint_url: None,
+        model: placeholder.clone(),
+        qualification: thala_domain::judgment::QualificationKey {
+            model_rev: placeholder.clone(),
+            criteria_rev: placeholder.clone(),
+            schema_rev: placeholder.clone(),
+            domain: placeholder.clone(),
+            dataset_rev: placeholder.clone(),
+        },
+        question_revision: placeholder.clone(),
+        credential_file: placeholder,
+        points: BTreeSet::new(),
+        timeout_ms: 0,
+        connect_timeout_ms: 0,
+        max_attempts: 1,
+        max_calls_per_hour: 0,
+        monthly_cost_cap_micros: None,
+        per_call_upper_bound_micros: 0,
+    }
+}
+
+/// `shadow_routes` 沒有路由的決策點：輸入永遠不會被呼叫，只在逾 deadline 時以 Expired 收尾
+/// （deferral＝`Disabled`），讓 T4 的 `pending_results` 歸零。未逾期者不動。
+fn expire_unrouted_inputs(
+    connection: &rusqlite::Connection,
+    table: &ProviderTable,
+    state: &mut WorkerState,
+    env: &WorkerEnv,
+) -> Vec<DoctorEntry> {
+    let mut doctors = Vec::new();
+    let inputs = match thala_store::facts::load_unconverged_shadow_inputs(
+        connection,
+        UNROUTED_PROVIDER_ID,
+        u32::MAX,
+    ) {
+        Ok(inputs) => inputs,
+        Err(_) => {
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                "無法讀取未收斂的判斷輸入",
+            ));
+            return doctors;
+        }
+    };
+    let now = env.now_unix_ms;
+    let record = expiry_record(table, UNROUTED_PROVIDER_ID);
+    for input in inputs {
+        if table.routes.contains_key(&input.request.point)
+            || (now / 1_000).saturating_sub(input.recorded_unix) < env.result_deadline_secs
+        {
+            continue;
+        }
+        let mut call = terminal_call(&record, &input.id, JudgmentCallOutcomeKind::Expired, 0, now);
+        call.deferral = Some(JudgmentCallDeferralReason::Disabled);
+        let result = unavailable_result(&input, &record, now / 1_000);
+        if thala_store::write::record_judgment_shadow_result(connection, &call, &result).is_err() {
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::ShadowWriteFailed,
+                "無法記錄已逾期的判斷輸入",
+            ));
+        } else {
+            state.backoff.clear_deferral(&input.id);
+        }
+    }
+    doctors
+}
+
+/// 無路由輸入的終態列所用的 provider_id（佔位，不是設定列）。
+const UNROUTED_PROVIDER_ID: &str = "unrouted";
 
 fn terminal_call(
     record: &JudgmentProviderRecord,
@@ -2478,6 +2564,178 @@ mod tests {
                 .pending_results,
             0
         );
+    }
+
+    /// 到期收尾測試共用：記一筆已逾期的 sizing 輸入，回傳其 id。
+    fn record_expired_sizing_input(
+        connection: &rusqlite::Connection,
+        facts: &thala_domain::facts::ClaimFacts,
+        now_ms: u64,
+    ) -> String {
+        let mut input = sizing_input(now_ms / 1_000 - 20_000);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id.clone());
+        input.request_digest = Digest::of(&input.request);
+        thala_store::write::record_shadow_input(connection, &input)
+            .expect("write input")
+            .expect("new input")
+            .id
+    }
+
+    fn assert_expired_and_converged(connection: &rusqlite::Connection, shadow: &str) {
+        let calls = thala_store::facts::load_judgment_provider_calls(connection).unwrap();
+        let call = calls
+            .iter()
+            .find(|call| call.shadow == shadow)
+            .expect("到期列");
+        assert_eq!(call.outcome, JudgmentCallOutcomeKind::Expired);
+        assert_eq!(call.attempt, 0);
+        assert!(call.deferral.is_some());
+        let sizing = thala_store::facts::load_shadow_audit(connection)
+            .unwrap()
+            .into_iter()
+            .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+            .unwrap();
+        assert_eq!(sizing.pending_results, 0);
+        assert_eq!(
+            sizing
+                .missing_results
+                .get(&JudgmentCallOutcomeKind::Expired),
+            Some(&1)
+        );
+    }
+
+    /// astra#2：無路由、路由指向未註冊列、單列停用三種情況，逾 deadline 的輸入都以 Expired 收斂。
+    #[test]
+    fn m5_wp14_worker_expires_without_callable_provider() {
+        let record = provider_record(1_000);
+        let routed = BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]);
+        let cases: Vec<(&str, ProviderTable, JudgmentCallDeferralReason)> = vec![
+            (
+                "空路由",
+                empty_table(),
+                JudgmentCallDeferralReason::Disabled,
+            ),
+            (
+                "全表未註冊",
+                ProviderTable::for_test(vec![], routed.clone()),
+                JudgmentCallDeferralReason::ProviderNotRegistered,
+            ),
+            (
+                "單列停用",
+                {
+                    let fake = Arc::new(FakeJudgmentPort::new(
+                        "jev",
+                        record.points.clone(),
+                        record.qualification.clone(),
+                        [],
+                    ));
+                    let mut table = ProviderTable::for_test(
+                        vec![(fake as Arc<dyn JudgmentProviderPort>, record.clone())],
+                        routed.clone(),
+                    );
+                    table.disable("jev");
+                    table
+                },
+                JudgmentCallDeferralReason::ProviderNotRegistered,
+            ),
+        ];
+        for (name, table, _expected) in cases {
+            let (_dir, connection, facts) = worker_store();
+            let now = now_unix_ms();
+            let shadow = record_expired_sizing_input(&connection, &facts, now);
+            let env = worker_env(now, BTreeSet::new(), scan_context());
+            let mut state = WorkerState::default();
+            let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+            assert!(doctors.is_empty(), "{name}: {doctors:?}");
+            assert_expired_and_converged(&connection, &shadow);
+            // 再跑一輪不得重複寫列。
+            assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+            assert_eq!(
+                store_count(&connection, "judgment_provider_calls"),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    /// 未逾期且無路由的輸入維持 pending，不得提早收尾；也不得擋住同時存在的已路由輸入。
+    #[test]
+    fn m5_wp14_worker_unrouted_input_not_expired_early_and_does_not_block_routed() {
+        let (_dir, connection, facts) = worker_store();
+        let now = now_unix_ms();
+        // 較舊但尚未逾期的無路由輸入（點為 CostControlOptionEvaluation）。
+        let mut unrouted = sizing_input(now / 1_000 - 100);
+        unrouted.claim = facts.claim.id.clone();
+        unrouted.request.point = JudgmentPoint::CostControlOptionEvaluation;
+        unrouted.request.claim = Some(facts.claim.id.clone());
+        unrouted.request_digest = Digest::of(&unrouted.request);
+        thala_store::write::record_shadow_input(&connection, &unrouted)
+            .unwrap()
+            .unwrap();
+        let routed_id =
+            record_sizing_input(&connection, &facts, 0, serde_json::json!({"size": 1}), None);
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            provider_record(1_000).points,
+            provider_record(1_000).qualification,
+            [FakeJudgmentBehaviorKind::Outcome(
+                JudgmentCallOutcomeKind::Unavailable,
+            )],
+        ));
+        let table = provider_table(Arc::clone(&fake), provider_record(1_000));
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let mut state = WorkerState::default();
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        assert_eq!(fake.call_count(), 1, "已路由輸入不得被較舊的無路由輸入擋住");
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert!(calls.iter().all(|call| call.shadow == routed_id));
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 1);
+    }
+
+    /// 正式 worker 執行緒：沒有任何已註冊 provider 時也要跑到期掃描。
+    #[test]
+    fn m5_wp14_worker_thread_expires_with_empty_provider_table() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("state.db");
+        let connection = thala_store::connection::open_path(&path).unwrap();
+        let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+        let now = now_unix_ms();
+        let shadow = record_expired_sizing_input(&connection, &facts, now);
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(dir.path(), dir.path()),
+            "repo_dir": "repo", "harness_tables": [], "persona_uids": {},
+            "core_uid": [23004,23004], "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+            "worktree_capacity": 1, "job_git_identity": ["Test","test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "shadow_poll_secs": 1, "shadow_recording": true,
+            "shadow_result_deadline_secs": 3600
+        }))
+        .unwrap();
+        config.paths.state_db = path.to_string_lossy().into_owned();
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle =
+            super::spawn_shadow_worker(&config, empty_table(), env, Arc::clone(&stop), |_| {})
+                .unwrap();
+        let started = Instant::now();
+        let mut done = false;
+        while started.elapsed() < Duration::from_secs(30) {
+            if store_count(&connection, "judgment_shadow_results") == 1 {
+                done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert!(done, "空 provider 表的 worker 仍須使到期輸入收斂");
+        assert_expired_and_converged(&connection, &shadow);
     }
 
     #[test]

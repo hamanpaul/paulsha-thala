@@ -18,7 +18,7 @@ use thala_domain::judgment_provider::{
     outbound_payload_for, provider_call_allowed, recomputed_cost_micros, shadow_result_final,
     JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
     JudgmentPayloadRefusalReason, JudgmentProviderCallRecord, JudgmentProviderRecord,
-    JEV_ENDPOINT_HOST,
+    JudgmentProxyRefusalReason, JEV_ENDPOINT_HOST,
 };
 use thala_domain::measurement::PriceRecord;
 use thala_domain::projection::DoctorEntry;
@@ -478,15 +478,32 @@ pub(crate) fn worker_tick(
                 || (env.call_clock)(),
             );
             doctors.extend(call_doctors);
-            if call.outcome == JudgmentCallOutcomeKind::Answer {
-                match matching_proxy_event(connection, &call) {
-                    Ok(Some(event)) => call.proxy_event = Some(event),
-                    _ => {
-                        call.outcome = JudgmentCallOutcomeKind::MalformedReply;
-                        call.http_status = None;
-                        call.proxy_event = None;
+            match matching_proxy_event(connection, &call) {
+                Ok(Some((_, Some(refusal)))) => {
+                    call.outcome = JudgmentCallOutcomeKind::ProxyRefused;
+                    // The store trigger intentionally allows call.proxy_event only for a passed
+                    // endpoint event. Keep refusal evidence in judgment_proxy_events itself.
+                    call.proxy_event = None;
+                    let peer_unresolved = refusal == JudgmentProxyRefusalReason::PeerUnresolved;
+                    let (doctor, _) = state.backoff.record_proxy_refused(
+                        &input.id,
+                        &provider_id,
+                        env.now_unix_ms / 1_000,
+                        peer_unresolved,
+                    );
+                    if let Some(doctor) = doctor {
+                        doctors.push(doctor);
                     }
                 }
+                Ok(Some((event_id, None))) if call.outcome == JudgmentCallOutcomeKind::Answer => {
+                    call.proxy_event = Some(event_id);
+                }
+                _ if call.outcome == JudgmentCallOutcomeKind::Answer => {
+                    call.outcome = JudgmentCallOutcomeKind::MalformedReply;
+                    call.http_status = None;
+                    call.proxy_event = None;
+                }
+                _ => {}
             }
             state.backoff.clear_deferral(&input.id);
             state.backoff.record_failure(
@@ -687,26 +704,41 @@ fn worker_doctor(kind: thala_domain::projection::DoctorKind, detail: &str) -> Do
 fn matching_proxy_event(
     connection: &rusqlite::Connection,
     call: &JudgmentProviderCallRecord,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<(String, Option<JudgmentProxyRefusalReason>)>, ()> {
     let Some(local_addr) = call.local_addr.as_deref() else {
         return Ok(None);
     };
-    let events = thala_store::facts::load_judgment_proxy_events(connection).map_err(|_| ())?;
     let low = call.started_unix_ms.min(call.finished_unix_ms);
     let high = call.started_unix_ms.max(call.finished_unix_ms);
-    let mut matches = events.into_iter().filter(|event| {
-        event.peer_addr == local_addr
-            && event.opened_unix_ms <= high.saturating_add(1_000)
-            && event.closed_unix_ms >= low.saturating_sub(1_000)
-            && event.refusal.is_none()
-    });
-    let Some(event) = matches.next() else {
-        return Ok(None);
-    };
-    if matches.next().is_some() {
-        return Ok(None);
+    // PeerUnresolved spends at least 30 ms rereading /proc before curl sees the close. Give the
+    // pipe reader time to commit that event; synthetic/fake failures must not advance past their
+    // injected call clock while waiting for an event that will never exist.
+    let peer_lookup_window = call.outcome == JudgmentCallOutcomeKind::TransportError
+        && call.finished_unix_ms.saturating_sub(call.started_unix_ms) >= 20;
+    let deadline = std::time::Instant::now()
+        + if peer_lookup_window {
+            Duration::from_secs(1)
+        } else {
+            Duration::ZERO
+        };
+    loop {
+        let events = thala_store::facts::load_judgment_proxy_events(connection).map_err(|_| ())?;
+        let mut matches = events.into_iter().filter(|event| {
+            event.peer_addr == local_addr
+                && event.opened_unix_ms <= high.saturating_add(1_000)
+                && event.closed_unix_ms >= low.saturating_sub(1_000)
+        });
+        if let Some(event) = matches.next() {
+            if matches.next().is_some() {
+                return Ok(None);
+            }
+            return Ok(Some((event.event_id, event.refusal)));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
     }
-    Ok(Some(event.event_id))
 }
 
 /// In-memory scheduling facts. Deferrals are keyed by input; failure backoff is per input/provider.
@@ -3845,5 +3877,207 @@ mod tests {
     fn m5_jpv14_price_digest_mismatch_refuses_before_call() {
         // `load_price_state` represents a missing/mismatched frozen digest as an empty price set.
         assert_frozen_jev_price_required(vec![], BTreeSet::from(["jev-latest".to_owned()]));
+    }
+
+    #[cfg(all(unix, target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn m5_jpx2_peer_unresolved_curl_failure_is_recorded_by_worker() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::sync::Mutex;
+
+        use crate::judgment_provider::proxy::serve_for_test;
+        use crate::judgment_provider::{JevJudgmentPort, JudgmentProviderPort};
+        use thala_domain::judgment_provider::JudgmentProxyRefusalReason;
+
+        struct StoreEventSink {
+            database: PathBuf,
+            pending: Vec<u8>,
+            errors: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl StoreEventSink {
+            fn persist_lines(&mut self) {
+                while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<_> = self.pending.drain(..=newline).collect();
+                    let result = (|| -> Result<(), String> {
+                        let mut value: serde_json::Value =
+                            serde_json::from_slice(&line).map_err(|error| error.to_string())?;
+                        let object = value.as_object_mut().ok_or("not object")?;
+                        object.insert("event_id".into(), "".into());
+                        object.insert("recorded_seq".into(), 0_u64.into());
+                        let event: JudgmentProxyEventRecord =
+                            serde_json::from_value(value).map_err(|error| error.to_string())?;
+                        let connection = thala_store::connection::open_path(&self.database)
+                            .map_err(|error| error.to_string())?;
+                        thala_store::write::record_judgment_proxy_event(&connection, &event)
+                            .map_err(|error| error.to_string())?;
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        self.errors.lock().unwrap().push(error);
+                    }
+                }
+            }
+        }
+
+        impl Write for StoreEventSink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.pending.extend_from_slice(bytes);
+                self.persist_lines();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.persist_lines();
+                Ok(())
+            }
+        }
+
+        fn find_executable(name: &str) -> Option<PathBuf> {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|directory| directory.join(name))
+                .find(|path| path.is_file())
+        }
+
+        fn curl_wrapper(dir: &Path, curl: &Path, proxy_port: u16) -> PathBuf {
+            let wrapper = dir.join("curl-through-test-proxy");
+            let script = format!(
+                "#!/bin/bash\nargs=()\nfor arg in \"$@\"; do\n  args+=(\"${{arg//http:\\/\\/127.0.0.1:39443/http:\\/\\/127.0.0.1:{proxy_port}}}\")\ndone\nexec '{}' \"${{args[@]}}\"\n",
+                curl.display()
+            );
+            std::fs::write(&wrapper, script).unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            wrapper
+        }
+
+        let Some(curl) = find_executable("curl") else {
+            panic!("F-JPX2 requires the installed curl binary");
+        };
+        assert!(Command::new(&curl)
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let (dir, connection, facts) = worker_store();
+        let database = dir.path().join("state.db");
+        let port_dir = tempfile::tempdir_in(".").unwrap();
+        let key_path = port_dir.path().join("jev-key");
+        std::fs::write(&key_path, b"test-api-key-123456789\n").unwrap();
+        let body_dir = port_dir.path().join("body");
+        crate::judgment_provider::jev::ensure_body_dir(&body_dir).unwrap();
+
+        // The fake /proc view deterministically produces a real PeerUnresolved refusal;
+        // curl still opens a real TCP connection to this CONNECT listener.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let proxy_errors = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(StoreEventSink {
+            database: database.clone(),
+            pending: Vec::new(),
+            errors: Arc::clone(&proxy_errors),
+        }));
+        let proxy_thread = std::thread::spawn(move || {
+            serve_for_test(
+                listener,
+                0,
+                20,
+                Arc::new(|| Some(String::new())),
+                Arc::new(|_, _| Ok(Vec::new())),
+                false,
+                sink,
+            )
+        });
+        let wrapper = curl_wrapper(port_dir.path(), &curl, proxy_port);
+        let mut record = provider_record(2_000);
+        record.max_attempts = 4;
+        let port = Arc::new(JevJudgmentPort::for_test(
+            record.clone(),
+            wrapper,
+            &body_dir,
+            &key_path,
+            Vec::new(),
+            None,
+        ));
+        let table = ProviderTable::for_test(
+            vec![(port as Arc<dyn JudgmentProviderPort>, record)],
+            BTreeMap::from([(JudgmentPoint::SizingAndUsageForecast, "jev".to_owned())]),
+        );
+        let _shadow =
+            record_sizing_input(&connection, &facts, 0, serde_json::json!({"size": 1}), None);
+        let now = now_unix_ms();
+        let mut env = worker_env(now, priced_models(), scan_context());
+        env.call_clock = Arc::new(now_unix_ms);
+        let mut state = WorkerState::default();
+
+        for attempt in 1_u32..=3 {
+            env.now_unix_ms = now.saturating_add(u64::from(attempt - 1) * 60_000);
+            let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+            let event_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while thala_store::facts::load_judgment_proxy_events(&connection)
+                .unwrap()
+                .len()
+                < usize::try_from(attempt).unwrap()
+                && std::time::Instant::now() < event_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                thala_store::facts::load_judgment_proxy_events(&connection)
+                    .unwrap()
+                    .len(),
+                usize::try_from(attempt).unwrap(),
+                "每個 curl 拒絕事件須先寫入 DB；provider calls={:?}; doctors={doctors:?}; errors={:?}",
+                thala_store::facts::load_judgment_provider_calls(&connection).unwrap(),
+                *proxy_errors.lock().unwrap()
+            );
+            if attempt < 3 {
+                assert!(doctors.is_empty(), "{doctors:?}");
+            } else {
+                assert!(
+                    doctors.iter().any(|entry| {
+                        entry.kind == DoctorKind::JudgmentProxyRefused
+                            && entry.detail.contains("PeerUnresolved")
+                            && entry.detail.contains("3 refusals")
+                    }),
+                    "第三次 PeerUnresolved 應產生一小時診斷：{doctors:?}"
+                );
+            }
+        }
+
+        let events = thala_store::facts::load_judgment_proxy_events(&connection).unwrap();
+        assert!(events.iter().all(|event| {
+            event.refusal == Some(JudgmentProxyRefusalReason::PeerUnresolved)
+                && event.peer_uid.is_none()
+                && event.target.is_none()
+        }));
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 3);
+        for (index, (event, call)) in events.iter().zip(calls.iter()).enumerate() {
+            assert_eq!(call.attempt, u32::try_from(index + 1).unwrap());
+            assert_eq!(call.outcome, JudgmentCallOutcomeKind::ProxyRefused);
+            assert!(
+                call.local_addr.is_some(),
+                "curl 必須回報 loopback local_addr"
+            );
+            assert_eq!(event.peer_addr, call.local_addr.as_deref().unwrap());
+            assert!(
+                call.proxy_event.is_none(),
+                "拒絕事件不得綁入只接受放行事件的欄位"
+            );
+        }
+        assert!(proxy_errors.lock().unwrap().is_empty());
+        assert!(state.backoff.is_backing_off(
+            &calls[2].shadow,
+            &calls[2].provider_id,
+            env.now_unix_ms / 1_000
+        ));
+
+        // The listener has no shutdown hook; detach its test-only serving thread.
+        drop(proxy_thread);
     }
 }

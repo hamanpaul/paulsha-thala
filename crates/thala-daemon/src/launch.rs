@@ -4786,6 +4786,12 @@ mod pi_provider_launch_tests {
             );
         }
 
+        /// 產品碼以自己的 `unix_now()` 判定 deadline，並略過 `observed_unix > now` 的事件。
+        /// 牆鐘不保證單調（WSL2 實測約每 32 秒回跳約 3 秒）：以「此刻」造事件時，
+        /// 若之後牆鐘回跳，產品碼會把它當成未來事件而放行 spawn。故觀測時刻一律
+        /// 取此刻之前，各情境的窗口都以觀測時刻為基準計算。
+        const WALL_CLOCK_STEP_MARGIN_SECS: u64 = 60;
+
         fn run_case(
             label: &str,
             record: impl FnOnce(&rusqlite::Connection, u64),
@@ -4794,8 +4800,8 @@ mod pi_provider_launch_tests {
         ) {
             let root = tempfile::tempdir().expect("tempdir");
             let (ready, mut connection) = prepare(root.path());
-            let now = super::unix_now();
-            record(&connection, now);
+            let observed = super::unix_now().saturating_sub(WALL_CLOCK_STEP_MARGIN_SECS);
+            record(&connection, observed);
             let (result, spawns) = launch(&ready, &connection);
             if blocked {
                 result.unwrap_or_else(|error| panic!("{label}: {error}"));
@@ -4834,11 +4840,11 @@ mod pi_provider_launch_tests {
         run_case("no throttle", |_, _| {}, false, false);
         run_case(
             "retry-after expired",
-            |connection, now| {
+            |connection, observed| {
                 record_throttle(
                     connection,
                     ProviderKind::GoogleVertex,
-                    now.saturating_sub(30),
+                    observed.saturating_sub(30),
                     Some(1),
                     1,
                 );
@@ -4848,27 +4854,33 @@ mod pi_provider_launch_tests {
         );
         run_case(
             "single 429 does not cool",
-            |connection, now| {
-                record_throttle(connection, ProviderKind::GoogleVertex, now, None, 1);
+            |connection, observed| {
+                record_throttle(connection, ProviderKind::GoogleVertex, observed, None, 1);
             },
             false,
             false,
         );
         run_case(
             "other provider",
-            |connection, now| {
-                record_throttle(connection, ProviderKind::Anthropic, now, Some(3_600), 1);
+            |connection, observed| {
+                record_throttle(
+                    connection,
+                    ProviderKind::Anthropic,
+                    observed,
+                    Some(3_600),
+                    1,
+                );
             },
             false,
             false,
         );
         run_case(
             "cooling expired",
-            |connection, now| {
+            |connection, observed| {
                 record_throttle(
                     connection,
                     ProviderKind::GoogleVertex,
-                    now.saturating_sub(400),
+                    observed.saturating_sub(400),
                     None,
                     6,
                 );
@@ -4878,17 +4890,23 @@ mod pi_provider_launch_tests {
         );
         run_case(
             "retry-after",
-            |connection, now| {
-                record_throttle(connection, ProviderKind::GoogleVertex, now, Some(3_600), 1);
+            |connection, observed| {
+                record_throttle(
+                    connection,
+                    ProviderKind::GoogleVertex,
+                    observed,
+                    Some(3_600),
+                    1,
+                );
             },
             true,
             true,
         );
         run_case(
             "cooling",
-            |connection, now| {
-                // 長 retry-after 讓 cooling 窗蓋過高負載下的測試耗時（牆鐘偶發修正）。
-                record_throttle(connection, ProviderKind::GoogleVertex, now, Some(3_600), 6);
+            |connection, observed| {
+                // 只靠連續 6 次 429 的冷卻窗（預設 300 秒）擋下，不帶 retry-after。
+                record_throttle(connection, ProviderKind::GoogleVertex, observed, None, 6);
             },
             true,
             true,

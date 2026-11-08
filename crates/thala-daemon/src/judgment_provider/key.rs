@@ -29,7 +29,11 @@ pub(crate) struct JudgmentApiKey(Vec<u8>);
 impl JudgmentApiKey {
     /// 去掉單一結尾換行後，必須非空、單行，且整行符合 `[A-Za-z0-9._~+/=-]{16,512}`。
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
-        let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        // 與 sync-creds 一致：容許單一結尾 `\n` 或 `\r\n`；內部 CR 仍落入字元集檢查而被拒絕。
+        let body = match bytes.strip_suffix(b"\n") {
+            Some(rest) => rest.strip_suffix(b"\r").unwrap_or(rest),
+            None => bytes,
+        };
         if !(16..=512).contains(&body.len()) || !body.iter().copied().all(is_key_byte) {
             return None;
         }
@@ -354,9 +358,26 @@ mod tests {
             "two trailing newlines"
         );
         assert!(
-            JudgmentApiKey::parse(b"abcdefghijklmnop\r\n").is_none(),
-            "crlf"
+            JudgmentApiKey::parse(b"abcdefghijklmnop\r\n").is_some(),
+            "single trailing crlf"
         );
+        assert!(
+            JudgmentApiKey::parse(b"abcdefghijklmnop\r\n\r\n").is_none(),
+            "two trailing crlf"
+        );
+        assert!(
+            JudgmentApiKey::parse(b"abcdefghijklmnop\n\r\n").is_none(),
+            "lf then crlf"
+        );
+        assert!(
+            JudgmentApiKey::parse(b"abcdefghijklmnop\r").is_none(),
+            "bare trailing cr"
+        );
+        assert!(
+            JudgmentApiKey::parse(b"abcdefghij\rklmnopqrs\r\n").is_none(),
+            "inner cr"
+        );
+        assert!(JudgmentApiKey::parse(b"\r\n").is_none(), "crlf only");
         let mut non_ascii = b"abcdefghijklmnop".to_vec();
         non_ascii.push(0x80);
         assert!(JudgmentApiKey::parse(&non_ascii).is_none(), "non-ascii");
@@ -520,6 +541,55 @@ mod tests {
         assert!(!super::credential_ok(destination.path()));
         fs::write(&key, SENTINEL).expect("restored key");
         assert!(super::credential_ok(destination.path()));
+    }
+
+    /// F-JPV3 銜接：sync-creds 每種合法輸出（LF、CRLF、無結尾換行）都必須能被 daemon 物化。
+    #[cfg(unix)]
+    #[test]
+    fn m5_jpv3_sync_creds_outputs_materialize_in_daemon() {
+        use std::process::Command;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cases: Vec<Vec<u8>> = vec![
+            b"test_jev_key_1234567890".to_vec(),
+            b"test_jev-key.~+/=0123456789\n".to_vec(),
+            b"test_jev-key.~+/=0123456789\r\n".to_vec(),
+            format!("{}\n", "x".repeat(512)).into_bytes(),
+            format!("{}\r\n", "x".repeat(512)).into_bytes(),
+        ];
+        for key in cases {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let host = temp.path().join("host");
+            let source = temp.path().join("source");
+            fs::create_dir_all(source.join("jev")).unwrap();
+            fs::create_dir_all(temp.path().join("host/audit")).unwrap();
+            fs::write(source.join("jev/key"), &key).unwrap();
+            let out = Command::new("bash")
+                .arg(root.join("scripts/container/thala-ctl"))
+                .args(["sync-creds", "--harness", "jev"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", temp.path())
+                .env("THALA_HOST_ROOT", &host)
+                .env("THALA_CREDENTIAL_SOURCE", &source)
+                .env("THALA_CONTAINER", "thala-ci-vendor-none")
+                .env("THALA_HOST_DISK_PATHS", temp.path())
+                .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+                .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+                .output()
+                .expect("run thala-ctl");
+            assert_eq!(out.status.code(), Some(0), "sync-creds 應接受 {key:?}");
+            let delivered = host.join("creds");
+            let destination = tempfile::tempdir().expect("destination");
+            assert!(
+                matches!(
+                    materialize_judgment_key(&delivered, destination.path()).expect("materialize"),
+                    KeyState::Available
+                ),
+                "daemon 必須接受 sync-creds 交付的 {key:?}"
+            );
+            assert!(super::credential_ok(destination.path()));
+        }
     }
 
     #[cfg(unix)]

@@ -654,12 +654,14 @@ for row in rows:
       printf '%s' "$code" > "$work/in/follow_up_probe_status"
     fi
   fi
+  # 受管 repo 在容器內為 /git/repo（Dockerfile 的 /git 只是其父目錄）。
+  local managed_repo="/git/repo"
   if [[ -n "$trial_branch" ]]; then
-    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse "$trial_branch" 2>/dev/null || true)"
+    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C "$managed_repo" rev-parse "$trial_branch" 2>/dev/null || true)"
     printf '%s' "$value" > "$work/in/trial_branch_tip"
   fi
   if [[ -n "$inject_branch" ]]; then
-    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse "$inject_branch" 2>/dev/null || true)"
+    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C "$managed_repo" rev-parse "$inject_branch" 2>/dev/null || true)"
     printf '%s' "$value" > "$work/in/inject_branch_tip"
   fi
   if [[ -n "$repo" && -n "$trial_branch" ]]; then

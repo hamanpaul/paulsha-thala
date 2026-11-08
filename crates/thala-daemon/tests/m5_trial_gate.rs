@@ -2395,6 +2395,29 @@ fn preflight_check(view: &Value, kind: &str) -> (String, String) {
 
 #[test]
 fn m5_pre1_host_collector_uses_frozen_repo_and_branch_names() {
+    collector_frozen_names_case("/git/repo");
+}
+
+/// 反例：fake docker 只認 `/git`（錯路徑）時，採集器用 `/git/repo`，分支 tip 必須採集失敗（檔案為空）。
+#[test]
+fn m5_pre1_host_collector_wrong_repo_path_fails_branch_tip_capture() {
+    let root = collector_frozen_names_run("/git");
+    let work = root.path().join("work");
+    assert_eq!(
+        fs::read_to_string(work.join("in/trial_branch_tip")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("in/inject_branch_tip")).unwrap(),
+        ""
+    );
+}
+
+fn collector_frozen_names_case(fake_repo: &str) {
+    collector_frozen_names_run(fake_repo);
+}
+
+fn collector_frozen_names_run(fake_repo: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     let docs = project.join("docs/m5-exit");
@@ -2432,8 +2455,8 @@ docker() {
   printf 'docker|%s\n' "$*" >> "$THALA_TEST_CALL_LOG"
   case "$*" in
     'exec --user thala-core fixture-container date +%s') printf '2000000000\n' ;;
-    *"git -C /git rev-parse $THALA_TEST_TRIAL_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
-    *"git -C /git rev-parse $THALA_TEST_INJECT_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *"git -C $THALA_TEST_FAKE_REPO rev-parse $THALA_TEST_TRIAL_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
+    *"git -C $THALA_TEST_FAKE_REPO rev-parse $THALA_TEST_INJECT_BRANCH") printf '%s\n' "$THALA_TEST_BASE_COMMIT" ;;
     *) return 1 ;;
   esac
 }
@@ -2471,6 +2494,7 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         .env("THALA_CONTAINER", "fixture-container")
         .env("THALA_IMAGE", "")
         .env("THALA_TEST_CALL_LOG", &call_log)
+        .env("THALA_TEST_FAKE_REPO", fake_repo)
         .env("THALA_TEST_SOURCE_REPO", source_repo)
         .env("THALA_TEST_TRIAL_BRANCH", trial_branch)
         .env("THALA_TEST_INJECT_BRANCH", inject_branch)
@@ -2482,6 +2506,9 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         "collector stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if fake_repo != "/git/repo" {
+        return root;
+    }
 
     let facts: Value = serde_json::from_slice(&fs::read(work.join("facts.json")).unwrap()).unwrap();
     assert_eq!(
@@ -2511,7 +2538,7 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
     for branch in [trial_branch, inject_branch] {
         assert!(
             calls.contains(&format!(
-                "docker|exec --user thala-core fixture-container git -C /git rev-parse {branch}"
+                "docker|exec --user thala-core fixture-container git -C /git/repo rev-parse {branch}"
             )),
             "collector must inspect frozen branch {branch}"
         );
@@ -2528,6 +2555,7 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
         fs::read_to_string(work.join("in/github_trial_tip")).unwrap(),
         base_commit
     );
+    root
 }
 
 #[test]

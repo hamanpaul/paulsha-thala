@@ -638,10 +638,51 @@ fn expire_unrouted_inputs(
             return doctors;
         }
     };
+
+    // The unrouted query only checks its own provider_id. A result already written by another
+    // provider is still converged and must not be reclassified as expired after route removal.
+    // Reuse the existing per-provider unresolved-input query to identify those results without
+    // adding a store API. Call rows enumerate providers that may no longer be in current config;
+    // configured providers cover providers that have not written any calls yet.
+    let calls = match thala_store::facts::load_judgment_provider_calls(connection) {
+        Ok(calls) => calls,
+        Err(_) => {
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                "無法讀取判斷提供者呼叫紀錄",
+            ));
+            return doctors;
+        }
+    };
+    let mut provider_ids = BTreeSet::from([UNROUTED_PROVIDER_ID.to_owned()]);
+    provider_ids.extend(table.records.keys().cloned());
+    provider_ids.extend(calls.into_iter().map(|call| call.provider_id));
+    let mut unconverged_by_provider = Vec::with_capacity(provider_ids.len());
+    for provider_id in provider_ids {
+        match thala_store::facts::load_unconverged_shadow_inputs(connection, &provider_id, u32::MAX)
+        {
+            Ok(inputs) => unconverged_by_provider.push(
+                inputs
+                    .into_iter()
+                    .map(|input| input.id)
+                    .collect::<BTreeSet<_>>(),
+            ),
+            Err(_) => {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                    "無法讀取未收斂的判斷輸入",
+                ));
+                return doctors;
+            }
+        }
+    }
     let now = env.now_unix_ms;
     let record = expiry_record(table, UNROUTED_PROVIDER_ID);
     for input in inputs {
-        if table.routes.contains_key(&input.request.point)
+        if unconverged_by_provider
+            .iter()
+            .any(|provider_inputs| !provider_inputs.contains(&input.id))
+            || table.routes.contains_key(&input.request.point)
             || (now / 1_000).saturating_sub(input.recorded_unix) < env.result_deadline_secs
         {
             continue;
@@ -2870,6 +2911,84 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A result recorded by a provider remains converged after its route is removed.
+    /// Unrouted expiry must not count it again as missing, even across repeated polls.
+    #[test]
+    fn m5_wp14_worker_unrouted_expiry_skips_input_converged_by_any_provider() {
+        let (_dir, connection, facts) = worker_store();
+        let now = now_unix_ms();
+        let mut input = sizing_input(now / 1_000);
+        input.claim = facts.claim.id.clone();
+        input.request.claim = Some(facts.claim.id.clone());
+        input.request_digest = Digest::of(&input.request);
+        let shadow = thala_store::write::record_shadow_input(&connection, &input)
+            .unwrap()
+            .unwrap()
+            .id;
+
+        let record = provider_record(1_000);
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            record.points.clone(),
+            record.qualification.clone(),
+            [FakeJudgmentBehaviorKind::Outcome(
+                JudgmentCallOutcomeKind::Unavailable,
+            )],
+        ));
+        let routed_table = provider_table(fake, record);
+        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let mut state = WorkerState::default();
+        assert!(worker_tick(&connection, &routed_table, &[], &mut state, &env).is_empty());
+
+        let audit_before = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        let sizing_before = audit_before
+            .iter()
+            .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+            .unwrap();
+        assert_eq!(sizing_before.inputs_recorded, 1);
+        assert_eq!(sizing_before.results_recorded, 1);
+        assert_eq!(sizing_before.unavailable, 1);
+        let calls_before = store_count(&connection, "judgment_provider_calls");
+        let results_before = store_count(&connection, "judgment_shadow_results");
+
+        let mut expired_env = worker_env(now + 20_000, BTreeSet::new(), scan_context());
+        expired_env.result_deadline_secs = 10;
+        let unrouted_table = empty_table();
+        for _ in 0..2 {
+            assert!(
+                worker_tick(&connection, &unrouted_table, &[], &mut state, &expired_env).is_empty()
+            );
+        }
+
+        assert_eq!(
+            store_count(&connection, "judgment_provider_calls"),
+            calls_before
+        );
+        assert_eq!(
+            store_count(&connection, "judgment_shadow_results"),
+            results_before
+        );
+        let audit_after = thala_store::facts::load_shadow_audit(&connection).unwrap();
+        let sizing_after = audit_after
+            .iter()
+            .find(|view| view.point == JudgmentPoint::SizingAndUsageForecast)
+            .unwrap();
+        assert_eq!(sizing_after.inputs_recorded, 1);
+        assert_eq!(sizing_after.results_recorded, 1);
+        assert_eq!(sizing_after.unavailable, 1);
+        assert_eq!(
+            sizing_after.missing_results,
+            BTreeMap::from([(JudgmentCallOutcomeKind::Unavailable, 1)])
+        );
+        assert_eq!(sizing_after.pending_results, 0);
+        assert!(
+            thala_store::facts::load_judgment_provider_calls(&connection)
+                .unwrap()
+                .iter()
+                .all(|call| call.shadow == shadow)
+        );
     }
 
     /// 未逾期且無路由的輸入維持 pending，不得提早收尾；也不得擋住同時存在的已路由輸入。

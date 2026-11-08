@@ -347,6 +347,153 @@ fn m5_wp18_generated_config_with_allowlist_loads_as_daemon_config() {
     );
 }
 
+/// 以暫存 HOME 跑 generator（不讀使用者真實設定）；回傳載入後的 DaemonConfig。
+fn generate_container_config(extra: &[&str]) -> thala_daemon::config::DaemonConfig {
+    let root = repo_root();
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("daemon.json");
+    let result = Command::new("python3")
+        .arg("-I")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg(root.join("crates/thala-daemon/harness"))
+        .arg(&output)
+        .args(extra)
+        .env("HOME", temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    thala_daemon::config::load_config(&output).expect("generated config loads")
+}
+
+fn container_table(
+    config: &thala_daemon::config::DaemonConfig,
+    harness: thala_domain::agent::HarnessKind,
+) -> thala_daemon::agents::HarnessCommandTable {
+    config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == harness)
+        .cloned()
+        .unwrap_or_else(|| panic!("generated config lacks {harness:?} table"))
+}
+
+fn container_dispatch_map(
+    config: &thala_daemon::config::DaemonConfig,
+) -> std::collections::BTreeMap<thala_domain::agent::HarnessKind, bool> {
+    config
+        .harness_tables
+        .iter()
+        .map(|table| (table.harness, table.dispatch_enabled))
+        .collect()
+}
+
+fn shipped_table_json(name: &str) -> serde_json::Value {
+    let path = repo_root().join(format!("crates/thala-daemon/harness/{name}.json"));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// WP18-14：copilot 出貨表 identity_pointer=null、dispatch_enabled=false（Local 用）；
+/// 容器視圖只有 `--copilot-enable` 才翻開，並帶入 agents/copilot.rs 的候選指標（I-CP3）。
+#[test]
+fn m5_wp18_generated_config_copilot_enable_flips_only_copilot_with_identity_pointer() {
+    use thala_domain::agent::HarnessKind;
+
+    // 反例：未給旗標 → copilot 維持停派、無 identity 指標。
+    let baseline = generate_container_config(&[]);
+    let baseline_copilot = container_table(&baseline, HarnessKind::Copilot);
+    assert!(!baseline_copilot.dispatch_enabled);
+    assert_eq!(baseline_copilot.identity_pointer, None);
+
+    let enabled = generate_container_config(&["--copilot-enable"]);
+    let copilot = container_table(&enabled, HarnessKind::Copilot);
+    assert!(copilot.dispatch_enabled);
+    assert_eq!(
+        copilot.identity_pointer.as_deref(),
+        Some(thala_daemon::agents::copilot::COPILOT_IDENTITY_POINTER)
+    );
+    assert!(
+        thala_daemon::agents::harness_table_free_commands_valid(&copilot),
+        "啟用後的 copilot 表必須通過靜態檢查（dispatch_enabled=true 需 identity 指標）"
+    );
+    // 只改這兩欄；launch argv、models、markers、憑證等與出貨表一致。
+    let mut restored = copilot.clone();
+    restored.dispatch_enabled = false;
+    restored.identity_pointer = None;
+    assert_eq!(restored, baseline_copilot);
+
+    // 其他 harness（含 codex、pi）的派工閘不受影響。
+    let mut expected = container_dispatch_map(&baseline);
+    expected.insert(HarnessKind::Copilot, true);
+    assert_eq!(container_dispatch_map(&enabled), expected);
+    assert_eq!(expected.get(&HarnessKind::Codex), Some(&false));
+    assert_eq!(enabled.capability_tiers, baseline.capability_tiers);
+
+    // 出貨表本身不改（Local 部署用）。
+    let shipped = shipped_table_json("copilot");
+    assert_eq!(shipped["dispatch_enabled"], false);
+    assert!(shipped["identity_pointer"].is_null());
+}
+
+/// WP18-14：pi 出貨表與映像預設維持 dispatch_enabled=false（M4 `vendor_default_config_*` 期望），
+/// 容器視圖只有 `--pi-enable` 才翻開 pi，不動其他 harness 與 pi 表其他欄位。
+#[test]
+fn m5_wp18_generated_config_pi_enable_flips_only_pi() {
+    use thala_domain::agent::HarnessKind;
+
+    // 反例：未給旗標 → pi 停派。
+    let baseline = generate_container_config(&[]);
+    let baseline_pi = container_table(&baseline, HarnessKind::Pi);
+    assert!(!baseline_pi.dispatch_enabled);
+
+    let enabled = generate_container_config(&["--pi-enable"]);
+    let pi = container_table(&enabled, HarnessKind::Pi);
+    assert!(pi.dispatch_enabled);
+    assert!(thala_daemon::agents::harness_table_free_commands_valid(&pi));
+    let mut restored = pi.clone();
+    restored.dispatch_enabled = false;
+    assert_eq!(restored, baseline_pi);
+
+    let mut expected = container_dispatch_map(&baseline);
+    expected.insert(HarnessKind::Pi, true);
+    assert_eq!(container_dispatch_map(&enabled), expected);
+    assert_eq!(expected.get(&HarnessKind::Copilot), Some(&false));
+    assert_eq!(enabled.api_profiles, baseline.api_profiles);
+    assert_eq!(enabled.api_budget_limits, baseline.api_budget_limits);
+
+    assert_eq!(shipped_table_json("pi")["dispatch_enabled"], false);
+}
+
+/// WP18-14：旗標說明須寫明啟用前置（copilot：m5-owner-3a 的 owner 啟用與 F-COP8）。
+#[test]
+fn m5_wp18_generator_help_documents_enable_preconditions() {
+    let root = repo_root();
+    let temp = tempfile::tempdir().unwrap();
+    let result = Command::new("python3")
+        .arg("-I")
+        .arg(root.join("docker/generate-default-config.py"))
+        .arg("--help")
+        .env("HOME", temp.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let help = String::from_utf8_lossy(&result.stdout);
+    for needle in [
+        "--copilot-enable",
+        "m5-owner-3a",
+        "F-COP8",
+        "owner_disabled",
+        "--pi-enable",
+        "F-B7",
+        "F-VTX8",
+    ] {
+        assert!(help.contains(needle), "--help 缺 {needle}：\n{help}");
+    }
+}
+
 const FAKE_DOCKER_RC: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path

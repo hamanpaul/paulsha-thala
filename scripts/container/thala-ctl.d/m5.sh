@@ -386,26 +386,33 @@ PY
 }
 
 thala_ctl_m5_check_flaky() {
-  # 不設固定歷史深度：列出所有符合的 WP-F merge sha，逐一以 merge-base --is-ancestor 確認在 HEAD 祖先鏈上。
-  # 只在別的分支（非 HEAD 祖先）的 merge 不算已合併。
-  local merged="false" sha="" out=""
-  local subject_pattern='m5-flaky-carryover.*WP-F|WP-F.*m5-flaky-carryover'
+  # 不設固定歷史深度：只列出 merge commit，且只以「主旨」比對 WP-F 名稱（內文提及不算），
+  # 逐一以 merge-base --is-ancestor 確認在 HEAD 祖先鏈上。host 與容器兩側規則一致。
+  local merged="false" sha="" subject="" out=""
 
-  while IFS= read -r sha; do
+  while IFS=' ' read -r sha subject; do
     [[ -n "$sha" ]] || continue
-    if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
-      merged="true"
-      break
-    fi
-  done < <(git log --all --extended-regexp --grep="$subject_pattern" --format='%H' 2>/dev/null || true)
+    case "$subject" in
+      *m5-flaky-carryover*WP-F* | *WP-F*m5-flaky-carryover*)
+        if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+          merged="true"
+          break
+        fi
+        ;;
+    esac
+  done < <(git log --all --merges --format='%H %s' 2>/dev/null || true)
 
   if [[ "$merged" != "true" ]]; then
     # 容器側以輸出內容（merged 字樣）判定，不依賴 docker exec 退出碼。
-    out="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c "
-      for sha in \$(git -C /git log --all --extended-regexp --grep='$subject_pattern' --format='%H' 2>/dev/null); do
-        if git -C /git merge-base --is-ancestor \"\$sha\" HEAD 2>/dev/null; then echo merged; break; fi
+    out="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
+      git -C /git log --all --merges --format="%H %s" 2>/dev/null | while read -r sha subject; do
+        case "$subject" in
+          *m5-flaky-carryover*WP-F* | *WP-F*m5-flaky-carryover*)
+            if git -C /git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then echo merged; break; fi
+            ;;
+        esac
       done
-    " 2>/dev/null || true)"
+    ' 2>/dev/null || true)"
     if [[ "$(printf '%s' "$out" | tail -n 1)" == "merged" ]]; then
       merged="true"
     fi

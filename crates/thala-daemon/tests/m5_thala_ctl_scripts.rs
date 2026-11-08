@@ -204,6 +204,35 @@ fn assert_clean(label: &str, text: &str) {
     }
 }
 
+/// 隔離 git 環境：暫存 HOME／XDG、停用 system／global config、清掉繼承的 GIT_* 覆寫，
+/// 並以 GIT_CEILING_DIRECTORIES 限制 repo 探索不得越過 fixture 目錄往上找到 checkout。
+fn isolate_git(command: &mut Command, dir: &Path) {
+    let home = dir.join(".git-fixture-home");
+    fs::create_dir_all(&home).unwrap();
+    for (key, _) in std::env::vars_os().filter_map(|(k, v)| {
+        let name = k.to_string_lossy().into_owned();
+        name.starts_with("GIT_").then_some((name, v))
+    }) {
+        command.env_remove(key);
+    }
+    command
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            dir.parent().unwrap_or_else(|| Path::new("/")),
+        );
+}
+
+fn git_cmd(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(dir);
+    isolate_git(&mut command, dir);
+    command
+}
+
 fn run_m5(dir: &Path, args: &[&str]) -> Run {
     run_m5_with(dir, args, &[])
 }
@@ -252,7 +281,13 @@ fn run_m5_with(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
         .env("DOCKER_STDIN", &stdin_path)
         .env("GH_LOG", &gh_log)
         .env("SECRET_SK", SECRET_SK)
-        .env("SECRET_GHP", SECRET_GHP);
+        .env("SECRET_GHP", SECRET_GHP)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            dir.parent().unwrap_or_else(|| Path::new("/")),
+        );
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -336,6 +371,7 @@ fn m5_ctl_report_refuses_when_host_ops_file_is_missing() {
 #[test]
 fn m5_pre4_host_script_output_has_no_credential_stub() {
     let dir = tempfile::tempdir().unwrap();
+    git_init_repo(dir.path());
     let exit_dir = dir.path().join("docs/m5-exit");
     fs::create_dir_all(&exit_dir).unwrap();
     fs::write(
@@ -760,12 +796,7 @@ fn m5_pre_collector_rejects_random_wp_f_mentions() {
             "docs: WP-F cleanup note without the flaky carryover merge",
         ][..],
     ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .output()
-            .unwrap()
-            .status;
+        let status = git_cmd(dir.path()).args(args).output().unwrap().status;
         assert!(status.success(), "git {args:?} failed");
     }
 
@@ -787,15 +818,14 @@ thala_ctl_m5_check_flaky"#,
             .join("../../scripts/container")
             .display(),
     );
-    let output = Command::new("bash")
-        .arg("-c")
+    let mut bash = Command::new("bash");
+    bash.arg("-c")
         .arg(&script)
         .current_dir(dir.path())
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .env("HOME", dir.path())
-        .output()
-        .unwrap();
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    isolate_git(&mut bash, dir.path());
+    let output = bash.output().unwrap();
     assert!(
         output.status.success(),
         "stderr={}",
@@ -809,11 +839,7 @@ thala_ctl_m5_check_flaky"#,
 }
 
 fn git_ok(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
+    let output = git_cmd(dir).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "git {args:?} failed: {}",
@@ -825,6 +851,25 @@ fn git_init_repo(dir: &Path) {
     git_ok(dir, &["init", "-q", "-b", "main"]);
     git_ok(dir, &["config", "user.email", "test@example.com"]);
     git_ok(dir, &["config", "user.name", "test"]);
+}
+
+/// 以 `--no-ff` 在目前分支建立一個主旨為 `subject` 的真 merge commit（內文可選）。
+fn git_merge_commit(dir: &Path, subject: &str, body: Option<&str>) {
+    let out = git_cmd(dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .unwrap();
+    let base = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let side = format!("side-{}", subject.len());
+    git_ok(dir, &["checkout", "-q", "-b", &side]);
+    git_ok(dir, &["commit", "--allow-empty", "-q", "-m", "side work"]);
+    git_ok(dir, &["checkout", "-q", &base]);
+    let mut args = vec!["merge", "--no-ff", "-q", "-m", subject];
+    if let Some(body) = body {
+        args.extend(["-m", body]);
+    }
+    args.push(&side);
+    git_ok(dir, &args);
 }
 
 const FLAKY_SUBJECT: &str = "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）";
@@ -839,15 +884,14 @@ fn run_check_flaky(dir: &Path, docker_body: &str) -> String {
         "source \"{0}/thala-ctl.d/common.sh\" 2>/dev/null || true\nsource \"{0}/thala-ctl.d/m5.sh\"\nthala_ctl_m5_check_flaky",
         root.display()
     );
-    let output = Command::new("bash")
-        .arg("-c")
+    let mut bash = Command::new("bash");
+    bash.arg("-c")
         .arg(&script)
         .current_dir(dir)
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .env("HOME", dir)
-        .output()
-        .unwrap();
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    isolate_git(&mut bash, dir);
+    let output = bash.output().unwrap();
     assert!(
         output.status.success(),
         "stderr={}",
@@ -862,13 +906,13 @@ fn m5_check_flaky_true_when_wp_f_merge_is_deep_ancestor_of_head() {
     git_init_repo(dir.path());
     git_ok(
         dir.path(),
-        &["commit", "--allow-empty", "-q", "-m", FLAKY_SUBJECT],
+        &["commit", "--allow-empty", "-q", "-m", "chore: base"],
     );
+    git_merge_commit(dir.path(), FLAKY_SUBJECT, None);
     // 真實形狀：WP-F merge 之後還有超過 500 個 commit（舊實作只看最近 500 個會誤判 false）。
     let mut parent = String::from_utf8(
-        Command::new("git")
+        git_cmd(dir.path())
             .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
             .output()
             .unwrap()
             .stdout,
@@ -877,9 +921,8 @@ fn m5_check_flaky_true_when_wp_f_merge_is_deep_ancestor_of_head() {
     .trim()
     .to_string();
     let tree = String::from_utf8(
-        Command::new("git")
+        git_cmd(dir.path())
             .args(["rev-parse", "HEAD^{tree}"])
-            .current_dir(dir.path())
             .output()
             .unwrap()
             .stdout,
@@ -888,9 +931,8 @@ fn m5_check_flaky_true_when_wp_f_merge_is_deep_ancestor_of_head() {
     .trim()
     .to_string();
     for n in 0..600 {
-        let out = Command::new("git")
+        let out = git_cmd(dir.path())
             .args(["commit-tree", &tree, "-p", &parent, "-m", &format!("c{n}")])
-            .current_dir(dir.path())
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -913,10 +955,7 @@ fn m5_check_flaky_false_when_wp_f_merge_only_on_other_branch() {
         &["commit", "--allow-empty", "-q", "-m", "chore: base"],
     );
     git_ok(dir.path(), &["checkout", "-q", "-b", "other"]);
-    git_ok(
-        dir.path(),
-        &["commit", "--allow-empty", "-q", "-m", FLAKY_SUBJECT],
-    );
+    git_merge_commit(dir.path(), FLAKY_SUBJECT, None);
     git_ok(dir.path(), &["checkout", "-q", "main"]);
     git_ok(
         dir.path(),
@@ -926,6 +965,45 @@ fn m5_check_flaky_false_when_wp_f_merge_only_on_other_branch() {
         run_check_flaky(dir.path(), "#!/usr/bin/env bash\nexit 0\n"),
         "false",
         "WP-F merge 只在別的分支、不在 HEAD 祖先時應為 false（docker exec 成功但無輸出亦同）"
+    );
+}
+
+#[test]
+fn m5_check_flaky_false_when_only_body_mentions_wp_f_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    git_init_repo(dir.path());
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", "chore: base"],
+    );
+    // 普通提交：內文同時提及兩個名稱，主旨無關。
+    git_ok(
+        dir.path(),
+        &[
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "docs: unrelated note",
+            "-m",
+            "待合併 m5-flaky-carryover（WP-F）",
+        ],
+    );
+    // merge commit：主旨無關、內文提及。
+    git_merge_commit(
+        dir.path(),
+        "merge: wt/m5-core/other",
+        Some("待合併 m5-flaky-carryover（WP-F）"),
+    );
+    // 主旨相符但不是 merge commit。
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", FLAKY_SUBJECT],
+    );
+    assert_eq!(
+        run_check_flaky(dir.path(), "#!/usr/bin/env bash\nexit 0\n"),
+        "false",
+        "只有內文提及或非 merge commit 時不得判定 WP-F 已合併"
     );
 }
 
@@ -947,31 +1025,20 @@ fn m5_check_flaky_container_branch_uses_output_not_exit_code() {
 fn m5_pre_collector_detects_flaky_and_judgment_sources() {
     // 成功路徑：git 含 WP-F commit，且 host 有合法形狀的 JEV 金鑰
     let dir = tempfile::tempdir().unwrap();
-    Command::new("git")
-        .args(["init"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    Command::new("git")
+    git_cmd(dir.path()).args(["init"]).output().unwrap();
+    git_cmd(dir.path())
         .args(["config", "user.email", "test@example.com"])
-        .current_dir(dir.path())
         .output()
         .unwrap();
-    Command::new("git")
+    git_cmd(dir.path())
         .args(["config", "user.name", "test"])
-        .current_dir(dir.path())
         .output()
         .unwrap();
-    Command::new("git")
-        .args([
-            "commit",
-            "--allow-empty",
-            "-m",
-            "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）",
-        ])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
+    git_ok(
+        dir.path(),
+        &["commit", "--allow-empty", "-q", "-m", "chore: base"],
+    );
+    git_merge_commit(dir.path(), FLAKY_SUBJECT, None);
 
     let host = dir.path().join("host");
     let jev_key = host.join("creds/jev/key");
@@ -994,24 +1061,17 @@ fn m5_pre_collector_detects_flaky_and_judgment_sources() {
 
     // 失敗路徑：無 WP-F commit 且無 JEV key
     let fail_dir = tempfile::tempdir().unwrap();
-    Command::new("git")
-        .args(["init"])
-        .current_dir(fail_dir.path())
-        .output()
-        .unwrap();
-    Command::new("git")
+    git_cmd(fail_dir.path()).args(["init"]).output().unwrap();
+    git_cmd(fail_dir.path())
         .args(["config", "user.email", "test@example.com"])
-        .current_dir(fail_dir.path())
         .output()
         .unwrap();
-    Command::new("git")
+    git_cmd(fail_dir.path())
         .args(["config", "user.name", "test"])
-        .current_dir(fail_dir.path())
         .output()
         .unwrap();
-    Command::new("git")
+    git_cmd(fail_dir.path())
         .args(["commit", "--allow-empty", "-m", "chore: regular commit"])
-        .current_dir(fail_dir.path())
         .output()
         .unwrap();
 

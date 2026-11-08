@@ -130,7 +130,14 @@ def tainted(text):
         value = os.environ.get(key)
         if value and value in raw:
             return True
-    return any(part in raw for part in ("sk-", "ghp_", "github_pat_", "AIza", "-----BEGIN"))
+    credential_shapes = (
+        r"sk-[A-Za-z0-9_-]{20,}",
+        r"ghp_[A-Za-z0-9]{30,}",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+        r"AIza[A-Za-z0-9_-]{35}",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    )
+    return any(re.search(pattern, raw) for pattern in credential_shapes)
 
 def clean(text):
     text = (text or "").strip()

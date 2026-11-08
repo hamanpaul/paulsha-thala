@@ -20,6 +20,7 @@ M5_SH = ROOT / "docker" / "tests" / "m5.sh"
 FAULT_GATE = ROOT / "docker" / "tests" / "m5_fault_gate.py"
 BASELINE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
 COMMON = ROOT / "scripts" / "container" / "thala-ctl.d" / "common.sh"
+M5_CTL_SCRIPT = ROOT / "scripts" / "container" / "thala-ctl.d" / "m5.sh"
 FIXTURE = "F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privileges_no_docker_sock"
 
 spec = importlib.util.spec_from_file_location("m5_sec2", SCRIPT)
@@ -374,6 +375,36 @@ else:
         self.assertNotIn("/host/private/creds/key", rendered)
         self.assertNotIn("private-hostname", rendered)
         self.assertEqual(evidence["snapshot"]["Mounts"][0]["Source"], "<redacted>")
+
+
+class M5TaintedCredentialShapeRegressions(unittest.TestCase):
+    def load_tainted(self):
+        source = M5_CTL_SCRIPT.read_text(encoding="utf-8")
+        start = source.index("def tainted(text):")
+        end = source.index("\ndef clean(text):", start)
+        namespace = {"os": os, "re": re}
+        exec(source[start:end], namespace)
+        return namespace["tainted"]
+
+    def test_m5_tainted_ignores_disk_task_and_risk_terms_but_rejects_credentials(self):
+        tainted = self.load_tainted()
+        for text in (
+            "disk-guard scheduled",
+            "task-123 completed",
+            "risk-7 reviewed",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(tainted(text))
+
+        for credential in (
+            "sk-" + "a" * 20,
+            "ghp_" + "a" * 30,
+            "github_pat_" + "a" * 20,
+            "AIza" + "a" * 35,
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ):
+            with self.subTest(credential=credential[:12]):
+                self.assertTrue(tainted(credential))
 
 
 class CodexRcRegressions(unittest.TestCase):

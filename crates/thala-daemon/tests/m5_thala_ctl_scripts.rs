@@ -14,7 +14,7 @@ const SECRET_PAT: &str = concat!("github_pat_", "fakefakefakefakefake0001");
 const SECRET_SK: &str = "sk-fakefakefakefakefakefake0001";
 const SECRET_PEM: &str = "-----BEGIN FAKE KEY-----";
 // 假 Vertex express key（AIza 前綴，形狀可過 sync-creds 離線檢查）；拆字面理由同上。
-const SECRET_VERTEX: &str = concat!("AIza", "FakeVertexKeyForPreflightTest0001");
+const SECRET_VERTEX: &str = concat!("AIza", "FakeVertexKeyForPreflightTest0001AA");
 const SOURCE_TREE: &str = "0123456789abcdef0123456789abcdef01234567";
 
 const DOCKER_STUB: &str = r#"#!/usr/bin/env bash

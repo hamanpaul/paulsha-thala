@@ -1274,6 +1274,7 @@ fn s18_1_freeze_install_accepts_envelope_boundaries_and_no_copilot_zero_limit() 
             for row in &mut bundle.freeze.envelope.per_harness {
                 if row.harness == HarnessKind::Copilot {
                     row.limit = EnvelopeLimitKind::Requests(0);
+                    row.share_basis_points = Some(0);
                 }
             }
         }
@@ -2673,6 +2674,11 @@ fn m5_pre2_copilot_owner_disabled_fails_unless_waived_route() {
 
     let mut bundle = FreezeBundle::valid(&site);
     bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    for row in &mut bundle.freeze.envelope.per_harness {
+        if row.harness == HarnessKind::Copilot {
+            row.share_basis_points = Some(0);
+        }
+    }
     bundle.reseal();
     install_freeze_direct(&site, &bundle.freeze);
     record_egress_sample(&site, unix_ms());
@@ -3639,23 +3645,37 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let ctl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
     let repo_dir = &site.runtime.repo_dir;
 
+    // A user-level hooksPath must not affect fixture checkout or merge operations.
+    #[cfg(unix)]
+    let external_hook_marker = {
+        use std::os::unix::fs::PermissionsExt;
+        let home = site.runtime.root.path().join("home");
+        let hook_dir = site.runtime.root.path().join("external-hooks");
+        let marker = site.runtime.root.path().join("external-hook-ran");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hook_dir.display()),
+        )
+        .unwrap();
+        let hook = hook_dir.join("post-checkout");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        marker
+    };
+
     // 1. 在 repo_dir 下 commit WP-F
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .current_dir(repo_dir)
-            .output()
-            .unwrap();
+        let out = git_command(&site.runtime, args).output().unwrap();
         assert!(out.status.success(), "git {args:?} failed: {:?}", out);
     };
     // 建立 side 分支並以 --no-ff 合併，產生真正的 merge commit（主旨符合 WP-F 樣式）。
-    let base = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(repo_dir)
+    let base = git_command(&site.runtime, &["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .unwrap();
     let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
@@ -3676,6 +3696,11 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
         "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）",
         "wpf-side",
     ]);
+    #[cfg(unix)]
+    assert!(
+        !external_hook_marker.exists(),
+        "checkout/merge 不得執行 HOME 全域 hooksPath 的 hook"
+    );
 
     // 2. 建立 JEV key (32 字元合格 shape)
     let host_dir = repo_dir.join("host");
@@ -4049,7 +4074,7 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
 
     let copilot_envelope = |limit| HarnessEnvelopeRecord {
         harness: HarnessKind::Copilot,
-        model: Some("gpt-5.4".into()),
+        model: Some("mai-code-1.1-flash".into()),
         profile: None,
         limit,
         share_basis_points: None,
@@ -4067,27 +4092,22 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     );
     assert_eq!(outcome, "pass", "Requests 邊界相等應通過");
 
+    let mut no_copilot_row = copilot_envelope(EnvelopeLimitKind::Requests(0));
+    no_copilot_row.share_basis_points = Some(0);
     let (outcome, _) = check(
         vec![
             pi_envelope(EnvelopeLimitKind::KiloTokens(312)),
-            copilot_envelope(EnvelopeLimitKind::Requests(0)),
+            no_copilot_row,
         ],
         RouteVersionKind::NoCopilot,
         Some(json!([copilot_route_waiver()])),
     );
     assert_eq!(outcome, "pass", "NoCopilot 路由的 Copilot 不計入");
 
-    let (outcome, detail) = check(
-        vec![HarnessEnvelopeRecord {
-            harness: HarnessKind::Claude,
-            model: Some("haiku".into()),
-            profile: None,
-            limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(6_000),
-            share_basis_points: None,
-        }],
-        RouteVersionKind::Full,
-        None,
-    );
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.envelope.claude_kilo_tokens_per_basis_point.clear();
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({}));
     assert_eq!(outcome, "fail", "未定義轉換必須 fail-closed");
     assert!(detail.contains("WeeklyQuotaBasisPoints"), "{detail}");
 
@@ -4192,10 +4212,10 @@ fn m5_wp18_envelope_share_per_row_pass_and_fail() {
         .limit = EnvelopeLimitKind::WeeklyQuotaBasisPoints(3);
     weekly_quota.freeze_digest = freeze_digest(&weekly_quota);
     let (outcome, detail) = quota_readiness_for_freeze(weekly_quota, json!({}));
-    assert_eq!(outcome, "fail", "80% Claude 份量應需求 4 bp：{detail}");
+    assert_eq!(outcome, "pass", "312000 tokens × 80% 應需求 3 bp：{detail}");
     assert!(
-        detail.contains("claude:<shared> share_basis_points=8000 demand=4 weekly_quota_basis_points limit=3 weekly_quota_basis_points"),
-        "Claude 週額度必須先換算總需求，再縮放份量：{detail}"
+        detail.contains("claude:<shared> share_basis_points=8000 demand=3 weekly_quota_basis_points limit=3 weekly_quota_basis_points"),
+        "Claude 週額度必須先縮放千 token 需求，再換算週額度：{detail}"
     );
 
     let site = Site::new(true);
@@ -4268,12 +4288,80 @@ fn m5_wp18_envelope_route_token_p90_overrides_global() {
         freeze,
         json!({"tokens_per_job_p90_by_route":{"pi:gemini-4-argon":0}}),
     );
-    assert_eq!(outcome, "pass", "無效 route p90 應回退到全域 80：{detail}");
+    assert_eq!(outcome, "fail", "route p90=0 必須 fail-closed：{detail}");
     assert!(
-        detail.contains("pi:gemini-4-argon"),
-        "需指出無效鍵：{detail}"
+        detail.contains("pi:gemini-4-argon") && detail.contains("=0"),
+        "需指出 route p90 零值：{detail}"
     );
-    assert!(detail.contains("視為缺漏"), "需說明無效值的處理：{detail}");
+
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({
+            "tokens_per_job_p90": 0,
+            "tokens_per_job_p90_by_route":{"pi:gemini-4-argon":80}
+        }),
+    );
+    assert_eq!(
+        outcome, "fail",
+        "全域 token p90=0 必須 fail-closed：{detail}"
+    );
+    assert!(
+        detail.contains("tokens_per_job_p90=0"),
+        "需指出全域零值：{detail}"
+    );
+
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({
+            "tokens_per_job_p90": 0,
+            "tokens_per_job_p90_by_route":{"pi:gemini-4-argon":"invalid"}
+        }),
+    );
+    assert_eq!(
+        outcome, "fail",
+        "無效 route override 且全域回退 p90=0 必須 fail-closed：{detail}"
+    );
+    assert!(
+        detail.contains("tokens_per_job_p90=0") && detail.contains("pi:gemini-4-argon"),
+        "需列出零回退值與無效 route 鍵：{detail}"
+    );
+
+    let site = Site::new(true);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({"jobs_per_item_p90":0}));
+    assert_eq!(
+        outcome, "fail",
+        "全域 jobs p90=0 必須 fail-closed：{detail}"
+    );
+    assert!(
+        detail.contains("jobs_per_item_p90=0"),
+        "需指出全域零值：{detail}"
+    );
+}
+
+#[test]
+fn m5_wp18_envelope_rejects_share_outside_frozen_roster() {
+    let mut freeze = no_copilot_two_share_freeze(5_000, 5_000);
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Agy,
+        model: Some("outside-roster".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::KiloTokens(100_000),
+        share_basis_points: Some(10_000),
+    });
+    let (outcome, detail) = quota_readiness_for_freeze(freeze, json!({}));
+    assert_eq!(
+        outcome, "fail",
+        "roster 外份量不得補足凍結路由需求：{detail}"
+    );
+    assert!(
+        detail.contains("agy:outside-roster"),
+        "需列出 roster 外列：{detail}"
+    );
 }
 
 #[test]

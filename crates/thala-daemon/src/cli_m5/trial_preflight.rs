@@ -1121,7 +1121,7 @@ fn quota_readiness(
             harness.is_empty()
                 || model.is_empty()
                 || parts.next().is_some()
-                || value.as_u64().map_or(true, |tokens| tokens == 0)
+                || value.as_u64().is_none()
         })
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
@@ -1151,7 +1151,13 @@ fn quota_readiness(
     if jobs_per_item_p90 == 0 {
         return (
             Fail,
-            with_invalid_route_note("envelope jobs_per_item_p90 必須大於 0".into()),
+            with_invalid_route_note("envelope jobs_per_item_p90=0 必須大於 0".into()),
+        );
+    }
+    if host.tokens_per_job_p90 == Some(0) {
+        return (
+            Fail,
+            with_invalid_route_note("envelope tokens_per_job_p90=0 必須大於 0".into()),
         );
     }
     let Some(required_jobs) = estimated_jobs(jobs_per_item_p90) else {
@@ -1170,13 +1176,52 @@ fn quota_readiness(
         return (Fail, with_invalid_route_note(violation));
     }
 
+    let (builders, reviewers) = route_roster(freeze.route_version);
+    let roster: BTreeSet<_> = builders.into_iter().chain(reviewers).collect();
+    let outside_roster = freeze
+        .envelope
+        .per_harness
+        .iter()
+        .filter(|row| row.share_basis_points.unwrap_or(10_000) > 0)
+        .filter(|row| {
+            !roster.iter().any(|model| {
+                model.harness == harness_name(row.harness)
+                    && row
+                        .model
+                        .as_deref()
+                        .map_or(true, |row_model| row_model == model.model)
+            })
+        })
+        .map(|row| {
+            format!(
+                "{}:{}",
+                harness_name(row.harness),
+                row.model.as_deref().unwrap_or("<shared>")
+            )
+        })
+        .collect::<Vec<_>>();
+    if !outside_roster.is_empty() {
+        return (
+            Fail,
+            with_invalid_route_note(format!(
+                "envelope 有凍結路由 roster 外的正份量列：{}",
+                outside_roster.join(", ")
+            )),
+        );
+    }
+
     let shares = freeze
         .envelope
         .per_harness
         .iter()
         .filter(|row| {
-            freeze.route_version != RouteVersionKind::NoCopilot
-                || row.harness != thala_domain::agent::HarnessKind::Copilot
+            roster.iter().any(|model| {
+                model.harness == harness_name(row.harness)
+                    && row
+                        .model
+                        .as_deref()
+                        .map_or(true, |row_model| row_model == model.model)
+            })
         })
         .map(|row| u128::from(row.share_basis_points.unwrap_or(10_000)))
         .sum::<u128>();
@@ -1222,8 +1267,15 @@ fn quota_readiness(
                     routes.get(&format!("{}:{model}", harness_name(envelope.harness)))
                 })
                 .and_then(serde_json::Value::as_u64)
-                .filter(|tokens| *tokens > 0)
         });
+        if route_tokens == Some(0) {
+            return (
+                Fail,
+                with_invalid_route_note(format!(
+                    "envelope {route_name} tokens_per_job_p90_by_route=0 必須大於 0"
+                )),
+            );
+        }
         let tokens_per_job = route_tokens.or(host.tokens_per_job_p90);
         let required_tokens = match tokens_per_job {
             Some(tokens) if tokens > 0 => {
@@ -1250,7 +1302,7 @@ fn quota_readiness(
         }
         let (sufficient, required, unit_text, limit_text) = match envelope.limit {
             EnvelopeLimitKind::KiloTokens(limit) => {
-                let Some(demand) = scale_by_share(required_tokens.div_ceil(1_000), share) else {
+                let Some(share_tokens) = scale_by_share(required_tokens, share) else {
                     return (
                         Fail,
                         with_invalid_route_note(format!(
@@ -1258,6 +1310,7 @@ fn quota_readiness(
                         )),
                     );
                 };
+                let demand = share_tokens.div_ceil(1_000);
                 (
                     demand <= u128::from(limit),
                     demand,
@@ -1293,8 +1346,7 @@ fn quota_readiness(
                         Ok(rate) => rate,
                         Err(error) => return (Fail, with_invalid_route_note(error.to_string())),
                     };
-                let total_demand = required_tokens.div_ceil(1_000).div_ceil(u128::from(rate));
-                let Some(demand) = scale_by_share(total_demand, share) else {
+                let Some(share_tokens) = scale_by_share(required_tokens, share) else {
                     return (
                         Fail,
                         with_invalid_route_note(format!(
@@ -1302,6 +1354,7 @@ fn quota_readiness(
                         )),
                     );
                 };
+                let demand = share_tokens.div_ceil(1_000).div_ceil(u128::from(rate));
                 (
                     demand <= u128::from(limit),
                     demand,

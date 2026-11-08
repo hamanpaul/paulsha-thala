@@ -600,6 +600,48 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
             self.assertIn("egress capture session not found", result.stdout)
 
+    def late_options(self, capture, out, wait=5):
+        return self.module.Options(
+            image="sha256:" + "a" * 64, out=Path(out), egress_session=self.SESSION,
+            other_harness="claude", credential_source=None, root=ROOT, self_test=True,
+            egress_root=capture, egress_wait_secs=wait, egress_poll_secs=0.01)
+
+    def test_m5_wp18_codex_rc_capture_created_after_container_start_before_jobs(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(
+                late_capture=lambda: self.write_capture(capture))
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                evidence = self.module.run_acceptance(self.late_options(capture, out), runner)
+        started = next(i for i, c in enumerate(runner.calls) if c[:3] == ["docker", "run", "-d"])
+        submits = [i for i, c in enumerate(runner.calls) if "submit" in c]
+        self.assertEqual(len(submits), 3)
+        created = runner.events[0][1]
+        self.assertLess(started, created)
+        self.assertLessEqual(created, min(submits))
+        name = runner.calls[started][runner.calls[started].index("--name") + 1]
+        lines = stdout.getvalue().splitlines()
+        self.assertIn("CONTAINER=" + name, lines)
+        self.assertTrue(any(l.startswith("WAITING_EGRESS_SESSION=")
+                            and l.endswith(self.SESSION + ".jsonl") for l in lines))
+        self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+
+    def test_m5_wp18_codex_rc_capture_wait_timeout_cleans_up_without_jobs(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(self.module.DriverFailure) as raised:
+                    self.module.run_acceptance(self.late_options(capture, out, wait=0.05), runner)
+            self.assertEqual(str(raised.exception), "egress capture session not found")
+            self.assertEqual(list(Path(out).glob("codex-rc-*.json")), [])
+        self.assertTrue(any(c[:3] == ["docker", "run", "-d"] for c in runner.calls))
+        self.assertFalse(any("submit" in c for c in runner.calls))
+        self.assertTrue(any("container rm" in " ".join(c) for c in runner.calls))
+
 
 if __name__ == "__main__":
     unittest.main()

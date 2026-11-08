@@ -34,13 +34,16 @@ class DriverFailure(Exception):
 
 class Options:
     def __init__(self, image, out, egress_session, other_harness, credential_source, root,
-                 self_test=False, allowlist=None, egress_root=None):
+                 self_test=False, allowlist=None, egress_root=None, egress_wait_secs=180,
+                 egress_poll_secs=1):
         self.image, self.out, self.egress_session = image, Path(out), egress_session
         self.other_harness, self.credential_source = other_harness, credential_source
         self.root, self.self_test = Path(root), self_test
         self.allowlist = Path(allowlist) if allowlist is not None else None
         # `thala-ctl m5 egress-capture` 的 host root（其下 audit/egress/<session>.jsonl）。
         self.egress_root = Path(egress_root) if egress_root else None
+        # 容器起來後等待操作者對它開 capture 的上限與輪詢間隔（秒）。
+        self.egress_wait_secs, self.egress_poll_secs = egress_wait_secs, egress_poll_secs
 
 
 def checked_run(argv, env=None, check=True, input=None):
@@ -506,10 +509,9 @@ for name in ("worktrees", "logs"):
 def run_acceptance(options, runner=None):
     if not options.egress_session:
         raise DriverFailure("egress session is required")
-    if not options.self_test:
-        capture = capture_session_path(options)
-        if capture is None or not capture.is_file():
-            raise DriverFailure("egress capture session not found")
+    if not options.self_test and capture_session_path(options) is None:
+        # session 名稱或 host root 不合法：在動任何容器前就拒絕；檔案存在與否改在容器起來後等待。
+        raise DriverFailure("egress capture session not found")
     allowlist = ({"api.openai.com"} if options.self_test
                  else load_codex_allowlist(options.allowlist, options.other_harness))
     if options.other_harness not in ("claude", "pi"):
@@ -580,6 +582,7 @@ def run_acceptance(options, runner=None):
         if hasattr(runner, "checkpoint"):
             runner.checkpoint("after_start")
         wait_health(runner, container_name)
+        wait_for_egress_capture(runner, options, container_name)
         cli = ["docker", "exec", container_name, "/opt/thala/bin/thala", "--config",
                "/etc/thala/daemon.json"]
         models = [("codex", MODELS["codex"]), (options.other_harness, MODELS[options.other_harness]),
@@ -670,6 +673,29 @@ def run_acceptance(options, runner=None):
         cleanup(runner, options, container_name, container_id, volume, delivered, host_root, root_context)
 
 
+def wait_for_egress_capture(runner, options, container):
+    """容器已起來、尚未派任何 job：印出容器名並等 capture session 檔出現。
+
+    `thala-ctl m5 egress-capture start` 必須對正在執行的目標容器開，
+    所以操作者要在看到 CONTAINER= 後，於另一終端以 THALA_CONTAINER=<名稱> 執行 start，
+    並以同一 session 名稱提供給 --egress-session。逾時即失敗（呼叫端會清理容器）。
+    """
+    path = capture_session_path(options)
+    if path is None:
+        return
+    print(f"CONTAINER={container}", flush=True)
+    print(f"WAITING_EGRESS_SESSION={path}", flush=True)
+    deadline = time.monotonic() + options.egress_wait_secs
+    while True:
+        if hasattr(runner, "poll"):
+            runner.poll()
+        if path.is_file():
+            return
+        if time.monotonic() >= deadline:
+            raise DriverFailure("egress capture session not found")
+        time.sleep(options.egress_poll_secs)
+
+
 def wait_health(runner, container):
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
@@ -713,7 +739,8 @@ class RealExecutor:
 
 class FakeExecutor:
     def __init__(self, fail_at=None, egress_mutate=None, container_ip="172.17.0.9",
-                 capture="complete"):
+                 capture="complete", late_capture=None):
+        self.late_capture, self.polled, self.events = late_capture, 0, []
         self.calls, self.fail_at, self.started = [], fail_at, False
         self.host_root = None
         self.polls = 0
@@ -723,6 +750,13 @@ class FakeExecutor:
     def checkpoint(self, name):
         if self.fail_at == name:
             raise DriverFailure("injected executor failure")
+
+    def poll(self):
+        """等待 capture 期間的鉤子：第 3 次輪詢才讓 capture 檔出現（容器啟動之後）。"""
+        self.polled += 1
+        if self.late_capture is not None and self.polled == 3:
+            self.late_capture()
+            self.events.append(("capture_created", len(self.calls)))
 
     def egress_report(self, payload):
         """`thala trial egress-verdict` stdout 的形狀（serde SessionVerdict，snake_case）。"""
@@ -932,7 +966,7 @@ def self_test_egress_mutations():
 def write_self_test_capture(root, session, container_ip):
     """以真實 EgressHostEventRecord JSONL 形狀寫 capture 固定資料，附兩個空 stderr 檔。"""
     egress = root / "audit" / "egress"
-    egress.mkdir(parents=True)
+    egress.mkdir(parents=True, exist_ok=True)
     jsonl = egress / (session + ".jsonl")
     events = [{"observed_unix_ms": int(time.time() * 1000) - 10_000 + index,
                "container_addr": f"{container_ip}:{40000 + index}", "remote_addr": remote,
@@ -969,11 +1003,18 @@ def self_test(out):
                 encoding="utf-8"))
             if not isinstance(recorded["jobs"][0].get("egress_verdict"), dict):
                 raise DriverFailure("self-test failed verdict was not written to evidence")
-        runner = FakeExecutor()
-        evidence = run_acceptance(Options("unused", out, session, "claude", None, root, True,
-                                          egress_root=capture), runner)
-        if runner.egress_input != {"session": session, "events": events}:
-            raise DriverFailure("self-test egress session records were not delivered")
+        with tempfile.TemporaryDirectory(prefix="m5-codex-rc-late-") as late:
+            written = []
+            runner = FakeExecutor(late_capture=lambda: written.append(
+                write_self_test_capture(Path(late), session, FakeExecutor().container_ip)))
+            evidence = run_acceptance(Options("unused", out, session, "claude", None, root, True,
+                                              egress_root=late, egress_poll_secs=0.01), runner)
+            if not written or runner.egress_input != {"session": session, "events": written[0]}:
+                raise DriverFailure("self-test egress session records were not delivered")
+            started = next(i for i, call in enumerate(runner.calls) if call[:3] == ["docker", "run", "-d"])
+            submitted = next(i for i, call in enumerate(runner.calls) if "submit" in call)
+            if not started < runner.events[0][1] <= submitted:
+                raise DriverFailure("self-test capture must appear after container start and before jobs")
         return evidence
 
 
@@ -983,14 +1024,18 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("mode", nargs="?", choices=("host",))
     parser.add_argument("--prod")
-    parser.add_argument("--egress-session")
+    parser.add_argument("--egress-session", help="操作者對本驅動印出的 CONTAINER= 容器執行 "
+                        "`thala-ctl m5 egress-capture start` 後得到的 session 名稱（必填）")
+    parser.add_argument("--egress-wait-secs", type=float, default=180,
+                        help="容器起來後等待 capture session 檔出現的上限秒數（預設 180；逾時 FAILED 並清理容器）")
     parser.add_argument("--allowlist", type=Path)
     parser.add_argument("--other-harness", choices=("claude", "pi"), default="claude")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     options = Options(args.prod or "", args.out, args.egress_session, args.other_harness,
                       os.environ.get("THALA_CREDENTIAL_SOURCE"), root, args.self_test,
-                      allowlist=args.allowlist, egress_root=os.environ.get("THALA_HOST_ROOT"))
+                      allowlist=args.allowlist, egress_root=os.environ.get("THALA_HOST_ROOT"),
+                      egress_wait_secs=args.egress_wait_secs)
     if not args.self_test and not args.egress_session:
         print("FAILED codex RC acceptance requires --egress-session")
         return 3

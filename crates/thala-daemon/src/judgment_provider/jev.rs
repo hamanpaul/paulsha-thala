@@ -705,6 +705,9 @@ type ClassifiedReply = (
     Option<String>,
 );
 
+/// curl 的 CURLE_OPERATION_TIMEDOUT 退出碼。
+const CURL_EXIT_OPERATION_TIMEDOUT: i32 = 28;
+
 fn classify(
     exit_code: i32,
     write_out: &str,
@@ -731,6 +734,10 @@ fn classify(
     }
     if http_connect == Some(403) {
         return failure(JudgmentCallOutcomeKind::ProxyRefused);
+    }
+    // curl 自行逾時（--max-time／--connect-timeout）以 28 退出（§10.5(4)）。
+    if exit_code == CURL_EXIT_OPERATION_TIMEDOUT {
+        return failure(JudgmentCallOutcomeKind::Timeout);
     }
     let Some(status) = http_status.filter(|_| exit_code == 0) else {
         return failure(JudgmentCallOutcomeKind::TransportError);
@@ -1197,6 +1204,28 @@ mod tests {
 
         let (outcome, ..) = classify(7, "127.0.0.1:43210 200 200", &body, false, point, &provider);
         assert_eq!(outcome, JudgmentCallOutcomeKind::TransportError);
+
+        // curl 自行逾時（--max-time／--connect-timeout）以 28 退出 → Timeout；代理拒絕優先。
+        let (outcome, ..) = classify(28, ":0 000 000", &body, false, point, &provider);
+        assert_eq!(outcome, JudgmentCallOutcomeKind::Timeout);
+        let (outcome, ..) = classify(
+            28,
+            "127.0.0.1:43210 200 000",
+            &body,
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::Timeout);
+        let (outcome, ..) = classify(
+            28,
+            "127.0.0.1:43210 403 000",
+            &body,
+            false,
+            point,
+            &provider,
+        );
+        assert_eq!(outcome, JudgmentCallOutcomeKind::ProxyRefused);
 
         assert_eq!(parse_write_out(":0 000 000"), (None, None, None));
     }

@@ -315,6 +315,47 @@ fn write_fake_curl(directory: &Path, script_body: &str) -> std::path::PathBuf {
     path
 }
 
+/// astra#6：curl 自行逾時（exit 28，非外部 watchdog）必須記成 Timeout；代理拒絕（CONNECT 403）優先。
+#[cfg(unix)]
+#[test]
+fn m5_wp14_jev_fake_curl_self_timeout_exit_28() {
+    use thala_daemon::judgment_provider::JevJudgmentPort;
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    for (name, script_body, expected) in [
+        (
+            "self-timeout",
+            "cat >/dev/null\nprintf '\\n127.0.0.1:43210 200 000'\nexit 28",
+            JudgmentCallOutcomeKind::Timeout,
+        ),
+        (
+            "refused-then-28",
+            "cat >/dev/null\nprintf '\\n127.0.0.1:43210 403 000'\nexit 28",
+            JudgmentCallOutcomeKind::ProxyRefused,
+        ),
+    ] {
+        let case_dir = root.path().join(name);
+        std::fs::create_dir(&case_dir).expect("case dir");
+        let body_dir = case_dir.join("body");
+        std::fs::create_dir(&body_dir).expect("body dir");
+        let key_path = case_dir.join("key");
+        std::fs::write(&key_path, "SENTINELabcdefgh1234\n").expect("fake key");
+        let curl_path = write_fake_curl(&case_dir, script_body);
+        let provider = JevJudgmentPort::for_test(
+            jev_record(10_000),
+            curl_path,
+            body_dir,
+            key_path,
+            Vec::new(),
+            None,
+        );
+        let (reply, call) = provider.ask("shadow-28", &selection_body(), 1, 2_000);
+        assert_eq!(reply, JudgmentReply::Unavailable, "{name}");
+        assert_eq!(call.outcome, expected, "{name}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn m5_wp14_jev_fake_curl_answer_and_cleanup() {

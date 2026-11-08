@@ -514,10 +514,10 @@ for name in ("worktrees", "logs"):
 
 
 def run_acceptance(options, runner=None):
-    if not options.egress_session:
-        raise DriverFailure("egress session is required")
-    if not options.self_test and capture_session_path(options) is None:
-        # session 名稱或 host root 不合法：在動任何容器前就拒絕；檔案存在與否改在容器起來後等待。
+    if not options.self_test and (options.egress_root is None or (
+            options.egress_session and not SESSION.fullmatch(options.egress_session))):
+        # host root 缺少或核對用 session 名稱不合法：在動任何容器前就拒絕；
+        # 實際 session 在容器起來後由 .state 讀出。
         raise DriverFailure("egress capture session not found")
     allowlist = ({"api.openai.com"} if options.self_test
                  else load_codex_allowlist(options.allowlist, options.other_harness))
@@ -680,24 +680,47 @@ def run_acceptance(options, runner=None):
         cleanup(runner, options, container_name, container_id, volume, delivered, host_root, root_context)
 
 
-def wait_for_egress_capture(runner, options, container):
-    """容器已起來、尚未派任何 job：印出容器名並等 capture session 檔出現。
+def read_capture_state(root):
+    """讀 `thala-ctl m5 egress-capture start` 寫的 `.state`（key=value 行）；不存在或不可讀回 {}。"""
+    try:
+        text = (root / "audit" / "egress" / ".state").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    state = {}
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in ("session", "container_addr") and key not in state:
+            state[key] = value.strip()
+    return state
 
-    `thala-ctl m5 egress-capture start` 必須對正在執行的目標容器開，
-    所以操作者要在看到 CONTAINER= 後，於另一終端以 THALA_CONTAINER=<名稱> 執行 start，
-    並以同一 session 名稱提供給 --egress-session。逾時即失敗（呼叫端會清理容器）。
+
+def wait_for_egress_capture(runner, options, container):
+    """容器已起來、尚未派任何 job：印出容器名並等 `.state` 指向本容器，讀出本次 session。
+
+    session 名稱由 `thala-ctl m5 egress-capture start` 當下產生，無法事先提供：
+    操作者看到 CONTAINER= 後，於另一終端以 THALA_CONTAINER=<名稱> 執行 start；
+    驅動輪詢 `$THALA_HOST_ROOT/audit/egress/.state`，僅在 `container_addr=` 等於
+    本容器 bridge IP（docker inspect）且對應 .jsonl 存在時採用其 `session=`。
+    `--egress-session` 若有給則為核對值（不相等視為未採用）。逾時失敗（呼叫端會清理容器）。
     """
-    path = capture_session_path(options)
-    if path is None:
+    if options.egress_root is None:
         return
     print(f"CONTAINER={container}", flush=True)
-    print(f"WAITING_EGRESS_SESSION={path}", flush=True)
+    print(f"WAITING_EGRESS_STATE={options.egress_root / 'audit' / 'egress' / '.state'}", flush=True)
     deadline = time.monotonic() + options.egress_wait_secs
     while True:
         if hasattr(runner, "poll"):
             runner.poll()
-        if path.is_file():
-            return
+        state = read_capture_state(options.egress_root)
+        session = state.get("session", "")
+        if state.get("container_addr") and SESSION.fullmatch(session) and (
+                not options.egress_session or options.egress_session == session):
+            address = runner.run(["docker", "inspect", "--format", BRIDGE_ADDRESS_FORMAT, container],
+                                 check=False).strip()
+            jsonl = options.egress_root / "audit" / "egress" / (session + ".jsonl")
+            if address and state["container_addr"] == address and jsonl.is_file():
+                options.egress_session = session
+                return
         if time.monotonic() >= deadline:
             raise DriverFailure("egress capture session not found")
         time.sleep(options.egress_poll_secs)
@@ -986,7 +1009,16 @@ def write_self_test_capture(root, session, container_ip):
     jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
     for source in ("conntrack", "docker0"):
         Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
+    write_self_test_state(root, session, container_ip)
     return events
+
+
+def write_self_test_state(root, session, container_ip):
+    """`egress-capture start` 寫的 .state 形狀（version／session／container_addr／pids／started_unix）。"""
+    (root / "audit" / "egress" / ".state").write_text(
+        "version: conntrack v1.4.8; TShark 4.2.2; Linux 6.1.0\n"
+        f"session={session}\ncontainer_addr={container_ip}\npids=4242 4243\n"
+        f"started_unix={int(time.time())}\n", encoding="utf-8")
 
 
 def self_test(out):
@@ -1033,8 +1065,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("mode", nargs="?", choices=("host",))
     parser.add_argument("--prod")
-    parser.add_argument("--egress-session", help="操作者對本驅動印出的 CONTAINER= 容器執行 "
-                        "`thala-ctl m5 egress-capture start` 後得到的 session 名稱（必填）")
+    parser.add_argument("--egress-session", help="可選的核對值：操作者對本驅動印出的 CONTAINER= 容器執行 "
+                        "`thala-ctl m5 egress-capture start` 後，驅動自 .state 讀出 session；給了就必須相等")
     parser.add_argument("--egress-wait-secs", type=float, default=180,
                         help="容器起來後等待 capture session 檔出現的上限秒數（預設 180；逾時 FAILED 並清理容器）")
     parser.add_argument("--allowlist", type=Path)
@@ -1045,9 +1077,6 @@ def main():
                       os.environ.get("THALA_CREDENTIAL_SOURCE"), root, args.self_test,
                       allowlist=args.allowlist, egress_root=os.environ.get("THALA_HOST_ROOT"),
                       egress_wait_secs=args.egress_wait_secs)
-    if not args.self_test and not args.egress_session:
-        print("FAILED codex RC acceptance requires --egress-session")
-        return 3
     try:
         evidence = self_test(args.out) if args.self_test else run_acceptance(options)
         print(f"PASS codex RC jobs={len(evidence['jobs'])} concurrent_window_ms={evidence['concurrent_window_ms']}")

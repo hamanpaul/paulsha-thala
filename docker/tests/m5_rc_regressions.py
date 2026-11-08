@@ -359,13 +359,16 @@ class CodexRcRegressions(unittest.TestCase):
             self.assertEqual(len(evidence["jobs"]), 3)
             self.assertGreater(evidence["concurrent_window_ms"], 0)
 
-    def test_m5_wp18_codex_rc_refuses_without_egress_session(self):
+    def test_m5_wp18_codex_rc_refuses_without_host_root(self):
+        # session 已改由 .state 讀出；沒有 THALA_HOST_ROOT 就無處可讀，須在動容器前拒絕。
+        env = {key: value for key, value in os.environ.items() if key != "THALA_HOST_ROOT"}
         with tempfile.TemporaryDirectory() as temp_dir:
             result = subprocess.run(
                 ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
                  "host", "--prod", "unused", "--out", temp_dir],
-                capture_output=True, text=True, check=False, timeout=10)
-            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                capture_output=True, text=True, check=False, timeout=10, env=env)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("egress capture session not found", result.stdout)
             self.assertNotIn("docker run", result.stdout.lower())
 
     def test_m5_wp18_codex_rc_test_config_enables_only_codex_and_other(self):
@@ -461,7 +464,7 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         cls.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.module)
 
-    def write_capture(self, root, events=None, session=None):
+    def write_capture(self, root, events=None, session=None, write_state=True):
         session = session or self.SESSION
         egress = Path(root) / "audit" / "egress"
         egress.mkdir(parents=True)
@@ -478,7 +481,17 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         for source in ("conntrack", "docker0"):
             Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
+        if write_state:
+            self.write_state(root, session)
         return events
+
+    def write_state(self, root, session=None, container_addr=None):
+        """真機 `egress-capture start` 的 .state 形狀。"""
+        (Path(root) / "audit" / "egress" / ".state").write_text(
+            "version: conntrack v1.4.8; TShark 4.2.2; Linux 6.1.0\n"
+            f"session={session or self.SESSION}\n"
+            f"container_addr={container_addr or self.CONTAINER_IP}\n"
+            "pids=4242 4243\nstarted_unix=1700000000\n", encoding="utf-8")
 
     def run_flow(self, runner, capture_root, out):
         return self.module.run_acceptance(self.module.Options(
@@ -553,8 +566,16 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         self.assertEqual(runner.egress_input["events"], [])
 
     def test_m5_wp18_codex_rc_session_from_other_container_fails(self):
-        self.failing_flow(self.module.FakeExecutor(container_ip="172.17.0.44"),
-                          "egress_session_bound_to_rc_container")
+        # .state 指向本容器，但 jsonl 內事件來源位址屬於別的容器：仍須 fail-closed。
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            events = [{"observed_unix_ms": 1_700_000_001_000, "container_addr": "172.17.0.44:40001",
+                       "remote_addr": "203.0.113.10:443", "proto": "tcp", "sni": "api.openai.com",
+                       "dns_qname": None, "session": self.SESSION}]
+            self.write_capture(capture, events=events)
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_flow(self.module.FakeExecutor(), capture, out)
+            self.assertEqual(str(raised.exception),
+                             "assertion failed: egress_session_bound_to_rc_container")
 
     def test_m5_wp18_codex_rc_report_for_other_session_or_missing_job_fails(self):
         def other_session(report):
@@ -629,9 +650,62 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         name = runner.calls[started][runner.calls[started].index("--name") + 1]
         lines = stdout.getvalue().splitlines()
         self.assertIn("CONTAINER=" + name, lines)
-        self.assertTrue(any(l.startswith("WAITING_EGRESS_SESSION=")
-                            and l.endswith(self.SESSION + ".jsonl") for l in lines))
+        self.assertTrue(any(l.startswith("WAITING_EGRESS_STATE=")
+                            and l.endswith("audit/egress/.state") for l in lines))
         self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+
+    def run_late(self, runner, capture, out, session=None, wait=5):
+        import contextlib
+        import io
+        options = self.late_options(capture, out, wait)
+        options.egress_session = session
+        with contextlib.redirect_stdout(io.StringIO()):
+            return options, self.module.run_acceptance(options, runner)
+
+    def test_m5_wp18_codex_rc_reads_session_from_state_without_operator_name(self):
+        # 真機：session 名稱由 start 當下產生；驅動未被告知名稱，.state 於容器啟動後才出現。
+        generated = "20261108123456-0007"
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(late_capture=lambda: self.write_capture(
+                capture, session=generated))
+            options, evidence = self.run_late(runner, capture, out, session=None)
+        self.assertEqual(options.egress_session, generated)
+        self.assertEqual(evidence["egress_session"], generated)
+        self.assertEqual(runner.egress_input["session"], generated)
+        started = next(i for i, c in enumerate(runner.calls) if c[:3] == ["docker", "run", "-d"])
+        submits = [i for i, c in enumerate(runner.calls) if "submit" in c]
+        self.assertLess(started, runner.events[0][1])
+        self.assertLessEqual(runner.events[0][1], min(submits))
+        self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+
+    def test_m5_wp18_codex_rc_state_for_other_container_is_not_adopted(self):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(late_capture=lambda: self.write_capture(capture))
+            runner.container_ip = "172.17.0.44"  # .state 的 container_addr 屬於別的容器
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_late(runner, capture, out, session=None, wait=0.05)
+            self.assertEqual(str(raised.exception), "egress capture session not found")
+            self.assertEqual(list(Path(out).glob("codex-rc-*.json")), [])
+        self.assertFalse(any("submit" in c for c in runner.calls))
+        self.assertTrue(any("container rm" in " ".join(c) for c in runner.calls))
+
+    def test_m5_wp18_codex_rc_state_session_must_equal_given_check_value(self):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(late_capture=lambda: self.write_capture(capture))
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_late(runner, capture, out, session="20261108000000-0099", wait=0.05)
+            self.assertEqual(str(raised.exception), "egress capture session not found")
+        self.assertFalse(any("submit" in c for c in runner.calls))
+
+    def test_m5_wp18_codex_rc_state_without_session_file_is_not_adopted(self):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            def only_state():
+                (Path(capture) / "audit" / "egress").mkdir(parents=True)
+                self.write_state(capture)
+            runner = self.module.FakeExecutor(late_capture=only_state)
+            with self.assertRaises(self.module.DriverFailure):
+                self.run_late(runner, capture, out, session=None, wait=0.05)
+        self.assertFalse(any("submit" in c for c in runner.calls))
 
     def test_m5_wp18_codex_rc_capture_wait_timeout_cleans_up_without_jobs(self):
         import contextlib

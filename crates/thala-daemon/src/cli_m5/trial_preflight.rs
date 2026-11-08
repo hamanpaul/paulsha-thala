@@ -1121,7 +1121,7 @@ fn quota_readiness(
             harness.is_empty()
                 || model.is_empty()
                 || parts.next().is_some()
-                || value.as_u64().is_none()
+                || !value.as_u64().is_some_and(|p90| p90 > 0)
         })
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
@@ -1267,15 +1267,8 @@ fn quota_readiness(
                     routes.get(&format!("{}:{model}", harness_name(envelope.harness)))
                 })
                 .and_then(serde_json::Value::as_u64)
+                .filter(|p90| *p90 > 0)
         });
-        if route_tokens == Some(0) {
-            return (
-                Fail,
-                with_invalid_route_note(format!(
-                    "envelope {route_name} tokens_per_job_p90_by_route=0 必須大於 0"
-                )),
-            );
-        }
         let tokens_per_job = route_tokens.or(host.tokens_per_job_p90);
         let required_tokens = match tokens_per_job {
             Some(tokens) if tokens > 0 => {
@@ -1292,7 +1285,7 @@ fn quota_readiness(
             _ => 0,
         };
         let needs_token_estimate = !matches!(envelope.limit, EnvelopeLimitKind::Requests(_));
-        if needs_token_estimate && tokens_per_job.is_none() {
+        if needs_token_estimate && !tokens_per_job.is_some_and(|tokens| tokens > 0) {
             return (
                 Fail,
                 with_invalid_route_note(format!(

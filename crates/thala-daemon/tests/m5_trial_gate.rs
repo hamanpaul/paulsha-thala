@@ -3880,26 +3880,60 @@ exec(compile(program, "<container judgment check>", "exec"))
 
     // 失敗鏈路 A：無 WP-F commit 時退化為 fail
     let clean_repo = tempfile::tempdir().unwrap();
-    Command::new("git")
-        .args(["init"])
-        .current_dir(clean_repo.path())
-        .output()
+    let clean_repo_path = clean_repo.path().to_str().unwrap();
+    #[cfg(unix)]
+    let external_pre_commit_marker = {
+        use std::os::unix::fs::PermissionsExt;
+        let home = site.runtime.root.path().join("home");
+        let hook_dir = site.runtime.root.path().join("negative-fixture-hooks");
+        let marker = site.runtime.root.path().join("negative-fixture-hook-ran");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hook_dir.display()),
+        )
         .unwrap();
-    Command::new("git")
-        .args(["config", "user.email", "test@example.com"])
-        .current_dir(clean_repo.path())
-        .output()
+        let hook = hook_dir.join("pre-commit");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
         .unwrap();
-    Command::new("git")
-        .args(["config", "user.name", "test"])
-        .current_dir(clean_repo.path())
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "--allow-empty", "-m", "chore: ordinary commit"])
-        .current_dir(clean_repo.path())
-        .output()
-        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        marker
+    };
+    for args in [
+        vec!["-C", clean_repo_path, "init"],
+        vec![
+            "-C",
+            clean_repo_path,
+            "config",
+            "user.email",
+            "test@example.com",
+        ],
+        vec!["-C", clean_repo_path, "config", "user.name", "test"],
+        vec![
+            "-C",
+            clean_repo_path,
+            "commit",
+            "--allow-empty",
+            "-m",
+            "chore: ordinary commit",
+        ],
+    ] {
+        let output = git_command(&site.runtime, &args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "isolated git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[cfg(unix)]
+    assert!(
+        !external_pre_commit_marker.exists(),
+        "negative fixture init/config/commit must not run HOME core.hooksPath"
+    );
 
     let fail_facts_a = run_collector(clean_repo.path(), Some(&host_dir), JudgmentDb::Answer);
     assert_eq!(
@@ -4288,10 +4322,14 @@ fn m5_wp18_envelope_route_token_p90_overrides_global() {
         freeze,
         json!({"tokens_per_job_p90_by_route":{"pi:gemini-4-argon":0}}),
     );
-    assert_eq!(outcome, "fail", "route p90=0 必須 fail-closed：{detail}");
+    assert_eq!(outcome, "pass", "無效 route p90 應回退有效全域值：{detail}");
     assert!(
-        detail.contains("pi:gemini-4-argon") && detail.contains("=0"),
-        "需指出 route p90 零值：{detail}"
+        detail.contains("pi:gemini-4-argon") && detail.contains("回退全域值"),
+        "需記錄無效 route p90 鍵並指出回退：{detail}"
+    );
+    assert!(
+        detail.contains("demand=312 kilo_tokens") && detail.contains("limit=312 kilo_tokens"),
+        "有效全域 p90=80 應形成 312 kt 需求並通過：{detail}"
     );
 
     let site = Site::new(true);

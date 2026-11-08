@@ -386,16 +386,18 @@ PY
 }
 
 thala_ctl_m5_check_flaky() {
-  local merged="false"
+  # 不設固定歷史深度：找出 WP-F merge 的 sha，再以 merge-base --is-ancestor 確認在 HEAD 祖先鏈上。
+  local merged="false" sha=""
   local subject_pattern='m5-flaky-carryover.*WP-F|WP-F.*m5-flaky-carryover'
-  local history=""
 
-  history="$(git log -n 500 --format='%s' 2>/dev/null || true)"
-  if printf '%s\n' "$history" | grep -Eq "$subject_pattern"; then
+  sha="$(git log --all --extended-regexp --grep="$subject_pattern" --format='%H' 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$sha" ]] && git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
     merged="true"
   else
-    history="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c "git -C /git log -n 500 --format='%s' 2>/dev/null || true" 2>/dev/null || true)"
-    if printf '%s\n' "$history" | grep -Eq "$subject_pattern"; then
+    if docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c "
+      sha=\$(git -C /git log --all --extended-regexp --grep='$subject_pattern' --format='%H' 2>/dev/null | head -n 1)
+      [ -n \"\$sha\" ] && git -C /git merge-base --is-ancestor \"\$sha\" HEAD
+    " >/dev/null 2>&1; then
       merged="true"
     fi
   fi

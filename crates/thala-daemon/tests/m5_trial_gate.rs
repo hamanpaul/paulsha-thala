@@ -9279,3 +9279,80 @@ fn m5_frz_install_requires_ready_preflight_matching_build() {
     let (output, rows) = attempt(&site, &bundle);
     assert_installed(&output, rows, "J13 全 PASS 後安裝");
 }
+
+/// WP-F merge 在 HEAD 之前超過 500 個 commit 時，flaky 採集仍須判 true（不得設固定深度）；
+/// 反例：歷史中沒有 WP-F merge 時判 false。
+#[test]
+fn m5_pre1_flaky_collector_has_no_fixed_history_depth() {
+    let ctl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
+    let run = |with_wpf: bool| -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let docker_stub = bin_dir.join("docker");
+        fs::write(&docker_stub, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &docker_stub,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        // 以 fast-import 一次建立 700 個 commit，WP-F merge 位於第 1 個（其後 699 個）。
+        let mut stream = String::new();
+        for i in 0..700 {
+            let msg = if i == 0 && with_wpf {
+                "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）".to_string()
+            } else {
+                format!("chore: filler {i}")
+            };
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter t <t@example.com> {} +0000\ndata {}\n{}\n\n",
+                1_700_000_000 + i,
+                msg.len(),
+                msg
+            ));
+        }
+        let run_git = |args: &[&str], input: Option<&str>| {
+            let mut cmd = Command::new("git");
+            cmd.args(args).current_dir(&repo).env("HOME", tmp.path());
+            if let Some(input) = input {
+                use std::io::Write;
+                cmd.stdin(std::process::Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success(), "git {args:?} failed");
+            } else {
+                assert!(cmd.output().unwrap().status.success());
+            }
+        };
+        run_git(&["init", "-q", "-b", "main"], None);
+        run_git(&["fast-import", "--quiet"], Some(&stream));
+        run_git(&["reset", "-q", "--hard", "main"], None);
+        let script = format!(
+            "export PATH=\"{}:$PATH\"; source \"{}/thala-ctl.d/m5.sh\"; cd \"{}\"; thala_ctl_m5_check_flaky",
+            bin_dir.display(),
+            ctl_root.display(),
+            repo.display()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(
+        run(true),
+        "true",
+        "WP-F merge 深於 500 個 commit 仍須判 true"
+    );
+    assert_eq!(run(false), "false", "歷史無 WP-F merge 必須判 false");
+}

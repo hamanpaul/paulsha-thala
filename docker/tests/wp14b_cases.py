@@ -140,11 +140,18 @@ def inside_check(fixture):
         absent = set(absent_env.split(',')) if absent_env else set()
         manifest = json.loads(Path('/opt/thala/harness-versions.json').read_text())
         actual = {}
-        for name in ('codex', 'claude', 'agy', 'pi'):
+        for name in ('codex', 'claude', 'agy', 'pi', 'copilot'):
             bin_path = Path('/opt/harness/bin/' + name)
             if bin_path.exists():
                 actual[name] = wp14.run([str(bin_path), '--version']).stdout.strip()
-        check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()), absent=absent)
+        locked_versions = {}
+        for raw_line in Path('/usr/share/thala/versions.env').read_text().splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                key, value = line.split('=', 1)
+                locked_versions[key] = value
+        check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()),
+                       absent=absent, locked_versions=locked_versions)
         print(json.dumps({'manifest': manifest, 'actual': actual, 'absent': sorted(absent)}, sort_keys=True))
     elif fixture == 'F-IMG5':
         status = Path('/proc/self/status').read_text()
@@ -168,10 +175,13 @@ def inside_check(fixture):
         assert config['inherited_env']['PATH'].startswith('/opt/harness/bin:')
         assert config['toolchain_executables']['node'] == '/opt/node/bin/node'
     elif fixture == 'F-IMG9':
+        from wp14b import check_helper_executables, supports_build_info
+        check_helper_executables('/opt/thala/bin')
         for path in Path('/opt/thala').rglob('*'):
             if path.is_file() and os.access(path, os.X_OK) and path.read_bytes().startswith(b'\x7fELF'):
                 assert b'THALA_TEST_SUPPORT_BUILD' not in path.read_bytes(), path
-                assert json.loads(wp14.run([path, '--build-info']).stdout)['build_flavor'] == 'release'
+                if supports_build_info(path):
+                    assert json.loads(wp14.run([path, '--build-info']).stdout)['build_flavor'] == 'release'
         manifest = json.loads(Path('/opt/thala/builtin-release/manifest.json').read_text())
         assert manifest['build_flavor'] == 'release', manifest
         check_release_installer()
@@ -943,9 +953,14 @@ def missing_executable_reported(name, record, doctor):
 
 def discovery_ready(body, absent, doctor):
     missing = absent_harnesses(absent)
-    records = {row['harness']: row for row in (body or {}).get('discovered', [])}
-    present = {'codex', 'claude', 'agy', 'pi'} - missing
-    return (present <= records.keys() and all(records[name].get('version') for name in present)
+    rows = (body or {}).get('discovered', [])
+    records = {row['harness']: row for row in rows}
+    present = {'codex', 'claude', 'agy', 'pi', 'copilot'} - missing
+    copilot_ready = lambda record: (check_copilot_owner_disabled(record)
+        if record.get('unavailable_reason') == 'owner_disabled' else bool(record.get('version')))
+    return (len(records) == len(rows) and present <= records.keys()
+            and all((copilot_ready(records[name]) if name == 'copilot'
+                     else bool(records[name].get('version'))) for name in present)
             and all(missing_executable_reported(name, records.get(name), doctor) for name in missing))
 
 
@@ -963,8 +978,9 @@ def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
     absent_set = absent_harnesses(absent)
     check_image_discovery(body, absent_set, doctor=doctor)
     records = {row['harness']: row for row in body['discovered']}
-    assert {table['harness'] for table in tables} == {'codex', 'claude', 'agy', 'pi'}, tables
-    assert set(versions) == {'codex', 'claude', 'agy', 'pi'} - absent_set, versions
+    assert {table['harness'] for table in tables} == {'codex', 'claude', 'agy', 'pi', 'copilot'}, tables
+    assert set(versions) == {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent_set, versions
+    assert next(table for table in tables if table['harness'] == 'copilot')['dispatch_enabled'] is False, tables
     for table in tables:
         name = table['harness']
         record = records.get(name)
@@ -976,10 +992,15 @@ def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
             assert record['version'] is None, (name, record)
             assert record['login'] in ('unknown', 'logged_out'), record
         else:
-            assert record['cli_present'] and record['version'] == versions[name], (name, record)
-            assert record['available_models'] == models, record
-            # §6.3/O-02: agy has no login-status command; unknown is honest.
-            assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
+            if name == 'copilot' and record.get('unavailable_reason') == 'owner_disabled':
+                assert check_copilot_owner_disabled(record), record
+                assert table['dispatch_enabled'] is False, table
+            else:
+                assert record['cli_present'] and record['version'] == versions[name], (name, record)
+                assert record['available_models'] == models, record
+                # agy 與 copilot 沒有可用的登入狀態命令；unknown 才符合 adapter 契約。
+                expected_login = 'unknown' if name in ('agy', 'copilot') else 'logged_out'
+                assert record['login'] == expected_login, record
         assert record['quota_readable'] is False and record['skill_support'] == table['skill_support'], record
 
 
@@ -1058,8 +1079,8 @@ def check_image_discovery(body, absent, doctor=None):
     assert body, body
     records = {row['harness']: row for row in body['discovered']}
     assert len(records) == len(body['discovered']), ('duplicate discovery record', body)
-    assert {'codex', 'claude', 'agy', 'pi'} - absent <= records.keys(), body
-    assert records.keys() <= {'codex', 'claude', 'agy', 'pi'}, body
+    assert {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent <= records.keys(), body
+    assert records.keys() <= {'codex', 'claude', 'agy', 'pi', 'copilot'}, body
     for name in absent:
         assert missing_executable_reported(name, records.get(name), doctor), (name, body, doctor)
         assert not any(model['harness'] == name for model in body.get('available', [])), body
@@ -1067,9 +1088,24 @@ def check_image_discovery(body, absent, doctor=None):
         if name in absent:
             assert record['cli_present'] is False and record['version'] is None, record
         else:
-            assert record['cli_present'] is True and record['version'], record
-            if 'login' in record:
-                assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
+            if name == 'copilot' and record.get('unavailable_reason') == 'owner_disabled':
+                assert check_copilot_owner_disabled(record), record
+            else:
+                assert record.get('unavailable_reason') is None, record
+                assert record['cli_present'] is True and record['version'], record
+                if name == 'copilot':
+                    assert record['login'] == 'unknown', record
+                elif 'login' in record:
+                    assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
+
+
+def check_copilot_owner_disabled(record):
+    return (record.get('unavailable_reason') == 'owner_disabled'
+            and record.get('cli_present') is True
+            and record.get('version') is None
+            and record.get('available_models') == []
+            and record.get('login') == 'unknown'
+            and record.get('quota_readable') is False)
 
 
 def live_isolation(driver, fixture):

@@ -76,6 +76,13 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 config = json.loads(path.read_text())
+# M4 容器回歸沿用 M4 的派工語意。M5 的預設設定在 codex 驗收（m5-owner-69）登記前會關掉 codex 派工，
+# 容器部署還會啟用 reviewer tier 規則（m5-owner-63）；這兩項由 M5 套件（m5_codex_rc、m5_tier_selection）另外測。
+# M4 fixture 以 codex fake 當 planner，所以這裡改回 M4 相容的 Disabled，並開啟 codex 派工。
+config['reviewer_tier_rule'] = 'disabled'
+for table in config['harness_tables']:
+    if table['harness'] == 'codex':
+        table['dispatch_enabled'] = True
 if sys.argv[2] == 'yes':
     config['tick_interval_ms'] = 250
     # Explicit immutable test shim: job environments stay on the production whitelist.

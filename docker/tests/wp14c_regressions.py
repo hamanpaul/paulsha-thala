@@ -13,6 +13,8 @@ import sys
 import subprocess
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 
 class RealHarnessTests(unittest.TestCase):
     @classmethod
@@ -211,7 +213,8 @@ class RealHarnessTests(unittest.TestCase):
             m.check_pi(bad)
         self.assertIsInstance(failure.exception, m.DetailedFailure)
         configured = copy.deepcopy(data)
-        configured['dispatch_enabled'] = {'codex': False, 'claude': False, 'agy': False, 'pi': True}
+        configured['dispatch_enabled'] = {
+            'codex': False, 'claude': False, 'agy': False, 'pi': True, 'copilot': False}
         configured['trace']['skipped'] = []
         m.check_pi(configured)
         configured['dispatch_enabled']['codex'] = True
@@ -549,15 +552,17 @@ class RealHarnessTests(unittest.TestCase):
                 self.assertFalse(wp14c_probe.scan_files([root], cred_values=fake), relative)
                 path.unlink()
 
-    def test_x4_discover_missing_harness_or_six_field_drift_fails(self):
+    def test_x4_discover_requires_exact_five_harnesses_and_adapter_login_states(self):
         m = self.driver()
-        names = ('codex', 'claude', 'agy', 'pi')
+        names = ('codex', 'claude', 'agy', 'pi', 'copilot')
         config = {'harness_tables': [{'harness': h, 'models': [] if h == 'agy' else ['m'],
-                    'skill_support': 'unknown', 'dispatch_enabled': h != 'agy'} for h in names],
+                    'skill_support': 'unknown', 'dispatch_enabled': h not in ('agy', 'copilot')}
+                   for h in names],
                   'api_profiles': [{'models': ['m']}]}
         data = {'discovered': [{'harness': h, 'cli_present': True, 'version': '1.0',
             'available_models': [] if h == 'agy' else ['m'], 'skill_support': 'unknown',
-            'login': 'unknown' if h == 'agy' else 'logged_in', 'quota_readable': False} for h in names]}
+            'login': 'unknown' if h in ('agy', 'copilot') else 'logged_in',
+            'quota_readable': False} for h in names]}
         manifest = {h: '1.0' for h in names}
         m.check_discover(data, manifest, config)
         missing = copy.deepcopy(data)
@@ -570,6 +575,25 @@ class RealHarnessTests(unittest.TestCase):
             bad = copy.deepcopy(data)
             bad['discovered'][0][field] = value
             with self.subTest(field=field), self.assertRaises(m.Failure):
+                m.check_discover(bad, manifest, config)
+        bad_copilot_login = copy.deepcopy(data)
+        bad_copilot_login['discovered'][-1]['login'] = 'logged_in'
+        with self.assertRaises(m.Failure):
+            m.check_discover(bad_copilot_login, manifest, config)
+        bad_dispatch = copy.deepcopy(config)
+        bad_dispatch['harness_tables'][-1]['dispatch_enabled'] = True
+        with self.assertRaises(m.Failure):
+            m.check_discover(data, manifest, bad_dispatch)
+
+        owner_disabled = copy.deepcopy(data)
+        owner_disabled['discovered'][-1].update(
+            unavailable_reason='owner_disabled', version=None, available_models=[], login='unknown')
+        m.check_discover(owner_disabled, manifest, config)
+        for field, value in (('login', 'logged_out'), ('available_models', ['m']),
+                             ('cli_present', False), ('quota_readable', True)):
+            bad = copy.deepcopy(owner_disabled)
+            bad['discovered'][-1][field] = value
+            with self.subTest(owner_disabled_field=field), self.assertRaises(m.Failure):
                 m.check_discover(bad, manifest, config)
 
     def test_missing_all_credentials_emit_six_deferred_and_no_setup_or_jobs(self):

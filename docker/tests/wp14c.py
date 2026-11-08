@@ -272,7 +272,7 @@ def check_image(record, source_tree):
     labels = record['Config'].get('Labels') or {}
     require(labels.get('thala.flavor') == 'prod', 'input is not prod')
     require(labels.get('org.opencontainers.image.revision') == source_tree, 'image source tree mismatch')
-    require(labels.get('thala.harness-absent') == '', 'prod must contain all four harnesses')
+    require(labels.get('thala.harness-absent') == '', 'prod must contain all five harnesses')
     require(re.fullmatch(r'sha256:[0-9a-f]{64}', record['Id']), 'invalid immutable image id')
     require(record['Config'].get('Entrypoint') == [
         '/usr/bin/tini', '-s', '--', '/opt/thala/bin/thala-init'], 'unexpected prod entrypoint')
@@ -281,18 +281,41 @@ def check_image(record, source_tree):
 def check_discover(data, manifest, config):
     records = data['discovered']
     require(collections.Counter(r['harness'] for r in records) == collections.Counter(
-        ('codex', 'claude', 'agy', 'pi')), 'discover must include exactly four harnesses')
+        ('codex', 'claude', 'agy', 'pi', 'copilot')), 'discover must include exactly five harnesses')
     tables = {t['harness']: t for t in config['harness_tables']}
+    require(set(tables) == {'codex', 'claude', 'agy', 'pi', 'copilot'},
+            'default config must include exactly five harness tables')
+    require(tables['copilot']['dispatch_enabled'] is False,
+            'copilot dispatch must remain disabled by default')
+    require(set(manifest) == {'codex', 'claude', 'agy', 'pi', 'copilot'},
+            'harness versions must include exactly five harnesses')
     for record in records:
         h = record['harness']
         expected_models = config['api_profiles'][0]['models'] if h == 'pi' else tables[h]['models']
-        require(record['cli_present'] and record['version'] == manifest[h], 'discover installation/version mismatch')
+        owner_disabled = h == 'copilot' and record.get('unavailable_reason') == 'owner_disabled'
+        if owner_disabled:
+            require(check_copilot_owner_disabled(record), 'copilot owner-disabled discovery mismatch')
+            expected_models = []
+        else:
+            require(record.get('unavailable_reason') is None, 'unexpected harness unavailable reason')
+            require(record['cli_present'] and record['version'] == manifest[h],
+                    'discover installation/version mismatch')
         require(record['available_models'] == expected_models, 'discover model declarations mismatch')
-        require(record['login'] == ('unknown' if h == 'agy' else 'logged_in'), 'discover login mismatch')
+        require(record['login'] == ('unknown' if h in ('agy', 'copilot') else 'logged_in'),
+                'discover login mismatch')
         require(record['quota_readable'] is False, 'discover quota readability mismatch')
         require(record['skill_support'] == tables[h]['skill_support'], 'discover skill support mismatch')
     require(tables['agy']['dispatch_enabled'] is False, 'agy dispatch must remain disabled')
     return {'discovered': records}
+
+
+def check_copilot_owner_disabled(record):
+    return (record.get('unavailable_reason') == 'owner_disabled'
+            and record.get('cli_present') is True
+            and record.get('version') is None
+            and record.get('available_models') == []
+            and record.get('login') == 'unknown'
+            and record.get('quota_readable') is False)
 
 
 def check_planning(record, require_skills):
@@ -390,7 +413,8 @@ def check_pi(data):
     # With only pi authorized, an empty subscription set is the specified API
     # lane (§7.2 D-23). In that case the config itself must prove all three
     # subscriptions disabled; do not invent quota failures or trace entries.
-    disabled = data.get('dispatch_enabled') == {'codex': False, 'claude': False, 'agy': False, 'pi': True}
+    disabled = data.get('dispatch_enabled') == {
+        'codex': False, 'claude': False, 'agy': False, 'pi': True, 'copilot': False}
     require({'codex', 'claude', 'agy'} <= explained or (
         disabled and trace['candidates'] == [data['selected']] and not trace['skipped']
         and not trace.get('excluded')), 'FallbackTrace missing subscription explanations')
@@ -682,9 +706,12 @@ class Driver:
 
     def discover(self):
         self.step = 'discover'
-        data = wait_for('four harness login discovery', lambda: (lambda d: d if len(d['discovered']) == 4
-            and all(r['login'] == ('unknown' if r['harness'] == 'agy' else 'logged_in')
-                    for r in d['discovered']) else None)(self.observe()), 45)
+        expected = collections.Counter(('codex', 'claude', 'agy', 'pi', 'copilot'))
+        login = {'codex': 'logged_in', 'claude': 'logged_in', 'agy': 'unknown',
+                 'pi': 'logged_in', 'copilot': 'unknown'}
+        data = wait_for('five harness login discovery', lambda: (lambda d: d if
+            collections.Counter(r['harness'] for r in d['discovered']) == expected
+            and all(r['login'] == login[r['harness']] for r in d['discovered']) else None)(self.observe()), 45)
         return check_discover(data, self.manifest, self.config)
 
     def planning(self):
@@ -694,6 +721,7 @@ class Driver:
         # evidence instead of losing a successful codex job to a claude error.
         errors, states = [], {}
         for h in ('codex', 'claude'):
+            # Codex 真實工作需有效 acceptance；由 B-13 codex-acceptance 範圍處理。
             table = next(t for t in self.config['harness_tables'] if t['harness'] == h)
             try:
                 require(table['skill_support'] == 'materialized_directory'

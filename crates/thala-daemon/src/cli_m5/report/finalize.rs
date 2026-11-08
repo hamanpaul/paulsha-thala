@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
@@ -201,46 +201,46 @@ fn letter(blocker: &str) -> char {
 }
 
 // WP6-21: local evidence schemas; existing domain records remain the authority.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UidRecheck {
-    freeze: Digest,
-    routes: Vec<RouteIsolationEvidence>,
+    pub(super) freeze: Digest,
+    pub(super) routes: Vec<RouteIsolationEvidence>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RouteIsolationEvidence {
-    agent_model: AgentModel,
-    job: JobRef,
-    window_ms: [u64; 2],
-    before: IsolationProbeRecord,
-    after: IsolationProbeRecord,
+    pub(super) agent_model: AgentModel,
+    pub(super) job: JobRef,
+    pub(super) window_ms: [u64; 2],
+    pub(super) before: IsolationProbeRecord,
+    pub(super) after: IsolationProbeRecord,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EgressSummary {
-    freeze: Digest,
-    window_ms: [u64; 2],
-    host_events_digest: Digest,
-    jobs: Vec<JobEgressEvidence>,
-    container: Vec<EgressVerdict>,
+    pub(super) freeze: Digest,
+    pub(super) window_ms: [u64; 2],
+    pub(super) host_events_digest: Digest,
+    pub(super) jobs: Vec<JobEgressEvidence>,
+    pub(super) container: Vec<EgressVerdict>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JobEgressEvidence {
-    agent_model: AgentModel,
-    job: JobRef,
-    window_ms: [u64; 2],
-    verdict: EgressVerdict,
+    pub(super) agent_model: AgentModel,
+    pub(super) job: JobRef,
+    pub(super) window_ms: [u64; 2],
+    pub(super) verdict: EgressVerdict,
 }
 
-struct TrialJob {
-    job: JobRef,
-    agent_model: AgentModel,
-    window_ms: Option<[u64; 2]>,
+pub(super) struct TrialJob {
+    pub(super) job: JobRef,
+    pub(super) agent_model: AgentModel,
+    pub(super) window_ms: Option<[u64; 2]>,
 }
 
 fn evidence_unavailable() -> Vec<String> {
@@ -251,7 +251,7 @@ fn evidence_unavailable() -> Vec<String> {
 }
 
 /// The scope includes cohort, lanes and children, with historical attempts retained.
-fn trial_jobs(
+pub(super) fn trial_jobs(
     connection: &Connection,
     freeze: &MeasurementFreezeRecord,
     installed: u64,
@@ -303,19 +303,7 @@ fn trial_evidence_blockers(
     let proxy_events = facts::load_judgment_proxy_events(connection)?;
     let history = facts::load_egress_verdicts(connection, None)?;
     let mut blockers = Vec::new();
-    let mut required = BTreeSet::from([
-        ("pi".to_owned(), "gemini-4-argon".to_owned()),
-        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
-    ]);
-    if freeze.route_version == RouteVersionKind::Full {
-        required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
-    }
-    // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
-    for job in &jobs {
-        if !matches!(job.agent_model.harness.as_str(), "codex" | "local") {
-            required.insert(route_key(&job.agent_model));
-        }
-    }
+    let required = required_routes(freeze, &jobs);
     let uid = read_json::<UidRecheck>(&out.join("uid-recheck.json"));
     let isolation_ok = uid.as_ref().is_some_and(|uid| {
         uid.freeze == freeze.freeze_digest
@@ -473,12 +461,40 @@ fn trial_evidence_blockers(
     Ok(blockers)
 }
 
-fn route_key(model: &AgentModel) -> (String, String) {
+/// finalize (q) 與 evidence-draft 共用的必要路由集合。
+pub(super) fn required_routes(
+    freeze: &MeasurementFreezeRecord,
+    jobs: &[TrialJob],
+) -> BTreeSet<(String, String)> {
+    let mut required = BTreeSet::from([
+        ("pi".to_owned(), "gemini-4-argon".to_owned()),
+        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
+    ]);
+    if matches!(
+        freeze.route_version,
+        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
+    ) {
+        required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
+    }
+    // m5-owner-69／I-CX3：FullWithCodex 的 builder 含 codex:gpt-6-luna，必須有其組合證據。
+    if freeze.route_version == RouteVersionKind::FullWithCodex {
+        required.insert(("codex".into(), "gpt-6-luna".into()));
+    }
+    // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
+    for job in jobs {
+        if !matches!(job.agent_model.harness.as_str(), "codex" | "local") {
+            required.insert(route_key(&job.agent_model));
+        }
+    }
+    required
+}
+
+pub(super) fn route_key(model: &AgentModel) -> (String, String) {
     (model.harness.clone(), model.model.clone())
 }
 
 /// Every required route has a distinct UID active at one common instant (positive overlap).
-fn concurrent_routes(
+pub(super) fn concurrent_routes(
     routes: &[RouteIsolationEvidence],
     required: &BTreeSet<(String, String)>,
 ) -> bool {
@@ -505,7 +521,7 @@ fn suspicious(verdict: &EgressVerdict) -> bool {
     )
 }
 
-fn regular_event_directory(dir: &Path) -> bool {
+pub(super) fn regular_event_directory(dir: &Path) -> bool {
     fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
         && fs::read_dir(dir).is_ok_and(|mut entries| {
             entries.all(|entry| {

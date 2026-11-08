@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""WP18 F-SEC2 offline regressions; no Docker daemon is used."""
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "docker" / "tests" / "m5_sec2.py"
+CODEX_RC = ROOT / "docker" / "tests" / "m5_codex_rc.py"
+M5_SH = ROOT / "docker" / "tests" / "m5.sh"
+FAULT_GATE = ROOT / "docker" / "tests" / "m5_fault_gate.py"
+BASELINE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
+COMMON = ROOT / "scripts" / "container" / "thala-ctl.d" / "common.sh"
+FIXTURE = "F-SEC2 m5_sec2_container_security_unchanged_cap_drop_no_new_privileges_no_docker_sock"
+
+spec = importlib.util.spec_from_file_location("m5_sec2", SCRIPT)
+m5_sec2 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m5_sec2)
+
+codex_spec = importlib.util.spec_from_file_location("m5_codex_rc", CODEX_RC)
+m5_codex_rc = importlib.util.module_from_spec(codex_spec)
+codex_spec.loader.exec_module(m5_codex_rc)
+
+
+class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
+    def run_generator(self, output, *flags):
+        return subprocess.run(
+            ["python3", "-I", str(ROOT / "docker" / "generate-default-config.py"),
+             str(ROOT / "crates" / "thala-daemon" / "harness"), str(output), *flags],
+            capture_output=True, text=True, check=False, timeout=30)
+
+    def test_m5_wp18_generate_config_forge_only_when_flag_given(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--forge-repo", "owner/repo", "--forge-repo", "owner/repo")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["forge"], {
+                "repo_slug": "owner/repo",
+                "token_file": "forge/token",
+                "hourly_request_limit": 20,
+                "periodic_secs": 3600,
+            })
+
+            custom_output = Path(temp_dir) / "custom-daemon.json"
+            custom = self.run_generator(
+                custom_output, "--forge-repo", "owner/repo",
+                "--forge-hourly-limit", "7", "--forge-periodic-secs", "900")
+            self.assertEqual(custom.returncode, 0, custom.stdout + custom.stderr)
+            custom_config = json.loads(custom_output.read_text(encoding="utf-8"))
+            self.assertEqual(custom_config["forge"]["hourly_request_limit"], 7)
+            self.assertEqual(custom_config["forge"]["periodic_secs"], 900)
+
+    def test_m5_wp18_generate_config_forge_rejects_bad_slug(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--forge-repo", "owner/repo/extra")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("invalid forge repo slug", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_m5_wp18_generate_config_without_flags_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                hashlib.sha256(output.read_bytes()).hexdigest(),
+                "77289e9422b306af03a0853cf704dcea7844ba638c1998dc99a5181bcf8cd343",
+            )
+            self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
+
+    def write_allowlist(self, temp_dir, value):
+        path = Path(temp_dir) / "allowlist.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def test_m5_wp18_generate_config_egress_allowlist_from_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sample = {"codex": ["a.example", "b.example"], "pi": ["c.example"]}
+            allowlist = self.write_allowlist(temp_dir, sample)
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--egress-allowlist", str(allowlist))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["egress_allowlist"], sample)
+
+    def test_m5_wp18_generate_config_egress_allowlist_rejects_unknown_harness_or_bad_host(self):
+        bad_inputs = [
+            {"unknown": ["a.example"]},
+            {"codex": []},
+            {"codex": "a.example"},
+            {"codex": ["A.example"]},
+            {"codex": ["*.example"]},
+            {"codex": ["a.example/path"]},
+            {"codex": ["a.example:443"]},
+            {"codex": [""]},
+            {"codex": [1]},
+            [],
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for index, value in enumerate(bad_inputs):
+                output = Path(temp_dir) / f"daemon-{index}.json"
+                allowlist = self.write_allowlist(temp_dir, value)
+                result = self.run_generator(output, "--egress-allowlist", str(allowlist))
+                self.assertEqual(result.returncode, 2, f"{value!r}: {result.stdout}{result.stderr}")
+                self.assertIn("egress allowlist", result.stderr)
+                self.assertFalse(output.exists(), repr(value))
+            broken = Path(temp_dir) / "broken.json"
+            broken.write_text("{", encoding="utf-8")
+            output = Path(temp_dir) / "daemon-broken.json"
+            result = self.run_generator(output, "--egress-allowlist", str(broken))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            missing = self.run_generator(output, "--egress-allowlist", str(Path(temp_dir) / "none.json"))
+            self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+            self.assertFalse(output.exists())
+
+    def test_m5_wp18_generate_config_without_allowlist_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("egress_allowlist", json.loads(output.read_text(encoding="utf-8")))
+
+
+class CodexRcDriverRegressions(unittest.TestCase):
+    def test_m5_wp18_configure_passes_allowlist_into_generated_config(self):
+        sample = {"codex": ["api.openai.com"], "claude": ["api.anthropic.com"]}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            allowlist = temp / "allowlist.json"
+            allowlist.write_text(json.dumps(sample), encoding="utf-8")
+            output = temp / "driver-test-config.json"
+            config = m5_codex_rc.configure(
+                output, ROOT / "crates/thala-daemon/harness", ROOT, "claude", allowlist)
+            self.assertEqual(config["egress_allowlist"], sample)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["egress_allowlist"], sample)
+
+    def test_m5_wp18_configure_fails_without_other_harness_allowlist(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            allowlist = temp / "allowlist.json"
+            allowlist.write_text(json.dumps({"codex": ["api.openai.com"]}), encoding="utf-8")
+            with self.assertRaises(m5_codex_rc.DriverFailure) as raised:
+                m5_codex_rc.configure(
+                    temp / "driver-test-config.json", ROOT / "crates/thala-daemon/harness",
+                    ROOT, "claude", allowlist)
+            self.assertEqual(str(raised.exception), "allowlist_missing")
+
+    def test_m5_wp18_codex_launch_argv_matches_shipped_expansion_only(self):
+        job_home = "/claim/job-homes/job-1@1"
+        harness_dir = ROOT / "crates/thala-daemon/harness"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            allowlist = temp / "allowlist.json"
+            allowlist.write_text(json.dumps({"codex": ["api.openai.com"],
+                                             "claude": ["api.anthropic.com"]}), encoding="utf-8")
+            config = m5_codex_rc.configure(temp / "driver-test-config.json", harness_dir,
+                                           ROOT, "claude", allowlist)
+        row = next(r for r in config["harness_tables"] if r["harness"] == "codex")
+        canonical = "/opt/harness/node_modules/@openai/codex/bin/codex.js"
+        container = [canonical] + [
+            a.replace("{model}", "gpt-6-luna").replace("{home}", job_home)
+            for a in row["launch_argv"]]
+        self.assertIn("danger-full-access", container)
+        self.assertIn("--disable", container)
+        match = m5_codex_rc.codex_launch_argv_matches_shipped
+        self.assertTrue(match(container, job_home, config, canonical))
+        # 出貨範本（workspace-write、無 --disable）≠ 容器視圖，必須被拒。
+        shipped = json.loads((harness_dir / "codex.json").read_text(encoding="utf-8"))["launch_argv"]
+        shipped_form = [canonical] + [
+            a.replace("{model}", "gpt-6-luna").replace("{home}", job_home) for a in shipped]
+        self.assertIn("workspace-write", shipped_form)
+        self.assertFalse(match(shipped_form, job_home, config, canonical))
+        # argv[0] 須與容器內 canonical 路徑完全相等；basename 為 codex 但非 canonical 亦拒。
+        self.assertFalse(match(["codex"] + container[1:], job_home, config, canonical))
+        self.assertFalse(match(["/usr/bin/other"] + container[1:], job_home, config, canonical))
+        self.assertFalse(match(["/usr/local/bin/codex"] + container[1:], job_home, config, canonical))
+        self.assertFalse(match(container[1:], job_home, config, canonical))
+        self.assertFalse(match([], job_home, config, canonical))
+        # canonical 取不到（空字串／相對路徑）一律拒。
+        self.assertFalse(match(container, job_home, config, ""))
+        self.assertFalse(match(["codex"] + container[1:], job_home, config, "codex"))
+
+
+class FSec2Regressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.baseline_bytes = BASELINE.read_bytes()
+        cls.baseline = json.loads(cls.baseline_bytes)
+
+    def test_m5_wp18_m5_sh_dispatch_table_has_f_sec2(self):
+        script = M5_SH.read_text(encoding="utf-8")
+        dispatch = next((line for line in script.splitlines()
+                         if line.lstrip().startswith("[F-SEC2]=")), None)
+        self.assertIsNotNone(dispatch)
+        self.assertIn('m5_sec2.py', dispatch)
+        self.assertIn('--release "$m5_release_image"', dispatch)
+        self.assertIn('--container "${THALA_CONTAINER:-thala-runtime}"', dispatch)
+        self.assertIn('--out "$sec2_out_dir"', dispatch)
+        self.assertIn("THALA_M5_EXIT_DIR", script)
+        self.assertIn("mktemp -d", script)
+
+    def test_m5_wp18_rc_entry_f_sec2_wired(self):
+        gate_spec = importlib.util.spec_from_file_location("m5_fault_gate_rc_entry", FAULT_GATE)
+        gate = importlib.util.module_from_spec(gate_spec)
+        gate_spec.loader.exec_module(gate)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.dict(os.environ, {
+                    "THALA_M5_EXIT_DIR": temp_dir,
+                    "THALA_CONTAINER": "fixture-runtime"}):
+                argv, entry = gate.rc_entry_command("F-SEC2", "release:tag", "test:tag")
+                recorded = gate._rc_recorded_command(
+                    "F-SEC2", "release:tag", "test:tag", "")
+        self.assertEqual(entry, "m5_sec2.py")
+        self.assertEqual(argv[0:2], [gate.sys.executable, "-I"])
+        self.assertEqual(Path(argv[2]).name, "m5_sec2.py")
+        out_dir = str(Path(temp_dir) / "rc-subset-details" / "sec2")
+        self.assertEqual(argv[3:], [
+            "--release", "release:tag", "--container", "fixture-runtime",
+            "--out", out_dir])
+        self.assertEqual(recorded, [
+            "python3", "-I", "m5_sec2.py", "--release", "release:tag",
+            "--container", "fixture-runtime", "--out", out_dir])
+
+    def test_m5_wp18_f_sec2_dispatch_maps_inspection_failure_to_gate_exit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_docker = bin_dir / "docker"
+            fake_docker.write_text(f'''#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args[:2] == ["image", "inspect"]:
+    if args[3] == "{{{{ index .Config.Labels \\"thala.flavor\\" }}}}":
+        print("ci-release")
+    elif args[3] == "{{{{.Id}}}}":
+        print("sha256:" + "a" * 64)
+    else:
+        sys.exit(97)
+elif args[:1] == ["run"]:
+    open({str(root / "run-called")!r}, "w").close()
+else:
+    sys.exit(1)
+''', encoding="utf-8")
+            fake_docker.chmod(0o700)
+            home = root / "home"
+            home.mkdir()
+            result = subprocess.run(
+                ["bash", str(M5_SH), "release:tag", "test:tag", "--case", "F-SEC2"],
+                env={"PATH": str(bin_dir) + os.pathsep + str(Path(sys.executable).parent)
+                     + os.pathsep + os.defpath,
+                     "HOME": str(home), "TMPDIR": temp_dir,
+                     "THALA_M5_EXIT_DIR": temp_dir},
+                capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("FAILED F-SEC2 inspection or evidence error", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertFalse((root / "run-called").exists())
+
+    def test_m5_wp18_sec2_baseline_matches_thala_ctl_run_args(self):
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c",
+             'source "$1"; unset THALA_DOCKER_NETWORK THALA_MEMORY THALA_PIDS_LIMIT; '
+             'thala_ctl_run_args; printf "%s\\0" "${THALA_CTL_RUN_ARGS[@]}"',
+             "sec2-test", str(COMMON)],
+            check=True, capture_output=True, env={"PATH": "/usr/bin:/bin"})
+        args = [part.decode() for part in result.stdout.split(b"\0") if part]
+        parsed = m5_sec2.snapshot_from_run_args(args)
+        # Runtime Mounts are fixed by §3 and recorded in the same baseline;
+        # this comparison checks the run_args portion of that baseline.
+        for key, value in self.baseline["snapshot"].items():
+            if key != "Mounts":
+                self.assertEqual(parsed[key], value, key)
+
+    def test_m5_wp18_sec2_detects_each_relaxation(self):
+        base = self.baseline["snapshot"]
+        mutations = [
+            ("CapAdd", lambda snap: snap["CapAdd"].append("SYS_ADMIN")),
+            ("SecurityOpt", lambda snap: snap.update(SecurityOpt=[])),
+            ("ReadonlyRootfs", lambda snap: snap.update(ReadonlyRootfs=False)),
+            ("Mounts", lambda snap: snap.update(Mounts=[{
+                "Type": "bind", "Source": "/var/run/docker.sock",
+                "Destination": "/var/run/docker.sock"}])),
+            ("Privileged", lambda snap: snap.update(Privileged=True)),
+            ("PidsLimit", lambda snap: snap.update(PidsLimit=0)),
+        ]
+        for field, mutate in mutations:
+            with self.subTest(field=field):
+                candidate = json.loads(json.dumps(base))
+                mutate(candidate)
+                differences = m5_sec2.compare_snapshot(candidate, self.baseline)
+                self.assertIn(field, differences)
+                self.assertFalse(m5_sec2.snapshot_passes(candidate, self.baseline))
+
+    def test_m5_wp18_sec2_pass_output_names_spec_fixture(self):
+        self.assertEqual(m5_sec2.pass_line(), "PASS " + FIXTURE)
+        result = subprocess.run(["python3", "-I", str(SCRIPT), "--self-test"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.splitlines()[0].startswith("PASS " + FIXTURE))
+
+    def test_m5_wp18_sec2_evidence_has_no_host_identity(self):
+        raw = json.loads(json.dumps(self.baseline["snapshot"]))
+        raw["Mounts"] = [{"Type": "bind", "Source": "/host/private/creds/key",
+                          "Destination": "/run/thala-cred-src"}]
+        differences = m5_sec2.compare_snapshot(raw, self.baseline)
+        evidence = m5_sec2.evidence_document(
+            "sha256:" + "a" * 64, hashlib.sha256(self.baseline_bytes).hexdigest(), raw, differences)
+        rendered = json.dumps(evidence)
+        self.assertNotIn("/host/private/creds/key", rendered)
+        self.assertNotIn("private-hostname", rendered)
+        self.assertEqual(evidence["snapshot"]["Mounts"][0]["Source"], "<redacted>")
+
+
+class CodexRcRegressions(unittest.TestCase):
+    def test_m5_wp18_evidence_outputs_contain_no_credential_shapes(self):
+        token_shapes = re.compile(
+            rb'(?i)(sk-ant-|sk-proj-|sk-[a-z0-9_-]{16,}|\bbearer\b|'
+            rb'access[_-]?token|refresh[_-]?token|authorization\s*[:=]|'
+            rb'(?:api[_-]?key|auth[_-]?token|client[_-]?secret)\s*["\x27]?\s*[:=]|'
+            rb'"(?:api_key|apikey|id_token)"\s*:|'
+            rb'eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]+\.|'
+            rb'/home/[^/\s]+|/Users/[^/\s]+|private-hostname)')
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "--self-test", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            documents = list(Path(temp_dir).rglob("*.json"))
+            self.assertTrue(documents, "self-test must produce JSON evidence")
+            for document in documents:
+                rendered = document.read_bytes()
+                self.assertIsNone(token_shapes.search(rendered), document.name)
+
+    def test_m5_wp18_codex_rc_self_test_flow_writes_evidence_without_secrets(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "--self-test", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            evidence = json.loads(next(Path(temp_dir).glob("codex-rc-*.json")).read_text())
+            rendered = json.dumps(evidence)
+            self.assertNotRegex(rendered, r"(?i)(sk-[a-z0-9_-]{16,}|bearer\s+|private-hostname)")
+            self.assertEqual(evidence["config_source"], "driver-test-config")
+            self.assertEqual(len(evidence["jobs"]), 3)
+            self.assertGreater(evidence["concurrent_window_ms"], 0)
+
+    def test_m5_wp18_codex_rc_refuses_without_host_root(self):
+        # session 已改由 .state 讀出；沒有 THALA_HOST_ROOT 就無處可讀，須在動容器前拒絕。
+        env = {key: value for key, value in os.environ.items() if key != "THALA_HOST_ROOT"}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "host", "--prod", "unused", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=10, env=env)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("egress capture session not found", result.stdout)
+            self.assertNotIn("docker run", result.stdout.lower())
+
+    def test_m5_wp18_codex_rc_test_config_enables_only_codex_and_other(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "--self-test", "--out", temp_dir],
+                capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            evidence = json.loads(next(Path(temp_dir).glob("codex-rc-*.json")).read_text())
+            tables = {row["harness"]: row["dispatch_enabled"]
+                      for row in evidence["test_config"]["harness_tables"]}
+            self.assertEqual(tables, {"codex": True, "claude": True, "agy": False,
+                                      "pi": False, "copilot": False})
+            self.assertGreaterEqual(evidence["test_config"]["concurrency_limits"]["global"], 3)
+            entries = evidence["test_config"]["capability_tiers"]["entries"]
+            self.assertTrue(any(row["agent_model"] == {"harness": "codex", "model": "gpt-6-luna"}
+                                and row["tier"] == "tier1"
+                                and row["evidence_revision"] == "m5-owner-69" for row in entries))
+
+    def test_m5_wp18_codex_rc_cleans_up_on_failure(self):
+        driver_path = ROOT / "docker" / "tests" / "m5_codex_rc.py"
+        spec = importlib.util.spec_from_file_location("m5_codex_rc_cleanup_test", driver_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = module.FakeExecutor(fail_at="after_start")
+            with self.assertRaises(module.DriverFailure):
+                module.run_acceptance(module.Options(
+                    image="sha256:" + "a" * 64, out=Path(temp_dir), egress_session="self-test",
+                    other_harness="claude", credential_source=None, root=ROOT,
+                    self_test=True), runner=runner)
+            self.assertTrue(any("container rm" in " ".join(call) for call in runner.calls))
+            self.assertTrue(any("volume rm" in " ".join(call) for call in runner.calls))
+            self.assertTrue(any("sync-creds --remove" in " ".join(call) for call in runner.calls))
+            self.assertIsNotNone(runner.host_root)
+            self.assertFalse(runner.host_root.exists())
+
+
+    def _load_codex_rc(self, name):
+        spec = importlib.util.spec_from_file_location(name, ROOT / "docker" / "tests" / "m5_codex_rc.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_m5_wp18_codex_rc_host_root_not_under_out(self):
+        module = self._load_codex_rc("m5_codex_rc_hostroot_test")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir)
+            runner = module.FakeExecutor(fail_at="after_start")
+            with self.assertRaises(module.DriverFailure):
+                module.run_acceptance(module.Options(
+                    image="sha256:" + "a" * 64, out=out, egress_session="self-test",
+                    other_harness="claude", credential_source=None, root=ROOT,
+                    self_test=True), runner=runner)
+            self.assertIsNotNone(runner.host_root)
+            self.assertNotIn(out.resolve(), runner.host_root.resolve().parents)
+            self.assertEqual(list(out.glob("m5-codex-rc-*")), [])
+
+    def test_m5_wp18_codex_rc_residue_under_out_fails_fast(self):
+        module = self._load_codex_rc("m5_codex_rc_residue_test")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir)
+            residue = out / "m5-codex-rc-abcd" / "creds" / ".codex"
+            residue.mkdir(parents=True)
+            runner = module.FakeExecutor()
+            with self.assertRaises(module.DriverFailure) as caught:
+                module.run_acceptance(module.Options(
+                    image="sha256:" + "a" * 64, out=out, egress_session="self-test",
+                    other_harness="claude", credential_source=None, root=ROOT,
+                    self_test=True), runner=runner)
+            self.assertIn("residual", str(caught.exception))
+            self.assertEqual(runner.calls, [])
+            self.assertTrue(residue.exists())  # 不替使用者刪除，由人處理
+
+    def test_m5_wp18_codex_rc_static_no_creds_path_under_out(self):
+        text = (ROOT / "docker" / "tests" / "m5_codex_rc.py").read_text(encoding="utf-8")
+        for match in re.finditer(r"tempfile\.(?:TemporaryDirectory|mkdtemp|mkstemp)\(([^)]*)\)", text):
+            self.assertNotRegex(match.group(1), r"dir\s*=\s*(?:options\.)?out\b")
+        self.assertNotRegex(text, r"options\.out\s*/\s*[\"']creds")
+
+
+class CodexRcEgressVerdictRegressions(unittest.TestCase):
+    """修 #1：F-CDX4／含 codex 的 F-EGR9 必須逐 job 取得正式判定 Clean，不再以設定比設定。"""
+
+    SESSION = "20261108000000-0001"
+    CONTAINER_IP = "172.17.0.9"
+
+    @classmethod
+    def setUpClass(cls):
+        driver_path = ROOT / "docker" / "tests" / "m5_codex_rc.py"
+        spec = importlib.util.spec_from_file_location("m5_codex_rc_egress_test", driver_path)
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+
+    def write_capture(self, root, events=None, session=None, write_state=True):
+        session = session or self.SESSION
+        egress = Path(root) / "audit" / "egress"
+        egress.mkdir(parents=True)
+        if events is None:
+            events = [
+                {"observed_unix_ms": 1_700_000_001_000, "container_addr": self.CONTAINER_IP + ":40001",
+                 "remote_addr": "203.0.113.10:443", "proto": "tcp", "sni": "api.openai.com",
+                 "dns_qname": None, "session": session},
+                {"observed_unix_ms": 1_700_000_002_000, "container_addr": self.CONTAINER_IP + ":40002",
+                 "remote_addr": "203.0.113.20:443", "proto": "tcp", "sni": "api.anthropic.com",
+                 "dns_qname": None, "session": session},
+            ]
+        jsonl = egress / (session + ".jsonl")
+        jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        for source in ("conntrack", "docker0"):
+            Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
+        if write_state:
+            self.write_state(root, session)
+        return events
+
+    def write_state(self, root, session=None, container_addr=None):
+        """真機 `egress-capture start` 的 .state 形狀。"""
+        (Path(root) / "audit" / "egress" / ".state").write_text(
+            "version: conntrack v1.4.8; TShark 4.2.2; Linux 6.1.0\n"
+            f"session={session or self.SESSION}\n"
+            f"container_addr={container_addr or self.CONTAINER_IP}\n"
+            "pids=4242 4243\nstarted_unix=1700000000\n", encoding="utf-8")
+
+    def run_flow(self, runner, capture_root, out):
+        return self.module.run_acceptance(self.module.Options(
+            image="sha256:" + "a" * 64, out=Path(out), egress_session=self.SESSION,
+            other_harness="claude", credential_source=None, root=ROOT, self_test=True,
+            egress_root=capture_root), runner=runner)
+
+    def failing_flow(self, runner, expected_assertion):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            self.write_capture(capture)
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_flow(runner, capture, out)
+            self.assertEqual(str(raised.exception), "assertion failed: " + expected_assertion)
+            evidence = json.loads(next(Path(out).glob("codex-rc-*.json")).read_text(encoding="utf-8"))
+            self.assertIs(evidence["assertions"][expected_assertion], False)
+            self.assertTrue(any("container rm" in " ".join(call) for call in runner.calls))
+            return evidence
+
+    def test_m5_wp18_codex_rc_third_party_peer_verdict_fails_and_is_recorded(self):
+        def third_party(report):
+            entry = report["jobs"][0]
+            entry["egress_suspect"] = True
+            entry["verdict"] = {"violation": {"job": entry["job"],
+                                              "remote_addrs": ["198.51.100.7:443"],
+                                              "hosts": ["third-party.example"]}}
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=third_party),
+                                     "egress_verdict_each_job_clean")
+        self.assertEqual(evidence["jobs"][0]["egress_verdict"]["violation"]["hosts"],
+                         ["third-party.example"])
+        self.assertEqual(evidence["jobs"][1]["egress_verdict"], "clean")
+        self.assertEqual(evidence["egress_verdict"]["report"]["session"], self.SESSION)
+
+    def test_m5_wp18_codex_rc_no_host_evidence_or_no_samples_fails(self):
+        for verdict in ("no_host_evidence", "no_samples"):
+            with self.subTest(verdict=verdict):
+                def mutate(report, verdict=verdict):
+                    report["jobs"][2]["verdict"] = verdict
+                evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=mutate),
+                                             "egress_verdict_each_job_clean")
+                self.assertEqual(evidence["jobs"][2]["egress_verdict"], verdict)
+
+    def test_m5_wp18_codex_rc_container_verdict_must_be_clean(self):
+        def bypass(report):
+            report["container"] = [{"judgment_proxy_bypass": {"local_addrs": ["172.17.0.9:40100"],
+                                                              "hosts": ["api.typesafe.ai"]}}]
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=bypass),
+                                     "egress_verdict_container_clean")
+        self.assertIn("judgment_proxy_bypass", evidence["egress_verdict"]["report"]["container"][0])
+
+    def test_m5_wp18_codex_rc_reads_egress_session_records_into_container_cli(self):
+        runner = self.module.FakeExecutor()
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            events = self.write_capture(capture)
+            evidence = self.run_flow(runner, capture, out)
+        self.assertEqual(runner.egress_input, {"session": self.SESSION, "events": events})
+        cli = [call for call in runner.calls if call[-2:] == ["trial", "egress-verdict"]]
+        self.assertEqual(len(cli), 1)
+        self.assertEqual(cli[0][:5], ["docker", "exec", "-i", "--user", "thala-core"])
+        complete = [call for call in runner.calls
+                    if "thala_ctl_egress_capture_complete" in " ".join(call)]
+        self.assertEqual(len(complete), 1)
+        self.assertTrue(complete[0][-2].endswith("audit/egress/" + self.SESSION + ".jsonl"))
+        self.assertEqual(complete[0][-1], self.SESSION)
+        self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+        for name in ("egress_capture_complete", "egress_session_bound_to_rc_container",
+                     "egress_verdict_each_job_clean", "egress_verdict_container_clean"):
+            self.assertIs(evidence["assertions"][name], True, name)
+
+    def test_m5_wp18_codex_rc_incomplete_capture_sends_empty_events(self):
+        runner = self.module.FakeExecutor(capture="incomplete")
+        self.failing_flow(runner, "egress_capture_complete")
+        self.assertEqual(runner.egress_input["events"], [])
+
+    def test_m5_wp18_codex_rc_session_from_other_container_fails(self):
+        # .state 指向本容器，但 jsonl 內事件來源位址屬於別的容器：仍須 fail-closed。
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            events = [{"observed_unix_ms": 1_700_000_001_000, "container_addr": "172.17.0.44:40001",
+                       "remote_addr": "203.0.113.10:443", "proto": "tcp", "sni": "api.openai.com",
+                       "dns_qname": None, "session": self.SESSION}]
+            self.write_capture(capture, events=events)
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_flow(self.module.FakeExecutor(), capture, out)
+            self.assertEqual(str(raised.exception),
+                             "assertion failed: egress_session_bound_to_rc_container")
+
+    def test_m5_wp18_codex_rc_report_for_other_session_or_missing_job_fails(self):
+        def other_session(report):
+            report["session"] = "20261108000000-0002"
+
+        def missing_job(report):
+            del report["jobs"][1]
+
+        def suspect_history(report):
+            report["jobs"][1]["egress_suspect"] = True
+        for mutate in (other_session, missing_job, suspect_history):
+            with self.subTest(mutate=mutate.__name__):
+                self.failing_flow(self.module.FakeExecutor(egress_mutate=mutate),
+                                  "egress_verdict_each_job_clean")
+
+    def test_m5_wp18_codex_rc_session_line_mismatch_is_unreadable(self):
+        record = None
+        with tempfile.TemporaryDirectory() as capture:
+            events = self.write_capture(capture)
+            events[0]["session"] = "20261108000000-0009"
+            jsonl = Path(capture) / "audit" / "egress" / (self.SESSION + ".jsonl")
+            jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+            options = self.module.Options("unused", capture, self.SESSION, "claude", None, ROOT,
+                                          True, egress_root=capture)
+            runner = self.module.FakeExecutor()
+            record = self.module.collect_egress_verdict(runner, options, "m5-codex-rc-fixture")
+        self.assertIsNone(record["report"])
+        self.assertFalse(any(call[-2:] == ["trial", "egress-verdict"] for call in runner.calls))
+        assertions, per_job = self.module.evaluate_egress_verdict(
+            record, [("job-1", 1), ("job-2", 1), ("job-3", 1)])
+        self.assertFalse(any(assertions.values()))
+        self.assertEqual(set(per_job.values()), {"missing"})
+
+    def test_m5_wp18_codex_rc_host_mode_requires_capture_session_file(self):
+        env = {key: value for key, value in os.environ.items() if key != "THALA_HOST_ROOT"}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "host", "--prod", "unused", "--out", temp_dir, "--egress-session", self.SESSION],
+                capture_output=True, text=True, check=False, timeout=10, env=env)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("egress capture session not found", result.stdout)
+            env["THALA_HOST_ROOT"] = temp_dir
+            result = subprocess.run(
+                ["python3", "-I", str(ROOT / "docker" / "tests" / "m5_codex_rc.py"),
+                 "host", "--prod", "unused", "--out", temp_dir, "--egress-session", "../escape"],
+                capture_output=True, text=True, check=False, timeout=10, env=env)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("egress capture session not found", result.stdout)
+
+    def late_options(self, capture, out, wait=5):
+        return self.module.Options(
+            image="sha256:" + "a" * 64, out=Path(out), egress_session=self.SESSION,
+            other_harness="claude", credential_source=None, root=ROOT, self_test=True,
+            egress_root=capture, egress_wait_secs=wait, egress_poll_secs=0.01)
+
+    def test_m5_wp18_codex_rc_capture_created_after_container_start_before_jobs(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(
+                late_capture=lambda: self.write_capture(capture))
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                evidence = self.module.run_acceptance(self.late_options(capture, out), runner)
+        started = next(i for i, c in enumerate(runner.calls) if c[:3] == ["docker", "run", "-d"])
+        submits = [i for i, c in enumerate(runner.calls) if "submit" in c]
+        self.assertEqual(len(submits), 3)
+        created = runner.events[0][1]
+        self.assertLess(started, created)
+        self.assertLessEqual(created, min(submits))
+        name = runner.calls[started][runner.calls[started].index("--name") + 1]
+        lines = stdout.getvalue().splitlines()
+        self.assertIn("CONTAINER=" + name, lines)
+        self.assertTrue(any(l.startswith("WAITING_EGRESS_STATE=")
+                            and l.endswith("audit/egress/.state") for l in lines))
+        self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+
+    def run_late(self, runner, capture, out, session=None, wait=5):
+        import contextlib
+        import io
+        options = self.late_options(capture, out, wait)
+        options.egress_session = session
+        with contextlib.redirect_stdout(io.StringIO()):
+            return options, self.module.run_acceptance(options, runner)
+
+    def test_m5_wp18_codex_rc_reads_session_from_state_without_operator_name(self):
+        # 真機：session 名稱由 start 當下產生；驅動未被告知名稱，.state 於容器啟動後才出現。
+        generated = "20261108123456-0007"
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(late_capture=lambda: self.write_capture(
+                capture, session=generated))
+            options, evidence = self.run_late(runner, capture, out, session=None)
+        self.assertEqual(options.egress_session, generated)
+        self.assertEqual(evidence["egress_session"], generated)
+        self.assertEqual(runner.egress_input["session"], generated)
+        started = next(i for i, c in enumerate(runner.calls) if c[:3] == ["docker", "run", "-d"])
+        submits = [i for i, c in enumerate(runner.calls) if "submit" in c]
+        self.assertLess(started, runner.events[0][1])
+        self.assertLessEqual(runner.events[0][1], min(submits))
+        self.assertTrue(all(job["egress_verdict"] == "clean" for job in evidence["jobs"]))
+
+    def test_m5_wp18_codex_rc_state_for_other_container_is_not_adopted(self):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(late_capture=lambda: self.write_capture(capture))
+            runner.container_ip = "172.17.0.44"  # .state 的 container_addr 屬於別的容器
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_late(runner, capture, out, session=None, wait=0.05)
+            self.assertEqual(str(raised.exception), "egress capture session not found")
+            self.assertEqual(list(Path(out).glob("codex-rc-*.json")), [])
+        self.assertFalse(any("submit" in c for c in runner.calls))
+        self.assertTrue(any("container rm" in " ".join(c) for c in runner.calls))
+
+    def test_m5_wp18_codex_rc_state_session_must_equal_given_check_value(self):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor(late_capture=lambda: self.write_capture(capture))
+            with self.assertRaises(self.module.DriverFailure) as raised:
+                self.run_late(runner, capture, out, session="20261108000000-0099", wait=0.05)
+            self.assertEqual(str(raised.exception), "egress capture session not found")
+        self.assertFalse(any("submit" in c for c in runner.calls))
+
+    def test_m5_wp18_codex_rc_state_without_session_file_is_not_adopted(self):
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            def only_state():
+                (Path(capture) / "audit" / "egress").mkdir(parents=True)
+                self.write_state(capture)
+            runner = self.module.FakeExecutor(late_capture=only_state)
+            with self.assertRaises(self.module.DriverFailure):
+                self.run_late(runner, capture, out, session=None, wait=0.05)
+        self.assertFalse(any("submit" in c for c in runner.calls))
+
+    def test_m5_wp18_codex_rc_capture_wait_timeout_cleans_up_without_jobs(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            runner = self.module.FakeExecutor()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(self.module.DriverFailure) as raised:
+                    self.module.run_acceptance(self.late_options(capture, out, wait=0.05), runner)
+            self.assertEqual(str(raised.exception), "egress capture session not found")
+            self.assertEqual(list(Path(out).glob("codex-rc-*.json")), [])
+        self.assertTrue(any(c[:3] == ["docker", "run", "-d"] for c in runner.calls))
+        self.assertFalse(any("submit" in c for c in runner.calls))
+        self.assertTrue(any("container rm" in " ".join(c) for c in runner.calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -102,8 +102,9 @@
   "skip_cap": 1,
   "break_glass_readiness_threshold": 2,
   "rc_subset_fixtures": [
-    "F-CT6",
-    "F-EGR8"
+    "F-SEC2",
+    "F-EGR8",
+    "m5_wp18_probe_sampler_smoke"
   ],
   "follow_up_issue_authors": [
     "fixture-owner"

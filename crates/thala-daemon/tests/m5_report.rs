@@ -4961,6 +4961,12 @@ mod finalize_fixture_tests {
         no_samples: bool,
         leaked: bool,
         disjoint: bool,
+        /// WP18-05：不寫該序號 job 的 AgentExited 探針（缺組合探針）。
+        skip_after_probe: Option<usize>,
+        /// WP18-09：`FullWithCodex` 下不產生 codex 路由的探針／egress 證據（缺 codex 組合證據）。
+        without_codex: bool,
+        /// WP18 修 #6：每路由另有較新的 job，但較新者 UID 全部相同（不構成互異組合）；只有舊 job 重疊且 UID 互異。
+        stale_overlap: bool,
     }
 
     fn baseline_with(
@@ -5069,18 +5075,32 @@ mod finalize_fixture_tests {
         )
         .unwrap();
         let mut routes = vec![("pi", "gemini-4-argon"), ("claude", "claude-haiku-5-5")];
-        if fixture.freeze.route_version == RouteVersionKind::Full {
+        if matches!(
+            fixture.freeze.route_version,
+            RouteVersionKind::Full | RouteVersionKind::FullWithCodex
+        ) {
             routes.push(("copilot", "mai-code-1.1-flash"));
+        }
+        if fixture.freeze.route_version == RouteVersionKind::FullWithCodex && !faults.without_codex
+        {
+            routes.push(("codex", "gpt-6-luna"));
         }
         if faults.reviewer {
             routes.push(("claude", "claude-sonnet-5-5"));
+        }
+        let base_routes = routes.len();
+        if faults.stale_overlap {
+            routes.extend(routes.clone());
         }
         let mut uid_rows = vec![];
         let mut job_rows: Vec<serde_json::Value> = vec![];
         let mut events = vec![];
         for (index, (harness, model)) in routes.iter().enumerate() {
+            let newer = index >= base_routes;
             let start = if faults.disjoint && index > 0 {
                 job_rows.last().unwrap()["window_ms"][1].as_u64().unwrap() / 1000
+            } else if newer {
+                start + 1
             } else {
                 start
             };
@@ -5093,7 +5113,7 @@ mod finalize_fixture_tests {
                     job: JobId::from(format!("acceptance-{index}")),
                     attempt: 1,
                 },
-                claim: ClaimId::from(format!("closed-{}", 12 + index)),
+                claim: ClaimId::from(format!("closed-{}", 12 + index % 5)),
                 stage: StageId::from("build"),
                 persona: if *model == "claude-sonnet-5-5" {
                     thala_domain::persona::Persona::Reviewer
@@ -5165,7 +5185,7 @@ mod finalize_fixture_tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            let uid = 24_100 + index as u32;
+            let uid = if newer { 24_300 } else { 24_100 + index as u32 };
             let before = IsolationProbeRecord {
                 job: job.r#ref.clone(),
                 checkpoint: JobCheckpointKind::BeforeAgent,
@@ -5184,7 +5204,9 @@ mod finalize_fixture_tests {
                 ..before.clone()
             };
             write::record_isolation_probe(&fixture.store, &before).unwrap();
-            write::record_isolation_probe(&fixture.store, &after).unwrap();
+            if faults.skip_after_probe != Some(index) {
+                write::record_isolation_probe(&fixture.store, &after).unwrap();
+            }
             write::record_worktree_digest(
                 &fixture.store,
                 &thala_domain::intervention::WorktreeDigestRecord {
@@ -5363,6 +5385,71 @@ mod finalize_fixture_tests {
         summary["jobs"].as_array_mut().unwrap().pop();
         evidence.write("egress/summary.json", &summary);
         assert!(has(&acceptance_lock(&fixture, &evidence, &base), 'q'));
+    }
+
+    /// WP18-09：`FullWithCodex` 的必要組合為 pi、claude、copilot 與 codex；`Full` 仍排除 codex。
+    #[test]
+    fn m5_wp18_finalize_required_set_full_with_codex() {
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::FullWithCodex;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                without_codex: true,
+                ..Default::default()
+            },
+        );
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 'q'), "{blockers:?}");
+
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::FullWithCodex;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new(),
+            "FullWithCodex with codex and copilot evidence has no (q)"
+        );
+    }
+
+    /// WP18-09：`Full` 凍結下必要組合不變（含 copilot、不含 codex）。
+    #[test]
+    fn m5_wp18_finalize_required_set_full_unchanged() {
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::Full;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new()
+        );
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::Full;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                without_codex: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new(),
+            "Full does not require codex evidence"
+        );
     }
 
     #[test]
@@ -8403,6 +8490,291 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
                 "store evidence 列不得增加"
             );
         }
+    }
+    // ---- WP18-05：`thala report --evidence-draft`（D-1） ----
+
+    fn draft_run(
+        fixture: &Fixture,
+        out: &std::path::Path,
+        host: &std::path::Path,
+    ) -> std::process::Output {
+        fixture.run_cli(
+            &[
+                "report",
+                "--evidence-draft",
+                "--out",
+                out.to_str().unwrap(),
+                "--host-egress",
+                host.to_str().unwrap(),
+            ],
+            false,
+            None,
+        )
+    }
+
+    fn sorted_routes(mut value: serde_json::Value) -> serde_json::Value {
+        let routes = value["routes"].as_array_mut().unwrap();
+        routes.sort_by_key(|route| route["agent_model"].to_string());
+        value
+    }
+
+    #[test]
+    fn m5_wp18_evidence_draft_passes_finalize_recheck() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let draft = evidence.home.join("draft");
+        let output = draft_run(&fixture, &draft, &evidence.out.join("host-egress"));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // round-trip：產出與手寫樣本逐欄相等（routes 以組合排序）。
+        let generated_uid: serde_json::Value =
+            serde_json::from_slice(&fs::read(draft.join("uid-recheck.json")).unwrap()).unwrap();
+        let generated_summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(draft.join("egress/summary.json")).unwrap()).unwrap();
+        assert_eq!(
+            sorted_routes(generated_uid),
+            sorted_routes(evidence_json(&evidence, "uid-recheck.json"))
+        );
+        assert_eq!(
+            generated_summary,
+            evidence_json(&evidence, "egress/summary.json")
+        );
+        // 以產出取代手寫樣本後，finalize 的 (q)(t) 重算無 blocker。
+        fs::copy(
+            draft.join("uid-recheck.json"),
+            evidence.out.join("uid-recheck.json"),
+        )
+        .unwrap();
+        fs::copy(
+            draft.join("egress/summary.json"),
+            evidence.out.join("egress/summary.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn m5_wp18_evidence_draft_refuses_without_active_freeze() {
+        let fixture = Fixture::for_finalize();
+        let empty = fixture.root.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        open_path(&empty.join("state.sqlite")).unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.root.path().join("config.json")).unwrap())
+                .unwrap();
+        config["paths"]["state_db"] = serde_json::json!(empty.join("state.sqlite"));
+        fs::write(
+            empty.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let out = empty.join("out");
+        let output = Command::new(env!("CARGO_BIN_EXE_thala"))
+            .env_clear()
+            .env("HOME", &empty)
+            .current_dir(&empty)
+            .arg("--config")
+            .arg(empty.join("config.json"))
+            .args(["report", "--evidence-draft", "--out"])
+            .arg(&out)
+            .arg("--host-egress")
+            .arg(empty.join("host"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("REFUSED"));
+        assert!(!out.exists(), "拒絕時不得建立輸出");
+    }
+
+    #[test]
+    fn m5_wp18_evidence_draft_refuses_overwrite() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let _base = passing_baseline(&fixture, &evidence);
+        let host = evidence.out.join("host-egress");
+        let draft = evidence.home.join("draft");
+        assert_eq!(draft_run(&fixture, &draft, &host).status.code(), Some(0));
+        let before = fs::read(draft.join("uid-recheck.json")).unwrap();
+        for victim in ["uid-recheck.json", "egress/summary.json"] {
+            let other = evidence
+                .home
+                .join(format!("draft-{}", victim.replace('/', "-")));
+            assert_eq!(draft_run(&fixture, &other, &host).status.code(), Some(0));
+            fs::remove_file(other.join(victim)).unwrap();
+            let kept = other.join(if victim == "uid-recheck.json" {
+                "egress/summary.json"
+            } else {
+                "uid-recheck.json"
+            });
+            let kept_bytes = fs::read(&kept).unwrap();
+            fs::write(other.join(victim), b"sentinel").unwrap();
+            let output = draft_run(&fixture, &other, &host);
+            assert_eq!(output.status.code(), Some(3), "{victim}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("REFUSED"));
+            assert_eq!(fs::read(other.join(victim)).unwrap(), b"sentinel");
+            assert_eq!(fs::read(&kept).unwrap(), kept_bytes);
+        }
+        let output = draft_run(&fixture, &draft, &host);
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(fs::read(draft.join("uid-recheck.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn m5_wp18_evidence_draft_omits_missing_route_and_finalize_still_blocks() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let faults = AcceptanceFaults {
+            skip_after_probe: Some(1),
+            ..Default::default()
+        };
+        let base = baseline_with(&fixture, &evidence, faults);
+        let draft = evidence.home.join("draft");
+        let output = draft_run(&fixture, &draft, &evidence.out.join("host-egress"));
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("claude/claude-haiku-5-5"),
+            "缺口須列於 stdout: {stdout}"
+        );
+        let uid: serde_json::Value =
+            serde_json::from_slice(&fs::read(draft.join("uid-recheck.json")).unwrap()).unwrap();
+        let routes = uid["routes"].as_array().unwrap();
+        assert!(!routes.is_empty());
+        assert!(routes
+            .iter()
+            .all(|route| route["agent_model"]["model"] != "claude-haiku-5-5"));
+        fs::copy(
+            draft.join("uid-recheck.json"),
+            evidence.out.join("uid-recheck.json"),
+        )
+        .unwrap();
+        fs::copy(
+            draft.join("egress/summary.json"),
+            evidence.out.join("egress/summary.json"),
+        )
+        .unwrap();
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(
+            blockers.iter().any(|b| b.starts_with("(q) F-ISO8")),
+            "{blockers:?}"
+        );
+    }
+
+    /// 修 #6：每路由多 job，最新者 UID 相同、只有舊 job 重疊且 UID 互異；草稿須選舊組合並通過 finalize。
+    #[test]
+    fn m5_wp18_evidence_draft_picks_concurrent_combination_among_many_jobs() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                stale_overlap: true,
+                ..Default::default()
+            },
+        );
+        let draft = evidence.home.join("draft");
+        let output = draft_run(&fixture, &draft, &evidence.out.join("host-egress"));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let uid: serde_json::Value =
+            serde_json::from_slice(&fs::read(draft.join("uid-recheck.json")).unwrap()).unwrap();
+        let routes = uid["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 3, "只收一組同時 active 的組合");
+        assert!(
+            routes.iter().all(|route| route["before"]["uid"] != 24_300),
+            "不得選到 UID 相同的較新 job：{routes:?}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("缺口 (q)"));
+        fs::copy(
+            draft.join("uid-recheck.json"),
+            evidence.out.join("uid-recheck.json"),
+        )
+        .unwrap();
+        fs::copy(
+            draft.join("egress/summary.json"),
+            evidence.out.join("egress/summary.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new()
+        );
+    }
+
+    /// 修 #7：FullWithCodex 缺 codex 探針時，stdout 缺口須列出 codex；finalize 同樣 (q) 阻擋。
+    #[test]
+    fn m5_wp18_evidence_draft_lists_codex_gap_under_full_with_codex() {
+        let fixture = Fixture::with_freeze(|f| {
+            f.issue_registry_digest = Digest::of(&registry(&f.target_repo));
+            f.route_version = RouteVersionKind::FullWithCodex;
+        });
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                without_codex: true,
+                ..Default::default()
+            },
+        );
+        let draft = evidence.home.join("draft");
+        let output = draft_run(&fixture, &draft, &evidence.out.join("host-egress"));
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("codex/gpt-6-luna"),
+            "缺口須列 codex: {stdout}"
+        );
+        assert!(
+            !stdout.contains("copilot/mai-code-1.1-flash 無可用"),
+            "{stdout}"
+        );
+        fs::copy(
+            draft.join("uid-recheck.json"),
+            evidence.out.join("uid-recheck.json"),
+        )
+        .unwrap();
+        fs::copy(
+            draft.join("egress/summary.json"),
+            evidence.out.join("egress/summary.json"),
+        )
+        .unwrap();
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 'q'), "{blockers:?}");
+    }
+
+    #[test]
+    fn m5_wp18_evidence_draft_output_is_deterministic() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let _base = passing_baseline(&fixture, &evidence);
+        let host = evidence.out.join("host-egress");
+        let first = evidence.home.join("draft-a");
+        let second = evidence.home.join("draft-b");
+        assert_eq!(draft_run(&fixture, &first, &host).status.code(), Some(0));
+        assert_eq!(draft_run(&fixture, &second, &host).status.code(), Some(0));
+        for name in ["uid-recheck.json", "egress/summary.json"] {
+            assert_eq!(
+                fs::read(first.join(name)).unwrap(),
+                fs::read(second.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+        let text = fs::read_to_string(first.join("uid-recheck.json")).unwrap();
+        assert!(!text.contains(&evidence.home.to_string_lossy().to_string()));
     }
 }
 

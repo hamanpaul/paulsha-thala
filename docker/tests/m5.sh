@@ -151,6 +151,8 @@ declare -A m5_case_dispatch=(
   [F-AUD11]='python3 -I "$script_dir/m5_fault_gate.py" host "$m5_release_image" "$m5_test_image" --case F-AUD11'
   [F-GHR1]='python3 -I "$script_dir/m5_github.py" "$m5_release_image"'
   [F-INT14]='python3 -I "$script_dir/m5_github.py" "$m5_release_image" --int14'
+  [F-SEC2]='if [[ -n "${THALA_M5_EXIT_DIR:-}" ]]; then sec2_out_dir="$THALA_M5_EXIT_DIR"; else sec2_out_dir="$(mktemp -d)"; printf "F-SEC2 output: %s\n" "$sec2_out_dir"; fi; if python3 -I "$script_dir/m5_sec2.py" --release "$m5_release_image" --container "${THALA_CONTAINER:-thala-runtime}" --out "$sec2_out_dir"; then :; else sec2_rc=$?; case "$sec2_rc" in 2|3) exit "$sec2_rc" ;; *) exit 4 ;; esac; fi'
+  [m5_wp18_probe_sampler_smoke]='if [[ -n "${THALA_M5_EXIT_DIR:-}" ]]; then smoke_out_dir="$THALA_M5_EXIT_DIR"; else smoke_out_dir="$(mktemp -d)"; printf "m5_wp18_probe_sampler_smoke output: %s\n" "$smoke_out_dir"; fi; if python3 -I "$script_dir/m5_probe_sampler_smoke.py" --release "$m5_release_image" --container "${THALA_CONTAINER:-thala-runtime}" --out "$smoke_out_dir/probe-sampler-smoke.json"; then :; else smoke_rc=$?; case "$smoke_rc" in 2|3) exit "$smoke_rc" ;; *) exit 4 ;; esac; fi'
   [F-RC4]='THALA_M5_RC_SCENARIO="${THALA_M5_RC_SCENARIO:-$script_dir/fixtures/m5-fault-gate/rc-subset-scenario.json}" python3 -I "$script_dir/m5_fault_gate.py" rc-subset --release "$m5_release_image" --test "$m5_test_image" --release-id "$m5_release_id" --test-id "$m5_test_id" --case F-RC4'
 )
 

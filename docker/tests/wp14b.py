@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import uuid
@@ -32,6 +33,10 @@ ROOT_TESTS = {
 CONFIG = wp14.CONFIG
 CORE = wp14.CORE
 FIXTURE = wp14.FIXTURE
+BUILD_INFO_EXECUTABLES = frozenset((
+    'thala', 'thala-core', 'thala-daemon', 'thala-init', 'thala-installer'))
+REQUIRED_HELPER_EXECUTABLES = frozenset((
+    'thala-isolation-probe', 'thala-judgment-proxy'))
 
 
 def check_image(record, flavor, source_tree):
@@ -86,10 +91,10 @@ def check_cancel_collection(results, requests):
     assert requests == [('claim_rejected',)], requests
 
 
-def check_versions(manifest, actual, lock, absent=()):
+def check_versions(manifest, actual, lock, absent=(), locked_versions=None):
     absent_set = set(absent) if isinstance(absent, (list, tuple, set)) else (set(absent.split(',')) if absent else set())
     assert absent_set <= {'agy', 'pi'}, ('only agy and pi may be absent', absent_set)
-    expected_present = {'codex', 'claude', 'agy', 'pi'} - absent_set
+    expected_present = {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent_set
     assert set(manifest) == expected_present, (
         'harness-versions manifest mismatch with absent label', set(manifest), expected_present, absent_set)
     assert set(actual) == expected_present, (
@@ -105,19 +110,41 @@ def check_versions(manifest, actual, lock, absent=()):
         native = packages['node_modules/' + package + '-linux-x64']['version']
         assert native == version + ('-linux-x64' if name == 'codex' else ''), (
             'native package version drift', name, native, version)
+    copilot_version = (locked_versions or {}).get('COPILOT_VERSION')
+    assert copilot_version and re.search(
+        r'(?<![\w.])' + re.escape(copilot_version) + r'(?![\w])(?!\.\d)', actual['copilot']), (
+        'locked copilot version mismatch', copilot_version, actual['copilot'])
 
 
-def inventory():
-    """All shipping ELF executables under /opt/thala, including builtin copies."""
+def supports_build_info(path):
+    return Path(path).name in BUILD_INFO_EXECUTABLES
+
+
+def inventory_elf(paths):
     hashes, builds = {}, {}
-    for path in sorted(Path('/opt/thala').rglob('*')):
+    for path in sorted(paths):
         if path.is_file() and os.access(path, os.X_OK):
             raw = path.read_bytes()
             if raw.startswith(b'\x7fELF'):
                 hashes[str(path)] = hashlib.sha256(raw).hexdigest()
-                builds[str(path)] = json.loads(wp14.run([path, '--build-info']).stdout)
+                if supports_build_info(path):
+                    builds[str(path)] = json.loads(wp14.run([path, '--build-info']).stdout)
+    return hashes, builds
+
+
+def check_helper_executables(directory):
+    for name in REQUIRED_HELPER_EXECUTABLES:
+        path = Path(directory) / name
+        assert path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o555, (name, path)
+
+
+def inventory():
+    """All shipping ELF executables under /opt/thala, including builtin copies."""
+    check_helper_executables('/opt/thala/bin')
+    hashes, builds = inventory_elf(Path('/opt/thala').rglob('*'))
     required = {'/opt/thala/bin/' + name for name in (
-        'thala', 'thala-core', 'thala-daemon', 'thala-init', 'thala-installer')}
+        'thala', 'thala-core', 'thala-daemon', 'thala-init', 'thala-installer',
+        *REQUIRED_HELPER_EXECUTABLES)}
     assert required <= hashes.keys(), ('missing shipping executables', required - hashes.keys())
     print(json.dumps({'sha256': hashes, 'build_info': builds}))
 

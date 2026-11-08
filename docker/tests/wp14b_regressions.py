@@ -17,6 +17,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
 # Independently transcribed from m4-spec §12.3; do not derive the oracle from
 # the driver's list, or deleting a required fixture could silently pass.
 SPEC_PROD = ('F-INIT4', 'F-INIT5', 'F-IMG1', 'F-IMG2', 'F-IMG3', 'F-IMG4',
@@ -302,6 +304,7 @@ class ProdRerunTests(unittest.TestCase):
         body = {'discovered': [
             {'harness': 'codex', 'cli_present': True, 'version': 'codex-cli 0.162.1'},
             {'harness': 'claude', 'cli_present': True, 'version': '2.1.300'},
+            {'harness': 'copilot', 'cli_present': True, 'version': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.", 'login': 'unknown'},
             {'harness': 'agy', 'cli_present': False, 'version': None, 'signals': ['cli_version']},
             {'harness': 'pi', 'cli_present': False, 'version': None, 'signals': ['cli_version']}]}
         wp14b_cases.check_image_discovery(body, 'agy,pi')
@@ -310,7 +313,7 @@ class ProdRerunTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             wp14b_cases.check_image_discovery(bad, 'agy,pi')
         bad = copy.deepcopy(body)
-        bad['discovered'][2]['cli_present'] = True
+        bad['discovered'][3]['cli_present'] = True
         with self.assertRaises(AssertionError):
             wp14b_cases.check_image_discovery(bad, 'agy,pi')
 
@@ -396,17 +399,60 @@ class ProdRerunTests(unittest.TestCase):
         import json
         lock = json.loads((root / 'docker/harness/package-lock.json').read_text())
         manifest = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)',
-                    'agy': 'agy 1.3.5', 'pi': 'pi 0.1.0'}
-        driver.check_versions(manifest, dict(manifest), lock)
+                    'agy': 'agy 1.3.5', 'pi': 'pi 0.1.0', 'copilot': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates."}
+        locked_versions = {'COPILOT_VERSION': '1.0.92'}
+        driver.check_versions(manifest, dict(manifest), lock, locked_versions=locked_versions)
         wrong = dict(manifest, codex='codex-cli 0.162.10')
         with self.assertRaises(AssertionError):
-            driver.check_versions(wrong, wrong, lock)
+            driver.check_versions(wrong, wrong, lock, locked_versions=locked_versions)
         with self.assertRaises(AssertionError):
-            driver.check_versions(manifest, dict(manifest, pi='pi 0.2.0'), lock)
+            driver.check_versions(manifest, dict(manifest, pi='pi 0.2.0'), lock,
+                                  locked_versions=locked_versions)
+        with self.assertRaises(AssertionError):
+            driver.check_versions(manifest, dict(manifest, copilot='copilot 1.0.93'), lock,
+                                  locked_versions=locked_versions)
         changed = copy.deepcopy(lock)
         changed['packages']['node_modules/@openai/codex-linux-x64']['version'] = '0.162.2-linux-x64'
         with self.assertRaises(AssertionError):
-            driver.check_versions(manifest, manifest, changed)
+            driver.check_versions(manifest, manifest, changed, locked_versions=locked_versions)
+
+    def test_img9_inventory_hashes_helpers_without_build_info_calls(self):
+        import hashlib
+        driver = self.driver()
+        paths = []
+        contents = {}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name in ('thala-core', 'thala-isolation-probe', 'thala-judgment-proxy'):
+                path = root / name
+                contents[path] = b'\x7fELF' + name.encode()
+                path.write_bytes(contents[path])
+                path.chmod(0o555)
+                paths.append(path)
+            calls = []
+
+            def run(args):
+                calls.append([str(arg) for arg in args])
+                return SimpleNamespace(stdout=json.dumps({'build_flavor': 'release'}))
+
+            with patch.object(driver.wp14, 'run', side_effect=run):
+                hashes, builds = driver.inventory_elf(paths)
+            expected = {str(path): hashlib.sha256(contents[path]).hexdigest() for path in paths}
+            self.assertEqual(hashes, expected)
+            self.assertEqual(set(builds), {str(paths[0])})
+            self.assertEqual(calls, [[str(paths[0]), '--build-info']])
+            driver.check_helper_executables(root)
+            paths[1].chmod(0o755)
+            with self.assertRaises(AssertionError):
+                driver.check_helper_executables(root)
+            paths[1].chmod(0o555)
+            paths[2].unlink()
+            with self.assertRaises(AssertionError):
+                driver.check_helper_executables(root)
+        driver.check_sha256(hashes, dict(hashes))
+        with self.assertRaises(AssertionError):
+            driver.check_sha256(hashes, {key: value for key, value in hashes.items()
+                                          if key != str(paths[1])})
 
     def test_c8b1_cancel_collection_uses_existing_history_only_outcome_contract(self):
         driver = self.driver()
@@ -468,27 +514,34 @@ class ProdRerunTests(unittest.TestCase):
         root = pathlib.Path(__file__).resolve().parents[2]
         import json
         lock = json.loads((root / 'docker/harness/package-lock.json').read_text())
-        base_manifest = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)'}
+        base_manifest = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)',
+                         'copilot': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates."}
+        locked_versions = {'COPILOT_VERSION': '1.0.92'}
 
-        # 1. When absent is 'agy,pi', manifest and actual must have only codex & claude
-        driver.check_versions(base_manifest, dict(base_manifest), lock, absent='agy,pi')
+        # 缺少 agy、pi 時，copilot 仍必須出現在精確 manifest 與 binary 集合。
+        driver.check_versions(base_manifest, dict(base_manifest), lock, absent='agy,pi',
+                              locked_versions=locked_versions)
 
         # 2. If manifest contains agy but label declares agy absent -> FAIL (declared absent but exists)
         manifest_with_agy = dict(base_manifest, agy='agy 1.3.5')
         with self.assertRaises(AssertionError):
-            driver.check_versions(manifest_with_agy, dict(base_manifest), lock, absent='agy,pi')
+            driver.check_versions(manifest_with_agy, dict(base_manifest), lock, absent='agy,pi',
+                                  locked_versions=locked_versions)
 
         # 3. If actual contains agy but label declares agy absent -> FAIL (declared absent but exists)
         with self.assertRaises(AssertionError):
-            driver.check_versions(base_manifest, manifest_with_agy, lock, absent='agy,pi')
+            driver.check_versions(base_manifest, manifest_with_agy, lock, absent='agy,pi',
+                                  locked_versions=locked_versions)
 
         # 4. If label does not declare absent (absent=''), but manifest misses agy & pi -> FAIL (drift)
         with self.assertRaises(AssertionError):
-            driver.check_versions(base_manifest, dict(base_manifest), lock, absent='')
+            driver.check_versions(base_manifest, dict(base_manifest), lock, absent='',
+                                  locked_versions=locked_versions)
 
         # 5. Unauthorized absent harness (e.g. codex cannot be absent) -> FAIL
         with self.assertRaises(AssertionError):
-            driver.check_versions(base_manifest, dict(base_manifest), lock, absent='codex')
+            driver.check_versions(base_manifest, dict(base_manifest), lock, absent='codex',
+                                  locked_versions=locked_versions)
 
     def test_check_image_verifies_harness_absent_label(self):
         driver = self.driver()
@@ -516,8 +569,11 @@ class ProdRerunTests(unittest.TestCase):
             {'harness': 'claude', 'models': ['claude'], 'skill_support': 'unknown'},
             {'harness': 'agy', 'models': ['agy'], 'skill_support': 'unknown'},
             {'harness': 'pi', 'models': ['pi'], 'skill_support': 'unknown'},
+            {'harness': 'copilot', 'models': ['copilot'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
         ]
-        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)'}
+        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)',
+                    'copilot': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates."}
         profiles = [{'models': ['wp14b-fixture']}]
 
         # Honest discovery: agy and pi are not present (cli_present=False, version=None)
@@ -526,6 +582,9 @@ class ProdRerunTests(unittest.TestCase):
              'available_models': ['codex'], 'login': 'logged_out', 'quota_readable': False, 'skill_support': 'unknown'},
             {'harness': 'claude', 'cli_present': True, 'version': '2.1.300 (Claude Code)',
              'available_models': ['claude'], 'login': 'logged_out', 'quota_readable': False, 'skill_support': 'unknown'},
+            {'harness': 'copilot', 'cli_present': True, 'version': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.",
+             'available_models': ['copilot'], 'login': 'unknown', 'quota_readable': False,
+             'skill_support': 'unknown'},
             {'harness': 'agy', 'cli_present': False, 'version': None,
              'available_models': ['agy'], 'login': 'unknown', 'quota_readable': False, 'skill_support': 'unknown',
              'signals': ['cli_version']},
@@ -537,8 +596,8 @@ class ProdRerunTests(unittest.TestCase):
 
         # Dishonest discovery: declared absent but cli_present=True -> FAIL
         dishonest = copy.deepcopy(body)
-        dishonest['discovered'][2]['cli_present'] = True
-        dishonest['discovered'][2]['version'] = 'agy 1.3.5'
+        dishonest['discovered'][3]['cli_present'] = True
+        dishonest['discovered'][3]['version'] = 'agy 1.3.5'
         with self.assertRaises(AssertionError):
             wp14b_cases.check_snapshot(dishonest, tables, versions, profiles, absent='agy,pi')
 
@@ -868,21 +927,30 @@ class ProdRerunRound4Tests(unittest.TestCase):
         self.assertTrue(hasattr(wp14b_cases, 'discovery_ready'), 'label-driven discovery barrier missing')
         body = {'available': [], 'discovered': [
             dict(harness='codex', cli_present=True, version='codex-cli 0.162.1', login='logged_out'),
-            dict(harness='claude', cli_present=True, version='2.1.300 (Claude Code)', login='logged_out')]}
+            dict(harness='claude', cli_present=True, version='2.1.300 (Claude Code)', login='logged_out'),
+            dict(harness='copilot', cli_present=True, version="GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.", login='unknown')]}
         doctor = [{'kind': 'discovery_unavailable', 'detail':
                    f'harness={name} version exit_code=none not_found=true stderr=""'}
                   for name in ('agy', 'pi')]
         self.assertTrue(wp14b_cases.discovery_ready(body, 'agy,pi', doctor))
         wp14b_cases.check_image_discovery(body, 'agy,pi', doctor=doctor)
-        tables = [dict(harness=name, models=[name], skill_support='unknown')
-                  for name in ('codex', 'claude', 'agy', 'pi')]
-        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)'}
+        tables = [dict(harness=name, models=[name], skill_support='unknown',
+                       dispatch_enabled=name != 'copilot')
+                  for name in ('codex', 'claude', 'agy', 'pi', 'copilot')]
+        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)',
+                    'copilot': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates."}
         for record in body['discovered']:
             record.update(available_models=[record['harness']], quota_readable=False, skill_support='unknown')
         wp14b_cases.check_snapshot(body, tables, versions, [], absent='agy,pi', doctor=doctor)
+        self.assertEqual(next(row for row in body['discovered'] if row['harness'] == 'copilot')['login'], 'unknown')
         with self.assertRaises(AssertionError):
             wp14b_cases.check_snapshot(body, tables, dict(versions, codex='wrong'), [],
                                       absent='agy,pi', doctor=doctor)
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_snapshot(body, tables[:-1], versions, [], absent='agy,pi', doctor=doctor)
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_snapshot(body, tables, {k: v for k, v in versions.items() if k != 'copilot'},
+                                      [], absent='agy,pi', doctor=doctor)
         self.assertFalse(wp14b_cases.discovery_ready(body, 'agy,pi', doctor[:1]))
         self.assertFalse(wp14b_cases.discovery_ready(body, '', doctor))
         with self.assertRaises(AssertionError):
@@ -899,11 +967,29 @@ class ProdRerunRound4Tests(unittest.TestCase):
                        'harness=pi version not_found=true',
                        'harness=agy timed out; harness=pi version not_found=true'):
             self.assertFalse(wp14b_cases.discovery_ready(body, 'agy,pi', [{'detail': detail}]))
+        owner_disabled = copy.deepcopy(body)
+        copilot = next(row for row in owner_disabled['discovered'] if row['harness'] == 'copilot')
+        copilot.update(unavailable_reason='owner_disabled', version=None, available_models=[],
+                       login='unknown', quota_readable=False)
+        self.assertTrue(wp14b_cases.discovery_ready(owner_disabled, 'agy,pi', doctor))
+        wp14b_cases.check_image_discovery(owner_disabled, 'agy,pi', doctor=doctor)
+        wp14b_cases.check_snapshot(owner_disabled, tables, versions, [], absent='agy,pi', doctor=doctor)
+        bad_owner_disabled = copy.deepcopy(owner_disabled)
+        next(row for row in bad_owner_disabled['discovered'] if row['harness'] == 'copilot')['login'] = 'logged_out'
+        self.assertFalse(wp14b_cases.discovery_ready(bad_owner_disabled, 'agy,pi', doctor))
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(bad_owner_disabled, 'agy,pi', doctor=doctor)
         for name, version in (('agy', 'agy 1.3.5'), ('pi', 'pi 0.1.0')):
             body['discovered'].append(dict(harness=name, cli_present=True, version=version,
                 login='unknown' if name == 'agy' else 'logged_out'))
         self.assertTrue(wp14b_cases.discovery_ready(body, '', []))
         wp14b_cases.check_image_discovery(body, '', doctor=[])
+        missing_copilot = copy.deepcopy(body)
+        missing_copilot['discovered'] = [row for row in missing_copilot['discovered']
+                                         if row['harness'] != 'copilot']
+        self.assertFalse(wp14b_cases.discovery_ready(missing_copilot, '', []))
+        with self.assertRaises(AssertionError):
+            wp14b_cases.check_image_discovery(missing_copilot, '', doctor=[])
 
     def test_img9_release_installer_uses_exit_codes_and_checks_zero_side_effects(self):
         import wp14b_cases

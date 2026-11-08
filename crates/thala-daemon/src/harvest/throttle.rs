@@ -20,6 +20,13 @@ use crate::config::DaemonConfig;
 const THROTTLE_ORIGIN: &str = "core-provider-throttle";
 /// retry-after 的 deadline 上限（24 小時）；超過者夾為此值。
 const RETRY_AFTER_CAP_SECS: u64 = 86_400;
+/// Accept recently future-dated 429 observations when wall-clock adjustment
+/// places their timestamp slightly ahead of the dispatch clock.
+const THROTTLE_CLOCK_SKEW_SECS: u64 = 5;
+
+fn throttle_observed_by(observed_unix: u64, now: u64) -> bool {
+    observed_unix <= now.saturating_add(THROTTLE_CLOCK_SKEW_SECS)
+}
 
 pub(crate) fn derive_throttle_state(
     events_for_provider: &[ProviderThrottleRecord],
@@ -35,7 +42,9 @@ pub(crate) fn derive_throttle_state(
         .iter()
         .map(|event| (event.observed_unix, true))
         .chain(successes_after.iter().map(|time| (*time, false)))
-        .filter(|(time, _)| *time <= now)
+        .filter(|(time, is_throttle)| {
+            *time <= now || (*is_throttle && throttle_observed_by(*time, now))
+        })
         .collect();
     observations.sort_unstable();
     let mut consecutive = 0u32;
@@ -85,7 +94,10 @@ fn provider_throttle_deadlines_in(
 ) -> Result<BTreeMap<ProviderKind, u64>, StoreError> {
     let events = thala_store::facts::load_provider_throttle_events(connection)?;
     let mut deadlines: BTreeMap<ProviderKind, u64> = BTreeMap::new();
-    for event in events.iter().filter(|event| event.observed_unix <= now) {
+    for event in events
+        .iter()
+        .filter(|event| throttle_observed_by(event.observed_unix, now))
+    {
         if let Some(retry) = event.retry_after_secs {
             // 上游回傳的 retry-after 可能遠大於合理值（最大為 u32::MAX）；超過上限一律夾為 24 小時。
             let retry = u64::from(retry);
@@ -132,7 +144,9 @@ fn provider_throttle_deadlines_in(
     );
     let events: Vec<_> = events
         .into_iter()
-        .filter(|event| event.observed_unix >= installed && event.observed_unix <= now)
+        .filter(|event| {
+            event.observed_unix >= installed && throttle_observed_by(event.observed_unix, now)
+        })
         .collect();
     if !events.is_empty() {
         let successes = provider_successes(connection, config, installed, now)?;
@@ -1803,10 +1817,11 @@ pub(super) mod tests {
                 job: None,
             })
             .collect();
-        // [6, 306) and [12, 312) have a union of 306 seconds. Only the
-        // portion through now counts, even without another 429 observation.
+        // Future observations through now+5 are included; farther future events
+        // are excluded. Cooldown union time still counts only the portion through
+        // now, even without another 429 observation.
         for (now, expected) in [
-            (6, (6, 0, 306)),
+            (6, (11, 0, 311)),
             (12, (12, 6, 312)),
             (305, (12, 299, 312)),
             (312, (12, 306, 312)),
@@ -1825,6 +1840,30 @@ pub(super) mod tests {
         assert_eq!(
             derive_throttle_state(&events, &[], 1_312, &envelope),
             (12, 605, 1_312)
+        );
+    }
+
+    #[test]
+    fn m5_thr4_recent_future_429_allows_five_second_clock_skew() {
+        let mut envelope = throttle_envelope();
+        envelope.max_consecutive_429 = 1;
+        let event = |observed_unix| ProviderThrottleRecord {
+            id: "thr-clock-skew".into(),
+            provider: ProviderKind::GoogleVertex,
+            observed_unix,
+            retry_after_secs: None,
+            job: None,
+        };
+
+        assert_eq!(
+            derive_throttle_state(&[event(303)], &[], 300, &envelope),
+            (1, 0, 603),
+            "a 429 observed three seconds ahead must already cool the provider"
+        );
+        assert_eq!(
+            derive_throttle_state(&[event(310)], &[], 300, &envelope),
+            (0, 0, 0),
+            "a 429 observed ten seconds ahead must remain a future event"
         );
     }
 

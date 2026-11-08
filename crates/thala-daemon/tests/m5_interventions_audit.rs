@@ -3401,6 +3401,7 @@ fn install_frozen_command_map(
                 model: Some("gemini-4-argon".into()),
                 profile: Some("vertex".into()),
                 limit: EnvelopeLimitKind::KiloTokens(10_000),
+                share_basis_points: None,
             }],
             per_claim_job_max: 24,
             warn_basis_points: 8_000,

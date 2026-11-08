@@ -61,6 +61,9 @@ pub struct HarnessEnvelopeRecord {
     pub model: Option<String>,
     pub profile: Option<String>, // pi 的 api profile
     pub limit: EnvelopeLimitKind,
+    /// 該列承擔的整體試跑需求比例；舊凍結缺欄時等同 10000 bp。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_basis_points: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

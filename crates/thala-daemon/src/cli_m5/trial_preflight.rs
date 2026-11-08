@@ -2,7 +2,7 @@
 //! HostFacts 暫以 stdin JSON 交付；此通道待編排者追認，host 採集由 WP4-13 提供。
 //! 不執行 docker／gh、不落檔；18 項 preflight 檢查皆已完整判定。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,6 +64,9 @@ pub(crate) struct HostFacts {
     judgment_upstream_addrs: Option<Vec<String>>,
     jobs_per_item_p90: Option<u64>,
     tokens_per_job_p90: Option<u64>,
+    /// Optional route-specific override; values stay untyped until validated so one bad key cannot reject all HostFacts.
+    #[serde(default)]
+    tokens_per_job_p90_by_route: Option<BTreeMap<String, serde_json::Value>>,
     egress_capture_conntrack_observed_unix_ms: Option<u64>,
     egress_capture_sni_summary_observed_unix_ms: Option<u64>,
     /// §1.7 第 13 項：受管 repo 的 trial／inject 分支 tip 與 GitHub `m5-trial` tip（host 採集）。
@@ -1106,34 +1109,91 @@ fn quota_readiness(
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
 
-    let Some(freeze) = freeze else {
-        return (Fail, "envelope 缺少 active measurement freeze".into());
+    let invalid_route_p90 = host
+        .tokens_per_job_p90_by_route
+        .as_ref()
+        .into_iter()
+        .flat_map(|routes| routes.iter())
+        .filter(|(key, value)| {
+            let mut parts = key.split(':');
+            let harness = parts.next().unwrap_or_default();
+            let model = parts.next().unwrap_or_default();
+            harness.is_empty()
+                || model.is_empty()
+                || parts.next().is_some()
+                || value.as_u64().map_or(true, |tokens| tokens == 0)
+        })
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    let with_invalid_route_note = |message: String| {
+        if invalid_route_p90.is_empty() {
+            message
+        } else {
+            format!(
+                "{message}；tokens_per_job_p90_by_route 無效鍵已視為缺漏並回退全域值：{}",
+                invalid_route_p90.join(", ")
+            )
+        }
     };
-    let (Some(jobs_per_item_p90), Some(tokens_per_job_p90)) =
-        (host.jobs_per_item_p90, host.tokens_per_job_p90)
-    else {
+
+    let Some(freeze) = freeze else {
         return (
             Fail,
-            "envelope 缺少 jobs_per_item_p90／tokens_per_job_p90".into(),
+            with_invalid_route_note("envelope 缺少 active measurement freeze".into()),
         );
     };
-    if jobs_per_item_p90 == 0 || tokens_per_job_p90 == 0 {
-        return (Fail, "envelope p90 需求必須大於 0".into());
+    let Some(jobs_per_item_p90) = host.jobs_per_item_p90 else {
+        return (
+            Fail,
+            with_invalid_route_note("envelope 缺少 jobs_per_item_p90".into()),
+        );
+    };
+    if jobs_per_item_p90 == 0 {
+        return (
+            Fail,
+            with_invalid_route_note("envelope jobs_per_item_p90 必須大於 0".into()),
+        );
     }
     let Some(required_jobs) = estimated_jobs(jobs_per_item_p90) else {
-        return (Fail, "envelope p90 jobs 計算溢位".into());
-    };
-    let Some(required_tokens) = estimated_tokens(jobs_per_item_p90, tokens_per_job_p90) else {
-        return (Fail, "envelope p90 tokens 計算溢位".into());
+        return (
+            Fail,
+            with_invalid_route_note("envelope p90 jobs 計算溢位".into()),
+        );
     };
     if freeze.envelope.per_harness.is_empty() {
-        return (Fail, "envelope 沒有 per_harness 上限".into());
+        return (
+            Fail,
+            with_invalid_route_note("envelope 沒有 per_harness 上限".into()),
+        );
     }
     if let Some(violation) = route_envelope_violation(freeze) {
-        return (Fail, violation);
+        return (Fail, with_invalid_route_note(violation));
+    }
+
+    let shares = freeze
+        .envelope
+        .per_harness
+        .iter()
+        .filter(|row| {
+            freeze.route_version != RouteVersionKind::NoCopilot
+                || row.harness != thala_domain::agent::HarnessKind::Copilot
+        })
+        .map(|row| u128::from(row.share_basis_points.unwrap_or(10_000)))
+        .sum::<u128>();
+    if shares < 10_000 {
+        return (
+            Fail,
+            with_invalid_route_note(format!(
+                "envelope 凍結路由份量總和不足：share_basis_points={}，缺少 {}",
+                shares,
+                10_000 - shares
+            )),
+        );
     }
 
     let mut compared = 0usize;
+    let mut row_summaries = Vec::new();
+    let mut has_failed_rows = false;
     for envelope in &freeze.envelope.per_harness {
         if freeze.route_version == RouteVersionKind::NoCopilot
             && envelope.harness == thala_domain::agent::HarnessKind::Copilot
@@ -1141,11 +1201,76 @@ fn quota_readiness(
             continue;
         }
         compared += 1;
-        let sufficient = match envelope.limit {
-            EnvelopeLimitKind::KiloTokens(limit) => {
-                required_tokens.div_ceil(1_000) <= u128::from(limit)
+        let share = envelope.share_basis_points.unwrap_or(10_000);
+        let route_name = format!(
+            "{}:{}",
+            harness_name(envelope.harness),
+            envelope.model.as_deref().unwrap_or("<shared>")
+        );
+        let Some(row_jobs) = scale_by_share(required_jobs, share) else {
+            return (
+                Fail,
+                with_invalid_route_note(format!(
+                    "envelope {route_name} jobs 份量計算溢位（share_basis_points={share}）"
+                )),
+            );
+        };
+        let route_tokens = envelope.model.as_ref().and_then(|model| {
+            host.tokens_per_job_p90_by_route
+                .as_ref()
+                .and_then(|routes| {
+                    routes.get(&format!("{}:{model}", harness_name(envelope.harness)))
+                })
+                .and_then(serde_json::Value::as_u64)
+                .filter(|tokens| *tokens > 0)
+        });
+        let tokens_per_job = route_tokens.or(host.tokens_per_job_p90);
+        let required_tokens = match tokens_per_job {
+            Some(tokens) if tokens > 0 => {
+                let Some(required) = estimated_tokens(jobs_per_item_p90, tokens) else {
+                    return (
+                        Fail,
+                        with_invalid_route_note(format!(
+                            "envelope {route_name} p90 tokens 計算溢位（share_basis_points={share}）"
+                        )),
+                    );
+                };
+                required
             }
-            EnvelopeLimitKind::Requests(limit) => required_jobs <= u128::from(limit),
+            _ => 0,
+        };
+        let needs_token_estimate = !matches!(envelope.limit, EnvelopeLimitKind::Requests(_));
+        if needs_token_estimate && tokens_per_job.is_none() {
+            return (
+                Fail,
+                with_invalid_route_note(format!(
+                    "envelope 缺少 {route_name} 的 tokens_per_job_p90（share_basis_points={share}）"
+                )),
+            );
+        }
+        let (sufficient, required, unit_text, limit_text) = match envelope.limit {
+            EnvelopeLimitKind::KiloTokens(limit) => {
+                let Some(demand) = scale_by_share(required_tokens.div_ceil(1_000), share) else {
+                    return (
+                        Fail,
+                        with_invalid_route_note(format!(
+                            "envelope {route_name} kilo_tokens 份量計算溢位（share_basis_points={share}）"
+                        )),
+                    );
+                };
+                (
+                    demand <= u128::from(limit),
+                    demand,
+                    "kilo_tokens",
+                    format!("{limit} kilo_tokens"),
+                )
+            }
+            EnvelopeLimitKind::Requests(limit) => (
+                row_jobs <= u128::from(limit),
+                row_jobs,
+                "requests",
+                format!("{limit} requests"),
+            ),
             EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit) => {
                 if envelope.model.is_none() {
                     let (builders, reviewers) = route_roster(freeze.route_version);
@@ -1159,39 +1284,70 @@ fn quota_readiness(
                         if let Err(error) =
                             super::trial_envelope::claude_basis_rate(&freeze.envelope, &model_row)
                         {
-                            return (Fail, error.to_string());
+                            return (Fail, with_invalid_route_note(error.to_string()));
                         }
                     }
                 }
                 let rate =
                     match super::trial_envelope::claude_basis_rate(&freeze.envelope, envelope) {
                         Ok(rate) => rate,
-                        Err(error) => return (Fail, error.to_string()),
+                        Err(error) => return (Fail, with_invalid_route_note(error.to_string())),
                     };
-                required_tokens.div_ceil(1_000).div_ceil(u128::from(rate)) <= u128::from(limit)
+                let total_demand = required_tokens.div_ceil(1_000).div_ceil(u128::from(rate));
+                let Some(demand) = scale_by_share(total_demand, share) else {
+                    return (
+                        Fail,
+                        with_invalid_route_note(format!(
+                            "envelope {route_name} weekly_quota_basis_points 份量計算溢位（share_basis_points={share}）"
+                        )),
+                    );
+                };
+                (
+                    demand <= u128::from(limit),
+                    demand,
+                    "weekly_quota_basis_points",
+                    format!("{limit} weekly_quota_basis_points"),
+                )
             }
         };
-        if !sufficient {
-            return (
-                Fail,
-                format!(
-                    "envelope 估計需求超過凍結上限（jobs={required_jobs}、tokens={required_tokens}）"
-                ),
-            );
-        }
+        let summary = format!(
+            "{route_name} share_basis_points={share} demand={required} {unit_text} limit={limit_text}"
+        );
+        row_summaries.push(format!(
+            "{summary} status={}",
+            if sufficient { "pass" } else { "fail" }
+        ));
+        has_failed_rows |= !sufficient;
     }
     if compared == 0 {
         return (
             Fail,
-            "envelope 沒有適用於凍結路由的 per_harness 上限".into(),
+            with_invalid_route_note("envelope 沒有適用於凍結路由的 per_harness 上限".into()),
+        );
+    }
+    if has_failed_rows {
+        return (
+            Fail,
+            with_invalid_route_note(format!(
+                "envelope 估計需求超過凍結上限（{}）",
+                row_summaries.join("；")
+            )),
         );
     }
     (
         Pass,
-        format!(
-            "envelope 估計需求符合所有適用上限（jobs={required_jobs}、tokens={required_tokens}）"
-        ),
+        with_invalid_route_note(format!(
+            "envelope 估計需求符合所有適用上限（{}；總 jobs={required_jobs}）",
+            row_summaries.join("；")
+        )),
     )
+}
+
+fn scale_by_share(required: u128, share_basis_points: u16) -> Option<u128> {
+    required
+        .checked_mul(u128::from(share_basis_points))?
+        .checked_add(9_999)
+        .map(|scaled| scaled / 10_000)
 }
 
 fn estimated_jobs(jobs_per_item_p90: u64) -> Option<u128> {

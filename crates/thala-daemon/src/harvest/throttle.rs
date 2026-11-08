@@ -1678,6 +1678,7 @@ pub(super) mod tests {
                     model: Some("gemini-4-argon".into()),
                     profile: Some("vertex".into()),
                     limit: EnvelopeLimitKind::KiloTokens(10_000),
+                    share_basis_points: None,
                 }],
                 per_claim_job_max: 24,
                 warn_basis_points: 8_000,
@@ -1970,6 +1971,7 @@ pub(super) mod tests {
                     model: Some(model.into()),
                     profile: None,
                     limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
+                    share_basis_points: None,
                 });
             freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
@@ -2022,12 +2024,14 @@ pub(super) mod tests {
                 model: Some("claude-haiku-5-5".into()),
                 profile: None,
                 limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
+                share_basis_points: None,
             },
             thala_domain::trial::HarnessEnvelopeRecord {
                 harness: HarnessKind::Copilot,
                 model: Some("mai-code-1.1-flash".into()),
                 profile: None,
                 limit: thala_domain::trial::EnvelopeLimitKind::Requests(10_000),
+                share_basis_points: None,
             },
         ]);
         freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
@@ -2081,6 +2085,7 @@ pub(super) mod tests {
             model: model.map(Into::into),
             profile: None,
             limit: EnvelopeLimitKind::KiloTokens(10_000),
+            share_basis_points: None,
         };
         let mut freeze = throttle_freeze();
         freeze.envelope.per_harness = vec![
@@ -2132,6 +2137,7 @@ pub(super) mod tests {
                     model: Some("claude-haiku-5-5".into()),
                     profile: None,
                     limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
+                    share_basis_points: None,
                 }]);
             freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();

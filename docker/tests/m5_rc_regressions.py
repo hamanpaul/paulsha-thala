@@ -39,7 +39,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             capture_output=True, text=True, check=False, timeout=30)
 
     def test_m5_wp18_generate_config_forge_only_when_flag_given(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "daemon.json"
             result = self.run_generator(
                 output, "--forge-repo", "owner/repo", "--forge-repo", "owner/repo")
@@ -62,7 +62,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(custom_config["forge"]["periodic_secs"], 900)
 
     def test_m5_wp18_generate_config_forge_rejects_bad_slug(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "daemon.json"
             result = self.run_generator(output, "--forge-repo", "owner/repo/extra")
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -70,7 +70,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_m5_wp18_generate_config_without_flags_unchanged(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "daemon.json"
             result = self.run_generator(output)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -86,7 +86,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
         return path
 
     def test_m5_wp18_generate_config_egress_allowlist_from_file(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             sample = {"codex": ["a.example", "b.example"], "pi": ["c.example"]}
             allowlist = self.write_allowlist(temp_dir, sample)
             output = Path(temp_dir) / "daemon.json"
@@ -108,7 +108,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             {"codex": [1]},
             [],
         ]
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             for index, value in enumerate(bad_inputs):
                 output = Path(temp_dir) / f"daemon-{index}.json"
                 allowlist = self.write_allowlist(temp_dir, value)
@@ -126,7 +126,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_m5_wp18_generate_config_without_allowlist_unchanged(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "daemon.json"
             result = self.run_generator(output)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -136,7 +136,7 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
 class CodexRcDriverRegressions(unittest.TestCase):
     def test_m5_wp18_configure_passes_allowlist_into_generated_config(self):
         sample = {"codex": ["api.openai.com"], "claude": ["api.anthropic.com"]}
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
             allowlist = temp / "allowlist.json"
             allowlist.write_text(json.dumps(sample), encoding="utf-8")
@@ -147,7 +147,7 @@ class CodexRcDriverRegressions(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["egress_allowlist"], sample)
 
     def test_m5_wp18_configure_fails_without_other_harness_allowlist(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
             allowlist = temp / "allowlist.json"
             allowlist.write_text(json.dumps({"codex": ["api.openai.com"]}), encoding="utf-8")
@@ -160,7 +160,7 @@ class CodexRcDriverRegressions(unittest.TestCase):
     def test_m5_wp18_codex_launch_argv_matches_shipped_expansion_only(self):
         job_home = "/claim/job-homes/job-1@1"
         harness_dir = ROOT / "crates/thala-daemon/harness"
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
             allowlist = temp / "allowlist.json"
             allowlist.write_text(json.dumps({"codex": ["api.openai.com"],
@@ -168,24 +168,29 @@ class CodexRcDriverRegressions(unittest.TestCase):
             config = m5_codex_rc.configure(temp / "driver-test-config.json", harness_dir,
                                            ROOT, "claude", allowlist)
         row = next(r for r in config["harness_tables"] if r["harness"] == "codex")
-        container = ["/usr/local/bin/codex"] + [
+        canonical = "/opt/harness/node_modules/@openai/codex/bin/codex.js"
+        container = [canonical] + [
             a.replace("{model}", "gpt-6-luna").replace("{home}", job_home)
             for a in row["launch_argv"]]
         self.assertIn("danger-full-access", container)
         self.assertIn("--disable", container)
         match = m5_codex_rc.codex_launch_argv_matches_shipped
-        self.assertTrue(match(container, job_home, config))
+        self.assertTrue(match(container, job_home, config, canonical))
         # 出貨範本（workspace-write、無 --disable）≠ 容器視圖，必須被拒。
         shipped = json.loads((harness_dir / "codex.json").read_text(encoding="utf-8"))["launch_argv"]
-        shipped_form = ["/usr/local/bin/codex"] + [
+        shipped_form = [canonical] + [
             a.replace("{model}", "gpt-6-luna").replace("{home}", job_home) for a in shipped]
         self.assertIn("workspace-write", shipped_form)
-        self.assertFalse(match(shipped_form, job_home, config))
-        # argv[0] 須為絕對路徑且 basename 為 codex；缺 argv[0] 亦拒。
-        self.assertFalse(match(["codex"] + container[1:], job_home, config))
-        self.assertFalse(match(["/usr/bin/other"] + container[1:], job_home, config))
-        self.assertFalse(match(container[1:], job_home, config))
-        self.assertFalse(match([], job_home, config))
+        self.assertFalse(match(shipped_form, job_home, config, canonical))
+        # argv[0] 須與容器內 canonical 路徑完全相等；basename 為 codex 但非 canonical 亦拒。
+        self.assertFalse(match(["codex"] + container[1:], job_home, config, canonical))
+        self.assertFalse(match(["/usr/bin/other"] + container[1:], job_home, config, canonical))
+        self.assertFalse(match(["/usr/local/bin/codex"] + container[1:], job_home, config, canonical))
+        self.assertFalse(match(container[1:], job_home, config, canonical))
+        self.assertFalse(match([], job_home, config, canonical))
+        # canonical 取不到（空字串／相對路徑）一律拒。
+        self.assertFalse(match(container, job_home, config, ""))
+        self.assertFalse(match(["codex"] + container[1:], job_home, config, "codex"))
 
 
 class FSec2Regressions(unittest.TestCase):

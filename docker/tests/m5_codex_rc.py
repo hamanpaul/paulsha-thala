@@ -145,8 +145,12 @@ def load_codex_allowlist(path, other_harness=None):
     return normalized
 
 
-def codex_launch_argv_matches_shipped(argv, job_home, config):
-    """比對 launch.json argv：argv[0] 須為 harness 執行檔絕對路徑，argv[1:] 須等於
+CODEX_SHIPPED_BIN = "/opt/harness/bin/codex"
+
+
+def codex_launch_argv_matches_shipped(argv, job_home, config, canonical):
+    """比對 launch.json argv：argv[0] 須為容器內 `readlink -f` 之 canonical 絕對路徑
+    （daemon 以 canonicalize 存入，不以 basename 判斷），argv[1:] 須等於
     驅動器自己產生之 driver-test-config（容器視圖）codex 列的 launch_argv 展開。"""
     try:
         rows = [row for row in config["harness_tables"] if row.get("harness") == "codex"]
@@ -157,7 +161,8 @@ def codex_launch_argv_matches_shipped(argv, job_home, config):
             return False
         executable = argv[0]
         if (not isinstance(executable, str) or not executable.startswith("/")
-                or Path(executable).name != "codex"):
+                or not isinstance(canonical, str) or not canonical.startswith("/")
+                or executable != canonical):
             return False
         expected = [arg.replace("{model}", MODELS["codex"]).replace("{home}", job_home)
                     for arg in template]
@@ -209,6 +214,8 @@ def codex_artifact_checks(runner, container, job, config):
                               "sh", "-c", find_script], check=False)
     plugin_absent = "__M5_FIND_RC=0" in find_output and not any(
         ".codex/plugins/cache" in line for line in find_output.splitlines())
+    canonical = runner.run(["docker", "exec", container, "readlink", "-f",
+                            CODEX_SHIPPED_BIN], check=False).strip()
     expected_config = f"/claim/runtime/harness-config/{job_id}@{attempt}/config.toml"
     launch_record = f"/claim/runtime/job-{job_id}@{attempt}/launch.json"
     inspect_script = r'''import json, os, stat, sys
@@ -262,7 +269,7 @@ print(json.dumps(result))
             and details.get("config_uid") == 0 and details.get("config_mode") == 0o444
             and details.get("config_matches") and details.get("home_matches")
             and details.get("codex_home_matches") and expected_contents),
-        "launch_argv_matches_shipped": codex_launch_argv_matches_shipped(argv, job_home, config),
+        "launch_argv_matches_shipped": codex_launch_argv_matches_shipped(argv, job_home, config, canonical),
     }
 
 
@@ -811,6 +818,8 @@ class FakeExecutor:
                                         "hosts_json": '["api.anthropic.com"]'})
             return json.dumps({"jobs": fact_jobs, "probes": probes,
                                "samples": samples, "resolutions": resolutions})
+        if args[:2] == ["docker", "exec"] and args[-3:] == ["readlink", "-f", CODEX_SHIPPED_BIN]:
+            return "/opt/harness/node_modules/@openai/codex/bin/codex.js\n"
         if args[:3] == ["docker", "exec", "--user"] and "find " in " ".join(args):
             return "__M5_FIND_RC=0\n"
         if "--user" in args and "job-" in " ".join(args) and "launch.json" in " ".join(args):
@@ -821,7 +830,7 @@ class FakeExecutor:
             job_home = f"/claim/job-homes/{job_id}@{attempt}"
             return json.dumps({"launch_regular": True, "config_regular": True,
                 "config_uid": 0, "config_mode": 0o444, "config_matches": True,
-                "argv": ["/usr/local/bin/codex", "exec", "--disable", "plugins",
+                "argv": ["/opt/harness/node_modules/@openai/codex/bin/codex.js", "exec", "--disable", "plugins",
                          "--disable", "remote_plugin", "--disable", "apps", "--json",
                          "-m", "gpt-6-luna", "--skip-git-repo-check",
                          "--sandbox", "danger-full-access", "--add-dir", job_home, "-"],

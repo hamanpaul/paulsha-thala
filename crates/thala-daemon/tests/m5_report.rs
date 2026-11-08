@@ -4587,6 +4587,33 @@ mod signoff_fixture_tests {
                 && blocker.contains("author_unverified:so-withdrawal")));
     }
 
+    /// D-9：新切的專用 trial 分支（m5-trial）不要求 BranchProtection 簽註；既有分支要求，簽註齊全即補上。
+    #[test]
+    fn m5_report_d9_fresh_trial_branch_needs_no_branch_protection_signoff() {
+        let fresh = Fixture::new();
+        let report = fresh.signoff_report(Some(&serde_json::json!([])));
+        assert!(
+            !report
+                .signoff_gaps
+                .iter()
+                .any(|gap| gap.starts_with("branch_protection:")),
+            "{:?}",
+            report.signoff_gaps
+        );
+
+        let existing = Fixture::with_freeze(|freeze| {
+            freeze.trial_branch = "release".into();
+        });
+        let report = existing.signoff_report(Some(&serde_json::json!([])));
+        assert!(
+            report
+                .signoff_gaps
+                .contains(&"branch_protection:release".to_owned()),
+            "{:?}",
+            report.signoff_gaps
+        );
+    }
+
     /// m5-owner-51：缺簽只記待簽（pending_batch），--cohort 照常退出 0。CLI 帶的 signoff_id 只驗存在與
     /// 主題（引用不存在或主題不符即缺口），其餘以 subject_ref 對應；缺口 `<subject>:<ref>` 依字典序。
     #[test]
@@ -4715,7 +4742,6 @@ mod signoff_fixture_tests {
         .map(|id| format!("author_unverified:{id}"))
         .collect();
         expected.extend([
-            "branch_protection:m5-trial".to_owned(),
             "copilot_route_waiver:copilot".to_owned(),
             "issue_skip:owner/repo#13".to_owned(),
             format!("lane_open:{}", mislabelled_lane.lane_id),

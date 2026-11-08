@@ -3396,7 +3396,7 @@ mod tests {
     #[test]
     fn x8_shadow_results_never_touch_judgements_or_decisions() {
         let (_dir, connection, facts) = worker_store();
-        let now = now_unix_ms();
+        let call_time = now_unix_ms();
         let answer = JudgmentReply::Answer {
             value: serde_json::json!({"value": "provider-disagrees", "agrees": true}),
             qualification: qualification(),
@@ -3459,8 +3459,8 @@ mod tests {
                 refusal: None,
                 upstream_local_addr: Some("127.0.0.1:39443".into()),
                 upstream_remote_addr: Some("93.184.216.34:443".into()),
-                opened_unix_ms: now.saturating_sub(1_000),
-                closed_unix_ms: now.saturating_add(60_000),
+                opened_unix_ms: call_time.saturating_sub(1_000),
+                closed_unix_ms: call_time.saturating_add(60_000),
                 bytes_up: 1,
                 bytes_down: 1,
                 recorded_seq: Seq(0),
@@ -3468,9 +3468,9 @@ mod tests {
         )
         .expect("record fake proxy event");
         let table = provider_table(fake.clone(), provider_record(1_000));
-        let mut env = worker_env(now, BTreeSet::new(), scan_context());
-        // 100 輪呼叫跨越多秒；時窗必須跟真實時鐘走，不能凍結。
-        env.call_clock = Arc::new(now_unix_ms);
+        let mut env = worker_env(call_time, BTreeSet::new(), scan_context());
+        // 時窗與 worker 呼叫時刻共用注入時鐘，避免牆鐘回跳造成假性缺少代理事件。
+        env.call_clock = Arc::new(move || call_time);
         let mut state = WorkerState::default();
         for _ in 0..100 {
             worker_tick(&connection, &table, &[], &mut state, &env);

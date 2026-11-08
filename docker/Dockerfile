@@ -118,6 +118,8 @@ import sys
 root = pathlib.Path(sys.argv[1])
 binary = root / 'bin/thala-core'
 info = json.loads(subprocess.check_output([str(binary), '--build-info']))
+# M5：schema_version 等契約值取自 thala-core 自己的 --release-manifest（M4 時把 schema 版本寫成常數 5，M5 加 0006 後未更新，導致容器 daemon 判 SchemaOlderThanDb 拒絕啟動）
+released = json.loads(subprocess.check_output([str(binary), '--release-manifest']))
 digest = hashlib.sha256(binary.read_bytes()).hexdigest()
 source = info['source_tree']
 # M2 BuildId::of_candidate(Git { tree, .. }) hashes canonical JSON ["git-tree", tree].
@@ -131,9 +133,12 @@ else:
 # M4 spec sections 4.6/9.2: daemon protocol is the Core protocol (1), independently
 # of the CLI/monitor SUPPORTED_PROTOCOL (2). These are image build constants.
 manifest = dict(format_version=1, release=digest[:16], source_tree=source_tree,
-                binary_sha256=digest, schema_version=5, daemon_protocol=1,
+                binary_sha256=digest, schema_version=released['schema_version'], daemon_protocol=1,
                 monitor_wire=2, envelope_format=1, terminal_contract=1,
                 stage_contract=1, build_flavor=info['build_flavor'])
+for key in ('daemon_protocol', 'monitor_wire', 'envelope_format', 'terminal_contract', 'stage_contract'):
+    if key in released and released[key] != manifest[key]:
+        raise SystemExit(f'builtin release {key}={manifest[key]} 與 thala-core --release-manifest 的 {released[key]} 不符')
 digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
            for path in sorted((root / 'bin').iterdir()) if path.is_file()}
 identity = dict(source_tree=source, binaries=digests,

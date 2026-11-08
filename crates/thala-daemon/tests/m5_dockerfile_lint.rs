@@ -116,7 +116,7 @@ fn verify_builtin_release_includes_isolation_probe() {
     fs::create_dir_all(&bin_dir).expect("create bin dir");
 
     let core_path = bin_dir.join("thala-core");
-    let fake_core = "#!/bin/sh\nprintf '%s\\n' '{\"build_flavor\":\"release\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}'\n";
+    let fake_core = "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{\"schema_version\":6,\"daemon_protocol\":1,\"monitor_wire\":2,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}'; exit 0; fi\nprintf '%s\\n' '{\"build_flavor\":\"release\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}'\n";
     fs::write(&core_path, fake_core).expect("write fake thala-core");
     #[cfg(unix)]
     {
@@ -152,6 +152,19 @@ fn verify_builtin_release_includes_isolation_probe() {
     assert!(
         builtin_dir.join("manifest.json").exists(),
         "manifest.json must be generated"
+    );
+    // M5 B-1：schema_version 必須取自 thala-core --release-manifest，不得寫死。
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(builtin_dir.join("manifest.json")).expect("read manifest.json"),
+    )
+    .expect("parse manifest.json");
+    assert_eq!(
+        manifest["schema_version"], 6,
+        "schema_version 要跟 thala-core --release-manifest 一致"
+    );
+    assert!(
+        !generator.contains("schema_version=5"),
+        "builtin release 產生器不得寫死 schema_version"
     );
     assert!(
         builtin_dir.join("image-build-id").exists(),

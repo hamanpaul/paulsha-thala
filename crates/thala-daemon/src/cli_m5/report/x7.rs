@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_jpv11_provider_cost_recorded_and_caps_enforced() {
+    fn m5_jpv11_report_x7_excludes_judgment_provider_cost() {
         let freeze = sample_freeze();
         let summary = x7_summary(
             &[item("9", "merged", 120, true, 1, 2, 1_400, 0)],

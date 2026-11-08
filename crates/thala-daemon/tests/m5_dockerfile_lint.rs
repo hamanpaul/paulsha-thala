@@ -559,3 +559,187 @@ fn m5_iso11_image_contains_isolation_probe_0555() {
     verify_dockerfile_stages_for_isolation_probe();
     verify_real_container_images();
 }
+
+const JUDGMENT_PROXY_BUILD_FLAG: &str = "--bin thala-judgment-proxy";
+const JUDGMENT_PROXY_PROD_COPY: &str =
+    "COPY --from=builder /workspace/target/release/thala-judgment-proxy /opt/thala/bin/thala-judgment-proxy";
+const JUDGMENT_PROXY_CI_RELEASE_COPY: &str =
+    "COPY --from=builder /workspace/target/release/thala-judgment-proxy /opt/thala/bin/thala-judgment-proxy";
+const JUDGMENT_PROXY_CI_TEST_COPY: &str = "COPY --from=test-builder /workspace/target/test-support/release/thala-judgment-proxy /opt/thala/bin/thala-judgment-proxy";
+const ISOLATION_PROBE_PROD_COPY: &str =
+    "COPY --from=builder /workspace/target/release/thala-isolation-probe /opt/thala/bin/thala-isolation-probe";
+const ISOLATION_PROBE_CI_RELEASE_COPY: &str =
+    "COPY --from=builder /workspace/target/release/thala-isolation-probe /opt/thala/bin/thala-isolation-probe";
+const ISOLATION_PROBE_CI_TEST_COPY: &str = "COPY --from=test-builder /workspace/target/test-support/release/thala-isolation-probe /opt/thala/bin/thala-isolation-probe";
+
+/// F-JPX6 靜態半邊（規格 §10.6 第 1 點 r6（N1）、§13.5 第 16 列）：
+/// builder 與 test-builder 的 cargo build 在 `--bin thala-isolation-probe` 之後加 `--bin thala-judgment-proxy`；
+/// prod、ci-release 在 probe COPY 下一行 COPY `thala-judgment-proxy`；ci-test 自 test-builder 取得；
+/// 每個 COPY 都在 `chmod 0555 /opt/thala/bin/*`、builtin-release 生成器與 `chmod -R a-w /opt/thala` 之前。
+fn verify_dockerfile_stages_for_judgment_proxy() {
+    let path = dockerfile_path();
+    let content = fs::read_to_string(&path).expect("read docker/Dockerfile");
+
+    let mut seen = Vec::new();
+    for stage in content.split("FROM ").skip(1) {
+        let first_line = stage.lines().next().unwrap_or_default();
+        if first_line.contains("AS builder") || first_line.contains("AS test-builder") {
+            let label = if first_line.contains("AS builder") {
+                "builder"
+            } else {
+                "test-builder"
+            };
+            let probe_pos = stage
+                .find("--bin thala-isolation-probe")
+                .unwrap_or_else(|| panic!("{label} stage must build thala-isolation-probe"));
+            let proxy_pos = stage
+                .find(JUDGMENT_PROXY_BUILD_FLAG)
+                .unwrap_or_else(|| panic!("{label} stage must build thala-judgment-proxy"));
+            assert!(
+                probe_pos < proxy_pos,
+                "{label} stage: '{JUDGMENT_PROXY_BUILD_FLAG}' must follow '--bin thala-isolation-probe'"
+            );
+            seen.push(label);
+        } else if first_line.contains("AS prod") {
+            check_judgment_proxy_copy(
+                stage,
+                "prod",
+                ISOLATION_PROBE_PROD_COPY,
+                JUDGMENT_PROXY_PROD_COPY,
+            );
+            seen.push("prod");
+        } else if first_line.contains("AS ci-release") {
+            check_judgment_proxy_copy(
+                stage,
+                "ci-release",
+                ISOLATION_PROBE_CI_RELEASE_COPY,
+                JUDGMENT_PROXY_CI_RELEASE_COPY,
+            );
+            seen.push("ci-release");
+        } else if first_line.contains("AS ci-test") {
+            check_judgment_proxy_copy(
+                stage,
+                "ci-test",
+                ISOLATION_PROBE_CI_TEST_COPY,
+                JUDGMENT_PROXY_CI_TEST_COPY,
+            );
+            seen.push("ci-test");
+        }
+    }
+
+    for required in ["builder", "test-builder", "prod", "ci-release", "ci-test"] {
+        assert!(
+            seen.contains(&required),
+            "stage {required} not found in docker/Dockerfile"
+        );
+    }
+}
+
+fn check_judgment_proxy_copy(stage: &str, flavor: &str, probe_copy: &str, proxy_copy: &str) {
+    let adjacent = format!("{probe_copy}\n{proxy_copy}");
+    assert!(
+        stage.contains(&adjacent),
+        "{flavor} stage: '{proxy_copy}' must sit on the line directly after the isolation-probe COPY"
+    );
+    let proxy_pos = stage
+        .find(proxy_copy)
+        .unwrap_or_else(|| panic!("{flavor} stage must contain '{proxy_copy}'"));
+    for (needle, what) in [
+        ("chmod 0555 /opt/thala/bin/*", "chmod 0555 /opt/thala/bin/*"),
+        (
+            "python3 /usr/local/libexec/thala-builtin-release.py /opt/thala",
+            "builtin-release generator",
+        ),
+        ("chmod -R a-w /opt/thala", "chmod -R a-w /opt/thala"),
+    ] {
+        let pos = stage
+            .find(needle)
+            .unwrap_or_else(|| panic!("{flavor} stage must contain {what}"));
+        assert!(
+            proxy_pos < pos,
+            "{flavor} stage: judgment-proxy COPY must precede {what}"
+        );
+    }
+}
+
+/// F-JPX6 容器實跑半邊（規格 §10.6 第 1 點、§13.5 第 16 列）：
+/// 以 `THALA_IMAGE_PROD`／`THALA_IMAGE_CI_RELEASE`／`THALA_IMAGE_CI_TEST` 閘控；未設定時印 NOT RUN 並略過。
+/// 檢查檔案 mode 0555、owner root、不可寫，以及 builtin-release 的 binaries 摘要含之。
+/// `/proc/net/tcp` 的 LISTEN 列（uid 23014、127.0.0.1:39443）需啟動 daemon，由編排者容器實跑。
+fn verify_real_container_images_for_judgment_proxy() {
+    let images = [
+        ("prod", std::env::var("THALA_IMAGE_PROD").ok()),
+        ("ci-release", std::env::var("THALA_IMAGE_CI_RELEASE").ok()),
+        ("ci-test", std::env::var("THALA_IMAGE_CI_TEST").ok()),
+    ];
+    let missing: Vec<&str> = images
+        .iter()
+        .filter(|(_, image)| image.is_none())
+        .map(|(flavor, _)| *flavor)
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "NOT RUN: F-JPX6 容器實跑半邊略過（缺 image 輸入：{}；需 THALA_IMAGE_PROD／THALA_IMAGE_CI_RELEASE／THALA_IMAGE_CI_TEST）",
+            missing.join(", ")
+        );
+        return;
+    }
+
+    let proxy_sh = r#"
+set -eu
+file="/opt/thala/bin/thala-judgment-proxy"
+test -f "$file"
+test "$(stat -c "%u %g %a" "$file")" = "0 0 555"
+test ! -w "$file"
+test -f /opt/thala/builtin-release/manifest.json
+test -f /opt/thala/builtin-release/image-build-id
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess
+
+root = pathlib.Path('/opt/thala')
+digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+           for p in sorted((root / 'bin').iterdir()) if p.is_file()}
+assert 'thala-judgment-proxy' in digests, 'thala-judgment-proxy not in bin digests'
+harness_versions = json.loads((root / 'harness-versions.json').read_text())
+core_info = json.loads(subprocess.check_output(['/opt/thala/bin/thala-core', '--build-info']))
+identity = dict(source_tree=core_info['source_tree'], binaries=digests, harness_versions=harness_versions)
+expected_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+actual_id = (root / 'builtin-release/image-build-id').read_text().strip()
+assert actual_id == expected_id, f'image-build-id mismatch: {actual_id} != {expected_id}'
+PY
+"#;
+
+    for (flavor, image) in images {
+        let image = image.expect("checked above");
+        let output = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network",
+                "none",
+                "--entrypoint",
+                "/bin/sh",
+                &image,
+                "-c",
+                proxy_sh,
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run docker for {flavor} image: {e}"));
+        assert!(
+            output.status.success(),
+            "{flavor} image {image} judgment-proxy verification failed: {}\nstdout: {}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    eprintln!("NOT RUN: /proc/net/tcp LISTEN 列（uid 23014、127.0.0.1:39443）需 daemon 啟動後由編排者實跑");
+}
+
+/// F-JPX6 總成 fixture（規格 §10.6 第 1 點 r6（N1）、§13.5 第 16 列）。
+/// 靜態半邊每次執行；容器半邊以 THALA_* 閘控。
+#[test]
+fn m5_jpx6_image_contains_judgment_proxy_0555() {
+    verify_dockerfile_stages_for_judgment_proxy();
+    verify_real_container_images_for_judgment_proxy();
+}

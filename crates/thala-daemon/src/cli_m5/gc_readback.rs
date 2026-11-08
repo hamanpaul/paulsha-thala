@@ -911,13 +911,13 @@ mod tests {
             || {
                 assert_eq!(exit_gate_calls.get(), 1);
                 git_calls.set(git_calls.get() + 1);
-                Err(CliError::Input(super::super::NOT_IMPLEMENTED))
+                Err(CliError::Input(crate::cli_m4::NOT_IMPLEMENTED))
             },
         );
         assert_eq!(git_calls.get(), 1);
         assert!(matches!(
             result,
-            Err(CliError::Input(super::super::NOT_IMPLEMENTED))
+            Err(CliError::Input(crate::cli_m4::NOT_IMPLEMENTED))
         ));
     }
 }

@@ -9,6 +9,7 @@ use thala_domain::agent::{api_profiles_config_error, ApiProfileRecord, HarnessKi
 use thala_domain::budget::Units;
 use thala_domain::capability::{CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::job::{LaunchRecord, UidPoolKind};
+use thala_domain::judgment::JudgmentPoint;
 use thala_domain::persona::Persona;
 use thala_domain::resource::ConcurrencyLimitRecord;
 
@@ -202,6 +203,26 @@ pub struct DaemonConfig {
     pub capability_tiers: Option<CapabilityTierSetRecord>,
     #[serde(default)]
     pub reviewer_tier_rule: ReviewerTierRuleKind,
+    /// M5 judgment shadow 開關；容器預設值由預設設定產生器提供。
+    #[serde(default)]
+    pub shadow_recording: bool,
+    /// M5：保留 provider 設定列原始 JSON，由 provider table 逐列解析。
+    #[serde(default)]
+    pub judgment_providers: Vec<serde_json::Value>,
+    /// M5：shadow 決策點至 provider id 的路由。
+    #[serde(default)]
+    pub shadow_routes: BTreeMap<JudgmentPoint, String>,
+    #[serde(default = "default_shadow_poll_secs")]
+    pub shadow_poll_secs: u64,
+    #[serde(default = "default_shadow_result_deadline_secs")]
+    pub shadow_result_deadline_secs: u64,
+    #[serde(default = "default_judgment_proxy_port")]
+    pub judgment_proxy_port: u16,
+    #[serde(default = "default_shadow_queue_capacity")]
+    pub shadow_queue_capacity: u32,
+    /// M5 owner 裁決 6：價格表路徑由執行環境注入；缺省時不提供價格表。
+    #[serde(default)]
+    pub price_table_path: Option<PathBuf>,
     /// Owner commit author emails allowed to validate batched M5 signoffs.
     #[serde(default)]
     pub owner_git_identities: Vec<String>,
@@ -329,6 +350,18 @@ fn default_log_file_max_bytes() -> u64 {
 }
 fn default_object_import_timeout_secs() -> u64 {
     120
+}
+fn default_shadow_poll_secs() -> u64 {
+    30
+}
+fn default_shadow_result_deadline_secs() -> u64 {
+    21_600
+}
+fn default_judgment_proxy_port() -> u16 {
+    39_443
+}
+fn default_shadow_queue_capacity() -> u32 {
+    1024
 }
 
 impl RuntimePaths {
@@ -1132,6 +1165,71 @@ mod tests {
         let path = directory.join("daemon.json");
         std::fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn m5_wp14_config_judgment_fields_default_on_legacy_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &legacy_config_json());
+
+        let config = load_config(&path).expect("舊設定檔可讀");
+        assert!(!config.shadow_recording);
+        assert!(config.judgment_providers.is_empty());
+        assert!(config.shadow_routes.is_empty());
+        assert_eq!(config.shadow_poll_secs, 30);
+        assert_eq!(config.shadow_result_deadline_secs, 21_600);
+        assert_eq!(config.judgment_proxy_port, 39_443);
+        assert_eq!(config.shadow_queue_capacity, 1024);
+        assert_eq!(config.price_table_path, None);
+    }
+
+    #[test]
+    fn m5_wp14_config_judgment_provider_row_with_unknown_key_still_loads() {
+        let mut raw = legacy_config_json();
+        raw["judgment_providers"] = json!([{
+            "provider_id": "jev",
+            "bogus": "kept for per-row parsing"
+        }]);
+
+        let config: DaemonConfig = serde_json::from_value(raw).expect("row stays raw JSON");
+        assert_eq!(
+            config.judgment_providers[0]["bogus"],
+            "kept for per-row parsing"
+        );
+    }
+
+    #[test]
+    fn m5_wp14_config_shadow_routes_round_trip() {
+        let mut raw = legacy_config_json();
+        raw["shadow_routes"] = json!({
+            "task_type_and_default_workflow": "jev",
+            "sizing_and_usage_forecast": "jev",
+            "agent_model_selection": "jev",
+            "review_finding_classification": "jev"
+        });
+        let config: DaemonConfig = serde_json::from_value(raw).expect("four routes load");
+
+        assert_eq!(config.shadow_routes.len(), 4);
+        assert!(config
+            .shadow_routes
+            .values()
+            .all(|provider| provider == "jev"));
+        let encoded = serde_json::to_value(&config).unwrap();
+        let decoded: DaemonConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.shadow_routes, config.shadow_routes);
+        assert_eq!(
+            decoded
+                .shadow_routes
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                JudgmentPoint::TaskTypeAndDefaultWorkflow,
+                JudgmentPoint::SizingAndUsageForecast,
+                JudgmentPoint::AgentModelSelection,
+                JudgmentPoint::ReviewFindingClassification,
+            ])
+        );
     }
 
     #[test]

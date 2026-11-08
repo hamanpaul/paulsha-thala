@@ -58,6 +58,21 @@ PY
         thala_ctl_refused "Vertex 憑證須為有效的 express API key 或 service_account JSON（需含 client_email、private_key、project_id）"
       fi
       ;;
+    jev)
+      # F-JPV3／§10.5 第 5 點：離線形狀檢查，不連網、不回顯內容。
+      # 單行（容許單一 LF 或 CRLF 結尾）、16～512 字元、僅 [A-Za-z0-9._~+/=-]。
+      if ! python3 -I - "$src" <<'PY' >/dev/null 2>&1
+import re
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    raw = f.read()
+sys.exit(0 if re.fullmatch(rb"[A-Za-z0-9._~+/=-]{16,512}(?:\r?\n)?", raw) else 1)
+PY
+      then
+        thala_ctl_refused "jev 金鑰形狀不合（須為單行、16～512 字元、僅含 [A-Za-z0-9._~+/=-]）"
+      fi
+      ;;
   esac
 }
 
@@ -105,6 +120,7 @@ thala_ctl_sync_creds() {
     [pi-vertex]="pi/vertex-key"
     [forge]="forge/token"
     [copilot]="copilot/token"
+    [jev]="jev/key"
   )
   declare -A alternate=(
     [codex]=".codex/auth.json"
@@ -113,6 +129,7 @@ thala_ctl_sync_creds() {
     [pi-vertex]=".pi/vertex-key"
     [forge]=".forge/token"
     [copilot]=".copilot/token"
+    [jev]=".jev/key"
   )
   # 選用的附加檔：pi 的 Anthropic workspace ID（token 未綁 workspace 時需要；不是密鑰，但同樣只經此目錄交付）。
   declare -A extra_primary=(
@@ -169,6 +186,10 @@ thala_ctl_sync_creds() {
     if [[ -z "$src" ]]; then
       if [[ "$name" == copilot && "$sync_all" == 0 ]]; then
         thala_ctl_refused "copilot 憑證來源不存在"
+      fi
+      # jev 不在預設清單內，只會明確指定；缺來源時拒絕，避免回報假成功。
+      if [[ "$name" == jev ]]; then
+        thala_ctl_refused "jev 金鑰來源不存在"
       fi
       continue
     fi

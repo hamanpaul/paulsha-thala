@@ -14,6 +14,7 @@ use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
 use thala_domain::job::JobRef;
+use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 use thala_domain::measurement::{
     finalize_blockers, freeze_digest, CohortReportView, MeasurementFreezeRecord, PriceTableRecord,
     RegisteredIssueRecord, RouteVersionKind,
@@ -370,8 +371,8 @@ fn trial_evidence_blockers(
         blockers.push("(q) F-EGR9 summary does not match trial facts or host events".into());
         blockers.push("(t) egress summary does not match trial facts or host events".into());
     }
-    let provider_hosts = BTreeSet::from(["api.typesafe.ai".to_owned()]);
-    let daemon_hosts = BTreeSet::from(["api.typesafe.ai".to_owned(), "api.github.com".to_owned()]);
+    let provider_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()]);
+    let daemon_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned(), "api.github.com".to_owned()]);
     let mut clean_routes = BTreeSet::new();
     let mut windows = Vec::new();
     for job in &jobs {

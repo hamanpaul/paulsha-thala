@@ -30,15 +30,14 @@ mod m5_root;
 /// WP5-7：ops 稽核入口（報表與 `intervene unclassified` 共用；整合測試需從 crate 外呼叫）。
 pub mod ops;
 pub mod report;
+/// WP14-25：`thala shadow audit`／`export --since SEQ`。
+mod shadow;
 /// WP12：tier 選模判定的 `inspect`/`status` 顯示（規格 §10.2 第 3 點、F-TIER5）。
 pub(crate) mod tier;
 /// WP4-10：試跑額度包絡觀測 tick（integration test 直接呼叫，故為 pub）。
 pub mod trial_envelope;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
-
-/// stub 子命令的回覆文字（與 `cli_m4::NOT_IMPLEMENTED` 相同）。
-pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
 
 /// stub 子命令接受任意尾隨參數，讓未實作的旗標也回「尚未實作」而非 clap 用法錯誤。
 #[derive(Debug, clap::Args)]
@@ -58,8 +57,8 @@ pub(crate) enum M5Command {
     Intervene(intervene::InterveneArgs),
     #[command(about = "試跑 cohort 報表、成本對照與定稿")]
     Report(report::ReportArgs),
-    #[command(about = "shadow 匯出與稽核（尚未實作）", hide = true)]
-    Shadow(StubArgs),
+    #[command(about = "shadow 匯出與稽核")]
+    Shadow(shadow::ShadowArgs),
     #[command(about = "ops 鏈簽收（由 thala-ctl hook 呼叫，不給人工使用）")]
     Ops(ops::OpsArgs),
     #[command(about = "M5 root 專用檢查")]
@@ -90,10 +89,7 @@ impl M5Command {
             Self::Intervene(args) => intervene::run(args, config, environment),
             Self::Ops(args) => ops::run(args, config, environment),
             Self::Report(args) => report::run(args, config, environment),
-            Self::Shadow(_) => {
-                let _ = (config, environment);
-                Err(CliError::Input(NOT_IMPLEMENTED))
-            }
+            Self::Shadow(args) => shadow::run(args, config, environment),
         }
     }
 }

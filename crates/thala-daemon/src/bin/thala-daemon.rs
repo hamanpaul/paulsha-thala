@@ -170,9 +170,11 @@ fn main() -> ExitCode {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
     }
+    // §10.5 第 7 點：panic 只印位置與訊息字串；daemon 本體不產生 core dump、不可被附加。
+    thala_daemon::judgment_provider::install_panic_hook();
     let result = match std::env::args().nth(1).as_deref() {
         Some("job-wrapper") => run_wrapper_command(),
-        _ => run_daemon(),
+        _ => thala_daemon::judgment_provider::harden_process().and_then(|()| run_daemon()),
     };
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -464,6 +466,27 @@ fn run_daemon() -> io::Result<()> {
         .collect::<BTreeMap<_, _>>();
     let mut wrapper_children = Vec::new();
 
+    // M5 WP14-29：shadow worker、judgment 代理與 JEV 金鑰物化全在 root daemon；失敗只記 doctor。
+    let judgment_proxy_binary = std::env::current_exe()?
+        .parent()
+        .ok_or_else(|| invalid_data("daemon executable has no parent"))?
+        .join(thala_daemon::judgment_provider::PROXY_BINARY);
+    let judgment_runtime = match thala_daemon::judgment_provider::JudgmentRuntimeReceipt::start(
+        &config,
+        &environment,
+        &judgment_proxy_binary,
+    ) {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            eprintln!(
+                "{} warn judgment runtime 無法啟動：{:?}",
+                unix_now(),
+                error.kind()
+            );
+            None
+        }
+    };
+
     let stop = Arc::new(AtomicBool::new(false));
     let monitor_config = config.clone();
     let monitor_stop = Arc::clone(&stop);
@@ -726,6 +749,9 @@ fn run_daemon() -> io::Result<()> {
                 thala_daemon::core_loop::m5_child_claims::doctor_entries(connection, unix_now())
                     .map_err(io::Error::other)?,
             );
+            if let Some(runtime) = judgment_runtime.as_ref() {
+                doctor_entries.extend(runtime.doctor_entries());
+            }
             write_daemon_doctor(
                 &config.paths.state_dir,
                 &doctor_entries,
@@ -740,6 +766,9 @@ fn run_daemon() -> io::Result<()> {
     #[cfg(feature = "test-support")]
     wait_for_test_main_shutdown_barrier()?;
     stop.store(true, Ordering::Release);
+    if let Some(runtime) = judgment_runtime {
+        runtime.shutdown();
+    }
     let _ = fs::remove_file(&ready_path);
     notify_core_shutdown(&config, trust_mode, core.as_mut(), deadlines.loop_interval)?;
     if let Some(child) = core.as_mut() {

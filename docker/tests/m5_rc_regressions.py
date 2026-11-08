@@ -76,7 +76,8 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                "77289e9422b306af03a0853cf704dcea7844ba638c1998dc99a5181bcf8cd343",
+                # WP14 合併後的無旗標基準：只多 judgment_providers、judgment_proxy_port、shadow_queue_capacity、shadow_recording、shadow_routes 五鍵（WP14 預設 JEV 設定）。
+                "0d4459d37f7eeede84f47d0a2b086755156ffafe4610e483353c1f5cfde518ac",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 

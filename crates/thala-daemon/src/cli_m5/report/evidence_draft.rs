@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 
 use rusqlite::Connection;
 use thala_domain::digest::Digest;
@@ -210,8 +211,8 @@ pub(super) fn run(
         .unwrap_or(installed.saturating_mul(1000))
         .max(last_closure.unwrap_or(installed).saturating_mul(1000));
     let window = [installed.saturating_mul(1000), end];
-    let provider_hosts = BTreeSet::from(["api.typesafe.ai".to_owned()]);
-    let daemon_hosts = BTreeSet::from(["api.typesafe.ai".to_owned(), "api.github.com".to_owned()]);
+    let provider_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()]);
+    let daemon_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned(), "api.github.com".to_owned()]);
     let mut rows = Vec::new();
     let mut windows = Vec::new();
     let mut windowless = Vec::new();

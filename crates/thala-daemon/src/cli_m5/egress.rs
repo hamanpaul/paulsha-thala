@@ -14,6 +14,7 @@ use thala_domain::agent::HarnessKind;
 use thala_domain::ids::JobId;
 use thala_domain::ids::Seq;
 use thala_domain::job::JobRef;
+use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 use thala_domain::trial::{EgressHostEventRecord, EgressVerdict, EgressVerdictRecord};
 
 use crate::cli::CliError;
@@ -75,8 +76,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         thala_store::facts::load_judgment_proxy_events(&tx).map_err(|_| CliError::Store)?;
     let resolutions =
         thala_store::facts::load_egress_resolutions(&tx, None).map_err(|_| CliError::Store)?;
-    let provider_hosts = BTreeSet::from(["api.typesafe.ai".to_owned()]);
-    let daemon_hosts = BTreeSet::from(["api.typesafe.ai".to_owned(), "api.github.com".to_owned()]);
+    let provider_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()]);
+    let daemon_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned(), "api.github.com".to_owned()]);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| CliError::Io)?

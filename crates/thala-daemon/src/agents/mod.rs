@@ -297,6 +297,28 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         }
     }
     config_files_valid(&table.config_files)
+        && !table
+            .credential_files
+            .iter()
+            .any(|path| credential_file_is_jev(path))
+}
+
+fn credential_file_is_jev(path: &str) -> bool {
+    let mut normalized = Vec::new();
+    for component in path.split(['/', '\\']) {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if normalized.last().is_some_and(|previous| *previous != "..") {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            component => normalized.push(component),
+        }
+    }
+    normalized.first() == Some(&"jev") && normalized.len() > 1
 }
 
 /// Fail closed on job config declarations. Paths stay relative to one config
@@ -947,6 +969,24 @@ mod tests {
             config_file("config.toml", None),
         ];
         assert!(!harness_table_free_commands_valid(&table));
+    }
+
+    #[test]
+    fn m5_wp14_harness_table_rejects_jev_credential_files() {
+        let mut table = shipped_table("codex");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("codex.json");
+
+        for credential_file in ["jev/key", "./jev/key", "other/../jev/key", r".\jev\key"] {
+            table.credential_files = vec![credential_file.to_owned()];
+            std::fs::write(&path, serde_json::to_vec(&table).unwrap()).unwrap();
+            let error = load_harness_command_table(&path).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{credential_file}"
+            );
+        }
     }
 
     #[test]

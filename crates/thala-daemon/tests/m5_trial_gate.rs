@@ -2800,6 +2800,39 @@ fn m5_pre6_trial_branch_requires_tips_and_branch_protection_signoff() {
 }
 
 #[test]
+fn m5_pre6_trial_branch_newly_cut_needs_no_branch_protection_signoff() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "trial 分支合格");
+    let mut host = preflight_host(&site);
+    host["branch_protection_signoffs"] = json!([credential_scope_signoff()]);
+    host["trial_branch_newly_cut"] = json!(true);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "pass", "{view}");
+
+    // 新切分支但 tip 不等於 base_commit 仍 FAIL。
+    host["github_trial_tip"] = json!(OTHER_COMMIT);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "trial_branch").0, "fail", "{view}");
+}
+
+#[test]
+fn m5_pre6_trial_branch_existing_target_still_needs_branch_protection_signoff() {
+    let site = Site::new(true);
+    let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
+    assert_installed(&installed, rows, "trial 分支合格");
+    let mut host = preflight_host(&site);
+    host["branch_protection_signoffs"] = json!([credential_scope_signoff()]);
+    for newly_cut in [json!(false), Value::Null] {
+        host["trial_branch_newly_cut"] = newly_cut;
+        let view = preflight_view(&site, &host);
+        let (status, detail) = preflight_check(&view, "trial_branch");
+        assert_eq!(status, "fail", "{view}");
+        assert!(detail.contains("既有分支"), "{detail}");
+    }
+}
+
+#[test]
 fn m5_pre7_preflight_follow_up_policy_needs_whitelist_and_issues_read() {
     let site = Site::new(true);
     let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));

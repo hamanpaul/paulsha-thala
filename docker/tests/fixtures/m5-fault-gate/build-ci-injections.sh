@@ -15,7 +15,10 @@ install -m 0555 "$CARGO_TARGET_DIR/release/thala-fake-legacy" /usr/local/libexec
 printf '\n// M5 INJ-08 compatible second Core build.\n' >> crates/thala-daemon/src/bin/thala-core.rs
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 git init -q
-git add -- Cargo.toml Cargo.lock rust-toolchain.toml crates docs scripts docker
+# build context 由 docker/Dockerfile.dockerignore 篩過（例如不含 docs/），只加入實際存在的路徑
+for path in Cargo.toml Cargo.lock rust-toolchain.toml crates docs scripts docker; do
+  if [ -e "$path" ]; then git add -- "$path"; fi
+done
 THALA_BUILD_SOURCE_TREE="$(git write-tree)"
 export THALA_BUILD_SOURCE_TREE
 cargo build --offline --release --locked -p thala-daemon --features test-support --bin thala-core

@@ -276,6 +276,7 @@ impl Maintenance {
         let proxy = self.proxy.clone();
         let env = WorkerEnv {
             now_unix_ms: 0,
+            call_clock: Arc::new(super::worker::current_unix_ms),
             result_deadline_secs: self.config.shadow_result_deadline_secs,
             prices: prices.prices.clone(),
             priced_models,

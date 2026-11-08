@@ -54,6 +54,8 @@ pub(crate) struct WorkerState {
 /// Runtime inputs are injected so polling and cap behavior can be tested without host state.
 pub(crate) struct WorkerEnv {
     pub(crate) now_unix_ms: u64,
+    /// provider 呼叫時窗用的真實時鐘（正式路徑 `current_unix_ms`）；測試可注入。
+    pub(crate) call_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) result_deadline_secs: u64,
     pub(crate) prices: Vec<PriceRecord>,
     pub(crate) priced_models: BTreeSet<String>,
@@ -129,7 +131,7 @@ pub(crate) fn spawn_shadow_worker(
         })
 }
 
-fn current_unix_ms() -> u64 {
+pub(crate) fn current_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
@@ -437,7 +439,7 @@ pub(crate) fn worker_tick(
                 attempt,
                 price,
                 &mut state.calls,
-                || env.now_unix_ms,
+                || (env.call_clock)(),
             );
             doctors.extend(call_doctors);
             if call.outcome == JudgmentCallOutcomeKind::Answer {
@@ -561,10 +563,12 @@ fn matching_proxy_event(
         return Ok(None);
     };
     let events = thala_store::facts::load_judgment_proxy_events(connection).map_err(|_| ())?;
+    let low = call.started_unix_ms.min(call.finished_unix_ms);
+    let high = call.started_unix_ms.max(call.finished_unix_ms);
     let mut matches = events.into_iter().filter(|event| {
         event.peer_addr == local_addr
-            && event.opened_unix_ms <= call.finished_unix_ms
-            && event.closed_unix_ms >= call.started_unix_ms
+            && event.opened_unix_ms <= high.saturating_add(1_000)
+            && event.closed_unix_ms >= low.saturating_sub(1_000)
             && event.refusal.is_none()
     });
     let Some(event) = matches.next() else {
@@ -1049,8 +1053,8 @@ fn call_timestamps_are_valid(
     started_ms: u64,
     finished_ms: u64,
 ) -> bool {
-    let earliest = started_ms.saturating_sub(1_000);
-    let latest = finished_ms.saturating_add(1_000);
+    let earliest = started_ms.min(finished_ms).saturating_sub(1_000);
+    let latest = started_ms.max(finished_ms).saturating_add(1_000);
     call.started_unix_ms >= earliest
         && call.started_unix_ms <= latest
         && call.finished_unix_ms >= earliest
@@ -1153,6 +1157,7 @@ mod tests {
             let (sender, receiver) = std::sync::mpsc::channel();
             let env = WorkerEnv {
                 now_unix_ms: 0,
+                call_clock: Arc::new(super::current_unix_ms),
                 result_deadline_secs: 3600,
                 prices,
                 priced_models: BTreeSet::new(),
@@ -2195,6 +2200,7 @@ mod tests {
         let priced = priced_models();
         let env = WorkerEnv {
             now_unix_ms: now,
+            call_clock: Arc::new(move || now),
             result_deadline_secs: 10_000,
             prices: vec![],
             priced_models: priced,
@@ -2308,6 +2314,7 @@ mod tests {
         let price = jev_price();
         let env = WorkerEnv {
             now_unix_ms: now,
+            call_clock: Arc::new(move || now),
             result_deadline_secs: 10_000,
             prices: vec![price],
             priced_models: priced,
@@ -2400,6 +2407,7 @@ mod tests {
         let priced = priced_models();
         let env = WorkerEnv {
             now_unix_ms: now,
+            call_clock: Arc::new(move || now),
             result_deadline_secs: 10_000,
             prices: vec![],
             priced_models: priced,
@@ -2540,6 +2548,7 @@ mod tests {
     ) -> WorkerEnv {
         WorkerEnv {
             now_unix_ms: now_ms,
+            call_clock: Arc::new(move || now_ms),
             result_deadline_secs: 10_000,
             prices: vec![],
             priced_models,
@@ -2842,8 +2851,10 @@ mod tests {
             },
         )
         .expect("record fake proxy event");
-        let table = provider_table(fake.clone(), provider_record(60_000));
-        let env = worker_env(now, BTreeSet::new(), scan_context());
+        let table = provider_table(fake.clone(), provider_record(1_000));
+        let mut env = worker_env(now, BTreeSet::new(), scan_context());
+        // 100 輪呼叫跨越多秒；時窗必須跟真實時鐘走，不能凍結。
+        env.call_clock = Arc::new(now_unix_ms);
         let mut state = WorkerState::default();
         for _ in 0..100 {
             worker_tick(&connection, &table, &[], &mut state, &env);
@@ -2967,6 +2978,127 @@ mod tests {
         assert_eq!(agrees, Some(false));
         assert_eq!(store_count(&connection, "judgements"), 0);
         assert_eq!(store_count(&connection, "decisions"), 0);
+    }
+
+    /// 回傳 Answer 的 fake 與其代理事件；供呼叫時窗測試共用。
+    fn answer_fixture(
+        connection: &rusqlite::Connection,
+        now: u64,
+    ) -> (Arc<FakeJudgmentPort>, ProviderTable) {
+        let fake = Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]),
+                qualification(),
+                [FakeJudgmentBehaviorKind::Reply {
+                    reply: JudgmentReply::Answer {
+                        value: serde_json::json!({"answer": "different"}),
+                        qualification: qualification(),
+                    },
+                    outcome: JudgmentCallOutcomeKind::Answer,
+                    http_status: Some(200),
+                    input_tokens: None,
+                    output_tokens: None,
+                }],
+            )
+            .with_local_addr(Some("127.0.0.1:43210".into())),
+        );
+        thala_store::write::record_judgment_proxy_event(
+            connection,
+            &JudgmentProxyEventRecord {
+                event_id: String::new(),
+                peer_addr: "127.0.0.1:43210".into(),
+                peer_uid: Some(23_013),
+                target: Some("api.typesafe.ai:443".into()),
+                refusal: None,
+                upstream_local_addr: Some("127.0.0.1:39443".into()),
+                upstream_remote_addr: Some("93.184.216.34:443".into()),
+                opened_unix_ms: now.saturating_sub(5_000),
+                closed_unix_ms: now.saturating_add(60_000),
+                bytes_up: 1,
+                bytes_down: 1,
+                recorded_seq: Seq(0),
+            },
+        )
+        .expect("record fake proxy event");
+        let table = provider_table(fake.clone(), provider_record(1_000));
+        (fake, table)
+    }
+
+    fn shadow_outcome_and_agrees(
+        connection: &rusqlite::Connection,
+        input_id: &str,
+    ) -> (String, Option<bool>) {
+        let outcome: String = connection
+            .query_row(
+                "SELECT outcome FROM judgment_provider_calls WHERE shadow_id = ?1",
+                [input_id],
+                |row| row.get(0),
+            )
+            .expect("load call");
+        let (agrees,): (Option<bool>,) = connection
+            .query_row(
+                "SELECT agrees FROM judgment_shadow_results WHERE shadow_id = ?1",
+                [input_id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .expect("load result");
+        (outcome, agrees)
+    }
+
+    #[test]
+    fn m5_wp14_call_window_uses_real_clock_under_slow_prepare() {
+        let (_dir, connection, facts) = worker_store();
+        let input_id = record_sizing_input(
+            &connection,
+            &facts,
+            0,
+            serde_json::json!({"actual": "the-actual-answer"}),
+            None,
+        );
+        let real_now = now_unix_ms();
+        let (_fake, table) = answer_fixture(&connection, real_now);
+        // 輪首 now 已落後 1100 ms（準備階段慢）；呼叫時窗必須取真實時鐘。
+        let mut env = worker_env(real_now - 1_100, BTreeSet::new(), scan_context());
+        env.call_clock = Arc::new(now_unix_ms);
+        assert!(
+            worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env).is_empty()
+        );
+        assert_eq!(
+            shadow_outcome_and_agrees(&connection, &input_id),
+            ("answer".to_owned(), Some(false))
+        );
+    }
+
+    #[test]
+    fn m5_wp14_call_window_tolerates_clock_step_back() {
+        let (_dir, connection, facts) = worker_store();
+        let input_id = record_sizing_input(
+            &connection,
+            &facts,
+            0,
+            serde_json::json!({"actual": "the-actual-answer"}),
+            None,
+        );
+        let real_now = now_unix_ms();
+        let (_fake, table) = answer_fixture(&connection, real_now);
+        let mut env = worker_env(real_now, BTreeSet::new(), scan_context());
+        // 第一次（started）取真實時間，之後（finished）時鐘回調 2 秒。
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        env.call_clock = Arc::new(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                now_unix_ms()
+            } else {
+                now_unix_ms().saturating_sub(2_000)
+            }
+        });
+        assert!(
+            worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env).is_empty()
+        );
+        assert_eq!(
+            shadow_outcome_and_agrees(&connection, &input_id),
+            ("answer".to_owned(), Some(false))
+        );
     }
 
     #[test]

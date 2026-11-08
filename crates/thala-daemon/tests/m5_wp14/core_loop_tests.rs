@@ -158,6 +158,7 @@ fn sizing_input(claim: &ClaimId, ordinal: u32, recorded_unix: u64) -> ShadowInpu
 fn worker_env(now_unix_ms: u64) -> WorkerEnv {
     WorkerEnv {
         now_unix_ms,
+        call_clock: Arc::new(move || now_unix_ms),
         result_deadline_secs: 10_000,
         prices: Vec::new(),
         priced_models: BTreeSet::new(),

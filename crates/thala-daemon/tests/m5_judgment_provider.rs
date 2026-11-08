@@ -990,3 +990,79 @@ fi
         );
     }
 }
+
+/// 從空 runtime 目錄啟動：fixture 不預建 body 目錄，由 root daemon 的 judgment runtime 建立並驗證。
+#[cfg(unix)]
+#[test]
+fn m5_wp14_runtime_creates_body_dir_from_empty_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_daemon::judgment_provider::JudgmentRuntimeReceipt;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let proxy_binary = root.path().join("absent-judgment-proxy");
+    let runtime_dir = root.path().join("run-thala");
+    let mut config = daemon_config(
+        root.path(),
+        vec![provider_row("jev")],
+        json!({"agent_model_selection": "jev"}),
+    );
+    config.paths.credential_cache_dir = runtime_dir.join("cred").to_string_lossy().into_owned();
+    config.shadow_poll_secs = 1;
+    std::fs::create_dir_all(
+        Path::new(&config.paths.state_db)
+            .parent()
+            .expect("db parent"),
+    )
+    .expect("state dir");
+    drop(thala_store::connection::open_path(Path::new(&config.paths.state_db)).expect("store"));
+    assert!(!runtime_dir.exists(), "fixture 不得預建 runtime 目錄");
+
+    let runtime =
+        JudgmentRuntimeReceipt::start(&config, &Default::default(), &proxy_binary).expect("start");
+    let body_dir = runtime_dir.join("judgment");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !body_dir.is_dir() {
+        assert!(std::time::Instant::now() < deadline, "body 目錄未建立");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mode = std::fs::metadata(&body_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o711, "擁有者可寫、judgment UID 只可穿越不可列舉");
+    runtime.shutdown();
+
+    // 反例：目錄權限被放寬（group／other 可寫）→ 啟動時修正為 0711。
+    std::fs::set_permissions(&body_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let runtime =
+        JudgmentRuntimeReceipt::start(&config, &Default::default(), &proxy_binary).expect("start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::fs::metadata(&body_dir).unwrap().permissions().mode() & 0o777 != 0o711 {
+        assert!(std::time::Instant::now() < deadline, "權限未修正");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    runtime.shutdown();
+
+    // 反例：body 路徑被換成符號連結 → 不得跟隨，記 doctor。
+    std::fs::remove_dir(&body_dir).unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &body_dir).unwrap();
+    let runtime =
+        JudgmentRuntimeReceipt::start(&config, &Default::default(), &proxy_binary).expect("start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if runtime.doctor_entries().iter().any(|entry| {
+            entry.kind == DoctorKind::JudgmentProviderDegraded && entry.detail.contains("body")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "未記 body 目錄 doctor"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(std::fs::symlink_metadata(&body_dir)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    runtime.shutdown();
+}

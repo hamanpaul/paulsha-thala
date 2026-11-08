@@ -17,6 +17,7 @@ use thala_domain::digest::Digest;
 use thala_domain::measurement::{PriceRecord, PriceTableRecord};
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 
+use super::jev::{body_dir_for, body_dir_ok, ensure_body_dir};
 use super::key::{credential_ok, materialize_judgment_key};
 use super::supervisor::{spawn_proxy_supervisor, ProxyHandle};
 use super::worker::{spawn_shadow_worker, WorkerEnv};
@@ -233,6 +234,12 @@ impl Maintenance {
                         error.kind()
                     )));
                 }
+                if let Err(error) = ensure_body_dir(&body_dir_for(&self.config)) {
+                    doctors.push(runtime_doctor(format!(
+                        "JEV body 目錄建立或驗證失敗（{:?}）",
+                        error.kind()
+                    )));
+                }
             }
             let latest = load_price_state(&self.config);
             let changed = latest
@@ -273,6 +280,7 @@ impl Maintenance {
             .map(|price| price.agent_model.model.clone())
             .collect();
         let cache_dir = PathBuf::from(&self.config.paths.credential_cache_dir);
+        let body_dir = body_dir_for(&self.config);
         let proxy = self.proxy.clone();
         let env = WorkerEnv {
             now_unix_ms: 0,
@@ -281,7 +289,7 @@ impl Maintenance {
             prices: prices.prices.clone(),
             priced_models,
             scan_ctx: SecretScanContext::for_config(&self.config, &self.environment),
-            credential_ok: Arc::new(move || credential_ok(&cache_dir)),
+            credential_ok: Arc::new(move || credential_ok(&cache_dir) && body_dir_ok(&body_dir)),
             proxy_ok: Arc::new(move || proxy.as_ref().is_some_and(|handle| handle.proxy_ok())),
         };
         let stop = Arc::new(AtomicBool::new(false));

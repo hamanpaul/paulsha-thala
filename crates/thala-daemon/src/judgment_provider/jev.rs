@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +34,70 @@ const JUDGMENT_CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr
 #[cfg(feature = "test-support")]
 const DEFAULT_JUDGMENT_PROXY_PORT: u16 = 39_443;
 
+/// body 目錄位於 credential cache 的同層（正式環境＝`/run/thala/judgment`）；與金鑰物化同一個 runtime 根。
+pub(crate) fn body_dir_for(config: &DaemonConfig) -> PathBuf {
+    Path::new(&config.paths.credential_cache_dir)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(
+            || PathBuf::from(JUDGMENT_BODY_DIR),
+            |parent| parent.join("judgment"),
+        )
+}
+
+/// 由 root daemon 建立並驗證 body 目錄：真目錄（不跟隨符號連結）、擁有者＝daemon 有效 UID、
+/// mode 0711（judgment UID 只可穿越讀取自己被 chown 的 body 檔，不可列舉、不可寫）。
+pub(crate) fn ensure_body_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "body directory is not a real directory",
+            ));
+        }
+        if metadata.uid() != crate::platform::unix::current_uid_gid().0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "body directory has unexpected owner",
+            ));
+        }
+        if metadata.permissions().mode() & 0o777 != 0o711 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o711))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// 每次呼叫前的唯讀檢查：目錄不存在、非真目錄或權限不符 → false（worker 延後，不連網）。
+pub(crate) fn body_dir_ok(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.file_type().is_dir()
+                && metadata.uid() == crate::platform::unix::current_uid_gid().0
+                && metadata.permissions().mode() & 0o777 == 0o711
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_dir()
+    }
+}
+
 /// JEV transport. Production paths and credentials are fixed by `new`; tests
 /// may inject only a fake executable, private temporary paths, and TLS flags.
 pub struct JevJudgmentPort {
@@ -51,7 +116,7 @@ impl JevJudgmentPort {
             record,
             proxy_port: config.judgment_proxy_port,
             uid: Some((JUDGMENT_UID, JUDGMENT_GID)),
-            body_dir: PathBuf::from(JUDGMENT_BODY_DIR),
+            body_dir: body_dir_for(config),
             key_path: PathBuf::from(JUDGMENT_KEY_PATH),
             curl_path: PathBuf::from(JUDGMENT_CURL_PATH),
             extra_args: Vec::new(),

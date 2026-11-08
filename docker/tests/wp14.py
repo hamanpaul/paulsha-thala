@@ -275,7 +275,7 @@ def inside_prepare(case):
     with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as connection:
         assert connection.execute('SELECT volume_set_key FROM volume_identity').fetchall() == [
             (markers[0]['key'],)], markers
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == 5
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 6
     FIXTURE.mkdir(mode=0o755)
     os.chown(FIXTURE, CORE, CORE)
     home = FIXTURE / 'home'

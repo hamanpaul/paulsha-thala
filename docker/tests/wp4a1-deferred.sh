@@ -396,8 +396,9 @@ fvol4_assert_core_committed() {
     --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint python3 "$test_image" -c 'import sqlite3,sys
 db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
-assert db.execute("PRAGMA user_version").fetchone()[0]==5
-for table in ("schema_compat","dispatch_gates","volume_identity"):
+assert db.execute("PRAGMA user_version").fetchone()[0]==6
+assert db.execute("SELECT version,min_reader,min_writer FROM schema_compat ORDER BY version").fetchall()==[(5,5,5),(6,6,6)]
+for table in ("dispatch_gates","volume_identity"):
     count=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     assert count==1,(table,count)
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason=\"intake_closed\" AND closed_seq IS NULL").fetchone()[0]==1
@@ -419,8 +420,8 @@ records = [json.loads((root / 'volume-set.json').read_text()) for root in roots]
 assert all(record['state'] == 'complete' for record in records), records
 assert len({record['key'] for record in records}) == 1, records
 db = sqlite3.connect('/state/state.db')
-assert db.execute('PRAGMA user_version').fetchone()[0] == 5
-assert db.execute('SELECT count(*) FROM schema_compat').fetchone()[0] == 1
+assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
 assert db.execute('SELECT count(*) FROM volume_identity').fetchone()[0] == 1
 for table in ('release_records', 'image_builtin_releases', 'image_adoptions'):
@@ -1082,8 +1083,9 @@ db_path = pathlib.Path('/state/state.db')
 mode = stat.S_IMODE(db_path.stat().st_mode)
 assert (db_path.stat().st_uid, mode) == (23003, 0o600), (db_path.stat().st_uid, oct(mode))
 db = sqlite3.connect(db_path)
-assert db.execute('PRAGMA user_version').fetchone()[0] == 5
-for table in ('schema_compat', 'dispatch_gates', 'volume_identity', 'release_records', 'image_builtin_releases', 'image_adoptions'):
+assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+for table in ('dispatch_gates', 'volume_identity', 'release_records', 'image_builtin_releases', 'image_adoptions'):
     count = db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
     assert count == 1, (table, count)
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1

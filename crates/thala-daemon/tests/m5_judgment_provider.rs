@@ -290,30 +290,28 @@ fn selection_body() -> JudgmentOutboundRecord {
     }
 }
 
+/// `JevJudgmentPort` 清空環境、argv 以 `-q` 起頭，只能 exec 新寫的 fake curl。檔案由子程序 `/bin/sh`
+/// 寫入：本程序從不持有它的寫入 fd，其他測試執行緒 fork 的子程序便無從繼承，exec 不會遇到 ETXTBSY
+/// （同 `core_loop` 的 `m5_wp14_tests::write_fake_curl`）。`set -C` 保留「不覆寫」語意。
 #[cfg(unix)]
 fn write_fake_curl(directory: &Path, script_body: &str) -> std::path::PathBuf {
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    let temporary_path = directory.join("fake-curl.tmp");
     let path = directory.join("fake-curl");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary_path)
-        .expect("create fake curl");
-    file.write_all(format!("#!/bin/sh\nset -eu\n{script_body}\n").as_bytes())
-        .expect("write fake curl");
-    file.sync_all().expect("sync fake curl");
-    drop(file);
-    let mut permissions = std::fs::metadata(&temporary_path)
-        .expect("metadata")
-        .permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&temporary_path, permissions).expect("chmod fake curl");
-    // Publish by rename only after the writable handle is closed: concurrent test threads can
-    // otherwise fork while Linux still has the executable open for writing (ETXTBSY).
-    std::fs::rename(&temporary_path, &path).expect("publish fake curl");
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+            "write-fake-curl",
+        ])
+        .arg(&path)
+        .arg(format!("#!/bin/sh\nset -eu\n{script_body}\n"))
+        .env_clear()
+        .status()
+        .expect("spawn fake curl writer");
+    assert!(status.success(), "write fake curl: {status}");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod fake curl");
     path
 }
 

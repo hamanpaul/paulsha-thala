@@ -585,29 +585,71 @@ enum Jpv6Setting {
 }
 
 /// fake curl：讀完 stdin 的金鑰設定，回一份 JEV 形狀的回覆與 `-w` 的本機位址／狀態碼（等同 fake 端點）。
+///
+/// `JevJudgmentPort` 清空環境、argv 以 `-q` 起頭，無法比照 `github.rs` 的 `bash_fake_gh` 改由已安裝的
+/// 直譯器執行，只能 exec 這份新寫的檔。Linux 在 exec 仍有人開著寫入的檔時回 ETXTBSY；本程序若自己開檔
+/// 寫入，lib 內其他測試執行緒同時 fork 的子程序在 exec 前會繼承那個寫入 fd（rename、sync_all 都擋不住），
+/// spawn 因此失敗而被記成 `TransportError`。所以檔案由子程序 `/bin/sh` 寫入並在它結束時關閉：本程序從不
+/// 持有寫入 fd，也就沒有可被繼承的。`set -C` 保留原本 `create_new` 的「不覆寫」語意。
 #[cfg(all(unix, feature = "test-support"))]
 fn write_fake_curl(directory: &Path, script_body: &str) -> PathBuf {
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    let temporary_path = directory.join("fake-curl.tmp");
     let path = directory.join("fake-curl");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary_path)
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+            "write-fake-curl",
+        ])
+        .arg(&path)
+        .arg(format!("#!/bin/sh\nset -eu\n{script_body}\n"))
+        .env_clear()
+        .status()
         .unwrap();
-    file.write_all(format!("#!/bin/sh\nset -eu\n{script_body}\n").as_bytes())
-        .unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    let mut permissions = std::fs::metadata(&temporary_path).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&temporary_path, permissions).unwrap();
-    // Publish by rename only after the writable handle is closed: concurrent test threads can
-    // otherwise fork while Linux still has the executable open for writing (ETXTBSY).
-    std::fs::rename(&temporary_path, &path).unwrap();
+    assert!(status.success(), "fake curl 寫入失敗：{status}");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     path
+}
+
+/// 子程序內的標記：值為要直接執行本體的測試名稱。
+const ISOLATED_TEST_ENV: &str = "THALA_TEST_WP14_ISOLATED";
+
+/// 牆鐘量測型 fixture（F-JPV8、F-JPV9）在 lib 並行時會被同一程序裡的其他測試拖慢：實測整套 lib
+/// 並行時這裡開一條 store 連線約 1 秒、單跑約 10 ms（推測是共用的程序內資源，例如 SQLite 的程序內
+/// 全域 mutex、其他執行緒 fork 時的位址空間鎖），Core 與 worker 的延遲因此跟著別的測試起伏。所以
+/// 外層以 `--exact <本測試> --test-threads=1` 重新執行自己（同 `s7_merge_intent_reused_after_kill_before_cas`
+/// 以 `/proc/self/exe` 重新執行、不複製 binary），量測只在那個子程序內進行；判準與逾時不變。
+///
+/// 回傳 `true`：目前在外層，子程序已跑完且恰好通過這一個測試，呼叫端直接返回。
+/// 回傳 `false`：目前就在子程序內，呼叫端執行本體。
+fn delegated_to_isolated_child(test: &str) -> bool {
+    let module = module_path!();
+    let name = format!(
+        "{}::{test}",
+        module.split_once("::").map_or(module, |(_, path)| path)
+    );
+    if std::env::var(ISOLATED_TEST_ENV).is_ok_and(|value| value == name) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe().expect("test executable");
+    let output = std::process::Command::new(executable)
+        .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+        .env(ISOLATED_TEST_ENV, &name)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn isolated test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "隔離子程序的 {name} 未通過（{}）：\n{stdout}\n{stderr}",
+        output.status
+    );
+    true
 }
 
 #[cfg(all(unix, feature = "test-support"))]
@@ -1156,6 +1198,11 @@ fn jpv8_core_half() {
 
 #[test]
 fn m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch() {
+    if delegated_to_isolated_child(
+        "m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch",
+    ) {
+        return;
+    }
     jpv8_provider_half();
     jpv8_core_half();
 }
@@ -1364,6 +1411,9 @@ fn jpv9_core_half() {
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 #[test]
 fn m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking() {
+    if delegated_to_isolated_child("m5_jpv9_provider_timeout_kills_child_and_core_keeps_ticking") {
+        return;
+    }
     jpv9_provider_half();
     jpv9_core_half();
 }

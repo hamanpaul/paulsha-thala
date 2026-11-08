@@ -1155,6 +1155,8 @@ mod tests {
             config.paths.state_db = path.to_string_lossy().into_owned();
             let stop = Arc::new(AtomicBool::new(false));
             let (sender, receiver) = std::sync::mpsc::channel();
+            // 第三輪的 doctor_sink（一輪的最後一步）等測試設好停止旗標才返回。
+            let (release, released) = std::sync::mpsc::channel::<()>();
             let env = WorkerEnv {
                 now_unix_ms: 0,
                 call_clock: Arc::new(super::current_unix_ms),
@@ -1183,35 +1185,46 @@ mod tests {
                 },
                 BTreeMap::from([(JudgmentPoint::CostControlOptionEvaluation, "jev".into())]),
             );
+            // 測試自己的連線由本執行緒持有最後一個參照：它是這個 DB 的最後一條連線，關閉時 SQLite 會做
+            // WAL checkpoint 與 fsync（負載下可達數秒）；若整條連線移進 doctor_sink，這份拆除成本就落在
+            // worker 執行緒結束時，被算進下方的停止時間。
+            let connection = Arc::new(std::sync::Mutex::new(connection));
+            let sink_connection = Arc::clone(&connection);
             let handle = super::spawn_shadow_worker(
                 &config,
                 table,
                 env,
                 Arc::clone(&stop),
                 move |doctors| {
-                    if rounds == 0 {
-                        connection
-                            .execute_batch("ALTER TABLE review_quality RENAME TO saved_quality")
-                            .unwrap();
-                    } else if rounds == 1 {
-                        connection
-                            .execute_batch("ALTER TABLE saved_quality RENAME TO review_quality")
-                            .unwrap();
+                    {
+                        let connection = sink_connection.lock().unwrap();
+                        if rounds == 0 {
+                            connection
+                                .execute_batch("ALTER TABLE review_quality RENAME TO saved_quality")
+                                .unwrap();
+                        } else if rounds == 1 {
+                            connection
+                                .execute_batch("ALTER TABLE saved_quality RENAME TO review_quality")
+                                .unwrap();
+                        }
+                        // 即使停用呼叫也寫輸入；多輪重播不重複寫入。
+                        assert_eq!(
+                            thala_store::facts::load_shadow_inputs(&connection)
+                                .unwrap()
+                                .len(),
+                            1
+                        );
+                        assert!(
+                            thala_store::facts::load_judgment_provider_calls(&connection)
+                                .unwrap()
+                                .is_empty()
+                        );
                     }
-                    // 即使停用呼叫也寫輸入；多輪重播不重複寫入。
-                    assert_eq!(
-                        thala_store::facts::load_shadow_inputs(&connection)
-                            .unwrap()
-                            .len(),
-                        1
-                    );
-                    assert!(
-                        thala_store::facts::load_judgment_provider_calls(&connection)
-                            .unwrap()
-                            .is_empty()
-                    );
                     rounds += 1;
                     sender.send(doctors).unwrap();
+                    if rounds == 3 {
+                        let _ = released.recv_timeout(Duration::from_secs(30));
+                    }
                 },
             )
             .unwrap();
@@ -1225,8 +1238,14 @@ mod tests {
                 .any(|entry| entry.kind == DoctorKind::ShadowWriteFailed));
             let third = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(third.is_empty(), "{third:?}");
+            // §10.5 第 3 點對停止只要求未收斂者留在 DB、重啟續做，沒有停止延遲；worker 的停止是協作式
+            // 的：旗標在輪間等待時與下一輪開始前檢查，進行中的一輪（開庫、推導、寫入，本測試沒有
+            // provider 呼叫）不會被打斷。負載下一輪可能比 `shadow_poll_secs` 還久，旗標若在下一輪剛開始
+            // 時才設，兩秒量到的是那一輪的 store 工作而不是停止本身；所以旗標在第三輪的 doctor_sink
+            // （一輪的最後一步）返回前設好，兩秒只量「這輪結束後不再開新輪並結束」。
             let started = Instant::now();
             stop.store(true, Ordering::Release);
+            release.send(()).unwrap();
             while !handle.is_finished() && started.elapsed() < Duration::from_secs(2) {
                 std::thread::sleep(Duration::from_millis(10));
             }

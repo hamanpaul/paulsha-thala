@@ -159,11 +159,33 @@ class CodexRcDriverRegressions(unittest.TestCase):
 
     def test_m5_wp18_codex_launch_argv_matches_shipped_expansion_only(self):
         job_home = "/claim/job-homes/job-1@1"
-        shipped = ["exec", "--json", "-m", "gpt-6-luna", "--skip-git-repo-check",
-                   "--sandbox", "workspace-write", "--add-dir", job_home, "-"]
-        self.assertTrue(m5_codex_rc.codex_launch_argv_matches_shipped(shipped, job_home))
-        self.assertFalse(m5_codex_rc.codex_launch_argv_matches_shipped(
-            ["exec", "--sandbox", "danger-full-access", "--disable", "plugins"], job_home))
+        harness_dir = ROOT / "crates/thala-daemon/harness"
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+            temp = Path(temp_dir)
+            allowlist = temp / "allowlist.json"
+            allowlist.write_text(json.dumps({"codex": ["api.openai.com"],
+                                             "claude": ["api.anthropic.com"]}), encoding="utf-8")
+            config = m5_codex_rc.configure(temp / "driver-test-config.json", harness_dir,
+                                           ROOT, "claude", allowlist)
+        row = next(r for r in config["harness_tables"] if r["harness"] == "codex")
+        container = ["/usr/local/bin/codex"] + [
+            a.replace("{model}", "gpt-6-luna").replace("{home}", job_home)
+            for a in row["launch_argv"]]
+        self.assertIn("danger-full-access", container)
+        self.assertIn("--disable", container)
+        match = m5_codex_rc.codex_launch_argv_matches_shipped
+        self.assertTrue(match(container, job_home, config))
+        # 出貨範本（workspace-write、無 --disable）≠ 容器視圖，必須被拒。
+        shipped = json.loads((harness_dir / "codex.json").read_text(encoding="utf-8"))["launch_argv"]
+        shipped_form = ["/usr/local/bin/codex"] + [
+            a.replace("{model}", "gpt-6-luna").replace("{home}", job_home) for a in shipped]
+        self.assertIn("workspace-write", shipped_form)
+        self.assertFalse(match(shipped_form, job_home, config))
+        # argv[0] 須為絕對路徑且 basename 為 codex；缺 argv[0] 亦拒。
+        self.assertFalse(match(["codex"] + container[1:], job_home, config))
+        self.assertFalse(match(["/usr/bin/other"] + container[1:], job_home, config))
+        self.assertFalse(match(container[1:], job_home, config))
+        self.assertFalse(match([], job_home, config))
 
 
 class FSec2Regressions(unittest.TestCase):

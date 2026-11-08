@@ -142,17 +142,24 @@ def load_codex_allowlist(path, other_harness=None):
     return normalized
 
 
-def codex_launch_argv_matches_shipped(argv, job_home):
-    table_path = Path(__file__).resolve().parents[2] / "crates/thala-daemon/harness/codex.json"
+def codex_launch_argv_matches_shipped(argv, job_home, config):
+    """比對 launch.json argv：argv[0] 須為 harness 執行檔絕對路徑，argv[1:] 須等於
+    驅動器自己產生之 driver-test-config（容器視圖）codex 列的 launch_argv 展開。"""
     try:
-        table = json.loads(table_path.read_text(encoding="utf-8"))
-        shipped = table["launch_argv"]
-        if not isinstance(shipped, list) or not all(isinstance(arg, str) for arg in shipped):
+        rows = [row for row in config["harness_tables"] if row.get("harness") == "codex"]
+        if len(rows) != 1 or not argv:
+            return False
+        template = rows[0]["launch_argv"]
+        if not isinstance(template, list) or not all(isinstance(arg, str) for arg in template):
+            return False
+        executable = argv[0]
+        if (not isinstance(executable, str) or not executable.startswith("/")
+                or Path(executable).name != "codex"):
             return False
         expected = [arg.replace("{model}", MODELS["codex"]).replace("{home}", job_home)
-                    for arg in shipped]
-        return argv == expected
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+                    for arg in template]
+        return argv[1:] == expected
+    except (KeyError, TypeError, AttributeError):
         return False
 
 
@@ -190,7 +197,7 @@ print(json.dumps({"jobs":jobs,"probes":probes,"samples":samples,"resolutions":re
         raise DriverFailure("read-only RC evidence facts were invalid") from None
 
 
-def codex_artifact_checks(runner, container, job):
+def codex_artifact_checks(runner, container, job, config):
     job_id, attempt = job["job"], job["attempt"]
     job_home = f"/claim/job-homes/{job_id}@{attempt}"
     find_script = (f"find {job_home} -maxdepth 4 -path '*/.codex/plugins/cache' -print; "
@@ -252,7 +259,7 @@ print(json.dumps(result))
             and details.get("config_uid") == 0 and details.get("config_mode") == 0o444
             and details.get("config_matches") and details.get("home_matches")
             and details.get("codex_home_matches") and expected_contents),
-        "launch_argv_matches_shipped": codex_launch_argv_matches_shipped(argv, job_home),
+        "launch_argv_matches_shipped": codex_launch_argv_matches_shipped(argv, job_home, config),
     }
 
 
@@ -635,7 +642,7 @@ def run_acceptance(options, runner=None):
         job_refs = [{"job": job["job"], "attempt": job["attempt"]} for job in jobs]
         facts = read_trial_facts(runner, container_name, job_refs)
         codex_jobs = [job for job in jobs if job["agent_model"]["harness"] == "codex"]
-        artifact_checks = [codex_artifact_checks(runner, container_name, job) for job in codex_jobs]
+        artifact_checks = [codex_artifact_checks(runner, container_name, job, config) for job in codex_jobs]
         assertions, routes = evaluate_rc_assertions(
             jobs, facts, artifact_checks, allowlist, window_ms)
         egress = collect_egress_verdict(runner, options, container_name)
@@ -780,8 +787,10 @@ class FakeExecutor:
             job_home = f"/claim/job-homes/{job_id}@{attempt}"
             return json.dumps({"launch_regular": True, "config_regular": True,
                 "config_uid": 0, "config_mode": 0o444, "config_matches": True,
-                "argv": ["exec", "--json", "-m", "gpt-6-luna", "--skip-git-repo-check",
-                         "--sandbox", "workspace-write", "--add-dir", job_home, "-"],
+                "argv": ["/usr/local/bin/codex", "exec", "--disable", "plugins",
+                         "--disable", "remote_plugin", "--disable", "apps", "--json",
+                         "-m", "gpt-6-luna", "--skip-git-repo-check",
+                         "--sandbox", "danger-full-access", "--add-dir", job_home, "-"],
                 "home_matches": True, "codex_home_matches": True})
         if "sqlite3" in " ".join(args):
             self.polls += 1

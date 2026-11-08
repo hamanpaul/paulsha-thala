@@ -70,10 +70,6 @@ pub(crate) struct HostFacts {
     trial_branch_tip: Option<String>,
     inject_branch_tip: Option<String>,
     github_trial_tip: Option<String>,
-    /// §1.7 第 13 項（D-9）：cohort target 是否為 Thala 本次從 base_commit 新切的 trial 分支（host 採集）。
-    /// 缺席或 false＝既有分支（例如 main、feature/*），維持要求 BranchProtection 簽註。
-    #[serde(default)]
-    trial_branch_newly_cut: Option<bool>,
     /// §5.10：m5-evidence 的 signoffs.json 列（host 採集；不入 DB）。
     branch_protection_signoffs: Option<Vec<OwnerSignoffRecord>>,
     /// §1.7 第 18 項：唯讀 token 讀取凍結 source_repo 既有 issue 的 HTTP 狀態碼（host 採集）。
@@ -483,6 +479,8 @@ fn judgment_readiness(
 /// §1.7 第 13 項：受管 repo 的 trial／inject 分支 tip 與 GitHub `m5-trial` tip 皆等於凍結 base_commit，
 /// 且（D-9）target 為既有分支時，owner 的 `BranchProtection` 簽註存在（subject_ref＝trial 分支名）；
 /// target 是 Thala 本次新切的 trial 分支（tip＝base_commit，只由 Thala fast-forward 推送）則不需簽註。
+const DEDICATED_TRIAL_BRANCH: &str = "m5-trial";
+
 fn trial_branch_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
@@ -502,7 +500,8 @@ fn trial_branch_readiness(
             None => return (Fail, format!("缺少 {name} 分支 tip")),
         }
     }
-    if host.trial_branch_newly_cut == Some(true) {
+    // D-9：凍結的 target 分支名＝專用 trial 分支名，且三個 tip 皆＝base_commit（上方已驗）→ 視為新切分支。
+    if freeze.trial_branch == DEDICATED_TRIAL_BRANCH {
         return (
             Pass,
             "trial／inject／GitHub m5-trial tip 皆等於凍結 base_commit；trial 為本次新切分支，免 BranchProtection 簽註"

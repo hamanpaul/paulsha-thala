@@ -133,6 +133,57 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertNotIn("egress_allowlist", json.loads(output.read_text(encoding="utf-8")))
 
 
+    def test_m5_wp18_generate_config_t1_fields_only_when_flags_given(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir) / "base.json"
+            self.assertEqual(self.run_generator(base).returncode, 0)
+            base_config = json.loads(base.read_text(encoding="utf-8"))
+            for key in ("concurrency_limits", "owner_git_identities"):
+                self.assertNotIn(key, base_config)
+            self.assertEqual(base_config["repo_id"], "")
+            limits = Path(temp_dir) / "limits.json"
+            limits.write_text(json.dumps({
+                "global": 3, "default_per_subscription": 3,
+                "per_subscription": {"codex": 2}, "per_provider": {"google_vertex": 2},
+            }), encoding="utf-8")
+            output = Path(temp_dir) / "t1.json"
+            result = self.run_generator(
+                output, "--concurrency-limits", str(limits),
+                "--owner-git-identity", "a@example.invalid",
+                "--owner-git-identity", "b@example.invalid",
+                "--repo-id", "repo-1")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["concurrency_limits"]["global"], 3)
+            self.assertEqual(config["owner_git_identities"],
+                             ["a@example.invalid", "b@example.invalid"])
+            self.assertEqual(config["repo_id"], "repo-1")
+            self.assertNotIn("price_table_path", config)
+
+    def test_m5_wp18_generate_config_t1_flags_reject_bad_input(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "x.json"
+            bad_cases = {
+                "zero": {"global": 0, "default_per_subscription": 1},
+                "unknown": {"global": 1, "default_per_subscription": 1, "x": 1},
+                "missing": {"global": 1},
+                "boolean": {"global": True, "default_per_subscription": 1},
+            }
+            for name, value in bad_cases.items():
+                path = Path(temp_dir) / f"{name}.json"
+                path.write_text(json.dumps(value), encoding="utf-8")
+                result = self.run_generator(output, "--concurrency-limits", str(path))
+                self.assertNotEqual(result.returncode, 0, name)
+            notjson = Path(temp_dir) / "n.json"
+            notjson.write_text("[", encoding="utf-8")
+            self.assertNotEqual(
+                self.run_generator(output, "--concurrency-limits", str(notjson)).returncode, 0)
+            for flags in (["--owner-git-identity", "no-at-sign"],
+                          ["--owner-git-identity", ""],
+                          ["--repo-id", "bad id"]):
+                self.assertNotEqual(self.run_generator(output, *flags).returncode, 0, flags)
+
+
 class CodexRcDriverRegressions(unittest.TestCase):
     def test_m5_wp18_configure_passes_allowlist_into_generated_config(self):
         sample = {"codex": ["api.openai.com"], "claude": ["api.anthropic.com"]}

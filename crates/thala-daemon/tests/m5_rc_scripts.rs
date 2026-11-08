@@ -369,6 +369,31 @@ fn generate_container_config(extra: &[&str]) -> thala_daemon::config::DaemonConf
     thala_daemon::config::load_config(&output).expect("generated config loads")
 }
 
+#[test]
+fn m5_wp18_generated_config_with_t1_fields_loads_as_daemon_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let limits = temp.path().join("limits.json");
+    fs::write(
+        &limits,
+        r#"{"global": 3, "default_per_subscription": 3, "per_subscription": {"codex": 2}, "per_provider": {"google_vertex": 2, "anthropic": 3}}"#,
+    )
+    .unwrap();
+    let limits_arg = limits.to_str().unwrap();
+    let config = generate_container_config(&[
+        "--concurrency-limits",
+        limits_arg,
+        "--owner-git-identity",
+        "owner@example.invalid",
+        "--repo-id",
+        "repo-1",
+    ]);
+    let record = config.concurrency_limits.expect("concurrency_limits");
+    assert_eq!(record.global, 3);
+    assert_eq!(record.per_subscription.get("codex"), Some(&2));
+    assert_eq!(config.owner_git_identities, vec!["owner@example.invalid"]);
+    assert_eq!(config.repo_id, "repo-1");
+}
+
 fn container_table(
     config: &thala_daemon::config::DaemonConfig,
     harness: thala_domain::agent::HarnessKind,

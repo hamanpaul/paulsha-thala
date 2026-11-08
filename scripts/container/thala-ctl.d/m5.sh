@@ -472,7 +472,9 @@ if not isinstance(jev, dict):
     sys.exit(0)
 
 cap = jev.get("monthly_cost_cap_micros")
-if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+if cap == "unlimited":
+    pass  # m5-owner-58：明示無上限（缺欄、0、其他字串仍拒絕）
+elif not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
     print("fail")
     sys.exit(0)
 

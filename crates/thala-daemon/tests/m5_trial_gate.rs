@@ -3625,41 +3625,42 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     fs::write(&jev_key, "0123456789abcdef0123456789abcdef\n").unwrap();
 
     // 呼叫 host collector 腳本取得 HostFacts
-    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb| -> Value {
-        let work_tmp = tempfile::tempdir().unwrap();
-        let in_dir = work_tmp.path().join("in");
-        fs::create_dir_all(&in_dir).unwrap();
+    let run_collector_cap =
+        |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb, cap: Value| -> Value {
+            let work_tmp = tempfile::tempdir().unwrap();
+            let in_dir = work_tmp.path().join("in");
+            fs::create_dir_all(&in_dir).unwrap();
 
-        // 只在 tempdir 準備容器路徑；執行真正的 Python 檢查，不固定回覆 ok。
-        let container_root = work_tmp.path().join("container");
-        let config_dir = container_root.join("etc/thala");
-        let state_dir = container_root.join("state");
-        fs::create_dir_all(&config_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::write(
-            config_dir.join("daemon.json"),
-            json!({
-                "judgment_providers": [{"monthly_cost_cap_micros": 1}],
-                "shadow_routes": {
-                    "agent_model_selection": "jev", "sizing_and_usage_forecast": "jev",
-                    "cost_control_option_evaluation": "jev", "model_capability_evidence": "jev"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let mut conn = Connection::open(state_dir.join("state.db")).unwrap();
-        thala_store::migrate::migrate(&mut conn).unwrap();
-        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
-        seed_judgment_db(&conn, db);
-        drop(conn);
+            // 只在 tempdir 準備容器路徑；執行真正的 Python 檢查，不固定回覆 ok。
+            let container_root = work_tmp.path().join("container");
+            let config_dir = container_root.join("etc/thala");
+            let state_dir = container_root.join("state");
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::write(
+                config_dir.join("daemon.json"),
+                json!({
+                    "judgment_providers": [{"monthly_cost_cap_micros": cap}],
+                    "shadow_routes": {
+                        "agent_model_selection": "jev", "sizing_and_usage_forecast": "jev",
+                        "cost_control_option_evaluation": "jev", "model_capability_evidence": "jev"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut conn = Connection::open(state_dir.join("state.db")).unwrap();
+            thala_store::migrate::migrate(&mut conn).unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            seed_judgment_db(&conn, db);
+            drop(conn);
 
-        let bin_dir = work_tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let docker_stub = bin_dir.join("docker");
-        fs::write(
-            &docker_stub,
-            r#"#!/usr/bin/env python3
+            let bin_dir = work_tmp.path().join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let docker_stub = bin_dir.join("docker");
+            fs::write(
+                &docker_stub,
+                r#"#!/usr/bin/env python3
 import os, pathlib, sys
 
 args = sys.argv[1:]
@@ -3687,19 +3688,19 @@ for path in ("/etc/thala/daemon.json", "/opt/thala/daemon.default.json", "/state
     program = program.replace(path, str(root / path.lstrip("/")))
 exec(compile(program, "<container judgment check>", "exec"))
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(
-            &docker_stub,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+            )
+            .unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(
+                &docker_stub,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
 
-        let host_root_str = jev_dir.map(|p| p.display().to_string()).unwrap_or_default();
+            let host_root_str = jev_dir.map(|p| p.display().to_string()).unwrap_or_default();
 
-        let script = format!(
-            r#"
+            let script = format!(
+                r#"
             export PATH="{}:$PATH"
             source "{}/thala-ctl.d/common.sh" 2>/dev/null || true
             source "{}/thala-ctl.d/m5.sh"
@@ -3710,29 +3711,50 @@ exec(compile(program, "<container judgment check>", "exec"))
             thala_ctl_m5_check_judgment > "$work/in/judgment"
             thala_ctl_m5_write_facts "$work"
             "#,
-            bin_dir.display(),
-            ctl_root.display(),
-            ctl_root.display(),
-            work_tmp.path().display(),
-            host_root_str,
-            work_repo.display()
-        );
-        let out = Command::new("bash")
-            .arg("-c")
-            .arg(&script)
-            .env("HOME", work_tmp.path())
-            .env("THALA_TEST_JUDGMENT_ROOT", &container_root)
-            .current_dir(work_repo)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "collector stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
+                bin_dir.display(),
+                ctl_root.display(),
+                ctl_root.display(),
+                work_tmp.path().display(),
+                host_root_str,
+                work_repo.display()
+            );
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .env("HOME", work_tmp.path())
+                .env("THALA_TEST_JUDGMENT_ROOT", &container_root)
+                .current_dir(work_repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "collector stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
 
+    let run_collector = |work_repo: &Path, jev_dir: Option<&Path>, db: JudgmentDb| -> Value {
+        run_collector_cap(work_repo, jev_dir, db, json!(1))
+    };
+    // m5-owner-58：cap 接受正整數或字串 "unlimited"；0、負數、其他字串一律關閉。
+    for (cap, expect) in [
+        (json!("unlimited"), true),
+        (json!(5_000_000), true),
+        (json!(0), false),
+        (json!(-1), false),
+        (json!("Unlimited"), false),
+        (json!(""), false),
+        (json!("1"), false),
+        (json!(true), false),
+    ] {
+        let facts = run_collector_cap(repo_dir, Some(&host_dir), JudgmentDb::Answer, cap.clone());
+        assert_eq!(
+            facts.get("judgment"),
+            Some(&json!(expect)),
+            "cap={cap}: {facts}"
+        );
+    }
     let collector_facts = run_collector(repo_dir, Some(&host_dir), JudgmentDb::Answer);
     assert_eq!(
         collector_facts.get("flaky_prerequisite_merged"),

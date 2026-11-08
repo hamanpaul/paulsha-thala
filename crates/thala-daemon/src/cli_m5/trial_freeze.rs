@@ -64,9 +64,13 @@ const MUTATING_COMMANDS: &[&str] = &[
     "up",
     "down",
     "restart",
-    "exec trial suspend",
-    "exec trial resume",
-    "exec intervene",
+    "exec trial envelope suspend",
+    "exec trial envelope resume",
+    "exec intervene record",
+    "exec intervene unclassified",
+    "exec intervene follow-up",
+    "exec intervene confirm-witness",
+    "exec intervene retract",
     "exec trial lane open",
     "exec trial issue",
     "exec trial freeze",
@@ -484,5 +488,45 @@ fn map_install_error(error: StoreError) -> CliError {
     match error {
         StoreError::InvalidData(message) if message.starts_with("REFUSED") => refuse(&message),
         _ => CliError::Store,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MUTATING_COMMANDS;
+    use std::collections::BTreeSet;
+
+    /// 凍結範本（docs/m5-measurement-freeze.md）的 command_map JSON 區塊。
+    fn template_commands() -> BTreeSet<String> {
+        let text = include_str!("../../../../docs/m5-measurement-freeze.md");
+        let start = text.find("```json\n[").expect("範本缺 command_map JSON");
+        let body = &text[start + "```json\n".len()..];
+        let end = body.find("\n```").expect("command_map JSON 未結尾");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&body[..end]).expect("command_map JSON 可解析");
+        rows.iter()
+            .map(|row| row["command"].as_str().expect("command 為字串").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn mutating_commands_all_exist_in_command_map() {
+        let map = template_commands();
+        for command in MUTATING_COMMANDS {
+            assert!(
+                map.contains(*command),
+                "MUTATING_COMMANDS 的 {command} 不在 command_map"
+            );
+        }
+    }
+
+    #[test]
+    fn mutating_commands_reject_legacy_names() {
+        for legacy in ["exec trial suspend", "exec trial resume", "exec intervene"] {
+            assert!(
+                !MUTATING_COMMANDS.contains(&legacy),
+                "仍含舊命令名 {legacy}"
+            );
+        }
     }
 }

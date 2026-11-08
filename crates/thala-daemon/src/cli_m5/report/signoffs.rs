@@ -19,6 +19,7 @@ use thala_store::facts::{
 };
 
 use crate::cli::CliError;
+use crate::cli_m5::trial_preflight::trial_branch_is_fresh;
 
 /// 試跑中缺簽只記待簽，於下一批一起簽（m5-owner-51）。
 const PENDING_BATCH: &str = "pending_batch";
@@ -270,11 +271,14 @@ fn demands(
     }
     // copilot 依 m5-owner-34 不驗範圍，只有 Vertex 需要範圍簽註。
     demands.push((SignoffSubjectKind::CredentialScope, "vertex".into(), None));
-    demands.push((
-        SignoffSubjectKind::BranchProtection,
-        freeze.trial_branch.clone(),
-        None,
-    ));
+    // D-9：target 為專用新切 trial 分支時免簽註，既有分支才要求（與 trial_preflight 共用判定）。
+    if !trial_branch_is_fresh(&freeze.trial_branch) {
+        demands.push((
+            SignoffSubjectKind::BranchProtection,
+            freeze.trial_branch.clone(),
+            None,
+        ));
+    }
     if freeze.route_version == RouteVersionKind::NoCopilot {
         demands.push((
             SignoffSubjectKind::CopilotRouteWaiver,

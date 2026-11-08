@@ -85,9 +85,73 @@ def load_egress_allowlist(path):
     return result
 
 
-def container_harness_table(table, codex_accepted=False):
+CONCURRENCY_KEYS = {"global", "default_per_subscription", "per_subscription", "per_provider"}
+PROVIDER_KEYS = {"anthropic", "google_vertex", "open_ai", "copilot", "github"}
+
+
+def _positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 0xFFFFFFFF
+
+
+def load_concurrency_limits(path):
+    """Load and shape-check a ConcurrencyLimitRecord JSON file (config.rs: positive u32 limits)."""
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read file: {type(error).__name__}") from None
+    if not isinstance(value, dict):
+        raise ValueError("top level must be a JSON object")
+    unknown = set(value) - CONCURRENCY_KEYS
+    if unknown:
+        raise ValueError(f"unknown key: {sorted(unknown)[0]!r}")
+    for key in ("global", "default_per_subscription"):
+        if not _positive_int(value.get(key)):
+            raise ValueError(f"{key}: must be a positive integer")
+    for key in ("per_subscription", "per_provider"):
+        table = value.get(key, {})
+        if not isinstance(table, dict):
+            raise ValueError(f"{key}: must be an object")
+        for name, limit in table.items():
+            if key == "per_provider" and name not in PROVIDER_KEYS:
+                raise ValueError(f"per_provider: unknown provider {name!r}")
+            if not _positive_int(limit):
+                raise ValueError(f"{key}.{name}: must be a positive integer")
+    return value
+
+
+# m5 §9.5 第 2 點／I-CP3：copilot 出貨表 identity_pointer=null、dispatch_enabled=false（Local 用，不改）。
+# 容器視圖只有 owner 明示 --copilot-enable 才翻開；dispatch_enabled=true 必須有 identity 指標，
+# 出貨表未定稿時帶入 crates/thala-daemon/src/agents/copilot.rs 的 COPILOT_IDENTITY_POINTER 候選值
+# （docs/m5-spikes.md SP3 第 5 點：真 JSONL 路徑由 F-COP8 實機輸出確認）。
+COPILOT_IDENTITY_POINTER = "assistant.message:/data/model"
+
+COPILOT_ENABLE_HELP = (
+    "容器視圖翻開 copilot 派工（dispatch_enabled=true，identity_pointer 未定稿時帶入候選 "
+    + COPILOT_IDENTITY_POINTER
+    + "）。前置：owner 已依 m5-owner-3a 啟用 copilot 非互動呼叫；用於 RC 上跑 F-COP8，"
+    "F-COP8 通過後 T1 凍結才可用 route_version=full。未給則維持出貨表停派。"
+    "discovery 回 owner_disabled 時 eligibility 與 launch recheck 仍拒派（F-COP2）。"
+    "出貨表本身不變。"
+)
+
+PI_ENABLE_HELP = (
+    "容器視圖翻開 pi 派工（dispatch_enabled=true）。依據：m4 §14.5 的 O-01 到位與 F-B7 實機證據"
+    "（anthropic profile）；google-vertex profile 另須 owner 填 provider_env 與 API budget（Q-A12），"
+    "實機驗收為 F-VTX8。未給則維持出貨表與映像預設停派。出貨表本身不變。"
+)
+
+
+def container_harness_table(table, codex_accepted=False, copilot_enabled=False, pi_enabled=False):
     """Return the container-deployment view of a shipped harness table."""
-    if table.get("harness") != "codex":
+    harness = table.get("harness")
+    if harness == "copilot":
+        if not copilot_enabled:
+            return table
+        pointer = table.get("identity_pointer") or COPILOT_IDENTITY_POINTER
+        return {**table, "dispatch_enabled": True, "identity_pointer": pointer}
+    if harness == "pi":
+        return {**table, "dispatch_enabled": True} if pi_enabled else table
+    if harness != "codex":
         return table
     argv = list(table["launch_argv"])
     index = argv.index("--sandbox")
@@ -114,7 +178,12 @@ def main() -> int:
     parser.add_argument("harness_dir", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path)
     parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    parser.add_argument("--copilot-enable", action="store_true", help=COPILOT_ENABLE_HELP)
+    parser.add_argument("--pi-enable", action="store_true", help=PI_ENABLE_HELP)
     parser.add_argument("--egress-allowlist", type=pathlib.Path, metavar="FILE")
+    parser.add_argument("--concurrency-limits", type=pathlib.Path, metavar="FILE")
+    parser.add_argument("--owner-git-identity", action="append", default=[], metavar="EMAIL")
+    parser.add_argument("--repo-id", default="", metavar="ID")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
     parser.add_argument("--forge-periodic-secs", type=int, default=3600)
@@ -128,6 +197,17 @@ def main() -> int:
             egress_allowlist = load_egress_allowlist(args.egress_allowlist)
         except ValueError as error:
             parser.error(f"invalid egress allowlist: {error}")
+    concurrency_limits = None
+    if args.concurrency_limits is not None:
+        try:
+            concurrency_limits = load_concurrency_limits(args.concurrency_limits)
+        except ValueError as error:
+            parser.error(f"invalid concurrency limits: {error}")
+    for identity in args.owner_git_identity:
+        if re.fullmatch(r"[^@\s]+@[^@\s]+", identity) is None:
+            parser.error("invalid --owner-git-identity (expected an email address)")
+    if args.repo_id != "" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.repo_id) is None:
+        parser.error("invalid --repo-id")
     for repo_slug in args.forge_repo:
         if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None:
             parser.error(f"invalid forge repo slug: {repo_slug!r}")
@@ -167,7 +247,14 @@ def main() -> int:
             raise SystemExit(
                 f"generate-default-config: missing shipped harness table: {table_path}"
             ) from None
-        harness_tables.append(container_harness_table(json.loads(table_json), codex_accepted))
+        harness_tables.append(
+            container_harness_table(
+                json.loads(table_json),
+                codex_accepted,
+                copilot_enabled=args.copilot_enable,
+                pi_enabled=args.pi_enable,
+            )
+        )
     config = {
         "paths": {
             "state_dir": "/state",
@@ -232,7 +319,7 @@ def main() -> int:
                 tier_entry("claude", "claude-sonnet-5-5", "tier3"),
             ] + ([tier_entry("codex", "gpt-6-luna", "tier1", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
         },
-        "repo_id": "",
+        "repo_id": args.repo_id,
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,
         "credential_poll_secs": 30,
@@ -291,6 +378,10 @@ def main() -> int:
     }
     if egress_allowlist is not None:
         config["egress_allowlist"] = egress_allowlist
+    if concurrency_limits is not None:
+        config["concurrency_limits"] = concurrency_limits
+    if args.owner_git_identity:
+        config["owner_git_identities"] = list(args.owner_git_identity)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0

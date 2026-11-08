@@ -1066,9 +1066,9 @@ def main():
     parser.add_argument("mode", nargs="?", choices=("host",))
     parser.add_argument("--prod")
     parser.add_argument("--egress-session", help="可選的核對值：操作者對本驅動印出的 CONTAINER= 容器執行 "
-                        "`thala-ctl m5 egress-capture start` 後，驅動自 .state 讀出 session；給了就必須相等")
+                        "`thala-ctl m5 egress-capture start` 後，驅動由 `.state` 的 container_addr 綁定本容器並讀出 session；給了就必須相等")
     parser.add_argument("--egress-wait-secs", type=float, default=180,
-                        help="容器起來後等待 capture session 檔出現的上限秒數（預設 180；逾時 FAILED 並清理容器）")
+                        help="容器起來後等待 `.state` 的 container_addr 對應本容器、且其 session 檔出現的上限秒數（預設 180；逾時 FAILED 並清理容器）")
     parser.add_argument("--allowlist", type=Path)
     parser.add_argument("--other-harness", choices=("claude", "pi"), default="claude")
     args = parser.parse_args()

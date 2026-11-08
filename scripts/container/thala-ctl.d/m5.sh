@@ -363,7 +363,7 @@ remedies = {
     "issue_supply": "以唯讀 token 對齊 m5-cohort open issue 與 docs/m5-exit/issues.json（≥ min_cohort_items＋skip_cap，登記不得含 m5-control issue）",
     "clock_skew": "對齊 host 與容器時鐘（差須 ≤2 秒）",
     "egress_sampler": "確認容器內 egress 取樣器最近 60 秒有樣本",
-    "trial_branch": "對齊凍結的 trial_branch／inject_branch tip 與 base commit，並補 BranchProtection 簽註",
+    "trial_branch": "專用 m5-trial：把 trial／inject／GitHub m5-trial 三個 tip 對齊凍結的 base_commit（免簽註）；既有分支：除 tip 對齊外，另需 subject_ref 為該分支名的 BranchProtection 簽註",
     "host_egress_capture": "thala-ctl m5 egress-capture status（最近 60 秒須有 conntrack 與 SNI）",
     "tier_coverage": "補齊 tier 表與合格 reviewer",
     "credential_scope": "thala-ctl sync-creds 離線形狀檢查，並補 CredentialScope 簽註",
@@ -386,16 +386,34 @@ PY
 }
 
 thala_ctl_m5_check_flaky() {
-  local merged="false"
-  local subject_pattern='m5-flaky-carryover.*WP-F|WP-F.*m5-flaky-carryover'
-  local history=""
+  # 不設固定歷史深度：只列出 merge commit，且只以「主旨」比對 WP-F 名稱（內文提及不算），
+  # 逐一以 merge-base --is-ancestor 確認在 HEAD 祖先鏈上。host 與容器兩側規則一致。
+  local merged="false" sha="" subject="" out=""
 
-  history="$(git log -n 500 --format='%s' 2>/dev/null || true)"
-  if printf '%s\n' "$history" | grep -Eq "$subject_pattern"; then
-    merged="true"
-  else
-    history="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c "git -C /git log -n 500 --format='%s' 2>/dev/null || true" 2>/dev/null || true)"
-    if printf '%s\n' "$history" | grep -Eq "$subject_pattern"; then
+  while IFS=' ' read -r sha subject; do
+    [[ -n "$sha" ]] || continue
+    case "$subject" in
+      *m5-flaky-carryover*WP-F* | *WP-F*m5-flaky-carryover*)
+        if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+          merged="true"
+          break
+        fi
+        ;;
+    esac
+  done < <(git log --all --merges --format='%H %s' 2>/dev/null || true)
+
+  if [[ "$merged" != "true" ]]; then
+    # 容器側以輸出內容（merged 字樣）判定，不依賴 docker exec 退出碼。
+    out="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c '
+      git -C /git log --all --merges --format="%H %s" 2>/dev/null | while read -r sha subject; do
+        case "$subject" in
+          *m5-flaky-carryover*WP-F* | *WP-F*m5-flaky-carryover*)
+            if git -C /git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then echo merged; break; fi
+            ;;
+        esac
+      done
+    ' 2>/dev/null || true)"
+    if [[ "$(printf '%s' "$out" | tail -n 1)" == "merged" ]]; then
       merged="true"
     fi
   fi
@@ -461,7 +479,9 @@ if not isinstance(jev, dict):
     sys.exit(0)
 
 cap = jev.get("monthly_cost_cap_micros")
-if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+if cap == "unlimited":
+    pass  # m5-owner-58：明示無上限（缺欄、0、其他字串仍拒絕）
+elif not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
     print("fail")
     sys.exit(0)
 
@@ -643,12 +663,14 @@ for row in rows:
       printf '%s' "$code" > "$work/in/follow_up_probe_status"
     fi
   fi
+  # 受管 repo 在容器內為 /git/repo（Dockerfile 的 /git 只是其父目錄）。
+  local managed_repo="/git/repo"
   if [[ -n "$trial_branch" ]]; then
-    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse "$trial_branch" 2>/dev/null || true)"
+    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C "$managed_repo" rev-parse "$trial_branch" 2>/dev/null || true)"
     printf '%s' "$value" > "$work/in/trial_branch_tip"
   fi
   if [[ -n "$inject_branch" ]]; then
-    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C /git rev-parse "$inject_branch" 2>/dev/null || true)"
+    value="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" git -C "$managed_repo" rev-parse "$inject_branch" 2>/dev/null || true)"
     printf '%s' "$value" > "$work/in/inject_branch_tip"
   fi
   if [[ -n "$repo" && -n "$trial_branch" ]]; then

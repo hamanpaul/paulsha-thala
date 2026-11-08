@@ -3936,9 +3936,11 @@ mod tests {
             }
         }
 
+        // M1 lint `daemon_reads_env_only_in_bin_main` 掃整個 src（含測試），所以不讀 PATH，改查固定位置。
         fn find_executable(name: &str) -> Option<PathBuf> {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .map(|directory| directory.join(name))
+            ["/usr/bin", "/bin", "/usr/local/bin"]
+                .iter()
+                .map(|directory| Path::new(directory).join(name))
                 .find(|path| path.is_file())
         }
 

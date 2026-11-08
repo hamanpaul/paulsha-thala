@@ -3634,23 +3634,42 @@ fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let repo_dir = &site.runtime.repo_dir;
 
     // 1. 在 repo_dir 下 commit WP-F
-    let git_commit = |msg: &str| {
-        let _ = Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(repo_dir)
-            .output();
-        let _ = Command::new("git")
-            .args(["config", "user.name", "test"])
-            .current_dir(repo_dir)
-            .output();
+    let git = |args: &[&str]| {
         let out = Command::new("git")
-            .args(["commit", "--allow-empty", "-m", msg])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .current_dir(repo_dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git commit failed: {:?}", out);
+        assert!(out.status.success(), "git {args:?} failed: {:?}", out);
     };
-    git_commit("merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）");
+    // 建立 side 分支並以 --no-ff 合併，產生真正的 merge commit（主旨符合 WP-F 樣式）。
+    let base = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        .unwrap();
+    let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+    git(&["checkout", "-q", "-b", "wpf-side"]);
+    git(&[
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-m",
+        "chore: wpf side work",
+    ]);
+    git(&["checkout", "-q", &base]);
+    git(&[
+        "merge",
+        "--no-ff",
+        "-q",
+        "-m",
+        "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）",
+        "wpf-side",
+    ]);
 
     // 2. 建立 JEV key (32 字元合格 shape)
     let host_dir = repo_dir.join("host");
@@ -9383,19 +9402,45 @@ fn m5_pre1_flaky_collector_has_no_fixed_history_depth() {
         .unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        // 以 fast-import 一次建立 700 個 commit，WP-F merge 位於第 1 個（其後 699 個）。
+        // 以 fast-import 一次建立約 700 個 commit：根 commit、side 分支 commit，
+        // 再於 main 建立真正的 merge commit（兩個 parent），其後接 697 個一般 commit。
+        // 正例：merge 主旨含 WP-F 名稱；反例：merge 只在內文提及 WP-F，主旨不符。
         let mut stream = String::new();
-        for i in 0..700 {
-            let msg = if i == 0 && with_wpf {
-                "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）".to_string()
-            } else {
-                format!("chore: filler {i}")
-            };
-            stream.push_str(&format!(
-                "commit refs/heads/main\ncommitter t <t@example.com> {} +0000\ndata {}\n{}\n\n",
+        let commit = |branch: &str, mark: Option<u32>, ts: u64, msg: &str, extra: &str| {
+            let mark_line = mark.map(|m| format!("mark :{m}\n")).unwrap_or_default();
+            format!(
+                "commit refs/heads/{branch}\n{mark_line}committer t <t@example.com> {ts} +0000\ndata {}\n{msg}\n{extra}\n",
+                msg.len()
+            )
+        };
+        stream.push_str(&commit("main", Some(1), 1_700_000_000, "chore: root", ""));
+        stream.push_str(&commit(
+            "side",
+            Some(2),
+            1_700_000_001,
+            "chore: side work",
+            "from :1\n",
+        ));
+        let merge_msg = if with_wpf {
+            "merge: wt/m5-core/m5-flaky-carryover（WP-F 不穩定測試定根因）".to_string()
+        } else {
+            "merge: unrelated side work\n\n內文提及 m5-flaky-carryover 與 WP-F 但主旨不符"
+                .to_string()
+        };
+        stream.push_str(&commit(
+            "main",
+            None,
+            1_700_000_002,
+            &merge_msg,
+            "from :1\nmerge :2\n",
+        ));
+        for i in 3..700u64 {
+            stream.push_str(&commit(
+                "main",
+                None,
                 1_700_000_000 + i,
-                msg.len(),
-                msg
+                &format!("chore: filler {i}"),
+                "",
             ));
         }
         let run_git = |args: &[&str], input: Option<&str>| {

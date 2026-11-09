@@ -570,9 +570,87 @@ thala_ctl_m5_collect_judgment_host_facts() {
   if [[ -n "$root" ]]; then
     egress_dir="$root/audit/egress"
   fi
-  raw="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" python3 -c '
+  raw="$(docker exec --user 23014 "${THALA_CONTAINER:-thala-runtime}" python3 -c '
 # WP18_JUDGMENT_HOST_FACTS
-import json, pathlib, pwd
+import json, os, pathlib, pwd
+
+def judgment_proxy_running(proc_root, port, expected_uid):
+    try:
+        port_hex = f"{port:04X}"
+        listeners = []
+        # Read /proc/net/tcp and /proc/net/tcp6 through proc_root for fixture substitution.
+        for table_name in ("tcp", "tcp6"):
+            lines = (proc_root / "net" / table_name).read_text(encoding="ascii").splitlines()[1:]
+            for line in lines:
+                fields = line.split()
+                if len(fields) < 10:
+                    return False
+                local = fields[1].rsplit(":", 1)
+                if len(local) != 2 or local[1].upper() != port_hex or fields[3] != "0A":
+                    continue
+                listeners.append((table_name, local[0].upper(), int(fields[7]), fields[9]))
+
+        # Exactly one IPv4 listener must own the configured port, and it must bind loopback.
+        if len(listeners) != 1:
+            return False
+        table_name, local_address, socket_uid, inode = listeners[0]
+        if (table_name != "tcp" or local_address != "0100007F"
+                or socket_uid != expected_uid or not inode.isdigit()):
+            return False
+
+        def proc_status(pid_path):
+            values = {}
+            for line in (pid_path / "status").read_text(encoding="ascii").splitlines():
+                key, separator, value = line.partition(":")
+                if separator:
+                    values[key] = value.strip()
+            return values
+
+        daemon_pids = set()
+        matching_pids = set()
+        socket_link = f"socket:[{inode}]"
+        for pid_path in proc_root.glob("[0-9]*"):
+            if not pid_path.name.isdigit():
+                continue
+            try:
+                process_name = (pid_path / "comm").read_text(encoding="ascii").strip()
+            except OSError:
+                # A process may exit while /proc is enumerated; it is not a live match.
+                continue
+
+            if process_name == "thala-daemon":
+                status = proc_status(pid_path)
+                if set(map(int, status["Uid"].split())) == {0}:
+                    daemon_pids.add(pid_path.name)
+                continue
+
+            if not process_name.startswith("thala-judgment"):
+                continue
+            status = proc_status(pid_path)
+            if set(map(int, status["Uid"].split())) != {expected_uid}:
+                continue
+            executable = os.path.basename(os.readlink(pid_path / "exe")).removesuffix(" (deleted)")
+            if executable != "thala-judgment-proxy" or status.get("State", "").startswith("Z"):
+                continue
+            owns_listener = False
+            for fd_path in (pid_path / "fd").glob("*"):
+                try:
+                    owns_listener = os.readlink(fd_path) == socket_link
+                except FileNotFoundError:
+                    # A concurrent connection may close while descriptors are enumerated.
+                    continue
+                if owns_listener:
+                    break
+            if owns_listener:
+                matching_pids.add((pid_path.name, int(status["PPid"])))
+
+        if len(daemon_pids) != 1 or len(matching_pids) != 1:
+            return False
+        _pid, parent_pid = next(iter(matching_pids))
+        return str(parent_pid) in daemon_pids
+    except (OSError, ValueError, KeyError, IndexError):
+        # Missing, malformed, or unreadable proc evidence is not evidence of a live proxy.
+        return False
 
 facts = {}
 config = None
@@ -600,21 +678,8 @@ if isinstance(config, dict):
         )
     port = config.get("judgment_proxy_port")
     if isinstance(port, int) and not isinstance(port, bool) and port == 39443:
-        listen = False
-        port_hex = f"{port:04X}"
-        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-            try:
-                for line in pathlib.Path(table).read_text(encoding="ascii").splitlines()[1:]:
-                    fields = line.split()
-                    if (len(fields) > 3 and fields[3] == "0A"
-                            and fields[1].rsplit(":", 1)[-1].upper() == port_hex):
-                        listen = True
-                        break
-            except OSError:
-                continue
-            if listen:
-                break
-        facts["judgment_proxy_running"] = listen
+        facts["judgment_proxy_running"] = judgment_proxy_running(
+            pathlib.Path("/proc"), port, 23014)
 
 for key, uid in (("judgment_uid_present", 23013),
                  ("judgment_proxy_uid_present", 23014)):

@@ -481,6 +481,116 @@ class M5TaintedCredentialShapeRegressions(unittest.TestCase):
                 self.assertTrue(tainted(credential))
 
 
+class JudgmentProxyListenerRegressions(unittest.TestCase):
+    def load_listener_check(self):
+        source = M5_CTL_SCRIPT.read_text(encoding="utf-8")
+        start = source.index("def judgment_proxy_running(")
+        end = source.index("\nfacts = {}", start)
+        namespace = {"os": os, "pathlib": __import__("pathlib")}
+        exec(source[start:end], namespace)
+        return namespace["judgment_proxy_running"]
+
+    def make_proc_fixture(self, root, listeners):
+        proc = Path(root) / "proc"
+        (proc / "net").mkdir(parents=True)
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        tcp_rows = []
+        tcp6_rows = []
+        port_hex = f"{39443:04X}"
+        for address, uid, inode, family in listeners:
+            row = (f"   0: {address}:{port_hex} 00000000:0000 0A 00000000:00000000 "
+                   f"00:00000000 00000000 {uid} 0 {inode}\n")
+            (tcp_rows if family == "tcp" else tcp6_rows).append(row)
+        (proc / "net" / "tcp").write_text(header + "".join(tcp_rows), encoding="ascii")
+        (proc / "net" / "tcp6").write_text(header + "".join(tcp6_rows), encoding="ascii")
+
+        pid = proc / "100"
+        (pid / "fd").mkdir(parents=True)
+        (pid / "status").write_text(
+            "Name:\tthala-judgment-p\nPid:\t100\nPPid:\t1\nUid:\t23014\t23014\t23014\t23014\n",
+            encoding="ascii")
+        (pid / "comm").write_text("thala-judgment-\n", encoding="ascii")
+        (pid / "exe").symlink_to("/opt/thala/bin/thala-judgment-proxy")
+        (pid / "fd" / "3").symlink_to("socket:[111]")
+
+        parent = proc / "1"
+        parent.mkdir()
+        (parent / "status").write_text(
+            "Name:\tthala-daemon\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\n",
+            encoding="ascii")
+        (parent / "comm").write_text("thala-daemon\n", encoding="ascii")
+        (parent / "exe").symlink_to("/opt/thala/bin/thala-daemon")
+        return proc
+
+    def test_m5_wp18_judgment_proxy_requires_unique_loopback_owned_live_supervised_process(self):
+        check = self.load_listener_check()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            proc = self.make_proc_fixture(root, [("0100007F", 23014, 111, "tcp")])
+            self.assertTrue(check(proc, 39443, 23014))
+
+            invalid_listeners = {
+                "wrong_uid_loopback": [("0100007F", 24100, 111, "tcp")],
+                "wrong_uid_wildcard": [("00000000", 24100, 111, "tcp")],
+                "wildcard_proxy_uid": [("00000000", 23014, 111, "tcp")],
+                "duplicate_listener": [
+                    ("0100007F", 23014, 111, "tcp"),
+                    ("00000000", 23014, 222, "tcp"),
+                ],
+                "ipv6_listener": [("00000000000000000000000000000000", 23014, 111, "tcp6")],
+                "ipv6_duplicate_listener": [
+                    ("0100007F", 23014, 111, "tcp"),
+                    ("00000000000000000000000000000000", 23014, 222, "tcp6"),
+                ],
+            }
+            for name, listeners in invalid_listeners.items():
+                with self.subTest(name=name), tempfile.TemporaryDirectory() as case_dir:
+                    case_proc = self.make_proc_fixture(Path(case_dir), listeners)
+                    self.assertFalse(check(case_proc, 39443, 23014))
+
+            for table in ("tcp", "tcp6"):
+                with self.subTest(read_failure=table), tempfile.TemporaryDirectory() as case_dir:
+                    case_proc = self.make_proc_fixture(
+                        Path(case_dir), [("0100007F", 23014, 111, "tcp")])
+                    (case_proc / "net" / table).unlink()
+                    self.assertFalse(check(case_proc, 39443, 23014))
+
+    def test_m5_wp18_judgment_proxy_requires_live_proxy_executable_under_daemon(self):
+        check = self.load_listener_check()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proc = self.make_proc_fixture(
+                Path(temp_dir), [("0100007F", 23014, 111, "tcp")])
+            status = proc / "100" / "status"
+            status.write_text(status.read_text(encoding="ascii").replace(
+                "Uid:\t23014\t23014\t23014\t23014",
+                "Uid:\t24100\t24100\t24100\t24100"), encoding="ascii")
+            self.assertFalse(check(proc, 39443, 23014))
+
+            status.write_text(status.read_text(encoding="ascii").replace(
+                "Uid:\t24100\t24100\t24100\t24100",
+                "Uid:\t23014\t23014\t23014\t23014"), encoding="ascii")
+            (proc / "100" / "exe").unlink()
+            (proc / "100" / "exe").symlink_to("/opt/thala/bin/some-other-listener")
+            self.assertFalse(check(proc, 39443, 23014))
+
+            (proc / "100" / "exe").unlink()
+            (proc / "100" / "exe").symlink_to("/opt/thala/bin/thala-judgment-proxy")
+            (proc / "1" / "comm").write_text("not-the-daemon\n", encoding="ascii")
+            self.assertFalse(check(proc, 39443, 23014))
+
+    def test_m5_wp18_collection_runs_as_root_and_uses_supervised_listener_result(self):
+        source = M5_CTL_SCRIPT.read_text(encoding="utf-8")
+        start = source.index("# WP18_JUDGMENT_HOST_FACTS")
+        end = source.index("2>/dev/null || true)\"", start)
+        collector = source[start:end]
+        function_start = source.index("thala_ctl_m5_collect_judgment_host_facts() {")
+        function_end = source.index("\n}", function_start)
+        function = source[function_start:function_end]
+        self.assertIn('docker exec --user 23014 "${THALA_CONTAINER:-thala-runtime}"', function)
+        self.assertIn('facts["judgment_proxy_running"] = judgment_proxy_running(', collector)
+        self.assertIn('pathlib.Path("/proc"), port, 23014', collector)
+
+
 class CodexRcRegressions(unittest.TestCase):
     def test_m5_wp18_evidence_outputs_contain_no_credential_shapes(self):
         token_shapes = re.compile(

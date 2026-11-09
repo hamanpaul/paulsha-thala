@@ -4117,7 +4117,7 @@ fn m5_iso_mount_two_leased_uids_cannot_read_each_others_skill_mount() {
     let skill_cache_root = root.join("fixture-skill-cache");
     let mount_root = root.join("skill-mounts");
     fs::create_dir_all(skills_root.join("fixture-skill")).unwrap();
-    fs::create_dir(&mount_root).unwrap();
+    fs::create_dir_all(&mount_root).unwrap();
     chmod(&mount_root, 0o755);
     config.paths.skill_mount_root = mount_root.display().to_string();
     fs::write(

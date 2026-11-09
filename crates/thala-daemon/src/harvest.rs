@@ -501,7 +501,7 @@ fn harvest_job_with_throttle_fence(
                 &job.agent_model,
                 &result.outcome,
                 now,
-                !launch_uses_fake_harness(&launch),
+                launch_source_verification(&launch) == LaunchSourceVerification::Real,
             )
         })
         .flatten();
@@ -1186,27 +1186,40 @@ fn capability_after_job_checked(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchSourceVerification {
+    Real,
+    Fake,
+    Unknown,
+}
+
 /// Fake CI harnesses are root-owned launch executables whose generated wrappers exec the
-/// immutable fake harness binary. The wrapper sets THALA_FAKE_AS only in its child environment,
-/// so that variable is absent from the persisted container launch environment; inspect the
-/// durable argv[0] source as well as honoring the host test hook.
-fn launch_uses_fake_harness(launch: &thala_domain::job::LaunchRecord) -> bool {
-    if launch
-        .env
-        .get("THALA_FAKE_AS")
-        .is_some_and(|fake| fake == &launch.agent_model.harness)
-    {
-        return true;
+/// immutable fake harness binary. Keep the persisted launch identity (`argv[0]`) as the source
+/// of truth; if that source cannot be read at harvest time, do not infer a real launch.
+fn launch_source_verification(
+    launch: &thala_domain::job::LaunchRecord,
+) -> LaunchSourceVerification {
+    if let Some(fake) = launch.env.get("THALA_FAKE_AS") {
+        return if fake == &launch.agent_model.harness {
+            LaunchSourceVerification::Fake
+        } else {
+            LaunchSourceVerification::Unknown
+        };
     }
     let Some(executable) = launch.argv.first() else {
-        return false;
+        return LaunchSourceVerification::Unknown;
     };
     let Ok(source) = read_limited_nofollow(Path::new(executable), 64 * 1024) else {
-        return false;
+        return LaunchSourceVerification::Unknown;
     };
-    source
+    if source
         .windows(b"/opt/harness/libexec/thala-fake-harness".len())
         .any(|window| window == b"/opt/harness/libexec/thala-fake-harness")
+    {
+        LaunchSourceVerification::Fake
+    } else {
+        LaunchSourceVerification::Real
+    }
 }
 
 fn prepare_harvest_evidence(
@@ -3536,7 +3549,10 @@ mod tests {
             build_input: None,
         };
 
-        assert!(launch_uses_fake_harness(&launch));
+        assert_eq!(
+            launch_source_verification(&launch),
+            LaunchSourceVerification::Fake
+        );
         assert!(capability_after_job_checked(
             None,
             &copilot,
@@ -3544,7 +3560,75 @@ mod tests {
                 payload: serde_json::Value::Null,
             },
             1_000,
-            !launch_uses_fake_harness(&launch),
+            launch_source_verification(&launch) == LaunchSourceVerification::Real,
+        )
+        .is_none());
+
+        let real_executable = directory.path().join("real-copilot");
+        fs::write(&real_executable, "#!/bin/sh\nexec copilot \"$@\"\n").unwrap();
+        let mut real_source = launch.clone();
+        real_source.argv[0] = real_executable.to_string_lossy().into_owned();
+        assert_eq!(
+            launch_source_verification(&real_source),
+            LaunchSourceVerification::Real
+        );
+        let real_evidence = capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_001,
+            launch_source_verification(&real_source) == LaunchSourceVerification::Real,
+        )
+        .expect("verified real Copilot job records capability evidence");
+        let SnapshotBody::AgentCapability { discovered, .. } = real_evidence else {
+            panic!("expected capability evidence");
+        };
+        let copilot_record = discovered
+            .iter()
+            .find(|record| record.harness == HarnessKind::Copilot)
+            .expect("verified Copilot discovery record");
+        assert_eq!(copilot_record.login, LoginState::LoggedIn);
+        assert!(copilot_record
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+
+        let mut missing_source = launch.clone();
+        missing_source.argv[0] = directory
+            .path()
+            .join("removed-copilot-wrapper")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            launch_source_verification(&missing_source),
+            LaunchSourceVerification::Unknown
+        );
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_002,
+            launch_source_verification(&missing_source) == LaunchSourceVerification::Real,
+        )
+        .is_none());
+
+        let mut unreadable_source = launch;
+        unreadable_source.argv[0] = directory.path().to_string_lossy().into_owned();
+        assert_eq!(
+            launch_source_verification(&unreadable_source),
+            LaunchSourceVerification::Unknown
+        );
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_003,
+            launch_source_verification(&unreadable_source) == LaunchSourceVerification::Real,
         )
         .is_none());
     }

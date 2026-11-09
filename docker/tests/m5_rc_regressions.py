@@ -401,7 +401,7 @@ class M5TaintedCredentialShapeRegressions(unittest.TestCase):
             "ghp_" + "a" * 30,
             "github_pat_" + "a" * 20,
             "AIza" + "a" * 35,
-            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN RSA " + "PRIVATE KEY-----",  # 拆開字面值，避免 R-21 掃描把測試資料當真私鑰
         ):
             with self.subTest(credential=credential[:12]):
                 self.assertTrue(tainted(credential))

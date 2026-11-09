@@ -288,6 +288,24 @@ pub fn merge_discovery(
             fresh.login_failure_valid_until_unix = previous.login_failure_valid_until_unix;
         }
     }
+    let discovery_failed = !fresh.cli_present
+        || fresh.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled)
+        || (fresh.version.is_none() && !fresh.signals.contains(&DiscoverySignalKind::CliVersion));
+    if fresh.login == LoginState::Unknown
+        && !discovery_failed
+        && prev
+            .filter(|previous| {
+                previous.harness == fresh.harness
+                    && previous.login == LoginState::LoggedIn
+                    && previous
+                        .signals
+                        .contains(&DiscoverySignalKind::RealJobResult)
+            })
+            .is_some()
+    {
+        fresh.login = LoginState::LoggedIn;
+        fresh.signals.insert(DiscoverySignalKind::RealJobResult);
+    }
     fresh
 }
 
@@ -1032,6 +1050,87 @@ pub fn cancel_targets(
 #[cfg(test)]
 mod m5_agent_tests {
     use super::*;
+
+    fn discovery_record(
+        login: LoginState,
+        signals: BTreeSet<DiscoverySignalKind>,
+    ) -> DiscoveryRecord {
+        DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("1.0.92".into()),
+            available_models: vec!["mai-code-1.1-flash".into()],
+            login,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals,
+            observed_unix: 1,
+            login_failure_valid_until_unix: None,
+        }
+    }
+
+    #[test]
+    fn m5_real_job_login_and_signal_survive_unknown_discovery() {
+        let previous = discovery_record(
+            LoginState::LoggedIn,
+            BTreeSet::from([DiscoverySignalKind::RealJobResult]),
+        );
+        let fresh = discovery_record(LoginState::Unknown, BTreeSet::new());
+
+        let merged = merge_discovery(Some(&previous), fresh, 600);
+
+        assert_eq!(merged.login, LoginState::LoggedIn);
+        assert!(merged.signals.contains(&DiscoverySignalKind::RealJobResult));
+    }
+
+    #[test]
+    fn m5_real_job_login_is_downgraded_when_cli_disappears() {
+        let previous = discovery_record(
+            LoginState::LoggedIn,
+            BTreeSet::from([DiscoverySignalKind::RealJobResult]),
+        );
+        let mut fresh = discovery_record(LoginState::Unknown, BTreeSet::new());
+        fresh.cli_present = false;
+        fresh.version = None;
+        fresh.available_models.clear();
+
+        let merged = merge_discovery(Some(&previous), fresh, 600);
+
+        assert_eq!(merged.login, LoginState::Unknown);
+        assert!(!merged.signals.contains(&DiscoverySignalKind::RealJobResult));
+    }
+
+    #[test]
+    fn m5_real_job_login_is_downgraded_when_version_probe_fails() {
+        let previous = discovery_record(
+            LoginState::LoggedIn,
+            BTreeSet::from([DiscoverySignalKind::RealJobResult]),
+        );
+        let mut fresh = discovery_record(LoginState::Unknown, BTreeSet::new());
+        fresh.version = None;
+        fresh.signals.clear();
+
+        let merged = merge_discovery(Some(&previous), fresh, 600);
+
+        assert_eq!(merged.login, LoginState::Unknown);
+        assert!(!merged.signals.contains(&DiscoverySignalKind::RealJobResult));
+    }
+
+    #[test]
+    fn m5_real_job_login_is_downgraded_when_owner_disables_harness() {
+        let previous = discovery_record(
+            LoginState::LoggedIn,
+            BTreeSet::from([DiscoverySignalKind::RealJobResult]),
+        );
+        let mut fresh = discovery_record(LoginState::Unknown, BTreeSet::new());
+        fresh.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
+
+        let merged = merge_discovery(Some(&previous), fresh, 600);
+
+        assert_eq!(merged.login, LoginState::Unknown);
+        assert!(!merged.signals.contains(&DiscoverySignalKind::RealJobResult));
+    }
 
     fn profile(name: &str, endpoint: ApiEndpointKind, models: &[&str]) -> ApiProfileRecord {
         ApiProfileRecord {

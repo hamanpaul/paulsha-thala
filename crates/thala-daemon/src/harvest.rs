@@ -501,6 +501,10 @@ fn harvest_job_with_throttle_fence(
                 &job.agent_model,
                 &result.outcome,
                 now,
+                !launch
+                    .env
+                    .get("THALA_FAKE_AS")
+                    .is_some_and(|fake| fake == &job.agent_model.harness),
             )
         })
         .flatten();
@@ -1113,11 +1117,17 @@ fn capability_after_job(
     model: &thala_domain::authorization::AgentModel,
     outcome: &JobOutcome,
     now: u64,
+    real_job: bool,
 ) -> Option<SnapshotBody> {
+    if !real_job {
+        return None;
+    }
     let harness = match model.harness.as_str() {
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
+        "pi" => HarnessKind::Pi,
+        "copilot" => HarnessKind::Copilot,
         _ => return None,
     };
     let (available, mut discovered) = match current {
@@ -1147,6 +1157,11 @@ fn capability_after_job(
         }
         JobOutcome::Completed { .. } => {
             record.signals.insert(DiscoverySignalKind::RealJobResult);
+            if matches!(harness, HarnessKind::Copilot | HarnessKind::Pi) {
+                record.cli_present = true;
+                record.login = LoginState::LoggedIn;
+                record.login_failure_valid_until_unix = None;
+            }
         }
         _ => return None,
     }
@@ -3422,23 +3437,120 @@ mod tests {
     }
 
     #[test]
-    fn capability_after_job_does_not_discover_pi_from_job_outcomes() {
+    fn capability_after_fake_copilot_job_does_not_create_real_job_evidence() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+
+        assert!(capability_after_job(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn capability_after_real_copilot_job_sets_login_and_survives_discovery() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+
+        let harvested = capability_after_job(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            true,
+        )
+        .expect("a real completed copilot job updates capability");
+        let SnapshotBody::AgentCapability { discovered, .. } = harvested else {
+            unreachable!("capability update preserves its body kind")
+        };
+        let previous = discovered
+            .into_iter()
+            .find(|record| record.harness == HarnessKind::Copilot)
+            .unwrap();
+        assert_eq!(previous.login, LoginState::LoggedIn);
+        assert!(previous
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+
+        let mut fresh = crate::discovery::empty_discovery(HarnessKind::Copilot);
+        fresh.cli_present = true;
+        fresh.version = Some("1.0.92".into());
+        fresh.signals.insert(DiscoverySignalKind::CliVersion);
+        let merged = thala_domain::agent::merge_discovery(Some(&previous), fresh, 1_600);
+        assert_eq!(merged.login, LoginState::LoggedIn);
+        assert!(merged.signals.contains(&DiscoverySignalKind::RealJobResult));
+    }
+
+    #[test]
+    fn capability_after_real_auth_failure_downgrades_copilot_login() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+
+        let successful = capability_after_job(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            900,
+            true,
+        )
+        .expect("a real completed copilot job updates capability");
+        let updated = capability_after_job(
+            Some(&successful),
+            &copilot,
+            &JobOutcome::Failed(FailureClass::Auth),
+            1_000,
+            true,
+        )
+        .expect("auth failure updates capability");
+        let SnapshotBody::AgentCapability { discovered, .. } = updated else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert_eq!(discovered[0].login, LoginState::LoggedOut);
+        assert!(discovered[0]
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+    }
+
+    #[test]
+    fn capability_after_real_pi_job_sets_login_and_signal() {
         let pi = AgentModel {
             harness: "pi".into(),
             model: "api-model".into(),
         };
 
-        assert_eq!(
-            capability_after_job(
-                None,
-                &pi,
-                &JobOutcome::Completed {
-                    payload: serde_json::Value::Null,
-                },
-                1_000,
-            ),
-            None
-        );
+        let updated = capability_after_job(
+            None,
+            &pi,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            true,
+        )
+        .expect("a real completed pi job updates capability");
+        let SnapshotBody::AgentCapability { discovered, .. } = updated else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert_eq!(discovered[0].login, LoginState::LoggedIn);
+        assert!(discovered[0]
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
     }
 
     #[test]
@@ -3449,6 +3561,7 @@ mod tests {
             &model,
             &JobOutcome::Failed(FailureClass::Auth),
             1_000,
+            true,
         )
         .expect("Auth failure updates capability");
         let SnapshotBody::AgentCapability {
@@ -3473,6 +3586,7 @@ mod tests {
                 payload: serde_json::Value::Null,
             },
             1_000,
+            true,
         )
         .expect("successful real job updates capability");
         let SnapshotBody::AgentCapability { discovered, .. } = updated else {

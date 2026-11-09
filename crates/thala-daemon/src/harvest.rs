@@ -3484,6 +3484,137 @@ mod tests {
         assert_eq!(discovered[0].observed_unix, 1_000);
     }
 
+    fn version_only_discovery(
+        harness: HarnessKind,
+        model: &str,
+    ) -> thala_domain::agent::DiscoveryRecord {
+        thala_domain::agent::DiscoveryRecord {
+            harness,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("test".into()),
+            available_models: vec![model.into()],
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+            observed_unix: 10,
+            login_failure_valid_until_unix: None,
+        }
+    }
+
+    #[test]
+    fn t1_g1_completed_copilot_job_records_real_job_result() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let completed = JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        };
+        let current = SnapshotBody::AgentCapability {
+            available: vec![copilot.clone()],
+            discovered: vec![version_only_discovery(
+                HarnessKind::Copilot,
+                &copilot.model,
+            )],
+        };
+
+        let updated = capability_after_job(Some(&current), &copilot, &completed, 1_000)
+            .expect("完成的 copilot 真 job 必須更新 capability");
+        let SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } = updated
+        else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert_eq!(available, vec![copilot.clone()]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].harness, HarnessKind::Copilot);
+        assert!(discovered[0].cli_present);
+        assert_eq!(
+            discovered[0].signals,
+            BTreeSet::from([
+                DiscoverySignalKind::CliVersion,
+                DiscoverySignalKind::RealJobResult
+            ])
+        );
+        assert_eq!(discovered[0].observed_unix, 1_000);
+
+        // 與 codex／claude／agy 同口徑：Auth 失敗把 copilot 標為登出一小時並移出 available。
+        let logged_out = capability_after_job(
+            Some(&current),
+            &copilot,
+            &JobOutcome::Failed(FailureClass::Auth),
+            1_000,
+        )
+        .expect("copilot Auth 失敗必須更新 capability");
+        let SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } = logged_out
+        else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert!(available.is_empty());
+        assert_eq!(discovered[0].login, LoginState::LoggedOut);
+        assert_eq!(discovered[0].login_failure_valid_until_unix, Some(4_600));
+    }
+
+    #[test]
+    fn t1_g1_completed_pi_job_adds_real_job_result_to_existing_pi_record_only() {
+        let pi = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        let completed = JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        };
+        let mut pi_record = version_only_discovery(HarnessKind::Pi, &pi.model);
+        pi_record.login = LoginState::LoggedIn;
+        let current = SnapshotBody::AgentCapability {
+            available: vec![pi.clone()],
+            discovered: vec![pi_record],
+        };
+
+        let updated = capability_after_job(Some(&current), &pi, &completed, 1_000)
+            .expect("既有 pi discovery 紀錄在真 job 完成後必須帶 RealJobResult");
+        let SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } = updated
+        else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert_eq!(available, vec![pi.clone()]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].login, LoginState::LoggedIn);
+        assert!(discovered[0]
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+
+        // pi 的登入由各 API profile 的 key 檔判定：單一 job 的 Auth 失敗不把整個 pi harness 登出。
+        assert_eq!(
+            capability_after_job(
+                Some(&current),
+                &pi,
+                &JobOutcome::Failed(FailureClass::Auth),
+                1_000,
+            ),
+            None
+        );
+        // 沒有 pi discovery 紀錄時不從 job 結果捏造一筆（M4 既有行為）。
+        let without_pi = SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: Vec::new(),
+        };
+        assert_eq!(
+            capability_after_job(Some(&without_pi), &pi, &completed, 1_000),
+            None
+        );
+    }
+
     #[test]
     fn f_w10_unregistered_worktrees_are_included_in_workspace_check() {
         use thala_domain::ids::JobId;

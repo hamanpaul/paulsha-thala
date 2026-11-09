@@ -404,14 +404,14 @@ fn is_source_issue_key(key: &CohortItemKey) -> bool {
 }
 
 /// §1.7 第 17 項：host 給五個原始事實，DB 部分由 store facts 判定；任一缺值或讀取失敗即 Fail。
-/// 最近 24 小時需有放行代理事件支撐、且上游位址對得上 host 外連紀錄的 `answer`；
-/// 同期不得有代理拒絕列，取樣器不得有 judgment UID 的非 loopback 連線（繞過代理）。
+/// 有 active 凍結後，最近 24 小時需有放行代理事件支撐、且上游位址對得上 host 外連紀錄的 `answer`；
+/// 凍結前尚無 JEV 輸入時只對缺 answer 記 Note。任一階段同期不得有代理拒絕列，取樣器不得有 judgment UID 繞過代理。
 fn judgment_readiness(
     host: &HostFacts,
     facts: &StoreFacts,
     now_unix_ms: Option<u64>,
 ) -> (ReadinessOutcomeKind, String) {
-    use ReadinessOutcomeKind::{Fail, Pass};
+    use ReadinessOutcomeKind::{Fail, Note, Pass};
     const WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
     const JUDGMENT_UID: u32 = 23_013;
     let fail = |detail: &str| (Fail, detail.to_owned());
@@ -454,9 +454,6 @@ fn judgment_readiness(
                 })
             })
     });
-    if !answered {
-        return fail("最近 24 小時沒有放行代理事件支撐且上游位址對得上 host 外連紀錄的 answer");
-    }
     if proxies
         .iter()
         .any(|event| event.refusal.is_some() && event.opened_unix_ms >= cutoff)
@@ -472,6 +469,15 @@ fn judgment_readiness(
     });
     if bypass {
         return fail("取樣器偵測到 judgment UID 繞過代理（JudgmentProxyBypass）");
+    }
+    if !answered {
+        if facts.freeze.is_none() {
+            return (
+                Note,
+                "尚無 active 凍結，最近 24 小時 answer 將於安裝後由 preflight／watch 複查".into(),
+            );
+        }
+        return fail("最近 24 小時沒有放行代理事件支撐且上游位址對得上 host 外連紀錄的 answer");
     }
     (
         Pass,
@@ -1668,6 +1674,45 @@ mod tests {
     }
 
     #[test]
+    fn m5_wp18_g8_judgment_missing_answer_before_freeze_is_note_but_refusals_and_bypass_fail() {
+        use ReadinessOutcomeKind::{Fail, Note};
+        let no_answer = || StoreFacts {
+            judgment_calls: Some(vec![]),
+            judgment_proxy_events: Some(vec![]),
+            ..StoreFacts::default()
+        };
+        assert_eq!(
+            judgment_outcome(judgment_host(), &no_answer()),
+            Note,
+            "before active freeze, answer is pending first JEV-driven work"
+        );
+
+        let mut refused = no_answer();
+        refused.judgment_proxy_events = Some(vec![proxy_event("pe-refused", true, NOW)]);
+        assert_eq!(
+            judgment_outcome(judgment_host(), &refused),
+            Fail,
+            "a recent proxy refusal still fails before freeze"
+        );
+
+        let mut bypass = no_answer();
+        bypass.egress_samples.push(EgressSampleRecord {
+            local_addr: None,
+            job: None,
+            proto: "tcp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms: NOW,
+            remote_addr: "192.0.2.9:443".into(),
+            uid: Some(23_013),
+        });
+        assert_eq!(
+            judgment_outcome(judgment_host(), &bypass),
+            Fail,
+            "a proxy bypass still fails before freeze"
+        );
+    }
+
+    #[test]
     fn m5_pre1_judgment_item17_missing_or_false_raw_fact_fails() {
         use ReadinessOutcomeKind::Fail;
         for field in [
@@ -1688,12 +1733,16 @@ mod tests {
         }
         let mut wrong_addr = judgment_host();
         wrong_addr["judgment_upstream_addrs"] = serde_json::json!(["198.51.100.1:443"]);
-        assert_eq!(judgment_outcome(wrong_addr, &good_store()), Fail);
+        assert_eq!(
+            judgment_outcome(wrong_addr, &good_store()),
+            ReadinessOutcomeKind::Note,
+            "before freeze, an answer that cannot be matched to host evidence is still pending"
+        );
     }
 
     #[test]
     fn m5_pre1_judgment_item17_store_fact_counterexamples_fail() {
-        use ReadinessOutcomeKind::Fail;
+        use ReadinessOutcomeKind::{Fail, Note};
         let mutate = |f: &dyn Fn(&mut StoreFacts)| {
             let mut store = good_store();
             f(&mut store);
@@ -1707,20 +1756,20 @@ mod tests {
         );
         assert_eq!(
             mutate(&|s| s.judgment_calls = Some(vec![])),
-            Fail,
-            "沒有 answer"
+            Note,
+            "尚未凍結時沒有 answer"
         );
         assert_eq!(
             mutate(&|s| s.judgment_calls = Some(vec![answer_call(None, NOW - 1_000)])),
-            Fail,
-            "answer 沒有代理事件"
+            Note,
+            "尚未凍結時 answer 沒有可配對代理事件"
         );
         assert_eq!(
             mutate(
                 &|s| s.judgment_calls = Some(vec![answer_call(Some("pe-1"), NOW - 25 * 3_600_000)])
             ),
-            Fail,
-            "answer 超過 24 小時"
+            Note,
+            "尚未凍結時沒有 24 小時內 answer"
         );
         assert_eq!(
             mutate(&|s| s.judgment_proxy_events = Some(vec![proxy_event("pe-1", true, NOW)])),

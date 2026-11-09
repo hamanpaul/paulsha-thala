@@ -486,10 +486,10 @@ thala_ctl_m5_check_judgment() {
     fi
   fi
 
-  # 2. 容器內檢查：daemon 設定 (judgment_providers, shadow_routes)、DB 呼叫紀錄 (24h 內 answer)
+  # 2. 第 3 項只檢查 daemon 設定；第 17 項的 DB answer／拒絕／繞過由 daemon 的 store facts 判定。
   local result=""
   result="$(docker exec -i --user thala-core "${THALA_CONTAINER:-thala-runtime}" python3 - 2>/dev/null <<'PY' || true
-import json, os, pathlib, sqlite3, sys, time
+import json, os, sys
 
 cfg_path = "/etc/thala/daemon.json" if os.path.exists("/etc/thala/daemon.json") else "/opt/thala/daemon.default.json"
 if not os.path.isfile(cfg_path):
@@ -535,45 +535,7 @@ if not all(routes.get(p) == "jev" for p in expected_points):
     print("fail")
     sys.exit(0)
 
-db_path = "/state/state.db"
-if not os.path.isfile(db_path):
-    print("fail")
-    sys.exit(0)
-
-try:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='judgment_provider_calls'")
-    if not cursor.fetchone():
-        print("fail")
-        sys.exit(0)
-
-    cutoff_ms = int((time.time() - 86400) * 1000)
-    # answer 必須綁放行（refusal IS NULL）的代理事件；代理事件表缺席視為 schema 損壞，直接失敗。
-    cursor.execute(
-        "SELECT count(*) FROM judgment_provider_calls c JOIN judgment_proxy_events e ON e.event_id = c.proxy_event_id "
-        "WHERE c.outcome = 'answer' AND c.started_unix_ms >= ? AND e.refusal IS NULL",
-        (cutoff_ms,),
-    )
-    row = cursor.fetchone()
-    count = row[0] if row else 0
-    if count < 1:
-        print("fail")
-        sys.exit(0)
-
-    cursor.execute(
-        "SELECT count(*) FROM judgment_proxy_events WHERE refusal IS NOT NULL AND opened_unix_ms >= ?",
-        (cutoff_ms,),
-    )
-    rej = cursor.fetchone()
-    if rej and rej[0] > 0:
-        print("fail")
-        sys.exit(0)
-
-    print("ok")
-except Exception:
-    print("fail")
-    sys.exit(0)
+print("ok")
 PY
 )"
 

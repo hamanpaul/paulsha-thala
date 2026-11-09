@@ -3615,7 +3615,7 @@ fn m5_pre1_judgment_provider_decided_from_store_facts() {
     for (db, expect) in [
         (JudgmentDb::Answer, "pass"),
         (JudgmentDb::AnswerWithOldRefusedProxy, "pass"),
-        (JudgmentDb::NoAnswer, "fail"),
+        (JudgmentDb::NoAnswer, "note"),
         (JudgmentDb::AnswerWithRefusedProxy, "fail"),
         (JudgmentDb::AnswerWithoutProxyTable, "fail"),
     ] {
@@ -3995,42 +3995,49 @@ exec(compile(program, "<container judgment check>", "exec"))
     assert_eq!(view["ready"], false);
     assert_eq!(preflight_check(&view, "credentials").0, "fail");
 
-    // 失敗鏈路 C：金鑰存在但 DB 沒有近期 answer，真正的檢查程式必須拒絕。
+    // G8：JEV 憑證／設定只餵第 3 項；active freeze 後近期 answer 由第 17 項拒絕。
     let fail_facts_c = run_collector(repo_dir, Some(&host_dir), JudgmentDb::NoAnswer);
     assert_eq!(
         fail_facts_c.get("judgment"),
-        Some(&json!(false)),
-        "缺少 answer 時 collector 應產出 false: {fail_facts_c}"
+        Some(&json!(true)),
+        "有 JEV 金鑰與設定時 collector 不應要求先有 answer: {fail_facts_c}"
     );
-    let mut host_fail_c = host.clone();
+    // Use a separate installed-freeze store without an answer; `preflight_host` seeds an answer
+    // for its normal ready-path fixture, so use the raw HostFacts builder here.
+    let site_without_answer = Site::new(true);
+    let bundle_without_answer = FreezeBundle::valid(&site_without_answer);
+    let (installed, rows) = attempt(&site_without_answer, &bundle_without_answer);
+    assert_installed(&installed, rows, "G8 active freeze without JEV answer");
+    record_egress_sample(&site_without_answer, unix_ms());
+    let mut host_fail_c = preflight_host_facts(&site_without_answer);
+    host_fail_c["flaky_prerequisite_merged"] = collector_facts["flaky_prerequisite_merged"].clone();
     host_fail_c["judgment"] = fail_facts_c["judgment"].clone();
-    let output = run_preflight(&site, &host_fail_c.to_string(), true);
+    let output = run_preflight(&site_without_answer, &host_fail_c.to_string(), true);
     assert_eq!(output.status.code(), Some(3));
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(view["ready"], false);
-    assert_eq!(preflight_check(&view, "credentials").0, "fail");
+    assert_eq!(preflight_check(&view, "credentials").0, "pass", "{view}");
+    assert_eq!(
+        preflight_check(&view, "judgment_provider").0,
+        "fail",
+        "{view}"
+    );
 
-    // 失敗鏈路 D／E：窗口內有代理拒絕列、或代理事件表缺席，都必須關閉 judgment_provider。
-    let judgment_blocked = |db: JudgmentDb, label: &str| {
+    // G8：DB answer、拒絕列與表缺席均不改變第 3 項的金鑰／設定檢查結果。
+    for (db, label) in [
+        (JudgmentDb::AnswerWithRefusedProxy, "窗口內的代理拒絕列"),
+        (
+            JudgmentDb::AnswerWithoutProxyTable,
+            "缺少 judgment_proxy_events 表",
+        ),
+    ] {
         let facts = run_collector(repo_dir, Some(&host_dir), db);
         assert_eq!(
             facts.get("judgment"),
-            Some(&json!(false)),
+            Some(&json!(true)),
             "{label}: {facts}"
         );
-        let mut host_blocked = host.clone();
-        host_blocked["judgment"] = facts["judgment"].clone();
-        let output = run_preflight(&site, &host_blocked.to_string(), true);
-        assert_eq!(output.status.code(), Some(3), "{label}");
-        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(view["ready"], false, "{label}: {view}");
-        assert_eq!(preflight_check(&view, "credentials").0, "fail", "{label}");
-    };
-    judgment_blocked(JudgmentDb::AnswerWithRefusedProxy, "窗口內的代理拒絕列");
-    judgment_blocked(
-        JudgmentDb::AnswerWithoutProxyTable,
-        "缺少 judgment_proxy_events 表",
-    );
+    }
 }
 
 fn complete_route_envelope_rows(

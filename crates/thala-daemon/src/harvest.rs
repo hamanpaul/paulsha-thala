@@ -501,10 +501,7 @@ fn harvest_job_with_throttle_fence(
                 &job.agent_model,
                 &result.outcome,
                 now,
-                !launch
-                    .env
-                    .get("THALA_FAKE_AS")
-                    .is_some_and(|fake| fake == &job.agent_model.harness),
+                !launch_uses_fake_harness(&launch),
             )
         })
         .flatten();
@@ -1187,6 +1184,29 @@ fn capability_after_job_checked(
         available,
         discovered,
     })
+}
+
+/// Fake CI harnesses are root-owned launch executables whose generated wrappers exec the
+/// immutable fake harness binary. The wrapper sets THALA_FAKE_AS only in its child environment,
+/// so that variable is absent from the persisted container launch environment; inspect the
+/// durable argv[0] source as well as honoring the host test hook.
+fn launch_uses_fake_harness(launch: &thala_domain::job::LaunchRecord) -> bool {
+    if launch
+        .env
+        .get("THALA_FAKE_AS")
+        .is_some_and(|fake| fake == &launch.agent_model.harness)
+    {
+        return true;
+    }
+    let Some(executable) = launch.argv.first() else {
+        return false;
+    };
+    let Ok(source) = read_limited_nofollow(Path::new(executable), 64 * 1024) else {
+        return false;
+    };
+    source
+        .windows(b"/opt/harness/libexec/thala-fake-harness".len())
+        .any(|window| window == b"/opt/harness/libexec/thala-fake-harness")
 }
 
 fn prepare_harvest_evidence(
@@ -3460,6 +3480,71 @@ mod tests {
             },
             1_000,
             false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn capability_after_container_fake_copilot_wrapper_does_not_create_real_job_evidence() {
+        use thala_domain::ids::{ClaimId, StageId};
+        use thala_domain::job::{JobIsolation, LaunchKind, LaunchRecord, Shell};
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("copilot");
+        // This is the immutable wrapper body produced by docker/generate-ci-harness-wrappers.py.
+        // It sets THALA_FAKE_AS only in the child process, after launch.env was persisted.
+        fs::write(
+            &executable,
+            "#!/bin/sh\nset -eu\nname=copilot\nexport THALA_FAKE_AS=\"$name\"\nexec /opt/harness/libexec/thala-fake-harness \"$@\"\n",
+        )
+        .unwrap();
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("fake-copilot-container"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("fake-copilot-claim"),
+            stage: StageId::from("build"),
+            persona: thala_domain::persona::Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: copilot.clone(),
+            shell: Shell::Bash,
+            shell_program: "bash".into(),
+            stage_contract_digest: Digest::of(&"stage"),
+            input_manifest_digest: Digest::of(&"input"),
+            skill_list_digest: Digest::of(&"skills"),
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "fake-copilot-instance".into(),
+            nonce: "fake-copilot-nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: None,
+            job_home: "home".into(),
+            argv: vec![executable.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            uid_gid: Some((23000, 23000)),
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+
+        assert!(launch_uses_fake_harness(&launch));
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            !launch_uses_fake_harness(&launch),
         )
         .is_none());
     }

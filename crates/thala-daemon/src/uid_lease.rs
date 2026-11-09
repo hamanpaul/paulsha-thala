@@ -38,6 +38,28 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
         return Err(io::Error::other("leased UID is unavailable for launch"));
     }
     let key = attempt_key(job);
+    let skill_mount = Path::new(&config.paths.skill_mount_root).join(&key);
+    match fs::symlink_metadata(&skill_mount) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(io::Error::other(
+                "per-job skill mount is not a real directory",
+            ));
+        }
+        Ok(_) => {
+            #[cfg(unix)]
+            if current_uid() == Some(0) {
+                crate::platform::unix::set_owner(&skill_mount, 0, gid)?;
+            } else {
+                #[cfg(not(any(test, feature = "test-support")))]
+                return Err(io::Error::other(
+                    "container skill mount ownership requires the root daemon",
+                ));
+            }
+            set_mode(&skill_mount, 0o550)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let attempt_objects = Path::new(&config.paths.attempt_objects_root).join(&key);
     fs::create_dir_all(&attempt_objects)?;
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
@@ -223,6 +245,7 @@ fn recover_one(
     let (core_uid, core_gid) = config.core_uid.unwrap_or((lease.uid, lease.gid));
     set_worktree_identity(connection, config, job, core_uid, core_gid)?;
     let key = attempt_key(job);
+    crate::skills::remove_skill_mount(&Path::new(&config.paths.skill_mount_root).join(&key))?;
     remove_child(&Path::new(&config.paths.job_home_root).join(&key))?;
     remove_child(&Path::new(&config.paths.job_tmp_root).join(&key))?;
     remove_child(&Path::new(&config.paths.attempt_objects_root).join(&key))?;
@@ -612,7 +635,7 @@ fn stop_unlaunched_uid(
     }
 }
 
-/// 清理 attempt 的可寫目錄（HOME、TMP、attempt objects、candidate-test），並確認租約 UID 已無殘留。
+/// 清理 attempt 的可寫目錄與唯讀 skill mount，並確認租約 UID 已無殘留。
 fn remove_unlaunched_paths(
     config: &DaemonConfig,
     attempt: &UnlaunchedIncidentAttempt,
@@ -628,9 +651,14 @@ fn remove_unlaunched_paths(
     for path in &paths {
         remove_child(path)?;
     }
+    let skill_mount = Path::new(&config.paths.skill_mount_root).join(&key);
+    crate::skills::remove_skill_mount(&skill_mount)?;
     let pending = match &attempt.lease {
         Some(lease) => cleanup_pending(config, lease, &key),
-        None => paths.iter().any(|path| fs::symlink_metadata(path).is_ok()),
+        None => {
+            paths.iter().any(|path| fs::symlink_metadata(path).is_ok())
+                || fs::symlink_metadata(skill_mount).is_ok()
+        }
     };
     if pending {
         Err(io::Error::other("可寫路徑或殘留尚未清完"))
@@ -974,7 +1002,8 @@ fn cleanup_pending(
     let home = Path::new(&config.paths.job_home_root).join(key);
     let tmp = Path::new(&config.paths.job_tmp_root).join(key);
     let objects = Path::new(&config.paths.attempt_objects_root).join(key);
-    if home.exists() || tmp.exists() || objects.exists() {
+    let skill_mount = Path::new(&config.paths.skill_mount_root).join(key);
+    if home.exists() || tmp.exists() || objects.exists() || skill_mount.exists() {
         return true;
     }
     if lease.pool == UidPoolKind::CandidateTest
@@ -2243,6 +2272,91 @@ mod tests {
         assert!(gitconfig.contains("gpgsign = false"));
         assert!(directory.path().join("objects").join("job-1@1").is_dir());
         let _ = UidPoolKind::Builder;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_wp8_lease_apply_scopes_skill_mount_to_lease_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
+        fs::create_dir_all(mount.join("skill")).unwrap();
+        fs::write(mount.join("skill/SKILL.md"), "private skill").unwrap();
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            mount.join("skill").as_path(),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        fs::set_permissions(
+            mount.join("skill/SKILL.md"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        lease_apply(&connection, &config, &job).unwrap();
+
+        let metadata = fs::metadata(&mount).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o550);
+        if current_uid() == Some(0) {
+            assert_eq!(metadata.uid(), 0);
+            assert_eq!(metadata.gid(), 39_999);
+        }
+        assert_eq!(
+            fs::metadata(mount.join("skill/SKILL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o222,
+            0,
+            "skill contents remain non-writable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_wp8_release_removes_skill_mount_before_releasing_lease() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_at(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
+        fs::create_dir_all(mount.join("skill")).unwrap();
+        fs::write(mount.join("skill/SKILL.md"), "private skill").unwrap();
+        fs::set_permissions(
+            mount.join("skill/SKILL.md"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(mount.join("skill"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o550)).unwrap();
+        test_set_live_pids(Some(vec![]));
+
+        tick(&connection, &config).unwrap();
+
+        assert!(
+            !mount.exists(),
+            "skill mount must be removed before lease release"
+        );
+        let released: Option<i64> = connection
+            .query_row(
+                "SELECT released_seq FROM uid_leases WHERE lease_id = 'job-1:1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            released.is_some(),
+            "the lease is released after mount removal"
+        );
+        test_set_live_pids(None);
     }
 
     #[test]

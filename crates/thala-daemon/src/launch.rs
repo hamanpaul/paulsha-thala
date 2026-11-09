@@ -1169,13 +1169,24 @@ fn launch_one_inner(
             .map_err(|error| io::Error::other(error.to_string()))?;
     }
 
-    let receipt = match crate::skills::materialize_skills(
-        Path::new(&config.paths.skill_cache_root),
-        Path::new(&config.paths.skills_root),
-        &skill_mount,
-        job.r#ref.clone(),
-        &skill_list,
-    ) {
+    let materialization = if config.deployment == crate::config::DeploymentKind::Container {
+        crate::skills::materialize_skills_private(
+            Path::new(&config.paths.skill_cache_root),
+            Path::new(&config.paths.skills_root),
+            &skill_mount,
+            job.r#ref.clone(),
+            &skill_list,
+        )
+    } else {
+        crate::skills::materialize_skills(
+            Path::new(&config.paths.skill_cache_root),
+            Path::new(&config.paths.skills_root),
+            &skill_mount,
+            job.r#ref.clone(),
+            &skill_list,
+        )
+    };
+    let receipt = match materialization {
         Ok(receipt) if receipt.all_match => receipt,
         Ok(_) | Err(_) => {
             thala_store::write::record_launch_refusals(

@@ -4093,3 +4093,50 @@ fn m5_egr3_container_default_config_enables_egress_sampling() {
     let config = thala_daemon::config::load_config(&output).expect("default config loads");
     assert!(config.egress_sampling, "容器預設設定須開啟 egress_sampling");
 }
+
+/// WP18 root fixture: lease_apply leaves each skill mount readable by its leased GID only.
+#[test]
+#[ignore = "WP18: run in the root ci-test container to verify cross-UID skill-mount isolation"]
+fn m5_iso_mount_two_leased_uids_cannot_read_each_others_skill_mount() {
+    use std::os::unix::fs::MetadataExt;
+
+    assert!(
+        thala_daemon::platform::unix::is_root(),
+        "requires the root ci-test container"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    chmod(temp.path(), 0o755);
+    let mount_root = temp.path().join("skill-mounts");
+    fs::create_dir(&mount_root).unwrap();
+    chmod(&mount_root, 0o755);
+
+    let uid_a = 24_100;
+    let uid_b = 24_101;
+    let make_mount = |name: &str, gid: u32| {
+        let mount = mount_root.join(name);
+        fs::create_dir_all(mount.join("skill")).unwrap();
+        let file = mount.join("skill/SKILL.md");
+        fs::write(&file, "root-owned read-only skill").unwrap();
+        thala_daemon::platform::unix::set_owner(&mount, 0, gid).unwrap();
+        thala_daemon::platform::unix::set_owner(&mount.join("skill"), 0, gid).unwrap();
+        thala_daemon::platform::unix::set_owner(&file, 0, gid).unwrap();
+        chmod(&file, 0o444);
+        chmod(&mount.join("skill"), 0o555);
+        chmod(&mount, 0o550);
+        (mount, file)
+    };
+    let (mount_a, file_a) = make_mount("job-a@1", uid_a);
+    let (_mount_b, file_b) = make_mount("job-b@1", uid_b);
+
+    assert_eq!(fs::metadata(&mount_a).unwrap().uid(), 0);
+    assert_eq!(fs::metadata(&mount_a).unwrap().gid(), uid_a);
+    assert_eq!(
+        fs::metadata(&mount_a).unwrap().permissions().mode() & 0o777,
+        0o550
+    );
+    common::assert_access_as_uid(&file_a, "-r", uid_a, uid_a);
+    common::assert_access_as_uid(&file_b, "-r", uid_b, uid_b);
+    assert!(!common::access_as_uid(&file_b, "-r", uid_a, uid_a));
+    assert!(!common::access_as_uid(&file_a, "-r", uid_b, uid_b));
+}

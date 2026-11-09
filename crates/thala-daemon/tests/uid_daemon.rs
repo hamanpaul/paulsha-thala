@@ -72,8 +72,17 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
     config.same_uid_execution_enabled = false;
     config.tick_interval_ms = 100;
 
-    common::initialize_test_store(&config).unwrap();
+    let (core_uid, core_gid) = config
+        .core_uid
+        .expect("root fixture must configure Core UID");
+    thala_daemon::platform::unix::run_as_uid(core_uid, core_gid, || {
+        common::initialize_test_store(&config)
+    })
+    .expect("Core UID must initialize the isolated state database");
     let database = Path::new(&config.paths.state_db);
+    let database_metadata = fs::symlink_metadata(database).unwrap();
+    assert_eq!(database_metadata.uid(), core_uid);
+    assert_eq!(database_metadata.gid(), core_gid);
     let connection = thala_store::connection::open_path(database).unwrap();
     connection
         .execute_batch(

@@ -4120,6 +4120,15 @@ fn m5_iso_mount_two_leased_uids_cannot_read_each_others_skill_mount() {
     fs::create_dir_all(&mount_root).unwrap();
     chmod(&mount_root, 0o755);
     config.paths.skill_mount_root = mount_root.display().to_string();
+    // 正式 root 入口以 --read-only 執行，只有 /tmp（runtime.root）可寫；attempt objects 也放在 runtime 下。
+    let attempt_objects_root = root.join("attempt-objects");
+    fs::create_dir_all(&attempt_objects_root).unwrap();
+    chmod(&attempt_objects_root, 0o755);
+    config.paths.attempt_objects_root = attempt_objects_root.display().to_string();
+    let candidate_test_root = root.join("candidate-test");
+    fs::create_dir_all(&candidate_test_root).unwrap();
+    chmod(&candidate_test_root, 0o755);
+    config.paths.candidate_test_root = candidate_test_root.display().to_string();
     fs::write(
         skills_root.join("fixture-skill/SKILL.md"),
         "---\nname: fixture-skill\ndescription: Root fixture skill\n---\nFixture content.\n",

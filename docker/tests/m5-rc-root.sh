@@ -31,6 +31,7 @@ container_rows=(
   'm5_isolation_egress|m5_iso2_four_concurrent_leased_uids_danger_full_access_argv_cannot_read_peers|F-ISO2'
   'm5_isolation_egress|m5_iso5_before_agent_leak_never_spawns_wrapper|F-ISO5'
   'm5_isolation_egress|m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon|F-ISO5'
+  'm5_isolation_egress|m5_iso_mount_two_leased_uids_cannot_read_each_others_skill_mount|F-ISO2'
   'thala_daemon|m5_iso10_root_peer_launch_and_release_keep_checkpoint_comparable|F-ISO10'
   'thala_daemon|m5_iso4_root_unlaunched_cleanup_kills_uid_processes_and_releases_lease|F-ISO4'
   'm5_codex_hardening|m5_cdx1_job_config_written_root_owned_readonly_before_launch|F-CDX1'

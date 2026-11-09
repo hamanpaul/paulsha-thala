@@ -323,6 +323,24 @@ judgment = read("judgment")
 if judgment in ("true", "false"):
     facts["judgment"] = judgment == "true"
 
+for name in (
+    "judgment_endpoint_strict",
+    "judgment_uid_present",
+    "judgment_proxy_uid_present",
+    "judgment_proxy_running",
+):
+    value = read(name)
+    if value in ("true", "false"):
+        facts[name] = value == "true"
+
+upstream_text = read("judgment_upstream_addrs")
+try:
+    upstreams = json.loads(upstream_text)
+except (TypeError, json.JSONDecodeError):
+    upstreams = None
+if isinstance(upstreams, list) and all(isinstance(addr, str) for addr in upstreams):
+    facts["judgment_upstream_addrs"] = upstreams
+
 json.dump(facts, sys.stdout, ensure_ascii=False, separators=(",", ":"))
 sys.stdout.write("\n")
 PY
@@ -583,6 +601,147 @@ thala_ctl_m5_check_vertex() {
   done
 }
 
+# WP18 G7: collect only raw, non-secret JEV host facts. Provider URL validation mirrors
+# strict_endpoint_check's complete allowlist; UID and listener checks run in the container.
+thala_ctl_m5_collect_judgment_host_facts() {
+  local work="$1" raw="" root="${THALA_HOST_ROOT:-}" egress_dir=""
+  if [[ -n "$root" ]]; then
+    egress_dir="$root/audit/egress"
+  fi
+  raw="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" python3 -c '
+# WP18_JUDGMENT_HOST_FACTS
+import json, pathlib, pwd
+
+facts = {}
+config = None
+for path in ("/etc/thala/daemon.json", "/opt/thala/daemon.default.json"):
+    try:
+        if pathlib.Path(path).is_file():
+            config = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+            break
+    except Exception:
+        config = None
+        break
+
+if isinstance(config, dict):
+    providers = config.get("judgment_providers")
+    jev = [p for p in providers if isinstance(p, dict)
+           and p.get("provider_id") == "jev" and p.get("kind") == "jev"] \
+          if isinstance(providers, list) else []
+    if len(jev) == 1:
+        endpoint = jev[0].get("endpoint_url")
+        facts["judgment_endpoint_strict"] = (
+            endpoint is None or endpoint in (
+                "https://api.typesafe.ai/v1/systemone",
+                "https://api.typesafe.ai:443/v1/systemone",
+            )
+        )
+    port = config.get("judgment_proxy_port")
+    if isinstance(port, int) and not isinstance(port, bool) and port == 39443:
+        listen = False
+        port_hex = f"{port:04X}"
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                for line in pathlib.Path(table).read_text(encoding="ascii").splitlines()[1:]:
+                    fields = line.split()
+                    if (len(fields) > 3 and fields[3] == "0A"
+                            and fields[1].rsplit(":", 1)[-1].upper() == port_hex):
+                        listen = True
+                        break
+            except OSError:
+                continue
+            if listen:
+                break
+        facts["judgment_proxy_running"] = listen
+
+for key, uid in (("judgment_uid_present", 23013),
+                 ("judgment_proxy_uid_present", 23014)):
+    try:
+        pwd.getpwuid(uid)
+        facts[key] = True
+    except KeyError:
+        facts[key] = False
+
+print(json.dumps(facts, separators=(",", ":")))
+' 2>/dev/null || true)"
+
+  if [[ -n "$raw" ]]; then
+    python3 - "$work/in" "$raw" <<'PY'
+import json, pathlib, sys
+
+out = pathlib.Path(sys.argv[1])
+try:
+    facts = json.loads(sys.argv[2])
+except json.JSONDecodeError:
+    raise SystemExit(0)
+if not isinstance(facts, dict):
+    raise SystemExit(0)
+for key in (
+    "judgment_endpoint_strict",
+    "judgment_uid_present",
+    "judgment_proxy_uid_present",
+    "judgment_proxy_running",
+):
+    value = facts.get(key)
+    if isinstance(value, bool):
+        (out / key).write_text("true" if value else "false", encoding="ascii")
+PY
+  fi
+
+  python3 - "$egress_dir" "$work/in/judgment_upstream_addrs" <<'PY'
+import ipaddress, json, pathlib, sys, time
+
+root_text = sys.argv[1]
+output = pathlib.Path(sys.argv[2])
+addresses = set()
+cutoff_ms = int(time.time() * 1000) - 24 * 60 * 60 * 1000
+
+def valid_address(value):
+    if not isinstance(value, str):
+        return False
+    if value.startswith("["):
+        host, sep, port = value[1:].partition("]:")
+        if not sep:
+            return False
+    else:
+        host, sep, port = value.rpartition(":")
+        if not sep or ":" in host:
+            return False
+    try:
+        ipaddress.ip_address(host)
+        return port.isascii() and port.isdigit() and 0 < int(port) <= 65535
+    except ValueError:
+        return False
+
+try:
+    root = pathlib.Path(root_text) if root_text else None
+    files = sorted(root.glob("*.jsonl")) if root and not root.is_symlink() else []
+except OSError:
+    files = []
+for path in files:
+    if path.is_symlink() or not path.is_file():
+        continue
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                sni = record.get("sni") if isinstance(record, dict) else None
+                observed = record.get("observed_unix_ms") if isinstance(record, dict) else None
+                if (isinstance(sni, str) and sni.lower() == "api.typesafe.ai"
+                        and isinstance(observed, int) and not isinstance(observed, bool)
+                        and observed >= cutoff_ms):
+                    addr = record.get("remote_addr")
+                    if valid_address(addr):
+                        addresses.add(addr)
+    except (OSError, UnicodeError):
+        continue
+output.write_text(json.dumps(sorted(addresses), separators=(",", ":")), encoding="ascii")
+PY
+}
+
 thala_ctl_m5_collect() {
   local work="$1" image="" value="" build_id="" path="" host_now="" ctr_now="" repo="" trial_branch="" inject_branch="" number="" line="" code=""
   local -a freeze_fields=()
@@ -697,6 +856,7 @@ for row in rows:
   thala_ctl_egress_capture status > "$work/in/egress_status" 2>/dev/null || true
   thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged" || true
   thala_ctl_m5_check_judgment > "$work/in/judgment" || true
+  thala_ctl_m5_collect_judgment_host_facts "$work"
   thala_ctl_m5_check_vertex > "$work/in/vertex_key_shape_ok" || true
 }
 

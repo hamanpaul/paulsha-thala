@@ -50,6 +50,14 @@ case "$sub" in
     ;;
   exec)
     joined="$*"
+    if [[ "$joined" == *WP18_JUDGMENT_HOST_FACTS* ]]; then
+      if [[ -n "${DOCKER_JUDGMENT_FACTS:-}" ]]; then
+        printf '%s\n' "$DOCKER_JUDGMENT_FACTS"
+      else
+        printf '{}\n'
+      fi
+      exit 0
+    fi
     if [[ "$joined" == *' report '* ]]; then
       if [[ " $joined " == *' -i '* ]]; then
         cat > "${DOCKER_STDIN:?}"
@@ -1283,6 +1291,146 @@ fn m5_pre_collector_detects_flaky_and_judgment_sources() {
         Some(&serde_json::json!(false)),
         "無 JEV 金鑰時 judgment 應為 false: {fail_facts}"
     );
+}
+
+#[test]
+fn m5_preflight_forwards_judgment_host_facts_and_jev_upstream_addrs() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let egress = dir.path().join("host/audit/egress/rc.jsonl");
+    fs::create_dir_all(egress.parent().unwrap()).unwrap();
+    fs::write(
+        &egress,
+        [
+            serde_json::json!({
+                "observed_unix_ms": now_ms,
+                "sni": "api.typesafe.ai",
+                "remote_addr": "203.0.113.8:443"
+            }),
+            serde_json::json!({
+                "observed_unix_ms": now_ms,
+                "sni": "api.example.invalid",
+                "remote_addr": "203.0.113.9:443"
+            }),
+            serde_json::json!({
+                "observed_unix_ms": now_ms,
+                "sni": "api.typesafe.ai",
+                "remote_addr": "[2001:db8::8]:443"
+            }),
+            serde_json::json!({
+                "observed_unix_ms": now_ms - 25 * 60 * 60 * 1000,
+                "sni": "api.typesafe.ai",
+                "remote_addr": "203.0.113.10:443"
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+    let raw = serde_json::json!({
+        "judgment_endpoint_strict": true,
+        "judgment_uid_present": true,
+        "judgment_proxy_uid_present": false,
+        "judgment_proxy_running": true
+    })
+    .to_string();
+
+    let run = run_m5_with(
+        dir.path(),
+        &["m5", "preflight"],
+        &[("DOCKER_JUDGMENT_FACTS", &raw)],
+    );
+    assert_eq!(run.code, 3, "stdout={} stderr={}", run.stdout, run.stderr);
+    let stdin = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+    let facts: serde_json::Value = serde_json::from_str(&stdin).unwrap();
+    let docker_log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+    assert!(
+        docker_log.contains("WP18_JUDGMENT_HOST_FACTS"),
+        "{docker_log}"
+    );
+    for expected in [
+        "judgment_providers",
+        "endpoint_url",
+        "getpwuid(uid)",
+        "23013",
+        "23014",
+        "/proc/net/tcp",
+        "39443",
+    ] {
+        assert!(
+            docker_log.contains(expected),
+            "missing {expected}: {docker_log}"
+        );
+    }
+    assert_eq!(
+        facts.get("judgment_endpoint_strict"),
+        Some(&serde_json::json!(true)),
+        "{facts}"
+    );
+    assert_eq!(
+        facts.get("judgment_uid_present"),
+        Some(&serde_json::json!(true)),
+        "{facts}"
+    );
+    assert_eq!(
+        facts.get("judgment_proxy_uid_present"),
+        Some(&serde_json::json!(false)),
+        "{facts}"
+    );
+    assert_eq!(
+        facts.get("judgment_proxy_running"),
+        Some(&serde_json::json!(true)),
+        "{facts}"
+    );
+    assert_eq!(
+        facts["judgment_upstream_addrs"],
+        serde_json::json!(["203.0.113.8:443", "[2001:db8::8]:443"]),
+        "only JEV SNI addresses should be forwarded: {facts}"
+    );
+}
+
+#[test]
+fn m5_preflight_omits_missing_judgment_facts_and_keeps_empty_upstreams() {
+    for field in [
+        "judgment_endpoint_strict",
+        "judgment_uid_present",
+        "judgment_proxy_uid_present",
+        "judgment_proxy_running",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = serde_json::json!({
+            "judgment_endpoint_strict": true,
+            "judgment_uid_present": true,
+            "judgment_proxy_uid_present": true,
+            "judgment_proxy_running": true
+        });
+        raw.as_object_mut().unwrap().remove(field);
+        let raw = raw.to_string();
+        let run = run_m5_with(
+            dir.path(),
+            &["m5", "preflight"],
+            &[("DOCKER_JUDGMENT_FACTS", &raw)],
+        );
+        assert_eq!(run.code, 3, "{field}: {} {}", run.stdout, run.stderr);
+        let stdin = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+        let facts: serde_json::Value = serde_json::from_str(&stdin).unwrap();
+        assert!(
+            facts.get(field).is_none(),
+            "missing {field} must stay absent: {facts}"
+        );
+        assert_eq!(
+            facts["judgment_upstream_addrs"],
+            serde_json::json!([]),
+            "{facts}"
+        );
+    }
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;

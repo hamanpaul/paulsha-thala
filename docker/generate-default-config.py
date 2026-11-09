@@ -10,6 +10,13 @@ import re
 PI_PROFILE = "anthropic"
 PI_API_BUDGET_KILO_TOKENS = 72000
 PI_RESERVE_KILO_TOKENS_PER_JOB = 200
+VERTEX_PROFILE = "google-vertex"
+API_PROFILE_NAMES = {PI_PROFILE, VERTEX_PROFILE}
+API_PROFILE_ENV_KEYS = {
+    PI_PROFILE: set(),
+    VERTEX_PROFILE: {"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"},
+}
+U64_MAX = 0xFFFFFFFFFFFFFFFF
 
 # m4-wp14c-codex-sandbox-rulings: the container (cap-drop=ALL, no-new-privileges) cannot create
 # the user namespace codex's bubblewrap-based workspace-write sandbox needs, so every shell
@@ -91,6 +98,46 @@ PROVIDER_KEYS = {"anthropic", "google_vertex", "open_ai", "copilot", "github"}
 
 def _positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 0xFFFFFFFF
+
+
+def _credential_shaped(value):
+    patterns = (
+        r"sk-[A-Za-z0-9_-]{20,}",
+        r"ghp_[A-Za-z0-9]{30,}",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+        r"AIza[A-Za-z0-9_-]{35}",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    )
+    return any(re.search(pattern, value) for pattern in patterns)
+
+
+def _parse_profile_units(raw, flag):
+    profile, separator, units = raw.partition("=")
+    if (
+        not separator
+        or profile not in API_PROFILE_NAMES
+        or len(units) > 20
+        or re.fullmatch(r"[0-9]+", units) is None
+    ):
+        raise ValueError(f"invalid {flag}; expected PROFILE=UNITS for a shipped API profile")
+    parsed = int(units)
+    if parsed > U64_MAX:
+        raise ValueError(f"invalid {flag}; units must fit an unsigned 64-bit integer")
+    return profile, parsed
+
+
+def _parse_provider_env(raw):
+    profile, separator, assignment = raw.partition(":")
+    key, equals, value = assignment.partition("=")
+    if not separator or not equals or profile not in API_PROFILE_NAMES:
+        raise ValueError("invalid --provider-env; expected PROFILE:KEY=VALUE for a shipped API profile")
+    if key not in API_PROFILE_ENV_KEYS[profile]:
+        raise ValueError("invalid --provider-env key for the selected API profile")
+    if not value or any(character in value for character in "\n\r\0"):
+        raise ValueError("invalid --provider-env value")
+    if _credential_shaped(value):
+        raise ValueError("invalid --provider-env value: credential-shaped values are not allowed")
+    return profile, key, value
 
 
 def load_concurrency_limits(path):
@@ -187,6 +234,11 @@ def main() -> int:
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
     parser.add_argument("--forge-periodic-secs", type=int, default=3600)
+    parser.add_argument("--jev-monthly-cap", metavar="MICROS|unlimited")
+    parser.add_argument("--price-table-path", type=pathlib.Path, metavar="PATH")
+    parser.add_argument("--api-budget", action="append", default=[], metavar="PROFILE=KILOTOKENS")
+    parser.add_argument("--api-reserve", action="append", default=[], metavar="PROFILE=N")
+    parser.add_argument("--provider-env", action="append", default=[], metavar="PROFILE:KEY=VALUE")
     args = parser.parse_args()
     harness_dir = args.harness_dir
     output = args.output
@@ -208,6 +260,44 @@ def main() -> int:
             parser.error("invalid --owner-git-identity (expected an email address)")
     if args.repo_id != "" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.repo_id) is None:
         parser.error("invalid --repo-id")
+    judgment_monthly_cap = 0
+    if args.jev_monthly_cap is not None:
+        if args.jev_monthly_cap == "unlimited":
+            judgment_monthly_cap = "unlimited"
+        elif len(args.jev_monthly_cap) <= 20 and re.fullmatch(r"[0-9]+", args.jev_monthly_cap):
+            judgment_monthly_cap = int(args.jev_monthly_cap)
+            if judgment_monthly_cap > U64_MAX:
+                parser.error("invalid --jev-monthly-cap; MICROS must fit an unsigned 64-bit integer")
+        else:
+            parser.error("invalid --jev-monthly-cap; expected MICROS or unlimited")
+    api_budget_limits = {PI_PROFILE: PI_API_BUDGET_KILO_TOKENS}
+    for raw in args.api_budget:
+        try:
+            profile, units = _parse_profile_units(raw, "--api-budget")
+        except ValueError as error:
+            parser.error(str(error))
+        api_budget_limits[profile] = units
+    api_reserves = {
+        PI_PROFILE: PI_RESERVE_KILO_TOKENS_PER_JOB,
+        VERTEX_PROFILE: PI_RESERVE_KILO_TOKENS_PER_JOB,
+    }
+    for raw in args.api_reserve:
+        try:
+            profile, units = _parse_profile_units(raw, "--api-reserve")
+        except ValueError as error:
+            parser.error(str(error))
+        api_reserves[profile] = units
+    provider_env = {profile: {} for profile in API_PROFILE_NAMES}
+    seen_provider_env = set()
+    for raw in args.provider_env:
+        try:
+            profile, key, value = _parse_provider_env(raw)
+        except ValueError as error:
+            parser.error(str(error))
+        if (profile, key) in seen_provider_env:
+            parser.error("duplicate --provider-env profile key")
+        seen_provider_env.add((profile, key))
+        provider_env[profile][key] = value
     for repo_slug in args.forge_repo:
         if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None:
             parser.error(f"invalid forge repo slug: {repo_slug!r}")
@@ -337,7 +427,7 @@ def main() -> int:
                 "connect_timeout_ms": 5000,
                 "max_attempts": 2,
                 "max_calls_per_hour": 120,
-                "monthly_cost_cap_micros": 0,
+                "monthly_cost_cap_micros": judgment_monthly_cap,
                 "per_call_upper_bound_micros": 300,
             },
         ],
@@ -370,7 +460,7 @@ def main() -> int:
         # 100K prompt, USD 2.50 per million tokens) times the 1.1 inference_geo multiplier:
         # 200 / 2.75 = 72.7M tokens, rounded down to 72,000 kilo_tokens so it cannot overspend.
         # The owner may raise it later (docs/runbook/j2.md).
-        "api_budget_limits": {PI_PROFILE: PI_API_BUDGET_KILO_TOKENS},
+        "api_budget_limits": api_budget_limits,
         "api_profiles": [
             {
                 "profile": PI_PROFILE,
@@ -381,11 +471,11 @@ def main() -> int:
                 "models": ["claude-haiku-5-5"],
                 "key_file": "pi/key",
                 "unit_kind": "kilo_tokens",
-                "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
+                "reserve_units_per_job": api_reserves[PI_PROFILE],
                 "budget_version": 1,
             },
             {
-                "profile": "google-vertex",
+                "profile": VERTEX_PROFILE,
                 "endpoint": "google_vertex",
                 # Recorded only: pi actual endpoint is determined by SDK (SP2 conclusion).
                 "base_url": "https://aiplatform.googleapis.com",
@@ -393,9 +483,9 @@ def main() -> int:
                 "key_file": "pi/vertex-key",
                 "unit_kind": "kilo_tokens",
                 # 待 owner 依 Q-A12 定案
-                "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
+                "reserve_units_per_job": api_reserves[VERTEX_PROFILE],
                 "budget_version": 1,
-                "provider_env": {},
+                "provider_env": provider_env[VERTEX_PROFILE],
             },
         ],
         "docker_api_reachable_ack": False,
@@ -420,6 +510,8 @@ def main() -> int:
         config["egress_allowlist"] = egress_allowlist
     if concurrency_limits is not None:
         config["concurrency_limits"] = concurrency_limits
+    if args.price_table_path is not None:
+        config["price_table_path"] = str(args.price_table_path)
     if args.owner_git_identity:
         config["owner_git_identities"] = list(args.owner_git_identity)
     output.parent.mkdir(parents=True, exist_ok=True)

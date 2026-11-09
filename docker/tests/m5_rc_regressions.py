@@ -185,6 +185,80 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
                           ["--repo-id", "bad id"]):
                 self.assertNotEqual(self.run_generator(output, *flags).returncode, 0, flags)
 
+    def test_m5_wp18_generate_config_jev_monthly_cap_flag_changes_only_cap(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--jev-monthly-cap", "987654321")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["judgment_providers"][0]["monthly_cost_cap_micros"], 987654321)
+
+            unlimited = Path(temp_dir) / "unlimited.json"
+            result = self.run_generator(unlimited, "--jev-monthly-cap", "unlimited")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            unlimited_config = json.loads(unlimited.read_text(encoding="utf-8"))
+            self.assertEqual(
+                unlimited_config["judgment_providers"][0]["monthly_cost_cap_micros"], "unlimited")
+
+    def test_m5_wp18_generate_config_price_table_path_flag_adds_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--price-table-path", "/etc/thala/prices.json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["price_table_path"], "/etc/thala/prices.json")
+
+    def test_m5_wp18_generate_config_api_budget_flag_merges_profiles(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--api-budget", "anthropic=90000",
+                "--api-budget", "google-vertex=12000")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["api_budget_limits"], {
+                "anthropic": 90000, "google-vertex": 12000,
+            })
+
+    def test_m5_wp18_generate_config_api_reserve_flag_updates_each_profile(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--api-reserve", "anthropic=321",
+                "--api-reserve", "google-vertex=654")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            profiles = {row["profile"]: row for row in config["api_profiles"]}
+            self.assertEqual(profiles["anthropic"]["reserve_units_per_job"], 321)
+            self.assertEqual(profiles["google-vertex"]["reserve_units_per_job"], 654)
+
+    def test_m5_wp18_generate_config_provider_env_flag_adds_non_secret_values(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--provider-env", "google-vertex:GOOGLE_CLOUD_PROJECT=trial-project",
+                "--provider-env", "google-vertex:GOOGLE_CLOUD_LOCATION=us-central1")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            profiles = {row["profile"]: row for row in config["api_profiles"]}
+            self.assertEqual(profiles["google-vertex"]["provider_env"], {
+                "GOOGLE_CLOUD_PROJECT": "trial-project",
+                "GOOGLE_CLOUD_LOCATION": "us-central1",
+            })
+
+    def test_m5_wp18_generate_config_provider_env_rejects_credential_shaped_value(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            bad_values = ["sk-" + "a" * 24, "ghp_" + "a" * 36,
+                          "github_pat_" + "a" * 24, "AIza" + "a" * 35,
+                          "-----BEGIN PRIVATE KEY-----"]
+            for value in bad_values:
+                result = self.run_generator(
+                    output, "--provider-env", f"google-vertex:GOOGLE_CLOUD_PROJECT={value}")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("credential-shaped", result.stderr)
+                self.assertFalse(output.exists())
+
 
 class CodexRcDriverRegressions(unittest.TestCase):
     def test_m5_wp18_configure_passes_allowlist_into_generated_config(self):

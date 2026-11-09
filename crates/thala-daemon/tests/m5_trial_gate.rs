@@ -3144,6 +3144,32 @@ fn m5_pre7_freeze_draft_alone_passes_route_checks_without_active_freeze() {
 }
 
 #[test]
+fn m5_pre7_no_copilot_draft_does_not_require_copilot_credentials() {
+    // J13 發生在 J14 freeze install 前；Credentials 必須依 NoCopilot 草稿略過 Copilot login。
+    let site = Site::new(false);
+    let mut bundle = FreezeBundle::valid(&site);
+    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    bundle.reseal();
+
+    let mut host = preflight_host(&site);
+    host["freeze_draft"] = serde_json::to_value(&bundle.freeze).expect("草稿 JSON");
+    let mut signoffs = host["branch_protection_signoffs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    signoffs.push(copilot_route_waiver());
+    host["branch_protection_signoffs"] = json!(signoffs);
+
+    let view = preflight_view(&site, &host);
+    let (outcome, _) = preflight_check(&view, "credentials");
+    assert_eq!(
+        outcome, "pass",
+        "NoCopilot 草稿不應要求 Copilot login：{view}"
+    );
+    assert_eq!(freeze_rows(&site.config), 0, "J13 不得安裝凍結");
+}
+
+#[test]
 fn m5_pre7_route_checks_fail_without_active_freeze_or_valid_draft() {
     // 兩者皆無、或草稿無法解析：六項一律 Fail（路由未知，不得放行）。
     let site = Site::new(true);

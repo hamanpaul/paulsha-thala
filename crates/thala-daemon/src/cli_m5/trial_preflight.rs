@@ -318,7 +318,7 @@ fn readiness_with_egress(
     ));
     checks.push((
         Credentials,
-        credentials_readiness(host, freeze, &facts.discovery),
+        credentials_readiness(host, planned, &facts.discovery),
     ));
     checks.push((
         CopilotState,

@@ -141,6 +141,18 @@ def confirm_retry(before, after, exit_row, lease):
     assert exit_row['observed_seq'] < after['created_seq'], (exit_row, after)
 
 
+def launched_retry_on_new_runtime(runtime, before):
+    after = runtime.launched()
+    if not after:
+        return None
+    if (after['job_id'] != before['job_id']
+            or after['attempt'] != before['attempt'] + 1
+            or not after.get('runtime_instance_id')
+            or after['runtime_instance_id'] == before.get('runtime_instance_id')):
+        return None
+    return after
+
+
 def write_json(path, value, mode=0o644):
     path = Path(path)
     path.write_text(json.dumps(value, sort_keys=True, indent=2) + '\n')
@@ -1125,7 +1137,8 @@ def lifecycle(driver, case):
         elif case == 'F-C8C1':
             driver.dock('rm', '-f', runtime.name)
             runtime.start()
-            after = wait_for('new attempt after confirmed absence', runtime.launched)
+            after = wait_for('new attempt after confirmed absence',
+                             lambda: launched_retry_on_new_runtime(runtime, before))
             data = runtime.observe()
             assert initial['instance'] != data['instance']
             exit_row = next(row for row in data['process_tree_exits']

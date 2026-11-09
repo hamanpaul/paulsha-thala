@@ -33,6 +33,54 @@ def load_harness():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_f_c8c1_waits_for_next_attempt_on_new_runtime(self):
+        driver = load_driver()
+        before = dict(job_id='job-1', attempt=1, runtime_instance_id='old-runtime')
+        attempts = [
+            {**before, 'claim_id': 'wp14-main', 'stage_id': 'build', 'state': 'launched'},
+            dict(job_id='job-1', attempt=2, runtime_instance_id='old-runtime',
+                 claim_id='wp14-main', stage_id='build', state='launched', created_seq=3),
+            dict(job_id='job-1', attempt=2, runtime_instance_id='new-runtime',
+                 claim_id='wp14-main', stage_id='build', state='launched', created_seq=3),
+        ]
+
+        class FakeRuntime:
+            def __init__(self, _driver, _case):
+                self.name = 'fake-wp14'
+                self.launch_reads = 0
+
+            def submit(self):
+                return before
+
+            def observe(self):
+                if self.launch_reads < 3:
+                    return {'instance': 'old-runtime', 'counts': {'jobs': 1}}
+                return {
+                    'instance': 'new-runtime',
+                    'counts': {'jobs': 1},
+                    'process_tree_exits': [dict(job_id='job-1', attempt=1,
+                                                reason='runtime_instance_changed', observed_seq=1)],
+                    'uid_leases': [dict(job_id='job-1', attempt=1,
+                                        processes_cleared_seq=2)],
+                }
+
+            def start(self):
+                pass
+
+            def launched(self):
+                self.launch_reads += 1
+                return attempts[min(self.launch_reads - 1, len(attempts) - 1)]
+
+            def finish(self, _job):
+                pass
+
+            def diagnostics(self):
+                pass
+
+        fake_driver = SimpleNamespace(dock=lambda *_args, **_kwargs: None)
+        with patch.object(driver, 'Runtime', FakeRuntime):
+            driver.lifecycle(fake_driver, 'F-C8C1')
+
     def test_ct6_requires_shipped_wrapper_applied_core_result_and_measured_artifact(self):
         driver = load_driver()
         tree = 'a' * 40

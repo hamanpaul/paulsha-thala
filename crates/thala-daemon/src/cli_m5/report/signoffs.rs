@@ -189,7 +189,7 @@ pub(super) fn populate(
     author_gaps: &[String],
     report: &mut CohortReportView,
 ) -> Result<(), CliError> {
-    let demands = demands(connection, freeze, report)?;
+    let demands = demands(connection, freeze, report, usable)?;
     report.signoff_gaps = signoff_gaps(&demands, usable, author_gaps);
     Ok(())
 }
@@ -199,6 +199,7 @@ fn demands(
     connection: &Connection,
     freeze: &MeasurementFreezeRecord,
     report: &CohortReportView,
+    usable: &[OwnerSignoffRecord],
 ) -> Result<Vec<SignoffDemand>, CliError> {
     let mut demands: Vec<SignoffDemand> = Vec::new();
     for (lane, _) in &report.lanes {
@@ -269,8 +270,13 @@ fn demands(
             ));
         }
     }
-    // copilot 依 m5-owner-34 不驗範圍，只有 Vertex 需要範圍簽註。
-    demands.push((SignoffSubjectKind::CredentialScope, "vertex".into(), None));
+    // F-CRD1：沒有 CredentialScope 紀錄仍開跑；若有紀錄，驗證其 subject_ref 為 vertex。
+    if usable
+        .iter()
+        .any(|record| record.subject == SignoffSubjectKind::CredentialScope)
+    {
+        demands.push((SignoffSubjectKind::CredentialScope, "vertex".into(), None));
+    }
     // D-9：target 為專用新切 trial 分支時免簽註，既有分支才要求（與 trial_preflight 共用判定）。
     if !trial_branch_is_fresh(&freeze.trial_branch) {
         demands.push((

@@ -3190,6 +3190,7 @@ fn m5_pre7_route_checks_fail_without_active_freeze_or_valid_draft() {
 #[test]
 fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credentials() {
     let site = Site::new(true);
+    record_egress_sample(&site, unix_ms());
     let (installed, rows) = attempt(&site, &FreezeBundle::valid(&site));
     assert_installed(&installed, rows, "credential_scope baseline 合格");
     let host = preflight_host(&site);
@@ -3244,15 +3245,19 @@ fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credential
         "{detail}"
     );
 
-    // 反例 5：缺少 owner CredentialScope 簽註 → Fail
+    // F-CRD1：缺少 CredentialScope 簽註仍可開跑，降為 Note；其他憑證檢查仍照常執行。
     let mut invalid = host.clone();
     invalid["branch_protection_signoffs"] = json!([branch_protection_signoff()]);
     let view = preflight_view(&site, &invalid);
     let (outcome, detail) = preflight_check(&view, "credential_scope");
-    assert_eq!(outcome, "fail", "缺少 CredentialScope 簽註應 FAIL：{view}");
-    assert!(
-        detail.contains("缺少 owner CredentialScope 簽註"),
-        "{detail}"
+    assert_eq!(
+        outcome, "note",
+        "缺少 CredentialScope 簽註應為 Note：{view}"
+    );
+    assert!(detail.contains("依 F-CRD1 缺紀錄仍開跑"), "{detail}");
+    assert_eq!(
+        view["ready"], true,
+        "缺少 CredentialScope 簽註不得阻擋開跑：{view}"
     );
 
     // 反例 6：Full 路由下 copilot 缺失或非互動呼叫失敗 → Fail

@@ -1857,7 +1857,12 @@ fn m5_report_empty_cohort_has_zero_statistics_and_text_no_data() {
     assert!(report.items.is_empty());
     assert_eq!(report.raw_wall_secs.n, 0);
     assert!(!report.finalizable);
-    assert!(!report.blockers.is_empty());
+    assert!(
+        !report
+            .signoff_gaps
+            .contains(&"credential_scope:vertex".to_owned()),
+        "缺 CredentialScope 紀錄不應單獨形成報表缺口"
+    );
     assert!(fixture.output("text", false).contains("無資料"));
     assert_eq!(fixture.output("json", false), fixture.output("json", false));
     let json = fixture.output("json", false);
@@ -4775,18 +4780,29 @@ mod signoff_fixture_tests {
         assert!(text.contains("pending_batch"), "{text}");
         assert!(text.contains("not_counted_classification:op-7"), "{text}");
 
-        // 未帶簽註檔：每個需簽對象都是缺口，--cohort 仍退出 0。
+        // 未帶簽註檔：CredentialScope 缺紀錄仍開跑；其他需簽對象仍列缺口。
         let report = fixture.signoff_report(None);
         assert!(report
             .signoff_gaps
             .contains(&format!("lane_open:{}", signed_lane.lane_id)));
-        assert!(report
+        assert!(!report
             .signoff_gaps
             .contains(&"credential_scope:vertex".to_owned()));
         assert!(!report
             .signoff_gaps
             .iter()
             .any(|gap| gap.starts_with("author_unverified:")));
+
+        // 有 CredentialScope 簽註時仍驗 subject_ref 形狀；vertex 以外的簽註不能滿足需求。
+        let malformed_scope = serde_json::json!([signoff("so-9", "credential_scope", "copilot")]);
+        let report = fixture.signoff_report(Some(&malformed_scope));
+        assert!(
+            report
+                .signoff_gaps
+                .contains(&"credential_scope:vertex".to_owned()),
+            "已提供但形狀錯誤的 CredentialScope 應保留缺口：{:?}",
+            report.signoff_gaps
+        );
     }
 
     /// 測試自己的 git：不讀使用者的全域或系統設定；作者與 committer 由參數指定。
@@ -8075,7 +8091,7 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
             "host report/finalize must not add store evidence or a finalize record"
         );
 
-        // 同一 host entry 的負例沿用此成功 fixture：移除批次簽註後，真 report 必須拒絕且不落定稿輸出。
+        // 同一 host entry 的負例沿用此成功 fixture：錯誤 CredentialScope subject_ref 必須拒絕且不落定稿輸出。
         for name in [
             "report.json",
             "report.md",
@@ -8084,7 +8100,16 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
         ] {
             fs::remove_file(f.evidence.out.join(name)).unwrap();
         }
-        fs::write(&f.signoffs_path, b"[]\n").unwrap();
+        fs::write(
+            &f.signoffs_path,
+            serde_json::to_vec(&[formal_signoff(
+                "so-wrong-scope",
+                "credential_scope",
+                "copilot",
+            )])
+            .unwrap(),
+        )
+        .unwrap();
         let refused = run_host_report(
             &[
                 "exec",
@@ -8449,14 +8474,23 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
             );
         }
 
-        // 5. 簽註缺口：傳遞空簽註檔，造成 branch_protection 與 credential_scope 缺口
+        // 5. 簽註缺口：CredentialScope 簽註存在但 subject_ref 錯誤，仍須拒絕定稿。
         {
             let f = setup_formal_finalize_fixture();
             let before_facts = facts_next(&f.fixture);
             let before_ev = evidence_rows(&f.fixture);
 
-            let empty_signoffs = f.fixture.root.path().join("empty_signoffs.json");
-            fs::write(&empty_signoffs, b"[]\n").unwrap();
+            let malformed_signoffs = f.fixture.root.path().join("malformed_signoffs.json");
+            fs::write(
+                &malformed_signoffs,
+                serde_json::to_vec(&[formal_signoff(
+                    "so-wrong-scope",
+                    "credential_scope",
+                    "copilot",
+                )])
+                .unwrap(),
+            )
+            .unwrap();
 
             let output = f.fixture.run_cli(
                 &[
@@ -8469,7 +8503,7 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
                     "--host-egress",
                     f.host_egress_dir.to_str().unwrap(),
                     "--signoffs",
-                    empty_signoffs.to_str().unwrap(),
+                    malformed_signoffs.to_str().unwrap(),
                     "--forge-wait-secs",
                     "0",
                     "--out",

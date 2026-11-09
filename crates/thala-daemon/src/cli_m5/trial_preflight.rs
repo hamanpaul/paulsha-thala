@@ -1010,12 +1010,12 @@ fn credentials_readiness(
 /// §1.7 第 16 項：憑證範圍（r2，Q-E7；m5-owner-33／34 裁決）：
 /// GitHub token 沿用 owner 既有 gh token、copilot 沿用 owner 既有登入、Vertex 用 express API key（m5-owner-31），
 /// 都不另開範圍受限的憑證。因此 CredentialScope 不驗憑證範圍，改為逐項驗：
-/// 1. owner 的 CredentialScope 簽註存在；
+/// 1. CredentialScope 簽註缺失為 Note（依 F-CRD1 缺紀錄仍開跑）；
 /// 2. copilot 憑證存在且最近一次非互動 discovery／最小呼叫成功（除非 NoCopilot 且含豁免簽註）；
 /// 3. Vertex 憑證存在且通過 host 端 `sync-creds` 的離線形狀檢查（HostFacts 只帶結果布林，不帶原值）；
 /// 4. GitHub token 存在且可讀既有 issue。
 ///
-/// 只要存在簽註就判 Pass 的假綠已移除；任一項缺或失敗即 Fail，並在訊息指出是哪一項。
+/// 憑證檢查任一項缺或失敗仍為 Fail，並在訊息指出是哪一項；僅 CredentialScope 簽註缺失不阻擋。
 fn credential_scope_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
@@ -1035,12 +1035,6 @@ fn credential_scope_readiness(
         .unwrap_or(&[])
         .iter()
         .any(|s| s.subject == SignoffSubjectKind::CredentialScope);
-    if !has_scope_signoff {
-        return (
-            Fail,
-            "FAIL credential_scope（缺少 owner CredentialScope 簽註）".into(),
-        );
-    }
 
     let is_no_copilot = freeze
         .map(|f| f.route_version == RouteVersionKind::NoCopilot)
@@ -1097,10 +1091,19 @@ fn credential_scope_readiness(
         }
     }
 
-    (
-        Pass,
-        "owner CredentialScope 簽註存在且 copilot、Vertex 憑證形狀、GitHub token 檢查通過".into(),
-    )
+    if has_scope_signoff {
+        (
+            Pass,
+            "owner CredentialScope 簽註存在且 copilot、Vertex 憑證形狀、GitHub token 檢查通過"
+                .into(),
+        )
+    } else {
+        (
+            ReadinessOutcomeKind::Note,
+            "依 F-CRD1 缺紀錄仍開跑（CredentialScope）；copilot、Vertex 憑證形狀、GitHub token 檢查通過"
+                .into(),
+        )
+    }
 }
 
 fn quota_readiness(

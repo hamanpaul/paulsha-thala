@@ -441,12 +441,13 @@ thala_ctl_egress_capture_status() {
 
   local jsonl_file="$egress_dir/${session}.jsonl"
   local events_last_60s=0 sni_last_60s=0
+  local egress_json='{"egress_capture_conntrack_observed_unix_ms":null,"egress_capture_sni_summary_observed_unix_ms":null}'
   if [[ -f "$jsonl_file" && -s "$jsonl_file" ]]; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '缺少 python3，無法統計最近 60 秒外連事件\n' >&2
       thala_ctl_failed "缺少 python3"
     fi
-    read -r events_last_60s sni_last_60s < <(python3 - "$jsonl_file" <<'PY'
+    read -r events_last_60s sni_last_60s egress_json < <(python3 - "$jsonl_file" <<'PY'
 import sys, json, time
 
 jsonl_path = sys.argv[1]
@@ -454,6 +455,8 @@ now_ms = int(time.time() * 1000)
 threshold_ms = now_ms - 60000
 total_events = 0
 total_sni = 0
+conntrack_observed = None
+sni_observed = None
 try:
     with open(jsonl_path, "r", encoding="utf-8") as handle:
         for line in handle:
@@ -469,20 +472,35 @@ try:
             observed = rec.get("observed_unix_ms")
             if isinstance(observed, bool) or not isinstance(observed, (int, float)):
                 continue
+            observed = int(observed)
+            if observed < 0:
+                continue
+            sni = rec.get("sni")
+            qname = rec.get("dns_qname")
+            if not isinstance(sni, str) or not sni:
+                if not isinstance(qname, str) or not qname:
+                    if conntrack_observed is None or observed > conntrack_observed:
+                        conntrack_observed = observed
+            elif sni_observed is None or observed > sni_observed:
+                sni_observed = observed
             if observed < threshold_ms:
                 continue
             total_events += 1
-            sni = rec.get("sni")
             if isinstance(sni, str) and sni:
                 total_sni += 1
 except Exception:
     pass
-print(f"{total_events} {total_sni}")
+egress = {
+    "egress_capture_conntrack_observed_unix_ms": conntrack_observed,
+    "egress_capture_sni_summary_observed_unix_ms": sni_observed,
+}
+print(f"{total_events} {total_sni} {json.dumps(egress, separators=(',', ':'))}")
 PY
 )
   fi
 
   thala_ctl_ok "session=${session} running=${running} events_last_60s=${events_last_60s:-0} sni_last_60s=${sni_last_60s:-0}"
+  printf '%s\n' "$egress_json"
 }
 
 thala_ctl_egress_capture_transform() {

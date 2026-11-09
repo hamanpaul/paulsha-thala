@@ -533,6 +533,102 @@ fn m5_preflight_uses_oci_revision_and_derives_build_id() {
     );
 }
 
+#[test]
+fn m5_preflight_egress_capture_status_populates_host_facts_from_latest_events() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let conntrack_observed = now_ms - 2_000;
+    let sni_observed = now_ms - 1_000;
+    let egress = dir.path().join("host/audit/egress");
+    fs::create_dir_all(&egress).unwrap();
+    fs::write(
+        egress.join("none.jsonl"),
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "observed_unix_ms": conntrack_observed - 1_000,
+                "container_addr": "172.18.0.2:40000",
+                "remote_addr": "203.0.113.10:443",
+                "proto": "tcp",
+                "sni": null,
+                "dns_qname": null,
+                "session": "none"
+            }),
+            serde_json::json!({
+                "observed_unix_ms": sni_observed - 1_000,
+                "container_addr": "172.18.0.2:40001",
+                "remote_addr": "203.0.113.11:443",
+                "proto": "tcp",
+                "sni": "api-old.example.invalid",
+                "dns_qname": null,
+                "session": "none"
+            }),
+            serde_json::json!({
+                "observed_unix_ms": conntrack_observed,
+                "container_addr": "172.18.0.2:40002",
+                "remote_addr": "203.0.113.12:443",
+                "proto": "tcp",
+                "sni": null,
+                "dns_qname": null,
+                "session": "none"
+            }),
+            serde_json::json!({
+                "observed_unix_ms": sni_observed,
+                "container_addr": "172.18.0.2:40001",
+                "remote_addr": "203.0.113.11:443",
+                "proto": "tcp",
+                "sni": "api.example.invalid",
+                "dns_qname": null,
+                "session": "none"
+            })
+        ),
+    )
+    .unwrap();
+
+    let run = run_m5(dir.path(), &["m5", "preflight"]);
+    assert_eq!(run.code, 3, "stdout={} stderr={}", run.stdout, run.stderr);
+    let facts: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("docker.stdin")).unwrap()).unwrap();
+    assert_eq!(
+        facts["egress_capture_conntrack_observed_unix_ms"], conntrack_observed,
+        "status must expose the latest conntrack event to HostFacts: {facts}"
+    );
+    assert_eq!(
+        facts["egress_capture_sni_summary_observed_unix_ms"], sni_observed,
+        "status must expose the latest SNI event to HostFacts: {facts}"
+    );
+}
+
+#[test]
+fn m5_egress_capture_status_emits_null_timestamps_when_no_events_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let egress = dir.path().join("host/audit/egress");
+    fs::create_dir_all(&egress).unwrap();
+    fs::write(egress.join("none.jsonl"), "").unwrap();
+
+    let run = run_m5(dir.path(), &["m5", "egress-capture", "status"]);
+    assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+    let json_line = run.stdout.lines().last().unwrap();
+    let status: serde_json::Value = serde_json::from_str(json_line).unwrap_or_else(|error| {
+        panic!(
+            "status JSON line is invalid: {error}; stdout={}",
+            run.stdout
+        )
+    });
+    assert_eq!(
+        status,
+        serde_json::json!({
+            "egress_capture_conntrack_observed_unix_ms": null,
+            "egress_capture_sni_summary_observed_unix_ms": null
+        })
+    );
+}
+
 fn files_under(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];

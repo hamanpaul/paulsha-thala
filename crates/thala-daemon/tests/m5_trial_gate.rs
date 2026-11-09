@@ -5899,8 +5899,8 @@ fn m5_env2_open_control_sample_unobservable_or_unattributable_closes_gates() {
     }
 }
 
-/// 審查 #2 反例：開放狀態下，對照臂目錄的 JSON 損毀、懸空符號連結（讀取失敗）或不可觀測樣本，
-/// daemon tick 與 `envelope status --control-group` 都必須關閉 intake 與派工並回錯誤。
+/// 審查 #2 反例：壞的 host 樣本由 `envelope status --control-group` 拒絕；
+/// daemon 本身不讀取 host 目錄，未收到回報時只在安裝寬限結束後 fail-closed。
 /// 既有損毀測試只覆蓋暫停中的 resume；這裡補開放狀態。
 #[cfg(unix)]
 #[test]
@@ -5914,8 +5914,14 @@ fn m5_env2_open_control_group_read_or_parse_failure_closes_gates() {
         {
             let conn = site_connection(&site);
             assert!(!intake_closed(&conn), "{fault}：前置條件為開放");
-            let result = daemon_envelope_tick(&conn, &site.config, unix_now());
-            assert!(result.is_err(), "{fault} daemon tick 必須拒絕：{result:?}");
+            let (_, installed_unix) = thala_store::facts::load_active_measurement_freeze(&conn)
+                .unwrap()
+                .expect("測試凍結已安裝");
+            let result = daemon_envelope_tick(&conn, &site.config, installed_unix + 1_201);
+            assert!(
+                result.is_err(),
+                "{fault} 無回報逾期後 daemon 必須拒絕：{result:?}"
+            );
             assert!(intake_closed(&conn), "{fault} daemon tick 必須關閉 intake");
             assert!(
                 !thala_daemon::gates::dispatch_open(&conn).unwrap(),
@@ -6144,6 +6150,96 @@ fn m5_env5_host_watch_report_expires_after_1200_seconds() {
         thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
         Some(reported)
     );
+}
+
+/// G5：安裝後第一個 daemon tick 尚未收到 host 對照臂回報時，1200 秒寬限不可關閘。
+#[test]
+fn m5_g5_first_daemon_tick_after_install_allows_control_report_grace() {
+    let site = Site::new(true);
+    let freeze = pi_only_freeze(&site);
+    let installed_unix = 1_800_000_000;
+    let conn = site_connection(&site);
+    thala_store::write::install_measurement_freeze(&conn, &freeze, installed_unix).unwrap();
+
+    thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, installed_unix)
+        .expect("install 後第一個 tick 應在對照臂回報寬限內");
+
+    assert_eq!(
+        thala_store::facts::latest_control_group_report_unix(&conn).unwrap(),
+        None,
+        "daemon tick 不得偽造或刷新 host 對照臂回報"
+    );
+    assert!(!intake_closed(&conn));
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// G5：缺少對照臂回報至 1200 秒仍維持開閘；超過寬限才 fail-closed。
+#[test]
+fn m5_g5_missing_control_report_within_grace_then_expires() {
+    let site = Site::new(true);
+    let freeze = pi_only_freeze(&site);
+    let installed_unix = 1_800_000_100;
+    let conn = site_connection(&site);
+    thala_store::write::install_measurement_freeze(&conn, &freeze, installed_unix).unwrap();
+
+    for elapsed in [1, 600, 1_200] {
+        thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(
+            &conn,
+            &site.config,
+            installed_unix + elapsed,
+        )
+        .expect("1200 秒寬限內沒有對照回報不應 fail-closed");
+        assert!(!intake_closed(&conn), "elapsed={elapsed}");
+        assert!(
+            thala_daemon::gates::dispatch_open(&conn).unwrap(),
+            "elapsed={elapsed}"
+        );
+    }
+
+    assert!(thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(
+        &conn,
+        &site.config,
+        installed_unix + 1_201,
+    )
+    .is_err());
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// G5：寬限過期後即使收到回報，daemon tick 也不能自動重開 fail-closed 閘門。
+#[test]
+fn m5_g5_late_control_report_does_not_automatically_reopen_gates() {
+    let site = Site::new(true);
+    let freeze = pi_only_freeze(&site);
+    let installed_unix = 1_800_000_200;
+    let mut conn = site_connection(&site);
+    thala_store::write::install_measurement_freeze(&conn, &freeze, installed_unix).unwrap();
+
+    assert!(thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(
+        &conn,
+        &site.config,
+        installed_unix + 1_201,
+    )
+    .is_err());
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+
+    thala_store::write::record_control_group_report(
+        &mut conn,
+        0,
+        EnvelopeCondition::Within,
+        installed_unix + 1_202,
+    )
+    .unwrap();
+    thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(
+        &conn,
+        &site.config,
+        installed_unix + 1_202,
+    )
+    .expect("收到新回報後觀測可恢復，但閘門需人工 resume 才能重開");
+
+    assert!(intake_closed(&conn));
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
 }
 
 /// harness 觀測的讀取端先略過保留列，才還原 HarnessKind。
@@ -6556,8 +6652,11 @@ fn m5_env2_control_group_stdin_required_and_resume_reopens_gates() {
         &control_sample(ArmKind::DirectSubagent, 11_000_000),
     );
     let missing = run_envelope(&site, &["envelope", "status"]);
-    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
-    assert!(intake_closed(&site_connection(&site)));
+    assert!(
+        missing.status.success(),
+        "安裝寬限內 status 無需等待首報：{missing:?}"
+    );
+    assert!(!intake_closed(&site_connection(&site)));
 
     assert!(
         run_envelope(&site, &["envelope", "suspend", "--reason", "回報中斷"])
@@ -6624,7 +6723,14 @@ fn m5_env2_control_group_missing_report_fails_closed_only_with_active_freeze() {
     .is_empty());
     assert!(!intake_closed(&conn));
     drop(conn);
-    install_freeze_direct(&site, &FreezeBundle::valid(&site).freeze);
+    let freeze = FreezeBundle::valid(&site).freeze;
+    let installed_unix = 18_799;
+    thala_store::write::install_measurement_freeze(
+        &site_connection(&site),
+        &freeze,
+        installed_unix,
+    )
+    .unwrap();
     let conn = site_connection(&site);
     let result =
         thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick(&conn, &site.config, 20_000);

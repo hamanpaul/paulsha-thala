@@ -199,13 +199,18 @@ pub fn detect_account_exhausted(
     Ok(exhausted)
 }
 
-/// active 凍結必須在 1200 秒內收到成功回報；daemon 寫列不能代替回報。
+/// active 凍結安裝後有 1200 秒時間等待首次成功回報；daemon 寫列不能代替回報。
 fn require_control_group_report(conn: &Connection, now: u64) -> Result<(), StoreError> {
-    if thala_store::facts::load_active_measurement_freeze(conn)?.is_none() {
+    let Some((_, installed_unix)) = thala_store::facts::load_active_measurement_freeze(conn)?
+    else {
         return Ok(());
-    }
+    };
     let last = thala_store::facts::latest_control_group_report_unix(conn)?;
-    if last.map_or(true, |last| now.saturating_sub(last) > 1_200) {
+    let expired = match last {
+        Some(last) => now.saturating_sub(last) > 1_200,
+        None => now.saturating_sub(installed_unix) > 1_200,
+    };
+    if expired {
         return Err(StoreError::InvalidData(
             "REFUSED：對照臂回報缺少或已超過 1200 秒".into(),
         ));

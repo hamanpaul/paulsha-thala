@@ -10,7 +10,7 @@ import subprocess
 import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -33,6 +33,61 @@ def load_harness():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_run_timeout_keeps_partial_stdout_and_stderr(self):
+        driver = load_driver()
+        timeout = subprocess.TimeoutExpired(
+            ['slow-command'], 3, output=b'partial stdout\n', stderr=b'partial stderr\n')
+        with patch.object(driver.subprocess, 'run', side_effect=timeout):
+            with self.assertRaises(AssertionError) as raised:
+                driver.run(['slow-command'], timeout=3)
+        self.assertIn('partial stdout', str(raised.exception))
+        self.assertIn('partial stderr', str(raised.exception))
+
+    def test_inside_suite_timeout_prints_running_test_and_process_snapshot(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / 'artifacts.json'
+            manifest.write_text(json.dumps({'uid': '/image/uid-test'}))
+            passwd = root / 'passwd'
+            passwd.write_text('root:x:0:0::/:/bin/sh\nthala-core:x:23003:23003::/state:/bin/sh\n')
+
+            def suite_path(path):
+                if str(path) == '/wp14/artifacts.json':
+                    return manifest
+                if str(path) == '/etc/passwd':
+                    return passwd
+                return Path(path)
+
+            timeout = subprocess.TimeoutExpired(
+                ['/image/uid-test'], 1800,
+                output=b'running 1 test\ntest m3_uid_root_recovery ... ',
+                stderr=b'last stderr line\n')
+            output, errors = StringIO(), StringIO()
+            original = Path.cwd()
+            try:
+                os.chdir(root)
+                with patch.object(driver, 'Path', suite_path), \
+                        patch.object(driver.os, 'getuid', return_value=40000), \
+                        patch.object(driver, 'test_names', side_effect=lambda _exe, *filters,
+                                     required=True: [] if '--ignored' in filters else ['m3_uid_root_recovery']), \
+                        patch.object(driver, 'proc_snapshot', return_value='pid=71 ppid=1 state=S comm=uid-test',
+                                     create=True), \
+                        patch.object(driver.subprocess, 'run', side_effect=timeout), \
+                        redirect_stdout(output), redirect_stderr(errors):
+                    driver.inside_suite('uid', 'ordinary')
+            except AssertionError as raised:
+                failure = str(raised)
+            else:
+                self.fail('timed out libtest unexpectedly passed')
+            finally:
+                os.chdir(original)
+
+            self.assertIn('m3_uid_root_recovery', output.getvalue())
+            self.assertIn('pid=71', output.getvalue())
+            self.assertIn('partial stdout', failure)
+            self.assertIn('last stderr line', failure)
+
     def test_f_c8c1_waits_for_next_attempt_on_new_runtime(self):
         driver = load_driver()
         before = dict(job_id='job-1', attempt=1, runtime_instance_id='old-runtime')

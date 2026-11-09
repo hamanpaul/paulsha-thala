@@ -55,9 +55,83 @@ FIXTURES = {
 }
 
 
-def run(args, *, env=None, timeout=120, check=True, **kwargs):
-    result = subprocess.run([str(arg) for arg in args], env=env, timeout=timeout,
-                            text=True, capture_output=True, **kwargs)
+def _stream_text(value):
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', errors='replace')
+    return str(value)
+
+
+def proc_snapshot(proc_root=Path('/proc')):
+    """Return a bounded process identity list without exposing command arguments."""
+    rows = ['PID PPID UID STATE COMM']
+    try:
+        entries = sorted((entry for entry in proc_root.iterdir() if entry.name.isdigit()),
+                         key=lambda entry: int(entry.name))
+    except OSError as error:
+        return f'<process list unavailable: {error}>'
+    for entry in entries[:256]:
+        try:
+            comm = (entry / 'comm').read_text().strip().replace('\n', ' ')
+            status = (entry / 'status').read_text()
+        except OSError:
+            continue
+        values = {}
+        for line in status.splitlines():
+            key, separator, value = line.partition(':')
+            if separator and key in ('PPid', 'Uid', 'State'):
+                values[key] = value.strip().split()[0] if value.strip() else '?'
+        rows.append(f'{entry.name} {values.get("PPid", "?")} {values.get("Uid", "?")} '
+                    f'{values.get("State", "?")} {comm}')
+    if len(rows) == 1:
+        rows.append('<no readable processes>')
+    return '\n'.join(rows)
+
+
+def _last_running_test(output):
+    events = list(re.finditer(r'^test ([^\s]+) \.\.\.([^\r\n]*)$', output, re.MULTILINE))
+    for event in reversed(events):
+        result = event.group(2).strip()
+        if result in ('ok', 'FAILED', 'ignored') or result.startswith('bench:'):
+            continue
+        return event.group(1)
+    return None
+
+
+def _suite_timeout_diagnostics(suite, selection, result_log, error):
+    output = _stream_text(getattr(error, 'stdout', None) or getattr(error, 'output', None))
+    current = _last_running_test(output) or '<not present in captured libtest output>'
+    print(f'WP14 timeout suite={suite} selection={selection} '
+          f'last_running_test={current}', flush=True)
+    if result_log.is_file():
+        try:
+            completed = result_log.read_text(errors='replace').splitlines()
+        except OSError as read_error:
+            completed = [f'<libtest logfile unavailable: {read_error}>']
+        print('WP14 completed libtest records before timeout:\n' +
+              ('\n'.join(completed[-20:]) or '<none>'), flush=True)
+    print('WP14 /proc process snapshot:\n' + proc_snapshot(), flush=True)
+
+
+def run(args, *, env=None, timeout=120, check=True, on_timeout=None, **kwargs):
+    command = [str(arg) for arg in args]
+    try:
+        result = subprocess.run(command, env=env, timeout=timeout,
+                                text=True, capture_output=True, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        diagnostic_error = ''
+        if on_timeout is not None:
+            try:
+                on_timeout(error)
+            except Exception as callback_error:  # diagnostics must not hide the timeout
+                diagnostic_error = f'\ntimeout diagnostics failed: {callback_error}'
+        stdout = _stream_text(getattr(error, 'stdout', None) or getattr(error, 'output', None))
+        stderr = _stream_text(getattr(error, 'stderr', None))
+        raise AssertionError(
+            f'command timed out after {error.timeout}s: {shlex.join(command)}'
+            f'\npartial stdout:\n{stdout or "<empty>"}'
+            f'\npartial stderr:\n{stderr or "<empty>"}{diagnostic_error}') from error
     if check and result.returncode:
         raise AssertionError(f'command failed ({result.returncode}): {shlex.join(map(str, args))}'
                              f'\n{result.stdout}\n{result.stderr}')
@@ -432,7 +506,9 @@ def inside_suite(suite, selection='ordinary'):
         result_log = work / 'libtest.log'
         output = run([executable, *filters, '--test-threads=1',
                       '--format', 'pretty', '--logfile', result_log],
-                     env=env, cwd=work, timeout=1800, check=False)
+                     env=env, cwd=work, timeout=1800, check=False,
+                     on_timeout=lambda error: _suite_timeout_diagnostics(
+                         suite, selection, result_log, error))
         own_results = result_log.read_text() if result_log.is_file() else ''
     print(output.stdout, end='')
     print(output.stderr, end='', file=sys.stderr)

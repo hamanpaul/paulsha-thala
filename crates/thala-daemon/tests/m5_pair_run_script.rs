@@ -715,6 +715,45 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
         assert!(fixture.run_calls().is_empty());
     }
 
+    /// FullWithCodex 對照臂仍使用既有 Claude Haiku builder，不派 codex。
+    #[test]
+    fn m5_pair_run_accepts_full_with_codex_route_for_existing_control_builder() {
+        let fixture = fixture();
+        write_freeze(
+            &fixture.evidence(),
+            &fixture.base,
+            &fixture.tree,
+            "full_with_codex",
+        );
+
+        let run = fixture.run(CLAUDE_ARGS, &[]);
+
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        let (sample, _) = fixture.sample(PAIR_NAME);
+        assert_eq!(sample.agent_model.harness, "claude");
+        assert_eq!(sample.agent_model.model, "claude-haiku-5-5");
+
+        let route_check = Command::new("bash")
+            .arg("-c")
+            .arg(
+                r#"source "$1/m5-pair-run.sh"
+thala_ctl_m5_pair_run_route_ok full_with_codex pi/gemini-4-argon || exit 1
+if thala_ctl_m5_pair_run_route_ok full_with_codex codex/gpt-6-luna; then exit 1; fi
+if thala_ctl_m5_pair_run_route_ok full_with_codex copilot/mai-code-1.1-flash; then exit 1; fi
+exit 0
+"#,
+            )
+            .arg("route-check")
+            .arg(scripts_dir())
+            .status()
+            .unwrap();
+        assert!(
+            route_check.success(),
+            "full_with_codex control roster mismatch"
+        );
+        fixture.assert_clean(&run);
+    }
+
     /// 執行中 image 的 build 不是凍結的 RC build → REFUSED；取不到 id 形式 → FAILED。
     #[test]
     fn m5_pair_run_refuses_image_not_frozen_rc() {

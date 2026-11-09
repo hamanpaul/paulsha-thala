@@ -22,8 +22,8 @@ PY
 # 凍結路由的 builder（同 cli_m5::trial_preflight::route_roster）；pi 只有 Vertex 的 gemini-4-argon。
 thala_ctl_m5_pair_run_route_ok() {
   case "$1:$2" in
-    full:claude/claude-haiku-5-5 | no_copilot:claude/claude-haiku-5-5) ;;
-    full:pi/gemini-4-argon | no_copilot:pi/gemini-4-argon) ;;
+    full:claude/claude-haiku-5-5 | full_with_codex:claude/claude-haiku-5-5 | no_copilot:claude/claude-haiku-5-5) ;;
+    full:pi/gemini-4-argon | full_with_codex:pi/gemini-4-argon | no_copilot:pi/gemini-4-argon) ;;
     full:copilot/mai-code-1.1-flash) ;;
     *) return 1 ;;
   esac
@@ -59,7 +59,7 @@ if not (
     and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
     and isinstance(base, str)
     and re.fullmatch(r"[0-9a-f]{40}", base)
-    and route in ("full", "no_copilot")
+    and route in ("full", "full_with_codex", "no_copilot")
 ):
     sys.exit(4)
 frozen = tuple(data.get(key) for key in ("freeze_digest", "rc_build_id", "trial_branch", "inject_branch", "evidence_branch"))

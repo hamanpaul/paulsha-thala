@@ -4094,47 +4094,103 @@ fn m5_egr3_container_default_config_enables_egress_sampling() {
     assert!(config.egress_sampling, "容器預設設定須開啟 egress_sampling");
 }
 
-/// WP18 root fixture: lease_apply leaves each skill mount readable by its leased GID only.
+/// WP18 root fixture: formal skill materialization plus lease_apply scopes each mount to its leased GID.
 #[test]
 #[ignore = "WP18: run in the root ci-test container to verify cross-UID skill-mount isolation"]
 fn m5_iso_mount_two_leased_uids_cannot_read_each_others_skill_mount() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use thala_domain::ids::{JobId, Seq};
+    use thala_domain::job::JobRef;
 
     assert!(
         thala_daemon::platform::unix::is_root(),
         "requires the root ci-test container"
     );
 
-    let temp = tempfile::tempdir().unwrap();
-    chmod(temp.path(), 0o755);
-    let mount_root = temp.path().join("skill-mounts");
+    let runtime = TestRuntime::new().unwrap();
+    chmod(runtime.root.path(), 0o755);
+    let mut config = daemon_config(&runtime).unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+
+    let root = runtime.root.path();
+    let skills_root = root.join("fixture-skills");
+    let skill_cache_root = root.join("fixture-skill-cache");
+    let mount_root = root.join("skill-mounts");
+    fs::create_dir_all(skills_root.join("fixture-skill")).unwrap();
     fs::create_dir(&mount_root).unwrap();
     chmod(&mount_root, 0o755);
+    config.paths.skill_mount_root = mount_root.display().to_string();
+    fs::write(
+        skills_root.join("fixture-skill/SKILL.md"),
+        "---\nname: fixture-skill\ndescription: Root fixture skill\n---\nFixture content.\n",
+    )
+    .unwrap();
+    let snapshot =
+        thala_daemon::skills::scan_skill_root(&skills_root, &skill_cache_root, Seq(1)).unwrap();
+    assert_eq!(snapshot.valid_digests().len(), 1);
 
     let uid_a = 24_100;
     let uid_b = 24_101;
-    let make_mount = |name: &str, gid: u32| {
-        let mount = mount_root.join(name);
-        fs::create_dir_all(mount.join("skill")).unwrap();
-        let file = mount.join("skill/SKILL.md");
-        fs::write(&file, "root-owned read-only skill").unwrap();
-        thala_daemon::platform::unix::set_owner(&mount, 0, gid).unwrap();
-        thala_daemon::platform::unix::set_owner(&mount.join("skill"), 0, gid).unwrap();
-        thala_daemon::platform::unix::set_owner(&file, 0, gid).unwrap();
-        chmod(&file, 0o444);
-        chmod(&mount.join("skill"), 0o555);
-        chmod(&mount, 0o550);
-        (mount, file)
-    };
-    let (mount_a, file_a) = make_mount("job-a@1", uid_a);
-    let (_mount_b, file_b) = make_mount("job-b@1", uid_b);
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-1', 1, '{{}}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{{}}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('claim-a', 'claim-a', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 2),
+                      ('claim-b', 'claim-b', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                       'wf-1', 1, 3);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                              agent_model, shell, stage_contract_digest, input_manifest_digest,
+                              input_manifest_json, skill_list_digest, reservation_id,
+                              generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-a', 1, 'claim-a', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-a', 0, 'terminal', 1, 1, 4),
+                      ('job-b', 1, 'claim-b', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-b', 0, 'terminal', 1, 1, 5);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+               VALUES ('job-a:1', 'builder', {uid_a}, {uid_a}, 'job-a', 1, 6),
+                      ('job-b:1', 'builder', {uid_b}, {uid_b}, 'job-b', 1, 7);"
+        ))
+        .unwrap();
 
-    assert_eq!(fs::metadata(&mount_a).unwrap().uid(), 0);
-    assert_eq!(fs::metadata(&mount_a).unwrap().gid(), uid_a);
-    assert_eq!(
-        fs::metadata(&mount_a).unwrap().permissions().mode() & 0o777,
-        0o550
-    );
+    let job_a = JobRef {
+        job: JobId::from("job-a"),
+        attempt: 1,
+    };
+    let job_b = JobRef {
+        job: JobId::from("job-b"),
+        attempt: 1,
+    };
+    for job in [&job_a, &job_b] {
+        let mount = mount_root.join(format!("{}@{}", job.job, job.attempt));
+        thala_daemon::skills::materialize_skills(
+            &skill_cache_root,
+            &skills_root,
+            &mount,
+            job.clone(),
+            &snapshot,
+        )
+        .expect("materialize pinned skill snapshot through the production path");
+        thala_daemon::uid_lease::lease_apply(&connection, &config, job)
+            .expect("apply the active UID lease through the production path");
+    }
+
+    let mount_a = mount_root.join("job-a@1");
+    let mount_b = mount_root.join("job-b@1");
+    let file_a = mount_a.join("fixture-skill/SKILL.md");
+    let file_b = mount_b.join("fixture-skill/SKILL.md");
+    for (mount, gid) in [(&mount_a, uid_a), (&mount_b, uid_b)] {
+        let metadata = fs::metadata(mount).unwrap();
+        assert_eq!(metadata.uid(), 0);
+        assert_eq!(metadata.gid(), gid);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o550);
+    }
     common::assert_access_as_uid(&file_a, "-r", uid_a, uid_a);
     common::assert_access_as_uid(&file_b, "-r", uid_b, uid_b);
     assert!(!common::access_as_uid(&file_b, "-r", uid_a, uid_a));

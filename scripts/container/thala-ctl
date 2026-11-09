@@ -56,7 +56,19 @@ main() {
     sync-skills) thala_ctl_sync_skills "$@" ;;
     seed-repo) thala_ctl_seed_repo "$@" ;;
     volume-key) thala_ctl_volume_key "$@" ;;
-    disk-guard) thala_ctl_disk_guard "$@" ;;
+    disk-guard)
+      if (($# > 0)); then
+        ( thala_ctl_disk_guard "$@" )
+        exit $?
+      fi
+      local disk_guard_status=0
+      ( thala_ctl_disk_guard "$@" ) || disk_guard_status=$?
+      if ! thala_ctl_ops_record_disk_guard "$disk_guard_status"; then
+        printf 'FAILED 無法寫入 disk-guard 執行紀錄\n' >&2
+        exit 4
+      fi
+      exit "$disk_guard_status"
+      ;;
     doctor) thala_ctl_doctor "$@" ;;
     replace) thala_ctl_replace "$@" ;;
     advance-target) thala_ctl_advance_target "$@" ;;

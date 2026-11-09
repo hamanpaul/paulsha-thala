@@ -50,7 +50,7 @@ thala_ctl_is_readonly() {
   local cmd="${1:-help}"
   shift || true
   case "$cmd" in
-    help|-h|--help|health|logs|doctor)
+    help|-h|--help|health|logs|doctor|disk-guard)
       return 0
       ;;
   esac
@@ -579,4 +579,48 @@ PY
   if [[ "$cmd" == "exec" || "$cmd" == "exec-root" ]]; then
     export THALA_OP_ID="$op_id"
   fi
+}
+
+# disk-guard is read-only with respect to operator actions, but its completed
+# invocations are recorded separately so M5 preflight can verify the schedule.
+thala_ctl_ops_record_disk_guard() {
+  local status="$1" root="${THALA_HOST_ROOT:-}"
+  [[ -n "$root" ]] || return 0
+  python3 - "$root" "$status" <<'PY'
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+
+root = pathlib.Path(sys.argv[1])
+status = int(sys.argv[2])
+audit = root / "audit"
+audit.mkdir(mode=0o700, parents=True, exist_ok=True)
+if audit.is_symlink() or not audit.is_dir():
+    raise SystemExit(1)
+target = audit / "disk-guard.json"
+fd, temporary = tempfile.mkstemp(prefix=".disk-guard.", dir=audit)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"recorded_unix": int(time.time()), "exit_status": status}, stream,
+                  separators=(",", ":"), sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+    directory = os.open(audit, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except OSError:
+        pass
+    raise
+PY
 }

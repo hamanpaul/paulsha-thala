@@ -177,7 +177,12 @@ exit 0
 "#;
 
 const CRONTAB_STUB: &str = r#"#!/usr/bin/env bash
-printf '%s\n' '*/5 * * * * thala-ctl disk-guard'
+if [[ -n "${CRONTAB_BODY:-}" ]]; then
+  cron_body="${CRONTAB_BODY//__THALA_HOST_ROOT__/$THALA_HOST_ROOT}"
+  printf '%s\n' "$cron_body"
+else
+  printf '*/5 * * * * THALA_HOST_ROOT=%s thala-ctl disk-guard\n' "${THALA_HOST_ROOT:?}"
+fi
 printf '%s\n' "${SECRET_GHP:-ghp_crontab}"
 "#;
 
@@ -374,6 +379,97 @@ fn m5_ctl_report_refuses_when_host_ops_file_is_missing() {
         run.stdout
     );
     assert!(!dir.path().join("docker.log").exists());
+}
+
+#[test]
+fn m5_disk_guard_is_readonly_and_records_its_completed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_m5(dir.path(), &["disk-guard"]);
+    assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+
+    let audit = dir.path().join("host/audit");
+    assert!(
+        !audit.join("ops.jsonl").exists(),
+        "disk-guard must not append a change-type ops record"
+    );
+    let marker = fs::read(audit.join("disk-guard.json")).expect("disk-guard run record");
+    let record: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+    assert!(record["recorded_unix"].as_u64().is_some(), "{record}");
+    assert_eq!(record["exit_status"], 0, "{record}");
+}
+
+#[test]
+fn m5_disk_guard_help_does_not_create_a_completed_run_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_m5(dir.path(), &["disk-guard", "--help"]);
+    assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+    assert!(
+        !dir.path().join("host/audit/disk-guard.json").exists(),
+        "help output is not a completed disk-guard run"
+    );
+}
+
+#[test]
+fn m5_preflight_requires_recent_disk_guard_run_and_root_in_cron_entry() {
+    for (name, cron_body, stale) in [
+        (
+            "recent",
+            "*/5 * * * * THALA_HOST_ROOT=__THALA_HOST_ROOT__ thala-ctl disk-guard",
+            false,
+        ),
+        (
+            "stale",
+            "*/5 * * * * THALA_HOST_ROOT=__THALA_HOST_ROOT__ thala-ctl disk-guard",
+            true,
+        ),
+        (
+            "wrong_root",
+            "*/5 * * * * THALA_HOST_ROOT=/fixture thala-ctl disk-guard",
+            false,
+        ),
+        ("missing_root", "*/5 * * * * thala-ctl disk-guard", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_m5(dir.path(), &["disk-guard"]);
+        assert_eq!(run.code, 0, "{name}: {} {}", run.stdout, run.stderr);
+
+        if stale {
+            let marker_path = dir.path().join("host/audit/disk-guard.json");
+            fs::write(
+                marker_path,
+                serde_json::json!({
+                    "recorded_unix": 1,
+                    "exit_status": 0,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let preflight = run_m5_with(
+            dir.path(),
+            &["m5", "preflight"],
+            &[("CRONTAB_BODY", cron_body)],
+        );
+        let stdin = fs::read_to_string(dir.path().join("docker.stdin")).unwrap();
+        assert_clean("preflight stdin", &stdin);
+        assert_eq!(
+            stdin.contains("\"disk_guard_scheduled\":true"),
+            name == "recent",
+            "{name}: {stdin}"
+        );
+        if name != "recent" {
+            let script =
+                fs::read_to_string(ctl_path().parent().unwrap().join("thala-ctl.d/m5.sh")).unwrap();
+            assert!(
+                script.contains("THALA_HOST_ROOT")
+                    && script.contains("兩個排程間隔內有完成執行紀錄"),
+                "{name}: missing actionable disk-guard remedy: {} {}",
+                preflight.stdout,
+                preflight.stderr
+            );
+        }
+    }
 }
 
 #[test]

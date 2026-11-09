@@ -391,7 +391,7 @@ remedies = {
     "copilot_state": "啟用 copilot，或凍結改 route_version=no_copilot 並附 owner 豁免簽註",
     "harness_discovery": "檢查 claude、pi、copilot 的 discovery 為 available",
     "quota_snapshot": "補足額度；不得放寬已安裝包絡",
-    "disk": "handoff：D 槽須 ≥120 GiB，且 thala-ctl disk-guard 已排程",
+    "disk": "handoff：D 槽須 ≥120 GiB；disk-guard 排程須設定 THALA_HOST_ROOT，且最近兩個排程間隔內有完成執行紀錄",
     "load": "負載只記，不操作",
     "flaky_prerequisite": "先合併 WP-F（D-44／D-46）",
     "issue_supply": "以唯讀 token 對齊 m5-cohort open issue 與 docs/m5-exit/issues.json（≥ min_cohort_items＋skip_cap，登記不得含 m5-control issue）",
@@ -704,6 +704,83 @@ output.write_text(json.dumps(sorted(addresses), separators=(",", ":")), encoding
 PY
 }
 
+thala_ctl_m5_disk_guard_recent() {
+  local root="${THALA_HOST_ROOT:-}"
+  [[ -n "$root" ]] || return 1
+  python3 - "$root/audit/disk-guard.json" "$root" <<'PY'
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+marker_path = pathlib.Path(sys.argv[1])
+expected_root = os.path.normpath(sys.argv[2])
+entries = []
+try:
+    cron = subprocess.run(["crontab", "-l"], check=True, capture_output=True,
+                          text=True, encoding="utf-8").stdout
+except (OSError, subprocess.CalledProcessError, UnicodeError):
+    raise SystemExit(1)
+for raw in cron.splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    try:
+        fields = shlex.split(line)
+    except ValueError:
+        continue
+    if len(fields) < 6 or "disk-guard" not in fields[5:]:
+        continue
+    command = fields[5:]
+    roots = [part.split("=", 1)[1] for part in command
+             if part.startswith("THALA_HOST_ROOT=")]
+    has_root = (len(roots) == 1 and bool(roots[0])
+                and os.path.normpath(roots[0]) == expected_root)
+    entries.append((fields[:5], has_root))
+
+def interval_minutes(schedule):
+    minute, hour, day, month, weekday = schedule
+    if day != "*" or month != "*" or weekday != "*":
+        return None
+    match = re.fullmatch(r"\*/([1-9][0-9]*)", minute)
+    if match and hour == "*":
+        value = int(match.group(1))
+        return value if value < 60 else None
+    if minute.isdigit():
+        match = re.fullmatch(r"\*/([1-9][0-9]*)", hour)
+        if match:
+            value = int(match.group(1))
+            return value * 60 if value < 24 else None
+        if hour.isdigit():
+            return 24 * 60
+    return None
+
+if not entries or not all(has_root for _, has_root in entries):
+    raise SystemExit(1)
+intervals = [interval_minutes(schedule) for schedule, _ in entries]
+if any(value is None for value in intervals):
+    raise SystemExit(1)
+max_age = 2 * min(intervals) * 60
+try:
+    if marker_path.is_symlink() or not marker_path.is_file():
+        raise SystemExit(1)
+    record = json.loads(marker_path.read_text(encoding="utf-8"))
+    recorded = record.get("recorded_unix") if isinstance(record, dict) else None
+    status = record.get("exit_status") if isinstance(record, dict) else None
+    if (isinstance(recorded, bool) or not isinstance(recorded, int)
+            or isinstance(status, bool) or status not in (0, 3)):
+        raise SystemExit(1)
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit(1)
+age = int(time.time()) - recorded
+raise SystemExit(0 if 0 <= age <= max_age else 1)
+PY
+}
+
 thala_ctl_m5_collect() {
   local work="$1" image="" value="" build_id="" path="" host_now="" ctr_now="" repo="" trial_branch="" inject_branch="" number="" line="" code=""
   local -a freeze_fields=()
@@ -756,8 +833,8 @@ PY
   if value="$(thala_ctl_m5_min_disk)"; then
     printf '%s' "$value" > "$work/in/disk_available_bytes"
   fi
-  # crontab 全文可能含憑證；只判斷有沒有 disk-guard，不落檔、不印出。
-  if crontab -l 2>/dev/null | grep -F 'disk-guard' >/dev/null; then
+  # 不輸出／保存 crontab 內容；排程必須帶 root，且執行紀錄須在兩個間隔內。
+  if thala_ctl_m5_disk_guard_recent; then
     printf true > "$work/in/disk_guard_scheduled"
   else
     printf false > "$work/in/disk_guard_scheduled"

@@ -4187,6 +4187,27 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
     assert!(detail.contains("claude-sonnet-5-5"), "{detail}");
 }
 
+#[test]
+fn m5_pre3_no_copilot_ignores_default_share_on_copilot_envelope_row() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.route_version = RouteVersionKind::NoCopilot;
+    assert!(freeze
+        .envelope
+        .per_harness
+        .iter()
+        .any(|row| row.harness == HarnessKind::Copilot && row.share_basis_points.is_none()));
+
+    let (outcome, detail) = quota_readiness_for_freeze(
+        freeze,
+        json!({"branch_protection_signoffs": [copilot_route_waiver()]}),
+    );
+    assert_eq!(
+        outcome, "pass",
+        "NoCopilot 不應把預設份量的 copilot 列判為 roster 外：{detail}"
+    );
+}
+
 fn quota_readiness_for_freeze(
     mut freeze: MeasurementFreezeRecord,
     host_overrides: Value,

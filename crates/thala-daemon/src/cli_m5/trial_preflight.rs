@@ -1182,6 +1182,10 @@ fn quota_readiness(
         .envelope
         .per_harness
         .iter()
+        .filter(|row| {
+            freeze.route_version != RouteVersionKind::NoCopilot
+                || row.harness != thala_domain::agent::HarnessKind::Copilot
+        })
         .filter(|row| row.share_basis_points.unwrap_or(10_000) > 0)
         .filter(|row| {
             !roster.iter().any(|model| {

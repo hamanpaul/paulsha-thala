@@ -56,7 +56,7 @@ fn wait_for_ready(daemon: &mut std::process::Child, runtime: &common::TestRuntim
 #[cfg(target_os = "linux")]
 #[ignore = "requires the isolated Linux Container root fixture and CI core persona UID 23003"]
 fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use thala_domain::ids::{ClaimId, JobId};
     use thala_domain::job::JobRef;
     use thala_domain::projection::{DoctorEntry, DoctorKind};
@@ -66,7 +66,20 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
         "run in the isolated Linux Container root fixture"
     );
 
-    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut runtime = common::TestRuntime::new_root_mode().unwrap();
+    // Identity reads the four fixed roots. The suite mounts them empty and leaves
+    // /state with the image owner; this fixture must not write volume-set.json itself.
+    runtime.paths.state_dir = "/state".to_owned();
+    runtime.paths.state_db = "/state/state.db".to_owned();
+    runtime.paths.runtime_root = "/claim/runtime".to_owned();
+    runtime.paths.worktree_root = "/claim/worktrees".to_owned();
+    runtime.paths.isolation_root = "/claim/isolation".to_owned();
+    runtime.paths.job_home_root = "/claim/job-homes".to_owned();
+    runtime.paths.skill_mount_root = "/claim/skill-mounts".to_owned();
+    runtime.paths.skill_cache_root = "/claim/skill-cache".to_owned();
+    runtime.paths.job_tmp_root = "/claim/tmp".to_owned();
+    runtime.paths.monitor_endpoint = "/state/monitor.sock".to_owned();
+    runtime.repo_dir = std::path::PathBuf::from("/git/repo");
     let mut config = common::daemon_config(&runtime).unwrap();
     config.deployment = thala_daemon::config::DeploymentKind::Container;
     config.same_uid_execution_enabled = false;
@@ -75,61 +88,81 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
     let (core_uid, core_gid) = config
         .core_uid
         .expect("root fixture must configure Core UID");
-    thala_daemon::platform::unix::run_as_uid(core_uid, core_gid, || {
-        common::initialize_test_store(&config)
-    })
-    .expect("Core UID must initialize the isolated state database");
+    let verdict = thala_daemon::volume::check_identity(&config)
+        .expect("blank container volumes must be accepted for initialization");
+    assert_eq!(
+        verdict,
+        thala_domain::release::VolumeSetVerdict::FreshInit,
+        "container fixture must take the fresh volume initialization path"
+    );
+    thala_daemon::layout::ensure_missing(&config)
+        .expect("container layout must be created on the mounted volumes");
+    let config_path = runtime.root.path().join("container-bootstrap.json");
+    fs::write(
+        &config_path,
+        serde_json::to_vec(&config).expect("container bootstrap config"),
+    )
+    .expect("write container bootstrap config");
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644))
+        .expect("core uid must be able to read the bootstrap config");
+    thala_daemon::db::open_or_init(&config, &config_path, &verdict, None, &config.inherited_env)
+        .expect("formal container volume initialization");
     let database = Path::new(&config.paths.state_db);
     let database_metadata = fs::symlink_metadata(database).unwrap();
     assert_eq!(database_metadata.uid(), core_uid);
     assert_eq!(database_metadata.gid(), core_gid);
-    let connection = thala_store::connection::open_path(database).unwrap();
-    connection
-        .execute_batch(
-            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
-               VALUES ('spec-iso4-daemon', 1, '{}', 'd-spec', 1);
-             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
-               VALUES ('wf-iso4-daemon', 'classify_children', 1, '{}');
-             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
-                                target_branch, spec_id, spec_version, workflow_identity,
-                                authorization_version, created_seq)
-               VALUES ('claim-iso4-daemon', 'claim-iso4-daemon', NULL, NULL, 'org/repo', 'main',
-                       'spec-iso4-daemon', 1, 'wf-iso4-daemon', 1, 2);
-             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
-                              agent_model, shell, stage_contract_digest, input_manifest_digest,
-                              input_manifest_json, skill_list_digest, reservation_id,
-                              generation, state, is_current, terminal_collected, created_seq)
-               VALUES ('job-iso4-daemon', 1, 'claim-iso4-daemon', 'stage-1', 'builder',
-                       'codex', 'model-x', 'bash', 'd-stage', 'd-manifest', '{}', 'd-skills',
-                       'res-iso4-daemon', 0, 'ready', 1, 0, 3);
-             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
-               VALUES ('job-iso4-daemon:1', 'builder', 39999, 39999, 'job-iso4-daemon', 1, 4);",
-        )
-        .unwrap();
     let job = JobRef {
         job: JobId::from("job-iso4-daemon"),
         attempt: 1,
     };
-    let incident_id = thala_store::write::record_isolation_incident(
-        &connection,
-        &job,
-        &ClaimId::from("claim-iso4-daemon"),
-        "before_agent",
-        "leak",
-        "peer readable",
-        20,
-    )
-    .unwrap();
-    thala_store::write::resolve_isolation_incident(
-        &connection,
-        &incident_id,
-        "retry",
-        "owner retry",
-        30,
-        60,
-    )
-    .unwrap();
-    drop(connection);
+    // Record the incident as Core so the database sidecars stay Core-owned.
+    let incident_id = thala_daemon::platform::unix::run_as_uid(core_uid, core_gid, || {
+        let connection = thala_store::connection::open_path(database)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-iso4-daemon', 1, '{}', 'd-spec', 1);
+                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                   VALUES ('wf-iso4-daemon', 'classify_children', 1, '{}');
+                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                    target_branch, spec_id, spec_version, workflow_identity,
+                                    authorization_version, created_seq)
+                   VALUES ('claim-iso4-daemon', 'claim-iso4-daemon', NULL, NULL, 'org/repo', 'main',
+                           'spec-iso4-daemon', 1, 'wf-iso4-daemon', 1, 2);
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-iso4-daemon', 1, 'claim-iso4-daemon', 'stage-1', 'builder',
+                           'codex', 'model-x', 'bash', 'd-stage', 'd-manifest', '{}', 'd-skills',
+                           'res-iso4-daemon', 0, 'ready', 1, 0, 3);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-iso4-daemon:1', 'builder', 39999, 39999, 'job-iso4-daemon', 1, 4);",
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let incident_id = thala_store::write::record_isolation_incident(
+            &connection,
+            &job,
+            &ClaimId::from("claim-iso4-daemon"),
+            "before_agent",
+            "leak",
+            "peer readable",
+            20,
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        thala_store::write::resolve_isolation_incident(
+            &connection,
+            &incident_id,
+            "retry",
+            "owner retry",
+            30,
+            60,
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(incident_id)
+    })
+    .expect("Core UID must record the unlaunched isolation incident");
 
     // A regular file at the attempt path makes remove_child call remove_dir_all on a non-directory.
     let obstacle = Path::new(&config.paths.job_tmp_root).join("job-iso4-daemon@1");

@@ -361,6 +361,154 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(calls[0][1]['user'], '40000:40000')
         self.assertEqual(calls[1][1]['user'], '0:0')
 
+    def test_uid_daemon_root_mounts_independent_blank_volumes(self):
+        driver = load_driver()
+        runner = object.__new__(driver.Driver)
+        runner.prefix = 'thala-wp14-fixture'
+        runner.suite = 'm3-suite'
+        runner.volumes = []
+        created = []
+        calls = []
+
+        def dock(*args, **_kwargs):
+            created.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        def once(*args, **kwargs):
+            calls.append((args, kwargs))
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        runner.dock = dock
+        runner.once = once
+        with redirect_stdout(StringIO()):
+            runner.suite_case('uid_daemon', 'root', image='m3-suite')
+            runner.suite_case('uid', 'root')
+            runner.suite_case('c5')
+
+        label = 'thala-wp14-fixture-uid-daemon-root'
+        kinds = ('state', 'git', 'claim', 'releases')
+        self.assertEqual(created, [
+            ('volume', 'create', '--label', 'thala.installer-run=' + label, label + '-' + kind)
+            for kind in kinds])
+        mounts = list(calls[0][1].get('mounts') or ())
+        self.assertEqual(mounts, [
+            item for kind in kinds
+            for item in ('--mount', f'type=volume,src={label}-{kind},dst=/{kind}')])
+        self.assertNotIn('volume-set.json', repr(created) + repr(mounts))
+        self.assertEqual(runner.volumes, [label + '-' + kind for kind in kinds])
+        self.assertEqual(calls[0][1]['user'], '0:0')
+        self.assertEqual(calls[0][0][0], 'm3-suite')
+        self.assertEqual(calls[0][0][-2:], ('uid_daemon', 'root'))
+        self.assertEqual(list(calls[1][1].get('mounts') or ()), [])
+        self.assertEqual(list(calls[2][1].get('mounts') or ()), [])
+        self.assertEqual(calls[1][1]['user'], '0:0')
+        self.assertEqual(calls[2][1]['user'], '40000:40000')
+        self.assertEqual(len(created), 4)
+
+    def _run_uid_daemon_root_suite(self, driver, volumes, events, readonly=False):
+        manifest = volumes['/state'].parent / 'artifacts.json'
+        manifest.write_text(json.dumps({'uid_daemon': '/image/uid-daemon-test'}))
+
+        def mapped(path):
+            text = os.fspath(path)
+            if text == '/wp14/artifacts.json':
+                return manifest
+            if text in volumes:
+                return volumes[text]
+            for root, dest in volumes.items():
+                prefix = root + '/'
+                if text.startswith(prefix):
+                    return dest / text[len(prefix):]
+            return Path(text)
+
+        def fake_chown(path, uid, gid):
+            events.append(('chown', os.fspath(path), uid, gid))
+
+        def fake_run(args, **_kwargs):
+            argv = [str(arg) for arg in args]
+            if '--list' in argv:
+                events.append(('run', 'list'))
+                names = ('m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds: test\n'
+                         if '--ignored' in argv else
+                         'ordinary_case: test\n'
+                         'm5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds: test\n')
+                return subprocess.CompletedProcess(argv, 0, names, '')
+            events.append(('run', 'libtest'))
+            self.assertIn('--ignored', argv)
+            logfile = Path(argv[argv.index('--logfile') + 1])
+            logfile.write_text(
+                'ok m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds\n')
+            stdout = (
+                'running 1 test\n'
+                'test m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds ... ok\n'
+                '\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                '1 filtered out; finished in 0.01s\n')
+            return subprocess.CompletedProcess(argv, 0, stdout, '')
+
+        if readonly:
+            for path in volumes.values():
+                path.chmod(0o555)
+        try:
+            with patch.object(driver, 'Path', mapped), \
+                    patch.object(driver.os, 'getuid', return_value=0), \
+                    patch.object(driver.os, 'chown', fake_chown), \
+                    patch.object(driver, 'run', fake_run), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                driver.inside_suite('uid_daemon', 'root')
+        finally:
+            if readonly:
+                for path in volumes.values():
+                    path.chmod(0o755)
+
+    def test_uid_daemon_root_suite_prepares_blank_volumes_without_marker(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {}
+            for name in ('state', 'git', 'claim', 'releases'):
+                path = base / name
+                path.mkdir()
+                volumes['/' + name] = path
+            (volumes['/state'] / 'lost+found').mkdir()
+            events = []
+            self._run_uid_daemon_root_suite(driver, volumes, events)
+            self.assertEqual(events[0], ('chown', str(volumes['/state']), 23003, 23003))
+            self.assertIn(('run', 'libtest'), events)
+            self.assertLess(events.index(events[0]), events.index(('run', 'libtest')))
+            self.assertEqual(volumes['/state'].stat().st_mode & 0o777, 0o700)
+            for path in volumes.values():
+                self.assertFalse((path / 'volume-set.json').exists(), path)
+                self.assertFalse((path / '.wp14-writability-probe').exists(), path)
+            self.assertEqual({child.name for child in volumes['/state'].iterdir()}, {'lost+found'})
+
+    def test_uid_daemon_root_suite_rejects_nonblank_or_read_only_volumes(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {}
+            for name in ('state', 'git', 'claim', 'releases'):
+                path = base / name
+                path.mkdir()
+                volumes['/' + name] = path
+            (volumes['/releases'] / 'current').mkdir()
+            events = []
+            with self.assertRaisesRegex(AssertionError, 'container volume is not blank'):
+                self._run_uid_daemon_root_suite(driver, volumes, events)
+            self.assertNotIn(('run', 'libtest'), events)
+            self.assertFalse((volumes['/state'] / 'volume-set.json').exists())
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {('/' + name): (base / name) for name in ('state', 'git', 'claim', 'releases')}
+            for path in volumes.values():
+                path.mkdir()
+            events = []
+            with self.assertRaises(PermissionError):
+                self._run_uid_daemon_root_suite(driver, volumes, events, readonly=True)
+            self.assertNotIn(('run', 'libtest'), events)
+            for path in volumes.values():
+                self.assertFalse((path / 'volume-set.json').exists(), path)
+
     def test_lifecycle_boot_passes_harness_paths_to_daemon_process_environment(self):
         driver = load_driver()
         runtime = object.__new__(driver.Runtime)

@@ -465,6 +465,33 @@ def test_names(executable, *filters, required=True):
     return names
 
 
+def prepare_uid_daemon_root_volumes():
+    """Leave the uid_daemon root mounts blank and /state owned by Core.
+
+    The mounts hide the image directories. A new volume is empty and root-owned,
+    and an existing directory is not chowned by layout. Product identity writes
+    volume-set.json only after it sees four empty roots and no database.
+    """
+    roots = [Path(root) for root in ('/state', '/git', '/claim', '/releases')]
+    for path in roots:
+        assert path.is_dir() and not path.is_symlink(), (
+            'container volume is not a directory', path)
+        names = {child.name for child in path.iterdir()}
+        assert names <= {'lost+found'}, ('container volume is not blank', path, sorted(names))
+        probe = path / '.wp14-writability-probe'
+        try:
+            probe.write_text('x', encoding='ascii')
+        finally:
+            if probe.exists():
+                probe.unlink()
+    state = roots[0]
+    os.chown(state, CORE, CORE)
+    state.chmod(0o700)
+    for path in roots:
+        assert not (path / 'volume-set.json').exists(), (
+            'fixture must not write a volume marker', path)
+
+
 def inside_suite(suite, selection='ordinary'):
     if selection == 'ordinary':
         assert os.getuid() == 40000, ('ordinary tests require a non-pool UID', os.getuid())
@@ -472,6 +499,8 @@ def inside_suite(suite, selection='ordinary'):
         assert 40000 not in image_uids, 'ordinary UID must not be an image service/pool account'
     elif selection == 'root':
         assert os.getuid() == 0, ('ignored root tests require root', os.getuid())
+    if suite == 'uid_daemon' and selection == 'root':
+        prepare_uid_daemon_root_volumes()
     manifest = json.loads(Path('/wp14/artifacts.json').read_text())
     executable = manifest[suite]
     filters = ['c4_1302_live_'] if selection == 'live' else (
@@ -788,10 +817,24 @@ RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release &&
             self.results.append((label, False))
             print(f'FAIL {label} {FIXTURES.get(label, label)}: {error}', flush=True)
 
+    def uid_daemon_root_mounts(self):
+        # Independent of lifecycle Runtime volumes. docker volume create yields an
+        # empty mount; the in-container suite restores /state and the fixture
+        # calls product bootstrap. Nothing here writes volume-set.json.
+        label = self.prefix + '-uid-daemon-root'
+        mounts = []
+        for kind in ('state', 'git', 'claim', 'releases'):
+            volume = label + '-' + kind
+            self.dock('volume', 'create', '--label', 'thala.installer-run=' + label, volume)
+            self.volumes.append(volume)
+            mounts.extend(['--mount', f'type=volume,src={volume},dst=/{kind}'])
+        return mounts
+
     def suite_case(self, suite, selection='ordinary', user=None, image=None):
         user = user or ('0:0' if selection == 'root' else '40000:40000')
+        mounts = self.uid_daemon_root_mounts() if suite == 'uid_daemon' and selection == 'root' else ()
         result = self.once(image or self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
-                           'suite', suite, selection, user=user, timeout=1800)
+                           'suite', suite, selection, mounts=mounts, user=user, timeout=1800)
         print(result.stdout + result.stderr, flush=True)
 
     def close(self):

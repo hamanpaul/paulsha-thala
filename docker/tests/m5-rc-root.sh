@@ -151,7 +151,8 @@ run_container() {
     --mount "type=bind,src=$repo_root,dst=$repo_root,readonly" \
     --mount "type=bind,src=$tdir,dst=$tdir,readonly" \
     --mount "type=bind,src=$tdir/tmp,dst=$tdir/tmp" \
-    --env THALA_M5_ROOT_FIXTURES=1 --env "CARGO_MANIFEST_DIR=$repo_root/crates/thala-daemon" \
+    --env THALA_M5_ROOT_FIXTURES=1 --env CARGO=/opt/rust/cargo/bin/cargo \
+    --env "CARGO_MANIFEST_DIR=$repo_root/crates/thala-daemon" \
     --entrypoint /usr/bin/tini "$release_image" -s -- \
     "$exe" "${full_of[$name]}" --exact --ignored --nocapture --test-threads=1 > "$log" 2>&1
   executed="$(executed_count "$log")"

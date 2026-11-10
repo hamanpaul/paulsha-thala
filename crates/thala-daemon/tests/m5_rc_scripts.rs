@@ -129,6 +129,38 @@ fn m5_wp18_root_entrypoint_mounts_cargo_scratch_writable_only_under_tmp() {
 }
 
 #[test]
+fn m5_wp18_root_fixtures_use_image_pinned_rust_toolchain() {
+    let script = fs::read_to_string(driver()).expect("docker/tests/m5-rc-root.sh 必須存在");
+    assert!(
+        script.contains("--env CARGO=/opt/rust/cargo/bin/cargo"),
+        "root fixture 容器須以映像內的 rustup cargo proxy 導向已安裝工具鏈"
+    );
+
+    let dockerfile = fs::read_to_string(repo_root().join("docker/Dockerfile")).unwrap();
+    let toolchain = fs::read_to_string(repo_root().join("rust-toolchain.toml")).unwrap();
+    let rust_version = dockerfile
+        .lines()
+        .find_map(|line| line.strip_prefix("ARG RUST_VERSION="))
+        .expect("Dockerfile 必須釘選 Rust 版本");
+    let channel = toolchain
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("channel = \"")
+                .and_then(|s| s.strip_suffix('\"'))
+        })
+        .expect("rust-toolchain.toml 必須釘選 channel");
+    assert_eq!(
+        rust_version, channel,
+        "映像 Rust 版本須與 repo toolchain 一致"
+    );
+    assert!(
+        dockerfile.contains("COPY --from=builder /usr/local/rustup /opt/rust/rustup")
+            && dockerfile.contains("COPY --from=builder /usr/local/cargo /opt/rust/cargo"),
+        "runtime image 必須內含 builder 的 Rust toolchain"
+    );
+}
+
+#[test]
 fn m5_wp18_listed_fixture_names_ignore_comments() {
     let script = "# run_script 'only_in_comment_fn'\ncontainer_rows=(\n  'tgt|row_fn|F-X'\n  # 'tgt|commented_fn|F-Y'\n)\nrun_script 'F-A script_fn other_fn' 2 'M' \\\n  bash x\n";
     let names = listed_fixture_names(script);

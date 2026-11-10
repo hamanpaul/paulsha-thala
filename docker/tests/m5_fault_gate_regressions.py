@@ -2484,6 +2484,12 @@ class M5ShDispatchTests(unittest.TestCase):
         return subprocess.run(["bash", str(M5_SH), "release:tag", "test:tag", *args], env=self.env,
                               capture_output=True, text=True, check=False, timeout=120)
 
+    def test_m5_sh_help_documents_rc4_scenario_exit_directory(self):
+        result = self.run_m5("--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        usage = result.stdout + result.stderr
+        self.assertIn("--case F-RC4 scenario mode requires THALA_M5_EXIT_DIR=<m5-evidence>/docs/m5-exit", usage)
+
     def test_m5_sh_inj13_passes_only_after_inside_success(self):
         result = self.run_m5("--case", "F-INJ-13")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

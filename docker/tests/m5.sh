@@ -25,6 +25,8 @@ set -euo pipefail
 
 m5_usage() {
   echo "usage: m5.sh CI_RELEASE_IMAGE CI_TEST_IMAGE [--case F-...]... [--rc-subset --build <build-id]" >&2
+  echo "  --case F-RC4 scenario mode requires THALA_M5_EXIT_DIR=<m5-evidence>/docs/m5-exit" >&2
+  echo "  --rc-subset formal mode also requires THALA_M5_EXIT_DIR" >&2
 }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

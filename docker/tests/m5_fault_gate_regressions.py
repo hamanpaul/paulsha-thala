@@ -2072,11 +2072,13 @@ class FaultGateContainerTests(unittest.TestCase):
             self.addCleanup(process.wait)
             self.addCleanup(process.kill)
             self.processes[name] = process.pid
+        core_stat = Path(f"/proc/{self.processes['thala-core']}/stat").read_text(encoding="ascii")
+        core_start = int(core_stat[core_stat.rfind(")") + 1:].split()[19])
         self.write_json(self.state / "core-runtime.json",
-                        {"pid": self.processes["thala-core"], "process_start_time": 1, "nonce": "n"})
+                        {"pid": self.processes["thala-core"], "process_start_time": core_start, "nonce": "n"})
         self.write_json(self.state / "daemon-ready.json",
                         {"daemon_pid": self.processes["thala-daemon"], "runtime_instance_id": "r"})
-        (self.state / "core-tick.json").write_text("{}")
+        self.write_json(self.state / "core-tick.json", {"tick_unix": int(time.time())})
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.multiple(
@@ -2232,7 +2234,17 @@ class FaultGateContainerTests(unittest.TestCase):
                     self.assertEqual(rc, 3, output)
                     self.assertNotIn("OK ", output)
 
-    def test_core_ready_requires_live_core_and_a_later_tick(self):
+    def test_core_ready_uses_live_core_generation_not_runtime_file_mtime(self):
+        tick = self.state / "core-tick.json"
+        runtime = self.state / "core-runtime.json"
+        tick.write_text(json.dumps({"tick_unix": int(time.time())}), encoding="utf-8")
+        tick_stat = tick.stat()
+        os.utime(runtime, ns=(tick_stat.st_atime_ns, tick_stat.st_mtime_ns + 5_000_000_000))
+        rc, output = self.run_mode(self.module.core_ready)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("OK F-INJ-13 core-ready", output)
+
+    def test_core_ready_requires_a_tick_after_the_live_core_started(self):
         tick = self.state / "core-tick.json"
         runtime = self.state / "core-runtime.json"
         os.utime(tick, ns=(1, runtime.stat().st_mtime_ns - 1_000_000_000))

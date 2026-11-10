@@ -538,6 +538,40 @@ def _live_runtime() -> dict:
     return pids
 
 
+def _process_started_ns(pid: int) -> tuple[int, int]:
+    """Return this live process's /proc start ticks and estimated wall-clock start."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = stat[stat.rfind(")") + 1:].split()
+        start_ticks = int(fields[19])
+        uptime_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        clock_ticks = int(os.sysconf("SC_CLK_TCK"))
+        if start_ticks < 0 or uptime_ns < 0 or clock_ticks <= 0:
+            raise ValueError("invalid process clock")
+        started_ns = time.time_ns() - uptime_ns + start_ticks * 1_000_000_000 // clock_ticks
+    except (IndexError, OSError, ValueError, OverflowError):
+        raise _Failure("Core 的 process start time 無法判讀") from None
+    return start_ticks, started_ns
+
+
+def _core_has_ticked(pid: int) -> bool:
+    identity = _read_json(STATE_DIR / "core-runtime.json")
+    recorded_start = identity.get("process_start_time")
+    if type(recorded_start) is not int or recorded_start <= 0:
+        raise _Failure("core-runtime.json 缺少有效 process_start_time")
+    actual_start, started_ns = _process_started_ns(pid)
+    if actual_start != recorded_start:
+        raise _Failure("core-runtime.json 不屬於目前 Core process")
+    tick_path = STATE_DIR / "core-tick.json"
+    tick = _read_json(tick_path)
+    tick_unix = tick.get("tick_unix")
+    if type(tick_unix) is not int or tick_unix <= 0:
+        raise _Failure("core-tick.json 缺少有效 tick_unix")
+    if tick_path.stat().st_mtime_ns <= started_ns:
+        raise _Failure("Core 尚未完成本次 process 的 tick")
+    return True
+
+
 def _stopped_runtime() -> dict:
     pids = _runtime_pids()
     for name, pid in pids.items():
@@ -577,11 +611,8 @@ def core_ready(case: str = "F-INJ-13") -> int:
     """Second boot: healthy daemon plus a live Core that has ticked since it started."""
     def check():
         _daemon_ready()
-        _live_runtime()
-        runtime = (STATE_DIR / "core-runtime.json").stat().st_mtime_ns
-        tick = STATE_DIR / "core-tick.json"
-        if not tick.is_file() or tick.stat().st_mtime_ns < runtime:
-            raise _Failure("Core 尚未完成 tick")
+        pids = _live_runtime()
+        _core_has_ticked(pids["thala-core"])
     return _probe(case, "core-ready", check)
 
 

@@ -254,10 +254,14 @@ def configuration(default, case):
             '/opt/thala/bin:bin:'  # The shell runs in this attempt's actual worktree.
             + config['inherited_env']['PATH'])
     if case in ('F-IMG2', 'F-IMG4', 'F-IMG8', 'F-SNAP6'):
-        # §4.2/§6.3: pi needs a valid declared profile to distinguish missing
-        # credentials (logged_out) from missing configuration (unknown).
-        # Models here are declarations, not evidence of a live provider/model.
-        config['api_profiles'] = [dict(profile='wp14b-fixture', endpoint='lite_llm',
+        # §4.2/§6.3: pi needs one valid declared profile so a missing key is
+        # logged_out rather than unknown configuration. M5 accepts Anthropic
+        # (pi --provider anthropic) and rejects lite_llm at config load.
+        # One non-Vertex profile still publishes these declared models when the
+        # key is absent; the snapshot compares pi available_models to this list.
+        # The key file does not exist, the budget is zero, harness dispatch stays
+        # closed, and base_url is a closed local sink.
+        config['api_profiles'] = [dict(profile='wp14b-fixture', endpoint='anthropic',
             base_url='http://127.0.0.1:9/v1', models=['wp14b-fixture'],
             key_file='wp14b-missing.key', unit_kind='kilo_tokens',
             reserve_units_per_job=1, budget_version=1)]

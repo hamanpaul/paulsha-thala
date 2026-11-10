@@ -477,6 +477,76 @@ class ProdRerunTests(unittest.TestCase):
         self.assertEqual(config['api_profiles'][0]['key_file'], 'wp14b-missing.key')
         self.assertEqual(config['api_budget_limits'], {'wp14b-fixture': 0})
 
+    def test_img_discovery_profiles_use_m5_anthropic_and_match_snapshot(self):
+        # F-IMG2/4/8 and F-SNAP6 share configuration(). M5 rejects lite_llm at
+        # DaemonConfig::validate, so the declared profile must be Anthropic.
+        # A single non-Vertex profile still publishes its models when the key is
+        # absent; check_snapshot compares pi available_models to that same list.
+        import wp14b_cases
+        default = {'harness_tables': [{'harness': 'codex', 'dispatch_enabled': True}],
+                   'inherited_env': {'PATH': '/usr/bin:/bin'},
+                   'api_profiles': [{'profile': 'anthropic', 'endpoint': 'anthropic',
+                                     'models': ['claude-haiku-5-5']}]}
+        tables = [
+            {'harness': 'codex', 'models': ['codex'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'claude', 'models': ['claude'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'agy', 'models': ['agy'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'pi', 'models': ['harness-table-model'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'copilot', 'models': ['copilot'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+        ]
+        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)',
+                    'agy': 'agy 1.3.5', 'pi': '1.3.0',
+                    'copilot': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates."}
+        for case in ('F-IMG2', 'F-IMG4', 'F-IMG8', 'F-SNAP6'):
+            with self.subTest(case=case):
+                config = wp14b_cases.configuration(json.loads(json.dumps(default)), case)
+                self.assertEqual(len(config['api_profiles']), 1, config['api_profiles'])
+                profile = config['api_profiles'][0]
+                self.assertEqual(profile['endpoint'], 'anthropic', profile)
+                self.assertNotIn('lite_llm', json.dumps(config))
+                self.assertEqual(profile['profile'], 'wp14b-fixture')
+                self.assertEqual(profile['models'], ['wp14b-fixture'])
+                self.assertNotEqual(profile['models'], tables[3]['models'])
+                self.assertEqual(profile['base_url'], 'http://127.0.0.1:9/v1')
+                self.assertNotIn('api.anthropic.com', profile['base_url'])
+                self.assertEqual(profile['key_file'], 'wp14b-missing.key')
+                self.assertEqual(profile['unit_kind'], 'kilo_tokens')
+                self.assertGreater(profile['reserve_units_per_job'], 0)
+                self.assertGreater(profile['budget_version'], 0)
+                self.assertEqual(config['api_budget_limits'], {profile['profile']: 0})
+                self.assertTrue(all(not row['dispatch_enabled'] for row in config['harness_tables']))
+                self.assertTrue(default['harness_tables'][0]['dispatch_enabled'])
+                body = {'discovered': [
+                    {'harness': 'codex', 'cli_present': True, 'version': versions['codex'],
+                     'available_models': ['codex'], 'login': 'logged_out',
+                     'quota_readable': False, 'skill_support': 'unknown'},
+                    {'harness': 'claude', 'cli_present': True, 'version': versions['claude'],
+                     'available_models': ['claude'], 'login': 'logged_out',
+                     'quota_readable': False, 'skill_support': 'unknown'},
+                    {'harness': 'agy', 'cli_present': True, 'version': versions['agy'],
+                     'available_models': ['agy'], 'login': 'unknown',
+                     'quota_readable': False, 'skill_support': 'unknown'},
+                    {'harness': 'pi', 'cli_present': True, 'version': versions['pi'],
+                     'available_models': list(profile['models']), 'login': 'logged_out',
+                     'quota_readable': False, 'skill_support': 'unknown'},
+                    {'harness': 'copilot', 'cli_present': True, 'version': versions['copilot'],
+                     'available_models': ['copilot'], 'login': 'unknown',
+                     'quota_readable': False, 'skill_support': 'unknown'},
+                ]}
+                wp14b_cases.check_snapshot(body, tables, versions, config['api_profiles'])
+                drifted = copy.deepcopy(body)
+                next(row for row in drifted['discovered'] if row['harness'] == 'pi'
+                     )['available_models'] = list(tables[3]['models'])
+                with self.assertRaises(AssertionError):
+                    wp14b_cases.check_snapshot(drifted, tables, versions, config['api_profiles'])
+        kept = wp14b_cases.configuration(json.loads(json.dumps(default)), 'F-IMG1')
+        self.assertEqual(kept['api_profiles'], default['api_profiles'])
+
     def test_build_sh_rejects_partial_vendor_sources(self):
         import os
         import subprocess

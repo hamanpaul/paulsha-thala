@@ -6,9 +6,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -32,6 +35,84 @@ def load_harness():
     return module
 
 
+class FlushLog(StringIO):
+    """Record flush snapshots so a timeout diagnostic cannot stay buffered."""
+
+    def __init__(self):
+        super().__init__()
+        self.snapshots = []
+
+    def flush(self):
+        self.snapshots.append(self.getvalue())
+        super().flush()
+
+
+def _kill_pidfile(path):
+    try:
+        pid = int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _libtest_script(mode):
+    return f'''#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+pid_file = os.environ.get("WP14_PID_FILE")
+if pid_file:
+    Path(pid_file).write_text(str(os.getpid()))
+sys.stderr.write("last stderr line\\n")
+sys.stderr.flush()
+sys.stdout.write("running 1 test\\n")
+sys.stdout.write("test m3_uid_root_recovery ... ")
+sys.stdout.flush()
+mode = {mode!r}
+if mode == "hang":
+    time.sleep(8)
+    sys.exit(9)
+release = Path(os.environ["WP14_STREAM_RELEASE"])
+deadline = time.time() + 8
+while not release.exists():
+    if time.time() > deadline:
+        sys.exit(9)
+    time.sleep(0.05)
+sys.stdout.write("ok\\n")
+log = Path(sys.argv[sys.argv.index("--logfile") + 1])
+log.write_text("ok m3_uid_root_recovery\\n")
+sys.stdout.write(
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\\n")
+sys.stdout.flush()
+'''
+
+
+def _suite_fixture(root, mode):
+    executable = root / 'libtest'
+    executable.write_text(_libtest_script(mode))
+    executable.chmod(0o755)
+    manifest = root / 'artifacts.json'
+    manifest.write_text(json.dumps({'uid': str(executable)}))
+    passwd = root / 'passwd'
+    passwd.write_text('root:x:0:0::/:/bin/sh\nthala-core:x:23003:23003::/state:/bin/sh\n')
+    pid_file = root / 'pid'
+    release = root / 'release'
+
+    def suite_path(path):
+        if str(path) == '/wp14/artifacts.json':
+            return manifest
+        if str(path) == '/etc/passwd':
+            return passwd
+        return Path(path)
+
+    def names(_exe, *filters, required=True):
+        return [] if '--ignored' in filters else ['m3_uid_root_recovery']
+
+    return executable, pid_file, release, suite_path, names
+
+
 class EvidenceTests(unittest.TestCase):
     def test_run_timeout_keeps_partial_stdout_and_stderr(self):
         driver = load_driver()
@@ -43,50 +124,186 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('partial stdout', str(raised.exception))
         self.assertIn('partial stderr', str(raised.exception))
 
+    def test_suite_outer_deadline_includes_libtest_and_diagnostic_margin(self):
+        driver = load_driver()
+        self.assertEqual(driver.LIBTEST_TIMEOUT_SECS, 1800)
+        self.assertGreaterEqual(driver.SUITE_OUTER_MARGIN_SECS, 300)
+        self.assertEqual(driver.SUITE_OUTER_TIMEOUT_SECS,
+                         driver.LIBTEST_TIMEOUT_SECS + driver.SUITE_OUTER_MARGIN_SECS)
+        self.assertGreater(driver.SUITE_OUTER_TIMEOUT_SECS, driver.LIBTEST_TIMEOUT_SECS)
+        runner = object.__new__(driver.Driver)
+        runner.suite = 'release-suite'
+        calls = []
+        runner.once = lambda *args, **kwargs: (
+            calls.append(kwargs) or subprocess.CompletedProcess(args, 0, '', ''))
+        with redirect_stdout(StringIO()):
+            runner.suite_case('c5')
+            runner.suite_case('uid', 'root')
+        self.assertEqual([call['timeout'] for call in calls],
+                         [driver.SUITE_OUTER_TIMEOUT_SECS, driver.SUITE_OUTER_TIMEOUT_SECS])
+        self.assertTrue(all(call['stream'] for call in calls))
+
     def test_inside_suite_timeout_prints_running_test_and_process_snapshot(self):
         driver = load_driver()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manifest = root / 'artifacts.json'
-            manifest.write_text(json.dumps({'uid': '/image/uid-test'}))
-            passwd = root / 'passwd'
-            passwd.write_text('root:x:0:0::/:/bin/sh\nthala-core:x:23003:23003::/state:/bin/sh\n')
+            _executable, pid_file, _release, suite_path, names = _suite_fixture(root, 'hang')
+            output, errors = FlushLog(), StringIO()
+            observed = {}
+            original_run = driver.run
 
-            def suite_path(path):
-                if str(path) == '/wp14/artifacts.json':
-                    return manifest
-                if str(path) == '/etc/passwd':
-                    return passwd
-                return Path(path)
+            def spy(args, **kwargs):
+                observed['timeout'] = kwargs.get('timeout')
+                observed['stream'] = kwargs.get('stream')
+                return original_run(args, **kwargs)
 
-            timeout = subprocess.TimeoutExpired(
-                ['/image/uid-test'], 1800,
-                output=b'running 1 test\ntest m3_uid_root_recovery ... ',
-                stderr=b'last stderr line\n')
-            output, errors = StringIO(), StringIO()
-            original = Path.cwd()
+            holder = {}
+
+            def invoke():
+                try:
+                    driver.inside_suite('uid', 'ordinary')
+                except AssertionError as raised:
+                    holder['failure'] = str(raised)
+                except BaseException as raised:
+                    holder['failure'] = f'unexpected {type(raised).__name__}: {raised}'
+
+            thread = threading.Thread(target=invoke)
             try:
-                os.chdir(root)
                 with patch.object(driver, 'Path', suite_path), \
                         patch.object(driver.os, 'getuid', return_value=40000), \
-                        patch.object(driver, 'test_names', side_effect=lambda _exe, *filters,
-                                     required=True: [] if '--ignored' in filters else ['m3_uid_root_recovery']), \
-                        patch.object(driver, 'proc_snapshot', return_value='pid=71 ppid=1 state=S comm=uid-test',
-                                     create=True), \
-                        patch.object(driver.subprocess, 'run', side_effect=timeout), \
+                        patch.object(driver, 'test_names', side_effect=names), \
+                        patch.object(driver, 'proc_snapshot',
+                                     return_value='pid=71 ppid=1 state=S comm=uid-test'), \
+                        patch.object(driver, 'LIBTEST_TIMEOUT_SECS', 1), \
+                        patch.dict(os.environ, {'WP14_PID_FILE': str(pid_file)}), \
+                        patch.object(driver, 'run', spy), \
                         redirect_stdout(output), redirect_stderr(errors):
-                    driver.inside_suite('uid', 'ordinary')
-            except AssertionError as raised:
-                failure = str(raised)
-            else:
-                self.fail('timed out libtest unexpectedly passed')
+                    thread.start()
+                    thread.join(12)
             finally:
-                os.chdir(original)
-
+                _kill_pidfile(pid_file)
+                if thread.is_alive():
+                    thread.join(2)
+            self.assertFalse(thread.is_alive(), 'libtest deadline did not stop the suite')
+            failure = holder.get('failure', '')
+            self.assertNotIn('unexpected', failure)
+            self.assertTrue(failure, 'timed out libtest unexpectedly passed')
+            self.assertEqual(observed.get('timeout'), 1)
+            self.assertTrue(observed.get('stream'))
+            self.assertNotEqual(observed.get('timeout'), driver.SUITE_OUTER_TIMEOUT_SECS)
+            progress = next((index for index, snap in enumerate(output.snapshots)
+                             if 'WP14 libtest m3_uid_root_recovery' in snap
+                             and 'WP14 timeout' not in snap), None)
+            diagnosed = next((index for index, snap in enumerate(output.snapshots)
+                              if 'WP14 timeout' in snap and 'pid=71' in snap), None)
+            self.assertIsNotNone(progress, output.getvalue())
+            self.assertIsNotNone(diagnosed, output.snapshots)
+            self.assertLess(progress, diagnosed)
             self.assertIn('m3_uid_root_recovery', output.getvalue())
             self.assertIn('pid=71', output.getvalue())
             self.assertIn('partial stdout', failure)
             self.assertIn('last stderr line', failure)
+            self.assertIn('running 1 test', failure)
+
+    def test_inside_suite_forwards_libtest_names_before_process_exits(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _executable, pid_file, release, suite_path, names = _suite_fixture(root, 'release')
+            output = FlushLog()
+            holder = {}
+
+            def invoke():
+                try:
+                    driver.inside_suite('uid', 'ordinary')
+                except BaseException as raised:
+                    holder['error'] = raised
+
+            thread = threading.Thread(target=invoke)
+            saw_progress = False
+            try:
+                with patch.object(driver, 'Path', suite_path), \
+                        patch.object(driver.os, 'getuid', return_value=40000), \
+                        patch.object(driver, 'test_names', side_effect=names), \
+                        patch.dict(os.environ, {
+                            'WP14_PID_FILE': str(pid_file),
+                            'WP14_STREAM_RELEASE': str(release),
+                        }), \
+                        redirect_stdout(output), redirect_stderr(StringIO()):
+                    thread.start()
+                    deadline = time.monotonic() + 3
+                    while (time.monotonic() < deadline
+                           and 'WP14 libtest m3_uid_root_recovery' not in output.getvalue()):
+                        time.sleep(0.05)
+                    saw_progress = ('WP14 libtest m3_uid_root_recovery' in output.getvalue()
+                                    and not release.exists())
+                    release.write_text('go')
+                    thread.join(8)
+            finally:
+                release.write_text('go')
+                _kill_pidfile(pid_file)
+                if thread.is_alive():
+                    thread.join(3)
+            self.assertTrue(saw_progress, output.getvalue())
+            self.assertFalse(thread.is_alive(), 'suite did not finish after the libtest released')
+            self.assertNotIn('error', holder, holder.get('error'))
+            self.assertIn('WP14 verified test bodies uid: 1/1', output.getvalue())
+
+    def test_stream_echoes_suite_diagnostics_before_child_exits(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'child.py'
+            release = root / 'release'
+            script.write_text(
+                'import os, sys, time\n'
+                'from pathlib import Path\n'
+                'print("WP14 timeout suite=uid selection=root '
+                'last_running_test=m3_uid_root_recovery", flush=True)\n'
+                'print("WP14 /proc process snapshot:\\npid=71 ppid=1 state=S comm=uid-test", flush=True)\n'
+                'release = Path(os.environ["WP14_STREAM_RELEASE"])\n'
+                'deadline = time.time() + 8\n'
+                'while not release.exists():\n'
+                '    if time.time() > deadline:\n'
+                '        sys.exit(9)\n'
+                '    time.sleep(0.05)\n'
+                'print("done", flush=True)\n')
+            output = FlushLog()
+            holder = {}
+
+            def invoke():
+                try:
+                    holder['result'] = driver.run(
+                        ['python3', str(script)], stream=True, timeout=8,
+                        env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                             'HOME': str(root),
+                             'WP14_STREAM_RELEASE': str(release)})
+                except BaseException as raised:
+                    holder['error'] = raised
+
+            thread = threading.Thread(target=invoke)
+            saw_diagnostics = False
+            try:
+                with redirect_stdout(output):
+                    thread.start()
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline and 'pid=71' not in output.getvalue():
+                        time.sleep(0.05)
+                    text = output.getvalue()
+                    saw_diagnostics = (
+                        'WP14 timeout suite=uid selection=root '
+                        'last_running_test=m3_uid_root_recovery' in text
+                        and 'pid=71' in text and not release.exists())
+                    release.write_text('go')
+                    thread.join(8)
+            finally:
+                release.write_text('go')
+                if thread.is_alive():
+                    thread.join(3)
+            self.assertTrue(saw_diagnostics, output.getvalue())
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn('error', holder, holder.get('error'))
+            self.assertEqual(holder['result'].returncode, 0)
 
     def test_f_c8c1_waits_for_next_attempt_on_new_runtime(self):
         driver = load_driver()

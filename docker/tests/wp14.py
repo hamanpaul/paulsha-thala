@@ -7,6 +7,7 @@ inside: prepares temporary input, observes SQLite read-only, and runs image test
 No Docker executable/socket is installed or mounted inside a container.
 """
 
+import codecs
 import collections
 import copy
 import hashlib
@@ -21,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -53,6 +55,15 @@ FIXTURES = {
     'F-C6S5': 'c6_subset_timeout_classified_in_container',
     'F-X1a': 'c5_container_suite_fake_harness',
 }
+# Inner libtest deadline stays 1800s. The outer docker run has to outlive it:
+# an equal timeout kills the container before a hung suite can flush its
+# running-test line, logfile tail and process snapshot. 300s covers image
+# start plus that diagnostic flush. Do not retry the suite.
+LIBTEST_TIMEOUT_SECS = 1800
+SUITE_OUTER_MARGIN_SECS = 300
+SUITE_OUTER_TIMEOUT_SECS = LIBTEST_TIMEOUT_SECS + SUITE_OUTER_MARGIN_SECS
+_OUTPUT_LOCK = threading.Lock()
+_TEST_START = re.compile(r'test (\S+) \.\.\.')
 
 
 def _stream_text(value):
@@ -99,23 +110,126 @@ def _last_running_test(output):
     return None
 
 
+def _emit_text(text, target):
+    if not text:
+        return
+    print(text, end='', flush=True, file=target)
+    target.flush()
+
+
+def _forward_progress(text, announced, target):
+    """Tee child output now and name each libtest body as soon as it starts."""
+    if not text:
+        return
+    with _OUTPUT_LOCK:
+        extra = []
+        prefix = 'WP14 libtest '
+        for line in text.splitlines():
+            if line.startswith(prefix):
+                announced.add(line[len(prefix):])
+        for match in _TEST_START.finditer(text):
+            name = match.group(1)
+            if name not in announced:
+                announced.add(name)
+                extra.append(f'{prefix}{name}\n')
+        _emit_text(''.join(extra) + text, target)
+
+
+def _pump_pipe(pipe, chunks, announced, target):
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+    try:
+        while True:
+            data = pipe.read(4096)
+            if not data:
+                break
+            chunks.append(data)
+            _forward_progress(decoder.decode(data), announced, target)
+        _forward_progress(decoder.decode(b'', final=True), announced, target)
+    finally:
+        pipe.close()
+
+
+def _decode_chunks(chunks):
+    return b''.join(chunks).decode('utf-8', errors='replace')
+
+
+def _run_streaming(command, *, env, cwd, timeout, check, on_timeout):
+    """Run a command while forwarding output before it exits."""
+    process = subprocess.Popen(
+        command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    stdout_chunks, stderr_chunks = [], []
+    announced = set()
+    threads = (
+        threading.Thread(target=_pump_pipe, args=(
+            process.stdout, stdout_chunks, announced, sys.stdout), daemon=True),
+        threading.Thread(target=_pump_pipe, args=(
+            process.stderr, stderr_chunks, announced, sys.stderr), daemon=True),
+    )
+    for thread in threads:
+        thread.start()
+    try:
+        returncode = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for thread in threads:
+            thread.join(timeout=5)
+        stdout, stderr = _decode_chunks(stdout_chunks), _decode_chunks(stderr_chunks)
+        error.stdout = stdout
+        error.stderr = stderr
+        error.output = stdout
+        diagnostic_error = ''
+        if on_timeout is not None:
+            try:
+                on_timeout(error)
+            except Exception as callback_error:  # diagnostics must not hide the timeout
+                diagnostic_error = f'\ntimeout diagnostics failed: {callback_error}'
+        sys.stdout.flush()
+        sys.stderr.flush()
+        raise AssertionError(
+            f'command timed out after {error.timeout}s: {shlex.join(command)}'
+            f'\npartial stdout:\n{stdout or "<empty>"}'
+            f'\npartial stderr:\n{stderr or "<empty>"}{diagnostic_error}') from error
+    for thread in threads:
+        thread.join(timeout=5)
+    result = subprocess.CompletedProcess(
+        command, returncode, _decode_chunks(stdout_chunks), _decode_chunks(stderr_chunks))
+    if check and result.returncode:
+        raise AssertionError(f'command failed ({result.returncode}): {shlex.join(command)}'
+                             f'\n{result.stdout}\n{result.stderr}')
+    return result
+
+
 def _suite_timeout_diagnostics(suite, selection, result_log, error):
     output = _stream_text(getattr(error, 'stdout', None) or getattr(error, 'output', None))
     current = _last_running_test(output) or '<not present in captured libtest output>'
-    print(f'WP14 timeout suite={suite} selection={selection} '
-          f'last_running_test={current}', flush=True)
-    if result_log.is_file():
-        try:
-            completed = result_log.read_text(errors='replace').splitlines()
-        except OSError as read_error:
-            completed = [f'<libtest logfile unavailable: {read_error}>']
-        print('WP14 completed libtest records before timeout:\n' +
-              ('\n'.join(completed[-20:]) or '<none>'), flush=True)
-    print('WP14 /proc process snapshot:\n' + proc_snapshot(), flush=True)
+    with _OUTPUT_LOCK:
+        print(f'WP14 timeout suite={suite} selection={selection} '
+              f'last_running_test={current}', flush=True)
+        if result_log.is_file():
+            try:
+                completed = result_log.read_text(errors='replace').splitlines()
+            except OSError as read_error:
+                completed = [f'<libtest logfile unavailable: {read_error}>']
+            print('WP14 completed libtest records before timeout:\n' +
+                  ('\n'.join(completed[-20:]) or '<none>'), flush=True)
+        print('WP14 /proc process snapshot:\n' + proc_snapshot(), flush=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
 
 
-def run(args, *, env=None, timeout=120, check=True, on_timeout=None, **kwargs):
+def run(args, *, env=None, timeout=120, check=True, on_timeout=None, stream=False, **kwargs):
     command = [str(arg) for arg in args]
+    if stream:
+        cwd = kwargs.pop('cwd', None)
+        if kwargs:
+            raise AssertionError('unsupported streaming run kwargs: ' + ', '.join(sorted(kwargs)))
+        return _run_streaming(command, env=env, cwd=cwd, timeout=timeout,
+                              check=check, on_timeout=on_timeout)
     try:
         result = subprocess.run(command, env=env, timeout=timeout,
                                 text=True, capture_output=True, **kwargs)
@@ -535,12 +649,12 @@ def inside_suite(suite, selection='ordinary'):
         result_log = work / 'libtest.log'
         output = run([executable, *filters, '--test-threads=1',
                       '--format', 'pretty', '--logfile', result_log],
-                     env=env, cwd=work, timeout=1800, check=False,
+                     env=env, cwd=work, timeout=LIBTEST_TIMEOUT_SECS, check=False,
+                     stream=True,
                      on_timeout=lambda error: _suite_timeout_diagnostics(
                          suite, selection, result_log, error))
         own_results = result_log.read_text() if result_log.is_file() else ''
-    print(output.stdout, end='')
-    print(output.stderr, end='', file=sys.stderr)
+    # stream=True already forwarded stdout, stderr and each running test name.
     assert output.returncode == 0, f'{suite}: libtest exited {output.returncode}'
     children = [NESTED_INVOCATIONS[suite][name] for name in expected
                 if name in NESTED_INVOCATIONS.get(suite, {})]
@@ -701,7 +815,7 @@ print(json.dumps(dict(
               + ' basis=passwd,group,dpkg-packages,opt-layout,base-scripts,tini,thala-init'
               + ' excluded=variant-bin,builtin-release', flush=True)
 
-    def once(self, image, *args, mounts=(), user='0', timeout=120):
+    def once(self, image, *args, mounts=(), user='0', timeout=120, stream=False):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
         return self.dock('run', '--rm', '--name', name, '--network', 'none', '--read-only',
@@ -709,7 +823,8 @@ print(json.dumps(dict(
                          '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=CHOWN',
                          '--cap-add=FOWNER', '--cap-add=KILL', '--security-opt=no-new-privileges',
                          '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
-                         *mounts, '--entrypoint', args[0], image, *args[1:], timeout=timeout)
+                         *mounts, '--entrypoint', args[0], image, *args[1:],
+                         timeout=timeout, stream=stream)
 
     def build_images(self):
         base_tag = self.prefix + '-base'
@@ -833,9 +948,12 @@ RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release &&
     def suite_case(self, suite, selection='ordinary', user=None, image=None):
         user = user or ('0:0' if selection == 'root' else '40000:40000')
         mounts = self.uid_daemon_root_mounts() if suite == 'uid_daemon' and selection == 'root' else ()
-        result = self.once(image or self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
-                           'suite', suite, selection, mounts=mounts, user=user, timeout=1800)
-        print(result.stdout + result.stderr, flush=True)
+        # Outer deadline includes the inner libtest deadline plus startup and
+        # diagnostic margin. stream=True keeps libtest names and timeout
+        # diagnostics on the host console before this docker run returns.
+        self.once(image or self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
+                  'suite', suite, selection, mounts=mounts, user=user,
+                  timeout=SUITE_OUTER_TIMEOUT_SECS, stream=True)
 
     def close(self):
         errors = []

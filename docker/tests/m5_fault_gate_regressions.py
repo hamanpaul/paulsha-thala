@@ -498,6 +498,8 @@ sys.exit(response['rc'])
 
 FREEZE_STATUS = ["exec", "trial", "freeze", "status"]
 FREEZE_INSTALL = ["exec", "trial", "freeze", "install", "--file", "/etc/thala/m5-exit/freeze.json"]
+INTAKE_OPEN = ["exec", "intake", "open"]
+STATUS = ["exec", "status", "--json"]
 DIGEST = "d" * 64
 FREEZE_LINE = (f"freeze={DIGEST} rc_build_id={'b' * 64} trial_branch=m5-trial inject_branch=m5-inject "
                "evidence_branch=m5-evidence installed_unix=1")
@@ -511,15 +513,26 @@ with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
 with open(os.environ['FAKE_CTL_RESPONSES']) as source:
     responses = json.load(source)
 key = ' '.join(argv)
-response = responses.get(key)
+last_path = os.environ['FAKE_CTL_LOG'] + '.last'
+previous = json.loads(open(last_path).read()) if os.path.exists(last_path) else []
+special = key == 'exec status --json' and previous == ['exec', 'intake', 'open']
+if key == 'exec status --json' and previous == ['exec', 'drain', '--reopen', '--reason', 'operator']:
+    response = responses.get('__after_drain_reopen__', responses.get(key))
+elif special:
+    response = responses.get('__after_intake_open__', responses.get(key))
+else:
+    response = responses.get(key)
+with open(last_path, 'w') as target:
+    target.write(json.dumps(argv))
 if response is None:
     sys.exit(99)
 if isinstance(response, list):
     counts_path = os.environ['FAKE_CTL_LOG'] + '.counts'
     counts = json.load(open(counts_path)) if os.path.exists(counts_path) else {}
     index = counts.get(key, 0)
-    counts[key] = index + 1
-    json.dump(counts, open(counts_path, 'w'))
+    if not special:
+        counts[key] = index + 1
+        json.dump(counts, open(counts_path, 'w'))
     response = response[min(index, len(response) - 1)]
 sys.stdout.write(response['stdout'])
 sys.exit(response['rc'])
@@ -551,6 +564,10 @@ def ok_text(text):
 
 
 def ok_json(value):
+    if isinstance(value, dict) and isinstance(value.get("claims"), list):
+        runtime = value.setdefault("runtime", {})
+        if isinstance(runtime, dict):
+            runtime.setdefault("gates", [])
     return ok_text(json.dumps(value, ensure_ascii=False, indent=2))
 
 
@@ -599,7 +616,10 @@ class TrialDriverTests(unittest.TestCase):
         self.answers = {" ".join(STATUS): self.ok({"claims": [], "active_jobs": 0}),
                         " ".join(DOCTOR): self.ok({"verdict": "pass"}),
                         "exec doctor --json": self.ok({"entries": []}),
-                        "exec intervene unclassified": ok_text("未分類的營運動作：無")}
+                        "exec intervene unclassified": ok_text("未分類的營運動作：無"),
+                        "exec intake open": ok_text("intake 已開放"),
+                        "exec status --json": self.ok({"claims": [], "active_jobs": 0,
+                                                         "runtime": {"gates": []}})}
         self.write_bundle(fake=False)
         spec = importlib.util.spec_from_file_location("m5_trial_driver", DRIVER)
         self.module = importlib.util.module_from_spec(spec)
@@ -640,7 +660,9 @@ class TrialDriverTests(unittest.TestCase):
         self.answers[" ".join(lane_open(scenario))] = ok_text(
             f"OK lane=lane-7 kind=fault_injection signoff=so-{scenario.lower()}")
         self.answers[" ".join(submit(scenario))] = ok_json({"claim": claim, "訊息": "已提交"})
-        self.answers[" ".join(STATUS)] = ok_json({"claims": list(claims), "runtime": {}, "degraded": False})
+        self.answers[" ".join(STATUS)] = ok_json({"claims": list(claims), "active_jobs": 0,
+                                                  "runtime": {"gates": []}, "degraded": False})
+        self.answers[" ".join(INTAKE_OPEN)] = ok_text("intake 已開放")
         return claim
 
     def calls(self):
@@ -774,7 +796,8 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertIn("status active_jobs=0", output)
         self.assertIn('exit-gate "pass"', output)
-        self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, STATUS, DOCTOR])
+        self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS,
+                                        STATUS, DOCTOR])
         self.assertFalse(self.claims_dir.exists())
         self.assertFalse(self.out.exists())
 
@@ -844,14 +867,18 @@ class TrialDriverTests(unittest.TestCase):
     def test_fake_installs_test_freeze_opens_lane_and_submits_injection_claim(self):
         claim = self.arrange("INJ-01", fake=True)
         self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j-plan"])],
-                                                  "runtime": {}, "degraded": False})
+                                                  "runtime": {"gates": []}, "degraded": False})
         self.answers[" ".join(inspect(claim, "j-plan@1"))] = inspected("planner", LAUNCHED)
         rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
         self.assertEqual(rc, 3, output)
         self.assertIn("NOT_COUNTED INJ-01", output)
         calls = self.calls()
-        self.assertEqual(calls[:6], [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"),
-                                     submit("INJ-01"), STATUS])
+        self.assertEqual(calls[:8], [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS,
+                                     lane_open("INJ-01"), submit("INJ-01"), STATUS])
+        freeze_template = json.loads((DRIVER.parent / "fixtures" / "m5-fault-gate" /
+                                      "freeze-template.json").read_text(encoding="utf-8"))
+        self.assertIn({"command": "exec intake open", "flag_names": [], "kinds": []},
+                      freeze_template["command_map"])
         self.assertNotIn(DOCTOR, calls)
         self.assert_not_counted_record(self.records()[0], "core_kill", claim, "lane-7")
         path = self.claims_dir / f"{claim}.json"
@@ -946,6 +973,21 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(rc, 4, output)
         self.assertEqual(self.calls(), [FREEZE_STATUS])
 
+    def test_fake_intake_reopens_drain_through_cli_and_reads_back_both_gates(self):
+        self.arrange("INJ-01", fake=True)
+        self.answers["__after_intake_open__"] = ok_json({"claims": [], "runtime": {"gates": [
+            {"reason": "drain", "closed_seq": None}]}})
+        self.answers["__after_drain_reopen__"] = ok_json({"claims": [], "runtime": {"gates": [
+            {"reason": "intake_closed", "closed_seq": 4}, {"reason": "drain", "closed_seq": 5}]}})
+        self.answers[" ".join(STATUS)] = ok_json({"claims": [], "runtime": {"gates": []}})
+        self.answers["exec drain --reopen --reason operator"] = ok_text("drain 已重開")
+        with self.scenario(lambda status: False, lambda ctl: None):
+            rc, _ = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
+        self.assertEqual(self.calls()[:9], [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN,
+                                           STATUS, ["exec", "drain", "--reopen", "--reason", "operator"],
+                                           STATUS, lane_open("INJ-01"), submit("INJ-01")])
+        self.assertNotEqual(rc, 0)
+
     def test_failed_install_lane_or_submit_stops_the_flow(self):
         cases = (("install refused", FREEZE_INSTALL, refused("REFUSED tier 表不符"),
                   [FREEZE_STATUS, FREEZE_INSTALL]),
@@ -953,12 +995,17 @@ class TrialDriverTests(unittest.TestCase):
                   [FREEZE_STATUS, FREEZE_INSTALL]),
                  ("still no active freeze", FREEZE_STATUS, ok_text("none"),
                   [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS]),
+                 ("intake open refused", INTAKE_OPEN, refused("REFUSED intake"),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN]),
+                 ("intake readback remains closed", STATUS,
+                  ok_json({"claims": [], "runtime": {"gates": [{"reason": "intake_closed", "closed_seq": None}]}}),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS]),
                  ("lane refused", lane_open("INJ-01"), refused("REFUSED 沒有 active 凍結"),
-                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01")]),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS, lane_open("INJ-01")]),
                  ("submit refused", submit("INJ-01"), refused("REFUSED target 不在白名單"),
-                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"), submit("INJ-01")]),
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS, lane_open("INJ-01"), submit("INJ-01")]),
                  ("submit of another claim", submit("INJ-01"), ok_json({"claim": "other"}),
-                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, lane_open("INJ-01"), submit("INJ-01")]))
+                  [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS, lane_open("INJ-01"), submit("INJ-01")]))
         for label, command, answer, calls in cases:
             with self.subTest(label):
                 self.reset()
@@ -990,7 +1037,7 @@ class TrialDriverTests(unittest.TestCase):
                 rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
                 self.assertEqual(rc, 4, output)
                 self.assertIn("lane_open", output)
-                self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS])
+                self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS])
 
     def test_unreadable_status_fails_closed_instead_of_skipping_the_queue(self):
         for label, answer in (("not json", ok_text("monitor 暫不可用")),
@@ -1361,8 +1408,10 @@ class FaultGateInj12HostTests(unittest.TestCase):
             "INJ-01": {"rc": 3, "stderr": "NOT_COUNTED INJ-01 precondition 未滿足，未注入\n",
                        "records": [not_counted_record()]}}
         status = {"claims": [{"claim": COHORT, "closed": False},
-                             {"claim": INJECT01, "closed": False, "lane": "lane-7"}]}
+                             {"claim": INJECT01, "closed": False, "lane": "lane-7"}],
+                  "runtime": {"gates": []}}
         self.ctl_spec = {
+            "exec intake open": {"rc": 0, "stdout": "OK thala 命令完成\nintake 已開放\n"},
             f"exec submit --file /etc/thala/m5-inject/{COHORT}.json": {
                 "rc": 0, "stdout": "OK thala 命令完成\n  {\n    \"claim\": \"m5-inj12-cohort\"\n  }\n"},
             "exec status --json": {"rc": 0, "stdout": "OK thala 命令完成\n" + "".join(
@@ -1453,10 +1502,12 @@ class FaultGateInj12HostTests(unittest.TestCase):
             "signoffs": json.loads((fixtures / "signoffs.json").read_text(encoding="utf-8"))})
         # Cohort claim first (it must be active), then INJ-02 queues, then INJ-01.
         ctl_calls = self.logged("ctl-calls.jsonl")
-        self.assertEqual(ctl_calls[0]["argv"], ["exec", "submit", "--file", f"/etc/thala/m5-inject/{COHORT}.json"])
-        self.assertEqual(ctl_calls[0]["cohort"]["claim"], COHORT)
-        self.assertIsNone(ctl_calls[0]["cohort"]["issue"])
-        self.assertNotIn("measurement_freeze", ctl_calls[0]["cohort"]["authorization"])
+        self.assertEqual([call["argv"] for call in ctl_calls[:3]], [
+            ["exec", "intake", "open"], ["exec", "status", "--json"],
+            ["exec", "submit", "--file", f"/etc/thala/m5-inject/{COHORT}.json"]])
+        self.assertEqual(ctl_calls[2]["cohort"]["claim"], COHORT)
+        self.assertIsNone(ctl_calls[2]["cohort"]["issue"])
+        self.assertNotIn("measurement_freeze", ctl_calls[2]["cohort"]["authorization"])
         self.assertTrue(all(call["container"] == name for call in ctl_calls))
         drivers = self.logged("driver-calls.jsonl")
         self.assertEqual([call["argv"][call["argv"].index("--scenario") + 1] for call in drivers],
@@ -1539,6 +1590,11 @@ class FaultGateInj12HostTests(unittest.TestCase):
         self.module.READY_TIMEOUT_S = 0.2
         self.module.READY_POLL_S = 0.05
         for label, key, answer in (
+                ("intake open refused", "exec intake open",
+                 {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n  REFUSED\n"}),
+                ("intake remains closed", "exec status --json",
+                 {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps({"claims": [], "runtime": {
+                     "gates": [{"reason": "intake_closed", "closed_seq": None}]}}) + "\n"}),
                 ("submit refused", f"exec submit --file /etc/thala/m5-inject/{COHORT}.json",
                  {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n  REFUSED\n"}),
                 ("never listed", "exec status --json",
@@ -1657,7 +1713,8 @@ def gc_drain(active):
 
 
 def gc_claims(closed, running):
-    return {"claims": [{"claim": GC_CLAIM, "closed": closed, "running_jobs": running}]}
+    return {"claims": [{"claim": GC_CLAIM, "closed": closed, "running_jobs": running}],
+            "runtime": {"gates": []}}
 
 
 def gc_fail(residual=1):
@@ -1723,9 +1780,11 @@ class FaultGateGcHostTests(unittest.TestCase):
                             {"rc": 3, "stdout": "exit_gate_not_pass\n"}]})
         reason = self.module.GC_CANCEL_REASON
         self.ctl_spec = {
+            "exec intake open": {"rc": 0, "stdout": "OK thala 命令完成\nintake 已開放\n"},
             f"exec submit --file /etc/thala/m5-gc/{GC_CLAIM}.json": {
                 "rc": 0, "stdout": gc_ok({"claim": GC_CLAIM, "訊息": "已提交"})},
             "exec status --json": [
+                {"rc": 0, "stdout": gc_ok({"claims": [], "runtime": {"gates": []}})},
                 {"rc": 0, "stdout": gc_ok(gc_claims(False, [{"job": "job-1", "attempt": 1}]))},
                 {"rc": 0, "stdout": gc_ok(gc_claims(True, []))}],
             "exec drain status --json": [
@@ -1774,7 +1833,7 @@ class FaultGateGcHostTests(unittest.TestCase):
         opened = ["exec", "drain"]
         doctor = ["exec", "doctor", "--exit-gate"]
         cancel = ["exec", "cancel", GC_CLAIM, "--reason", reason]
-        before = [submit, status, drain_status, opened, drain_status]
+        before = [["exec", "intake", "open"], status, submit, status, drain_status, opened, drain_status]
         after = [cancel, drain_status, status, doctor]
         if case == "F-GC2":
             return before + [doctor] + after + [doctor]
@@ -1831,12 +1890,12 @@ class FaultGateGcHostTests(unittest.TestCase):
                 self.assertEqual([pin["gate"] for pin in payload["plan"]["gate_pins"]], ["unit"])
                 self.assertNotIn("integration-gate", [stage["id"] for stage in payload["plan"]["stages"]])
                 self.assertEqual(payload["gate"]["id"], "unit")
-                claim = self.logged()[0]["claim"]
+                claim = next(call["claim"] for call in self.logged() if call["claim"] is not None)
                 self.assertEqual(claim["claim"], GC_CLAIM)
                 self.assertEqual(claim["spec"]["goal"], GC_CLAIM)
                 self.assertEqual(claim["target_branch"], "m5-trial")
                 self.assertNotIn("lane", claim)
-                daemon = self.logged()[0]["daemon"]
+                daemon = next(call["daemon"] for call in self.logged() if call["daemon"] is not None)
                 self.assertEqual(daemon["harness_executables"]["claude"], "/claim/m5-gc/claude")
                 self.assertEqual(daemon["repo_id"], "repo")
                 self.assertEqual(daemon["tick_interval_ms"], 100)

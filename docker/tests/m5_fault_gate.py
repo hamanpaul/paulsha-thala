@@ -1300,8 +1300,33 @@ class _Inj12Run(_Run):
         if self.pids() != before:
             raise _Failure(f"{scenario} 期間 Core 或 daemon 的 pid 改變（被注入）")
 
+    def open_intake_for_fixture(self) -> None:
+        result = self.ctl("exec", "intake", "open")
+        if result.returncode or not result.stdout.startswith(OK_HEADING + "\n"):
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure("intake 開啟失敗")
+
+        def read_gates() -> list[dict]:
+            runtime = self.status().get("runtime")
+            gates = runtime.get("gates") if isinstance(runtime, dict) else None
+            if not isinstance(gates, list) or any(not isinstance(gate, dict) for gate in gates):
+                raise _Failure("intake／drain 閘門讀回失敗")
+            return gates
+
+        gates = read_gates()
+        if any(gate.get("reason") == "drain" and gate.get("closed_seq") is None for gate in gates):
+            result = self.ctl("exec", "drain", "--reopen", "--reason", "operator")
+            if result.returncode or not result.stdout.startswith(OK_HEADING + "\n"):
+                print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+                raise _Failure("drain 閘門依正式流程重開失敗")
+            gates = read_gates()
+        if any(gate.get("reason") in ("intake_closed", "drain") and gate.get("closed_seq") is None
+               for gate in gates):
+            raise _Failure("intake／drain 閘門讀回仍為關閉")
+
     def queued_while_cohort_active(self) -> None:
         """INJ-02 affects the whole container: with a cohort claim active it only queues."""
+        self.open_intake_for_fixture()
         directory = self.config_dir / "m5-inject"
         directory.mkdir()
         directory.chmod(0o755)
@@ -1476,6 +1501,7 @@ class _GcRun(_Inj12Run):
         path.chmod(0o644)
 
     def submit_cohort(self) -> None:
+        self.open_intake_for_fixture()
         self.read_claim()
         result = self.ctl("exec", "submit", "--file", f"/etc/thala/m5-gc/{GC_CLAIM}.json")
         if self.ok_json(result, "cohort claim 提交").get("claim") != GC_CLAIM:

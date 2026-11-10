@@ -41,7 +41,23 @@
   "route_version": "no_copilot",
   "tier_set_revision": "",
   "tier_set_digest": "0000000000000000000000000000000000000000000000000000000000000000",
-  "command_map": [],
+  "command_map": [
+    {
+      "command": "exec intake open",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec drain",
+      "flag_names": [
+        "reason",
+        "reopen"
+      ],
+      "kinds": [
+        "manual_retry"
+      ]
+    }
+  ],
   "envelope": {
     "per_harness": [
       {

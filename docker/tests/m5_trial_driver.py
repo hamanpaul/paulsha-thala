@@ -461,6 +461,29 @@ def _active_freeze(ctl: str):
     return lines[0].split()[0][len("freeze="):]
 
 
+def _ensure_intake_open(ctl: str) -> None:
+    rc, heading, _ = _ctl(ctl, "exec", "intake", "open")
+    if rc != 0 or heading != OK_HEADING:
+        raise _Failure("intake 開啟失敗")
+
+    def read_gates() -> list[dict]:
+        runtime = _status(ctl).get("runtime")
+        gates = runtime.get("gates") if isinstance(runtime, dict) else None
+        if not isinstance(gates, list) or any(not isinstance(gate, dict) for gate in gates):
+            raise _Failure("intake／drain 閘門讀回失敗")
+        return gates
+
+    gates = read_gates()
+    if any(gate.get("reason") == "drain" and gate.get("closed_seq") is None for gate in gates):
+        rc, heading, _ = _ctl(ctl, "exec", "drain", "--reopen", "--reason", "operator")
+        if rc != 0 or heading != OK_HEADING:
+            raise _Failure("drain 閘門依正式流程重開失敗")
+        gates = read_gates()
+    if any(gate.get("reason") in ("intake_closed", "drain") and gate.get("closed_seq") is None
+           for gate in gates):
+        raise _Failure("intake／drain 閘門讀回仍為關閉")
+
+
 def _ensure_freeze(ctl: str, bundle: Bundle, fake: bool) -> None:
     digest = bundle.freeze["freeze_digest"]
     active = _active_freeze(ctl)
@@ -473,6 +496,8 @@ def _ensure_freeze(ctl: str, bundle: Bundle, fake: bool) -> None:
         active = _active_freeze(ctl)
     if active != digest:
         raise _Failure("active 凍結不是 J14 凍結包的凍結")
+    if fake:
+        _ensure_intake_open(ctl)
 
 
 def _open_lane(ctl: str, bundle: Bundle, scenario: str, run_id: str) -> str:

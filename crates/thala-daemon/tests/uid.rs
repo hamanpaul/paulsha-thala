@@ -2591,6 +2591,20 @@ print(shm)
         }
     }
 
+    /// Collection wait used after the UID is already clear.
+    ///
+    /// Reaping ticks stop at `processes_cleared`. Core writes the harvest-digest request only
+    /// after that, so this wait keeps calling the root daemon until Core collects or leaves.
+    fn pump_held_lease_collection_wait(
+        connection: &StoreConnectionReceipt,
+        config: &DaemonConfig,
+        job: &JobRef,
+        deadline: Instant,
+        core_alive: impl FnMut() -> bool,
+    ) -> bool {
+        pump_root_daemon_until_collected(connection, config, job, deadline, core_alive)
+    }
+
     #[test]
     fn builder_roundtrip_collection_wait_answers_digest_requested_after_clearance() {
         let root = tempfile::tempdir().unwrap();
@@ -2653,6 +2667,79 @@ print(shm)
         assert!(
             answered,
             "collection wait must keep ticking uid_lease while Core is alive"
+        );
+        assert!(
+            !collected,
+            "answering the digest must not collect the job by itself"
+        );
+        let (answered_head, _) = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+            .unwrap()
+            .expect("answered")
+            .expect("done");
+        assert_eq!(answered_head, head);
+    }
+
+    #[test]
+    fn held_lease_collection_wait_answers_digest_requested_after_clearance() {
+        let root = tempfile::tempdir().unwrap();
+        let config = digest_wait_config(root.path());
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let job = seed_cleared_builder(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        let head = "b".repeat(40);
+        fs::write(worktree.join(".git/HEAD"), format!("{head}\n")).unwrap();
+        fs::write(worktree.join("f.txt"), b"v1").unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        struct RestoreLivePids;
+        impl Drop for RestoreLivePids {
+            fn drop(&mut self) {
+                thala_daemon::uid_lease::test_set_live_pids(None);
+            }
+        }
+        let _restore_live_pids = RestoreLivePids;
+        thala_daemon::uid_lease::test_set_live_pids(Some(vec![]));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(
+            thala_store::facts::latest_harvest_digest_request(&connection, &job)
+                .unwrap()
+                .is_none(),
+            "clearance ticks that finish before Core's request must not invent a digest"
+        );
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .is_none(),
+            "the clearance tick cannot answer a request Core has not written yet"
+        );
+        let mut answered = false;
+        let collected = pump_held_lease_collection_wait(
+            &connection,
+            &config,
+            &job,
+            Instant::now() + Duration::from_secs(3),
+            || {
+                let pending = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                    .unwrap()
+                    .is_none();
+                if !pending {
+                    answered = true;
+                }
+                pending
+            },
+        );
+        assert!(
+            answered,
+            "held-lease collection wait must keep ticking uid_lease while Core is alive"
         );
         assert!(
             !collected,
@@ -3076,24 +3163,13 @@ print(shm)
                 assert!(Instant::now() < deadline, "UID reaping did not converge");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            // Those ticks can finish before Core writes the harvest-digest request.
             let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                let collected: bool = connection
-                    .query_row(
-                        "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
-                        rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                if collected {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline && core.try_wait().unwrap().is_none(),
-                    "Core did not collect after UID cleared"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let collected =
+                pump_held_lease_collection_wait(&connection, &config, &job.r#ref, deadline, || {
+                    core.try_wait().unwrap().is_none()
+                });
+            assert!(collected, "Core did not collect after UID cleared");
             let _ = core.kill();
             let _ = core.wait();
             thala_daemon::uid_lease::tick(&connection, &config).unwrap();

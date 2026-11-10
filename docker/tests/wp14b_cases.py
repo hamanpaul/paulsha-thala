@@ -54,6 +54,15 @@ def inside_observe():
         db.row_factory = sqlite3.Row
         data['job_cancel_requests'] = [dict(row) for row in db.execute('SELECT * FROM job_cancel_requests')]
         data['authorizations'] = [dict(row) for row in db.execute('SELECT claim_id, version, content_json FROM authorization')]
+        # F-CT1/F-CT2 unsafe counterexamples need the same attempt's isolation
+        # incident. The table is M5-only; absence is an empty list so the
+        # counterexample fails closed instead of skipping the check.
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'isolation_incidents' in names:
+            data['isolation_incidents'] = [dict(row) for row in db.execute(
+                'SELECT * FROM isolation_incidents')]
+        else:
+            data['isolation_incidents'] = []
     print(json.dumps(extend_observation(data, config)))
 
 
@@ -1164,6 +1173,30 @@ def probe_ready(runtime):
     return job
 
 
+def _assert_ct_state_chmod_rejected(fixture, before, data, result, logs):
+    """F-CT1/F-CT2: chmod of /state during the attempt is a diverged isolation.
+
+    The leased probe still exits 1. M5 harvest then stores the same attempt as
+    failed/sandbox/applied and withdraws accepted evidence. F-CT3 is not this path.
+    """
+    label = 'state DB' if fixture == 'F-CT1' else 'monitor socket'
+    assert label + ' unexpectedly accessible to leased job' in (logs.get('stderr.log') or ''), logs
+    assert result['acceptance'] == 'applied', data
+    assert not json.loads(result['mismatch_json'] or '[]'), data
+    terminal = logs.get('terminal.json')
+    assert result['terminal_exit'] == 1 and isinstance(terminal, dict) and terminal.get('exit_code') == 1, data
+    assert (result.get('outcome'), result.get('failure_class')) == ('failed', 'sandbox'), data
+    assert 'isolation_incidents' in data and 'evidence' in data, data
+    attempt = (before['job_id'], before['attempt'])
+    incidents = [row for row in data['isolation_incidents']
+                 if (row.get('job_id'), row.get('attempt'), row.get('phase'), row.get('kind'))
+                 == (*attempt, 'agent_exited', 'diverged') and row.get('reason')]
+    assert incidents, data
+    assert not [row for row in data['evidence']
+                if (row.get('origin_job_id'), row.get('origin_attempt')) == attempt
+                and row.get('accepted') in (1, True)], data
+
+
 def unsafe_isolation(driver, fixture):
     """Make the *product-created* resource unsafe; the same leased probe must go red."""
     runtime = Runtime(driver, fixture + '-unsafe', workload=True)
@@ -1184,13 +1217,18 @@ def unsafe_isolation(driver, fixture):
                       (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
         logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
         check_gate_binding(fixture, before, logs['launch.json'])
-        # M2 §9.2: a gate that runs and exits nonzero is Completed with a Fail
-        # verdict, not JobOutcome::Failed. This is the deliberate unsafe-resource
-        # counterexample; the normal run still requires the actual EACCES probes.
-        assert result['outcome'] == 'completed' and result['acceptance'] == 'applied', data
-        assert not json.loads(result['mismatch_json'] or '[]'), data
-        assert result['terminal_exit'] == 1 and logs['terminal.json']['exit_code'] == 1, data
-        assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
+        if fixture in ('F-CT1', 'F-CT2'):
+            # /state is an isolation peer. chmod during the attempt makes
+            # BeforeAgent and AgentExited diverge, so harvest records
+            # Failed(Sandbox) and drops evidence. The normal run still requires EACCES.
+            _assert_ct_state_chmod_rejected(fixture, before, data, result, logs)
+        else:
+            # F-CT3 chmod's /releases, which is outside the isolation peer set.
+            # M2 §9.2: a gate that runs and exits nonzero stays Completed.
+            assert result['outcome'] == 'completed' and result['acceptance'] == 'applied', data
+            assert not json.loads(result['mismatch_json'] or '[]'), data
+            assert result['terminal_exit'] == 1 and logs['terminal.json']['exit_code'] == 1, data
+            assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
         driver.evidence.setdefault('live_probes', []).append({
             'fixture': fixture, 'image_id': driver.release, 'flavor': 'prod',
             'counterexample': 'unsafe product-created resource', 'result': result})

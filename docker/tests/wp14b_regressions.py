@@ -1082,6 +1082,7 @@ class ProdRerunRound7Tests(unittest.TestCase):
     runtime = ProdRerunRound4Tests.runtime
     observation = ProdRerunRound4Tests.observation
     def test_ct1_ct2_ct3_unsafe_probe_is_a_completed_gate_with_nonzero_exit(self):
+        """F-CT3 stays a completed nonzero gate. F-CT1/F-CT2 reject that M4 outcome."""
         import wp14b_cases
         for fixture in ('F-CT1', 'F-CT2', 'F-CT3'):
             data = self.observation()
@@ -1100,6 +1101,10 @@ class ProdRerunRound7Tests(unittest.TestCase):
             runtime.diagnostics = lambda: None
             driver = SimpleNamespace(release='prod-id', evidence={}, dock=lambda *args, **kwargs: None)
             with self.subTest(fixture=fixture), patch.object(wp14b_cases, 'Runtime', return_value=runtime):
+                if fixture in ('F-CT1', 'F-CT2'):
+                    with self.assertRaises(AssertionError):
+                        wp14b_cases.unsafe_isolation(driver, fixture)
+                    continue
                 wp14b_cases.unsafe_isolation(driver, fixture)
                 for changes in ({'terminal_exit': 0}, {'terminal_exit': None},
                                 {'acceptance': 'history_only'}, {'mismatch_json': '["build_id"]'}):
@@ -1112,6 +1117,104 @@ class ProdRerunRound7Tests(unittest.TestCase):
                 data['logs']['gate@1']['stderr.log'] = 'probe import or setup error'
                 with self.assertRaises(AssertionError):
                     wp14b_cases.unsafe_isolation(driver, fixture)
+
+    def test_ct1_ct2_unsafe_counterexample_is_failed_sandbox_without_accepted_evidence(self):
+        """M5 records the in-run /state chmod as failed/sandbox and withdraws evidence.
+
+        F-CT3 chmod's /releases, which is outside the isolation peer set, and must
+        stay on the completed nonzero-exit contract.
+        """
+        import wp14b_cases
+        for fixture, label in (('F-CT1', 'state DB'), ('F-CT2', 'monitor socket')):
+            data = self.observation()
+            data['logs']['gate@1'].update({
+                'stderr.log': 'AssertionError: ' + label + ' unexpectedly accessible to leased job',
+                'terminal.json': {'exit_code': 1}})
+            result = dict(job_id='gate', attempt=1, outcome='failed', failure_class='sandbox',
+                          acceptance='applied', terminal_exit=1, mismatch_json='[]')
+            incident = dict(incident_id='iso-ct', job_id='gate', attempt=1, claim_id='wp14b',
+                            phase='agent_exited', kind='diverged',
+                            reason='agent-exited isolation diverged')
+            data['job_results'] = [result]
+            data['isolation_incidents'] = [incident]
+            data['evidence'] = []
+            runtime = self.runtime(data, fixture + '-unsafe')
+            runtime.name = 'thala-wp14-unsafe'
+            runtime.exec = lambda *args: None
+            runtime.collected = lambda before: data
+            runtime.wait_marker = lambda *args: None
+            runtime.diagnostics = lambda: None
+            driver = SimpleNamespace(release='prod-id', evidence={}, dock=lambda *args, **kwargs: None)
+            stderr = data['logs']['gate@1']['stderr.log']
+
+            def run():
+                wp14b_cases.unsafe_isolation(driver, fixture)
+
+            def restore():
+                result.clear()
+                result.update(job_id='gate', attempt=1, outcome='failed', failure_class='sandbox',
+                              acceptance='applied', terminal_exit=1, mismatch_json='[]')
+                incident.clear()
+                incident.update(incident_id='iso-ct', job_id='gate', attempt=1, claim_id='wp14b',
+                                phase='agent_exited', kind='diverged',
+                                reason='agent-exited isolation diverged')
+                data['job_results'] = [result]
+                data['isolation_incidents'] = [incident]
+                data['evidence'] = []
+                data['logs']['gate@1']['stderr.log'] = stderr
+                data['logs']['gate@1']['terminal.json'] = {'exit_code': 1}
+
+            def reject(name, mutate):
+                mutate()
+                with self.subTest(fixture=fixture, case=name), self.assertRaises(AssertionError):
+                    run()
+                restore()
+
+            with self.subTest(fixture=fixture), patch.object(wp14b_cases, 'Runtime', return_value=runtime):
+                run()
+                data['evidence'] = [
+                    {'origin_job_id': 'gate', 'origin_attempt': 2, 'accepted': 1},
+                    {'origin_job_id': 'other', 'origin_attempt': 1, 'accepted': 1},
+                    {'origin_job_id': 'gate', 'origin_attempt': 1, 'accepted': 0}]
+                run()
+                restore()
+                with self.subTest(fixture=fixture, case='F-CT3 stays completed'):
+                    with self.assertRaises(AssertionError):
+                        wp14b_cases.unsafe_isolation(driver, 'F-CT3')
+                reject('completed outcome', lambda: result.update(outcome='completed', failure_class=None))
+                reject('wrong failure class', lambda: result.update(failure_class='unknown'))
+                reject('missing failure class', lambda: result.pop('failure_class'))
+                reject('history only', lambda: result.update(acceptance='history_only'))
+                reject('terminal exit 0', lambda: result.update(terminal_exit=0))
+                reject('terminal exit missing', lambda: result.update(terminal_exit=None))
+                reject('mismatch', lambda: result.update(mismatch_json='["build_id"]'))
+                reject('stream exit 0', lambda: data['logs']['gate@1']['terminal.json'].update(exit_code=0))
+                reject('stream terminal missing',
+                       lambda: data['logs']['gate@1'].__setitem__('terminal.json', None))
+                reject('probe text missing', lambda: data['logs']['gate@1'].__setitem__(
+                    'stderr.log', 'probe import or setup error'))
+                other = 'monitor socket' if fixture == 'F-CT1' else 'state DB'
+                reject('other probe label', lambda: data['logs']['gate@1'].__setitem__(
+                    'stderr.log',
+                    'AssertionError: ' + other + ' unexpectedly accessible to leased job'))
+                reject('other attempt incident', lambda: incident.update(attempt=2))
+                reject('wrong phase', lambda: incident.update(phase='before_agent'))
+                reject('leak is not this counterexample', lambda: incident.update(kind='leak'))
+                reject('blank reason', lambda: incident.update(reason=''))
+                reject('no incident', lambda: data['isolation_incidents'].clear())
+                reject('incidents not observed', lambda: data.pop('isolation_incidents'))
+                reject('accepted evidence', lambda: data['evidence'].append(
+                    {'origin_job_id': 'gate', 'origin_attempt': 1, 'accepted': 1}))
+                reject('accepted evidence true', lambda: data['evidence'].append(
+                    {'origin_job_id': 'gate', 'origin_attempt': 1, 'accepted': True}))
+                reject('evidence not observed', lambda: data.pop('evidence'))
+
+    def test_observe_sql_includes_same_attempt_isolation_incidents(self):
+        import inspect
+        import wp14b_cases
+        source = inspect.getsource(wp14b_cases.inside_observe)
+        self.assertIn('isolation_incidents', source)
+        self.assertIn('SELECT * FROM isolation_incidents', source)
 
     def test_c8b1_gate_is_retained_before_launch_and_drained_before_release(self):
         import wp14b_cases

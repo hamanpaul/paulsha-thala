@@ -3,11 +3,10 @@
 mod common;
 
 use std::fs;
-#[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +48,172 @@ fn wait_for_ready(daemon: &mut std::process::Child, runtime: &common::TestRuntim
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[derive(Debug)]
+struct Iso4DaemonJobSeed {
+    stage_contract_digest: String,
+    input_manifest_digest: String,
+    input_manifest_json: String,
+    skill_list_digest: String,
+}
+
+/// Job row shared by the root daemon fixture and the non-root decode check.
+/// `load_jobs` decodes `input_manifest_json` and `stage_contract_digest`; both must be M5 values.
+fn iso4_daemon_job_seed() -> Iso4DaemonJobSeed {
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_domain::digest::Digest;
+    use thala_domain::job::InputManifest;
+
+    let manifest = InputManifest {
+        skill_list_digest: Digest::of("iso4-daemon-skills"),
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+        child_inputs: BTreeMap::new(),
+    };
+    Iso4DaemonJobSeed {
+        stage_contract_digest: Digest::of("iso4-daemon-stage").to_string(),
+        input_manifest_digest: manifest.digest().to_string(),
+        input_manifest_json: serde_json::to_string(&manifest).expect("iso4 input manifest"),
+        skill_list_digest: manifest.skill_list_digest.to_string(),
+    }
+}
+
+fn insert_iso4_daemon_job(connection: &rusqlite::Connection) -> io::Result<()> {
+    let seed = iso4_daemon_job_seed();
+    connection
+        .execute_batch(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+               VALUES ('spec-iso4-daemon', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-iso4-daemon', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+               VALUES ('claim-iso4-daemon', 'claim-iso4-daemon', NULL, NULL, 'org/repo', 'main',
+                       'spec-iso4-daemon', 1, 'wf-iso4-daemon', 1, 2);",
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    connection
+        .execute(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                              agent_model, shell, stage_contract_digest, input_manifest_digest,
+                              input_manifest_json, skill_list_digest, reservation_id,
+                              generation, state, is_current, terminal_collected, created_seq)
+               VALUES ('job-iso4-daemon', 1, 'claim-iso4-daemon', 'stage-1', 'builder',
+                       'codex', 'model-x', 'bash', ?1, ?2, ?3, ?4,
+                       'res-iso4-daemon', 0, 'ready', 1, 0, 3)",
+            rusqlite::params![
+                seed.stage_contract_digest,
+                seed.input_manifest_digest,
+                seed.input_manifest_json,
+                seed.skill_list_digest,
+            ],
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    connection
+        .execute(
+            "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+               VALUES ('job-iso4-daemon:1', 'builder', 39999, 39999, 'job-iso4-daemon', 1, 4)",
+            [],
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
+/// Directory owned by the leased UID at the top of `worktree_root`.
+/// Cleanup deletes HOME／TMP／objects／candidate only when they are directories, and does not
+/// remove this residue, so `cleanup_pending` stays true until the test deletes it.
+/// HOME and the skill mount stay absent so the failure remains the writable-path step.
+fn iso4_daemon_place_hold(worktree_root: &Path) -> PathBuf {
+    let residue = worktree_root.join("iso4-unlaunched-residue");
+    fs::create_dir(&residue).expect("unlaunched hold residue is a directory");
+    residue
+}
+
+#[test]
+fn m5_iso4_daemon_fixture_manifest_decodes_with_skill_list_digest() {
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    insert_iso4_daemon_job(&connection).expect("insert iso4 daemon job");
+    let jobs = thala_store::facts::load_jobs(
+        &connection,
+        &thala_domain::ids::ClaimId::from("claim-iso4-daemon"),
+    )
+    .expect("iso4 daemon fixture job must decode");
+    assert_eq!(jobs.len(), 1);
+    let seed = iso4_daemon_job_seed();
+    let manifest = &jobs[0].input;
+    assert_eq!(
+        manifest.skill_list_digest.to_string(),
+        seed.skill_list_digest
+    );
+    assert_eq!(seed.skill_list_digest.len(), 64, "{seed:?}");
+    assert!(seed
+        .skill_list_digest
+        .bytes()
+        .all(|byte| { byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() }));
+    assert_eq!(
+        jobs[0].stage_contract_digest.to_string(),
+        seed.stage_contract_digest
+    );
+    assert_eq!(seed.stage_contract_digest.len(), 64);
+    assert_eq!(seed.input_manifest_digest, manifest.digest().to_string());
+    assert!(manifest.expected_build.is_none());
+    let stored_skill: String = connection
+        .query_row(
+            "SELECT skill_list_digest FROM jobs WHERE job_id = 'job-iso4-daemon'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_skill, manifest.skill_list_digest.to_string());
+}
+
+#[test]
+fn m5_iso4_daemon_fixture_cleanup_target_is_directory_or_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let tmp = temp.path().join("tmp");
+    let worktrees = temp.path().join("worktrees");
+    fs::create_dir(&tmp).unwrap();
+    fs::create_dir(&worktrees).unwrap();
+    let hold = iso4_daemon_place_hold(&worktrees);
+    assert!(
+        hold.is_dir(),
+        "cleanup hold must be a directory; a regular file makes remove_dir_all return ENOTDIR"
+    );
+    let attempt_tmp = tmp.join("job-iso4-daemon@1");
+    assert!(
+        !attempt_tmp.exists() || attempt_tmp.is_dir(),
+        "job tmp cleanup target must be a directory or absent"
+    );
+    for name in ["job-homes", "skill-mounts"] {
+        let path = temp.path().join(name).join("job-iso4-daemon@1");
+        assert!(
+            fs::symlink_metadata(&path).is_err(),
+            "{name} must stay absent so cleanup reaches the writable-path step"
+        );
+    }
+}
+
+#[test]
+fn m5_iso4_daemon_fixture_regressions_py() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docker/tests/m5_rc_iso4_daemon_fixture_regressions.py");
+    let output = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .output()
+        .expect("python3");
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// ISO-4：真正的 Container daemon 每輪發布本輪 UID cleanup hold，清理成功後移除該 hold。
@@ -119,28 +284,7 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
     let incident_id = thala_daemon::platform::unix::run_as_uid(core_uid, core_gid, || {
         let connection = thala_store::connection::open_path(database)
             .map_err(|error| io::Error::other(error.to_string()))?;
-        connection
-            .execute_batch(
-                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
-                   VALUES ('spec-iso4-daemon', 1, '{}', 'd-spec', 1);
-                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
-                   VALUES ('wf-iso4-daemon', 'classify_children', 1, '{}');
-                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
-                                    target_branch, spec_id, spec_version, workflow_identity,
-                                    authorization_version, created_seq)
-                   VALUES ('claim-iso4-daemon', 'claim-iso4-daemon', NULL, NULL, 'org/repo', 'main',
-                           'spec-iso4-daemon', 1, 'wf-iso4-daemon', 1, 2);
-                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
-                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
-                                  input_manifest_json, skill_list_digest, reservation_id,
-                                  generation, state, is_current, terminal_collected, created_seq)
-                   VALUES ('job-iso4-daemon', 1, 'claim-iso4-daemon', 'stage-1', 'builder',
-                           'codex', 'model-x', 'bash', 'd-stage', 'd-manifest', '{}', 'd-skills',
-                           'res-iso4-daemon', 0, 'ready', 1, 0, 3);
-                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
-                   VALUES ('job-iso4-daemon:1', 'builder', 39999, 39999, 'job-iso4-daemon', 1, 4);",
-            )
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        insert_iso4_daemon_job(&connection)?;
         let incident_id = thala_store::write::record_isolation_incident(
             &connection,
             &job,
@@ -164,9 +308,11 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
     })
     .expect("Core UID must record the unlaunched isolation incident");
 
-    // A regular file at the attempt path makes remove_child call remove_dir_all on a non-directory.
-    let obstacle = Path::new(&config.paths.job_tmp_root).join("job-iso4-daemon@1");
-    fs::write(&obstacle, b"ordinary file obstacle").unwrap();
+    // A leased-UID directory under worktree_root keeps the cleanup pending. A regular file at
+    // HOME／TMP／objects／candidate would make remove_dir_all return ENOTDIR instead.
+    let residue = iso4_daemon_place_hold(Path::new(&config.paths.worktree_root));
+    std::os::unix::fs::chown(&residue, Some(39999), Some(39999))
+        .expect("root fixture chowns the unlaunched residue to the leased UID");
     let doctor_path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready_of(&mut daemon.0, &runtime);
@@ -224,7 +370,7 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
             detail.contains("清理 HOME／TMP／attempt objects／candidate失敗"),
             "{detail}"
         );
-        assert!(detail.contains("Not a directory"), "{detail}");
+        assert!(detail.contains("可寫路徑或殘留尚未清完"), "{detail}");
         assert!(detail.contains(&incident_id), "{detail}");
         assert!(detail.contains("已持有 "), "{detail}");
         previous_inode = inode;
@@ -248,7 +394,7 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
         assert_eq!(cleanup_count, 0, "failed cleanup must not record success");
     }
 
-    fs::remove_file(&obstacle).unwrap();
+    fs::remove_dir_all(&residue).unwrap();
     let cleanup_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let connection = thala_store::connection::open_path(database).unwrap();

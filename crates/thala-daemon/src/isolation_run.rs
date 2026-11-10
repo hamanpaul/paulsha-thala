@@ -1056,6 +1056,7 @@ pub(crate) mod tests {
     pub(crate) static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
 
     const GOOD_OUTPUT: &str = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
+    const FIXTURE_RUNTIME_INSTANCE_ID: &str = "runtime-1";
 
     pub(crate) fn fake_probe(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-probe");
@@ -1099,7 +1100,7 @@ pub(crate) mod tests {
             "shell":"bash","shell_program":"/bin/bash","stage_contract_digest":digest,
             "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
             "skill_mount":Path::new(&config.paths.skill_mount_root).join(&key),
-            "runtime_instance_id":"runtime-1","nonce":"nonce","isolation":"uid_separated",
+            "runtime_instance_id":FIXTURE_RUNTIME_INSTANCE_ID,"nonce":"nonce","isolation":"uid_separated",
             "worktree_path":null,"job_home":Path::new(&config.paths.job_home_root).join(&key),
             "argv":[],"env":{},"uid_gid":[39999,39999],"timeout_secs":60,
             "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
@@ -1289,6 +1290,21 @@ pub(crate) mod tests {
                 ],
             )
             .expect("seed job");
+    }
+
+    fn set_fixture_runtime_instance(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+        runtime_instance_id: &str,
+    ) {
+        let changed = connection
+            .execute(
+                "UPDATE jobs SET runtime_instance_id = ?1
+                 WHERE job_id = ?2 AND attempt = ?3 AND state = 'launched'",
+                rusqlite::params![runtime_instance_id, job.job.as_ref(), job.attempt],
+            )
+            .expect("set fixture launch identity");
+        assert_eq!(changed, 1, "fixture job must be launched before its exit");
     }
 
     fn seed_lease(
@@ -1961,6 +1977,25 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn m5_iso10_peer_exit_fixture_has_a_matching_launch_runtime_instance() {
+        let connection = seeded_connection();
+        let peer = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+        seed_job(&connection, "job-2", 1);
+        set_fixture_runtime_instance(&connection, &peer, FIXTURE_RUNTIME_INSTANCE_ID);
+
+        crate::rediscover::record_test_process_tree_exit(
+            &connection,
+            &peer,
+            FIXTURE_RUNTIME_INSTANCE_ID,
+            "tree_exited",
+        )
+        .expect("peer exit fixture must persist only after its matching launch identity");
+    }
+
     /// F-ISO10 真 UID 半邊：WP18 在候選 image 以 root 實跑。使用真探針／真 peer PID，
     /// 不以一般單元的 chmod 反例代替 setuid 證據，也不以提前 return 計為通過。
     #[cfg(target_os = "linux")]
@@ -1991,6 +2026,7 @@ pub(crate) mod tests {
                 seed_job(&connection, "job-2", 1);
                 seed_lease(&connection, "job-2:1", "job-2", 39998, false);
                 write_probe_launch(&config, &peer);
+                set_fixture_runtime_instance(&connection, &peer, FIXTURE_RUNTIME_INSTANCE_ID);
                 for dir in attempt_self_dirs(&connection, &config, &peer).unwrap() {
                     unix::set_owner(Path::new(&dir.path), 39998, 39998).unwrap();
                     fs::set_permissions(dir.path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2014,7 +2050,7 @@ pub(crate) mod tests {
                 crate::rediscover::record_test_process_tree_exit(
                     &connection,
                     &peer,
-                    "peer-fixture",
+                    FIXTURE_RUNTIME_INSTANCE_ID,
                     "tree_exited",
                 )
                 .unwrap();

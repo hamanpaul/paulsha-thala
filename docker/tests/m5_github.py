@@ -178,9 +178,6 @@ elif mode == 'verify':
         rejected('99992', 'issue:fixture/repo#99992', actual)
         clone.close()
     print('INT14_DB_OK')
-elif mode == 'ready':
-    row = connection.execute('SELECT count(*) FROM schema_compat WHERE version=6').fetchone()
-    print('READY' if row and row[0] else 'WAIT')
 elif mode == 'status':
     issue = sys.argv[2]
     counts = connection.execute(
@@ -198,6 +195,14 @@ connection.close()
 '''
 INT14_FIXTURE_ISSUE = 424242
 INT14_TOKEN = b'm5-int14-fake-forge-token'
+INT14_STATE_DB = '/state/state.db'
+# 0005 inserts (5, 5, 5) and 0006 inserts (6, 6, 6). The release migrator sets
+# PRAGMA user_version to 6 in that same transaction. ci-release has no schema 7.
+INT14_SCHEMA_ROWS = ((5, 5, 5), (6, 6, 6))
+INSIDE_ACTIONS = (
+    'prepare', 'ready', 'home', 'job-scan', 'locate', 'seed', 'mutation-prepare',
+    'int14-seed', 'int14-ready', 'int14-status', 'int14-verify',
+)
 
 
 def require(condition, reason):
@@ -413,6 +418,76 @@ def run_int14_probe(mode, *args, input=None):
     return result.stdout.decode().strip()
 
 
+def int14_schema_status(connection):
+    """READY only when this connection sees a committed M5 release schema.
+
+    A version=6 count is not enough. Init writes schema_compat (5, 5, 5) and
+    (6, 6, 6) and then sets user_version to 6 in one transaction. A missing
+    table means init has not finished and stays WAIT. Any other schema stays WAIT.
+    """
+    try:
+        user_version = connection.execute('PRAGMA user_version').fetchone()[0]
+        rows = connection.execute(
+            'SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version'
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return 'WAIT'
+    observed = tuple(tuple(row) for row in rows)
+    if user_version == 6 and observed == INT14_SCHEMA_ROWS:
+        return 'READY'
+    return 'WAIT'
+
+
+def read_int14_schema_status(path=None):
+    """Read the release schema marker. A missing database is WAIT, not an error.
+
+    URI mode=rw does not create the file. Callers that are still waiting for
+    thala-init must not leave an empty database behind.
+    """
+    target = INT14_STATE_DB if path is None else path
+    uri = 'file:' + Path(target).as_posix() + '?mode=rw'
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=10)
+    except sqlite3.Error:
+        return 'WAIT'
+    try:
+        return int14_schema_status(connection)
+    finally:
+        connection.close()
+
+
+def format_int14_ready_timeout(result):
+    """Keep the probe status visible. The wait loop used to drop stderr."""
+
+    def clip(blob):
+        if isinstance(blob, (bytes, bytearray)):
+            text = blob.decode('utf-8', 'replace')
+        else:
+            text = str(blob)
+        text = re.sub(r'/home/[^/\s]+', '<home>', text)
+        text = re.sub(r'/Users/[^/\s]+', '<home>', text)
+        return ' '.join(text.split())[:240]
+
+    return (
+        'timed out waiting for M5 schema initialization '
+        f'(exit={result.returncode} stdout={clip(result.stdout)!r} stderr={clip(result.stderr)!r})'
+    )
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', nargs='?', metavar='CI_RELEASE_IMAGE')
+    parser.add_argument('--self-test-mutation', action='store_true',
+                        help='require 0644 and job HOME copy mutations to be rejected in temporary copies')
+    parser.add_argument('--self-test-int14', action='store_true',
+                        help='run the offline fake-gh contract test; no Docker or credentials')
+    parser.add_argument('--int14', action='store_true',
+                        help='run the F-INT14 ci-release container fixture with test-only fake gh')
+    parser.add_argument('--inside', choices=INSIDE_ACTIONS, help=argparse.SUPPRESS)
+    parser.add_argument('--group', help=argparse.SUPPRESS)
+    return parser
+
+
 def inside(action, group=None):
     if action == 'home':
         scan_home(Path(os.environ['HOME']), sys.stdin.buffer.read())
@@ -432,8 +507,12 @@ def inside(action, group=None):
         return
     if action in ('int14-seed', 'int14-ready', 'int14-status', 'int14-verify'):
         require(os.geteuid() == 0, 'F-INT14 database probe requires container root')
-        mode = {'int14-seed': 'seed', 'int14-ready': 'ready',
-                'int14-status': 'status', 'int14-verify': 'verify'}[action]
+        # Ready is in-process. The old python -c branch only counted version=6
+        # and never ran: argparse rejected --inside int14-ready before inside().
+        if action == 'int14-ready':
+            print(read_int14_schema_status())
+            return
+        mode = {'int14-seed': 'seed', 'int14-status': 'status', 'int14-verify': 'verify'}[action]
         extra = (group,) if action in ('int14-status', 'int14-verify') and group else ()
         payload = sys.stdin.buffer.read() if action == 'int14-verify' else None
         print(run_int14_probe(mode, *extra, input=payload))
@@ -680,12 +759,12 @@ def m5_int14_follow_up_readback_via_forge_worker_only(image):
                             '--env', 'M5_FAKE_GH_FIXTURE=/tmp/m5-fake-gh-fixture.json',
                             '--env', 'M5_FAKE_GH_LOG=/tmp/m5-fake-gh-log.jsonl', pinned)
             start()
-            def ready():
-                result = driver.exec(0, 'python3', PROBE, '--inside', 'int14-ready', check=False)
-                return result.returncode == 0 and result.stdout == b'READY\n'
             deadline = time.monotonic() + 120
-            while not ready():
-                require(time.monotonic() < deadline, 'timed out waiting for M5 schema initialization')
+            while True:
+                result = driver.exec(0, 'python3', PROBE, '--inside', 'int14-ready', check=False)
+                if result.returncode == 0 and result.stdout == b'READY\n':
+                    break
+                require(time.monotonic() < deadline, format_int14_ready_timeout(result))
                 time.sleep(0.2)
             driver.exec(0, 'python3', PROBE, '--inside', 'int14-seed')
             cli = ('/opt/thala/bin/thala', '--config', CONFIG)
@@ -902,18 +981,7 @@ def s8_forge_token_readonly_delivered_to_forge_uid_only(image, self_test_mutatio
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('image', nargs='?', metavar='CI_RELEASE_IMAGE')
-    parser.add_argument('--self-test-mutation', action='store_true',
-                        help='require 0644 and job HOME copy mutations to be rejected in temporary copies')
-    parser.add_argument('--self-test-int14', action='store_true',
-                        help='run the offline fake-gh contract test; no Docker or credentials')
-    parser.add_argument('--int14', action='store_true',
-                        help='run the F-INT14 ci-release container fixture with test-only fake gh')
-    parser.add_argument('--inside', choices=('prepare', 'ready', 'home', 'job-scan', 'locate', 'seed',
-                                            'mutation-prepare'), help=argparse.SUPPRESS)
-    parser.add_argument('--group', help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = build_parser().parse_args()
     try:
         if args.self_test_int14:
             self_test_fake_gh()

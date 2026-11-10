@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1153,6 +1154,88 @@ class ForgeTokenAclRegressions(unittest.TestCase):
         self.assertIn("assert_official_forge_token_acl(", body)
         self.assertNotIn("READ_OK_PROBE, TOKEN", body)
         self.assertNotIn("chmod", body.split("assert_official_forge_token_acl", 1)[-1])
+
+
+class Int14ReadySchemaRegressions(unittest.TestCase):
+    """F-INT14 int14-ready 必須進到 schema 探針，而且只在 M5 初始化完成時 READY。
+
+    容器啟動後的等待只看 stdout 是否為 READY。argparse 若拒絕 int14-ready，
+    探針根本不會讀 state.db，120 秒內沒有任何 READY，stderr 又被等待迴圈收掉。
+    真正的初始化契約是 PRAGMA user_version=6，以及 schema_compat 恰好
+    (5,5,5)、(6,6,6) 兩列（0005 與 0006 各一列，與 user_version 同一交易提交）。
+    只數 version=6 會把半套或更新的 schema 誤判成已就緒。
+    """
+
+    def module(self):
+        location = importlib.util.spec_from_file_location(
+            "m5_github_int14", ROOT / "docker" / "tests" / "m5_github.py")
+        loaded = importlib.util.module_from_spec(location)
+        location.loader.exec_module(loaded)
+        return loaded
+
+    def test_m5_wp18_int14_ready_is_an_accepted_inside_action(self):
+        github = self.module()
+        parser = github.build_parser()
+        for action in ("int14-seed", "int14-ready", "int14-status", "int14-verify"):
+            args = parser.parse_args(["--inside", action])
+            self.assertEqual(args.inside, action)
+        if os.geteuid() == 0:
+            return
+        result = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "docker" / "tests" / "m5_github.py"),
+             "--inside", "int14-ready"],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                 "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"},
+        )
+        self.assertNotIn("invalid choice", result.stderr)
+        self.assertIn("container root", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_m5_wp18_int14_ready_requires_user_version_6_and_both_schema_rows(self):
+        github = self.module()
+        self.assertEqual(github.INT14_SCHEMA_ROWS, ((5, 5, 5), (6, 6, 6)))
+        with tempfile.TemporaryDirectory(prefix="m5-int14-ready-") as temp:
+            missing = Path(temp) / "missing.db"
+            self.assertEqual(github.read_int14_schema_status(missing), "WAIT")
+            self.assertFalse(missing.exists())
+
+            path = Path(temp) / "state.db"
+            connection = sqlite3.connect(path)
+            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            connection.execute("PRAGMA user_version=6")
+            connection.execute(
+                "CREATE TABLE schema_compat ("
+                "version INTEGER PRIMARY KEY, min_reader INTEGER NOT NULL, "
+                "min_writer INTEGER NOT NULL)")
+            connection.execute(
+                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (6, 6, 6)")
+            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            connection.execute(
+                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (5, 5, 5)")
+            self.assertEqual(github.int14_schema_status(connection), "READY")
+            connection.execute("PRAGMA user_version=5")
+            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            connection.execute("PRAGMA user_version=6")
+            connection.execute(
+                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (7, 7, 7)")
+            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            connection.execute("DELETE FROM schema_compat WHERE version=7")
+            connection.commit()
+            connection.close()
+            self.assertEqual(github.read_int14_schema_status(path), "READY")
+
+    def test_m5_wp18_int14_ready_timeout_keeps_probe_status(self):
+        github = self.module()
+        home = "/home" + "/fixture"
+        result = subprocess.CompletedProcess(
+            (), 2, b"WAIT\n", f"invalid choice opened {home}/state.db\n".encode())
+        message = github.format_int14_ready_timeout(result)
+        self.assertIn("timed out waiting for M5 schema initialization", message)
+        self.assertIn("exit=2", message)
+        self.assertIn("WAIT", message)
+        self.assertIn("invalid choice", message)
+        self.assertNotIn(home, message)
 
 
 if __name__ == "__main__":

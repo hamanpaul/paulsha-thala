@@ -1267,5 +1267,19 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
         self.assertNotIn(home, message)
 
 
+class RootHostAuditIsolationRegressions(unittest.TestCase):
+    def test_m5_wp18_host_fixtures_use_disposable_host_root_with_audit_log(self):
+        runner = (ROOT / "docker" / "tests" / "m5-rc-root.sh").read_text(encoding="utf-8")
+        run_host = re.search(r"(?ms)^run_host\(\) \{(.*?)^\}", runner)
+        self.assertIsNotNone(run_host, "root runner must retain its host fixture runner")
+        body = run_host.group(1)
+        self.assertRegex(body, r"mktemp -d")
+        self.assertRegex(body, r"mkdir .* -p .*audit")
+        self.assertRegex(body, r"ops\.jsonl")
+        self.assertRegex(body, r"THALA_HOST_ROOT=.*host_root")
+        self.assertRegex(body, r"HOME=.*host_root")
+        self.assertIn("rm -rf", runner, "fixture roots must be removed when the runner exits")
+
+
 if __name__ == "__main__":
     unittest.main()

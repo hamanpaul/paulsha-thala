@@ -166,10 +166,22 @@ run_container() {
 }
 
 run_host() {
-  local target="$1" name="$2" fixture="$3" exe log executed
+  local target="$1" name="$2" fixture="$3" exe log executed host_root
   exe="${exe_of[$target]}"
   log="$work_dir/h-$name.log"
-  THALA_EGRESS_ROOT_ACCEPTANCE=1 THALA_EGRESS_TEST_IMAGE="$test_image" \
+  host_root="$(mktemp -d "$work_dir/host-root.XXXXXX")" || {
+    record "$fixture $name" host FAILED 0 1 "$test_id"
+    return
+  }
+  if ! mkdir -m 0700 -p -- "$host_root/audit"; then
+    rm -rf -- "$host_root"
+    record "$fixture $name" host FAILED 0 1 "$test_id"
+    return
+  fi
+  : > "$host_root/audit/ops.jsonl"
+  chmod 0600 "$host_root/audit/ops.jsonl"
+  THALA_HOST_ROOT="$host_root" HOME="$host_root" \
+    THALA_EGRESS_ROOT_ACCEPTANCE=1 THALA_EGRESS_TEST_IMAGE="$test_image" \
     "$exe" "${full_of[$name]}" --exact --ignored --nocapture --test-threads=1 > "$log" 2>&1
   executed="$(executed_count "$log")"
   if [[ "$executed" == 1 ]]; then
@@ -179,6 +191,7 @@ run_host() {
     tail -n 40 "$log" >&2
     record "$fixture $name" host FAILED "$executed" 1 "$test_id"
   fi
+  rm -rf -- "$host_root"
 }
 
 # 腳本型 fixture：以結束碼與成功標記判定；executed 取標記對應的 fixture 數。

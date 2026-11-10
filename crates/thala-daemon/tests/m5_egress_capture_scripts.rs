@@ -1668,7 +1668,19 @@ impl Drop for ContainerCleanup {
     }
 }
 
+fn prepare_ops_audit(root: &Path) {
+    let audit = root.join("audit");
+    fs::create_dir_all(&audit).unwrap();
+    let ops = audit.join("ops.jsonl");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ops)
+        .unwrap();
+}
+
 fn real_capture_ctl(root: &Path, container: &str, action: &str) -> std::process::Output {
+    prepare_ops_audit(root);
     Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl"))
         .args(["m5", "egress-capture", action])

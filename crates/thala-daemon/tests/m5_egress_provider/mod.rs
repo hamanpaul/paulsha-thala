@@ -16,6 +16,7 @@
 
 use super::{egr_job, egr_job_two, egr_two_job_store, hex_v4, proc_row, proc_text};
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
@@ -404,6 +405,17 @@ struct Capture {
     container: String,
 }
 
+fn prepare_ops_audit(root: &Path) {
+    let audit = root.join("audit");
+    fs::create_dir_all(&audit).unwrap();
+    let ops = audit.join("ops.jsonl");
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ops)
+        .unwrap();
+}
+
 impl Capture {
     // finding #5：host capture 只收目標容器的來源，因此必須指定真實存在、執行中的目標容器名稱。
     fn start(container: &str) -> Self {
@@ -411,6 +423,7 @@ impl Capture {
             root: tempfile::tempdir().unwrap(),
             container: container.to_owned(),
         };
+        prepare_ops_audit(capture.root.path());
         let out = capture.ctl("start");
         assert!(out.status.success(), "host capture prerequisites: {out:?}");
         capture

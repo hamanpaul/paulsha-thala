@@ -108,6 +108,27 @@ fn listed_fixture_names(script: &str) -> std::collections::BTreeSet<String> {
 }
 
 #[test]
+fn m5_wp18_root_entrypoint_mounts_cargo_scratch_writable_only_under_tmp() {
+    let script = fs::read_to_string(driver()).expect("docker/tests/m5-rc-root.sh 必須存在");
+    assert!(
+        script.contains("mkdir -p -- \"$tdir/tmp\""),
+        "target/tmp 必須在 Docker bind mount 前存在"
+    );
+    assert!(
+        script.contains(r#"--mount "type=bind,src=$tdir,dst=$tdir,readonly""#),
+        "target 根目錄應維持唯讀"
+    );
+    let scratch_mount = script
+        .lines()
+        .find(|line| line.contains("src=$tdir/tmp,dst=$tdir/tmp"))
+        .expect("target/tmp 必須獨立掛載給 CARGO_TARGET_TMPDIR");
+    assert!(
+        !scratch_mount.contains("readonly"),
+        "target/tmp 必須可寫，否則 root fixture 的 Scratch 無法建立"
+    );
+}
+
+#[test]
 fn m5_wp18_listed_fixture_names_ignore_comments() {
     let script = "# run_script 'only_in_comment_fn'\ncontainer_rows=(\n  'tgt|row_fn|F-X'\n  # 'tgt|commented_fn|F-Y'\n)\nrun_script 'F-A script_fn other_fn' 2 'M' \\\n  bash x\n";
     let names = listed_fixture_names(script);

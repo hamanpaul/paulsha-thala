@@ -138,6 +138,11 @@ run_container() {
   exe="${exe_of[$target]}"
   tdir="$(target_dir_of "$exe")"
   log="$work_dir/c-$name.log"
+  if ! mkdir -p -- "$tdir/tmp"; then
+    echo "failed to prepare writable CARGO_TARGET_TMPDIR for $name" >&2
+    record "$fixture $name" container FAILED 0 1 "$release_id"
+    return
+  fi
   docker run --rm --network none --read-only --user 0 \
     --security-opt=no-new-privileges --cap-drop=ALL \
     --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
@@ -145,6 +150,7 @@ run_container() {
     --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
     --mount "type=bind,src=$repo_root,dst=$repo_root,readonly" \
     --mount "type=bind,src=$tdir,dst=$tdir,readonly" \
+    --mount "type=bind,src=$tdir/tmp,dst=$tdir/tmp" \
     --env THALA_M5_ROOT_FIXTURES=1 --env "CARGO_MANIFEST_DIR=$repo_root/crates/thala-daemon" \
     --entrypoint /usr/bin/tini "$release_image" -s -- \
     "$exe" "${full_of[$name]}" --exact --ignored --nocapture --test-threads=1 > "$log" 2>&1

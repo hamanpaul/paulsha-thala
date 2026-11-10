@@ -998,5 +998,55 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         self.assertTrue(any("container rm" in " ".join(c) for c in runner.calls))
 
 
+class CopilotUidWrapperFixtureRegressions(unittest.TestCase):
+    """s17c copilot UID fixture 必須把 wrapper 登記成設定執行檔，且不放寬 101 拒收。"""
+
+    def source(self):
+        return (ROOT / "crates" / "thala-daemon" / "tests" / "uid.rs").read_text(encoding="utf-8")
+
+    def function_body(self, name):
+        text = self.source()
+        marker = f"fn {name}("
+        start = text.find(marker)
+        self.assertGreater(start, 0, name)
+        next_fn = text.find("\nfn ", start + len(marker))
+        next_cfg = text.find("\n#[cfg", start + len(marker))
+        end_candidates = [index for index in (next_fn, next_cfg) if index > start]
+        end = min(end_candidates) if end_candidates else len(text)
+        return text[start:end]
+
+    def test_m5_wp18_copilot_uid_wrapper_registers_configured_executable(self):
+        root = self.function_body("s17c_copilot_wrapper_delivers_prompt_under_uid_separation")
+        self.assertIn("prepare_copilot_uid_prompt_launch(&runtime, true, true)", root)
+        self.assertIn("assert_ne!(\n        terminal.exit_code,\n        Some(78),", root)
+        self.assertIn("assert_eq!(terminal.exit_code, Some(0)", root)
+        self.assertIn('prepared.job_home.join("recorded-prompt")', root)
+        self.assertIn("PROMPT", root)
+
+        helper = self.function_body("prepare_copilot_uid_prompt_launch")
+        registered = helper.split("if register_wrapper_executable", 1)
+        self.assertEqual(len(registered), 2, "wrapper must be registered only on the true branch")
+        branch = registered[1].split("let runtime_dir", 1)[0]
+        self.assertIn("config.harness_executables", branch)
+        self.assertIn("HarnessKind::Copilot", branch)
+        self.assertIn("wrapper_path", branch)
+        self.assertNotIn("let _ = register_wrapper_executable", helper)
+        template = helper.find("table.launch_argv")
+        built = helper.find("harness_launch_argv(")
+        self.assertGreater(template, 0, "launch argv must start from the copilot command table")
+        self.assertGreater(built, template, "command template must be installed before argv is built")
+
+        same_uid = self.function_body("s17c_copilot_wrapper_registered_executable_delivers_prompt")
+        self.assertIn("prepare_copilot_uid_prompt_launch(&runtime, false, true)", same_uid)
+        self.assertIn("assert_eq!(terminal.exit_code, Some(0)", same_uid)
+
+        rejected = self.function_body(
+            "s17c_copilot_wrapper_unregistered_executable_is_config_invalid")
+        self.assertIn("prepare_copilot_uid_prompt_launch(&runtime, false, false)", rejected)
+        self.assertIn("FailureMarker::ConfigInvalid", rejected)
+        self.assertIn("assert_eq!(terminal.exit_code, Some(101)", rejected)
+        self.assertIn("does not match configured executable", rejected)
+
+
 if __name__ == "__main__":
     unittest.main()

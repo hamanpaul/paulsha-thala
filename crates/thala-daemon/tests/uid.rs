@@ -4108,13 +4108,23 @@ mod m4_wp8_credentials {
     }
 }
 
-/// 審查 #1b：UidSeparated（root CI）的 copilot job 必須讀得到 prompt。
-/// 真 thala wrapper 以租約 UID 執行真 `copilot-wrapper.sh`（只把 copilot 執行檔替換成記錄器），
-/// prompt.md 由 thala 以 root 讀取後經 stdin 交付；記錄器收到的 `-p` 本文必須等於 prompt.md。
+/// 出貨映像把 `copilot-wrapper.sh` 裝成 copilot 執行檔。thala wrapper 比對 `argv[0]` 與
+/// `harness_executables`（兩邊 canonicalize）。`register_wrapper_executable` 為真時，
+/// 設定執行檔就是這支改寫過的 wrapper；否則維持 TestRuntime 的 fake binary，用來鎖住拒收。
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires root and the CI persona users"]
-fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
+struct CopilotUidPromptLaunch {
+    config: thala_daemon::config::DaemonConfig,
+    launch_path: PathBuf,
+    job_home: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_copilot_uid_prompt_launch(
+    runtime: &common::TestRuntime,
+    separate_uid: bool,
+    register_wrapper_executable: bool,
+) -> CopilotUidPromptLaunch {
     use std::os::unix::fs::PermissionsExt;
     use thala_domain::agent::HarnessKind;
     use thala_domain::job::{JobIsolation, LaunchKind};
@@ -4123,7 +4133,6 @@ fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
     const COPILOT_BIN_LINE: &str = "copilot_bin=/opt/harness/node_modules/.bin/copilot";
     const PROMPT: &str = "copilot prompt body\nsecond line\n";
 
-    let runtime = common::TestRuntime::new_root_mode().unwrap();
     // 租約 UID 必須能走訪並執行這些檔案；runtime 根目錄的 root 模式權限不允許它進入，故另建 0755 目錄。
     let fixture_dir = runtime.root.path().join("copilot-uid-fixture");
     std::fs::create_dir_all(&fixture_dir).unwrap();
@@ -4161,45 +4170,89 @@ fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
         (copilot_home.as_path(), 0o700),
         (token.as_path(), 0o600),
     ] {
-        thala_daemon::platform::unix::set_owner(path, common::TEST_JOB_UID, common::TEST_JOB_GID)
+        if separate_uid {
+            thala_daemon::platform::unix::set_owner(
+                path,
+                common::TEST_JOB_UID,
+                common::TEST_JOB_GID,
+            )
             .unwrap();
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    let config = common::daemon_config(&runtime).unwrap();
+    let mut config = common::daemon_config(runtime).unwrap();
     let table = config
         .harness_tables
         .iter()
         .find(|table| table.harness == HarnessKind::Copilot)
-        .unwrap();
+        .unwrap()
+        .clone();
+    if register_wrapper_executable {
+        config.harness_executables.insert(
+            HarnessKind::Copilot,
+            wrapper_path.to_str().unwrap().to_owned(),
+        );
+    }
     let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("copilot-uid-wrapper");
     std::fs::create_dir_all(&runtime_dir).unwrap();
     let prompt = runtime_dir.join("prompt.md");
     std::fs::write(&prompt, PROMPT).unwrap();
 
+    let uid_gid = separate_uid.then_some((common::TEST_JOB_UID, common::TEST_JOB_GID));
     let mut launch = common::launch_record(
-        &runtime,
+        runtime,
         LaunchKind::Harness,
         Vec::new(),
         std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-        Some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
+        uid_gid,
     );
-    launch.isolation = JobIsolation::UidSeparated;
+    if separate_uid {
+        launch.isolation = JobIsolation::UidSeparated;
+    }
     launch.job_home = job_home.display().to_string();
     launch.agent_model.harness = "copilot".into();
     launch.agent_model.model = "mai-code-1.1-flash".into();
     launch.timeout_secs = 60;
+    // harness_launch_argv 展開的是 launch.argv 裡的命令模板，不是表本身。
+    // 出貨路徑先放入 table.launch_argv（含 -p {prompt}），再前置設定執行檔。
+    launch.argv = thala_daemon::launch::expand_provider_placeholder(
+        &table.launch_argv,
+        table.harness,
+        &launch.agent_model.model,
+        &config.api_profiles,
+    )
+    .unwrap();
     launch.argv = thala_daemon::launch::harness_launch_argv(
         &launch,
-        table,
+        &table,
         wrapper_path.to_str().unwrap(),
         prompt.to_str().unwrap(),
         false,
     )
     .unwrap();
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
-    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
-    let diagnostic = common::wp7::runtime_directory_diagnostic(&runtime_dir);
+    CopilotUidPromptLaunch {
+        config,
+        launch_path,
+        job_home,
+        runtime_dir,
+    }
+}
+
+/// 審查 #1b：UidSeparated（root CI）的 copilot job 必須讀得到 prompt。
+/// 真 thala wrapper 以租約 UID 執行真 `copilot-wrapper.sh`（只把 copilot 執行檔替換成記錄器），
+/// prompt.md 由 thala 以 root 讀取後經 stdin 交付；記錄器收到的 `-p` 本文必須等於 prompt.md。
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
+    const PROMPT: &str = "copilot prompt body\nsecond line\n";
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let prepared = prepare_copilot_uid_prompt_launch(&runtime, true, true);
+    let terminal = common::run_wrapper(&prepared.launch_path, &prepared.config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&prepared.runtime_dir);
     assert_ne!(
         terminal.exit_code,
         Some(78),
@@ -4207,8 +4260,55 @@ fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
     );
     assert_eq!(terminal.exit_code, Some(0), "{terminal:?}; {diagnostic}");
     assert_eq!(
-        std::fs::read_to_string(job_home.join("recorded-prompt")).unwrap(),
+        std::fs::read_to_string(prepared.job_home.join("recorded-prompt")).unwrap(),
         PROMPT,
         "fake copilot must receive the prompt.md body as -p; {diagnostic}"
     );
+}
+
+/// 同一支 wrapper 在不需 root 的同 UID 路徑也必須交付 prompt。設定執行檔必須是 wrapper 本身。
+#[cfg(target_os = "linux")]
+#[test]
+fn s17c_copilot_wrapper_registered_executable_delivers_prompt() {
+    const PROMPT: &str = "copilot prompt body\nsecond line\n";
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let prepared = prepare_copilot_uid_prompt_launch(&runtime, false, true);
+    let terminal = common::run_wrapper(&prepared.launch_path, &prepared.config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&prepared.runtime_dir);
+    assert_ne!(
+        terminal.exit_code,
+        Some(78),
+        "copilot job ended as config_invalid; {terminal:?}; {diagnostic}"
+    );
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}; {diagnostic}");
+    assert_eq!(
+        std::fs::read_to_string(prepared.job_home.join("recorded-prompt")).unwrap(),
+        PROMPT,
+        "fake copilot must receive the prompt.md body as -p; {diagnostic}"
+    );
+}
+
+/// argv[0] 是 copilot wrapper、設定執行檔仍是 fake binary 時，必須維持 config_invalid（101）。
+#[cfg(target_os = "linux")]
+#[test]
+fn s17c_copilot_wrapper_unregistered_executable_is_config_invalid() {
+    use thala_domain::agent::FailureMarker;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let prepared = prepare_copilot_uid_prompt_launch(&runtime, false, false);
+    let terminal = common::run_wrapper(&prepared.launch_path, &prepared.config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&prepared.runtime_dir);
+    assert!(
+        terminal
+            .failure_markers
+            .contains(&FailureMarker::ConfigInvalid),
+        "{terminal:?}; {diagnostic}"
+    );
+    assert_eq!(terminal.exit_code, Some(101), "{terminal:?}; {diagnostic}");
+    assert!(
+        diagnostic.contains("does not match configured executable"),
+        "{diagnostic}"
+    );
+    assert!(!prepared.job_home.join("recorded-prompt").exists());
 }

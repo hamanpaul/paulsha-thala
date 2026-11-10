@@ -27,6 +27,11 @@ SPEC_PROD = ('F-INIT4', 'F-INIT5', 'F-IMG1', 'F-IMG2', 'F-IMG3', 'F-IMG4',
              'F-CT1', 'F-CT2', 'F-CT3', 'F-CT5', 'F-CT7',
              'F-ISO4', 'F-ISO12', 'F-ISO14', 'F-SNAP6')
 
+# Container drain_discovery: a missing copilot/token source is a completed
+# login_status observation, bound for one hour from observed_unix.
+COPILOT_OBSERVED_UNIX = 1700000000
+COPILOT_LOGIN_FAILURE_UNTIL = COPILOT_OBSERVED_UNIX + 3600
+
 
 X3_OK_ROW = {'case': 'F-INIT4', 'image_id': 'prod-id', 'refresh_row_present': True,
              'last_started_unix': 1700000300, 'last_ok_unix': 1700000300,
@@ -304,7 +309,10 @@ class ProdRerunTests(unittest.TestCase):
         body = {'discovered': [
             {'harness': 'codex', 'cli_present': True, 'version': 'codex-cli 0.162.1'},
             {'harness': 'claude', 'cli_present': True, 'version': '2.1.300'},
-            {'harness': 'copilot', 'cli_present': True, 'version': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.", 'login': 'unknown'},
+            {'harness': 'copilot', 'cli_present': True, 'version': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.",
+             'login': 'logged_out', 'signals': ['cli_version', 'login_status'],
+             'observed_unix': COPILOT_OBSERVED_UNIX,
+             'login_failure_valid_until_unix': COPILOT_LOGIN_FAILURE_UNTIL},
             {'harness': 'agy', 'cli_present': False, 'version': None, 'signals': ['cli_version']},
             {'harness': 'pi', 'cli_present': False, 'version': None, 'signals': ['cli_version']}]}
         wp14b_cases.check_image_discovery(body, 'agy,pi')
@@ -535,7 +543,10 @@ class ProdRerunTests(unittest.TestCase):
                      'available_models': list(profile['models']), 'login': 'logged_out',
                      'quota_readable': False, 'skill_support': 'unknown'},
                     {'harness': 'copilot', 'cli_present': True, 'version': versions['copilot'],
-                     'available_models': ['copilot'], 'login': 'unknown',
+                     'available_models': ['copilot'], 'login': 'logged_out',
+                     'signals': ['cli_version', 'login_status'],
+                     'observed_unix': COPILOT_OBSERVED_UNIX,
+                     'login_failure_valid_until_unix': COPILOT_LOGIN_FAILURE_UNTIL,
                      'quota_readable': False, 'skill_support': 'unknown'},
                 ]}
                 wp14b_cases.check_snapshot(body, tables, versions, config['api_profiles'])
@@ -653,7 +664,10 @@ class ProdRerunTests(unittest.TestCase):
             {'harness': 'claude', 'cli_present': True, 'version': '2.1.300 (Claude Code)',
              'available_models': ['claude'], 'login': 'logged_out', 'quota_readable': False, 'skill_support': 'unknown'},
             {'harness': 'copilot', 'cli_present': True, 'version': "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.",
-             'available_models': ['copilot'], 'login': 'unknown', 'quota_readable': False,
+             'available_models': ['copilot'], 'login': 'logged_out', 'quota_readable': False,
+             'signals': ['cli_version', 'login_status'],
+             'observed_unix': COPILOT_OBSERVED_UNIX,
+             'login_failure_valid_until_unix': COPILOT_LOGIN_FAILURE_UNTIL,
              'skill_support': 'unknown'},
             {'harness': 'agy', 'cli_present': False, 'version': None,
              'available_models': ['agy'], 'login': 'unknown', 'quota_readable': False, 'skill_support': 'unknown',
@@ -676,6 +690,112 @@ class ProdRerunTests(unittest.TestCase):
         missing_codex['discovered'][0]['cli_present'] = False
         with self.assertRaises(AssertionError):
             wp14b_cases.check_snapshot(missing_codex, tables, versions, profiles, absent='agy,pi')
+
+    def test_copilot_login_is_logged_out_without_source_and_unknown_with_source(self):
+        # No source: logged_out plus login_status for one hour. A present source
+        # that has not run a real job stays unknown with only cli_version.
+        # owner_disabled is neither of those logins.
+        import wp14b_cases
+        version = "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates."
+        absent = 'agy,pi'
+        doctor = [{'detail': f'harness={name} version exit_code=none not_found=true stderr=""'}
+                  for name in ('agy', 'pi')]
+        tables = [
+            {'harness': 'codex', 'models': ['codex'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'claude', 'models': ['claude'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'agy', 'models': ['agy'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'pi', 'models': ['pi'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+            {'harness': 'copilot', 'models': ['mai-code-1.1-flash'], 'skill_support': 'unknown',
+             'dispatch_enabled': False},
+        ]
+        versions = {'codex': 'codex-cli 0.162.1', 'claude': '2.1.300 (Claude Code)',
+                    'copilot': version}
+
+        def discovered(copilot):
+            return {'available': [], 'discovered': [
+                {'harness': 'codex', 'cli_present': True, 'version': versions['codex'],
+                 'available_models': ['codex'], 'login': 'logged_out',
+                 'quota_readable': False, 'skill_support': 'unknown'},
+                {'harness': 'claude', 'cli_present': True, 'version': versions['claude'],
+                 'available_models': ['claude'], 'login': 'logged_out',
+                 'quota_readable': False, 'skill_support': 'unknown'},
+                copilot,
+                {'harness': 'agy', 'cli_present': False, 'version': None,
+                 'available_models': ['agy'], 'login': 'unknown', 'quota_readable': False,
+                 'skill_support': 'unknown', 'signals': ['cli_version']},
+                {'harness': 'pi', 'cli_present': False, 'version': None,
+                 'available_models': ['pi'], 'login': 'logged_out', 'quota_readable': False,
+                 'skill_support': 'unknown', 'signals': ['cli_version']},
+            ]}
+
+        def copilot(**changes):
+            record = {
+                'harness': 'copilot', 'cli_present': True, 'version': version,
+                'available_models': ['mai-code-1.1-flash'], 'quota_readable': False,
+                'skill_support': 'unknown', 'login': 'logged_out',
+                'signals': ['cli_version', 'login_status'],
+                'observed_unix': COPILOT_OBSERVED_UNIX,
+                'login_failure_valid_until_unix': COPILOT_LOGIN_FAILURE_UNTIL,
+            }
+            record.update(changes)
+            return record
+
+        def accept(body, credentials_present):
+            wp14b_cases.check_image_discovery(
+                body, absent, doctor=doctor, copilot_credentials_present=credentials_present)
+            wp14b_cases.check_snapshot(
+                body, tables, versions, [], absent=absent, doctor=doctor,
+                copilot_credentials_present=credentials_present)
+
+        def reject(body, credentials_present):
+            with self.assertRaises(AssertionError):
+                wp14b_cases.check_image_discovery(
+                    body, absent, doctor=doctor, copilot_credentials_present=credentials_present)
+            with self.assertRaises(AssertionError):
+                wp14b_cases.check_snapshot(
+                    body, tables, versions, [], absent=absent, doctor=doctor,
+                    copilot_credentials_present=credentials_present)
+
+        accept(discovered(copilot()), False)
+        for changes in (
+            {'login': 'unknown', 'signals': ['cli_version'],
+             'login_failure_valid_until_unix': None},
+            {'signals': ['cli_version']},
+            {'login_failure_valid_until_unix': COPILOT_OBSERVED_UNIX + 3599},
+            {'login': 'logged_in'},
+            {'signals': ['cli_version', 'login_status', 'real_job_result']},
+            {'signals': ['login_status']},
+        ):
+            reject(discovered(copilot(**changes)), False)
+
+        accept(discovered(copilot(
+            login='unknown', signals=['cli_version'], login_failure_valid_until_unix=None)), True)
+        for changes in (
+            {},
+            {'login': 'unknown', 'signals': ['cli_version', 'login_status'],
+             'login_failure_valid_until_unix': None},
+            {'login': 'unknown', 'signals': ['cli_version', 'real_job_result'],
+             'login_failure_valid_until_unix': None},
+            {'login': 'logged_in', 'signals': ['cli_version'],
+             'login_failure_valid_until_unix': None},
+            {'login': 'unknown', 'signals': [], 'login_failure_valid_until_unix': None},
+        ):
+            reject(discovered(copilot(**changes)), True)
+
+        owner = discovered(copilot(
+            unavailable_reason='owner_disabled', version=None, available_models=[],
+            login='unknown', signals=['cli_version'], login_failure_valid_until_unix=None))
+        for present in (False, True):
+            accept(owner, present)
+        owner_logged_out = discovered(copilot(
+            unavailable_reason='owner_disabled', version=None, available_models=[],
+            login='logged_out'))
+        for present in (False, True):
+            reject(owner_logged_out, present)
 
     def test_generate_harness_versions_skips_absent_binaries(self):
         import subprocess
@@ -998,7 +1118,11 @@ class ProdRerunRound4Tests(unittest.TestCase):
         body = {'available': [], 'discovered': [
             dict(harness='codex', cli_present=True, version='codex-cli 0.162.1', login='logged_out'),
             dict(harness='claude', cli_present=True, version='2.1.300 (Claude Code)', login='logged_out'),
-            dict(harness='copilot', cli_present=True, version="GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.", login='unknown')]}
+            dict(harness='copilot', cli_present=True,
+                 version="GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.",
+                 login='logged_out', signals=['cli_version', 'login_status'],
+                 observed_unix=COPILOT_OBSERVED_UNIX,
+                 login_failure_valid_until_unix=COPILOT_LOGIN_FAILURE_UNTIL)]}
         doctor = [{'kind': 'discovery_unavailable', 'detail':
                    f'harness={name} version exit_code=none not_found=true stderr=""'}
                   for name in ('agy', 'pi')]
@@ -1012,7 +1136,11 @@ class ProdRerunRound4Tests(unittest.TestCase):
         for record in body['discovered']:
             record.update(available_models=[record['harness']], quota_readable=False, skill_support='unknown')
         wp14b_cases.check_snapshot(body, tables, versions, [], absent='agy,pi', doctor=doctor)
-        self.assertEqual(next(row for row in body['discovered'] if row['harness'] == 'copilot')['login'], 'unknown')
+        copilot_row = next(row for row in body['discovered'] if row['harness'] == 'copilot')
+        self.assertEqual(copilot_row['login'], 'logged_out')
+        self.assertEqual(copilot_row['signals'], ['cli_version', 'login_status'])
+        self.assertEqual(copilot_row['login_failure_valid_until_unix'],
+                         copilot_row['observed_unix'] + 3600)
         with self.assertRaises(AssertionError):
             wp14b_cases.check_snapshot(body, tables, dict(versions, codex='wrong'), [],
                                       absent='agy,pi', doctor=doctor)
@@ -1040,12 +1168,16 @@ class ProdRerunRound4Tests(unittest.TestCase):
         owner_disabled = copy.deepcopy(body)
         copilot = next(row for row in owner_disabled['discovered'] if row['harness'] == 'copilot')
         copilot.update(unavailable_reason='owner_disabled', version=None, available_models=[],
-                       login='unknown', quota_readable=False)
+                       login='unknown', quota_readable=False, signals=['cli_version'],
+                       login_failure_valid_until_unix=None)
         self.assertTrue(wp14b_cases.discovery_ready(owner_disabled, 'agy,pi', doctor))
         wp14b_cases.check_image_discovery(owner_disabled, 'agy,pi', doctor=doctor)
         wp14b_cases.check_snapshot(owner_disabled, tables, versions, [], absent='agy,pi', doctor=doctor)
         bad_owner_disabled = copy.deepcopy(owner_disabled)
-        next(row for row in bad_owner_disabled['discovered'] if row['harness'] == 'copilot')['login'] = 'logged_out'
+        next(row for row in bad_owner_disabled['discovered'] if row['harness'] == 'copilot').update(
+            login='logged_out', signals=['cli_version', 'login_status'],
+            observed_unix=COPILOT_OBSERVED_UNIX,
+            login_failure_valid_until_unix=COPILOT_LOGIN_FAILURE_UNTIL)
         self.assertFalse(wp14b_cases.discovery_ready(bad_owner_disabled, 'agy,pi', doctor))
         with self.assertRaises(AssertionError):
             wp14b_cases.check_image_discovery(bad_owner_disabled, 'agy,pi', doctor=doctor)

@@ -987,9 +987,30 @@ def wait_discovery(runtime, absent):
     return runtime.wait_for('image harness discovery and declared absent executable reports', current, timeout=60)
 
 
-def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
+def assert_copilot_login(record, copilot_credentials_present):
+    # 容器 drain_discovery：宣告的 copilot/token 不在憑證來源、且版本命令已完成時，
+    # 登入是 logged_out、signals 恰為 cli_version 與 login_status，有效期 observed+3600。
+    # 來源檔存在但尚未跑過真 job 時，adapter 維持 unknown，signals 只有 cli_version。
+    # owner_disabled 不進這裡，由 check_copilot_owner_disabled 另驗。
+    signals = record.get('signals')
+    if copilot_credentials_present:
+        assert record.get('login') == 'unknown', record
+        assert signals == ['cli_version'], record
+        assert record.get('login_failure_valid_until_unix') is None, record
+        return
+    observed = record.get('observed_unix')
+    until = record.get('login_failure_valid_until_unix')
+    assert record.get('login') == 'logged_out', record
+    assert signals == ['cli_version', 'login_status'], record
+    assert type(observed) is int and type(until) is int, record
+    assert until == observed + 3600, record
+
+
+def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None,
+                   copilot_credentials_present=False):
     absent_set = absent_harnesses(absent)
-    check_image_discovery(body, absent_set, doctor=doctor)
+    check_image_discovery(body, absent_set, doctor=doctor,
+                          copilot_credentials_present=copilot_credentials_present)
     records = {row['harness']: row for row in body['discovered']}
     assert {table['harness'] for table in tables} == {'codex', 'claude', 'agy', 'pi', 'copilot'}, tables
     assert set(versions) == {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent_set, versions
@@ -1011,9 +1032,12 @@ def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
             else:
                 assert record['cli_present'] and record['version'] == versions[name], (name, record)
                 assert record['available_models'] == models, record
-                # agy 與 copilot 沒有可用的登入狀態命令；unknown 才符合 adapter 契約。
-                expected_login = 'unknown' if name in ('agy', 'copilot') else 'logged_out'
-                assert record['login'] == expected_login, record
+                if name == 'copilot':
+                    assert_copilot_login(record, copilot_credentials_present)
+                else:
+                    # agy 沒有可用的登入狀態命令；unknown 才符合 adapter 契約。
+                    expected_login = 'unknown' if name == 'agy' else 'logged_out'
+                    assert record['login'] == expected_login, record
         assert record['quota_readable'] is False and record['skill_support'] == table['skill_support'], record
 
 
@@ -1087,7 +1111,7 @@ def discover_image(driver, fixture):
         retire(driver, runtime)
 
 
-def check_image_discovery(body, absent, doctor=None):
+def check_image_discovery(body, absent, doctor=None, copilot_credentials_present=False):
     absent = absent_harnesses(absent)
     assert body, body
     records = {row['harness']: row for row in body['discovered']}
@@ -1107,7 +1131,7 @@ def check_image_discovery(body, absent, doctor=None):
                 assert record.get('unavailable_reason') is None, record
                 assert record['cli_present'] is True and record['version'], record
                 if name == 'copilot':
-                    assert record['login'] == 'unknown', record
+                    assert_copilot_login(record, copilot_credentials_present)
                 elif 'login' in record:
                     assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
 

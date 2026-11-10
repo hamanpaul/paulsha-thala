@@ -56,17 +56,34 @@ struct Iso4DaemonJobSeed {
     input_manifest_digest: String,
     input_manifest_json: String,
     skill_list_digest: String,
+    workflow_identity: String,
+    spec_content_digest: String,
+    skill_list: thala_domain::skill::SkillListSnapshot,
 }
 
 /// Job row shared by the root daemon fixture and the non-root decode check.
-/// `load_jobs` decodes `input_manifest_json` and `stage_contract_digest`; both must be M5 values.
+/// Digests are 64-character lowercase hex. `skill_list_digest` is the digest of the skill list
+/// this fixture writes, and `workflow_identity` decodes as a claim digest.
 fn iso4_daemon_job_seed() -> Iso4DaemonJobSeed {
     use std::collections::{BTreeMap, BTreeSet};
     use thala_domain::digest::Digest;
+    use thala_domain::ids::Seq;
     use thala_domain::job::InputManifest;
+    use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 
+    let skill_list = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "iso4-daemon".to_owned(),
+            description: "iso4 daemon fixture skill".to_owned(),
+            digest: Digest::of(&"iso4-daemon-skill-body"),
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+        source: None,
+    };
+    let skill_list_digest = skill_list.list_digest();
     let manifest = InputManifest {
-        skill_list_digest: Digest::of("iso4-daemon-skills"),
+        skill_list_digest,
         required_skill_digests: BTreeSet::new(),
         seed_inputs: BTreeMap::new(),
         candidate_input: None,
@@ -79,23 +96,45 @@ fn iso4_daemon_job_seed() -> Iso4DaemonJobSeed {
         stage_contract_digest: Digest::of("iso4-daemon-stage").to_string(),
         input_manifest_digest: manifest.digest().to_string(),
         input_manifest_json: serde_json::to_string(&manifest).expect("iso4 input manifest"),
-        skill_list_digest: manifest.skill_list_digest.to_string(),
+        skill_list_digest: skill_list_digest.to_string(),
+        workflow_identity: Digest::of(&"iso4-daemon-workflow").to_string(),
+        spec_content_digest: Digest::of(&"iso4-daemon-spec").to_string(),
+        skill_list,
     }
 }
 
 fn insert_iso4_daemon_job(connection: &rusqlite::Connection) -> io::Result<()> {
     let seed = iso4_daemon_job_seed();
+    let snapshot = thala_domain::snapshot::Snapshot::new(
+        thala_domain::snapshot::SnapshotKind::SkillList,
+        thala_domain::ids::Seq(8),
+        thala_domain::snapshot::SnapshotBody::SkillList(seed.skill_list.clone()),
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    thala_store::write::insert_snapshot(connection, &snapshot)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     connection
-        .execute_batch(
+        .execute(
             "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
-               VALUES ('spec-iso4-daemon', 1, '{}', 'd-spec', 1);
-             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
-               VALUES ('wf-iso4-daemon', 'classify_children', 1, '{}');
-             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+               VALUES ('spec-iso4-daemon', 1, '{}', ?1, 1)",
+            [&seed.spec_content_digest],
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    connection
+        .execute(
+            "INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES (?1, 'classify_children', 1, '{}')",
+            [&seed.workflow_identity],
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    connection
+        .execute(
+            "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
                                 target_branch, spec_id, spec_version, workflow_identity,
                                 authorization_version, created_seq)
                VALUES ('claim-iso4-daemon', 'claim-iso4-daemon', NULL, NULL, 'org/repo', 'main',
-                       'spec-iso4-daemon', 1, 'wf-iso4-daemon', 1, 2);",
+                       'spec-iso4-daemon', 1, ?1, 1, 2)",
+            [&seed.workflow_identity],
         )
         .map_err(|error| io::Error::other(error.to_string()))?;
     connection
@@ -135,6 +174,23 @@ fn iso4_daemon_place_hold(worktree_root: &Path) -> PathBuf {
     residue
 }
 
+/// Directories on the formal unlaunched cleanup targets (TMP, attempt objects, candidate).
+/// `remove_dir_all` clears a directory; a regular file at the same path returns ENOTDIR and is
+/// not this fixture's hold. HOME and the skill mount stay absent so cleanup still reaches the
+/// writable-path step. The worktree residue is outside these paths and keeps the lease until the
+/// test removes it.
+fn iso4_daemon_place_cleanup_targets(tmp: &Path, objects: &Path, candidate: &Path) -> Vec<PathBuf> {
+    let attempt = Path::new("job-iso4-daemon@1");
+    [tmp, objects, candidate]
+        .into_iter()
+        .map(|root| {
+            let path = root.join(attempt);
+            fs::create_dir_all(&path).expect("cleanup target is a directory");
+            path
+        })
+        .collect()
+}
+
 #[test]
 fn m5_iso4_daemon_fixture_manifest_decodes_with_skill_list_digest() {
     let connection = thala_store::connection::open_in_memory().unwrap();
@@ -171,6 +227,44 @@ fn m5_iso4_daemon_fixture_manifest_decodes_with_skill_list_digest() {
         )
         .unwrap();
     assert_eq!(stored_skill, manifest.skill_list_digest.to_string());
+    let workflow_identity: String = connection
+        .query_row(
+            "SELECT workflow_identity FROM claims WHERE claim_id = 'claim-iso4-daemon'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let spec_digest: String = connection
+        .query_row(
+            "SELECT content_digest FROM specs WHERE spec_id = 'spec-iso4-daemon'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for (label, value) in [
+        ("workflow_identity", workflow_identity.as_str()),
+        ("spec content_digest", spec_digest.as_str()),
+    ] {
+        assert_eq!(
+            value.len(),
+            64,
+            "{label} must be 64 lowercase hex, got {value}"
+        );
+        assert!(
+            value
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "{label} must be lowercase hex: {value}"
+        );
+    }
+    thala_store::facts::load_open_claims(&connection)
+        .expect("iso4 daemon fixture claim digests must decode");
+    let loaded =
+        thala_store::facts::load_skill_list_by_digest(&connection, &manifest.skill_list_digest)
+            .expect("skill list lookup")
+            .expect("fixture must write the skill list its digest names");
+    assert_eq!(loaded.list_digest(), manifest.skill_list_digest);
+    assert_eq!(loaded.list_digest().to_string(), stored_skill);
 }
 
 #[test]
@@ -184,6 +278,35 @@ fn m5_iso4_daemon_fixture_cleanup_target_is_directory_or_absent() {
     assert!(
         hold.is_dir(),
         "cleanup hold must be a directory; a regular file makes remove_dir_all return ENOTDIR"
+    );
+    let objects = temp.path().join("attempt-objects");
+    let candidate = temp.path().join("candidate-test");
+    let targets = iso4_daemon_place_cleanup_targets(&tmp, &objects, &candidate);
+    assert_eq!(targets.len(), 3);
+    for path in &targets {
+        assert!(
+            path.is_dir(),
+            "formal cleanup target must be a directory: {}",
+            path.display()
+        );
+        assert!(
+            !path.starts_with(&hold) && hold != *path,
+            "lease hold must stay outside the directory the formal remover deletes"
+        );
+        fs::remove_dir_all(path).unwrap_or_else(|error| {
+            panic!(
+                "formal remove_dir_all must clear {}: {error}",
+                path.display()
+            )
+        });
+        assert!(
+            !path.exists(),
+            "cleanup target must be gone after remove_dir_all"
+        );
+    }
+    assert!(
+        hold.is_dir(),
+        "removing cleanup targets must leave the lease hold"
     );
     let attempt_tmp = tmp.join("job-iso4-daemon@1");
     assert!(
@@ -313,6 +436,15 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
     let residue = iso4_daemon_place_hold(Path::new(&config.paths.worktree_root));
     std::os::unix::fs::chown(&residue, Some(39999), Some(39999))
         .expect("root fixture chowns the unlaunched residue to the leased UID");
+    let cleanup_targets = iso4_daemon_place_cleanup_targets(
+        Path::new(&config.paths.job_tmp_root),
+        Path::new(&config.paths.attempt_objects_root),
+        Path::new(&config.paths.candidate_test_root),
+    );
+    for path in &cleanup_targets {
+        std::os::unix::fs::chown(path, Some(39999), Some(39999))
+            .expect("root fixture chowns the cleanup target directory to the leased UID");
+    }
     let doctor_path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready_of(&mut daemon.0, &runtime);

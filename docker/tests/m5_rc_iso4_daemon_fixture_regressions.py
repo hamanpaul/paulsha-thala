@@ -20,11 +20,24 @@ class Iso4DaemonFixture(unittest.TestCase):
         seed_at = text.index("fn iso4_daemon_job_seed")
         seed = text[seed_at:text.index("\nfn ", seed_at + 1)]
         self.assertIn("InputManifest", seed)
+        self.assertIn("SkillListSnapshot", seed)
+        self.assertIn("list_digest()", seed)
         self.assertIn("skill_list_digest:", seed)
         self.assertNotIn("'{}'", seed)
         self.assertNotIn('"d-stage"', seed)
         self.assertNotIn('"d-skills"', seed)
         self.assertNotIn('"d-manifest"', seed)
+        self.assertNotIn('Digest::of("iso4-daemon-skills")', seed)
+        self.assertNotIn('Digest::of(&"iso4-daemon-skills")', seed)
+
+        insert_at = text.index("fn insert_iso4_daemon_job")
+        insert = text[insert_at:text.index("\nfn ", insert_at + 1)]
+        self.assertIn("insert_snapshot", insert)
+        self.assertIn("workflow_identity", insert)
+        self.assertNotIn("'d-spec'", insert)
+        self.assertNotIn("'wf-iso4-daemon'", insert)
+        self.assertNotIn('"d-spec"', insert)
+        self.assertNotIn('"wf-iso4-daemon"', insert)
 
         hold_at = text.index(
             "fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds"
@@ -32,6 +45,7 @@ class Iso4DaemonFixture(unittest.TestCase):
         hold = text[hold_at:text.index("fn s11_6_root_daemon_db_sidecars_owned_by_core_uid")]
         self.assertIn("insert_iso4_daemon_job", hold)
         self.assertIn("iso4_daemon_place_hold", hold)
+        self.assertIn("iso4_daemon_place_cleanup_targets", hold)
         self.assertNotIn("ordinary file obstacle", hold)
         self.assertNotIn("Not a directory", hold)
         self.assertNotIn("fs::write(&obstacle", hold)

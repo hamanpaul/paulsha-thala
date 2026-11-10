@@ -2561,6 +2561,184 @@ print(shm)
         }
     }
 
+    /// Keep the official root-daemon tick running until Core collects the job or leaves.
+    ///
+    /// `stored_verdicts` writes a new harvest-digest request only after Core starts. A tick that
+    /// already finished before that request exists cannot answer it.
+    fn pump_root_daemon_until_collected(
+        connection: &StoreConnectionReceipt,
+        config: &DaemonConfig,
+        job: &JobRef,
+        deadline: Instant,
+        mut core_alive: impl FnMut() -> bool,
+    ) -> bool {
+        loop {
+            let collected: bool = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if collected {
+                return true;
+            }
+            if !core_alive() || Instant::now() >= deadline {
+                return false;
+            }
+            thala_daemon::uid_lease::tick(connection, config).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn builder_roundtrip_collection_wait_answers_digest_requested_after_clearance() {
+        let root = tempfile::tempdir().unwrap();
+        let config = digest_wait_config(root.path());
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let job = seed_cleared_builder(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        let head = "a".repeat(40);
+        fs::write(worktree.join(".git/HEAD"), format!("{head}\n")).unwrap();
+        fs::write(worktree.join("f.txt"), b"v1").unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        // Thread-local. A panic must not leave later tests on this worker scanning an empty pid list.
+        struct RestoreLivePids;
+        impl Drop for RestoreLivePids {
+            fn drop(&mut self) {
+                thala_daemon::uid_lease::test_set_live_pids(None);
+            }
+        }
+        let _restore_live_pids = RestoreLivePids;
+        thala_daemon::uid_lease::test_set_live_pids(Some(vec![]));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(
+            thala_store::facts::latest_harvest_digest_request(&connection, &job)
+                .unwrap()
+                .is_none(),
+            "a tick before Core requests a digest must not invent one"
+        );
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .is_none(),
+            "the clearance tick cannot answer a request Core has not written yet"
+        );
+        let mut answered = false;
+        let collected = pump_root_daemon_until_collected(
+            &connection,
+            &config,
+            &job,
+            Instant::now() + Duration::from_secs(3),
+            || {
+                let pending = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                    .unwrap()
+                    .is_none();
+                if !pending {
+                    answered = true;
+                }
+                pending
+            },
+        );
+        assert!(
+            answered,
+            "collection wait must keep ticking uid_lease while Core is alive"
+        );
+        assert!(
+            !collected,
+            "answering the digest must not collect the job by itself"
+        );
+        let (answered_head, _) = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+            .unwrap()
+            .expect("answered")
+            .expect("done");
+        assert_eq!(answered_head, head);
+    }
+
+    fn digest_wait_config(root: &Path) -> DaemonConfig {
+        let mut paths = thala_daemon::config::runtime_paths_from(root, root);
+        paths.state_dir = root.join("state").display().to_string();
+        paths.job_home_root = root.join("homes").display().to_string();
+        paths.job_tmp_root = root.join("tmp").display().to_string();
+        paths.attempt_objects_root = root.join("objects").display().to_string();
+        paths.candidate_test_root = root.join("candidate").display().to_string();
+        paths.worktree_root = root.join("worktrees").display().to_string();
+        paths.credential_cache_dir = root.join("cred-cache").display().to_string();
+        paths.credential_source_dir = root.join("cred-src").display().to_string();
+        paths.release_root = root.join("releases").display().to_string();
+        paths.release_probe_root = root.join("release-probe").display().to_string();
+        paths.import_quarantine_root = root.join("quarantine").display().to_string();
+        let mut config = serde_json::from_value::<DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .unwrap();
+        config.paths = paths;
+        config
+    }
+
+    fn seed_cleared_builder(connection: &StoreConnectionReceipt) -> JobRef {
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                   VALUES ('wf-1', 'classify_children', 1, '{}');
+                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                    target_branch, spec_id, spec_version, workflow_identity,
+                                    authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'terminal', 1,
+                           0, 3);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);
+                 UPDATE jobs SET runtime_instance_id = 'runtime' WHERE job_id = 'job-1' AND attempt = 1;
+                 INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                   VALUES ('job-1', 1, 'runtime', 'daemon', 'tree_exited', 5);",
+            )
+            .unwrap();
+        let job = JobRef {
+            job: "job-1".into(),
+            attempt: 1,
+        };
+        thala_store::write::mark_uid_processes_cleared(connection, &job).unwrap();
+        job
+    }
+
     fn builder_roundtrip(
         case: &str,
     ) -> (
@@ -3083,23 +3261,15 @@ print(shm)
             common::TEST_CORE_GID,
         );
         let mut core = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let collected = loop {
-            let collected: bool = connection
-                .query_row(
-                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
-                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            if collected {
-                break true;
-            }
-            if core.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        // The tick above cleared the UID before Core existed, so it could not answer the
+        // harvest-digest request stored_verdicts writes after startup.
+        let collected = pump_root_daemon_until_collected(
+            &connection,
+            &config,
+            &job.r#ref,
+            Instant::now() + Duration::from_secs(20),
+            || core.try_wait().unwrap().is_none(),
+        );
         let _ = core.kill();
         let _ = core.wait();
         assert!(

@@ -1048,5 +1048,112 @@ class CopilotUidWrapperFixtureRegressions(unittest.TestCase):
         self.assertIn("does not match configured executable", rejected)
 
 
+class ForgeTokenAclRegressions(unittest.TestCase):
+    """F-GHR1：root daemon 讀正式來源與 root 快取；forge／Core／job 必須 EACCES。"""
+
+    SECRET = b"f-ghr1-sentinel-fixture"
+
+    def module(self):
+        location = importlib.util.spec_from_file_location(
+            "m5_github_acl", ROOT / "docker" / "tests" / "m5_github.py")
+        loaded = importlib.util.module_from_spec(location)
+        location.loader.exec_module(loaded)
+        return loaded
+
+    def layout(self, github, **overrides):
+        source = {
+            "mode": 0o600, "uid": 65530, "regular": True, "symlink": False,
+            "owner_in_image": False, "parent_mode": 0o700, "parent_symlink": False,
+            "bytes": self.SECRET, "readers": set(), "root_denied": False,
+        }
+        cache = {
+            "mode": 0o600, "uid": 0, "regular": True, "symlink": False,
+            "owner_in_image": True, "parent_mode": 0o700, "parent_symlink": False,
+            "bytes": self.SECRET, "readers": set(), "root_denied": False,
+        }
+        files = {github.TOKEN: source, github.CACHE_TOKEN: cache}
+        for path, changes in overrides.items():
+            files[path].update(changes)
+        return files
+
+    def runner(self, github, files):
+        seen = []
+
+        def run(uid, code, path, input=None):
+            seen.append((uid, code, path))
+            meta = files[path]
+            if code is github.STAT_PROBE:
+                payload = json.dumps({
+                    "mode": meta["mode"], "uid": meta["uid"], "regular": meta["regular"],
+                    "symlink": meta["symlink"], "owner_in_image": meta["owner_in_image"],
+                    "parent_mode": meta["parent_mode"], "parent_symlink": meta["parent_symlink"],
+                }).encode()
+                return subprocess.CompletedProcess((), 0, payload + b"\n", b"")
+            if uid == 0:
+                if meta["root_denied"]:
+                    return subprocess.CompletedProcess((), 1, b"", b"PermissionError\n")
+                if input != meta["bytes"]:
+                    return subprocess.CompletedProcess((), 4, b"", b"")
+                return subprocess.CompletedProcess((), 0, b"", b"")
+            if uid in meta["readers"]:
+                return subprocess.CompletedProcess((), 3, b"", b"")
+            return subprocess.CompletedProcess((), 0, b"EACCES\n", b"")
+
+        return run, seen
+
+    def test_m5_wp18_ghr1_root_reads_source_and_cache_others_are_denied(self):
+        github = self.module()
+        self.assertEqual(github.TOKEN, "/run/thala-cred-src/forge/token")
+        self.assertEqual(github.CACHE_TOKEN, "/run/thala/cred/forge/token")
+        files = self.layout(github)
+        run, seen = self.runner(github, files)
+        github.assert_official_forge_token_acl(run, self.SECRET, (23011, 23003, 24100))
+        self.assertEqual(
+            [item for item in seen if item[1] is github.STAT_PROBE],
+            [(0, github.STAT_PROBE, github.TOKEN), (0, github.STAT_PROBE, github.CACHE_TOKEN)])
+        self.assertEqual(
+            [item for item in seen if item[1] is github.READ_OK_PROBE],
+            [(0, github.READ_OK_PROBE, github.TOKEN), (0, github.READ_OK_PROBE, github.CACHE_TOKEN)])
+        denied = [item for item in seen if item[1] is github.READ_PROBE]
+        self.assertEqual(denied, [
+            (23011, github.READ_PROBE, github.TOKEN),
+            (23003, github.READ_PROBE, github.TOKEN),
+            (24100, github.READ_PROBE, github.TOKEN),
+            (23011, github.READ_PROBE, github.CACHE_TOKEN),
+            (23003, github.READ_PROBE, github.CACHE_TOKEN),
+            (24100, github.READ_PROBE, github.CACHE_TOKEN),
+        ])
+
+    def test_m5_wp18_ghr1_rejects_forge_read_world_mode_and_container_owner(self):
+        github = self.module()
+        cases = {
+            "forge-can-read": {github.TOKEN: {"readers": {23011}}},
+            "mode-0644": {github.TOKEN: {"mode": 0o644}},
+            "parent-0755": {github.TOKEN: {"parent_mode": 0o755}},
+            "owner-in-image": {github.TOKEN: {"owner_in_image": True, "uid": 23011}},
+            "symlink": {github.TOKEN: {"symlink": True}},
+            "cache-forge-owned": {github.CACHE_TOKEN: {"uid": 23011, "owner_in_image": True}},
+            "cache-mode-0666": {github.CACHE_TOKEN: {"mode": 0o666, "readers": {23011, 23003, 24100}}},
+            "root-denied": {github.TOKEN: {"root_denied": True}},
+            "byte-mismatch": {github.CACHE_TOKEN: {"bytes": b"other-sentinel"}},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name=name):
+                run, _seen = self.runner(github, self.layout(github, **changes))
+                with self.assertRaises(AssertionError):
+                    github.assert_official_forge_token_acl(run, self.SECRET, (23011, 23003, 24100))
+        run, _seen = self.runner(github, self.layout(github))
+        with self.assertRaises(AssertionError):
+            github.assert_official_forge_token_acl(run, self.SECRET, ())
+
+    def test_m5_wp18_ghr1_fixture_uses_official_acl_not_forge_open(self):
+        github = self.module()
+        import inspect
+        body = inspect.getsource(github.s8_forge_token_readonly_delivered_to_forge_uid_only)
+        self.assertIn("assert_official_forge_token_acl(", body)
+        self.assertNotIn("READ_OK_PROBE, TOKEN", body)
+        self.assertNotIn("chmod", body.split("assert_official_forge_token_acl", 1)[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

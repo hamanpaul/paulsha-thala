@@ -5,10 +5,13 @@ Usage: python3 docker/tests/m5_github.py CI_RELEASE_IMAGE [--int14] [--self-test
 Host pins the ci-release image and syncs a temporary sentinel with --harness forge
 (the existing command name, despite §11.1 saying github). Inside prepares only
 temporary inputs; the shipped init/daemon/Core startup chain remains in use.
-The forge UID must read the token directly; then the real Core launches a real
-job (WP14 fake-harness inputs, blocked on a release file) and the scan covers
-that job's recorded launch env, its actual HOME and /proc/<pid>/environ of every
-process of its process group that the job UID can inspect.
+Root reads the synced source and the root-owned cache (both mode 0600, parent
+directories mode 0700). The forge, Core and job UIDs must be denied on both
+paths; the gh child receives the token only as GH_TOKEN. Then the real Core
+launches a real job (WP14 fake-harness inputs, blocked on a release file) and
+the scan covers that job's recorded launch env, its actual HOME and
+/proc/<pid>/environ of every process of its process group that the job UID can
+inspect.
 No real credentials, host HOME, GitHub responses or paid API calls are needed.
 Owner of wiring this entry point into docker/tests/m5.sh: WP17 (this package does
 not edit m5.sh). WP18 runs acceptance. Needs rootful Docker; skipped elsewhere.
@@ -34,6 +37,7 @@ FIXTURE = 's8_forge_token_readonly_delivered_to_forge_uid_only'
 CONFIG = '/etc/thala/daemon.json'
 PROBE = '/m5-github/m5_github.py'
 TOKEN = '/run/thala-cred-src/forge/token'
+CACHE_TOKEN = '/run/thala/cred/forge/token'
 FORBIDDEN_ENV = (b'GH_TOKEN', b'GITHUB_TOKEN', b'GH_ENTERPRISE_TOKEN')
 FORGE_CASE = 'F-GHR1'
 POOLS = ('THALA_PLANNER_UIDS', 'THALA_BUILDER_UIDS', 'THALA_REVIEWER_UIDS',
@@ -56,6 +60,27 @@ READ_OK_PROBE = '''
 import sys
 with open(sys.argv[1], 'rb') as token:
     raise SystemExit(0 if token.read() == sys.stdin.buffer.read() else 4)
+'''
+STAT_PROBE = '''
+import json, os, stat, sys
+path = sys.argv[1]
+info = os.lstat(path)
+parent = os.lstat(os.path.dirname(path))
+accounts = set()
+with open('/etc/passwd', encoding='utf-8') as handle:
+    for line in handle:
+        fields = line.split(':')
+        if len(fields) > 2 and fields[2].isdigit():
+            accounts.add(int(fields[2]))
+print(json.dumps({
+    'mode': stat.S_IMODE(info.st_mode),
+    'uid': info.st_uid,
+    'symlink': stat.S_ISLNK(info.st_mode),
+    'regular': stat.S_ISREG(info.st_mode),
+    'owner_in_image': info.st_uid in accounts,
+    'parent_mode': stat.S_IMODE(parent.st_mode),
+    'parent_symlink': stat.S_ISLNK(parent.st_mode),
+}))
 '''
 INT14_DB_PROBE = r'''
 import hashlib, json, sqlite3, sys, tempfile
@@ -264,6 +289,34 @@ def check_denied(result):
             'token open must fail with PermissionError/EACCES')
 
 
+def assert_official_forge_token_acl(run, secret, denied_uids):
+    """Root must read both official forge token paths; every listed UID must be denied.
+
+    `run(uid, code, path, input=None)` returns a CompletedProcess. The source file
+    stays owned by a UID absent from image accounts. The cache copy stays root-owned.
+    Mode stays 0600 under a 0700 directory. This does not widen either path.
+    """
+    require(denied_uids, 'forge token denial set is empty')
+    for path, owner in ((TOKEN, 'foreign'), (CACHE_TOKEN, 'root')):
+        stat_result = run(0, STAT_PROBE, path)
+        require(stat_result.returncode == 0 and not stat_result.stderr, 'forge token stat failed')
+        info = json.loads(stat_result.stdout)
+        require(info['regular'] and not info['symlink'] and not info['parent_symlink'],
+                'forge token is not a regular file under a real directory')
+        require(info['mode'] == 0o600, 'forge token mode must stay 0600')
+        require(info['parent_mode'] == 0o700, 'forge token directory must stay 0700')
+        if owner == 'foreign':
+            require(not info['owner_in_image'], 'forge token owner matches a container account')
+        else:
+            require(info['uid'] == 0 and info['owner_in_image'],
+                    'forge token cache must stay owned by root')
+        read = run(0, READ_OK_PROBE, path, input=secret)
+        require(read.returncode == 0 and not read.stdout and not read.stderr,
+                'root daemon reader could not read the official forge token')
+        for uid in denied_uids:
+            check_denied(run(uid, READ_PROBE, path))
+
+
 def scan_home(home, secret):
     require(home.is_dir(), 'job HOME is missing or inaccessible')
     # Pattern goes over stdin, never argv. -l avoids emitting matching contents.
@@ -423,6 +476,8 @@ def inside(action, group=None):
         require(config['paths']['job_home_root'] == '/claim/job-homes', 'unexpected job HOME root')
         require(config['paths']['credential_source_dir'] == '/run/thala-cred-src',
                 'unexpected credential source root')
+        require(config['paths']['credential_cache_dir'] == str(Path(CACHE_TOKEN).parents[1]),
+                'unexpected credential cache root')
         config.update(repo_id='repo', tick_interval_ms=100)
         # Only this external temporary config enables forge. The CI gh stub is
         # unchanged and network=none prevents any real GitHub access.
@@ -785,12 +840,26 @@ def s8_forge_token_readonly_delivered_to_forge_uid_only(image, self_test_mutatio
             driver.dock('run', '--rm', '--name', setup, *common, *runtime_mounts,
                         '--entrypoint', 'python3', pinned, PROBE, '--inside', 'seed')
             start()
-            # The forge UID must read the token directly (not only inferred from
-            # the daemon's reserved request); Core and job UIDs must be denied.
-            result = driver.exec(forge, 'python3', '-c', READ_OK_PROBE, TOKEN, input=secret)
-            require(not result.stdout and not result.stderr, 'forge token read printed output')
-            for uid in (core, job):
-                check_denied(driver.exec(uid, 'python3', '-c', READ_PROBE, TOKEN))
+            # The second boot's /run/thala tmpfs starts empty. Wait until root has
+            # the cache copy, then check both official paths. Forge, Core and job
+            # must be denied. Nothing here changes mode or owner.
+
+            def cache_copied():
+                result = driver.exec(0, 'python3', '-c', STAT_PROBE, CACHE_TOKEN, check=False)
+                if result.returncode != 0 or result.stderr:
+                    return None
+                try:
+                    info = json.loads(result.stdout)
+                except json.JSONDecodeError:
+                    return None
+                return info if info.get('regular') and not info.get('symlink') else None
+
+            wait_for('daemon copied forge token into the root cache', cache_copied, 60)
+
+            def run_probe(uid, code, path, input=None):
+                return driver.exec(uid, 'python3', '-c', code, path, input=input, check=False)
+
+            assert_official_forge_token_acl(run_probe, secret, (forge, core, job))
 
             def quota_ready():
                 data = json.loads(driver.exec(0, 'python3', '/m5-github/wp14.py', 'observe').stdout)

@@ -1217,12 +1217,17 @@ def volume_mismatch(driver, runtime):
 def preflight(driver):
     directory = driver.work / 'ctl'
     directory.mkdir(exist_ok=True)
+    # `preflight` is outside the read-only ops whitelist, so the real hook
+    # refuses unless this fixture has its own writable host audit root.
+    host_root = driver.work / 'host'
+    host_root.mkdir(mode=0o700, exist_ok=True)
     adapter = directory / 'docker'
     adapter.write_text('#!/bin/sh\nexec ' + shlex.quote(shutil.which('python3')) + ' '
                        + shlex.quote(str(driver.root / 'docker/tests/wp14b.py')) + ' ctl-docker "$@"\n')
     adapter.chmod(0o755)
     env = dict(driver.env, PATH=str(directory) + ':' + driver.env['PATH'],
                THALA_IMAGE=driver.release, THALA_DOCKER_NETWORK='none',
+               THALA_HOST_ROOT=str(host_root),
                WP14B_DOCKER=driver.docker, WP14B_PREFIX=driver.prefix,
                WP14B_TRACE=str(directory / 'docker-trace.jsonl'))
     output = wp14.run(['bash', driver.root / 'scripts/container/thala-ctl', 'preflight'], env=env)

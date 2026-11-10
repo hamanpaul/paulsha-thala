@@ -1312,5 +1312,76 @@ class ProdRerunRound11Tests(unittest.TestCase):
                 self.assertEqual(calls[-1], 'resume', 'failure must not leave Core stopped')
 
 
+class Img1PreflightHostRootTests(unittest.TestCase):
+    def test_f_img1_preflight_audits_under_fixture_host_root(self):
+        """F-IMG1 `thala-ctl preflight` is mutating and must hit the real ops hook.
+
+        The host audit root stays inside this fixture temp dir. Docker API and
+        socket probing still go through the ctl adapter; the hook is not skipped.
+        """
+        import hashlib
+        import shlex
+        import wp14b_cases
+
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            work = pathlib.Path(directory)
+            path_bin = work / 'path'
+            path_bin.mkdir()
+            sentinel = path_bin / 'docker'
+            sentinel.write_text('#!/bin/sh\necho BLOCKED-REAL-DOCKER >&2\nexit 99\n')
+            sentinel.chmod(0o755)
+            calls = work / 'docker-calls'
+            fake = work / 'fake-docker'
+            fake.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$@" >> ' + shlex.quote(str(calls)) + '\n'
+                'if [ "$1" = run ]; then\n'
+                '  printf "api=ok\\nhidepid=0\\ncap=eb\\nsocks=0\\n"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n')
+            fake.chmod(0o755)
+            driver = SimpleNamespace(
+                work=work, root=repo, release='img1-preflight-fixture',
+                docker=str(fake), prefix='wp14b-img1',
+                env={'PATH': str(path_bin) + os.pathsep + os.defpath,
+                     'HOME': str(work), 'LANG': 'C.UTF-8',
+                     'PYTHONDONTWRITEBYTECODE': '1'})
+            wp14b_cases.preflight(driver)
+
+            host = work / 'host'
+            audit = host / 'audit' / 'ops.jsonl'
+            self.assertTrue(host.is_dir() and not host.is_symlink())
+            self.assertEqual(host.resolve().parent, work.resolve())
+            ambient = os.environ.get('THALA_HOST_ROOT')
+            if ambient:
+                self.assertNotEqual(pathlib.Path(ambient).resolve(), host.resolve())
+            self.assertTrue(audit.is_file() and not audit.is_symlink())
+            self.assertEqual(audit.stat().st_mode & 0o777, 0o600)
+            text = audit.read_text()
+            self.assertNotIn('img1-preflight-fixture', text)
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            self.assertEqual(len(rows), 1, rows)
+            row = rows[0]
+            self.assertEqual(row['command'], 'preflight')
+            self.assertIs(row['mutating'], True)
+            self.assertEqual(row['prev_hash'], '0' * 64)
+            payload = {key: value for key, value in row.items() if key != 'hash'}
+            body = json.dumps(payload, separators=(',', ':'), sort_keys=True)
+            digest = hashlib.sha256((row['prev_hash'] + '\n' + body).encode()).hexdigest()
+            self.assertEqual(row['hash'], digest)
+
+            trace_path = work / 'ctl' / 'docker-trace.jsonl'
+            trace = [json.loads(line) for line in trace_path.read_text().splitlines()]
+            self.assertTrue(trace and trace[0][0] == 'run', trace)
+            self.assertIn('img1-preflight-fixture', trace[0])
+            network = trace[0].index('--network')
+            self.assertEqual(trace[0][network + 1], 'none')
+            recorded = calls.read_text().splitlines()
+            self.assertIn('run', recorded)
+            self.assertNotIn('BLOCKED-REAL-DOCKER', recorded)
+
+
 if __name__ == '__main__':
     unittest.main()

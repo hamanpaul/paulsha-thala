@@ -1177,7 +1177,12 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
         github = self.module()
         import inspect
         body = inspect.getsource(github.inside)
-        self.assertIn("hourly_request_limit=20, periodic_secs=0", body)
+        self.assertIn("periodic_secs = 0 if os.environ.get('M5_GITHUB_MODE') == 'int14' else 3600", body)
+        self.assertIn("hourly_request_limit=20, periodic_secs=periodic_secs", body)
+        flow = inspect.getsource(github.m5_int14_follow_up_readback_via_forge_worker_only)
+        self.assertIn("'--env', 'M5_GITHUB_MODE=int14'", flow)
+        ghr1 = inspect.getsource(github.s8_forge_token_readonly_delivered_to_forge_uid_only)
+        self.assertNotIn("M5_GITHUB_MODE", ghr1)
 
     def test_m5_wp18_int14_ready_is_an_accepted_inside_action(self):
         github = self.module()

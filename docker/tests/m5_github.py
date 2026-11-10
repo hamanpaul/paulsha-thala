@@ -558,12 +558,14 @@ def inside(action, group=None):
         require(config['paths']['credential_cache_dir'] == str(Path(CACHE_TOKEN).parents[1]),
                 'unexpected credential cache root')
         config.update(repo_id='repo', tick_interval_ms=100)
-        # Only this external temporary config enables forge. The fake serves
-        # follow-up issue GETs only; disable periodic provider refresh so its
-        # unrelated startup request cannot fail and back off the shared forge
-        # worker before the F-INT14 request is registered.
+        # Only this external temporary config enables forge. F-INT14's fake serves
+        # follow-up issue GETs only, so that mode disables periodic provider refresh
+        # (its unrelated startup request would fail and back off the shared forge
+        # worker before the F-INT14 request is registered). F-GHR1 relies on the
+        # periodic refresh reserving a request, so it keeps the hourly period.
+        periodic_secs = 0 if os.environ.get('M5_GITHUB_MODE') == 'int14' else 3600
         config['forge'] = dict(repo_slug='fixture/repo', token_file='forge/token',
-                               hourly_request_limit=20, periodic_secs=0)
+                               hourly_request_limit=20, periodic_secs=periodic_secs)
         # This credential fixture writes only tiny temporary volumes. Production
         # disk watermarks would otherwise hold forge on a small CI filesystem.
         config['disk'].update(warn_bytes=10 * 1024**2, critical_bytes=1024**2)
@@ -746,6 +748,7 @@ def m5_int14_follow_up_readback_via_forge_worker_only(image):
             setup = driver.prefix + '-prepare'
             driver.containers.append(setup)
             result = driver.dock('run', '--rm', '-i', '--name', setup, *common, *prep_mounts,
+                                 '--env', 'M5_GITHUB_MODE=int14',
                                  '--entrypoint', 'python3', pinned, PROBE, '--inside', 'prepare',
                                  input=secret)
             require(json.loads(result.stdout) == uids, 'host/image uids.env mismatch')

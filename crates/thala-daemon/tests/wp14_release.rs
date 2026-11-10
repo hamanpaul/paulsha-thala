@@ -88,6 +88,37 @@ fn s17c_9_container_fixture_recovers_from_transient_etxtbsy() {
     );
 }
 
+/// Product health window for the F-REL1 hot-switch fixture (§9.4 default is 120).
+/// Five seconds expires under RC load before the same Core records three new ticks.
+fn hot_switch_release_health_secs() -> u64 {
+    120
+}
+
+/// Outer observe bound for that fixture. It must stay strictly above the health window.
+fn hot_switch_observe_deadline_secs() -> u64 {
+    180
+}
+
+/// The hot-switch fixture may widen only its wait. Three ticks, binary identity
+/// and the final Healthy result stay on the product path.
+#[test]
+fn c8_d_hot_switch_health_budget_covers_rc_load() {
+    let health = hot_switch_release_health_secs();
+    let deadline = hot_switch_observe_deadline_secs();
+    assert_eq!(
+        health, 120,
+        "RC load uses the product health window; three ticks and binary identity stay required"
+    );
+    assert_eq!(
+        deadline, 180,
+        "outer deadline must outlast the health window and stay bounded"
+    );
+    assert!(
+        deadline > health,
+        "outer deadline must outlast the health window"
+    );
+}
+
 /// With the container's six capabilities, root cannot open another UID's
 /// /proc/PID/exe. Health still has to verify its bytes as the Core principal.
 #[test]
@@ -134,8 +165,9 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
         .to_string_lossy()
         .into_owned();
     fs::create_dir(&config.paths.release_root).unwrap();
-    // The fixture test-support Core only uses its isolated state directory.
-    config.release_health_secs = 5;
+    // Same acceptance as production: one live Core, matching binary, three new ticks.
+    // The window is the product default so RC load does not roll back first.
+    config.release_health_secs = hot_switch_release_health_secs();
     config.core_uid = Some((23003, 23003));
     config.deployment = thala_daemon::config::DeploymentKind::Container;
     let path = runtime.root.path().join("daemon.json");
@@ -197,7 +229,7 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
     )
     .unwrap();
     let mut child = Core(None);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(hot_switch_observe_deadline_secs());
     loop {
         release::tick(
             &config,

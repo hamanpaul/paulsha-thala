@@ -175,7 +175,13 @@ RUN set -eux; \
     ln -sf /opt/thala/daemon.default.json /etc/thala/daemon.json; \
     chmod 0444 /opt/thala/daemon.default.json /usr/share/thala/uids.env /usr/share/thala/versions.env; \
     chmod 0555 /usr/share/thala/ci-fake-gh; \
-    chmod -R a-w /usr/share/thala
+    chmod -R a-w /usr/share/thala; \
+    # COPY --chmod=0444 also stamps the new parent /etc/codex as 0444 (no search bit).
+    # discovery and lease UIDs drop CAP_DAC_OVERRIDE and use a private group, so
+    # root:root 0640 is unreadable; keep the file 0444 and the directory 0755.
+    chown 0:0 /etc/codex /etc/codex/requirements.toml; \
+    chmod 0755 /etc/codex; \
+    chmod 0444 /etc/codex/requirements.toml
 
 # thala health: 0 healthy, 2 degraded (Docker still healthy), 1 unhealthy.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]

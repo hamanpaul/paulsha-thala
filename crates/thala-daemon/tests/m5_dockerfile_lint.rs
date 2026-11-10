@@ -804,3 +804,142 @@ fn m5_jpx6_image_contains_judgment_proxy_0555() {
     verify_dockerfile_stages_for_judgment_proxy();
     verify_real_container_images_for_judgment_proxy();
 }
+
+const CODEX_REQUIREMENTS_COPY: &str =
+    "COPY --chown=0:0 --chmod=0444 docker/codex/requirements.toml /etc/codex/requirements.toml";
+
+/// `COPY --chmod=0444` 會把新建的父目錄 `/etc/codex` 也標成 0444。目錄沒有搜尋位時，
+/// discovery UID 與租約 UID（無 CAP_DAC_OVERRIDE）對 `/etc/codex/requirements.toml` 得到 EACCES。
+/// root 的 `stat`／`cat` 仍成功，所以只檢查檔案 0444 的映像驗收會漏掉。
+/// Codex 每次啟動都讀這份 managed requirements，包含 discovery 的 `--version` 與 `login status`
+///（`docs/m5-spikes.md` SP1；非 root UID 23100 已實測可讀才套用強制層）。
+/// discovery 的主群組是自己的私有群組，0640 root:root 對它不可讀；檔維持 0444，目錄必須 0755。
+fn runtime_base_after_codex_requirements_copy(dockerfile: &str) -> &str {
+    let at = dockerfile
+        .find(CODEX_REQUIREMENTS_COPY)
+        .expect("runtime image must COPY managed Codex requirements");
+    let after = &dockerfile[at + CODEX_REQUIREMENTS_COPY.len()..];
+    after
+        .split("\nFROM ")
+        .next()
+        .expect("runtime-base stage continues")
+}
+
+fn shell_commands(text: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_end_matches('\\').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for part in line.split("&&") {
+            let part = part.trim().trim_end_matches(';').trim();
+            if !part.is_empty() {
+                commands.push(part.to_string());
+            }
+        }
+    }
+    commands
+}
+
+#[test]
+fn m5_codex_requirements_directory_is_traversable_for_discovery_uid() {
+    let dockerfile = fs::read_to_string(dockerfile_path()).expect("read docker/Dockerfile");
+    let after = runtime_base_after_codex_requirements_copy(&dockerfile);
+    let commands = shell_commands(after);
+    assert!(
+        commands
+            .iter()
+            .any(|command| command == "chmod 0755 /etc/codex"),
+        "after COPY --chmod=0444, /etc/codex must be restored to 0755 so discovery can traverse it"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command == "chmod 0444 /etc/codex/requirements.toml"),
+        "managed requirements file must stay mode 0444"
+    );
+    assert!(
+        commands.iter().any(|command| {
+            command.split_whitespace().collect::<Vec<_>>()
+                == ["chown", "0:0", "/etc/codex", "/etc/codex/requirements.toml"]
+        }),
+        "requirements directory and file must stay root:root"
+    );
+    for writable in [
+        "chmod 0644 /etc/codex/requirements.toml",
+        "chmod 0664 /etc/codex/requirements.toml",
+        "chmod 0666 /etc/codex/requirements.toml",
+        "chmod 0777 /etc/codex",
+        "chmod 0777 /etc/codex/requirements.toml",
+    ] {
+        assert!(
+            !commands.iter().any(|command| command == writable),
+            "requirements must not become writable: {writable}"
+        );
+    }
+}
+
+/// 重現 wp14b 的 EACCES：目錄 0444 時連擁有者都無法搜尋；改回 0755 且檔案 0444 後可讀、不可寫。
+/// root／CAP_DAC_OVERRIDE 讀得了 0444 目錄，這正是映像裡 root 檢查會綠、discovery 會失敗的分歧。
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_codex_requirements_mode_0444_directory_denies_discovery_read() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let directory = temp.path().join("codex");
+    fs::create_dir(&directory).expect("mkdir");
+    let file = directory.join("requirements.toml");
+    fs::write(&file, b"plugins = false\n").expect("write requirements");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).expect("chmod file");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o444)).expect("chmod directory");
+
+    let uid = fs::read_to_string("/proc/self/status")
+        .expect("status")
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .expect("Uid line")
+        .split_whitespace()
+        .nth(1)
+        .expect("effective uid")
+        .parse::<u32>()
+        .expect("uid number");
+    match fs::read(&file) {
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}"),
+        Ok(_) => assert_eq!(
+            uid, 0,
+            "only root/CAP_DAC_OVERRIDE may read through a mode-0444 directory"
+        ),
+    }
+
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).expect("restore traversal");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).expect("keep file 0444");
+    assert_eq!(
+        fs::read(&file).expect("discovery can read"),
+        b"plugins = false\n"
+    );
+    let directory_mode = fs::metadata(&directory)
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    let file_mode = fs::metadata(&file).expect("file meta").permissions().mode() & 0o777;
+    assert_eq!(directory_mode, 0o755);
+    assert_eq!(file_mode, 0o444);
+    assert_eq!(
+        directory_mode & 0o002,
+        0,
+        "others must not write the directory"
+    );
+    assert_ne!(
+        directory_mode & 0o001,
+        0,
+        "others must traverse the directory"
+    );
+    match std::fs::OpenOptions::new().write(true).open(&file) {
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}"),
+        Ok(_) => assert_eq!(uid, 0, "mode 0444 is writable only with CAP_DAC_OVERRIDE"),
+    }
+}

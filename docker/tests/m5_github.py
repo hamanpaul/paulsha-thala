@@ -558,10 +558,12 @@ def inside(action, group=None):
         require(config['paths']['credential_cache_dir'] == str(Path(CACHE_TOKEN).parents[1]),
                 'unexpected credential cache root')
         config.update(repo_id='repo', tick_interval_ms=100)
-        # Only this external temporary config enables forge. The CI gh stub is
-        # unchanged and network=none prevents any real GitHub access.
+        # Only this external temporary config enables forge. The fake serves
+        # follow-up issue GETs only; disable periodic provider refresh so its
+        # unrelated startup request cannot fail and back off the shared forge
+        # worker before the F-INT14 request is registered.
         config['forge'] = dict(repo_slug='fixture/repo', token_file='forge/token',
-                               hourly_request_limit=20, periodic_secs=3600)
+                               hourly_request_limit=20, periodic_secs=0)
         # This credential fixture writes only tiny temporary volumes. Production
         # disk watermarks would otherwise hold forge on a small CI filesystem.
         config['disk'].update(warn_bytes=10 * 1024**2, critical_bytes=1024**2)

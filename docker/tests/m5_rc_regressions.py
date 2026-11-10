@@ -1173,6 +1173,12 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
         location.loader.exec_module(loaded)
         return loaded
 
+    def test_m5_wp18_int14_disables_unrelated_periodic_forge_refresh(self):
+        github = self.module()
+        import inspect
+        body = inspect.getsource(github.inside)
+        self.assertIn("hourly_request_limit=20, periodic_secs=0", body)
+
     def test_m5_wp18_int14_ready_is_an_accepted_inside_action(self):
         github = self.module()
         parser = github.build_parser()

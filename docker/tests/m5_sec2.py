@@ -289,21 +289,26 @@ def main(argv=None):
 
     throwaway = None
     status = 1
-    output = "FAILED F-SEC2 inspection or evidence error"
+    stage = "baseline validation"
+    output = f"FAILED F-SEC2 {stage} error"
     try:
         _, _, baseline_digest = _load_baseline()
         container = args.container
         if container is None:
+            stage = "temporary container launch"
             throwaway = _start_throwaway(args.release)
             container = throwaway
+        stage = "container inspection"
         image_id, snapshot = _docker_inspect(container)
         _, baseline, _ = _load_baseline()
         comparison_baseline = {"snapshot": dict(baseline)}
         if throwaway is not None:
             # The disposable image probe has no runtime data/config mounts.
             comparison_baseline["snapshot"]["Mounts"] = []
+        stage = "snapshot comparison"
         differences = compare_snapshot(snapshot, comparison_baseline)
         document = evidence_document(image_id, baseline_digest, snapshot, differences)
+        stage = "evidence write"
         out_dir = Path(args.out)
         out_dir.mkdir(parents=True, exist_ok=True)
         image_short = image_id.removeprefix("sha256:")[:12]
@@ -315,7 +320,7 @@ def main(argv=None):
             status = 0
             output = pass_line()
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-        pass
+        output = f"FAILED F-SEC2 {stage} error"
     finally:
         if throwaway is not None and not _remove_throwaway(throwaway):
             status = 1

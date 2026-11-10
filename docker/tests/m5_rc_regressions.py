@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """WP18 F-SEC2 offline regressions; no Docker daemon is used."""
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -393,9 +395,25 @@ else:
                      "THALA_M5_EXIT_DIR": temp_dir},
                 capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
-        self.assertIn("FAILED F-SEC2 inspection or evidence error", result.stdout)
+        self.assertIn("FAILED F-SEC2 container inspection error", result.stdout)
         self.assertNotIn("PASS", result.stdout)
         self.assertFalse((root / "run-called").exists())
+
+    def test_m5_wp18_sec2_reports_evidence_write_stage_without_path_details(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_file = Path(temp_dir) / "not-a-directory"
+            output_file.write_text("fixture", encoding="utf-8")
+            stdout = io.StringIO()
+            with patch.object(
+                    m5_sec2, "_docker_inspect",
+                    return_value=("sha256:" + "a" * 64, self.baseline["snapshot"])):
+                with contextlib.redirect_stdout(stdout):
+                    result = m5_sec2.main([
+                        "--release", "release:tag", "--container", "fixture-runtime",
+                        "--out", str(output_file)])
+        self.assertEqual(result, 1)
+        self.assertIn("FAILED F-SEC2 evidence write error", stdout.getvalue())
+        self.assertNotIn(str(output_file), stdout.getvalue())
 
     def test_m5_wp18_sec2_baseline_matches_thala_ctl_run_args(self):
         result = subprocess.run(

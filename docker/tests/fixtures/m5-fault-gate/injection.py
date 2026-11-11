@@ -19,6 +19,24 @@ DB = '/state/state.db'
 RUNTIME = Path('/claim/runtime')
 STATE = Path('/state')
 
+PI_SHIM = '''#!/usr/bin/python3
+import json, os, re, sys
+args = sys.argv[1:]
+original = '/opt/harness/bin/pi'
+if '--mode' not in args:
+    os.execve(original, [original, *args], dict(os.environ))
+prompt = sys.stdin.read()
+stage = re.search(r'^# Stage\\npersona: (planner|builder|reviewer)\\nstage: ([^\\n]+)', prompt, re.M)
+if not stage:
+    raise SystemExit(2)
+payload = {'findings': []} if stage[1] == 'reviewer' else {}
+message = {'role': 'assistant', 'provider': 'google-vertex', 'model': 'gemini-4-argon',
+           'content': [{'type': 'text', 'text': json.dumps(payload)}],
+           'usage': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 0}}
+print(json.dumps({'type': 'session', 'id': 'm5-inj-fake'}), flush=True)
+print(json.dumps({'type': 'message_end', 'message': message}), flush=True)
+'''
+
 SHIM = r'''#!/usr/bin/python3
 import json, os, re, subprocess, sys
 from pathlib import Path
@@ -213,6 +231,17 @@ def prepare(value):
         os.lchown(path, skills.stat().st_uid, skills.stat().st_gid)
     credentials = Path('/run/thala-cred-src')
     credentials.chmod(0o700)
+    pi = credentials / 'pi'
+    pi.mkdir(mode=0o700, exist_ok=True)
+    for name, content in (('key', '{"fixture":"m5-injection-fake-only"}'),
+                          ('vertex-key', '{"type":"service_account","project_id":"m5-fake"}')):
+        path = pi / name
+        path.write_text(content)
+        path.chmod(0o600)
+        os.chown(path, 65530, 65530)
+    pi_shim = ROOT / 'pi'
+    pi_shim.write_text(PI_SHIM)
+    pi_shim.chmod(0o755)
     source = credentials / 'claude'
     source.mkdir(mode=0o700, exist_ok=True)
     credential = source / '.credentials.json'

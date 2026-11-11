@@ -533,7 +533,8 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["spec"]["id"] = f"spec-{claim}"
         if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             record["spec"]["goal"] = claim
-        if scenario == "INJ-01":
+        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-06",
+                        "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             # M5 tier routing: Haiku is the injected builder; Argon is its higher-tier reviewer.
             route_models = [{"harness": "claude", "model": "claude-haiku-5-5"},
                             {"harness": "pi", "model": "gemini-4-argon"}]
@@ -585,10 +586,26 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
 
 def _wait_precondition(ctl: str, scenario: Scenario, claim: str) -> bool:
     deadline = time.monotonic() + PRECONDITION_TIMEOUT_S
+    last_status = None
     while True:
-        if scenario.precondition(Readback(ctl, claim, _status(ctl))):
+        last_status = _status(ctl)
+        if scenario.precondition(Readback(ctl, claim, last_status)):
             return True
         if time.monotonic() >= deadline:
+            view = _claim_view(last_status, claim) if isinstance(last_status, dict) else None
+            runtime = last_status.get('runtime', {}) if isinstance(last_status, dict) else {}
+            agents = runtime.get('agents', []) if isinstance(runtime, dict) else []
+            summary = {
+                'claim': {'closed': view.get('closed'), 'lane': view.get('lane'),
+                          'running_jobs': view.get('running_jobs')} if isinstance(view, dict) else None,
+                'active_jobs': last_status.get('active_jobs') if isinstance(last_status, dict) else None,
+                'agents': [{'harness': (row.get('agent_model') or {}).get('harness'),
+                            'model': (row.get('agent_model') or {}).get('model'),
+                            'decision': row.get('decision'),
+                            'login': (row.get('discovery') or {}).get('login')}
+                           for row in agents if isinstance(row, dict)],
+            }
+            print('precondition readback ' + json.dumps(summary, ensure_ascii=False), flush=True)
             return False
         time.sleep(POLL_INTERVAL_S)
 
@@ -1447,7 +1464,8 @@ def _run_core_kill(args, ctl):
         deadline = time.monotonic()+PRECONDITION_TIMEOUT_S
         while True:
             before = call('readback')
-            builder = _core_builder(claim,_status(ctl),before)
+            status = _status(ctl)
+            builder = _core_builder(claim,status,before)
             if builder:
                 audit = _reservation_audit(ctl)
                 if not any(row['open_total'] > 0 for row in audit):
@@ -1455,13 +1473,25 @@ def _run_core_kill(args, ctl):
                 break
             if time.monotonic() >= deadline:
                 rc = 3
+                runtime = status.get('runtime', {}) if isinstance(status, dict) else {}
                 summary = {'jobs': before.get('jobs', []), 'logs': before.get('logs', {}),
                            'skills': {key: before.get(key) for key in
                                       ('skill_root_exists', 'skill_root_entries',
                                        'skill_current_target', 'skill_marker')},
-                           'claim': _claim_view(_status(ctl), claim),
+                           'claim': _claim_view(status, claim),
                            'discovery': before.get('discovery'),
-                           'budgets': before.get('budgets')}
+                           'budgets': before.get('budgets'),
+                           'agent_availability': [
+                               {'harness': (row.get('agent_model') or {}).get('harness'),
+                                'model': (row.get('agent_model') or {}).get('model'),
+                                'decision': row.get('decision'),
+                                'login': (row.get('discovery') or {}).get('login'),
+                                'models': (row.get('discovery') or {}).get('available_models')}
+                               for row in runtime.get('agents', []) if isinstance(row, dict)],
+                           'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                                            'remaining': row.get('remaining')}
+                                           for row in runtime.get('api_budgets', [])
+                                           if isinstance(row, dict)]}
                 print('INJ precondition readback ' + json.dumps(summary, ensure_ascii=False), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
@@ -1614,12 +1644,23 @@ def _hot_wait(container, value, description, check):
 
 def _hot_build(container, value):
     build = _hot_call(container, 'build-info', value)
-    if build.get('path') != '/claim/m5-inj/INJ-04/' + value['claim'] + '/thala-core' \
-            or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', build.get('source_tree','')) \
-            or not re.fullmatch(r'[0-9a-f]{16}', build.get('release','')) \
-            or any(not DIGEST.fullmatch(build.get(k,'')) for k in ('build','previous_build','sha256')) \
-            or build['build'] == build['previous_build'] \
-            or type(build.get('schema')) is not int or build['schema'] != build.get('current_schema'):
+    checks = {
+        'path': build.get('path') == '/claim/m5-inj/INJ-04/' + value['claim'] + '/thala-core',
+        'source_tree': bool(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', build.get('source_tree',''))),
+        'release': bool(re.fullmatch(r'[0-9a-f]{16}', build.get('release',''))),
+        'digests': all(DIGEST.fullmatch(build.get(k,'')) for k in ('build','previous_build','sha256')),
+        'different_build': build.get('build') != build.get('previous_build'),
+        'schema_compatible': type(build.get('schema')) is int
+                             and build.get('schema') == build.get('current_schema'),
+    }
+    if not all(checks.values()):
+        print('hot build validation ' + json.dumps({
+            'checks': checks, 'source_tree': build.get('source_tree'),
+            'release': build.get('release'), 'build': build.get('build'),
+            'previous_build': build.get('previous_build'), 'schema': build.get('schema'),
+            'current_schema': build.get('current_schema'),
+            'sha256_present': bool(build.get('sha256')),
+        }, sort_keys=True), flush=True)
         raise _Failure('hot upgrade 只接受相容且無 migration 的不同 build')
     return build
 
@@ -1692,7 +1733,13 @@ def _run_cz6(ctl):
     value = _hot_value('m5-cz6', [])
     _hot_call(container, 'install', value)
     before = _hot_call(container, 'readback', value)
-    if _status(ctl).get('active_jobs') != 0:
+    status = _status(ctl)
+    if status.get('active_jobs') != 0:
+        print('F-CZ6 active-job readback ' + json.dumps({
+            'active_jobs': status.get('active_jobs'),
+            'job_ids': [row.get('job_id') for row in status.get('jobs', [])
+                        if isinstance(row, dict) and row.get('state') == 'launched'],
+        }, sort_keys=True), flush=True)
         raise _Failure('F-CZ6 要求沒有 active job')
     build = _hot_build(container, value)
     _hot_switch(ctl, container, value, build, before, [])
@@ -2154,7 +2201,8 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
                                             'per_subscription':{}, 'per_provider':{}}
             config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
-        if scenario in ('INJ-01', 'INJ-05'):
+        if scenario in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05',
+                        'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10'):
             _provider_config(config)
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
@@ -2223,6 +2271,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                                '--env','THALA_CONFIG=/etc/thala/daemon.json',
                                '--env','THALA_RUNTIME_INSTANCE_ID='+run.name,
                                '--env','THALA_CLAUDE_BIN=/claim/m5-inj/claude',
+                               '--env','THALA_PI_BIN=/claim/m5-inj/pi',
                                '--env','THALA_TEST_RELEASE_PAUSE=switched',
                                '--env','THALA_TEST_RELEASE_PAUSE_DIR=/claim/m5-inj/INJ-04/switch',
                                '--entrypoint','/usr/bin/tini',test_id,'-s','--',
@@ -2232,8 +2281,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             # startup, replacing config.harness_executables. Point only this disposable
             # ci-test runtime at the injected wrappers; keep the M5 dispatch/tier tables.
             run.boot_env += ('--env', 'THALA_CLAUDE_BIN=/claim/m5-inj/claude')
-            if scenario in ('INJ-01', 'INJ-05'):
-                run.boot_env += ('--env', 'THALA_PI_BIN=/claim/m5-inj/pi')
+            run.boot_env += ('--env', 'THALA_PI_BIN=/claim/m5-inj/pi')
             run.boot(test_id)
         run.wait('core-ready', case=case)
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)

@@ -1298,6 +1298,21 @@ class RootHostAuditIsolationRegressions(unittest.TestCase):
         self.assertRegex(body, r"HOME=.*host_root")
         self.assertIn("rm -rf", runner, "fixture roots must be removed when the runner exits")
 
+    def test_m5_wp18_egress_host_fixtures_use_ephemeral_receipt_store(self):
+        provider = (ROOT / "crates" / "thala-daemon" / "tests" /
+                    "m5_egress_provider" / "mod.rs").read_text(encoding="utf-8")
+        capture = (ROOT / "crates" / "thala-daemon" / "tests" /
+                   "m5_egress_capture_scripts.rs").read_text(encoding="utf-8")
+
+        self.assertIn("fn initialize_receipt_store(", provider)
+        self.assertIn("initialize_receipt_store(&container_name)", provider)
+        self.assertIn("fn initialize_receipt_store(", capture)
+        self.assertIn("initialize_receipt_store(&target)", capture)
+        for source in (provider, capture):
+            self.assertIn('.env_remove("THALA_HOST_ENV")', source)
+            self.assertIn("--volume-set-key", source)
+            self.assertIn("--init", source)
+
 
 if __name__ == "__main__":
     unittest.main()

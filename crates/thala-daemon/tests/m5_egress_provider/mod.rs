@@ -416,6 +416,28 @@ fn prepare_ops_audit(root: &Path) {
         .unwrap();
 }
 
+fn initialize_receipt_store(container: &str) {
+    let output = Command::new("docker")
+        .args([
+            "exec",
+            "--user",
+            "0",
+            container,
+            "thala-core",
+            "--config",
+            "/opt/thala/daemon.default.json",
+            "--init",
+            "--volume-set-key",
+            "00000000000000000000000000000000",
+        ])
+        .output()
+        .expect("initialize disposable receipt store");
+    assert!(
+        output.status.success(),
+        "initialize disposable receipt store: {output:?}"
+    );
+}
+
 impl Capture {
     // finding #5：host capture 只收目標容器的來源，因此必須指定真實存在、執行中的目標容器名稱。
     fn start(container: &str) -> Self {
@@ -435,6 +457,7 @@ impl Capture {
             .env("THALA_HOST_ROOT", self.root.path())
             .env("THALA_CONTAINER", &self.container)
             .env("HOME", self.root.path())
+            .env_remove("THALA_HOST_ENV")
             .current_dir(self.root.path())
             .output()
             .unwrap()
@@ -879,6 +902,7 @@ fn root_case(
         .output()
         .unwrap();
     assert!(created.status.success(), "target container: {created:?}");
+    initialize_receipt_store(&container_name);
     let capture = Capture::start(&container_name);
     std::thread::sleep(Duration::from_secs(2));
     let window_start = now();

@@ -1437,6 +1437,7 @@ fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
     start_sleeper(&image, &target);
     start_sleeper(&image, &other);
     let _containers = ContainerCleanup(vec![target.clone(), other.clone()]);
+    initialize_receipt_store(&target);
     let target_ip = container_bridge_ip(&target);
     let other_ip = container_bridge_ip(&other);
     let out = real_capture_ctl(root.path(), &target, "start");
@@ -1679,6 +1680,28 @@ fn prepare_ops_audit(root: &Path) {
         .unwrap();
 }
 
+fn initialize_receipt_store(container: &str) {
+    let output = Command::new("docker")
+        .args([
+            "exec",
+            "--user",
+            "0",
+            container,
+            "thala-core",
+            "--config",
+            "/opt/thala/daemon.default.json",
+            "--init",
+            "--volume-set-key",
+            "00000000000000000000000000000000",
+        ])
+        .output()
+        .expect("initialize disposable receipt store");
+    assert!(
+        output.status.success(),
+        "initialize disposable receipt store: {output:?}"
+    );
+}
+
 fn real_capture_ctl(root: &Path, container: &str, action: &str) -> std::process::Output {
     prepare_ops_audit(root);
     Command::new("bash")
@@ -1687,6 +1710,7 @@ fn real_capture_ctl(root: &Path, container: &str, action: &str) -> std::process:
         .env("THALA_HOST_ROOT", root)
         .env("THALA_CONTAINER", container)
         .env("HOME", root)
+        .env_remove("THALA_HOST_ENV")
         .current_dir(root)
         .output()
         .unwrap()

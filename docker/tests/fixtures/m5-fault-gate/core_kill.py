@@ -14,6 +14,10 @@ PI_SHIM = '''#!/usr/bin/python3
 import json, re, sys
 from pathlib import Path
 args = sys.argv[1:]
+if not args or args[0] == '--version' or '--provider' not in args:
+    import os
+    original = '/opt/harness/bin/pi'
+    os.execve(original, [original, *args], dict(os.environ))
 if ('--provider' not in args or args[args.index('--provider') + 1] != 'google-vertex'
         or '--model' not in args or args[args.index('--model') + 1] != 'gemini-4-argon'):
     raise SystemExit(2)

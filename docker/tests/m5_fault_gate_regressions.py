@@ -172,7 +172,12 @@ if (args[:3] == ["exec", "--user", "0"] and len(args) >= 7
 if args[:3] == ["exec", "--user", "0"]:
     if live.get(args[3]) != "running":
         finish({"rc": 1, "stderr": "Error response from daemon: container " + args[3] + " is not running\n"})
-    finish(respond(mode()))
+    key = mode()
+    entry = respond(key)
+    if key == "core-ready" and "--case" in args and entry.get("stdout", "").startswith("OK F-INJ-12 core-ready"):
+        case = args[args.index("--case") + 1]
+        entry = dict(entry, stdout=entry["stdout"].replace("OK F-INJ-12 core-ready", f"OK {case} core-ready", 1))
+    finish(entry)
 if args[:3] == ["stop", "-t", "55"] and len(args) == 4:
     entry = respond("stop")
     if not entry.get("rc") and args[3] in live:
@@ -907,8 +912,9 @@ class TrialDriverTests(unittest.TestCase):
             for field, value in template[key].items() if isinstance(template[key], dict) else ():
                 if field not in ("id", "owner", "measurement_freeze", "goal") \
                         and not (key == "spec" and field == "jev_fields") \
-                        and not (key == "authorization" and field == "allowed_agent_models"):
+                        and not (key == "authorization" and field in ("allowed_agent_models", "api_fallback")):
                     self.assertEqual(record[key][field], value, (key, field))
+        self.assertEqual(record["authorization"]["api_fallback"], "allowed_after_subscriptions")
         self.assertEqual(record["workflow"], template["workflow"])
         self.assertEqual(record["spec"]["goal"],claim)
 
@@ -2273,12 +2279,24 @@ class FaultGateContainerTests(unittest.TestCase):
                     self.assertNotIn("OK ", output)
 
     def test_core_ready_preserves_injection_case_label(self):
-        for case in ("F-INJ-04", "F-CZ6"):
+        for case in (
+            "F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05",
+            "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-09", "F-INJ-10",
+            "F-INJ-11", "F-CZ6", "F-C7R2", "F-C7R3", "F-C7R7",
+        ):
             with self.subTest(case=case):
                 rc, output = self.run_case(self.module.core_ready, case)
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"OK {case} core-ready", output)
                 self.assertNotIn("F-INJ-13", output)
+
+    def test_wait_validates_the_overridden_case_label(self):
+        run = self.module._Run("docker", {"PATH": "/usr/bin"}, "F-INJ-12")
+        result = subprocess.CompletedProcess(
+            args=["docker", "exec"], returncode=0,
+            stdout="OK F-INJ-01 core-ready\n", stderr="")
+        with patch.object(run, "exec", return_value=result):
+            run.wait("core-ready", case="F-INJ-01")
 
     def test_core_ready_rejects_daemon_as_pid_one(self):
         self.write_json(self.state / "daemon-ready.json", {"daemon_pid": 1})
@@ -3404,6 +3422,16 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
         self.module.restore(self.value)
         self.assertEqual(self.wrapper.read_bytes(), self.before)
         self.assertFalse((self.module.ROOT / 'active').exists())
+
+    def test_shim_reports_observable_claude_usage_for_trial_envelope(self):
+        self.module.install(dict(self.value))
+        scenario = self.launch(self.value['claim'])['scenario']
+        event, = [json.loads(line) for line in scenario['stdout'].splitlines()]
+        self.assertEqual(event['type'], 'result')
+        self.assertEqual(event['usage'], {
+            'input_tokens': 1, 'output_tokens': 1,
+            'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0,
+        })
 
     def test_candidate_material_is_produced_only_by_the_injection_builder(self):
         self.value.update(scenario='INJ-07', claim='inject-inj-07-r1', probe='RELEASE = @RELEASE@\n# candidate')

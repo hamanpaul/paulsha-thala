@@ -501,6 +501,12 @@ def _ensure_freeze(ctl: str, bundle: Bundle, fake: bool) -> None:
 
 
 def _open_lane(ctl: str, bundle: Bundle, scenario: str, run_id: str) -> str:
+    if os.environ.get('THALA_M5_TEST_IMAGE') and scenario in (
+            'INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06',
+            'INJ-07', 'INJ-08', 'INJ-10'):
+        container = _ci_test_container(precondition_only=True)
+        if container is not None:
+            _container(container, 'seed-gate', {}, support=INJECTION_SUPPORT)
     signoffs = [row.get("signoff_id") for row in bundle.signoffs
                 if isinstance(row, dict) and row.get("subject") == "lane_open"
                 and row.get("subject_ref") == scenario]
@@ -532,6 +538,7 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
             route_models = [{"harness": "claude", "model": "claude-haiku-5-5"},
                             {"harness": "pi", "model": "gemini-4-argon"}]
             record["authorization"]["allowed_agent_models"] = route_models
+            record["authorization"]["api_fallback"] = "allowed_after_subscriptions"
             record["spec"]["jev_fields"]["agent_model_context"] = route_models
         if scenario == "INJ-09":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate","merge","resync","create_candidate_ref","delete_branch"]
@@ -1448,6 +1455,14 @@ def _run_core_kill(args, ctl):
                 break
             if time.monotonic() >= deadline:
                 rc = 3
+                summary = {'jobs': before.get('jobs', []), 'logs': before.get('logs', {}),
+                           'skills': {key: before.get(key) for key in
+                                      ('skill_root_exists', 'skill_root_entries',
+                                       'skill_current_target', 'skill_marker')},
+                           'claim': _claim_view(_status(ctl), claim),
+                           'discovery': before.get('discovery'),
+                           'budgets': before.get('budgets')}
+                print('INJ precondition readback ' + json.dumps(summary, ensure_ascii=False), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         value.update(before=before,builder=builder,job=f"{builder['job_id']}@{builder['attempt']}")
@@ -2091,6 +2106,7 @@ def _provider_config(config):
     if len(tables)!=1:
         raise _Failure('缺少 pi 出貨表')
     tables[0]['dispatch_enabled']=True
+    tables[0]['models']=['gemini-4-argon']
     config['api_profiles']=[profile]
     config['api_budget_limits']={'google-vertex':10000}
     config['harness_executables']['pi']='/claim/m5-inj/pi'
@@ -2142,6 +2158,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             _provider_config(config)
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
+        config.setdefault('inherited_env',{})['THALA_FAKE_SCENARIO'] = '/claim/m5-inj/discovery.json'
         config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
                       credential_poll_secs=1)
         (run.config_dir / 'daemon.json').write_text(json.dumps(config))
@@ -2176,11 +2193,12 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             setup_value=_target_value('inject-inj-09-fixture')
         name = run.name + '-inputs'
         run.containers.append(name)
-        run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
-                           '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
-                           '--security-opt=no-new-privileges', *run.mounts, *input_mounts,
-                           '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare', stdin=json.dumps(setup_value).encode()),
-                  '準備注入素材')
+        setup_result = run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
+                                '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
+                                '--security-opt=no-new-privileges', *run.mounts, *input_mounts,
+                                '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare',
+                                stdin=json.dumps(setup_value).encode())
+        run.check(setup_result, '準備注入素材')
         run.write_bundle(run.generate(test_id))
         if scenario == 'INJ-03':
             # The existing container is resumed by up; its mounts stay intact.
@@ -2210,6 +2228,12 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                                '--entrypoint','/usr/bin/tini',test_id,'-s','--',
                                '/opt/thala/bin/thala-daemon'), '啟動 hot upgrade 測試容器')
         else:
+            # thala-daemon resolves harness executables from its process environment at
+            # startup, replacing config.harness_executables. Point only this disposable
+            # ci-test runtime at the injected wrappers; keep the M5 dispatch/tier tables.
+            run.boot_env += ('--env', 'THALA_CLAUDE_BIN=/claim/m5-inj/claude')
+            if scenario in ('INJ-01', 'INJ-05'):
+                run.boot_env += ('--env', 'THALA_PI_BIN=/claim/m5-inj/pi')
             run.boot(test_id)
         run.wait('core-ready', case=case)
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)

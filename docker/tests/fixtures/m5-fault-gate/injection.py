@@ -39,7 +39,10 @@ if not goal or goal[1] != value['claim'] or not stage or not re.fullmatch(r'[A-Z
  sys.exit(result.returncode)
 model = args[args.index('--model') + 1]
 scenario = dict(paid_call=False, model=model, claude_assistant_identity=True,
-                skill_usage_reported=True, used_skills=[], payload={})
+                skill_usage_reported=True, used_skills=[], payload={},
+                stdout=json.dumps({'type': 'result', 'usage': {
+                    'input_tokens': 1, 'output_tokens': 1,
+                    'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}))
 if stage[1] == 'planner':
  scenario['payload'] = value['plan']
 elif stage[1] == 'builder':
@@ -184,6 +187,12 @@ def prepare(value):
     ROOT.mkdir(mode=0o755, exist_ok=True)
     (ROOT / 'claude').write_text('#!/bin/sh\nexec /opt/harness/bin/claude "$@"\n')
     (ROOT / 'claude').chmod(0o755)
+    discovery = {'paid_call': False, 'login_status': 'Logged in',
+                 'claude_login_status': '{"loggedIn":true}',
+                 'claude_quota_output': 'available', 'pi_quota_output': 'available'}
+    discovery_path = ROOT / 'discovery.json'
+    discovery_path.write_text(json.dumps(discovery))
+    discovery_path.chmod(0o644)
     gates = Path('/git/repo/.thala/gates')
     gates.mkdir(parents=True, exist_ok=True)
     gate = dict(id='unit', revision=1, how_to_execute='m5_inj_candidate.py',
@@ -212,6 +221,28 @@ def prepare(value):
     assert 65530 not in {int(line.split(':')[2]) for line in Path('/etc/passwd').read_text().splitlines()}
     os.chown(credential, 65530, 65530)
     return {}
+
+
+def seed_gate(value):
+    # The fake freeze requires trial and inject to share the untouched image
+    # source tree. Add the gate only after freeze generation, then move the
+    # injection target to the commit that supplies its pinned gate.
+    git_env = dict(os.environ, HOME='/tmp', GIT_CONFIG_NOSYSTEM='1',
+                   GIT_CONFIG_GLOBAL='/dev/null', GIT_AUTHOR_NAME='Fixture',
+                   GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                   GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+    def git(*args):
+        result = subprocess.run(['/usr/bin/git', '-c', 'safe.directory=*', '-C', str(Path('/git/repo')),
+                                 *args], env=git_env, text=True, capture_output=True,
+                                check=False, timeout=10, user=23003, group=23003, extra_groups=[])
+        if result.returncode:
+            raise RuntimeError('fixture gate commit failed: ' + result.stderr[-500:])
+        return result.stdout.strip()
+    git('add', '.thala/gates/unit.json')
+    git('commit', '-q', '-m', 'M5 injection unit gate')
+    head = git('rev-parse', 'HEAD')
+    git('update-ref', 'refs/heads/m5-inject', head)
+    return {'gate_commit': head}
 
 
 # The new build is compiled only in ci-test. All state here is observation;
@@ -358,6 +389,6 @@ if __name__ == '__main__':
 
 
 if __name__ == '__main__':
-    operation = {'install': install, 'release': release, 'restore': restore, 'readback': readback, 'prepare': prepare, 'build-info': build_info, 'pause': pause, 'resume': resume,
+    operation = {'install': install, 'release': release, 'restore': restore, 'readback': readback, 'prepare': prepare, 'seed-gate': seed_gate, 'build-info': build_info, 'pause': pause, 'resume': resume,
                  'build-state': build_state, 'restore-build': build_state}[sys.argv[1]]
     print(json.dumps(operation(json.load(sys.stdin))))

@@ -59,6 +59,19 @@ import time
 import uuid
 
 FIXTURE_CASES = {
+    # These entries also label the shared core-ready probe used by sibling
+    # host fixtures. Their setup remains owned by m5_trial_driver; accepting
+    # the IDs here only lets the probe preserve the caller's case label.
+    "F-INJ-01": "m5_inj01_core_kill_mid_builder_keeps_generation_and_budget",
+    "F-INJ-02": "m5_inj02_daemon_sigkill_during_review_keeps_instance",
+    "F-INJ-03": "m5_inj03_container_restart_after_merge_intent_reuses_intent",
+    "F-INJ-05": "m5_inj05_provider_config_corruption_isolated_to_provider",
+    "F-INJ-06": "m5_inj06_selection_mismatch_rejected_history_only",
+    "F-INJ-07": "m5_inj07_candidate_state_access_denied_eacces",
+    "F-INJ-08": "m5_inj08_build_id_mismatch_history_only_no_1302",
+    "F-INJ-09": "m5_inj09_target_moves_after_approval_resync_rebind",
+    "F-INJ-10": "m5_inj10_c9_concurrent_claim_during_fence_m5_rc",
+    "F-INJ-11": "m5_inj11_each_scenario_converges_exit_gate_witness_ops",
     "F-CZ1": "s17f_6_exit_gate_reports_four_numbers_and_exit_code",
     "F-CZ2": "s17f_6_exit_gate_refuses_with_active_jobs",
     "F-CZ3": "s17f_6_temporary_ref_classification_matches_plan",
@@ -68,6 +81,9 @@ FIXTURE_CASES = {
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
     "F-INJ-04": "m5_inj04_hot_upgrade_with_three_active_claims_no_job_lost",
     "F-CZ6": "m5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate",
+    "F-C7R2": "c7r2_target_advance",
+    "F-C7R3": "c7r3_target_refusal",
+    "F-C7R7": "c7r7_target_race_refusal",
     "F-AUD6": "m5_aud6_declared_purpose_exec_root_not_counted",
     "F-GC2": "s17f_7_gc_readback_refused_with_active_jobs",
     "F-GC4": "s17f_7_gc_readback_prechecks_inside_subcommand_exit3",
@@ -1117,11 +1133,12 @@ class _Run:
             print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
             raise _Failure(f"{step}失敗（退出碼 {result.returncode}）")
 
-    def expect(self, result: subprocess.CompletedProcess, mode: str, step: str) -> None:
+    def expect(self, result: subprocess.CompletedProcess, mode: str, step: str,
+               *, case: str | None = None) -> None:
         print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
         if result.returncode:
             raise _Failure(f"{step}失敗（退出碼 {result.returncode}）")
-        if result.stdout.splitlines().count(_success(self.case, mode)) != 1:
+        if result.stdout.splitlines().count(_success(case or self.case, mode)) != 1:
             raise _Failure(f"{step}未回報成功")
 
     def exec(self, mode: str, *args: str, case: str | None = None) -> subprocess.CompletedProcess:
@@ -1143,7 +1160,7 @@ class _Run:
         while True:
             result = self.exec(mode, case=case)
             if result.returncode != NOT_READY:
-                self.expect(result, mode, f"{mode} 探測")
+                self.expect(result, mode, f"{mode} 探測", case=case)
                 return
             if time.monotonic() >= deadline:
                 print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)

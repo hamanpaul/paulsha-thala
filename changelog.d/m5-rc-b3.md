@@ -6,3 +6,4 @@
 - INJ-01 claim closure checks use the read-only store closure and global active-job count when the status projection is stale or omits the global count.
 - The fake freeze now maps the injection driver's own workflow commands to their documented counted or not-counted classes so the operator audit can detect only real unclassified actions.
 - Failed operator-audit checks emit only shape, count, and normalized command names to keep diagnosis useful without printing operation IDs or flag values.
+- Core-kill fixture 在自身 claim 結案與 drain 後，將精確匹配的 cancel/drain 清理操作記為 ManualRetry；未知操作與候選種類仍由最終 operator audit fail-closed 檢查。

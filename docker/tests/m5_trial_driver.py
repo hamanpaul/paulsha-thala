@@ -289,6 +289,38 @@ def _operator_audit_clean(ctl: str) -> bool:
     return True
 
 
+def _classify_core_cleanup_ops(ctl: str, claim: str) -> None:
+    """Classify this fixture's own cancel/drain actions; all other actions remain fail-closed."""
+    rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
+    lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+    if not lines or lines[0] == _UNCLASSIFIED_NONE:
+        if rc == 0 and heading == OK_HEADING and lines:
+            return
+        raise _Failure('cleanup operator audit 讀回失敗')
+    expected = {'exec cancel': {'manual_retry', 'takeover'},
+                'exec drain': {'manual_retry'}}
+    for line in lines[1:]:
+        fields = {}
+        parts = line.split('\t')
+        for part in parts[1:]:
+            if '=' in part:
+                key, value = part.split('=', 1)
+                fields[key] = value
+        command = fields.get('command')
+        if command not in expected:
+            continue
+        op_id = parts[0]
+        candidates = set(filter(None, fields.get('candidates', '').split(',')))
+        if not re.fullmatch(r'op-[A-Za-z0-9._-]+', op_id) or candidates != expected[command]:
+            raise _Failure('cleanup operator audit 的命令或候選種類不符')
+        code, result_heading, _ = _ctl(
+            ctl, 'exec', 'intervene', 'unclassified', '--classify', op_id,
+            '--claim', claim, '--as', 'manual_retry',
+            '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup')
+        if code or result_heading != OK_HEADING:
+            raise _Failure(f'cleanup operator action {command} 分類失敗')
+
+
 def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool) -> tuple[dict, str | None]:
     """情境自己的檢查與 exit-gate 都已通過才讀 witness／ops。否則沿用未查核的紀錄。"""
     if not ready:
@@ -1583,6 +1615,7 @@ def _run_core_kill(args, ctl):
         if code or heading != OK_HEADING:
             raise _Failure('drain 未完成')
         _reservation_audit(ctl,drained=True)
+        _classify_core_cleanup_ops(ctl, claim)
         # Read once more after drain: catch a retry or loss after the first
         # collection, and do not let cancellation stand in for builder success.
         after = call('readback')

@@ -17,6 +17,7 @@
 - M5 WP18 B-3：INJ-01 遇到 stale status projection 時，以只讀 store closure 與全域 active job 數確認結案，避免把已結案 claim 誤判為仍開啟。
 - M5 WP18 B-3：fake freeze 為注入 driver 自己執行的流程命令補齊依規格的 command map，區分 Submission、需分類的 cancel 與自身已記錄的非計入操作，保留未分類動作檢查。
 - M5 WP18 B-3：operator audit 未通過時只輸出摘要欄位與標準化命令名稱，不列 operation ID 或旗標值。
+- M5 WP18 B-3：Core-kill fixture 在自身 claim 結案與 drain 後，將精確匹配的 cancel/drain 清理操作記為 ManualRetry；未知操作與候選種類仍由最終 operator audit fail-closed 檢查。
 - M5 多 claim 並行自我開發試跑（`feature/m5-core`）：規格 `docs/m5-spec.md` 暫定版（r5，owner 裁決 m5-owner-1～26 已寫入）；工作包依規格 §13 推進，完整條目由 WP19 定稿。
 - M4 容器化自我開發與真實環境出關（`feature/m4-core`）：完成單一 Docker 容器部署（`thala-init`、volume 組配與憑證／skill 世代同步）、host 端 `thala-ctl` 與 M4 `thala` 子命令、Core hot release 與 C8-D 自動回退／備份還原、C9 `thala-installer` 十七步取代、quota／API budget 與 pi fallback、本機 CAS merge 與 GitHub conditional refresh、逐 attempt UID 隔離與真實 harness 容器實機驗證（詳見 `docs/m4-exit-report.md` 與 `changelog.d/m4-core.md`）。
 - M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。

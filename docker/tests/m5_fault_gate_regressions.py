@@ -3995,6 +3995,15 @@ class CoreKillDriverTests(unittest.TestCase):
         own = claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])
         self.answers[' '.join(STATUS)] = [ok_json({'claims':[own], 'active_jobs':1}),
             ok_json({'claims':[dict(own,closed=False,running_jobs=[],view_stale=True)]})]
+        self.answers['exec intervene unclassified'] = [
+            ok_text('未分類的營運動作 2 筆（以 --classify OP 歸類）：\n'
+                    'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
+                    'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry'),
+            ok_text('未分類的營運動作：無')]
+        self.answers['exec intervene unclassified --classify op-cancel --claim ' + self.claim +
+                     ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('已分類')
+        self.answers['exec intervene unclassified --classify op-drain --claim ' + self.claim +
+                     ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('已分類')
         self.spec.update(readback=[{'body':self.ready},{'body':self.restarted},{'body':self.final}],
                          **{'kill-core':{}})
 
@@ -4023,6 +4032,30 @@ class CoreKillDriverTests(unittest.TestCase):
             self.claim, {'claims': [claim_view(self.claim, lane='lane-7',
                                                running=[self.job['job_id']])]}, self.ready))
         self.assertTrue(self.module._core_reattached(self.claim, self.ready, self.restarted))
+
+    def test_core_cleanup_classifies_only_own_cancel_and_drain_actions(self):
+        rows = ('未分類的營運動作 2 筆：\n'
+                'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
+                'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry')
+        with patch.object(self.module, '_ctl', side_effect=[
+                (0, self.module.OK_HEADING, rows), (0, self.module.OK_HEADING, ''), (0, self.module.OK_HEADING, '')]) as ctl:
+            self.module._classify_core_cleanup_ops('ctl', 'own-claim')
+        self.assertEqual([call.args[1:] for call in ctl.call_args_list], [
+            ('exec', 'intervene', 'unclassified'),
+            ('exec', 'intervene', 'unclassified', '--classify', 'op-cancel', '--claim',
+             'own-claim', '--as', 'manual_retry', '--reason',
+             'WP18 B-3 已驗證收斂後的 fixture cleanup'),
+            ('exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
+             'own-claim', '--as', 'manual_retry', '--reason',
+             'WP18 B-3 已驗證收斂後的 fixture cleanup')])
+
+    def test_core_cleanup_refuses_unexpected_candidate_shape(self):
+        rows = ('未分類的營運動作 1 筆：\n'
+                'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry')
+        with patch.object(self.module, '_ctl', return_value=(0, self.module.OK_HEADING, rows)) as ctl:
+            with self.assertRaisesRegex(self.module._Failure, '候選種類不符'):
+                self.module._classify_core_cleanup_ops('ctl', 'own-claim')
+        self.assertEqual(ctl.call_count, 1)
 
     def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
         self.prepare_core()

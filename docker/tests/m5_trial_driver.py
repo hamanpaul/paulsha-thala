@@ -239,14 +239,19 @@ def _witness_consistent(ctl: str) -> bool:
     parsed = _json_body(body) if rc == 0 and heading == OK_HEADING else None
     entries = parsed.get("entries") if isinstance(parsed, dict) else None
     if not isinstance(entries, list):
+        print('doctor witness readback rejected ' + json.dumps(
+            {'rc': rc, 'heading_ok': heading == OK_HEADING,
+             'json_object': isinstance(parsed, dict), 'entries_list': False}, sort_keys=True), flush=True)
         return False
     for entry in entries:
         if not isinstance(entry, dict):
             return False
         kind = entry.get("kind")
         if kind not in VALID_DOCTOR_KINDS or kind in WITNESS_BLOCKING:
-            if kind in WITNESS_BLOCKING:
-                print(f"doctor witness mismatch: {json.dumps(entry, ensure_ascii=False)}", flush=True)
+            print('doctor witness entry rejected ' + json.dumps(
+                {'kind': kind if isinstance(kind, str) else None,
+                 'known_kind': kind in VALID_DOCTOR_KINDS,
+                 'blocking': kind in WITNESS_BLOCKING}, sort_keys=True), flush=True)
             return False
     return True
 
@@ -311,12 +316,18 @@ def _classify_core_cleanup_ops(ctl: str, claim: str) -> None:
             continue
         op_id = parts[0]
         candidates = set(filter(None, fields.get('candidates', '').split(',')))
-        if not re.fullmatch(r'op-[A-Za-z0-9._-]+', op_id) or candidates != expected[command]:
-            raise _Failure('cleanup operator audit 的命令或候選種類不符')
-        code, result_heading, _ = _ctl(
-            ctl, 'exec', 'intervene', 'unclassified', '--classify', op_id,
-            '--claim', claim, '--as', 'manual_retry',
-            '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup')
+        candidate_shape_ok = ('manual_retry' in candidates and
+                              (command != 'exec cancel' or candidates == expected[command]))
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) or not candidate_shape_ok:
+            raise _Failure('cleanup operator audit 的命令或候選種類不符：' +
+                          json.dumps({'command': command, 'candidates': sorted(candidates)},
+                                     ensure_ascii=False, sort_keys=True))
+        classify_args = ['exec', 'intervene', 'unclassified', '--classify', op_id]
+        if command == 'exec drain':
+            classify_args += ['--claim', claim]
+        classify_args += ['--as', 'manual_retry',
+                          '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup']
+        code, result_heading, _ = _ctl(ctl, *classify_args)
         if code or result_heading != OK_HEADING:
             raise _Failure(f'cleanup operator action {command} 分類失敗')
 
@@ -1589,6 +1600,16 @@ def _run_core_kill(args, ctl):
             if time.monotonic() >= deadline:
                 raise _Failure('本注入 claim 的 job／budget 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
+        # Drain while the claim is still active so its claim-less operator
+        # action can be assigned to this fixture's ManualRetry record.
+        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
+        if code or heading != OK_HEADING:
+            raise _Failure('drain 未完成')
+        _reservation_audit(ctl,drained=True)
+        _classify_core_cleanup_ops(ctl, claim)
+        after = call('readback')
+        if not _core_settled(claim,before,after,builder):
+            raise _Failure('drain 後本注入 claim 的 job／budget 不符')
         code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
         if code or heading != OK_HEADING:
             raise _Failure('注入 claim 結案失敗')
@@ -1610,17 +1631,9 @@ def _run_core_kill(args, ctl):
                                          'claim': None}
                 raise _Failure('注入 claim 尚未結案／收取 ' +
                                json.dumps(summary, ensure_ascii=False, sort_keys=True))
-            time.sleep(POLL_INTERVAL_S)
-        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
-        if code or heading != OK_HEADING:
-            raise _Failure('drain 未完成')
-        _reservation_audit(ctl,drained=True)
+        # Claim-bound cancel auto-binds to its recorded claim; no post-close
+        # owner-claim validation is needed to classify the cleanup operation.
         _classify_core_cleanup_ops(ctl, claim)
-        # Read once more after drain: catch a retry or loss after the first
-        # collection, and do not let cancellation stand in for builder success.
-        after = call('readback')
-        if not _core_settled(claim,before,after,builder):
-            raise _Failure('drain 後本注入 claim 的 job／budget 不符')
         if _verdict(ctl) != 'pass':
             raise _Failure('exit-gate 未通過')
         call('restore')

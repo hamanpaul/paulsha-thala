@@ -4000,7 +4000,7 @@ class CoreKillDriverTests(unittest.TestCase):
                     'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
                     'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry'),
             ok_text('未分類的營運動作：無')]
-        self.answers['exec intervene unclassified --classify op-cancel --claim ' + self.claim +
+        self.answers['exec intervene unclassified --classify op-cancel' +
                      ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('已分類')
         self.answers['exec intervene unclassified --classify op-drain --claim ' + self.claim +
                      ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('已分類')
@@ -4042,8 +4042,8 @@ class CoreKillDriverTests(unittest.TestCase):
             self.module._classify_core_cleanup_ops('ctl', 'own-claim')
         self.assertEqual([call.args[1:] for call in ctl.call_args_list], [
             ('exec', 'intervene', 'unclassified'),
-            ('exec', 'intervene', 'unclassified', '--classify', 'op-cancel', '--claim',
-             'own-claim', '--as', 'manual_retry', '--reason',
+            ('exec', 'intervene', 'unclassified', '--classify', 'op-cancel',
+             '--as', 'manual_retry', '--reason',
              'WP18 B-3 已驗證收斂後的 fixture cleanup'),
             ('exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
              'own-claim', '--as', 'manual_retry', '--reason',

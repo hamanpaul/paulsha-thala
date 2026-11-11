@@ -1409,6 +1409,7 @@ fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
 #[test]
 #[ignore = "WP18：需 root、Core persona UID 23003 與 /opt/thala/bin/thala-isolation-probe"]
 fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
+    use std::os::unix::fs::MetadataExt;
     use thala_daemon::platform::unix::{is_root, set_owner};
     use thala_domain::intervention::JobCheckpointKind;
     use thala_domain::job::JobOutcome;
@@ -1444,14 +1445,18 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
     // job HOME 0700 屬租約 UID；agent 在其中建 0600 檔與 0700 子目錄。
     let root = fixture.runtime.root.path().to_path_buf();
     let home = root.join("job-home");
-    let skills = root.join("skills");
+    // 不重用 TestRuntime 的全域 skills_root：root-mode 下它由 Core UID 持有且為 0750，
+    // agent 的租約 UID 無法穿越。此路徑只代表本 fixture 中 agent 可讀的 skills 目錄。
+    let skills = root.join("agent-skills");
     fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&skills).unwrap();
     fs::write(home.join(".gitconfig"), b"[user]\n").unwrap();
-    for path in [&home, &home.join(".gitconfig")] {
+    for path in [&home, &home.join(".gitconfig"), &skills] {
         set_owner(path, lease_uid, lease_uid).unwrap();
     }
     chmod(&home, 0o700);
     chmod(&home.join(".gitconfig"), 0o600);
+    chmod(&skills, 0o700);
     // 租約 UID 必須能穿越暫存根，否則探針在 root 視角之外讀不到自己的 HOME。
     chmod(&root, 0o755);
     fs::write(
@@ -1474,6 +1479,27 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     thala_daemon::platform::unix::apply_container_job_credentials(&mut cmd, lease_uid, lease_uid);
+    let command = format!(
+        "program={:?} args={:?} uid={} gid={}",
+        cmd.get_program(),
+        cmd.get_args().collect::<Vec<_>>(),
+        lease_uid,
+        lease_uid
+    );
+    let path_details = [&root, &home, &home.join(".gitconfig"), &skills]
+        .iter()
+        .map(|path| match fs::symlink_metadata(path) {
+            Ok(metadata) => format!(
+                "{path:?}: uid={} gid={} mode={:#o}",
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode() & 0o7777
+            ),
+            Err(error) => format!("{path:?}: metadata error: {error}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    cmd.stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn probe");
     writeln!(
         child.stdin.take().unwrap(),
@@ -1482,7 +1508,13 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
     )
     .unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.status.success(),
+        "probe failed: {command}; paths: {path_details}; status={:?}; stdout={:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let before: Value = serde_json::from_slice(&output.stdout).unwrap();
     thala_store::write::record_isolation_probe(
         &fixture.connection,

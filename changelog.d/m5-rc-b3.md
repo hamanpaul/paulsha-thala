@@ -14,3 +14,4 @@
 - The passing worktree-exec gate fixture registers its entry module under the pinned package name, allowing the gate's measured package evidence and candidate build binding to be verified.
 - Core-kill regression fixture identifies the INJ-01 builder as Claude Haiku; claim fixture regression retains the driver-required candidate-ref authorization.
 - INJ Pi fake harness reports non-zero native Argon usage so the trial envelope can attribute and observe frozen model/profile usage.
+- Core-kill precondition diagnostics tolerate a claim projection that is not yet present; INJ-04 authorization concurrency matches its three active claims.

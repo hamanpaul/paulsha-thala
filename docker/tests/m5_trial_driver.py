@@ -623,7 +623,7 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
                 record["spec"]["scope"] = "one fake pi Vertex job on the inject branch; never pushed"
             record["spec"]["jev_fields"]["agent_model_context"] = record["authorization"]["allowed_agent_models"]
         if scenario == "INJ-04":
-            record["authorization"]["max_concurrent_jobs_global"] = 4
+            record["authorization"]["max_concurrent_jobs_global"] = 3
             record["authorization"]["max_concurrent_jobs_per_subscription"] = 3
         if scenario == "INJ-03":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate", "merge", "create_candidate_ref", "delete_branch"]
@@ -1648,15 +1648,16 @@ def _run_core_kill(args, ctl):
                     'claim': current_view,
                     'discovery': before.get('discovery'),
                     'budgets': before.get('budgets'),
-                    'actions': (current_view.get('rendered') or {}).get('actions'),
+                    'actions': ((current_view.get('rendered') or {}).get('actions')
+                                if isinstance(current_view, dict) else None),
                     'active_jobs': status.get('active_jobs'),
                     'runtime_tick': {key: (runtime.get('tick') or {}).get(key)
                                      for key in ('open_claims', 'live_jobs', 'live_worktrees')},
                     'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
                                         'open': row.get('closed_seq') is None}
                                        for row in runtime.get('gates', [])],
-                    'pending_launch': current_view.get('pending_launch'),
-                    'launch_refusals': current_view.get('launch_refusals'),
+                    'pending_launch': current_view.get('pending_launch') if isinstance(current_view, dict) else None,
+                    'launch_refusals': current_view.get('launch_refusals') if isinstance(current_view, dict) else None,
                     'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
                                      'remaining': row.get('remaining')}
                                     for row in runtime.get('api_budgets', [])

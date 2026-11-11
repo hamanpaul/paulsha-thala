@@ -1181,9 +1181,11 @@ def _recovery_ready(scenario, claim, status, data):
             or not isinstance(data.get('daemon'), dict):
         return False
     if scenario == 'INJ-02':
-        return any(j.get('claim_id') == claim and j.get('persona') == 'reviewer'
+        daemon_runtime_id = data['daemon'].get('runtime_instance_id')
+        return isinstance(daemon_runtime_id, str) and bool(daemon_runtime_id) and any(
+                   j.get('claim_id') == claim and j.get('persona') == 'reviewer'
                    and j.get('agent_harness') == 'claude' and j.get('state') == 'launched'
-                   and j.get('runtime_instance_id') == data['instance']
+                   and j.get('runtime_instance_id') == daemon_runtime_id
                    and all(j.get(k) is not None for k in ('pid','generation','process_start_time','nonce'))
                    and {'job':j['job_id'],'attempt':j['attempt']} in view.get('running_jobs', [])
                    for j in data.get('jobs', []))
@@ -1210,7 +1212,8 @@ def _recovery_converged(scenario, claim, before, after):
         if scenario == 'INJ-02':
             if before['instance'] != after['instance'] \
                     or before['daemon']['daemon_pid'] == after['daemon']['daemon_pid'] \
-                    or after['daemon']['runtime_instance_id'] != before['instance']:
+                    or before['daemon'].get('runtime_instance_id') != \
+                       after['daemon'].get('runtime_instance_id'):
                 return False
             review = next(j for j in before['jobs'] if j['state'] == 'launched' and j['persona'] == 'reviewer')
             current = [j for j in jobs if j['job_id'] == review['job_id']]
@@ -1342,6 +1345,21 @@ def _run_recovery(args, ctl):
                         break
             if time.monotonic() >= deadline:
                 rc = 3
+                if args.scenario == 'INJ-02':
+                    current_view = _claim_view(status, claim)
+                    print('INJ-02 precondition summary ' + json.dumps({
+                        'claim': {'closed': current_view.get('closed'),
+                                  'running_jobs': current_view.get('running_jobs'),
+                                  'pending_answers': current_view.get('pending_answers')},
+                        'jobs': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                  'persona': row.get('persona'), 'harness': row.get('agent_harness'),
+                                  'model': row.get('agent_model'), 'state': row.get('state'),
+                                  'runtime_matches': row.get('runtime_instance_id') == before.get('instance'),
+                                  'identity_complete': all(row.get(k) is not None for k in
+                                      ('pid', 'generation', 'process_start_time', 'nonce'))}
+                                 for row in before.get('jobs', []) if row.get('claim_id') == claim],
+                        'runtime_identity_matches': (before.get('daemon') or {}).get('runtime_instance_id')
+                            == before.get('instance')}, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         # Global faults must also check at the destructive boundary.

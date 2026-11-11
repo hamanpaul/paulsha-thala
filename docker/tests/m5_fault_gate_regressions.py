@@ -3816,7 +3816,8 @@ class RecoveryDriverTests(unittest.TestCase):
                   expected_target_commit='a'*40, expected_result_id='c'*40, strategy='merge_commit',
                   expected_source_commit='d'*40, result_kind=None)
         self.ready = dict(jobs=[dict(self.job)], results=[], leases=[], exits=[],
-                          instance='instance-1', daemon={'daemon_pid': 44, 'runtime_instance_id':'instance-1'},
+                          instance='init-instance-1' if scenario == 'INJ-02' else 'instance-1',
+                          daemon={'daemon_pid': 44, 'runtime_instance_id':'instance-1'},
                           intents=[intent], git_operations=[op], target='a'*40,
                           cas={'operation':'merge-own', 'instance':'instance-1'}, questions=[], closure=None)
         self.restarted = json.loads(json.dumps(self.ready))
@@ -3844,6 +3845,14 @@ class RecoveryDriverTests(unittest.TestCase):
             self.spec['readback'] = [{'body':self.ready},{'body':self.final}]
         self.env['THALA_IMAGE'] = TEST_IMAGE_ID
         self.answers[' '.join(inspect(self.claim, 'job-injected@1'))] = inspected('reviewer', LAUNCHED)
+
+    def test_recovery_ready_uses_daemon_runtime_id_not_init_container_id(self):
+        self.prepare('INJ-02')
+        status = {'claims': [claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])]}
+        self.assertNotEqual(self.ready['instance'], self.ready['daemon']['runtime_instance_id'])
+        self.assertTrue(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
+        self.ready['daemon']['runtime_instance_id'] = 'different-runtime'
+        self.assertFalse(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
 
     def test_m5_inj02_daemon_sigkill_during_review_keeps_instance(self):
         self.prepare('INJ-02')

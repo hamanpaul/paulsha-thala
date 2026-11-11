@@ -7,3 +7,4 @@
 - The fake freeze now maps the injection driver's own workflow commands to their documented counted or not-counted classes so the operator audit can detect only real unclassified actions.
 - Failed operator-audit checks emit only shape, count, and normalized command names to keep diagnosis useful without printing operation IDs or flag values.
 - Core-kill fixture 先在 claim 仍 active 時 drain 並將無 claim 的 drain 記為 ManualRetry，再結案 claim；cancel 依既有 claim 綁定分類，最終 operator audit 仍拒絕其他未分類操作。
+- INJ-02 recovery driver 以 daemon runtime ID 比對 reviewer job，並在 daemon SIGKILL 後確認 daemon runtime ID 保持不變；init container ID 繼續獨立驗證。

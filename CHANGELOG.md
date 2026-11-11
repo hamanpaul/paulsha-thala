@@ -7,6 +7,9 @@
 ## [Unreleased]
 
 ### Added
+- M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。
+- M5 WP18 B-3：GC fault fixture 在確認 active-job 拒絕後釋放假 builder，並辨識 product 回傳的純文字拒絕原因，避免測試停留於 fixture 前置階段。
+- M5 WP18 B-3：GC fixture 在狀態投影標示 stale 時，以唯讀 store closure 與 active-job 狀態共同確認 claim 收斂。
 - M5 WP18 B-3：未指定 runtime 容器時，F-SEC2 使用受控的暫存 prod 容器取得安全設定快照，避免檢查不存在的固定名稱。
 - M5 WP18 B-3：F-SEC2 將 Docker capability 的 `CAP_` 前綴正規化後再與 baseline 比對。
 - M5 多 claim 並行自我開發試跑（`feature/m5-core`）：規格 `docs/m5-spec.md` 暫定版（r5，owner 裁決 m5-owner-1～26 已寫入）；工作包依規格 §13 推進，完整條目由 WP19 定稿。

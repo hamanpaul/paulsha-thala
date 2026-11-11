@@ -839,6 +839,32 @@ def gc_jobs(case: str = "F-GC2") -> int:
     return _run_mode(case, "gc-jobs", body)
 
 
+def gc_closed(case: str = "F-GC2") -> int:
+    """Read the claim's durable closure directly when its status projection is stale."""
+    def body():
+        database = STATE_DIR / "state.db"
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5,
+                                                isolation_level=None)) as connection:
+            row = connection.execute("SELECT closure_kind FROM claims WHERE claim_id=?",
+                                     (GC_CLAIM,)).fetchone()
+        if row is None:
+            raise _Failure("claim closure 讀回失敗")
+        return f"closed={str(row[0] is not None).lower()}"
+    return _run_mode(case, "gc-closed", body)
+
+
+def gc_release(case: str = "F-GC2") -> int:
+    """Release the held fake builder after the active-job refusal was observed."""
+    def body():
+        release = Path(GC_RELEASE)
+        release.parent.mkdir(parents=True, exist_ok=True)
+        release.touch(mode=0o644, exist_ok=True)
+        release.chmod(0o644)
+        _own_uid(release, CORE)
+        return "builder released"
+    return _run_mode(case, "gc-release", body)
+
+
 def gc_object(case: str = "F-GC2", oid: str | None = None) -> int:
     """Plant an unreachable loose object, or fail if a planted object was pruned."""
     def body():
@@ -1648,8 +1674,14 @@ class _GcRun(_Inj12Run):
             if status["active_jobs"] != 0 or status["pending_git_operations"] != 0:
                 return False
             view = self.claim_view(GC_CLAIM)
-            return (isinstance(view, dict) and view.get("closed") is True
-                    and view.get("running_jobs") == [])
+            if not isinstance(view, dict) or view.get("running_jobs") != []:
+                return False
+            if view.get("closed") is True:
+                return True
+            result = self.exec("gc-closed")
+            return (result.returncode == 0
+                    and re.search(rf"^{re.escape(self.case)} closed=true$", result.stdout, re.MULTILINE)
+                    is not None)
         self.poll("claim 未結束", ready)
 
     def confirm_exit_gate(self) -> None:
@@ -1693,8 +1725,12 @@ class _GcRun(_Inj12Run):
         self.add_inputs()
         self.initialize(image_id)
         self.seed_repo(image_id, tree, pack)
-        self.materialize(image_id)
+        # The fake-freeze generator verifies that the seeded base refs still
+        # point at the image source tree. Materializing the unit gate commits
+        # onto those refs, so generate the bundle before adding that test-only
+        # commit.
         self.write_bundle(self.generate(image_id))
+        self.materialize(image_id)
         self.attach_inputs()
         self.boot_env = ("--env", "THALA_CLAUDE_BIN=" + str(GC_DIR / "claude"))
         self.boot(image_id)
@@ -1707,6 +1743,7 @@ class _GcRun(_Inj12Run):
         self.refuse("active_jobs")
         self.retained(oid)
         self.cancel_claim()
+        self.expect(self.exec("gc-release"), "gc-release", "釋放測試 builder")
         self.wait_idle()
         self.expect(self.exec("gc-branch"), "gc-branch", "留下未登記分支")
         self.confirm_exit_gate()
@@ -1927,7 +1964,9 @@ def aud6_fixture(release: str, test: str, case: str) -> int:
 
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
                    "pause": pause, "inside": inside, "runtime-pids": runtime_pids,
-                   "gc-material": gc_material, "gc-jobs": gc_jobs, "gc-object": gc_object,
+                   "gc-material": gc_material, "gc-jobs": gc_jobs, "gc-closed": gc_closed,
+                   "gc-release": gc_release,
+                   "gc-object": gc_object,
                    "gc-branch": gc_branch, "exit-gate": exit_gate}
 
 # F-RC4 / --rc-subset. The frozen list comes from `thala trial freeze status`.

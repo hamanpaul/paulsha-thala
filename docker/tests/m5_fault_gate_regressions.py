@@ -402,6 +402,13 @@ sys.exit(response['rc'])
         self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
         self.assertFalse(self.out.exists())
 
+    def test_gc_readback_classifies_plain_active_job_refusal(self):
+        self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nactive_jobs\n".encode()),
+                         "（active_jobs）")
+        self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nexit_gate_not_pass\n".encode()),
+                         "（exit_gate_not_pass）")
+        self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nopaque\n".encode()), "")
+
     def test_gc_readback_failed_snapshot_stops_before_readback_evidence(self):
         self.answers[" ".join(READBACK)] = {
             "rc": 3, "stdout": "REFUSED 受管 repo 快照失敗\\n"}
@@ -918,7 +925,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(record["workflow"], template["workflow"])
         self.assertEqual(record["spec"]["goal"],claim)
 
-    def test_other_injection_claims_keep_their_default_claude_model_pair(self):
+    def test_other_injection_claims_pin_the_independent_argon_reviewer_context(self):
         claim = self.arrange("INJ-02", fake=True)
         with patch.dict(os.environ, self.env, clear=True):
             bundle = self.module._load_bundle(True)
@@ -929,7 +936,7 @@ class TrialDriverTests(unittest.TestCase):
         record = json.loads((self.claims_dir / f"{claim}.json").read_text(encoding="utf-8"))
         expected = [
             {"harness": "claude", "model": "claude-haiku-5-5"},
-            {"harness": "claude", "model": "claude-sonnet-5-5"},
+            {"harness": "pi", "model": "gemini-4-argon"},
         ]
         self.assertEqual(record["authorization"]["allowed_agent_models"], expected)
         self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], expected)
@@ -1760,13 +1767,14 @@ def gc_fail(residual=1):
 
 def gc_steps(case):
     head = (["image inspect"] * 2 + ["config"] + ["volume create"] * 6
-            + ["boot", "init-ready", "stop", "rm", "prepare", "gc-material", "generate", "boot",
+            + ["boot", "init-ready", "stop", "rm", "prepare", "generate", "gc-material", "boot",
                "core-ready"]
             + ["gc-jobs"] * 2)
     if case == "F-GC2":
-        middle = ["gc-object", "gc-object", "gc-branch", "gc-object", "gc-object"]
+        middle = ["gc-object", "gc-object", "gc-release", "gc-closed", "gc-branch",
+                  "gc-object", "gc-object"]
     else:
-        middle = ["gc-object", "gc-readback", "gc-object", "gc-branch",
+        middle = ["gc-object", "gc-readback", "gc-object", "gc-release", "gc-closed", "gc-branch",
                   "gc-object", "gc-readback", "gc-object"]
     return head + middle + ["rm -f"] * 5 + ["volume rm"] * 6
 
@@ -1814,6 +1822,8 @@ class FaultGateGcHostTests(unittest.TestCase):
             "gc-jobs": {"stdout": f"{case} builders=1\nOK {case} gc-jobs\n"},
             "gc-branch": {"stdout": f"{case} {self.module.GC_BRANCH}\nOK {case} gc-branch\n"},
             "gc-material": {"stdout": f"{case} claim={GC_CLAIM}\nOK {case} gc-material\n"},
+            "gc-release": {"stdout": f"{case} builder released\nOK {case} gc-release\n"},
+            "gc-closed": {"stdout": f"{case} closed=true\nOK {case} gc-closed\n"},
             "config": {"stdout": json.dumps(GC_CONFIG)},
             "gc-object": [{"stdout": oid_line}, {"stdout": kept}, {"stdout": oid_line}, {"stdout": kept}],
             "gc-readback": [{"rc": 3, "stdout": "active_jobs\n"},
@@ -1826,7 +1836,8 @@ class FaultGateGcHostTests(unittest.TestCase):
             "exec status --json": [
                 {"rc": 0, "stdout": gc_ok({"claims": [], "runtime": {"gates": []}})},
                 {"rc": 0, "stdout": gc_ok(gc_claims(False, [{"job": "job-1", "attempt": 1}]))},
-                {"rc": 0, "stdout": gc_ok(gc_claims(True, []))}],
+                # Durable closure is present, but the rendered projection may still be stale.
+                {"rc": 0, "stdout": gc_ok(gc_claims(False, []))}],
             "exec drain status --json": [
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
@@ -1948,8 +1959,8 @@ class FaultGateGcHostTests(unittest.TestCase):
                 self.assertEqual(daemon["paths"], GC_CONFIG["paths"])
                 self.assertNotIn("--lane", sum((call["argv"] for call in self.logged()), []))
                 self.assertEqual([argv[-1] for argv in self.calls_for("rm -f")],
-                                 [name + "-config", name, name + "-prepare", name + "-material",
-                                  name + "-freeze"])
+                                 [name + "-config", name, name + "-prepare", name + "-freeze",
+                                  name + "-material"])
 
     def test_builder_never_running_does_not_open_drain(self):
         self.docker.spec["gc-jobs"] = {"stdout": "F-GC2 builders=0\nOK F-GC2 gc-jobs\n"}
@@ -2474,6 +2485,19 @@ class FaultGateContainerTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertIn("F-GC2 builders=1", output)
         self.assertEqual(output.splitlines().count("OK F-GC2 gc-jobs"), 1)
+
+    def test_gc_closed_reads_only_the_durable_claim_closure(self):
+        with sqlite3.connect(self.db) as database:
+            database.execute("CREATE TABLE claims (claim_id TEXT PRIMARY KEY, closure_kind TEXT)")
+            database.execute("INSERT INTO claims VALUES (?,?)", ("m5-gc-cohort", "reject"))
+        rc, output = self.run_case(self.module.gc_closed, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("F-GC2 closed=true", output)
+        with sqlite3.connect(self.db) as database:
+            database.execute("UPDATE claims SET closure_kind=NULL WHERE claim_id=?", ("m5-gc-cohort",))
+        rc, output = self.run_case(self.module.gc_closed, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("F-GC2 closed=false", output)
 
     def test_gc_object_remains_until_git_gc_prunes_it(self):
         self.complete_volumes()

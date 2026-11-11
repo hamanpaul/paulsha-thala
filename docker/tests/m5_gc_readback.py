@@ -46,6 +46,14 @@ def _missing_report_line(stdout: bytes) -> bytes | None:
 
 def _refusal_reason(stdout: bytes) -> str:
     """Name the product refusal (doctor --exit-gate verdict) so callers can tell it apart."""
+    # The product's refusal path can be a plain, stable reason token rather
+    # than a JSON payload. Preserve that evidence before trying the OK-path
+    # JSON shape below.
+    lines = {line.strip().decode("utf-8", errors="ignore") for line in stdout.splitlines()}
+    if "active_jobs" in lines:
+        return "（active_jobs）"
+    if "exit_gate_not_pass" in lines:
+        return "（exit_gate_not_pass）"
     _, _, raw = stdout.partition(b"\n")
     try:
         verdict = json.loads(raw).get("verdict")

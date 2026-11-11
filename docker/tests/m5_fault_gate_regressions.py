@@ -3973,6 +3973,8 @@ class CoreKillDriverTests(unittest.TestCase):
         self.restarted['core'].update(pid=88, process_start_time=8, nonce='core-2')
         self.final = json.loads(json.dumps(self.restarted))
         self.final['jobs'][0].update(state='terminal', terminal_collected=1)
+        self.final['claim_closure'] = {'closure_kind':'reject', 'closure_seq':99}
+        self.final['active_jobs'] = 0
         self.final['results'] = [dict(self.result, acceptance='applied', outcome='completed', mismatch_json=None)]
         self.final['ledger'] += [dict(self.ledger[1], kind='settle', amount=4,
                                      settlement_key='job-injected:1:terminal'),
@@ -3984,7 +3986,7 @@ class CoreKillDriverTests(unittest.TestCase):
         self.answers['exec trial reservation audit'] = [ok_json([self.audit]), ok_json([self.final_audit])]
         own = claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])
         self.answers[' '.join(STATUS)] = [ok_json({'claims':[own], 'active_jobs':1}),
-            ok_json({'claims':[dict(own,closed=True,running_jobs=[])], 'active_jobs':0})]
+            ok_json({'claims':[dict(own,closed=False,running_jobs=[],view_stale=True)]})]
         self.spec.update(readback=[{'body':self.ready},{'body':self.restarted},{'body':self.final}],
                          **{'kill-core':{}})
 
@@ -4193,12 +4195,14 @@ class CoreKillMaterialTests(unittest.TestCase):
         self.module.RUNTIME = self.root / 'runtime'
         with sqlite3.connect(self.module.DB) as db:
             db.executescript("""
-CREATE TABLE jobs(job_id,attempt,claim_id);
+CREATE TABLE jobs(job_id,attempt,claim_id,state);
 CREATE TABLE job_results(job_id,attempt);
 CREATE TABLE uid_leases(job_id,attempt);
 CREATE TABLE evidence(origin_job_id,origin_attempt,claim_id);
 CREATE TABLE budget_ledger(reservation_id,kind,job_id,attempt,seq);
-INSERT INTO jobs VALUES ('own-job',1,'own'),('other-job',1,'cohort');
+CREATE TABLE claims(claim_id,closure_kind,closure_seq);
+INSERT INTO claims VALUES ('own','reject',5);
+INSERT INTO jobs VALUES ('own-job',1,'own','launched'),('other-job',1,'cohort','queued');
 INSERT INTO budget_ledger VALUES ('own-reserve','reserve',NULL,NULL,1),
  ('own-reserve','bind','own-job',1,2),('other-reserve','reserve',NULL,NULL,3),
  ('other-reserve','bind','other-job',1,4);
@@ -4208,6 +4212,8 @@ INSERT INTO budget_ledger VALUES ('own-reserve','reserve',NULL,NULL,1),
         self.assertEqual([j['job_id'] for j in data['jobs']],['own-job'])
         self.assertEqual([r['kind'] for r in data['ledger']],['reserve','bind'])
         self.assertEqual({r['reservation_id'] for r in data['ledger']},{'own-reserve'})
+        self.assertEqual(data['claim_closure'],{'closure_kind':'reject','closure_seq':5})
+        self.assertEqual(data['active_jobs'],2)
         self.assertEqual(data['core'],{'pid':123,'nonce':'core'})
         self.assertEqual(data['instance'],'same')
         self.assertEqual(Path(self.module.DB).read_bytes(),before)

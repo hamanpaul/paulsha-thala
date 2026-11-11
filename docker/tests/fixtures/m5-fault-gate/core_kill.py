@@ -82,6 +82,12 @@ def readback(value):
             '(SELECT b.reservation_id FROM budget_ledger b JOIN jobs j '
             'ON j.job_id=b.job_id AND j.attempt=b.attempt WHERE j.claim_id=?) '
             'ORDER BY l.seq', (value['claim'],))]
+        closure = db.execute(
+            'SELECT closure_kind, closure_seq FROM claims WHERE claim_id=?',
+            (value['claim'],)).fetchone()
+        data['claim_closure'] = dict(closure) if closure else None
+        data['active_jobs'] = db.execute(
+            "SELECT count(*) FROM jobs WHERE state IN ('queued','launched')").fetchone()[0]
     return data
 
 

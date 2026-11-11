@@ -1546,10 +1546,20 @@ def _run_core_kill(args, ctl):
         while True:
             status = _status(ctl)
             view = _claim_view(status,claim)
-            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
+            state = call('readback')
+            closure = state.get('claim_closure')
+            active_jobs = state.get('active_jobs')
+            if view and not view.get('running_jobs') and isinstance(closure, dict) \
+                    and closure.get('closure_kind') == 'reject' and active_jobs == 0:
                 break
             if time.monotonic() >= deadline:
-                raise _Failure('注入 claim 尚未結案／收取')
+                summary = {'active_jobs': active_jobs, 'claim_closure': closure,
+                           'claim': {'closed': view.get('closed'),
+                                     'running_jobs': view.get('running_jobs')}} if view else {
+                                         'active_jobs': active_jobs, 'claim_closure': closure,
+                                         'claim': None}
+                raise _Failure('注入 claim 尚未結案／收取 ' +
+                               json.dumps(summary, ensure_ascii=False, sort_keys=True))
             time.sleep(POLL_INTERVAL_S)
         code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
         if code or heading != OK_HEADING:

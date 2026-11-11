@@ -3867,6 +3867,9 @@ class RecoveryDriverTests(unittest.TestCase):
         self.assertTrue(self.records()[0]['operator_audit_clean'])
         self.assertEqual(self.records()[0]['lost_jobs'], 0)
         self.assertEqual(self.records()[0]['exit_gate'], 'pass')
+        submitted = json.loads((self.claims_dir / (self.claim + '.json')).read_text())
+        self.assertEqual(submitted['authorization']['max_concurrent_jobs_global'], 3)
+        self.assertEqual(submitted['authorization']['max_concurrent_jobs_per_subscription'], 1)
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
         self.prepare('INJ-03')

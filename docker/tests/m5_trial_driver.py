@@ -602,6 +602,11 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
             record["authorization"]["allowed_agent_models"] = route_models
             record["authorization"]["api_fallback"] = "allowed_after_subscriptions"
             record["spec"]["jev_fields"]["agent_model_context"] = route_models
+        if scenario in ("INJ-02", "INJ-03"):
+            # Workspace capacity is derived from this authorization limit; keep
+            # three sequential stage worktrees while the runtime config stays serial.
+            record["authorization"]["max_concurrent_jobs_global"] = 3
+            record["authorization"]["max_concurrent_jobs_per_subscription"] = 1
         if scenario == "INJ-09":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate","merge","resync","create_candidate_ref","delete_branch"]
             record["spec"]["acceptance_criteria"].append(dict(id="AC-3",statement="integration gate passes",verification={"machine_gate":{"gate":"integration"}},gherkin=[]))
@@ -1354,12 +1359,38 @@ def _run_recovery(args, ctl):
                         'jobs': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
                                   'persona': row.get('persona'), 'harness': row.get('agent_harness'),
                                   'model': row.get('agent_model'), 'state': row.get('state'),
-                                  'runtime_matches': row.get('runtime_instance_id') == before.get('instance'),
+                                  'runtime_matches': row.get('runtime_instance_id') ==
+                                      (before.get('daemon') or {}).get('runtime_instance_id'),
                                   'identity_complete': all(row.get(k) is not None for k in
                                       ('pid', 'generation', 'process_start_time', 'nonce'))}
                                  for row in before.get('jobs', []) if row.get('claim_id') == claim],
-                        'runtime_identity_matches': (before.get('daemon') or {}).get('runtime_instance_id')
-                            == before.get('instance')}, ensure_ascii=False, sort_keys=True), flush=True)
+                        'runtime_identity_matches': bool((before.get('daemon') or {}).get('runtime_instance_id')),
+                        'selection': {key: {
+                            'reason': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('reason'),
+                            'selected': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('selected'),
+                            'refusal': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('refusal'),
+                            'candidates': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('candidates'),
+                            'api_budget_remaining': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('api_budget_remaining'),
+                            'api_estimate': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('api_estimate'),
+                            'tier': (((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('tier') or {}),
+                            'excluded': [{'harness': item[0].get('harness'), 'model': item[0].get('model'),
+                                          'reason': item[1]}
+                                         for item in (((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('excluded') or [])]}
+                            for key in ('build', 'review')},
+                        'actions': (current_view.get('rendered') or {}).get('actions'),
+                        'active_jobs': status.get('active_jobs'),
+                        'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                                         'remaining': row.get('remaining')}
+                                        for row in (status.get('runtime') or {}).get('api_budgets', [])
+                                        if isinstance(row, dict)],
+                        'agent_availability': [
+                            {'harness': (row.get('agent_model') or {}).get('harness'),
+                             'model': (row.get('agent_model') or {}).get('model'),
+                             'decision': row.get('decision'),
+                             'login': (row.get('discovery') or {}).get('login'),
+                             'models': (row.get('discovery') or {}).get('available_models')}
+                            for row in (status.get('runtime') or {}).get('agents', []) if isinstance(row, dict)]},
+                        ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         # Global faults must also check at the destructive boundary.
@@ -1580,14 +1611,22 @@ def _run_core_kill(args, ctl):
                            'claim': _claim_view(status, claim),
                            'discovery': before.get('discovery'),
                            'budgets': before.get('budgets'),
-                           'agent_availability': [
+                           'actions': (current_view.get('rendered') or {}).get('actions'),
+                        'active_jobs': status.get('active_jobs'),
+                        'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                                         'remaining': row.get('remaining')}
+                                        for row in (status.get('runtime') or {}).get('api_budgets', [])
+                                        if isinstance(row, dict)],
+                        'agent_availability': [
                                {'harness': (row.get('agent_model') or {}).get('harness'),
                                 'model': (row.get('agent_model') or {}).get('model'),
                                 'decision': row.get('decision'),
                                 'login': (row.get('discovery') or {}).get('login'),
                                 'models': (row.get('discovery') or {}).get('available_models')}
                                for row in runtime.get('agents', []) if isinstance(row, dict)],
-                           'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                           'actions': (current_view.get('rendered') or {}).get('actions'),
+                        'active_jobs': status.get('active_jobs'),
+                        'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
                                             'remaining': row.get('remaining')}
                                            for row in runtime.get('api_budgets', [])
                                            if isinstance(row, dict)]}
@@ -2316,6 +2355,9 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
         if scenario in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05',
                         'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10'):
             _provider_config(config)
+        if scenario in ('INJ-02', 'INJ-03'):
+            # Authorization carries workspace slots; runtime concurrency remains one.
+            config['concurrency_limits']['global'] = 1
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.setdefault('inherited_env',{})['THALA_FAKE_SCENARIO'] = '/claim/m5-inj/discovery.json'

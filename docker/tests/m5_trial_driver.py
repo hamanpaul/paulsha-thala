@@ -2102,7 +2102,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
     """m5.sh entry. Disposable ci-test runtime; never starts the release image.
 
     Reuse WP17-15's volume initialization, source pack and fake-freeze generator.
-    Keep failed runs intact; print JSONL before retiring a successful run.
+    Always retire owned Docker resources; failures retain only host-side evidence.
     """
     import shutil
     import tempfile
@@ -2112,11 +2112,17 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
     if tamper and scenario != 'INJ-06':
         raise ValueError('tamper 僅限 INJ-06')  # True＝改 witness 列，'job'＝刪 job 列
     directory = Path(tempfile.mkdtemp(prefix='thala-m5-injection-', dir=os.environ.get('TMPDIR')))
+    evidence_dir = Path(tempfile.mkdtemp(prefix='thala-m5-injection-evidence-', dir=directory.parent))
     if evidence is not None:
-        evidence.update(records=[], driver_returncode=None, output='', directory=str(directory))
+        evidence.update(records=[], driver_returncode=None, output='', directory=str(evidence_dir))
     env = {key: value for key, value in os.environ.items() if key in helpers.DOCKER_ENVIRONMENT}
     env.update(HOME=str(directory), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
     run = helpers._Inj12Run('docker', env, 'F-INJ-12', directory)
+    run.evidence = evidence_dir
+    succeeded = False
+    preserve_evidence = False
+    failure = None
+    success_line = None
     try:
         release_id, release_labels = helpers._pin_image('docker', env, release, 'ci-release', 'release')
         test_id, test_labels = helpers._pin_image('docker', env, test, 'ci-test', 'test')
@@ -2222,65 +2228,77 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             finally:
                 os.environ.clear()
                 os.environ.update(saved)
-            errors = run.cleanup()
-            if errors:
-                raise _Failure('；'.join(errors))
-            shutil.rmtree(directory)
-            print('PASS '+case+' '+(CZ6_FIXTURE if case=='F-CZ6' else helpers.C7_CASES[case]), flush=True)
-            return 0
-        result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
-                                 '--fake', '--scenario', scenario, '--out', str(run.evidence),
-                                 '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
-                                env=run.ctl_env, text=True, capture_output=True, check=False, timeout=1200 if scenario == 'INJ-04' else 600 if scenario in ('INJ-05','INJ-08') else 360)
-        driver_output = result.stdout + result.stderr
-        if evidence is not None:
-            evidence.update(driver_returncode=result.returncode, output=driver_output)
-        print(driver_output, end='', flush=True)
-        path = run.evidence / 'faults/fixture.jsonl'
-        if path.is_file():
-            jsonl = path.read_text()
-            if evidence is not None:
-                evidence['jsonl'] = jsonl
-            print(jsonl, end='', flush=True)
-            records = [json.loads(line) for line in jsonl.splitlines()]
-            if evidence is not None:
-                evidence['records'] = records
+            success_line = 'PASS '+case+' '+(CZ6_FIXTURE if case=='F-CZ6' else helpers.C7_CASES[case])
+            succeeded = True
         else:
-            records = []
-        if tamper:
-            return 0
-        if result.returncode:
-            raise _Failure(f'driver 退出碼 {result.returncode}')
-        expected_records = 3 if scenario == 'INJ-04' else 1
-        if len(records) != expected_records or any(
-                not isinstance(record, dict)
-                or record.get('scenario') != CASES[scenario].kind
-                or not isinstance(record.get('claim'), str) or not record['claim']
-                or not isinstance(record.get('lane_id'), str) or not record['lane_id']
-                or type(record.get('precondition_met')) is not bool
-                or record['precondition_met'] is not True
-                or type(record.get('converged_unix')) is not int
-                or record['converged_unix'] <= 0
-                or type(record.get('exit_gate')) is not str
-                or record['exit_gate'] != 'pass'
-                or type(record.get('lost_jobs')) is not int
-                or record['lost_jobs'] != 0
-                or type(record.get('witness_consistent')) is not bool
-                or record['witness_consistent'] is not True
-                or type(record.get('operator_audit_clean')) is not bool
-                or record['operator_audit_clean'] is not True
-                for record in records):
-            raise _Failure('注入 JSONL 無法判讀')
-        errors = run.cleanup()
-        if errors:
-            raise _Failure('；'.join(errors))
-        shutil.rmtree(directory)
+            result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--mode', 'fault',
+                                     '--fake', '--scenario', scenario, '--out', str(run.evidence),
+                                     '--run-id', 'fixture', '--thala-ctl', str(helpers.THALA_CTL)],
+                                    env=run.ctl_env, text=True, capture_output=True, check=False,
+                                    timeout=1200 if scenario == 'INJ-04' else 600 if scenario in ('INJ-05','INJ-08') else 360)
+            driver_output = result.stdout + result.stderr
+            if evidence is not None:
+                evidence.update(driver_returncode=result.returncode, output=driver_output)
+            print(driver_output, end='', flush=True)
+            path = run.evidence / 'faults/fixture.jsonl'
+            if path.is_file():
+                jsonl = path.read_text()
+                if evidence is not None:
+                    evidence['jsonl'] = jsonl
+                print(jsonl, end='', flush=True)
+                records = [json.loads(line) for line in jsonl.splitlines()]
+                if evidence is not None:
+                    evidence['records'] = records
+            else:
+                records = []
+            if tamper:
+                preserve_evidence = True
+                succeeded = True
+            else:
+                if result.returncode:
+                    raise _Failure(f'driver 退出碼 {result.returncode}')
+                expected_records = 3 if scenario == 'INJ-04' else 1
+                if len(records) != expected_records or any(
+                        not isinstance(record, dict)
+                        or record.get('scenario') != CASES[scenario].kind
+                        or not isinstance(record.get('claim'), str) or not record['claim']
+                        or not isinstance(record.get('lane_id'), str) or not record['lane_id']
+                        or type(record.get('precondition_met')) is not bool
+                        or record['precondition_met'] is not True
+                        or type(record.get('converged_unix')) is not int
+                        or record['converged_unix'] <= 0
+                        or type(record.get('exit_gate')) is not str
+                        or record['exit_gate'] != 'pass'
+                        or type(record.get('lost_jobs')) is not int
+                        or record['lost_jobs'] != 0
+                        or type(record.get('witness_consistent')) is not bool
+                        or record['witness_consistent'] is not True
+                        or type(record.get('operator_audit_clean')) is not bool
+                        or record['operator_audit_clean'] is not True
+                        for record in records):
+                    raise _Failure('注入 JSONL 無法判讀')
+                succeeded = True
     except (helpers._Failure, _Failure, OSError, ValueError, KeyError, subprocess.SubprocessError,
             KeyboardInterrupt) as error:
-        run.diagnostics()
-        print(f'FAIL {case} {error}；現場保留於 {directory}', flush=True)
+        failure = str(error)
+    finally:
+        if not succeeded:
+            run.diagnostics()
+        cleanup_errors = run.cleanup()
+        if cleanup_errors:
+            succeeded = False
+            failure = '；'.join(filter(None, [failure, *cleanup_errors]))
+        shutil.rmtree(directory, ignore_errors=True)
+        if succeeded and not preserve_evidence:
+            shutil.rmtree(evidence_dir, ignore_errors=True)
+
+    if not succeeded:
+        print(f'FAIL {case} {failure or "fixture failed"}；現場保留於 {evidence_dir}', flush=True)
         return 1
-    print(f'PASS {case} {helpers.C7_CASES.get(case, CASES[scenario].fixture)}', flush=True)
+    if success_line is not None:
+        print(success_line, flush=True)
+    elif not tamper:
+        print(f'PASS {case} {helpers.C7_CASES.get(case, CASES[scenario].fixture)}', flush=True)
     return 0
 
 

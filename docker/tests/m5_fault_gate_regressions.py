@@ -143,6 +143,11 @@ if args[:2] == ["volume", "rm"] and len(args) == 3:
 if args[:1] == ["run"]:
     name = args[args.index("--name") + 1]
     if "-d" in args:
+        for mount in args:
+            if mount.startswith("type=bind,src=") and ",dst=/etc/thala,readonly" in mount:
+                source = pathlib.Path(mount.split("src=", 1)[1].split(",dst=", 1)[0]) / "daemon.json"
+                if source.is_file():
+                    (STATE / "daemon-config.json").write_text(source.read_text())
         entry = respond("boot")
         if not entry.get("rc") or entry.get("leak"):
             live[name] = "running"
@@ -4560,6 +4565,16 @@ class InjectionContainerDispatchTests(unittest.TestCase):
             rc = self.module.container_fixture('release:tag', 'test:tag', case, evidence=evidence, tamper=tamper)
         return rc, stdout.getvalue()
 
+    def assert_failure_cleanup(self, output):
+        self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+        match = re.search(r'現場保留於 ([^\r\n]+)', output)
+        self.assertIsNotNone(match, output)
+        evidence_dir = Path(match.group(1))
+        self.assertTrue(evidence_dir.is_dir())
+        files = sorted(path.relative_to(evidence_dir).as_posix()
+                       for path in evidence_dir.rglob('*') if path.is_file())
+        self.assertIn(files, ([], ['faults/fixture.jsonl']))
+
     def test_only_ci_test_boots_and_actual_driver_result_controls_fixture_pass(self):
         rc, output = self.run_case('F-INJ-07')
         self.assertEqual(rc, 0, output)
@@ -4593,8 +4608,13 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(rc, 1, output)
         self.assertEqual(evidence['driver_returncode'], 4)
         self.assertEqual(len(evidence['records']), 3)
-        self.assertTrue(Path(evidence['directory']).exists())
-        self.assertTrue(self.docker.live())
+        self.assertEqual(self.docker.live(), {})
+        self.assertEqual(self.docker.volumes(), [])
+        evidence_dir = Path(evidence['directory'])
+        self.assertTrue(evidence_dir.is_dir())
+        self.assertEqual(sorted(path.relative_to(evidence_dir).as_posix()
+                                for path in evidence_dir.rglob('*') if path.is_file()),
+                         ['faults/fixture.jsonl'])
 
     def test_container_fixture_tamper_passes_env_and_preserves_scene(self):
         evidence = {}
@@ -4603,7 +4623,12 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertEqual(evidence['driver_returncode'], 4)
         self.assertTrue(Path(evidence['directory']).exists())
-        self.assertTrue(self.docker.live())
+        self.assertEqual(self.docker.live(), {})
+        self.assertEqual(self.docker.volumes(), [])
+        evidence_dir = Path(evidence['directory'])
+        self.assertEqual(sorted(path.relative_to(evidence_dir).as_posix()
+                                for path in evidence_dir.rglob('*') if path.is_file()),
+                         ['faults/fixture.jsonl'])
         self.assertEqual(len(self.driver_calls), 1)
         argv, options = self.driver_calls[0]
         self.assertEqual(options['env'].get('THALA_M5_INJ11_TAMPER'), '1')
@@ -4616,7 +4641,12 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertEqual(evidence['records'][0]['lost_jobs'], 1)
         self.assertTrue(Path(evidence['directory']).exists())
-        self.assertTrue(self.docker.live())
+        self.assertEqual(self.docker.live(), {})
+        self.assertEqual(self.docker.volumes(), [])
+        evidence_dir = Path(evidence['directory'])
+        self.assertEqual(sorted(path.relative_to(evidence_dir).as_posix()
+                                for path in evidence_dir.rglob('*') if path.is_file()),
+                         ['faults/fixture.jsonl'])
         _, options = self.driver_calls[0]
         self.assertEqual(options['env'].get('THALA_M5_INJ11_TAMPER'), 'job')
 
@@ -4653,7 +4683,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                 image_index = boots[-1].index('/usr/bin/tini') + 1
                 self.assertEqual(boots[-1][image_index:image_index + 4],
                                  [TEST_IMAGE_ID, '-s', '--', '/opt/thala/bin/thala-daemon'])
-                self.assertTrue(self.docker.live())
+                self.assert_failure_cleanup(output)
                 core_ready = [a for a in self.docker.argv() if a[:1] == ['exec'] and 'core-ready' in a]
                 self.assertTrue(core_ready)
                 self.assertEqual(core_ready[-1][-2:], ['--case', case])
@@ -4665,16 +4695,15 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                     self.assertEqual(env['THALA_M5_RELEASE_IMAGE'],IMAGE_ID)
                     self.assertEqual(env['THALA_M5_TEST_IMAGE'],TEST_IMAGE_ID)
 
-    def test_failed_driver_retains_owned_container_and_volumes_and_never_passes(self):
+    def test_failed_driver_cleans_owned_resources_and_preserves_only_evidence(self):
         self.driver_rc = 4
         rc, output = self.run_case('F-INJ-06')
         self.assertEqual(rc, 1, output)
         self.assertIn('FAIL F-INJ-06', output)
         self.assertNotIn('PASS', output)
-        self.assertTrue(self.docker.live())
-        self.assertTrue(self.docker.volumes())
+        self.assert_failure_cleanup(output)
 
-    def test_jsonl_that_failed_witness_or_ops_never_passes_and_keeps_the_scene(self):
+    def test_jsonl_that_failed_witness_or_ops_never_passes_and_cleans_scene(self):
         # The driver stub exits 0 and the JSONL still says witness and ops failed.
         # Counting that as PASS is the F-INJ-11 red condition.
         self.jsonl_row.update(witness_consistent=False, operator_audit_clean=False)
@@ -4684,13 +4713,13 @@ class InjectionContainerDispatchTests(unittest.TestCase):
         self.assertEqual(rc, 1, output)
         self.assertIn('FAIL F-INJ-07', output)
         self.assertNotIn('PASS', output)
-        self.assertTrue(self.docker.live())
+        self.assert_failure_cleanup(output)
         self.setUp()
         self.jsonl_row.update(witness_consistent=True, operator_audit_clean=True, lost_jobs=1)
         rc, output = self.run_case('F-INJ-07')
         self.assertEqual(rc, 1, output)
         self.assertNotIn('PASS', output)
-        self.assertTrue(self.docker.live())
+        self.assert_failure_cleanup(output)
 
     def test_container_records_require_all_four_convergence_facts(self):
         valid = dict(self.jsonl_row)
@@ -4709,8 +4738,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                 self.assertEqual(rc, 1, output)
                 self.assertIn('FAIL F-INJ-07', output)
                 self.assertNotIn('PASS', output)
-                self.assertTrue(self.docker.live())
-                self.assertTrue(self.docker.volumes())
+                self.assert_failure_cleanup(output)
         for missing in ('precondition_met', 'converged_unix', 'exit_gate', 'lost_jobs',
                         'witness_consistent', 'operator_audit_clean'):
             with self.subTest(missing=missing):
@@ -4719,8 +4747,7 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                 rc, output = self.run_case('F-INJ-07')
                 self.assertEqual(rc, 1, output)
                 self.assertNotIn('PASS', output)
-                self.assertTrue(self.docker.live())
-                self.assertTrue(self.docker.volumes())
+                self.assert_failure_cleanup(output)
         self.assertEqual(valid['lost_jobs'], 0)
 
     def test_provider_case_uses_disposable_ci_test_and_propagates_driver_failure(self):
@@ -4741,7 +4768,9 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                         and a[a.index('-c')+2]=='prepare' and 'PI_SHIM' in a[a.index('-c')+1]]
                 self.assertEqual(len(inputs),1)
                 self.assertEqual(inputs[0][inputs[0].index('--entrypoint')+2],TEST_IMAGE_ID)
-                self.assertEqual(bool(self.docker.live()),driver_rc!=0)
+                self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+                if driver_rc:
+                    self.assert_failure_cleanup(output)
 
 
     def test_target_cases_use_ci_test_own_config_and_propagate_driver_failure(self):
@@ -4754,14 +4783,17 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                     self.assertEqual('PASS '+case in output,result==0)
                     argv,options=self.driver_calls[0]
                     self.assertIn('INJ-09',argv)
-                    config=json.loads(next(self.root.glob('thala-m5-injection-*/host/config/daemon.json')).read_text()) if result else None
-                    if config:
+                    config_path = self.docker.state / 'daemon-config.json'
+                    if result:
+                        config=json.loads(config_path.read_text())
                         self.assertEqual(config['inherited_env']['THALA_GIT_BIN'],'/claim/m5-inj/git')
                     inputs=[a for a in self.docker.argv() if a[:1]==['run'] and '-c' in a
                             and a[a.index('-c')+2]=='prepare' and a[a.index('-c')+1]==self.helpers.TARGET_SUPPORT]
                     self.assertEqual(len(inputs),1)
                     self.assertEqual(inputs[0][inputs[0].index('--entrypoint')+2],TEST_IMAGE_ID)
-                    self.assertEqual(bool(self.docker.live()),result!=0)
+                    self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+                    if result:
+                        self.assert_failure_cleanup(output)
 
     def test_target_refusal_container_results_control_fixture_pass(self):
         for case in ('F-C7R3','F-C7R7'):
@@ -4776,7 +4808,9 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                     refusal.assert_called_once()
                     self.assertEqual(refusal.call_args.args[-1],case)
                     self.assertEqual(self.driver_calls,[])
-                    self.assertEqual(bool(self.docker.live()),failure)
+                    self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
+                    if failure:
+                        self.assert_failure_cleanup(output)
 
 
 class ProviderCorruptionDriverTests(unittest.TestCase):

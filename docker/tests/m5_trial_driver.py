@@ -255,18 +255,36 @@ def _operator_audit_clean(ctl: str) -> bool:
     """`intervene unclassified` 印出沒有未分類動作才是 Clean。拒絕、缺檔、未分類列或不合法輸出都 fail-closed。"""
     rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
     if rc != 0 or heading != OK_HEADING:
+        print('operator audit rejected ' + json.dumps(
+            {'rc': rc, 'heading_ok': heading == OK_HEADING}, sort_keys=True), flush=True)
         return False
     lines = _lines(body)
     if not lines or lines[0] != _UNCLASSIFIED_NONE:
+        commands = sorted({match.group(1)[:80] for line in lines[1:]
+                           if (match := re.search(r'\tcommand=([^\t]+)', line))})
+        count = re.match(r'^未分類的營運動作 (\d+) 筆', lines[0]) if lines else None
+        print('operator audit shape ' + json.dumps(
+            {'line_count': len(lines), 'none_header': bool(lines and lines[0] == _UNCLASSIFIED_NONE),
+             'unclassified_count': int(count.group(1)) if count else None,
+             'commands': commands},
+            sort_keys=True), flush=True)
         return False
     if len(lines) == 1:
         return True
     if not _IDLE_HEADER.match(lines[1]):
+        print('operator audit shape ' + json.dumps(
+            {'line_count': len(lines), 'idle_header': False}, sort_keys=True), flush=True)
         return False
     if len(lines) == 2:
+        print('operator audit shape ' + json.dumps(
+            {'line_count': len(lines), 'idle_header': True, 'rows_present': False},
+            sort_keys=True), flush=True)
         return False
     for line in lines[2:]:
         if not _IDLE_ROW.match(line) or "candidates=" in line:
+            print('operator audit shape ' + json.dumps(
+                {'line_count': len(lines), 'idle_header': True, 'rows_well_formed': False,
+                 'candidate_field': 'candidates=' in line}, sort_keys=True), flush=True)
             return False
     return True
 

@@ -927,7 +927,8 @@ class TrialDriverTests(unittest.TestCase):
             for field, value in template[key].items() if isinstance(template[key], dict) else ():
                 if field not in ("id", "owner", "measurement_freeze", "goal") \
                         and not (key == "spec" and field == "jev_fields") \
-                        and not (key == "authorization" and field in ("allowed_agent_models", "api_fallback")):
+                        and not (key == "authorization" and field in
+                                 ("allowed_agent_models", "api_fallback", "allowed_git_operations")):
                     self.assertEqual(record[key][field], value, (key, field))
         self.assertEqual(record["authorization"]["api_fallback"], "allowed_after_subscriptions")
         self.assertEqual(record["workflow"], template["workflow"])
@@ -3983,7 +3984,8 @@ class CoreKillDriverTests(unittest.TestCase):
     prepare = RecoveryDriverTests.prepare
     def prepare_core(self):
         self.prepare('INJ-01')
-        self.job.update(persona='builder', agent_model='claude-haiku-5-5', reservation_id='reserve-own')
+        self.job.update(persona='builder', agent_harness='claude', agent_model='claude-haiku-5-5',
+                        reservation_id='reserve-own')
         self.ready.update(instance='init-instance-1',
                           daemon=dict(daemon_pid=44, runtime_instance_id='instance-1'))
         self.ready.update(jobs=[dict(self.job)], core=dict(pid=77, process_start_time=7,

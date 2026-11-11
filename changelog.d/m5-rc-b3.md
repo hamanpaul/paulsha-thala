@@ -12,3 +12,5 @@
 - INJ-02 recovery failure diagnostics report claim-scoped candidate-ref records when a local gate job cannot prepare its candidate worktree; the query remains compatible with minimal regression databases.
 - Injection claims retain the plan's required candidate-ref operation and authorize its creation so unit-gate and reviewer worktrees resolve the accepted candidate commit.
 - The passing worktree-exec gate fixture registers its entry module under the pinned package name, allowing the gate's measured package evidence and candidate build binding to be verified.
+- Core-kill regression fixture identifies the INJ-01 builder as Claude Haiku; claim fixture regression retains the driver-required candidate-ref authorization.
+- INJ Pi fake harness reports non-zero native Argon usage so the trial envelope can attribute and observe frozen model/profile usage.

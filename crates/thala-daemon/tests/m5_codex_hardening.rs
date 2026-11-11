@@ -645,6 +645,14 @@ fn m5_cdx1_job_config_written_root_owned_readonly_before_launch() {
     let root = thala_daemon::harness_config::config_root_for(&config, &job);
     let parent = root.parent().expect("config parent dir").to_path_buf();
     let config_path = root.join("config.toml");
+    let lease_created_root = parent.join("lease-created-root");
+    assert!(
+        matches!(
+            std::fs::symlink_metadata(&lease_created_root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ),
+        "lease-created root target must not exist before the permission check"
+    );
 
     // config.toml metadata: uid == 0, gid == 0, mode & 0o7777 == 0o444
     let config_meta = std::fs::symlink_metadata(&config_path).expect("config.toml metadata");
@@ -733,17 +741,17 @@ fn m5_cdx1_job_config_written_root_owned_readonly_before_launch() {
                 }
             }
 
-            // (e) 在父目錄建同名根目錄
-            match std::fs::create_dir(&root) {
+            // (e) 在 root 擁有、不可由租約 UID 寫入的父目錄建立不存在的 sibling。
+            match std::fs::create_dir(&lease_created_root) {
                 Ok(_) => {
                     return Err(std::io::Error::other(
-                        "(e) creating same-named root in parent succeeded unexpectedly",
+                        "(e) creating a new root sibling in parent succeeded unexpectedly",
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
                 Err(e) => {
                     return Err(std::io::Error::other(format!(
-                        "(e) creating same-named root in parent returned {e:?}, expected PermissionDenied"
+                        "(e) creating a new root sibling in parent returned {e:?}, expected PermissionDenied"
                     )));
                 }
             }

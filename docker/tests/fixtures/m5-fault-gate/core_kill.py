@@ -8,6 +8,7 @@ import sys
 
 STATE = Path('/state')
 INSTANCE = Path('/run/thala/instance-id')
+PROC = Path('/proc')
 ROOT = Path('/claim/m5-inj')
 CREDENTIALS = Path('/run/thala-cred-src')
 PI_SHIM = '''#!/usr/bin/python3
@@ -85,10 +86,13 @@ def readback(value):
 
 
 def process_identity(pid):
-    proc = Path('/proc') / str(pid)
+    proc = PROC / str(pid)
     # /proc/stat field 22; command names can contain spaces and parentheses.
     start = int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[19])
-    return (proc / 'exe').resolve().name, start
+    # Reading /proc/<pid>/exe requires CAP_SYS_PTRACE in this hardened
+    # container. comm and stat remain readable while still pinning PID reuse.
+    name = (proc / 'comm').read_text().strip()
+    return name, start
 
 
 def kill_core(value):

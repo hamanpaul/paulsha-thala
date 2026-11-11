@@ -1,3 +1,5 @@
 - GC fault fixtures generate the frozen bundle before committing the fixture gate, release the held builder after the active-job refusal, and use read-only durable closure evidence when the status projection is stale.
 - F-SEC2 creates an owned temporary prod container when no runtime container is configured and normalizes Docker capability names before baseline comparison.
 - Injection cases seed only fake Pi credential files for the independent reviewer and emit sanitized precondition and hot-build diagnostics on refusal.
+- Injection identity checks compare builder jobs and Core to the daemon runtime ID, distinct from the init container ID; the Core-kill fixture verifies process identity through readable `/proc` metadata without `CAP_SYS_PTRACE`.
+- Failed injection operations report a bounded exception summary without echoing fixture inputs.

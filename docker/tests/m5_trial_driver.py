@@ -671,7 +671,17 @@ def _container(container, operation, value, *, support=INJECTION_SUPPORT):
                              'python3', '-I', '-c', support.read_text(), operation],
                             input=json.dumps(value).encode(), capture_output=True, check=False, timeout=30)
     if result.returncode:
-        raise _Failure(f'注入 {operation} 失敗')
+        # Keep container-side fixture failures actionable without echoing the
+        # submitted payload, environment, or arbitrary subprocess output.
+        detail = next((line.strip() for line in reversed(result.stderr.decode(
+            'utf-8', errors='replace').splitlines())
+            if re.match(r'^(?:AssertionError|OSError|KeyError|TypeError|ValueError|RuntimeError)(?::|$)',
+                        line.strip())), '')
+        if operation == 'kill-core' and not detail:
+            tail = result.stderr.decode('utf-8', errors='replace').strip().splitlines()[-1:]
+            detail = tail[0][:240] if tail else f'exit={result.returncode}, stderr empty'
+        suffix = f'：{detail[:240]}' if detail else f'（exit={result.returncode}）'
+        raise _Failure(f'注入 {operation} 失敗{suffix}')
     try:
         body = json.loads(result.stdout)
     except ValueError:
@@ -1376,13 +1386,13 @@ def _core_builder(claim, status, data):
         return None
     core = data['core']
     if any(core.get(k) is None for k in ('pid','process_start_time','nonce','build')) \
-            or core.get('runtime_instance_id') != data['instance']:
+            or core.get('runtime_instance_id') != data['daemon'].get('runtime_instance_id'):
         return None
     for job in data.get('jobs', []):
         if job.get('claim_id') != claim or job.get('persona') != 'builder' \
                 or job.get('state') != 'launched' \
                 or (job.get('agent_harness'),job.get('agent_model')) != ('claude','claude-haiku-5-5') \
-                or job.get('runtime_instance_id') != data['instance'] \
+                or job.get('runtime_instance_id') != data['daemon'].get('runtime_instance_id') \
                 or any(job.get(k) is None for k in ('pid','process_start_time','nonce','generation')) \
                 or {'job':job['job_id'],'attempt':job['attempt']} not in view.get('running_jobs', []):
             continue
@@ -1401,8 +1411,11 @@ def _core_reattached(claim, before, after):
         if before['instance'] != after['instance'] or before['daemon'] != after['daemon']:
             return False
         old, new = before['core'], after['core']
+        runtime_instance_id = before['daemon'].get('runtime_instance_id')
         if old['pid'] == new['pid'] or old['nonce'] == new['nonce'] \
-                or old['build'] != new['build'] or new['runtime_instance_id'] != before['instance']:
+                or old['build'] != new['build'] or not runtime_instance_id \
+                or old['runtime_instance_id'] != runtime_instance_id \
+                or new['runtime_instance_id'] != runtime_instance_id:
             return False
         m4 = _fixture_module('m5_core_kill_m4', Path(__file__).with_name('wp14.py'))
         for job in before['jobs']:
@@ -1475,6 +1488,13 @@ def _run_core_kill(args, ctl):
                 rc = 3
                 runtime = status.get('runtime', {}) if isinstance(status, dict) else {}
                 summary = {'jobs': before.get('jobs', []), 'logs': before.get('logs', {}),
+                           'core': before.get('core'), 'daemon': before.get('daemon'),
+                           'instance': before.get('instance'),
+                           'ledger': [{'reservation_id': row.get('reservation_id'),
+                                       'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                       'kind': row.get('kind'), 'amount': row.get('amount'),
+                                       'settlement_key': row.get('settlement_key')}
+                                      for row in before.get('ledger', []) if isinstance(row, dict)],
                            'skills': {key: before.get(key) for key in
                                       ('skill_root_exists', 'skill_root_entries',
                                        'skill_current_target', 'skill_marker')},

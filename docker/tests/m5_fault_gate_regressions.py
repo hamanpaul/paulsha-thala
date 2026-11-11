@@ -3960,6 +3960,8 @@ class CoreKillDriverTests(unittest.TestCase):
     def prepare_core(self):
         self.prepare('INJ-01')
         self.job.update(persona='builder', agent_model='claude-haiku-5-5', reservation_id='reserve-own')
+        self.ready.update(instance='init-instance-1',
+                          daemon=dict(daemon_pid=44, runtime_instance_id='instance-1'))
         self.ready.update(jobs=[dict(self.job)], core=dict(pid=77, process_start_time=7,
             nonce='core-1', build='a'*64, runtime_instance_id='instance-1'))
         self.ledger = [dict(reservation_id='reserve-own', kind='reserve', amount=10,
@@ -4001,6 +4003,16 @@ class CoreKillDriverTests(unittest.TestCase):
         self.assertTrue(record['witness_consistent'])
         self.assertTrue(record['operator_audit_clean'])
         self.assertEqual(record['exit_gate'], 'pass')
+
+    def test_core_runtime_identity_is_distinct_from_init_container_identity(self):
+        self.prepare_core()
+        self.assertEqual(self.ready['instance'], 'init-instance-1')
+        self.assertEqual(self.ready['core']['runtime_instance_id'],
+                         self.ready['daemon']['runtime_instance_id'])
+        self.assertIsNotNone(self.module._core_builder(
+            self.claim, {'claims': [claim_view(self.claim, lane='lane-7',
+                                               running=[self.job['job_id']])]}, self.ready))
+        self.assertTrue(self.module._core_reattached(self.claim, self.ready, self.restarted))
 
     def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
         self.prepare_core()
@@ -4162,6 +4174,14 @@ class CoreKillMaterialTests(unittest.TestCase):
                     patch.object(core.os,'kill') as kill:
                 with self.assertRaises(AssertionError): core.kill_core(value)
                 kill.assert_not_called()
+
+    def test_core_process_identity_uses_readable_proc_metadata_without_ptrace(self):
+        core = self.core_material()
+        proc = self.root / 'proc'; process = proc / '123'; process.mkdir(parents=True)
+        (process / 'comm').write_text('thala-core\n')
+        (process / 'stat').write_text('123 (thala-core) S ' + ' '.join(['0'] * 18 + ['456']))
+        core.PROC = proc
+        self.assertEqual(core.process_identity(123), ('thala-core', 456))
 
     def test_core_readback_joins_reserve_via_own_bind_without_writing_store(self):
         core = self.core_material()

@@ -2188,8 +2188,9 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             run.ctl_env.update(THALA_IMAGE=test_id,THALA_CONTAINER_TEST_IMAGE='1',
                                THALA_HOST_DISK_CRITICAL_GIB='0',THALA_HOST_DISK_HYSTERESIS_GIB='0')
         elif scenario == 'INJ-04':
-            # thala-init deliberately filters test handshake env. Follow WP4b's
-            # ci-test-only direct daemon entry after normal volume initialization.
+            # thala-init deliberately filters test handshake env. Keep this ci-test-only
+            # daemon entry after normal volume initialization, but preserve the deployed
+            # PID-1 supervisor contract so daemon-ready.json never records PID 1.
             run.containers.append(run.name)
             run.check(run.dock('run','-d','--name',run.name,'--network','none','--read-only',
                                '--cap-drop=ALL',*helpers.CAPABILITIES,'--security-opt=no-new-privileges',
@@ -2200,10 +2201,11 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                                '--env','THALA_CLAUDE_BIN=/claim/m5-inj/claude',
                                '--env','THALA_TEST_RELEASE_PAUSE=switched',
                                '--env','THALA_TEST_RELEASE_PAUSE_DIR=/claim/m5-inj/INJ-04/switch',
-                               '--entrypoint','/opt/thala/bin/thala-daemon',test_id), '啟動 hot upgrade 測試容器')
+                               '--entrypoint','/usr/bin/tini',test_id,'-s','--',
+                               '/opt/thala/bin/thala-daemon'), '啟動 hot upgrade 測試容器')
         else:
             run.boot(test_id)
-        run.wait('core-ready')
+        run.wait('core-ready', case=case)
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)
         if tamper:
             run.ctl_env['THALA_M5_INJ11_TAMPER'] = 'job' if tamper == 'job' else '1'

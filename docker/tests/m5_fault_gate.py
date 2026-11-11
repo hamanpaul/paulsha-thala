@@ -66,6 +66,8 @@ FIXTURE_CASES = {
     "F-AUD11": "m5_aud11_exec_root_m5_items_fixed_argv_no_free_params",
     "F-INJ-12": "m5_inj12_precondition_not_met_means_not_counted_as_pass",
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
+    "F-INJ-04": "m5_inj04_hot_upgrade_with_three_active_claims_no_job_lost",
+    "F-CZ6": "m5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate",
     "F-AUD6": "m5_aud6_declared_purpose_exec_root_not_counted",
     "F-GC2": "s17f_7_gc_readback_refused_with_active_jobs",
     "F-GC4": "s17f_7_gc_readback_prechecks_inside_subcommand_exit3",
@@ -1122,9 +1124,9 @@ class _Run:
         if result.stdout.splitlines().count(_success(self.case, mode)) != 1:
             raise _Failure(f"{step}未回報成功")
 
-    def exec(self, mode: str, *args: str) -> subprocess.CompletedProcess:
+    def exec(self, mode: str, *args: str, case: str | None = None) -> subprocess.CompletedProcess:
         return self.dock("exec", "--user", "0", self.name, "python3", "-I", "-c", self.source,
-                         mode, "--case", self.case, *args)
+                         mode, "--case", case or self.case, *args)
 
     def boot(self, image_id: str) -> None:
         # Production entrypoint and default config; only the volumes are temporary.
@@ -1136,10 +1138,10 @@ class _Run:
                              *self.binds, *self.boot_env, "--env", "THALA_CONFIG=" + CONFIG, image_id),
                    "以 image 入口啟動容器")
 
-    def wait(self, mode: str) -> None:
+    def wait(self, mode: str, *, case: str | None = None) -> None:
         deadline = time.monotonic() + READY_TIMEOUT_S
         while True:
-            result = self.exec(mode)
+            result = self.exec(mode, case=case)
             if result.returncode != NOT_READY:
                 self.expect(result, mode, f"{mode} 探測")
                 return

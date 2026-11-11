@@ -2258,6 +2258,21 @@ class FaultGateContainerTests(unittest.TestCase):
                     self.assertEqual(rc, 3, output)
                     self.assertNotIn("OK ", output)
 
+    def test_core_ready_preserves_injection_case_label(self):
+        for case in ("F-INJ-04", "F-CZ6"):
+            with self.subTest(case=case):
+                rc, output = self.run_case(self.module.core_ready, case)
+                self.assertEqual(rc, 0, output)
+                self.assertIn(f"OK {case} core-ready", output)
+                self.assertNotIn("F-INJ-13", output)
+
+    def test_core_ready_rejects_daemon_as_pid_one(self):
+        self.write_json(self.state / "daemon-ready.json", {"daemon_pid": 1})
+        rc, output = self.run_case(self.module.core_ready, "F-INJ-04")
+        self.assertEqual(rc, 3, output)
+        self.assertIn("WAIT F-INJ-04 core-ready thala-daemon pid 無法判讀", output)
+        self.assertNotIn("OK F-INJ-04 core-ready", output)
+
     def test_core_ready_uses_live_core_generation_not_runtime_file_mtime(self):
         tick = self.state / "core-tick.json"
         runtime = self.state / "core-runtime.json"
@@ -4623,10 +4638,16 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                 self.assertIn('FAIL '+case,output)
                 self.assertNotIn('PASS '+case,output)
                 boots=[a for a in self.docker.argv() if a[:2]==['run','-d']]
-                self.assertEqual(boots[-1][-1],TEST_IMAGE_ID)
+                self.assertEqual(boots[-1][boots[-1].index('--entrypoint') + 2],TEST_IMAGE_ID)
                 self.assertIn('THALA_TEST_RELEASE_PAUSE=switched',boots[-1])
-                self.assertIn('/opt/thala/bin/thala-daemon',boots[-1])
+                self.assertEqual(boots[-1][boots[-1].index('--entrypoint') + 1], '/usr/bin/tini')
+                image_index = boots[-1].index('/usr/bin/tini') + 1
+                self.assertEqual(boots[-1][image_index:image_index + 4],
+                                 [TEST_IMAGE_ID, '-s', '--', '/opt/thala/bin/thala-daemon'])
                 self.assertTrue(self.docker.live())
+                core_ready = [a for a in self.docker.argv() if a[:1] == ['exec'] and 'core-ready' in a]
+                self.assertTrue(core_ready)
+                self.assertEqual(core_ready[-1][-2:], ['--case', case])
                 if case=='F-CZ6':
                     cz6.assert_called_once()
                     self.assertEqual(self.driver_calls,[])

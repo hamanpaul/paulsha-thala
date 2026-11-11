@@ -1313,6 +1313,23 @@ class RootHostAuditIsolationRegressions(unittest.TestCase):
             self.assertIn("--volume-set-key", source)
             self.assertIn("--init", source)
 
+    def test_m5_wp18_egress_receipt_store_initializes_as_core_uid(self):
+        paths = [
+            ROOT / "crates" / "thala-daemon" / "tests" / "m5_egress_provider" / "mod.rs",
+            ROOT / "crates" / "thala-daemon" / "tests" / "m5_egress_capture_scripts.rs",
+        ]
+        for path in paths:
+            source = path.read_text(encoding="utf-8")
+            initializer = re.search(r"(?ms)fn initialize_receipt_store\(.*?^}", source)
+            self.assertIsNotNone(
+                initializer, "root host fixture must define receipt-store initialization"
+            )
+            self.assertRegex(
+                initializer.group(0),
+                r'\.args\(\[\s*"exec",\s*"--user",\s*"thala-core"',
+                "disposable receipt store must be initialized by the configured Core account",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

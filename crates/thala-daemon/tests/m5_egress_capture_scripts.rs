@@ -1685,7 +1685,7 @@ fn initialize_receipt_store(container: &str) {
         .args([
             "exec",
             "--user",
-            "0",
+            "thala-core",
             container,
             "thala-core",
             "--config",

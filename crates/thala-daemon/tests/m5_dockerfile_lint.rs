@@ -543,6 +543,9 @@ PY
                 "--pull=never",
                 "--network",
                 "none",
+                // root 對 0555 檔案的 `test -w` 一律為真；以非特權 UID 驗「不可寫」才有意義（prod image 預設使用者是 root）。
+                "--user",
+                "65534:65534",
                 "--entrypoint",
                 "/bin/sh",
                 &image,

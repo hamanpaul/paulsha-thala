@@ -395,9 +395,27 @@ else:
                      "THALA_M5_EXIT_DIR": temp_dir},
                 capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
-        self.assertIn("FAILED F-SEC2 container inspection error", result.stdout)
+        self.assertIn(
+            "FAILED F-SEC2 container inspection error: docker inspect command failed (exit 1)",
+            result.stdout)
         self.assertNotIn("PASS", result.stdout)
         self.assertFalse((root / "run-called").exists())
+
+    def test_m5_wp18_sec2_inspection_failure_identifies_step_without_stderr(self):
+        output = io.StringIO()
+        with patch.object(
+                m5_sec2.subprocess, "run",
+                return_value=subprocess.CompletedProcess(
+                    args=["docker", "inspect"], returncode=17, stdout=b"", stderr=b"secret-marker")):
+            with contextlib.redirect_stdout(output):
+                result = m5_sec2.main([
+                    "--release", "release:tag", "--container", "fixture-runtime",
+                    "--out", tempfile.gettempdir()])
+        self.assertEqual(result, 1)
+        self.assertIn(
+            "FAILED F-SEC2 container inspection error: docker inspect command failed (exit 17)",
+            output.getvalue())
+        self.assertNotIn("secret-marker", output.getvalue())
 
     def test_m5_wp18_sec2_reports_evidence_write_stage_without_path_details(self):
         with tempfile.TemporaryDirectory() as temp_dir:

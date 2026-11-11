@@ -220,10 +220,12 @@ def _docker_inspect(container):
     try:
         result = subprocess.run(["docker", "inspect", "--type", "container", container],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError("docker inspect unavailable") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("docker inspect timed out") from None
+    except OSError:
+        raise RuntimeError("docker inspect could not start") from None
     if result.returncode != 0:
-        raise RuntimeError("container inspect failed")
+        raise RuntimeError(f"docker inspect command failed (exit {result.returncode})")
     try:
         rows = json.loads(result.stdout)
         if not isinstance(rows, list) or len(rows) != 1:
@@ -236,7 +238,7 @@ def _docker_inspect(container):
             raise ValueError
         return image_id, normalize_snapshot(data)
     except (ValueError, TypeError, KeyError):
-        raise RuntimeError("container inspect data invalid") from None
+        raise RuntimeError("docker inspect data invalid") from None
 
 
 def _start_throwaway(image):
@@ -319,7 +321,9 @@ def main(argv=None):
         else:
             status = 0
             output = pass_line()
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+    except RuntimeError as error:
+        output = f"FAILED F-SEC2 {stage} error: {error}"
+    except (OSError, ValueError, KeyError, TypeError):
         output = f"FAILED F-SEC2 {stage} error"
     finally:
         if throwaway is not None and not _remove_throwaway(throwaway):

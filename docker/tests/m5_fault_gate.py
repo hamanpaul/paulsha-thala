@@ -1677,6 +1677,7 @@ class _GcRun(_Inj12Run):
         self.initialize(image_id)
         self.seed_repo(image_id, tree, pack)
         self.materialize(image_id)
+        self.write_bundle(self.generate(image_id))
         self.attach_inputs()
         self.boot_env = ("--env", "THALA_CLAUDE_BIN=" + str(GC_DIR / "claude"))
         self.boot(image_id)

@@ -1700,7 +1700,8 @@ def load(path):
     return json.loads(path.read_text()) if path.exists() else None
 with (STATE / "ctl-calls.jsonl").open("a") as log:
     log.write(json.dumps({"argv": args, "claim": load(root / "m5-gc/m5-gc-cohort.json"),
-                          "daemon": load(root / "daemon.json")}) + "\n")
+                          "daemon": load(root / "daemon.json"),
+                          "freeze": load(root / "m5-exit/freeze.json")}) + "\n")
 entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
 if entry is None:
     sys.stderr.write("missing " + " ".join(args) + "\n")
@@ -1748,14 +1749,15 @@ def gc_fail(residual=1):
 
 def gc_steps(case):
     head = (["image inspect"] * 2 + ["config"] + ["volume create"] * 6
-            + ["boot", "init-ready", "stop", "rm", "prepare", "gc-material", "boot", "core-ready"]
+            + ["boot", "init-ready", "stop", "rm", "prepare", "gc-material", "generate", "boot",
+               "core-ready"]
             + ["gc-jobs"] * 2)
     if case == "F-GC2":
         middle = ["gc-object", "gc-object", "gc-branch", "gc-object", "gc-object"]
     else:
         middle = ["gc-object", "gc-readback", "gc-object", "gc-branch",
                   "gc-object", "gc-readback", "gc-object"]
-    return head + middle + ["rm -f"] * 4 + ["volume rm"] * 6
+    return head + middle + ["rm -f"] * 5 + ["volume rm"] * 6
 
 
 class FaultGateGcHostTests(unittest.TestCase):
@@ -1792,6 +1794,9 @@ class FaultGateGcHostTests(unittest.TestCase):
         oid_line = f"{case} {GC_OID}\nOK {case} gc-object\n"
         kept = f"OK {case} gc-object\n"
         self.docker.spec.update({
+            "generate": {"stdout": json.dumps({name: {"generated": name} for name in (
+                "freeze.json", "price-table.json", "issues.json", "signoffs.json",
+                "preflight-20261030T000000Z.json", "fake-bundle.json")})},
             "init-ready": {"stdout": f"OK {case} init-ready\n"},
             "prepare": {"stdout": f"{case} base={'e' * 40} tree={self.tree}\nOK {case} prepare\n"},
             "core-ready": {"stdout": f"OK {case} core-ready\n"},
@@ -1876,7 +1881,10 @@ class FaultGateGcHostTests(unittest.TestCase):
                     stdout)
                 self.assertNotIn("缺受管 repo 快照入口", stdout + stderr)
                 self.assertEqual(self.docker.steps(), gc_steps(case))
-                self.assertEqual([call["argv"] for call in self.logged()], self.ctl_argv(case))
+                calls = self.logged()
+                self.assertEqual([call["argv"] for call in calls], self.ctl_argv(case))
+                submit_call = next(call for call in calls if call["argv"][1:2] == ["submit"])
+                self.assertEqual(submit_call["freeze"], {"generated": "freeze.json"})
                 self.assertEqual((self.docker.live(), self.docker.volumes()), ({}, []))
                 if case == "F-GC2":
                     self.assertIn("REFUSED thala-ctl 拒絕命令", stderr)
@@ -1929,7 +1937,8 @@ class FaultGateGcHostTests(unittest.TestCase):
                 self.assertEqual(daemon["paths"], GC_CONFIG["paths"])
                 self.assertNotIn("--lane", sum((call["argv"] for call in self.logged()), []))
                 self.assertEqual([argv[-1] for argv in self.calls_for("rm -f")],
-                                 [name + "-config", name, name + "-prepare", name + "-material"])
+                                 [name + "-config", name, name + "-prepare", name + "-material",
+                                  name + "-freeze"])
 
     def test_builder_never_running_does_not_open_drain(self):
         self.docker.spec["gc-jobs"] = {"stdout": "F-GC2 builders=0\nOK F-GC2 gc-jobs\n"}

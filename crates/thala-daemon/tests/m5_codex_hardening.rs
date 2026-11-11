@@ -600,6 +600,13 @@ fn m5_cdx1_job_config_written_root_owned_readonly_before_launch() {
     let runtime = common::TestRuntime::new_root_mode().expect("root-mode runtime");
     let mut config = common::daemon_config(&runtime).expect("daemon config");
     config.deployment = DeploymentKind::Container;
+    // The lease UID must be able to traverse the runtime ancestor to reach CODEX_HOME; the
+    // per-job config root itself remains root-owned and enforces the tested write boundary.
+    std::fs::set_permissions(
+        &config.paths.runtime_root,
+        std::fs::Permissions::from_mode(0o711),
+    )
+    .expect("make runtime ancestor traversable to the lease UID");
 
     let tables = thala_daemon::agents::load_harness_command_tables(concat!(
         env!("CARGO_MANIFEST_DIR"),

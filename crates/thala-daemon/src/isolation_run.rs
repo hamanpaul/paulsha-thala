@@ -1100,7 +1100,7 @@ pub(crate) mod tests {
             "shell":"bash","shell_program":"/bin/bash","stage_contract_digest":digest,
             "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
             "skill_mount":Path::new(&config.paths.skill_mount_root).join(&key),
-            "runtime_instance_id":FIXTURE_RUNTIME_INSTANCE_ID,"nonce":"nonce","isolation":"uid_separated",
+            "runtime_instance_id":FIXTURE_RUNTIME_INSTANCE_ID,"nonce":format!("nonce-{}", job.job),"isolation":"uid_separated",
             "worktree_path":null,"job_home":Path::new(&config.paths.job_home_root).join(&key),
             "argv":[],"env":{},"uid_gid":[39999,39999],"timeout_secs":60,
             "launch_commit":null,"worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
@@ -1130,16 +1130,58 @@ pub(crate) mod tests {
                                     target_branch, spec_id, spec_version, workflow_identity,
                                     authorization_version, created_seq)
                    VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
-                           'wf-1', 1, 2);
-                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                           'wf-1', 1, 2);",
+            )
+            .expect("seed claim");
+        seed_job_row(connection, "job-1", 1, true, 3);
+    }
+
+    fn fixture_input_manifest() -> thala_domain::job::InputManifest {
+        thala_domain::job::InputManifest {
+            skill_list_digest: thala_domain::digest::Digest::of(&"iso10-fixture-skills"),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: std::collections::BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn seed_job_row(
+        connection: &rusqlite::Connection,
+        job_id: &str,
+        attempt: u32,
+        current: bool,
+        created_seq: i64,
+    ) {
+        let manifest = fixture_input_manifest();
+        let manifest_json = serde_json::to_string(&manifest).expect("serialize input manifest");
+        let stage_digest = thala_domain::digest::Digest::of(&"iso10-fixture-stage").to_string();
+        let manifest_digest = manifest.digest().to_string();
+        let skill_digest = manifest.skill_list_digest.to_string();
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
                                   agent_model, shell, stage_contract_digest, input_manifest_digest,
                                   input_manifest_json, skill_list_digest, reservation_id,
                                   generation, state, is_current, terminal_collected, created_seq)
-                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
-                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0,
-                           3);",
+                 VALUES (?1, ?2, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                         ?3, ?4, ?5, ?6, ?7, 0, 'launched', ?8, 0, ?9)",
+                rusqlite::params![
+                    job_id,
+                    attempt,
+                    stage_digest,
+                    manifest_digest,
+                    manifest_json,
+                    skill_digest,
+                    format!("res-{job_id}-{attempt}"),
+                    current,
+                    created_seq
+                ],
             )
-            .expect("seed job");
+            .expect("seed job row");
     }
 
     fn probe_row_count(connection: &rusqlite::Connection) -> i64 {
@@ -1274,22 +1316,7 @@ pub(crate) mod tests {
 
     /// 補一個 jobs 列（同 claim、非 current，避免與既有 current 語意衝突）。
     fn seed_job(connection: &rusqlite::Connection, job_id: &str, attempt: u32) {
-        connection
-            .execute(
-                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
-                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
-                                  input_manifest_json, skill_list_digest, reservation_id,
-                                  generation, state, is_current, terminal_collected, created_seq)
-                   VALUES (?1, ?2, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
-                           'd-stage', 'd-manifest', '{}', 'd-skills', ?3, 0, 'launched', 0, 0, ?4)",
-                rusqlite::params![
-                    job_id,
-                    attempt,
-                    format!("res-{job_id}-{attempt}"),
-                    100 + attempt
-                ],
-            )
-            .expect("seed job");
+        seed_job_row(connection, job_id, attempt, false, 100 + i64::from(attempt));
     }
 
     fn set_fixture_runtime_instance(
@@ -1297,14 +1324,90 @@ pub(crate) mod tests {
         job: &JobRef,
         runtime_instance_id: &str,
     ) {
+        let pid = 12_000 + job.job.as_ref().bytes().map(u32::from).sum::<u32>();
+        let nonce = format!("nonce-{}", job.job);
         let changed = connection
             .execute(
-                "UPDATE jobs SET runtime_instance_id = ?1
-                 WHERE job_id = ?2 AND attempt = ?3 AND state = 'launched'",
-                rusqlite::params![runtime_instance_id, job.job.as_ref(), job.attempt],
+                "UPDATE jobs SET runtime_instance_id = ?1, pid = ?2,
+                                process_start_time = 1, process_group_id = ?2, nonce = ?3
+                 WHERE job_id = ?4 AND attempt = ?5 AND state = 'launched'",
+                rusqlite::params![
+                    runtime_instance_id,
+                    pid,
+                    nonce,
+                    job.job.as_ref(),
+                    job.attempt
+                ],
             )
             .expect("set fixture launch identity");
         assert_eq!(changed, 1, "fixture job must be launched before its exit");
+    }
+
+    fn terminalize_fixture_peer(connection: &rusqlite::Connection, peer: &JobRef) {
+        use thala_domain::ids::ClaimId;
+        use thala_domain::job::{JobOutcome, JobResult, JobResultBinding};
+
+        let jobs = thala_store::facts::load_jobs(connection, &ClaimId::from("claim-1"))
+            .expect("load peer jobs");
+        let stored = jobs
+            .into_iter()
+            .find(|candidate| candidate.r#ref == *peer)
+            .expect("peer job exists");
+        let runtime = stored
+            .last_runtime_envelope
+            .as_ref()
+            .expect("peer has complete launch identity");
+        let result = JobResult {
+            binding: JobResultBinding {
+                job: peer.clone(),
+                stage_contract_digest: stored.stage_contract_digest,
+                input_manifest_digest: stored.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id.clone(),
+                resolved_agent_model: stored.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({}),
+            },
+            used_skills: Vec::new(),
+            result_seq: thala_domain::ids::Seq(900),
+            terminal_exit: Some(0),
+        };
+        thala_store::write::accept_job_result(connection, &stored, &result)
+            .expect("record peer terminal result through store API");
+        let changed = connection
+            .execute(
+                "UPDATE jobs SET state = 'terminal', terminal_collected = 1
+                 WHERE job_id = ?1 AND attempt = ?2 AND state = 'launched'",
+                rusqlite::params![peer.job.as_ref(), peer.attempt],
+            )
+            .expect("terminalize collected peer");
+        assert_eq!(changed, 1, "peer result must precede terminal collection");
+    }
+
+    #[test]
+    fn m5_iso10_peer_terminal_fixture_records_result_before_collection() {
+        let connection = seeded_connection();
+        set_fixture_runtime_instance(&connection, &job(), FIXTURE_RUNTIME_INSTANCE_ID);
+        let peer = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+        seed_job(&connection, "job-2", 1);
+        set_fixture_runtime_instance(&connection, &peer, FIXTURE_RUNTIME_INSTANCE_ID);
+
+        terminalize_fixture_peer(&connection, &peer);
+
+        let collected: (i64, i64) = connection
+            .query_row(
+                "SELECT terminal_collected,
+                        (SELECT count(*) FROM job_results WHERE job_id = 'job-2' AND attempt = 1)
+                 FROM jobs WHERE job_id = 'job-2' AND attempt = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read peer terminal state");
+        assert_eq!(collected, (1, 1));
     }
 
     fn seed_lease(
@@ -2010,6 +2113,7 @@ pub(crate) mod tests {
             let config = peer_config(root.path());
             let connection = seeded_connection();
             seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+            set_fixture_runtime_instance(&connection, &job(), FIXTURE_RUNTIME_INSTANCE_ID);
             write_probe_launch(&config, &job());
             fs::create_dir_all(&config.paths.state_dir).unwrap();
             fs::set_permissions(&config.paths.state_dir, fs::Permissions::from_mode(0o700))
@@ -2054,10 +2158,7 @@ pub(crate) mod tests {
                     "tree_exited",
                 )
                 .unwrap();
-                connection.execute(
-                    "UPDATE jobs SET state='terminal',terminal_collected=1 WHERE job_id='job-2'",
-                    [],
-                ).unwrap();
+                terminalize_fixture_peer(&connection, &peer);
                 crate::uid_lease::tick(&connection, &config).unwrap();
                 assert!(crate::uid_lease::active_lease_identity(&connection, &peer)
                     .unwrap()

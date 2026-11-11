@@ -1265,6 +1265,12 @@ fn m5_iso5_before_agent_leak_never_spawns_wrapper() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     config.deployment = thala_daemon::config::DeploymentKind::Container;
     config.same_uid_execution_enabled = false;
+    config.paths.attempt_objects_root = runtime
+        .root
+        .path()
+        .join("attempt-objects")
+        .to_string_lossy()
+        .into_owned();
     config
         .uid_pools
         .insert(UidPoolKind::Builder, vec![(39_999, 39_999)]);
@@ -1418,7 +1424,7 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
     let lease_uid = common::TEST_JOB_UID;
 
     let mut fixture =
-        common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4("iso-root-core");
+        common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4_root_store("iso-root-core");
     fixture.config.deployment = thala_daemon::config::DeploymentKind::Container;
     let job = fixture.job.r#ref.clone();
     fixture

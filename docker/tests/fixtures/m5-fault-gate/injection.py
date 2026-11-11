@@ -32,7 +32,7 @@ if not stage:
 payload = {'findings': []} if stage[1] == 'reviewer' else {}
 message = {'role': 'assistant', 'provider': 'google-vertex', 'model': 'gemini-4-argon',
            'content': [{'type': 'text', 'text': json.dumps(payload)}],
-           'usage': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 0}}
+           'usage': {'input': 17, 'output': 13, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 30}}
 print(json.dumps({'type': 'session', 'id': 'm5-inj-fake'}), flush=True)
 print(json.dumps({'type': 'message_end', 'message': message}), flush=True)
 '''
@@ -210,6 +210,8 @@ def prepare(value):
     ROOT.mkdir(mode=0o755, exist_ok=True)
     (ROOT / 'claude').write_text('#!/bin/sh\nexec /opt/harness/bin/claude "$@"\n')
     (ROOT / 'claude').chmod(0o755)
+    (ROOT / 'pi').write_text(PI_SHIM)
+    (ROOT / 'pi').chmod(0o755)
     discovery = {'paid_call': False, 'login_status': 'Logged in',
                  'claude_login_status': '{"loggedIn":true}',
                  'claude_quota_output': 'available', 'pi_quota_output': 'available'}

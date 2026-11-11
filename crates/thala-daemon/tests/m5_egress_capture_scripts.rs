@@ -901,6 +901,33 @@ fn m5_egr8_transform_short_connection_and_quic_parser_unit() {
     assert_eq!(udp_rec.dns_qname, None);
     assert_eq!(udp_rec.session, session);
     assert_eq!(udp_rec.observed_unix_ms, 1729814400080);
+
+    // Exercise the F-EGR8 verdict contract without host privileges or Docker. DNS routed to the
+    // bridge gateway is still checked by hostname; the clean subcase must omit both host records
+    // that carry the blocked name.
+    let blocked = "wp18-capture.invalid";
+    let mut verdict_events = records;
+    verdict_events.extend([
+        EgressHostEventRecord {
+            observed_unix_ms: 1729814400020,
+            container_addr: "172.17.0.2:45679".into(),
+            remote_addr: "172.17.0.1:53".into(),
+            proto: "udp".into(),
+            sni: None,
+            dns_qname: Some(blocked.into()),
+            session: session.into(),
+        },
+        EgressHostEventRecord {
+            observed_unix_ms: 1729814400030,
+            container_addr: "172.17.0.2:45680".into(),
+            remote_addr: "172.17.0.1:443".into(),
+            proto: "tcp".into(),
+            sni: Some(blocked.into()),
+            dns_qname: None,
+            session: session.into(),
+        },
+    ]);
+    assert_live_capture_verdict(&verdict_events, (1729814400010, 1729814400090), blocked);
 }
 
 #[test]
@@ -1274,11 +1301,38 @@ fn assert_live_capture_verdict(
         .map(|h| h.to_owned())
         .collect();
 
+    // §9.3(2)：job DNS 名同樣比對 allowlist；走 bridge gateway 不會豁免外連。
+    // 這筆實際 DNS host event 本身應構成違規，即使沒有 SNI 或取樣樣本命中它。
+    let dns_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.dns_qname.as_deref() == Some(blocked))
+        .cloned()
+        .collect();
+    if !dns_events.is_empty() {
+        assert!(
+            matches!(
+                egress_verdict(
+                    &job,
+                    window,
+                    &samples,
+                    &dns_events,
+                    &allow_hosts,
+                    &ips,
+                    &[],
+                    &empty,
+                ),
+                EgressVerdict::Violation { ref hosts, .. } if hosts.iter().any(|host| host == blocked)
+            ),
+            "a blocked DNS query through the bridge gateway must remain a violation"
+        );
+    }
+
     // 1. 驗證 F-EGR8 核心契約（§12、§9.3(4)）：取樣器漏掉短連線時，
-    // 若 host 紀錄未抓到該違規（或僅有白名單合法連線），判定必須為 Clean。
+    // 若 host 紀錄未抓到該違規 hostname（或僅有白名單合法連線），判定必須為 Clean。
+    // 這個子情境必須同時沒有該 hostname 的 SNI 與 DNS event。
     let clean_events: Vec<_> = events
         .iter()
-        .filter(|e| e.sni.as_deref() != Some(blocked))
+        .filter(|e| e.sni.as_deref() != Some(blocked) && e.dns_qname.as_deref() != Some(blocked))
         .cloned()
         .collect();
     let verdict_clean = egress_verdict(

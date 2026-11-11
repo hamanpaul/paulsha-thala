@@ -8,4 +8,5 @@
 - Failed operator-audit checks emit only shape, count, and normalized command names to keep diagnosis useful without printing operation IDs or flag values.
 - Core-kill fixture 先在 claim 仍 active 時 drain 並將無 claim 的 drain 記為 ManualRetry，再結案 claim；cancel 依既有 claim 綁定分類，最終 operator audit 仍拒絕其他未分類操作。
 - INJ-02 recovery driver 以 daemon runtime ID 比對 reviewer job，並在 daemon SIGKILL 後確認 daemon runtime ID 保持不變；init container ID 繼續獨立驗證。
-- INJ-02/03 recovery fixture 預留三個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
+- INJ-02/03 recovery fixture 預留四個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
+- INJ-02 recovery failure diagnostics report claim-scoped candidate-ref records when a local gate job cannot prepare its candidate worktree; the query remains compatible with minimal regression databases.

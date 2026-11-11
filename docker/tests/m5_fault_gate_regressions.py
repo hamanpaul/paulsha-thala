@@ -3806,7 +3806,7 @@ class RecoveryDriverTests(unittest.TestCase):
         signoffs = json.loads((self.bundle_dir / 'signoffs.json').read_text())
         unique = {row['signoff_id']:row for row in signoffs}
         self.write_bundle(fake=True, signoffs=list(unique.values()))
-        self.job.update(persona='reviewer', agent_harness='claude', agent_model='claude-sonnet-5-5',
+        self.job.update(persona='reviewer', agent_harness='pi', agent_model='gemini-4-argon',
                         generation=2, runtime_instance_id='instance-1', pid=123,
                         process_start_time=987, nonce='nonce', terminal_collected=0, created_seq=10)
         self.result.update(acceptance='applied', outcome='completed', mismatch_json=None, terminal_exit=0)
@@ -3868,7 +3868,7 @@ class RecoveryDriverTests(unittest.TestCase):
         self.assertEqual(self.records()[0]['lost_jobs'], 0)
         self.assertEqual(self.records()[0]['exit_gate'], 'pass')
         submitted = json.loads((self.claims_dir / (self.claim + '.json')).read_text())
-        self.assertEqual(submitted['authorization']['max_concurrent_jobs_global'], 3)
+        self.assertEqual(submitted['authorization']['max_concurrent_jobs_global'], 4)
         self.assertEqual(submitted['authorization']['max_concurrent_jobs_per_subscription'], 1)
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):

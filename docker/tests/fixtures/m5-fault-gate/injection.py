@@ -193,7 +193,12 @@ def readback(value):
             logs[f'{key[0]}@{key[1]}'] = '\n'.join(
                 (directory / name).read_text(errors='replace')[-16384:]
                 for name in ('stdout.log', 'stderr.log') if (directory / name).is_file())
-        extra = {}
+        has_candidate_refs = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_refs'"
+        ).fetchone() is not None
+        extra = {'candidate_refs': [dict(r) for r in db.execute(
+            'SELECT ref_name, claim_id, candidate_id, recycled_by FROM candidate_refs WHERE claim_id=?',
+            (value['claim'],))] if has_candidate_refs else []}
         if value['scenario'] in ('INJ-08', 'INJ-10'):
             for table in ('ship_candidates', 'git_operations'):
                 extra[table] = [dict(r) for r in db.execute('SELECT * FROM ' + table + ' WHERE claim_id=?',

@@ -19,7 +19,8 @@
 - M5 WP18 B-3：operator audit 未通過時只輸出摘要欄位與標準化命令名稱，不列 operation ID 或旗標值。
 - M5 WP18 B-3：Core-kill fixture 先在 claim 仍 active 時 drain 並將無 claim 的 drain 記為 ManualRetry，再結案 claim；cancel 依既有 claim 綁定分類，最終 operator audit 仍拒絕其他未分類操作。
 - M5 WP18 B-3：INJ-02 recovery driver 以 daemon runtime ID 比對 reviewer job，並在 daemon SIGKILL 後確認 daemon runtime ID 保持不變；init container ID 繼續獨立驗證。
-- M5 WP18 B-3：INJ-02/03 recovery fixture 預留三個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
+- M5 WP18 B-3：INJ-02/03 recovery fixture 預留四個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
+- M5 WP18 B-3：INJ-02 前置條件失敗摘要加入 claim-scoped candidate-ref 診斷，定位 local gate worktree 準備失敗；查詢相容於最小 regression database。
 - M5 多 claim 並行自我開發試跑（`feature/m5-core`）：規格 `docs/m5-spec.md` 暫定版（r5，owner 裁決 m5-owner-1～26 已寫入）；工作包依規格 §13 推進，完整條目由 WP19 定稿。
 - M4 容器化自我開發與真實環境出關（`feature/m4-core`）：完成單一 Docker 容器部署（`thala-init`、volume 組配與憑證／skill 世代同步）、host 端 `thala-ctl` 與 M4 `thala` 子命令、Core hot release 與 C8-D 自動回退／備份還原、C9 `thala-installer` 十七步取代、quota／API budget 與 pi fallback、本機 CAS merge 與 GitHub conditional refresh、逐 attempt UID 隔離與真實 harness 容器實機驗證（詳見 `docs/m4-exit-report.md` 與 `changelog.d/m4-core.md`）。
 - M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。

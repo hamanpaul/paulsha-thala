@@ -604,8 +604,8 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
             record["spec"]["jev_fields"]["agent_model_context"] = route_models
         if scenario in ("INJ-02", "INJ-03"):
             # Workspace capacity is derived from this authorization limit; keep
-            # three sequential stage worktrees while the runtime config stays serial.
-            record["authorization"]["max_concurrent_jobs_global"] = 3
+            # four sequential stage worktrees while the runtime config stays serial.
+            record["authorization"]["max_concurrent_jobs_global"] = 4
             record["authorization"]["max_concurrent_jobs_per_subscription"] = 1
         if scenario == "INJ-09":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate","merge","resync","create_candidate_ref","delete_branch"]
@@ -621,7 +621,7 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
                 record["spec"]["scope"] = "one fake pi Vertex job on the inject branch; never pushed"
             record["spec"]["jev_fields"]["agent_model_context"] = record["authorization"]["allowed_agent_models"]
         if scenario == "INJ-04":
-            record["authorization"]["max_concurrent_jobs_global"] = 3
+            record["authorization"]["max_concurrent_jobs_global"] = 4
             record["authorization"]["max_concurrent_jobs_per_subscription"] = 3
         if scenario == "INJ-03":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate", "merge", "create_candidate_ref", "delete_branch"]
@@ -1189,7 +1189,9 @@ def _recovery_ready(scenario, claim, status, data):
         daemon_runtime_id = data['daemon'].get('runtime_instance_id')
         return isinstance(daemon_runtime_id, str) and bool(daemon_runtime_id) and any(
                    j.get('claim_id') == claim and j.get('persona') == 'reviewer'
-                   and j.get('agent_harness') == 'claude' and j.get('state') == 'launched'
+                   and j.get('agent_harness') == 'pi'
+                   and j.get('agent_model') == 'gemini-4-argon'
+                   and j.get('state') == 'launched'
                    and j.get('runtime_instance_id') == daemon_runtime_id
                    and all(j.get(k) is not None for k in ('pid','generation','process_start_time','nonce'))
                    and {'job':j['job_id'],'attempt':j['attempt']} in view.get('running_jobs', [])
@@ -1379,6 +1381,18 @@ def _run_recovery(args, ctl):
                             for key in ('build', 'review')},
                         'actions': (current_view.get('rendered') or {}).get('actions'),
                         'active_jobs': status.get('active_jobs'),
+                        'runtime_tick': {key: ((status.get('runtime') or {}).get('tick') or {}).get(key)
+                                         for key in ('open_claims', 'live_jobs', 'live_worktrees')},
+                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                            'open': row.get('closed_seq') is None}
+                                           for row in (status.get('runtime') or {}).get('gates', [])],
+                        'pending_launch': current_view.get('pending_launch'),
+                        'launch_refusals': current_view.get('launch_refusals'),
+                        'runtime_keys': sorted((status.get('runtime') or {}).keys()),
+                        'runtime_doctors': (status.get('runtime') or {}).get('doctors'),
+                        'runtime_uid_leases': (status.get('runtime') or {}).get('uid_leases'),
+                        'runtime_uid_pools': (status.get('runtime') or {}).get('uid_pools'),
+                        'candidate_refs': before.get('candidate_refs'),
                         'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
                                          'remaining': row.get('remaining')}
                                         for row in (status.get('runtime') or {}).get('api_budgets', [])
@@ -1613,6 +1627,13 @@ def _run_core_kill(args, ctl):
                            'budgets': before.get('budgets'),
                            'actions': (current_view.get('rendered') or {}).get('actions'),
                         'active_jobs': status.get('active_jobs'),
+                        'runtime_tick': {key: ((status.get('runtime') or {}).get('tick') or {}).get(key)
+                                         for key in ('open_claims', 'live_jobs', 'live_worktrees')},
+                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                            'open': row.get('closed_seq') is None}
+                                           for row in (status.get('runtime') or {}).get('gates', [])],
+                        'pending_launch': current_view.get('pending_launch'),
+                        'launch_refusals': current_view.get('launch_refusals'),
                         'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
                                          'remaining': row.get('remaining')}
                                         for row in (status.get('runtime') or {}).get('api_budgets', [])
@@ -1626,6 +1647,13 @@ def _run_core_kill(args, ctl):
                                for row in runtime.get('agents', []) if isinstance(row, dict)],
                            'actions': (current_view.get('rendered') or {}).get('actions'),
                         'active_jobs': status.get('active_jobs'),
+                        'runtime_tick': {key: ((status.get('runtime') or {}).get('tick') or {}).get(key)
+                                         for key in ('open_claims', 'live_jobs', 'live_worktrees')},
+                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                            'open': row.get('closed_seq') is None}
+                                           for row in (status.get('runtime') or {}).get('gates', [])],
+                        'pending_launch': current_view.get('pending_launch'),
+                        'launch_refusals': current_view.get('launch_refusals'),
                         'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
                                             'remaining': row.get('remaining')}
                                            for row in runtime.get('api_budgets', [])

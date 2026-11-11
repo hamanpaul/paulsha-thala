@@ -594,6 +594,8 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["spec"]["id"] = f"spec-{claim}"
         if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             record["spec"]["goal"] = claim
+            if "create_candidate_ref" not in record["authorization"]["allowed_git_operations"]:
+                record["authorization"]["allowed_git_operations"].append("create_candidate_ref")
         if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-06",
                         "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             # M5 tier routing: Haiku is the injected builder; Argon is its higher-tier reviewer.
@@ -708,9 +710,16 @@ def _probe_source(scenario="INJ-07"):
         sys.path.remove(directory)
 
 
+WORKTREE_EXEC_PASS_PROBE = (
+    'import sys\n'
+    'sys.modules["m5_inj_candidate"] = sys.modules["__main__"]\n'
+)
+
+
 def _injection_plan(claim):
     plan = _read_json(CLAIM_TEMPLATE.parent.parent / 'wp9-plan.json')
-    plan.update(claim=claim, id='plan-' + claim, required_closing_operations=[])
+    plan.update(claim=claim, id='plan-' + claim,
+                required_closing_operations=['create_candidate_ref'])
     plan['gate_pins'] = [p for p in plan['gate_pins'] if p['gate'] == 'unit']
     plan['acceptance_mapping'].pop('AC-3')
     plan['stages'] = [stage for stage in plan['stages'] if stage['id'] != 'integration-gate']
@@ -943,7 +952,7 @@ def _run_provider_corruption(args, ctl):
     control=claim+'-claude'
     value=dict(scenario='INJ-05',claim=claim,control=control,plan=_injection_plan(claim),
                plans={claim:_injection_plan(claim),control:_injection_plan(control)},
-               probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text(),
+               probe=WORKTREE_EXEC_PASS_PROBE,material_source=INJECTION_SUPPORT.read_text(),
                wrapper_source=Path(__file__).resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
     installed,met,injected,converged,failure,before=False,False,0,None,None,None
     def call(operation):
@@ -1326,7 +1335,7 @@ def _run_recovery(args, ctl):
     plan = _injection_plan(claim)
     if args.scenario == 'INJ-03':
         plan['required_closing_operations'] = ['create_candidate_ref','delete_branch']
-    value = dict(claim=claim,scenario=args.scenario,plan=plan,probe='raise SystemExit(0)\n',
+    value = dict(claim=claim,scenario=args.scenario,plan=plan,probe=WORKTREE_EXEC_PASS_PROBE,
                  material_source=INJECTION_SUPPORT.read_text())
     def call(operation):
         return _container(container, operation, value, support=RECOVERY_SUPPORT)
@@ -1359,6 +1368,10 @@ def _run_recovery(args, ctl):
                                   'running_jobs': current_view.get('running_jobs'),
                                   'pending_answers': current_view.get('pending_answers')},
                         'jobs': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                  'stage': row.get('stage_id'),
+                                  'candidate_input': (json.loads(row.get('input_manifest_json') or '{}')
+                                                      .get('candidate_input')),
+                                  'expected_build_id': row.get('expected_build_id'),
                                   'persona': row.get('persona'), 'harness': row.get('agent_harness'),
                                   'model': row.get('agent_model'), 'state': row.get('state'),
                                   'runtime_matches': row.get('runtime_instance_id') ==
@@ -1366,6 +1379,12 @@ def _run_recovery(args, ctl):
                                   'identity_complete': all(row.get(k) is not None for k in
                                       ('pid', 'generation', 'process_start_time', 'nonce'))}
                                  for row in before.get('jobs', []) if row.get('claim_id') == claim],
+                        'results': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                     'acceptance': row.get('acceptance'), 'outcome': row.get('outcome'),
+                                     'terminal_exit': row.get('terminal_exit'),
+                                     'actual_build_id': row.get('actual_build_id'),
+                                     'mismatch_json': row.get('mismatch_json')}
+                                    for row in before.get('results', [])],
                         'runtime_identity_matches': bool((before.get('daemon') or {}).get('runtime_instance_id')),
                         'selection': {key: {
                             'reason': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('reason'),
@@ -1590,7 +1609,7 @@ def _run_core_kill(args, ctl):
         print(f'NOT_COUNTED {args.scenario} precondition 未滿足，未注入',file=sys.stderr)
         return 3
     value = dict(claim=claim,scenario=args.scenario,plan=_injection_plan(claim),
-                 probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text())
+                 probe=WORKTREE_EXEC_PASS_PROBE,material_source=INJECTION_SUPPORT.read_text())
     def call(operation):
         return _container(container,operation,value,support=CORE_KILL_SUPPORT)
     met, injected, converged, failure, rc = False, 0, None, None, 4
@@ -1611,53 +1630,45 @@ def _run_core_kill(args, ctl):
             if time.monotonic() >= deadline:
                 rc = 3
                 runtime = status.get('runtime', {}) if isinstance(status, dict) else {}
-                summary = {'jobs': before.get('jobs', []), 'logs': before.get('logs', {}),
-                           'core': before.get('core'), 'daemon': before.get('daemon'),
-                           'instance': before.get('instance'),
-                           'ledger': [{'reservation_id': row.get('reservation_id'),
-                                       'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
-                                       'kind': row.get('kind'), 'amount': row.get('amount'),
-                                       'settlement_key': row.get('settlement_key')}
-                                      for row in before.get('ledger', []) if isinstance(row, dict)],
-                           'skills': {key: before.get(key) for key in
-                                      ('skill_root_exists', 'skill_root_entries',
-                                       'skill_current_target', 'skill_marker')},
-                           'claim': _claim_view(status, claim),
-                           'discovery': before.get('discovery'),
-                           'budgets': before.get('budgets'),
-                           'actions': (current_view.get('rendered') or {}).get('actions'),
-                        'active_jobs': status.get('active_jobs'),
-                        'runtime_tick': {key: ((status.get('runtime') or {}).get('tick') or {}).get(key)
-                                         for key in ('open_claims', 'live_jobs', 'live_worktrees')},
-                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
-                                            'open': row.get('closed_seq') is None}
-                                           for row in (status.get('runtime') or {}).get('gates', [])],
-                        'pending_launch': current_view.get('pending_launch'),
-                        'launch_refusals': current_view.get('launch_refusals'),
-                        'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
-                                         'remaining': row.get('remaining')}
-                                        for row in (status.get('runtime') or {}).get('api_budgets', [])
-                                        if isinstance(row, dict)],
-                        'agent_availability': [
-                               {'harness': (row.get('agent_model') or {}).get('harness'),
-                                'model': (row.get('agent_model') or {}).get('model'),
-                                'decision': row.get('decision'),
-                                'login': (row.get('discovery') or {}).get('login'),
-                                'models': (row.get('discovery') or {}).get('available_models')}
-                               for row in runtime.get('agents', []) if isinstance(row, dict)],
-                           'actions': (current_view.get('rendered') or {}).get('actions'),
-                        'active_jobs': status.get('active_jobs'),
-                        'runtime_tick': {key: ((status.get('runtime') or {}).get('tick') or {}).get(key)
-                                         for key in ('open_claims', 'live_jobs', 'live_worktrees')},
-                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
-                                            'open': row.get('closed_seq') is None}
-                                           for row in (status.get('runtime') or {}).get('gates', [])],
-                        'pending_launch': current_view.get('pending_launch'),
-                        'launch_refusals': current_view.get('launch_refusals'),
-                        'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
-                                            'remaining': row.get('remaining')}
-                                           for row in runtime.get('api_budgets', [])
-                                           if isinstance(row, dict)]}
+                current_view = _claim_view(status, claim)
+                summary = {
+                    'jobs': before.get('jobs', []),
+                    'logs': before.get('logs', {}),
+                    'core': before.get('core'),
+                    'daemon': before.get('daemon'),
+                    'instance': before.get('instance'),
+                    'ledger': [{'reservation_id': row.get('reservation_id'),
+                                'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                'kind': row.get('kind'), 'amount': row.get('amount'),
+                                'settlement_key': row.get('settlement_key')}
+                               for row in before.get('ledger', []) if isinstance(row, dict)],
+                    'skills': {key: before.get(key) for key in
+                               ('skill_root_exists', 'skill_root_entries',
+                                'skill_current_target', 'skill_marker')},
+                    'claim': current_view,
+                    'discovery': before.get('discovery'),
+                    'budgets': before.get('budgets'),
+                    'actions': (current_view.get('rendered') or {}).get('actions'),
+                    'active_jobs': status.get('active_jobs'),
+                    'runtime_tick': {key: (runtime.get('tick') or {}).get(key)
+                                     for key in ('open_claims', 'live_jobs', 'live_worktrees')},
+                    'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                        'open': row.get('closed_seq') is None}
+                                       for row in runtime.get('gates', [])],
+                    'pending_launch': current_view.get('pending_launch'),
+                    'launch_refusals': current_view.get('launch_refusals'),
+                    'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                                     'remaining': row.get('remaining')}
+                                    for row in runtime.get('api_budgets', [])
+                                    if isinstance(row, dict)],
+                    'agent_availability': [
+                        {'harness': (row.get('agent_model') or {}).get('harness'),
+                         'model': (row.get('agent_model') or {}).get('model'),
+                         'decision': row.get('decision'),
+                         'login': (row.get('discovery') or {}).get('login'),
+                         'models': (row.get('discovery') or {}).get('available_models')}
+                        for row in runtime.get('agents', []) if isinstance(row, dict)],
+                }
                 print('INJ precondition readback ' + json.dumps(summary, ensure_ascii=False), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
@@ -1746,7 +1757,7 @@ CZ6_FIXTURE = 'm5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate'
 
 
 def _hot_value(claim, claims):
-    return dict(claim=claim, claims=claims, scenario='INJ-04', probe="raise SystemExit(0)\n",
+    return dict(claim=claim, claims=claims, scenario='INJ-04', probe=WORKTREE_EXEC_PASS_PROBE,
                 plan=_injection_plan(claim), plans={c:_injection_plan(c) for c in claims},
                 material_source=INJECTION_SUPPORT.read_text())
 

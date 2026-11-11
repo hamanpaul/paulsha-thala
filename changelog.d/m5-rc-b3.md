@@ -10,3 +10,5 @@
 - INJ-02 recovery driver 以 daemon runtime ID 比對 reviewer job，並在 daemon SIGKILL 後確認 daemon runtime ID 保持不變；init container ID 繼續獨立驗證。
 - INJ-02/03 recovery fixture 預留四個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
 - INJ-02 recovery failure diagnostics report claim-scoped candidate-ref records when a local gate job cannot prepare its candidate worktree; the query remains compatible with minimal regression databases.
+- Injection claims retain the plan's required candidate-ref operation and authorize its creation so unit-gate and reviewer worktrees resolve the accepted candidate commit.
+- The passing worktree-exec gate fixture registers its entry module under the pinned package name, allowing the gate's measured package evidence and candidate build binding to be verified.

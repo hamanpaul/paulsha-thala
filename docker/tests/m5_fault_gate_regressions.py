@@ -948,6 +948,10 @@ class TrialDriverTests(unittest.TestCase):
         ]
         self.assertEqual(record["authorization"]["allowed_agent_models"], expected)
         self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], expected)
+        self.assertIn("create_candidate_ref", record["authorization"]["allowed_git_operations"])
+        plan = self.module._injection_plan(claim)
+        self.assertEqual(plan["required_closing_operations"], ["create_candidate_ref"])
+        self.assertIn('sys.modules["m5_inj_candidate"]', self.module.WORKTREE_EXEC_PASS_PROBE)
 
     def test_builder_running_without_reservation_never_injects(self):
         claim = self.arrange('INJ-01',fake=True)

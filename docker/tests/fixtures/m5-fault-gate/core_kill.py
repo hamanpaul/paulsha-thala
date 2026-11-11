@@ -8,12 +8,48 @@ import sys
 
 STATE = Path('/state')
 INSTANCE = Path('/run/thala/instance-id')
+ROOT = Path('/claim/m5-inj')
+CREDENTIALS = Path('/run/thala-cred-src')
+PI_SHIM = '''#!/usr/bin/python3
+import json, re, sys
+from pathlib import Path
+args = sys.argv[1:]
+if ('--provider' not in args or args[args.index('--provider') + 1] != 'google-vertex'
+        or '--model' not in args or args[args.index('--model') + 1] != 'gemini-4-argon'):
+    raise SystemExit(2)
+prompt = sys.stdin.read()
+goal = re.search(r'^# Goal\\n([A-Za-z0-9._-]+)$', prompt, re.M)
+stage = re.search(r'^# Stage\\npersona: (planner|builder|reviewer)\\nstage: ([^\\n]+)', prompt, re.M)
+if not goal or not stage:
+    raise SystemExit(2)
+scenario = Path('/claim/m5-inj/INJ-01') / goal[1] / 'scenario.json'
+value = json.loads(scenario.read_text())
+payload = value['plan'] if stage[1] == 'planner' else {'findings': []}
+message = {'role': 'assistant', 'provider': 'google-vertex', 'model': 'gemini-4-argon',
+           'content': [{'type': 'text', 'text': json.dumps(payload)}],
+           'usage': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 0}}
+print(json.dumps({'type': 'session', 'id': 'm5-inj-fake'}), flush=True)
+print(json.dumps({'type': 'message_end', 'message': message}), flush=True)
+'''
 
 
 def material(value):
     namespace = {'__name__': 'm5_injection_material'}
     exec(compile(value['material_source'], 'm5-injection-material', 'exec'), namespace)
     return namespace
+
+
+def prepare(value):
+    material(value)['prepare'](value)
+    wrapper = ROOT / 'pi'
+    wrapper.write_text(PI_SHIM.replace('/claim/m5-inj', str(ROOT)))
+    wrapper.chmod(0o755)
+    source = CREDENTIALS / 'pi' / 'vertex-key'
+    source.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    source.write_text('{"type":"service_account","project_id":"m5-fake"}')
+    source.chmod(0o600)
+    os.chown(source, 65530, 65530)
+    return {}
 
 
 def install(value):
@@ -69,7 +105,7 @@ def kill_core(value):
 
 if __name__ == '__main__':
     value = json.load(sys.stdin)
-    operations = {'prepare': lambda v: material(v)['prepare'](v), 'install': install,
+    operations = {'prepare': prepare, 'install': install,
                   'readback': readback, 'kill-core': kill_core,
                   'release': lambda v: material(v)['release'](v),
                   'restore': lambda v: material(v)['restore'](v)}

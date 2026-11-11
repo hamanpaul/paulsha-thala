@@ -527,6 +527,12 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["spec"]["id"] = f"spec-{claim}"
         if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             record["spec"]["goal"] = claim
+        if scenario == "INJ-01":
+            # M5 tier routing: Haiku is the injected builder; Argon is its higher-tier reviewer.
+            route_models = [{"harness": "claude", "model": "claude-haiku-5-5"},
+                            {"harness": "pi", "model": "gemini-4-argon"}]
+            record["authorization"]["allowed_agent_models"] = route_models
+            record["spec"]["jev_fields"]["agent_model_context"] = route_models
         if scenario == "INJ-09":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate","merge","resync","create_candidate_ref","delete_branch"]
             record["spec"]["acceptance_criteria"].append(dict(id="AC-3",statement="integration gate passes",verification={"machine_gate":{"gate":"integration"}},gherkin=[]))
@@ -2126,7 +2132,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
                                             'per_subscription':{}, 'per_provider':{}}
             config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
-        if scenario == 'INJ-05':
+        if scenario in ('INJ-01', 'INJ-05'):
             _provider_config(config)
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'

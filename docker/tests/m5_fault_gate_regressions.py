@@ -889,15 +889,39 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual((record["claim"], record["issue"], record["repo"], record["target_branch"]),
                          (claim, "inject/INJ-01", "repo", "m5-inject"))
         self.assertEqual(record["authorization"]["measurement_freeze"], DIGEST)
+        route_models = [
+            {"harness": "claude", "model": "claude-haiku-5-5"},
+            {"harness": "pi", "model": "gemini-4-argon"},
+        ]
+        self.assertEqual(record["authorization"]["allowed_agent_models"], route_models)
+        self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], route_models)
         self.assertEqual((record["spec"]["id"], record["budget"]["id"], record["budget"]["owner"]),
                          (f"spec-{claim}", f"budget-{claim}", {"claim": claim}))
-        # Everything else is the claude haiku minimal spec of the fixture template.
+        # INJ-01 substitutes only the M5 Haiku-builder / Argon-reviewer pair.
         for key in ("workflow", "spec", "authorization", "budget"):
             for field, value in template[key].items() if isinstance(template[key], dict) else ():
-                if field not in ("id", "owner", "measurement_freeze", "goal"):
+                if field not in ("id", "owner", "measurement_freeze", "goal") \
+                        and not (key == "spec" and field == "jev_fields") \
+                        and not (key == "authorization" and field == "allowed_agent_models"):
                     self.assertEqual(record[key][field], value, (key, field))
         self.assertEqual(record["workflow"], template["workflow"])
         self.assertEqual(record["spec"]["goal"],claim)
+
+    def test_other_injection_claims_keep_their_default_claude_model_pair(self):
+        claim = self.arrange("INJ-02", fake=True)
+        with patch.dict(os.environ, self.env, clear=True):
+            bundle = self.module._load_bundle(True)
+            with patch.object(self.module, "_ctl", return_value=(
+                    0, self.module.OK_HEADING, json.dumps({"claim": claim}))):
+                submitted = self.module._submit_claim(str(self.ctl), bundle, "INJ-02", "lane-7", "r1")
+        self.assertEqual(submitted, claim)
+        record = json.loads((self.claims_dir / f"{claim}.json").read_text(encoding="utf-8"))
+        expected = [
+            {"harness": "claude", "model": "claude-haiku-5-5"},
+            {"harness": "claude", "model": "claude-sonnet-5-5"},
+        ]
+        self.assertEqual(record["authorization"]["allowed_agent_models"], expected)
+        self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], expected)
 
     def test_builder_running_without_reservation_never_injects(self):
         claim = self.arrange('INJ-01',fake=True)
@@ -3993,6 +4017,42 @@ class CoreKillMaterialTests(unittest.TestCase):
         module.material = lambda v:self.module.__dict__
         return module
 
+    def test_core_prepare_installs_offline_pi_argon_harness_and_fixture_credential(self):
+        core = self.core_material()
+        core.ROOT = self.root / 'm5-inj'
+        core.CREDENTIALS = self.root / 'creds'
+        core.ROOT.mkdir()
+        core.material = lambda _value: {'prepare': lambda _inner: {}}
+        with patch.object(core.os, 'chown') as chown:
+            core.prepare({})
+        chown.assert_called_once_with(core.CREDENTIALS / 'pi' / 'vertex-key', 65530, 65530)
+        wrapper = core.ROOT / 'pi'
+        credential = core.CREDENTIALS / 'pi' / 'vertex-key'
+        self.assertTrue(wrapper.stat().st_mode & 0o111)
+        self.assertIn('gemini-4-argon', wrapper.read_text())
+        self.assertNotIn('subprocess', wrapper.read_text())
+        self.assertEqual(json.loads(credential.read_text()),
+                         {'type': 'service_account', 'project_id': 'm5-fake'})
+        self.assertEqual(credential.stat().st_mode & 0o777, 0o600)
+        claim = 'inject-inj-01-fixture'
+        scenario = core.ROOT / 'INJ-01' / claim / 'scenario.json'
+        scenario.parent.mkdir(parents=True)
+        scenario.write_text(json.dumps({'plan': {'claim': claim}}))
+        prompt = f'# Goal\n{claim}\n# Stage\npersona: planner\nstage: plan\n'
+        result = subprocess.run([sys.executable, str(wrapper), '--mode', 'json',
+                                 '--provider', 'google-vertex', '--model', 'gemini-4-argon'],
+                                input=prompt, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(events[0], {'type': 'session', 'id': 'm5-inj-fake'})
+        self.assertEqual(events[1]['type'], 'message_end')
+        self.assertEqual(events[1]['message']['model'], 'gemini-4-argon')
+        self.assertEqual(json.loads(events[1]['message']['content'][0]['text']), {'claim': claim})
+        rejected = subprocess.run([sys.executable, str(wrapper), '--provider', 'google-vertex',
+                                   '--model', 'unexpected'], input='', text=True,
+                                  capture_output=True, check=False)
+        self.assertEqual(rejected.returncode, 2)
+
     def test_core_shim_holds_only_the_injection_builder(self):
         core = self.core_material()
         self.value.update(scenario='INJ-01',claim='inject-inj-01-r1',probe='raise SystemExit(0)')
@@ -4433,7 +4493,14 @@ class InjectionContainerDispatchTests(unittest.TestCase):
             'image': {'id': IMAGE_ID, 'flavor': 'ci-release', 'labels': {self.helpers.SOURCE_TREE_LABEL: tree}},
             'images': {'test:tag': {'id': TEST_IMAGE_ID, 'flavor': 'ci-test',
                                     'labels': {self.helpers.SOURCE_TREE_LABEL: tree}}},
-            'config': {'stdout': json.dumps({'harness_executables': {}})},
+            'config': {'stdout': json.dumps({
+                'harness_executables': {},
+                'harness_tables': [{'harness': 'pi', 'dispatch_enabled': False}],
+                'api_profiles': [dict(profile='google-vertex', endpoint='google_vertex',
+                                       models=['gemini-4-argon'], key_file='pi/vertex-key')],
+                'reviewer_tier_rule': 'reviewer_above_builder',
+                'capability_tiers': {'revision': 'm5-owner-63'},
+            })},
             'prepare': {'stdout': 'OK F-INJ-12 prepare\n'},
             'init-ready': {'stdout': 'OK F-INJ-12 init-ready\n'},
             'core-ready': {'stdout': 'OK F-INJ-12 core-ready\n'},
@@ -4967,11 +5034,13 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
     def test_provider_config_requires_wp9_and_keeps_owner_tiers(self):
         config=dict(harness_executables={},harness_tables=[{'harness':'pi','dispatch_enabled':False}],
                     capability_tiers={'revision':'m5-owner-63'},
+                    reviewer_tier_rule='reviewer_above_builder',
                     api_profiles=[dict(profile='google-vertex',endpoint='google_vertex',
                                        models=['gemini-4-argon'],key_file='pi/vertex-key')])
         self.driver._provider_config(config)
         self.assertTrue(config['harness_tables'][0]['dispatch_enabled'])
         self.assertEqual(config['capability_tiers'],{'revision':'m5-owner-63'})
+        self.assertEqual(config['reviewer_tier_rule'],'reviewer_above_builder')
         self.assertEqual(config['api_budget_limits'],{'google-vertex':10000})
         config['api_profiles'][0]['key_file']='unexpected/key'
         with self.assertRaises(self.driver._Failure):

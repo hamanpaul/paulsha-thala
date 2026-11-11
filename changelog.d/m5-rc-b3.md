@@ -1,0 +1,1 @@
+- F-SEC2 creates an owned temporary prod container when no runtime container is configured and normalizes Docker capability names before baseline comparison.

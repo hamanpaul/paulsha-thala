@@ -336,7 +336,9 @@ class FSec2Regressions(unittest.TestCase):
         self.assertIsNotNone(dispatch)
         self.assertIn('m5_sec2.py', dispatch)
         self.assertIn('--release "$m5_release_image"', dispatch)
-        self.assertIn('--container "${THALA_CONTAINER:-thala-runtime}"', dispatch)
+        self.assertIn('sec2_container_args=()', dispatch)
+        self.assertIn('sec2_container_args=(--container "$THALA_CONTAINER")', dispatch)
+        self.assertIn('"${sec2_container_args[@]}"', dispatch)
         self.assertIn('--out "$sec2_out_dir"', dispatch)
         self.assertIn("THALA_M5_EXIT_DIR", script)
         self.assertIn("mktemp -d", script)
@@ -381,6 +383,8 @@ if args[:2] == ["image", "inspect"]:
         sys.exit(97)
 elif args[:1] == ["run"]:
     open({str(root / "run-called")!r}, "w").close()
+elif args[:1] == ["rm"]:
+    sys.exit(0)
 else:
     sys.exit(1)
 ''', encoding="utf-8")
@@ -392,7 +396,8 @@ else:
                 env={"PATH": str(bin_dir) + os.pathsep + str(Path(sys.executable).parent)
                      + os.pathsep + os.defpath,
                      "HOME": str(home), "TMPDIR": temp_dir,
-                     "THALA_M5_EXIT_DIR": temp_dir},
+                     "THALA_M5_EXIT_DIR": temp_dir,
+                     "THALA_CONTAINER": "fixture-runtime"},
                 capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertIn(
@@ -467,6 +472,11 @@ else:
                 differences = m5_sec2.compare_snapshot(candidate, self.baseline)
                 self.assertIn(field, differences)
                 self.assertFalse(m5_sec2.snapshot_passes(candidate, self.baseline))
+
+    def test_m5_wp18_sec2_normalizes_docker_cap_prefix(self):
+        actual = json.loads(json.dumps(self.baseline["snapshot"]))
+        actual["CapAdd"] = ["CAP_" + cap for cap in actual["CapAdd"]]
+        self.assertTrue(m5_sec2.snapshot_passes(actual, self.baseline))
 
     def test_m5_wp18_sec2_pass_output_names_spec_fixture(self):
         self.assertEqual(m5_sec2.pass_line(), "PASS " + FIXTURE)

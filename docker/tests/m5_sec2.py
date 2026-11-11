@@ -21,6 +21,11 @@ def _unique_sorted(values):
     return sorted({str(value) for value in (values or [])})
 
 
+def _normalize_caps(values):
+    return sorted({str(value).removeprefix("CAP_").removeprefix("cap_")
+                   for value in (values or [])})
+
+
 def _security_options(values):
     normalized = set()
     for value in values or []:
@@ -77,8 +82,8 @@ def normalize_snapshot(snapshot):
     return {
         "Privileged": bool(host.get("Privileged", False)),
         "ReadonlyRootfs": bool(host.get("ReadonlyRootfs", False)),
-        "CapDrop": _unique_sorted(host.get("CapDrop", [])),
-        "CapAdd": _unique_sorted(host.get("CapAdd", [])),
+        "CapDrop": _normalize_caps(host.get("CapDrop", [])),
+        "CapAdd": _normalize_caps(host.get("CapAdd", [])),
         "SecurityOpt": _security_options(host.get("SecurityOpt", [])),
         "PidMode": str(host.get("PidMode", "") or ""),
         "PidsLimit": pids_limit,

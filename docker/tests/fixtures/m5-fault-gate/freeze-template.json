@@ -56,6 +56,51 @@
       "kinds": [
         "manual_retry"
       ]
+    },
+    {
+      "command": "exec cancel",
+      "flag_names": [],
+      "kinds": [
+        "manual_retry",
+        "takeover"
+      ]
+    },
+    {
+      "command": "exec doctor",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec intake",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec intervene unclassified",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec submit",
+      "flag_names": [],
+      "kinds": [
+        "submission"
+      ]
+    },
+    {
+      "command": "exec trial freeze",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec trial reservation",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec trial lane open",
+      "flag_names": [],
+      "kinds": []
     }
   ],
   "envelope": {

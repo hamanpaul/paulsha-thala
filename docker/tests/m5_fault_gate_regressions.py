@@ -896,6 +896,14 @@ class TrialDriverTests(unittest.TestCase):
                                       "freeze-template.json").read_text(encoding="utf-8"))
         self.assertIn({"command": "exec intake open", "flag_names": [], "kinds": []},
                       freeze_template["command_map"])
+        for command in ("exec doctor", "exec intake", "exec intervene unclassified",
+                        "exec trial freeze", "exec trial lane open", "exec trial reservation"):
+            self.assertIn({"command": command, "flag_names": [], "kinds": []},
+                          freeze_template["command_map"])
+        self.assertIn({"command": "exec submit", "flag_names": [], "kinds": ["submission"]},
+                      freeze_template["command_map"])
+        self.assertIn({"command": "exec cancel", "flag_names": [],
+                       "kinds": ["manual_retry", "takeover"]}, freeze_template["command_map"])
         self.assertNotIn(DOCTOR, calls)
         self.assert_not_counted_record(self.records()[0], "core_kill", claim, "lane-7")
         path = self.claims_dir / f"{claim}.json"

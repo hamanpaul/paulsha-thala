@@ -4,3 +4,4 @@
 - Injection identity checks compare builder jobs and Core to the daemon runtime ID, distinct from the init container ID; the Core-kill fixture verifies process identity through readable `/proc` metadata without `CAP_SYS_PTRACE`.
 - Failed injection operations report a bounded exception summary without echoing fixture inputs.
 - INJ-01 claim closure checks use the read-only store closure and global active-job count when the status projection is stale or omits the global count.
+- The fake freeze now maps the injection driver's own workflow commands to their documented counted or not-counted classes so the operator audit can detect only real unclassified actions.

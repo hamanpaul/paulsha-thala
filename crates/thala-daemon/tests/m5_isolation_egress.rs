@@ -1412,7 +1412,7 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
     use std::os::unix::fs::MetadataExt;
     use thala_daemon::platform::unix::{is_root, set_owner};
     use thala_domain::intervention::JobCheckpointKind;
-    use thala_domain::job::JobOutcome;
+    use thala_domain::job::{JobOutcome, LaunchRecord};
     use thala_domain::projection::DoctorKind;
     use thala_domain::trial::IsolationProbeRecord;
 
@@ -1459,10 +1459,19 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
     chmod(&skills, 0o700);
     // 租約 UID 必須能穿越暫存根，否則探針在 root 視角之外讀不到自己的 HOME。
     chmod(&root, 0o755);
+    let runtime_dir = Path::new(&fixture.config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.job, job.attempt));
+    let launch_path = runtime_dir.join("launch.json");
+    let mut launch: LaunchRecord =
+        serde_json::from_slice(&fs::read(&launch_path).unwrap()).expect("fixture launch manifest");
+    assert_eq!(Path::new(&launch.job_home), home);
+    // AgentExited derives both inspected directories from launch.json. Point the skill mount at
+    // the isolated directory prepared for this root fixture, not TestRuntime's Core-owned path.
+    launch.skill_mount = skills.to_string_lossy().into_owned();
+    thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch).unwrap();
+    assert_eq!(Path::new(&launch.skill_mount), skills);
     fs::write(
-        Path::new(&fixture.config.paths.runtime_root)
-            .join(format!("job-{}@{}", job.job, job.attempt))
-            .join("isolation-probe-input.json"),
+        runtime_dir.join("isolation-probe-input.json"),
         br#"{"peers":[],"self_dirs":[]}"#,
     )
     .unwrap();
@@ -1556,6 +1565,16 @@ fn m5_iso5_nonroot_core_reads_agent_exited_row_written_by_root_daemon() {
         "root daemon 必須寫一列 AgentExited：{probes:?}"
     );
     assert_eq!(exited[0].uid, lease_uid);
+    assert_eq!(
+        exited[0].attempts,
+        before["attempts"].as_u64().unwrap() as u32,
+        "AgentExited attempts 必須與 BeforeAgent 相同"
+    );
+    assert_eq!(
+        exited[0].denied,
+        before["denied"].as_u64().unwrap() as u32,
+        "AgentExited denied 必須與 BeforeAgent 相同"
+    );
     assert!(exited[0].leaked.is_empty(), "{:?}", exited[0]);
     assert_eq!(exited[0].residue_found, 0, "agent 自己的輸出不得算殘留");
 

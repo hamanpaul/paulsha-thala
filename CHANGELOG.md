@@ -5,6 +5,7 @@
 格式基於 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-TW/1.1.0/)，本專案遵循 hamanpaul project policy v1.0.17。
 
 ## [Unreleased]
+- Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 
 ### Added
 - M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。

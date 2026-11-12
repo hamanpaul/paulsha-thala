@@ -3702,15 +3702,17 @@ class RecoveryMaterialTests(unittest.TestCase):
         module.material = lambda value: self.module.__dict__
         return module
 
-    def test_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
+    def test_pi_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
         recovery = self.recovery()
         self.value.update(scenario='INJ-02', claim='inject-inj-02-r1', probe='raise SystemExit(0)\n')
         with sqlite3.connect(self.shim_db) as db:
             db.execute('UPDATE jobs SET claim_id=? WHERE job_id=? AND attempt=?',
                        (self.value['claim'], 'job-1', 1))
         recovery.install(dict(self.value))
+        self.assertIn('INJ-02', self.module.__dict__['PI_SHIM'])
+        self.assertIn('review injection release timed out', self.module.__dict__['PI_SHIM'])
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']
-        self.assertIn('wait_for_release_file', own)
+        self.assertNotIn('wait_for_release_file', own)
         self.assertEqual(own['payload'], {'findings': []})
         builder = self.launch(self.value['claim'])['scenario']
         self.assertEqual(builder['write_content'], 'raise SystemExit(0)\n')

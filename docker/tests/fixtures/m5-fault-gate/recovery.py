@@ -68,12 +68,26 @@ def prepare(value):
 
 def install(value):
     support = material(value)
-    # Hold the native reviewer process, after the builder has committed and the
-    # unit gate has run. Every unrelated claim keeps the default fake scenario.
-    support['SHIM'] = support['SHIM'].replace(
-        "scenario['payload'] = {'findings': []}",
-        "scenario['payload'] = {'findings': []}\n if value['scenario'] == 'INJ-02':\n"
-        "  scenario.update(wait_for_release_file=value['release'], wait_timeout_ms=180000)")
+    # INJ-02 injects during the routed Pi/Argon review. Hold that reviewer after
+    # the Claude builder and local gate have completed; holding Claude here
+    # cannot satisfy the precondition because Claude is not the reviewer route.
+    support['PI_SHIM'] = support['PI_SHIM'].replace(
+        "payload = {'findings': []} if stage[1] == 'reviewer' else {}",
+        "payload = {'findings': []} if stage[1] == 'reviewer' else {}\n"
+        "if stage[1] == 'reviewer':\n"
+        " try:\n"
+        "  marker = Path('/claim/m5-inj/active')\n"
+        "  directory = Path(marker.read_text().strip())\n"
+        "  scenario = json.loads((directory / 'scenario.json').read_text())\n"
+        "  if scenario.get('scenario') == 'INJ-02':\n"
+        "   deadline = time.monotonic() + 180\n"
+        "   while not Path(scenario['release']).exists():\n"
+        "    assert time.monotonic() < deadline, 'review injection release timed out'\n"
+        "    time.sleep(.05)\n"
+        " except FileNotFoundError:\n"
+        "  pass")
+    support['PI_SHIM'] = support['PI_SHIM'].replace(
+        "import json, os, re, sys", "import json, os, re, sys, time\nfrom pathlib import Path")
     support['install'](value)
     directory = ROOT / value['scenario'] / value['claim']
     (directory / 'approve.json').write_text('"approve"\n')

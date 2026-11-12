@@ -39,6 +39,7 @@ print(json.dumps({'type': 'message_end', 'message': message}), flush=True)
 
 SHIM = r'''#!/usr/bin/python3
 import json, os, re, subprocess, sys
+import sqlite3
 from pathlib import Path
 args = sys.argv[1:]
 original = '/opt/harness/bin/claude'
@@ -49,10 +50,19 @@ if not args or args[0] != '-p':
 prompt = sys.stdin.read()
 control = Path(__file__).with_name('scenario.json')
 value = json.loads(control.read_text())
-goal = re.search(r'^# Goal\n([^\n]+)$', prompt, re.M)
 stage = re.search(r'^# Stage\npersona: (planner|builder|reviewer)\nstage: ([^\n]+)', prompt, re.M)
 job = os.environ.get('THALA_JOB', '')
-if not goal or goal[1] != value['claim'] or not stage or not re.fullmatch(r'[A-Za-z0-9._-]+@[0-9]+', job):
+job_ref = re.fullmatch(r'([A-Za-z0-9._-]+)@([0-9]+)', job)
+claim_matches = False
+if stage and job_ref:
+ try:
+  with sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=2) as db:
+   row = db.execute('SELECT claim_id FROM jobs WHERE job_id=? AND attempt=?',
+                    (job_ref[1], int(job_ref[2]))).fetchone()
+  claim_matches = row is not None and row[0] == value['claim']
+ except sqlite3.Error:
+  pass
+if not claim_matches:
  result = subprocess.run([original, *args], input=prompt, text=True, env=env)
  sys.exit(result.returncode)
 model = args[args.index('--model') + 1]

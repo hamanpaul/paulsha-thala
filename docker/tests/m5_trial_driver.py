@@ -766,6 +766,36 @@ def _container(container, operation, value, *, support=INJECTION_SUPPORT):
     return body
 
 
+def _trial_usage_diagnostic(container):
+    """Read-only fake-runtime summary for post-freeze envelope attribution failures."""
+    source = r'''import json, sqlite3
+db = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+freeze = db.execute('SELECT installed_seq FROM measurement_freezes ORDER BY installed_seq DESC LIMIT 1').fetchone()
+rows = []
+if freeze:
+ for row in db.execute(
+     'SELECT j.claim_id,j.job_id,j.attempt,j.persona,j.agent_harness AS job_harness,j.agent_model AS job_model,'
+     'u.agent_harness AS usage_harness,u.agent_model AS usage_model,u.source,r.profile,'
+     'u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens '
+     'FROM job_usage u JOIN jobs j USING(job_id,attempt) '
+     'LEFT JOIN job_api_reservations r USING(job_id,attempt) '
+     'WHERE j.created_seq>? ORDER BY j.created_seq', (freeze['installed_seq'],)):
+  rows.append(dict(row))
+print(json.dumps(rows, separators=(',',':')))
+'''
+    try:
+        result = subprocess.run(['docker', 'exec', '--user', '0', container,
+                                 'python3', '-I', '-c', source], capture_output=True,
+                                check=False, timeout=15)
+        if result.returncode:
+            return {'unavailable': True}
+        rows = json.loads(result.stdout)
+        return rows if isinstance(rows, list) else {'unavailable': True}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {'unavailable': True}
+
+
 def _injection_job(scenario, claim, status, data):
     view = _claim_view(status, claim)
     running = view.get('running_jobs', []) if view else []
@@ -1361,6 +1391,13 @@ def _run_recovery(args, ctl):
                         break
             if time.monotonic() >= deadline:
                 rc = 3
+                if args.scenario == 'INJ-03':
+                    print('INJ-03 precondition summary ' + json.dumps({
+                        'usage_since_freeze': (_trial_usage_diagnostic(container)
+                                               if container.startswith('thala-m5-') else None),
+                        'dispatch_gates': before.get('dispatch_gates'),
+                        'runtime_tick': before.get('runtime_tick'),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                 if args.scenario == 'INJ-02':
                     current_view = _claim_view(status, claim)
                     print('INJ-02 precondition summary ' + json.dumps({
@@ -1385,6 +1422,8 @@ def _run_recovery(args, ctl):
                                      'actual_build_id': row.get('actual_build_id'),
                                      'mismatch_json': row.get('mismatch_json')}
                                     for row in before.get('results', [])],
+                        'usage_since_freeze': (_trial_usage_diagnostic(container)
+                                               if container.startswith('thala-m5-') else None),
                         'runtime_identity_matches': bool((before.get('daemon') or {}).get('runtime_instance_id')),
                         'selection': {key: {
                             'reason': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('reason'),

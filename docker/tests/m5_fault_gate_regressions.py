@@ -359,13 +359,13 @@ sys.exit(response['rc'])
     def test_gc_readback_refused_with_active_jobs_offline(self):
         # Removing either host precheck must reach exec-root and fail this test.
         cases = [
-            ("active job", DOCTOR, DRAIN, self.ok({
+            ("active job", None, DRAIN, self.ok({
                 "active_jobs": 1, "pending_git_operations": 0,
                 "gates": [{"reason": "drain", "opened_seq": 1,
                            "closed_seq": None, "detail": "operator"}],
             })),
-            ("exit-gate FAIL", None, DOCTOR, self.ok({"verdict": {"fail": {"reasons": ["residual"]}}})),
-            ("exit-gate refused", None, DOCTOR, {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n"}),
+            ("exit-gate FAIL", DRAIN, DOCTOR, self.ok({"verdict": {"fail": {"reasons": ["residual"]}}})),
+            ("exit-gate refused", DRAIN, DOCTOR, {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n"}),
         ]
         for name, previous, command, answer in cases:
             with self.subTest(name=name):
@@ -391,7 +391,7 @@ sys.exit(response['rc'])
                 self.answers[" ".join(DRAIN)] = self.ok(status)
                 rc, _ = self.run_driver()
                 self.assertEqual(rc, 3)
-                self.assertEqual(self.calls(), [DOCTOR, DRAIN])
+                self.assertEqual(self.calls(), [DRAIN])
 
     def test_gc_readback_missing_repo_snapshot_refuses_before_readback(self):
         self.answers[" ".join(READBACK)] = {
@@ -399,7 +399,7 @@ sys.exit(response['rc'])
         rc, output = self.run_driver()
         self.assertEqual(rc, 3)
         self.assertIn("thala-ctl 拒絕命令", output)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR, READBACK])
         self.assertFalse(self.out.exists())
 
     def test_gc_readback_classifies_plain_active_job_refusal(self):
@@ -409,6 +409,26 @@ sys.exit(response['rc'])
                          "（exit_gate_not_pass）")
         self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nopaque\n".encode()), "")
 
+    def test_gc_readback_classifies_safe_reason_from_stderr(self):
+        self.answers[" ".join(READBACK)] = {
+            "rc": 3, "stdout": "REFUSED thala 命令拒絕\n", "stderr": "active_jobs\n"}
+        rc, output = self.run_driver()
+        self.assertEqual(rc, 3)
+        self.assertIn("active_jobs", output)
+        self.assertNotIn("REFUSED 受管 repo", output)
+
+    def test_gc_readback_classifies_exit_gate_json_with_cli_trailer(self):
+        self.answers[" ".join(DOCTOR)] = {
+            "rc": 3,
+            "stdout": "REFUSED thala 命令拒絕\n"
+            + json.dumps(gc_fail())
+            + "\n拒絕：出關 cleanup gate 未通過\n",
+        }
+        rc, output = self.run_driver()
+        self.assertEqual(rc, 3)
+        self.assertIn("exit_gate_not_pass", output)
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR])
+
     def test_gc_readback_failed_snapshot_stops_before_readback_evidence(self):
         self.answers[" ".join(READBACK)] = {
             "rc": 3, "stdout": "REFUSED 受管 repo 快照失敗\\n"}
@@ -416,13 +436,13 @@ sys.exit(response['rc'])
         self.assertEqual(rc, 3)
         self.assertIn("thala-ctl 拒絕命令", output)
         self.assertNotIn("快照失敗", output)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR, READBACK])
         self.assertFalse(self.out.exists())
 
     def test_gc_readback_after_snapshot_saves_original_json_mode_0600(self):
         rc, _ = self.run_driver(args=["--out", str(self.out), "--thala-ctl", str(self.ctl)])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR, READBACK])
         files = list((self.out / "gc-readback").glob("*.json"))
         self.assertEqual(len(files), 1)
         self.assertRegex(files[0].name, r"^\d{8}T\d{12}Z\.json$")
@@ -474,8 +494,8 @@ sys.exit(response['rc'])
         self.assertEqual(self.run_driver()[0], 4)
 
     def test_gc_readback_command_failure_stops_and_hides_raw_output(self):
-        for command, expected in ((DOCTOR, [DOCTOR]), (DRAIN, [DOCTOR, DRAIN]),
-                                  (READBACK, [DOCTOR, DRAIN, READBACK])):
+        for command, expected in ((DRAIN, [DRAIN]), (DOCTOR, [DRAIN, DOCTOR]),
+                                  (READBACK, [DRAIN, DOCTOR, READBACK])):
             with self.subTest(command=command):
                 self.log.unlink(missing_ok=True)
                 original = self.answers[" ".join(command)]
@@ -1869,16 +1889,21 @@ class FaultGateGcHostTests(unittest.TestCase):
                 {"rc": 0, "stdout": gc_ok(gc_claims(False, [{"job": "job-1", "attempt": 1}]))},
                 # Durable closure is present, but the rendered projection may still be stale.
                 {"rc": 0, "stdout": gc_ok(gc_claims(False, []))}],
-            "exec drain status --json": [
+            "exec drain status --json": ([
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
-                {"rc": 0, "stdout": gc_ok(gc_drain(0))}],
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))}] if case == "F-GC2" else [
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))}]),
             "exec drain": {"rc": 0, "stdout": "OK thala 命令完成\nopened=true\n排空閘門：operator\n"},
-            # F-GC2's script runs doctor first (active job), then the confirmation and the
-            # second script run (exit gate fail); F-GC4 only runs the confirmation.
+            # F-GC2 rejects the first readback from drain status before doctor,
+            # then reads the failing exit gate after cancel. The final readback
+            # precheck also sees that same failing gate.
             "exec doctor --exit-gate": ([
-                {"rc": 3, "stdout": gc_refused({"view": {"active_jobs": 1},
-                                                "verdict": "refused_active_jobs"})},
+                {"rc": 3, "stdout": gc_refused(gc_fail())},
                 {"rc": 3, "stdout": gc_refused(gc_fail())}] if case == "F-GC2"
                 else {"rc": 3, "stdout": gc_refused(gc_fail())}),
             f"exec cancel {GC_CLAIM} --reason {reason}": {
@@ -1920,7 +1945,7 @@ class FaultGateGcHostTests(unittest.TestCase):
         before = [["exec", "intake", "open"], status, submit, status, drain_status, opened, drain_status]
         after = [cancel, drain_status, status, doctor]
         if case == "F-GC2":
-            return before + [doctor] + after + [doctor]
+            return before + [drain_status] + after + [drain_status, doctor]
         return before + after
 
     def test_gc_readback_refuses_for_active_job_and_exit_gate_fail(self):
@@ -2044,8 +2069,9 @@ class FaultGateGcHostTests(unittest.TestCase):
     def test_real_script_snapshot_refusal_fails_closed_after_prechecks(self):
         # Doctor and drain are clear; the fixed host command refuses because its
         # managed-repo snapshot step cannot complete, before any GC fixture runs.
-        self.ctl_spec["exec doctor --exit-gate"] = {
-            "rc": 0, "stdout": gc_ok({"view": {"residual_local_branches": 0}, "verdict": "pass"})}
+        self.ctl_spec["exec doctor --exit-gate"] = [
+            {"rc": 3, "stdout": gc_refused(gc_fail())},
+            {"rc": 0, "stdout": gc_ok({"view": {"residual_local_branches": 0}, "verdict": "pass"})}]
         self.ctl_spec["exec-root m5 gc-readback"] = {
             "rc": 3, "stdout": "REFUSED 受管 repo 快照失敗\\n"}
         rc, stdout, stderr = self.run_host()
@@ -2068,12 +2094,13 @@ class FaultGateGcHostTests(unittest.TestCase):
         for label, bad in cases.items():
             with self.subTest(label):
                 self.arm("F-GC2")
-                active = {"rc": 3, "stdout": gc_refused(
-                    {"view": {"active_jobs": 1}, "verdict": "refused_active_jobs"})}
-                self.ctl_spec["exec doctor --exit-gate"] = [active, bad]
+                # The post-cancel assertion must reject this mutated verdict;
+                # a later gc-readback precheck receives the valid fail verdict.
+                self.ctl_spec["exec doctor --exit-gate"] = [bad, good]
                 rc, stdout, stderr = self.run_host()
                 self.assertNotEqual(rc, 0, stdout + stderr)
-                self.assertIn("exit-gate", stdout)
+                self.assertIn("exit-gate", stdout,
+                              str([row["argv"] for row in self.logged()]))
                 self.assertNotIn("PASS", stdout)
                 self.assertEqual(self.docker.live(), {})
 

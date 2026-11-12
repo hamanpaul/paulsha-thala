@@ -15,6 +15,8 @@
 - Match the GC snapshot polling predicate to its reported availability fields.
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 - Close the Git effects gate during same-schema release switches.
+- Classify GC readback refusal reasons from safe stderr tokens as well as stdout.
+- Check GC readback's durable drain counters before exit-gate so active-job refusals are identified from their authoritative count.
 
 ### Added
 - M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。

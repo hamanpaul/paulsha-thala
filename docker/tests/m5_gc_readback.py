@@ -54,15 +54,21 @@ def _refusal_reason(stdout: bytes) -> str:
         return "（active_jobs）"
     if "exit_gate_not_pass" in lines:
         return "（exit_gate_not_pass）"
-    _, _, raw = stdout.partition(b"\n")
-    try:
-        verdict = json.loads(raw).get("verdict")
-    except (ValueError, UnicodeError, AttributeError):
-        return ""
-    if verdict == "refused_active_jobs":
-        return "（active_jobs）"
-    if isinstance(verdict, dict) and "fail" in verdict:
-        return "（exit_gate_not_pass）"
+    # thala-ctl adds its own refusal heading and CLI error after the command's
+    # JSON view. Parse the standalone JSON line instead of requiring the entire
+    # remaining output to be JSON.
+    for line in stdout.splitlines():
+        try:
+            document = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        verdict = document.get("verdict")
+        if verdict == "refused_active_jobs":
+            return "（active_jobs）"
+        if isinstance(verdict, dict) and "fail" in verdict:
+            return "（exit_gate_not_pass）"
     return ""
 
 
@@ -72,7 +78,9 @@ def _ctl_json(ctl: str, *args: str, report_on_missing: bool = False) -> tuple[by
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if result.returncode == 3:
-        raise _Refused("thala-ctl 拒絕命令" + _refusal_reason(result.stdout))
+        # Safe refusal tokens may be emitted by either the CLI wrapper or the
+        # product command. The parser only returns a small fixed vocabulary.
+        raise _Refused("thala-ctl 拒絕命令" + _refusal_reason(result.stdout + b"\n" + result.stderr))
     if result.returncode != 0:
         if result.returncode == 4 and report_on_missing:
             line = _missing_report_line(result.stdout)
@@ -92,15 +100,16 @@ def _ctl_json(ctl: str, *args: str, report_on_missing: bool = False) -> tuple[by
 
 
 def _precheck(ctl: str) -> None:
-    _, gate = _ctl_json(ctl, "exec", "doctor", "--exit-gate")
-    if gate.get("verdict") != "pass":
-        raise _Refused("exit-gate 非 pass")
     _, status = _ctl_json(ctl, "exec", "drain", "status", "--json")
     # Do not let missing fields, false or string "0" stand in for a job count.
-    if (type(status.get("active_jobs")) is not int or status["active_jobs"] != 0
-            or type(status.get("pending_git_operations")) is not int
-            or status["pending_git_operations"] != 0):
-        raise _Refused("drain 尚未完成：active job 或 git 操作未清零")
+    if type(status.get("active_jobs")) is not int:
+        raise _Refused("active_jobs 計數無效")
+    if status["active_jobs"] != 0:
+        raise _Refused("（active_jobs）")
+    if type(status.get("pending_git_operations")) is not int:
+        raise _Refused("pending_git_operations 計數無效")
+    if status["pending_git_operations"] != 0:
+        raise _Refused("pending_git_operations")
     gates = status.get("gates")
     if not isinstance(gates, list) or not any(
         isinstance(gate, dict) and gate.get("reason") == "drain"
@@ -108,6 +117,9 @@ def _precheck(ctl: str) -> None:
         for gate in gates
     ):
         raise _Refused("drain 尚未生效")
+    _, gate = _ctl_json(ctl, "exec", "doctor", "--exit-gate")
+    if gate.get("verdict") != "pass":
+        raise _Refused("（exit_gate_not_pass）")
 
 
 def _snapshot_managed_repo(ctl: str) -> tuple[bytes, dict]:

@@ -1782,7 +1782,7 @@ def gc_steps(case):
     head = (["image inspect"] * 2 + ["config"] + ["volume create"] * 6
             + ["boot", "init-ready", "stop", "rm", "prepare", "generate", "gc-material", "boot",
                "core-ready"]
-            + ["gc-jobs"] * 2 + ["gc-target-snapshot"])
+            + ["gc-jobs", "gc-target-snapshot", "gc-jobs"])
     if case == "F-GC2":
         middle = ["gc-object", "gc-object", "gc-release", "gc-closed", "gc-branch",
                   "gc-object", "gc-object"]
@@ -1801,6 +1801,16 @@ class FaultGateGcHostTests(unittest.TestCase):
         self.assertIn('claim["target_branch"] = "m5-trial"', source)
         self.assertIn('"gc-target-snapshot": gc_target_snapshot', source)
         self.assertIn('self.wait_target_snapshot()', source)
+
+    def test_hot_upgrade_fixture_uses_release_schema_six_core(self):
+        source = (REPO_ROOT / "docker/tests/fixtures/m5-fault-gate/build-ci-injections.sh").read_text(
+            encoding="utf-8")
+        candidate_build = source.split("THALA_BUILD_SOURCE_TREE=", 1)[1]
+        self.assertIn("target/schema6", candidate_build)
+        self.assertIn("cargo build --offline --release --locked -p thala-daemon --bin thala-core",
+                      candidate_build)
+        self.assertNotIn("cargo build --offline --release --locked -p thala-daemon --features test-support --bin thala-core",
+                         candidate_build)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

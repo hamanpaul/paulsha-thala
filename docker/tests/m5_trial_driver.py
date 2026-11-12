@@ -342,15 +342,19 @@ def _classify_core_cleanup_ops(ctl: str, claim: str) -> None:
             raise _Failure(f'cleanup operator action {command} 分類失敗')
 
 
-def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool) -> tuple[dict, str | None]:
+def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool,
+                       before_operator_audit=None) -> tuple[dict, str | None]:
     """情境自己的檢查與 exit-gate 都已通過才讀 witness／ops。否則沿用未查核的紀錄。"""
     if not ready:
         return dict(NO_FACTS, lost_jobs=lost_jobs), None
-    facts = {
-        "lost_jobs": lost_jobs,
-        "witness_consistent": _witness_consistent(ctl),
-        "operator_audit_clean": _operator_audit_clean(ctl),
-    }
+    facts = {"lost_jobs": lost_jobs, "witness_consistent": _witness_consistent(ctl)}
+    if facts["witness_consistent"] and before_operator_audit is not None:
+        try:
+            before_operator_audit()
+        except (_Failure, OSError, subprocess.SubprocessError) as error:
+            facts["operator_audit_clean"] = False
+            return facts, str(error)
+    facts["operator_audit_clean"] = _operator_audit_clean(ctl)
     if facts["lost_jobs"] == 0 and facts["witness_consistent"] and facts["operator_audit_clean"]:
         return facts, None
     return facts, "收斂檢查未通過"
@@ -1214,7 +1218,9 @@ def _run_fake_injection(args, ctl):
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: _container(container, 'readback', value))
     failure = failure or read_failure
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
+    facts, audit_failure = _apply_convergence(
+        ctl, len(lost), ready=not failure and gate == 'pass',
+        before_operator_audit=lambda: _classify_core_cleanup_ops(ctl, claim))
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out, args.run_id, _record(args.run_id, CASES[args.scenario], lane, claim,

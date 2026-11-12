@@ -2805,6 +2805,15 @@ sys.exit(value.get('rc', 0))
                                        'verdict': 'fail', 'accepted': 1}]
         self.answers['exec cancel ' + self.claim + ' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
         self.answers['exec drain --reason operator'] = ok_text('drained')
+        if scenario in ('INJ-06', 'INJ-07'):
+            self.answers['exec intervene unclassified'] = [
+                ok_text('未分類的營運動作 2 筆（以 --classify OP 歸類）：\n'
+                        'op-cancel\tcommand=exec cancel\tflags=\tcandidates=manual_retry,takeover\n'
+                        'op-drain\tcommand=exec drain\tflags=\tcandidates=manual_retry'),
+                ok_text('未分類的營運動作：無'),
+            ]
+            self.answers['exec intervene unclassified --classify op-cancel --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('classified')
+            self.answers['exec intervene unclassified --classify op-drain --claim ' + self.claim + ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('classified')
         self.spec = {'inspect': {'body': [{'Config': {'Labels': {'thala.flavor': 'ci-test'}}}]},
                      'install': {}, 'release': {}, 'restore': {},
                      'readback': [{'body': {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']]}},
@@ -2829,6 +2838,12 @@ sys.exit(value.get('rc', 0))
         self.assertTrue(record['witness_consistent'])
         self.assertTrue(record['operator_audit_clean'])
         self.assertIn(DOCTOR, self.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified', '--classify', 'op-cancel',
+                       '--as', 'manual_retry', '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup'],
+                      self.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
+                       self.claim, '--as', 'manual_retry', '--reason',
+                       'WP18 B-3 已驗證收斂後的 fixture cleanup'], self.calls())
         calls = self.docker_calls()
         self.assertEqual([c['argv'][-1] for c in calls[1:]],
                          ['install', 'readback', 'release', 'readback', 'restore', 'readback'])
@@ -3108,6 +3123,7 @@ sys.exit(value.get('rc', 0))
         self.answers['exec doctor --json'] = ok_json({
             'entries': [{'kind': 'state_witness_mismatch', 'claim': None, 'job': None,
                          'detail': 'error: state witness 不符：specs'}]})
+        self.answers['exec intervene unclassified'] = ok_text('未分類的營運動作：無')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
         self.assertIn('收斂檢查未通過', output)

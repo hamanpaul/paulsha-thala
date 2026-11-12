@@ -18,3 +18,4 @@
 - INJ recovery fake Claude scenarios match the exact claim goal and runtime job ID without reading the Core-UID-protected state DB, so target jobs emit observable profile/model-matched fake usage while mismatched goals fall through.
 - INJ-03 passes the ci-test Claude/Pi shim paths on initial startup and `up --resume-fresh`, keeping restarted jobs on the observable, attributable fake-usage route.
 - F-CZ6 以 drain status 的 active-job 計數確認 release switch 前置條件，避免讀取不含此欄位的通用 status 投影。
+- Fake injection 在成功收斂後分類本 case 的 cancel／drain 操作，保留其他未分類操作的 fail-closed 檢查。

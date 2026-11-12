@@ -938,6 +938,14 @@ class TrialDriverTests(unittest.TestCase):
                       freeze_template["command_map"])
         self.assertIn({"command": "exec cancel", "flag_names": [],
                        "kinds": ["manual_retry", "takeover"]}, freeze_template["command_map"])
+        self.assertIn({"command": "exec drain", "flag_names": [], "kinds": []},
+                      freeze_template["command_map"])
+        self.assertIn({"command": "exec drain", "flag_names": ["--reason", "--reopen"],
+                       "kinds": ["manual_retry"]}, freeze_template["command_map"])
+        self.assertIn({"command": "exec release install", "flag_names": [],
+                       "kinds": ["manual_git_fix", "bypass_override"]}, freeze_template["command_map"])
+        self.assertIn({"command": "exec release promote", "flag_names": [],
+                       "kinds": ["manual_git_fix", "bypass_override"]}, freeze_template["command_map"])
         self.assertNotIn(DOCTOR, calls)
         self.assert_not_counted_record(self.records()[0], "core_kill", claim, "lane-7")
         path = self.claims_dir / f"{claim}.json"
@@ -4529,6 +4537,53 @@ class HotUpgradeDriverTests(unittest.TestCase):
     docker_calls = InjectionDriverTests.docker_calls
     execute = InjectionDriverTests.execute
 
+    def test_hot_upgrade_runtime_keeps_three_slots_after_provider_defaults(self):
+        config = dict(harness_executables={}, harness_tables=[{'harness':'pi','dispatch_enabled':False}],
+                      api_profiles=[dict(profile='google-vertex', endpoint='google_vertex',
+                                         models=['gemini-4-argon'], key_file='pi/vertex-key')])
+        self.module._configure_injection_runtime(config, 'INJ-04')
+        self.assertEqual(config['concurrency_limits'], {
+            'global':3, 'default_per_subscription':3, 'per_subscription':{}, 'per_provider':{}})
+        self.assertEqual(config['job_timeout_secs'], dict(planner=180, builder=900, reviewer=180))
+        self.assertEqual(config['harness_executables']['claude'], '/claim/m5-inj/claude')
+        self.assertTrue(config['harness_tables'][0]['dispatch_enabled'])
+
+    def test_hot_upgrade_release_actions_are_owned_and_classified_as_manual_git_fix(self):
+        self.prepare()
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text('\n'.join(json.dumps(row) for row in (
+            {'op_id':'op-install','command':'exec release install'},
+            {'op_id':'op-promote','command':'exec release promote'})) + '\n')
+        rows = [
+            '未分類的營運動作 2 筆（以 --classify OP 歸類）：',
+            'op-install\tcommand=exec release install\tflags=--from,--expect-source-tree\t'
+            'candidates=manual_git_fix,bypass_override',
+            'op-promote\tcommand=exec release promote\tflags=--approve-sha256\t'
+            'candidates=manual_git_fix,bypass_override',
+        ]
+        classify_calls = []
+        unclassified_calls = 0
+        def ctl(_ctl, *args):
+            nonlocal unclassified_calls
+            if args == ('exec', 'intervene', 'unclassified'):
+                unclassified_calls += 1
+                return 0, self.module.OK_HEADING, ('\n'.join(rows) if unclassified_calls == 1
+                                                   else self.module._UNCLASSIFIED_NONE)
+            classify_calls.append(args)
+            return 0, self.module.OK_HEADING, 'classified'
+        owned = {'op-install', 'op-promote'}
+        with patch.object(self.module, '_ctl', side_effect=ctl):
+            self.module._classify_hot_upgrade_ops(str(self.ctl), self.claim, owned_ids=owned)
+        self.assertEqual(classify_calls, [
+            ('exec','intervene','unclassified','--classify','op-install','--claim',self.claim,
+             '--as','manual_git_fix','--reason',
+             'WP18 B-3 hot upgrade fixture 已驗證的 exec release install'),
+            ('exec','intervene','unclassified','--classify','op-promote','--claim',self.claim,
+             '--as','manual_git_fix','--reason',
+             'WP18 B-3 hot upgrade fixture 已驗證的 exec release promote'),
+        ])
+
     def prepare(self, *, empty=False):
         import copy
         InjectionDriverTests.prepare(self, 'INJ-04')
@@ -4558,13 +4613,15 @@ class HotUpgradeDriverTests(unittest.TestCase):
                             exe='/releases/build-'+'b'*16+'/thala-core', exe_sha256='b'*64, promotion=dict(to_release='b'*16, state='healthy'))
         self.final = copy.deepcopy(self.healthy)
         for member in self.final['members']:
+            member['closed'] = True
             job = member['jobs'][0]
             job.update(state='terminal', terminal_collected=1)
             member['results'] = [dict(job_id=job['job_id'], attempt=1, acceptance='applied',
                                       outcome='completed', terminal_exit=0, mismatch_json=None)]
         running = dict(claims=[claim_view(m['claim'],lane='lane-7',running=[m['jobs'][0]['job_id']])
                                for m in members], active_jobs=len(members))
-        closed = dict(claims=[claim_view(c,lane='lane-7',closed=True) for c in self.claims],active_jobs=0)
+        # status projection does not own the durable active-job count; drain status does.
+        closed = dict(claims=[claim_view(c,lane='lane-7',closed=True) for c in self.claims])
         self.answers[' '.join(STATUS)] = [ok_json(dict(claims=[],active_jobs=0)),ok_json(running),
                                          ok_json(running),ok_json(closed)]
         self.answers['exec drain status --json'] = ok_json(dict(active_jobs=0, pending_git_operations=0))

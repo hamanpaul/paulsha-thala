@@ -422,6 +422,45 @@ def _classify_core_cleanup_ops(ctl: str, claim: str, *, drain_claim: bool = True
     raise _Failure('cleanup operator audit 在四輪分類後仍未收斂')
 
 
+def _classify_hot_upgrade_ops(ctl: str, claim: str, *, owned_ids: set[str]) -> None:
+    """Record this fixture's release install/promote as the mapped ManualGitFix actions."""
+    expected = {'exec release install', 'exec release promote'}
+    for _ in range(4):
+        rc, heading, body = _ctl(ctl, 'exec', 'intervene', 'unclassified')
+        lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+        if not lines:
+            raise _Failure('hot upgrade operator audit 讀回失敗')
+        if lines[0] == _UNCLASSIFIED_NONE:
+            return
+        found = False
+        for line in lines[1:]:
+            if line == _IDLE_HEADER or _IDLE_ROW.fullmatch(line):
+                continue
+            parts = line.split('\t')
+            fields = dict(part.split('=', 1) for part in parts[1:] if '=' in part)
+            command, op_id = fields.get('command'), parts[0]
+            if command not in expected:
+                continue
+            if op_id not in owned_ids:
+                raise _Failure('hot upgrade operator audit 含非本 fixture 的 release 動作')
+            candidates = set(filter(None, fields.get('candidates', '').split(',')))
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) \
+                    or candidates != {'manual_git_fix', 'bypass_override'}:
+                raise _Failure('hot upgrade release 動作與 command_map/kinds 不符：' + json.dumps(
+                    {'command': command, 'candidates': sorted(candidates)}, ensure_ascii=False))
+            found = True
+            code, result_heading, result_body = _ctl(ctl, 'exec', 'intervene', 'unclassified',
+                '--classify', op_id, '--claim', claim, '--as', 'manual_git_fix',
+                '--reason', f'WP18 B-3 hot upgrade fixture 已驗證的 {command}')
+            if code or result_heading != OK_HEADING:
+                raise _Failure(f'hot upgrade operator action {command} 分類失敗：' + json.dumps(
+                    {'rc': code, 'heading': result_heading, 'op_id': op_id,
+                     'output': result_body[:800]}, ensure_ascii=False))
+        if not found:
+            return
+    raise _Failure('hot upgrade operator audit 在四輪分類後仍未收斂')
+
+
 def _classify_recovery_ops(ctl: str, claim: str, *, owned_ids: set[str], signoff: str) -> None:
     """Classify this recovery case's approval and runtime retry by the frozen command map."""
     classify_as = {'exec decide': 'final_approval', 'up': 'manual_retry'}
@@ -1082,6 +1121,21 @@ def _release_command(ctl, *args):
     rc, heading, _ = _ctl(ctl, 'exec', 'release', *args)
     if rc or heading != OK_HEADING:
         raise _Failure('release ' + args[0] + ' 失敗')
+
+
+def _release_command_owned(ctl, args, command, owned_ids):
+    before = _host_operator_ops()
+    _release_command(ctl, *args)
+    if before is not None:
+        after = _host_operator_ops()
+        if after is None:
+            raise _Failure('release 操作後 host operator log 消失')
+        added = {op_id for op_id, actual in after.items()
+                 if actual == command and op_id not in before}
+        if len(added) != 1:
+            raise _Failure('release 操作的 owned op-id 數量不符：' + json.dumps(
+                {'command': command, 'count': len(added)}, ensure_ascii=False))
+        owned_ids.update(added)
 
 
 def _wait_build(container, value, expected, operation='build-state'):
@@ -2325,9 +2379,15 @@ def _hot_build(container, value):
     return build
 
 
-def _hot_switch(ctl, container, value, build, before, jobs):
-    _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
-    _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+def _hot_switch(ctl, container, value, build, before, jobs, *, owned_ids=None):
+    if owned_ids is None:
+        _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
+        _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+    else:
+        _release_command_owned(ctl, ('install', '--from', build['path'], '--expect-source-tree',
+                                     build['source_tree']), 'exec release install', owned_ids)
+        _release_command_owned(ctl, ('promote', 'build-' + build['release'], '--approve-sha256',
+                                     build['sha256']), 'exec release promote', owned_ids)
     switched = _hot_wait(container, value, '未觀察到 release switch 關閉 Git gate', lambda d:
         d.get('switched') is True and d.get('git_effects_open') is False
         and (d.get('promotion') or {}).get('to_release') == build['release']
@@ -2418,6 +2478,7 @@ def _run_hot_upgrade(args, ctl):
     value = _hot_value(base, claims)
     met, injected, converged, failure, rc = False, 0, None, None, 4
     jobs, before = [], None
+    owned_ops: set[str] = set()
     try:
         _hot_call(container, 'install', value)
         for n, claim in enumerate(claims):
@@ -2448,7 +2509,7 @@ def _run_hot_upgrade(args, ctl):
             raise _Failure('cohort active claim 出現，未注入')
         build = _hot_build(container, value)
         met, injected = True, int(time.time())
-        _hot_switch(ctl, container, value, build, before, jobs)
+        _hot_switch(ctl, container, value, build, before, jobs, owned_ids=owned_ops)
         try:
             _hot_rc_subset(build['build'], build['previous_build'], args.out,
                            bundle.freeze.get('rc_subset_fixtures') or [])
@@ -2462,24 +2523,44 @@ def _run_hot_upgrade(args, ctl):
             if not _hot_same_jobs(jobs, restored):
                 raise _Failure('rc-subset 失敗後 rollback 的 job 身分不符')
             raise
-        rc0, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
+        rc0, heading, _, drain_ops = _cleanup_command(
+            ctl, ['exec', 'drain', '--reason', 'operator'], 'exec drain')
+        owned_ops.update(drain_ops)
         if rc0 or heading != OK_HEADING:
             raise _Failure('drain 未完成')
         _hot_call(container, 'release', value)
         _hot_wait(container, value, '本注入 claim 的 job 未正常收取',
                   lambda d: _hot_same_jobs(jobs, d, collected=True))
         for claim in claims:
-            r, h, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
+            r, h, _, cancel_ops = _cleanup_command(
+                ctl, ['exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證'], 'exec cancel')
+            owned_ops.update(cancel_ops)
             if r or h != OK_HEADING:
                 raise _Failure('注入 claim 結案失敗')
         deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
         while True:
-            status = _status(ctl)
-            if status.get('active_jobs') == 0 and all(
-                    (_claim_view(status,c) or {}).get('closed') is True for c in claims) \
+            drain_status = _drain_status(ctl)
+            closure = _hot_call(container, 'readback', value)
+            members = closure.get('members', [])
+            closed = len(members) == len(claims) \
+                and {member.get('claim') for member in members} == set(claims) \
+                and all(member.get('closed') is True for member in members)
+            if drain_status['active_jobs'] == 0 and closed \
                     and _verdict(ctl) == 'pass':
                 break
             if time.monotonic() >= deadline:
+                status = _status(ctl)
+                print('INJ-04 close summary ' + json.dumps({
+                    'status_active_jobs': status.get('active_jobs'),
+                    'drain_active_jobs': drain_status.get('active_jobs'),
+                    'pending_git_operations': drain_status.get('pending_git_operations'),
+                    'status_claims': [dict(claim=c,
+                        closed=(_claim_view(status, c) or {}).get('closed'),
+                        view_stale=(_claim_view(status, c) or {}).get('view_stale')) for c in claims],
+                    'durable_claims': [dict(claim=m.get('claim'), closed=m.get('closed'),
+                        lane=m.get('lane'), target=m.get('target')) for m in members],
+                    'exit_gate': _verdict(ctl),
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('drain／結案後 exit-gate 尚未收斂')
             time.sleep(POLL_INTERVAL_S)
         after = _hot_call(container, 'readback', value)
@@ -2494,7 +2575,11 @@ def _run_hot_upgrade(args, ctl):
     if read_failure and not failure:
         failure, rc = read_failure, 4
     gate = {'fail': {'reasons':[failure]}} if failure else 'pass'
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=gate == 'pass')
+    def classify_hot_upgrade_ops():
+        _classify_hot_upgrade_ops(ctl, claims[0], owned_ids=owned_ops)
+        _classify_core_cleanup_ops(ctl, claims[0], owned_ids=owned_ops)
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=gate == 'pass',
+                                              before_operator_audit=classify_hot_upgrade_ops)
     if audit_failure:
         failure, rc = audit_failure, 4
     for claim in claims:
@@ -2827,6 +2912,22 @@ def _provider_config(config):
                                   'per_subscription':{},'per_provider':{}}
 
 
+def _configure_injection_runtime(config, scenario):
+    config['harness_executables']['claude'] = '/claim/m5-inj/claude'
+    if scenario in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05',
+                    'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10'):
+        _provider_config(config)
+    if scenario == 'INJ-04':
+        # Three live claims are a precondition of the hot-upgrade injection.
+        # Apply this after _provider_config, which supplies the default of two.
+        config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
+                                        'per_subscription':{}, 'per_provider':{}}
+        config['job_timeout_secs'] = dict(planner=180, builder=900, reviewer=180)
+    elif scenario in ('INJ-02', 'INJ-03'):
+        # Authorization carries workspace slots; runtime concurrency remains one.
+        config['concurrency_limits']['global'] = 1
+
+
 def container_fixture(release, test, case, *, evidence=None, tamper=False):
     """m5.sh entry. Disposable ci-test runtime; never starts the release image.
 
@@ -2862,17 +2963,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                           '--entrypoint', 'cat', test_id, '/opt/thala/daemon.default.json')
         run.check(result, '讀取測試設定')
         config = json.loads(result.stdout)
-        config['harness_executables']['claude'] = '/claim/m5-inj/claude'
-        if scenario == 'INJ-04':
-            config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
-                                            'per_subscription':{}, 'per_provider':{}}
-            config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
-        if scenario in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05',
-                        'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10'):
-            _provider_config(config)
-        if scenario in ('INJ-02', 'INJ-03'):
-            # Authorization carries workspace slots; runtime concurrency remains one.
-            config['concurrency_limits']['global'] = 1
+        _configure_injection_runtime(config, scenario)
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.setdefault('inherited_env',{})['THALA_FAKE_SCENARIO'] = '/claim/m5-inj/discovery.json'

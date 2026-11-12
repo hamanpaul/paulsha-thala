@@ -1580,6 +1580,11 @@ def _run_recovery(args, ctl):
                                    for item in answered.get('questions', [])):
                             break
                         if time.monotonic() >= answer_deadline:
+                            print('INJ-02 answer receipt summary ' + json.dumps({
+                                'questions': answered.get('questions'),
+                                'answer_requests': answered.get('answer_requests'),
+                                'decisions': answered.get('decisions'),
+                            }, ensure_ascii=False, sort_keys=True), flush=True)
                             raise _Failure('INJ-02 拒絕答案未由 Core 收取')
                         time.sleep(POLL_INTERVAL_S)
                     break

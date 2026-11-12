@@ -3768,6 +3768,7 @@ class RecoveryMaterialTests(unittest.TestCase):
         self.assertIn("('INJ-02', 'INJ-03')", recovery_source)
         self.assertIn("reject.json", recovery_source)
         self.assertIn("'reject': {'reason':", recovery_source)
+        self.assertIn("'SELECT request_id, origin, outcome, requested_seq, processed_seq FROM answer_requests '", recovery_source)
         self.assertIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("拒絕答案未由 Core 收取", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("'/comm').read_text()", recovery_source)

@@ -130,6 +130,15 @@ def readback(value):
         data['exits'] = [dict(r) for r in db.execute(
             'SELECT e.* FROM process_tree_exits e JOIN jobs j ON j.job_id=e.job_id AND j.attempt=e.attempt '
             'WHERE j.claim_id=?', (value['claim'],))]
+        tables = {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        data['answer_requests'] = [dict(r) for r in db.execute(
+            'SELECT request_id, origin, outcome, requested_seq, processed_seq FROM answer_requests '
+            'WHERE claim_id=? ORDER BY requested_seq', (value['claim'],))] \
+            if 'answer_requests' in tables else []
+        data['decisions'] = [dict(r) for r in db.execute(
+            'SELECT decision_id, kind, created_seq FROM decisions WHERE claim_id=? '
+            'ORDER BY created_seq', (value['claim'],))] if 'decisions' in tables else []
         view = db.execute('SELECT view_json FROM derived_views WHERE claim_id=?', (value['claim'],)).fetchone()
         data['questions'] = json.loads(view[0])['questions'] if view else []
         claim = db.execute('SELECT closure_kind FROM claims WHERE claim_id=?', (value['claim'],)).fetchone()

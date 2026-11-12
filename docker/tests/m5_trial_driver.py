@@ -1582,13 +1582,18 @@ def _run_recovery(args, ctl):
                                   ('closed', 'running_jobs', 'pending_answers')},
                         'active_jobs': status.get('active_jobs'),
                         'jobs': [{name: row.get(name) for name in
-                                  ('job_id', 'attempt', 'persona', 'state', 'terminal_collected')}
+                                  ('job_id', 'attempt', 'persona', 'stage_id', 'state', 'terminal_collected')}
                                  for row in final.get('jobs', [])],
                         'closure': final.get('closure'),
+                        'questions': final.get('questions'),
                         'results': [{name: row.get(name) for name in
-                                     ('job_id', 'attempt', 'outcome', 'acceptance', 'payload_json')}
+                                     ('job_id', 'attempt', 'outcome', 'acceptance', 'payload_json',
+                                      'mismatch_json')}
                                     for row in final.get('results', [])],
-                        'evidence_count': len(final.get('evidence', [])),
+                        'evidence': [{name: row.get(name) for name in
+                                      ('evidence_id', 'accepted', 'verdict', 'origin_job_id',
+                                       'origin_attempt', 'producer_json', 'subject_json')}
+                                     for row in final.get('evidence', [])],
                     }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('注入 claim 尚未結案／收取')
             time.sleep(POLL_INTERVAL_S)

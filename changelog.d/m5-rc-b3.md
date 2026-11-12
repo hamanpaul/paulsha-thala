@@ -39,3 +39,4 @@
 - M5 WP18 B-3：INJ-02 timeout 診斷補上 claim 範圍 candidates、candidate refs 與 reviewer payload；候選表不存在的最小唯讀 regression store 仍可讀回。
 - M5 WP18 B-3：Pi 假 reviewer 將結構化 findings 寫入 job 指定的 payload 檔，讓 recovery 測試走完整 evidence 收取契約。
 - M5 WP18 B-3：INJ-02 claim 收取逾時摘要列出 claim closure、active job、result 與 evidence 數量，定位 reviewer 已收取後仍未結案的原因。
+- M5 WP18 B-3：INJ-02 closure 診斷列出必要 questions、evidence verdict/subject、stage 與 result mismatch，定位 claim closure reject。

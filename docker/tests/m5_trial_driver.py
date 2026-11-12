@@ -2858,6 +2858,27 @@ def _run_target_movement(args,ctl):
             if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs')==0:
                 break
             if time.monotonic()>=deadline:
+                after=call('readback')
+                try:
+                    drain=_drain_status(ctl)
+                except _Failure:
+                    drain={}
+                print('INJ-09 closure wait ' + json.dumps({
+                    'durable_closure': after.get('closure'),
+                    'status_closed': view.get('closed') if view else None,
+                    'status_view_stale': view.get('view_stale') if view else None,
+                    'status_active_jobs': status.get('active_jobs'),
+                    'drain_active_jobs': drain.get('active_jobs'),
+                    'pending_git_operations': drain.get('pending_git_operations'),
+                    'jobs': [{'persona': row.get('persona'), 'state': row.get('state'),
+                              'terminal_collected': row.get('terminal_collected')}
+                             for row in after.get('jobs', [])],
+                    'operations': [{'kind': row.get('kind'), 'result_kind': row.get('result_kind'),
+                                   'failure_json': row.get('failure_json')}
+                                  for row in after.get('git_operations', [])],
+                    'questions': [row.get('kind') for row in after.get('questions', [])
+                                 if isinstance(row, dict)],
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('INJ-09 尚未完成結案／job 收取')
             time.sleep(POLL_INTERVAL_S)
         call('restore')

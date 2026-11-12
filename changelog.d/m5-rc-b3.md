@@ -1,5 +1,6 @@
 - Require INJ-10's reviewer result to be terminal and collected before injecting at the live candidate-test lease boundary; parse Resync lineage using its canonical tagged shape.
 - Preserve the original Resync candidate-ref creator when a successful CreateCandidateRef confirms the same live ref.
+- Emit bounded durable-closure and job-state diagnostics when INJ-09's close wait expires.
 - GC fault fixtures generate the frozen bundle before committing the fixture gate, release the held builder after the active-job refusal, and use read-only durable closure evidence when the status projection is stale.
 - F-SEC2 creates an owned temporary prod container when no runtime container is configured and normalizes Docker capability names before baseline comparison.
 - Injection cases seed only fake Pi credential files for the independent reviewer and emit sanitized precondition and hot-build diagnostics on refusal.

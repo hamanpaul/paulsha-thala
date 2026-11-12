@@ -429,6 +429,17 @@ def _inj02_reject_collected(readback: dict) -> bool:
             and any(item.get("kind") == "reject" for item in decisions))
 
 
+def _inj02_converged(readback: dict, drain: dict) -> bool:
+    """Use durable closure and drain facts, while requiring every owned job collected."""
+    jobs = readback.get("jobs", [])
+    return (readback.get("closure") == "reject"
+            and bool(jobs)
+            and all(row.get("state") == "terminal" and row.get("terminal_collected") == 1
+                    for row in jobs)
+            and drain.get("active_jobs") == 0
+            and drain.get("pending_git_operations") == 0)
+
+
 class Readback:
     """precondition 的唯讀讀回：status 與注入 claim 的 running job（`thala inspect`）。"""
 
@@ -1604,7 +1615,13 @@ def _run_recovery(args, ctl):
         while True:
             status = _status(ctl)
             view = _claim_view(status,claim)
-            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
+            if args.scenario == 'INJ-02':
+                final = call('readback')
+                drain = _drain_status(ctl)
+                if _inj02_converged(final, drain):
+                    break
+            elif view and view.get('closed') is True and not view.get('running_jobs') \
+                    and status.get('active_jobs') == 0:
                 break
             if time.monotonic() >= deadline:
                 if args.scenario == 'INJ-02':

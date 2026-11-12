@@ -835,6 +835,20 @@ class TrialDriverTests(unittest.TestCase):
         self.assertFalse(self.module._inj02_reject_collected(
             {"answer_requests": [{"outcome": "applied"}], "decisions": [{"kind": "plan_adopted"}]}))
 
+    def test_inj02_convergence_uses_durable_closure_and_drain_facts(self):
+        readback = {"closure": "reject", "jobs": [
+            {"state": "terminal", "terminal_collected": 1},
+            {"state": "terminal", "terminal_collected": 1}]}
+        drain = {"active_jobs": 0, "pending_git_operations": 0}
+        self.assertTrue(self.module._inj02_converged(readback, drain))
+        self.assertFalse(self.module._inj02_converged(
+            {**readback, "closure": None}, drain))
+        self.assertFalse(self.module._inj02_converged(
+            {"closure": "reject", "jobs": [
+                {"state": "terminal", "terminal_collected": 0}]}, drain))
+        self.assertFalse(self.module._inj02_converged(readback, {**drain, "active_jobs": 1}))
+        self.assertFalse(self.module._inj02_converged(readback, {**drain, "pending_git_operations": 1}))
+
     def test_fake_rehearsal_installs_generated_freeze_then_observes_without_claims(self):
         self.write_bundle(fake=True)
         self.answers[" ".join(FREEZE_STATUS)] = [ok_text("none"), ok_text(FREEZE_LINE)]
@@ -3934,7 +3948,8 @@ class RecoveryDriverTests(unittest.TestCase):
         self.restarted = json.loads(json.dumps(self.ready))
         self.restarted['daemon']['daemon_pid'] = 55
         self.final = json.loads(json.dumps(self.restarted))
-        self.final.update(results=[self.result], closure='done', evidence=[dict(origin_job_id='job-injected',origin_attempt=1,accepted=1,verdict='pass')])
+        self.final.update(results=[self.result], closure='reject' if scenario == 'INJ-02' else 'done',
+                          evidence=[dict(origin_job_id='job-injected',origin_attempt=1,accepted=1,verdict='pass')])
         self.final['jobs'][0].update(state='terminal', terminal_collected=1)
         if scenario == 'INJ-03':
             self.final.update(instance='instance-2', target='b'*40, first_parent=['b'*40])
@@ -3951,6 +3966,9 @@ class RecoveryDriverTests(unittest.TestCase):
         self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims': [view]}),
                                          ok_json({'claims': [view]}),
                                          ok_json({'claims': [dict(view, closed=True, running_jobs=[])], 'active_jobs':0})]
+        if scenario == 'INJ-02':
+            self.answers['exec drain status --json'] = ok_json(
+                {'active_jobs': 0, 'pending_git_operations': 0})
         self.answers['up --resume-fresh --installer-run owned-run'] = ok_text('resumed')
         if scenario == 'INJ-03':
             self.spec['readback'] = [{'body':self.ready},{'body':self.final}]

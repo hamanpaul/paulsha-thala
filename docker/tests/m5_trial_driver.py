@@ -2804,6 +2804,12 @@ def _run_target_movement(args,ctl):
         raise _Failure('INJ-09 要求沒有其他 active claim')
     _ensure_freeze(ctl,bundle,True)
     lane=_open_lane(ctl,bundle,'INJ-09',args.run_id)
+    case_signoffs=[row.get('signoff_id') for row in bundle.signoffs
+                   if isinstance(row,dict) and row.get('subject')=='lane_open'
+                   and row.get('subject_ref')=='INJ-09']
+    if len(case_signoffs)!=1 or not isinstance(case_signoffs[0],str):
+        raise _Failure('INJ-09 沒有唯一 owner 簽註供 final approval 分類')
+    owned_ops:set[str]=set()
     claim=f'inject-inj-09-{args.run_id}'
     value=_target_value(claim)
     def call(operation):
@@ -2830,8 +2836,11 @@ def _run_target_movement(args,ctl):
             if not approved:
                 for index,q in enumerate(before.get('questions',[])):
                     if isinstance(q,dict) and 'final_approval' in q:
-                        code,heading,_=_ctl(ctl,'exec','decide','--claim',claim,'--question',str(index),
-                            '--answer',f'/claim/m5-inj/INJ-09/{claim}/approve.json')
+                        code,heading,_,owned=_cleanup_command(ctl,
+                            ['exec','decide','--claim',claim,'--question',str(index),
+                             '--answer',f'/claim/m5-inj/INJ-09/{claim}/approve.json'],
+                            'exec decide')
+                        owned_ops.update(owned)
                         if code or heading!=OK_HEADING:
                             raise _Failure('INJ-09 final approval 失敗')
                         approved=True
@@ -2898,7 +2907,10 @@ def _run_target_movement(args,ctl):
     gate=_verdict(ctl)
     lost,read_failure=_lost_jobs(before if met else None,lambda:call('readback'))
     failure=failure or read_failure
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate=='pass')
+    def classify_injection_ops():
+        _classify_recovery_ops(ctl,claim,owned_ids=owned_ops,signoff=case_signoffs[0])
+    facts, audit_failure = _apply_convergence(
+        ctl, len(lost), ready=not failure and gate=='pass', before_operator_audit=classify_injection_ops)
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-09'],lane,claim,injected,met,converged,gate,facts))

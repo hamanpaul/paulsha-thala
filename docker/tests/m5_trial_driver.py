@@ -118,6 +118,16 @@ def _status(ctl: str) -> dict:
     return status
 
 
+def _drain_status(ctl: str) -> dict:
+    """Read the drain contract, which owns the durable active-job count."""
+    rc, heading, body = _ctl(ctl, "exec", "drain", "status", "--json")
+    status = _json_body(body) if rc == 0 and heading == OK_HEADING else None
+    if (not isinstance(status, dict) or type(status.get("active_jobs")) is not int
+            or type(status.get("pending_git_operations")) is not int):
+        raise _Failure("drain status 讀回失敗")
+    return status
+
+
 def _verdict(ctl: str):
     """`doctor --exit-gate` 的 verdict，依 ExitGateVerdict serde 形狀。"""
     rc, heading, body = _ctl(ctl, "exec", "doctor", "--exit-gate")
@@ -1964,12 +1974,11 @@ def _run_cz6(ctl):
     value = _hot_value('m5-cz6', [])
     _hot_call(container, 'install', value)
     before = _hot_call(container, 'readback', value)
-    status = _status(ctl)
-    if status.get('active_jobs') != 0:
+    status = _drain_status(ctl)
+    if status['active_jobs'] != 0:
         print('F-CZ6 active-job readback ' + json.dumps({
-            'active_jobs': status.get('active_jobs'),
-            'job_ids': [row.get('job_id') for row in status.get('jobs', [])
-                        if isinstance(row, dict) and row.get('state') == 'launched'],
+            'active_jobs': status['active_jobs'],
+            'pending_git_operations': status['pending_git_operations'],
         }, sort_keys=True), flush=True)
         raise _Failure('F-CZ6 要求沒有 active job')
     build = _hot_build(container, value)

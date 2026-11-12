@@ -4369,6 +4369,7 @@ class HotUpgradeDriverTests(unittest.TestCase):
         closed = dict(claims=[claim_view(c,lane='lane-7',closed=True) for c in self.claims],active_jobs=0)
         self.answers[' '.join(STATUS)] = [ok_json(dict(claims=[],active_jobs=0)),ok_json(running),
                                          ok_json(running),ok_json(closed)]
+        self.answers['exec drain status --json'] = ok_json(dict(active_jobs=0, pending_git_operations=0))
         self.answers[' '.join(DOCTOR)] = [refused(json.dumps({'verdict':
             {'fail':{'reasons':['git_effects_gate_closed']}} if empty else 'refused_active_jobs'})),
                                          ok_json({'verdict':'pass'})]

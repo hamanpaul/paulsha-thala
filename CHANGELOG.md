@@ -40,3 +40,4 @@
 - M4 PR #6 GitHub CI 修正（`m4-ci-fix`）：Windows 上有根無磁碟代號的 skill 路徑（`/skills/x`）改以絕對路徑判定，mechanical skill 觀測不再誤標 unparsed；pack 發佈的 fsync 在 Windows 以寫入模式開檔（唯讀屬性暫時解除再恢復），目錄不 fsync；FIFO、容器 job 環境白名單、wp14 容器驅動等 Linux／Unix 專屬測試加平台限定並註明規格依據；thala-init 寫完即 exec 的 5 個 lifecycle 測試改用事先提交的 fixture 腳本，消除 ETXTBSY；container CI job 建 image 前釋放 runner 磁碟。
 - M4 PR #6 第二輪 CI 修正（`m4-ci-fix2`）：`s17f_5` 持久化路徑的單次處理上限放寬為 900 毫秒（Windows runner 無 /dev/shm，故障檔落實體磁碟 fsync），最短退避 1 秒仍可分辨 daemon 是否睡過退避。
 - M4 PR #6 第三輪 CI 修正（`m4-ci-fix3`）：Windows 整合測試四項——`capacity` c6 依 m3-spec §12（平台 Linux、非出關 smoke）限定 Linux；pi discovery 測試改依執行順序比對（Windows PID 不遞增）；c4 #1302 parity 在 Windows 比對前正規化 worktree 路徑；c5 容器 image 預設設定測試限定 Linux（設定只供容器內 daemon 讀取）。
+- M5 WP18 B-3：F-CZ6 改從 `drain status --json` 讀取 active job 數，使用該命令的計數契約判斷 release switch 後的閒置狀態。

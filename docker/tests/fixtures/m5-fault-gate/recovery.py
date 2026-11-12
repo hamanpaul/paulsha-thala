@@ -93,7 +93,8 @@ def install(value):
     directory = ROOT / value['scenario'] / value['claim']
     (directory / 'approve.json').write_text('"approve"\n')
     (directory / 'approve.json').chmod(0o644)
-    (directory / 'reject.json').write_text('"reject"\n')
+    (directory / 'reject.json').write_text(
+        json.dumps({'reject': {'reason': 'INJ-02 recovery does not require a ship candidate'}}) + '\n')
     (directory / 'reject.json').chmod(0o644)
     if value['scenario'] == 'INJ-03':
         merge = directory / 'merge'

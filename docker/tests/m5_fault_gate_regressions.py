@@ -3767,6 +3767,7 @@ class RecoveryMaterialTests(unittest.TestCase):
         recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
         self.assertIn("('INJ-02', 'INJ-03')", recovery_source)
         self.assertIn("reject.json", recovery_source)
+        self.assertIn("'reject': {'reason':", recovery_source)
         self.assertIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("'/comm').read_text()", recovery_source)
         self.assertNotIn("'/exe').resolve()", recovery_source)

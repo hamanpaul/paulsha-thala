@@ -1572,6 +1572,16 @@ def _run_recovery(args, ctl):
                                             '--question', str(index), '--answer', answer)
                     if code or heading != OK_HEADING:
                         raise _Failure('INJ-02 拒絕 ship-candidate 授權問題失敗')
+                    answer_deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+                    while True:
+                        answered = call('readback')
+                        if not any(isinstance(item, dict) and
+                                   item.get('reject_or_adjust_authorization') == 'form_ship_candidate'
+                                   for item in answered.get('questions', [])):
+                            break
+                        if time.monotonic() >= answer_deadline:
+                            raise _Failure('INJ-02 拒絕答案未由 Core 收取')
+                        time.sleep(POLL_INTERVAL_S)
                     break
             current = _claim_view(_status(ctl), claim) or {}
             if current.get('closed') is not True:

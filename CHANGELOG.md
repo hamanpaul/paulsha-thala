@@ -28,6 +28,7 @@
 - Report safe INJ-02 closure, active-job, result, and evidence counts when claim collection times out after reviewer convergence.
 - Include the INJ-02 required questions, evidence verdict/subject, stage, and result mismatch in bounded closure diagnostics.
 - Explicitly reject INJ-02's unused ship-candidate authorization question after recovery evidence passes, then complete the disposable claim cleanup.
+- Wait for Core to consume the INJ-02 reject AnswerRequest before cleanup, avoiding a decide/cancel race with a still-open question.
 
 ### Added
 - M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。

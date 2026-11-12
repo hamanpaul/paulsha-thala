@@ -3769,6 +3769,7 @@ class RecoveryMaterialTests(unittest.TestCase):
         self.assertIn("reject.json", recovery_source)
         self.assertIn("'reject': {'reason':", recovery_source)
         self.assertIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
+        self.assertIn("拒絕答案未由 Core 收取", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("'/comm').read_text()", recovery_source)
         self.assertNotIn("'/exe').resolve()", recovery_source)
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']

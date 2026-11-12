@@ -41,3 +41,4 @@
 - M5 WP18 B-3：INJ-02 claim 收取逾時摘要列出 claim closure、active job、result 與 evidence 數量，定位 reviewer 已收取後仍未結案的原因。
 - M5 WP18 B-3：INJ-02 closure 診斷列出必要 questions、evidence verdict/subject、stage 與 result mismatch，定位 claim closure reject。
 - M5 WP18 B-3：INJ-02 在 recovery evidence 通過後，對不需 ship 的 disposable claim 明確拒絕 form_ship_candidate 授權問題，再執行既有收尾。
+- M5 WP18 B-3：等待 Core 收取 INJ-02 的 reject AnswerRequest 後才執行 claim cleanup，避免 decide/cancel 競速留下未答問題。

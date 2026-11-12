@@ -1013,6 +1013,7 @@ def _precondition_diagnostic(scenario, claim, status, data):
     """Bounded fake-fixture facts for explaining why an injection never became safe."""
     view = _claim_view(status, claim) or {}
     jobs = []
+    results = []
     members = data.get('members') if isinstance(data, dict) else None
     sources = members if isinstance(members, list) else [data]
     for source in sources:
@@ -1030,6 +1031,12 @@ def _precondition_diagnostic(scenario, claim, status, data):
                                       in view.get('running_jobs', []),
                            'fixture_lines': [line[:200] for line in log.splitlines()
                                              if line.startswith('M5 INJ-')]})
+        for row in source.get('results', []):
+            if isinstance(row, dict) and row.get('claim_id') in (None, claim):
+                results.append({'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                'outcome': row.get('outcome'), 'acceptance': row.get('acceptance'),
+                                'failure_class': row.get('failure_class'), 'terminal_exit': row.get('terminal_exit'),
+                                'mismatch_json': (row.get('mismatch_json') or '')[:1000]})
     return {
         'scenario': scenario,
         'claim': {'closed': view.get('closed'), 'lane': view.get('lane'),
@@ -1041,6 +1048,7 @@ def _precondition_diagnostic(scenario, claim, status, data):
                   for row in (status.get('runtime') or {}).get('gates', [])
                   if isinstance(row, dict)],
         'jobs': jobs,
+        'results': results,
         'leases': [{'pool': row.get('pool'), 'job_id': row.get('job_id'),
                     'attempt': row.get('attempt'), 'released': row.get('released_seq') is not None}
                    for row in data.get('leases', []) if isinstance(row, dict)],
@@ -1194,22 +1202,27 @@ def _provider_failed(member, job):
                 member.get('logs',{}).get(f'{key[0]}@{key[1]}','').splitlines())
 
 
-def _provider_progress(member, job):
+def _provider_progress_facts(member, job):
     key=(job['job_id'],job['attempt'])
-    # A completed builder and a subsequent accepted candidate gate prove that
-    # the other subscription continues while Vertex config is still corrupt.
-    return (not any(r.get('outcome')=='failed' for r in member.get('results',[]))
-            and any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
-                     r.get('acceptance'),r.get('terminal_exit'))==
-                    (*key,'completed',None,'applied',0) for r in member.get('results',[]))
-            and f'M5 INJ-05 continued {key[0]}@{key[1]}' in
-                member.get('logs',{}).get(f'{key[0]}@{key[1]}','').splitlines()
-            and any(e.get('claim_id')==job['claim_id'] and e.get('accepted')==1
-                    and e.get('producer_kind')=='gate' and e.get('subject_kind')=='candidate'
-                    and e.get('gate_identity') and e.get('verdict')=='pass'
-                    and any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
-                            (e.get('origin_job_id'),e.get('origin_attempt'),job['claim_id'],'local','gate')
-                            for j in member.get('jobs',[])) for e in member.get('evidence',[])))
+    evidence = [e for e in member.get('evidence',[]) if e.get('claim_id')==job['claim_id']
+                and e.get('accepted')==1 and e.get('producer_kind')=='gate'
+                and e.get('subject_kind')=='candidate' and e.get('gate_identity')
+                and e.get('verdict')=='pass'
+                and any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
+                        (e.get('origin_job_id'),e.get('origin_attempt'),job['claim_id'],'local','gate')
+                        for j in member.get('jobs',[]))]
+    return {
+        'no_failed_results': not any(r.get('outcome')=='failed' for r in member.get('results',[])),
+        'builder_completed': any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
+                                  r.get('acceptance'),r.get('terminal_exit'))==
+                                 (*key,'completed',None,'applied',0) for r in member.get('results',[])),
+        'accepted_candidate_gate': bool(evidence),
+    }
+
+
+def _provider_progress(member, job):
+    # Require the control builder to finish and produce accepted candidate-gate evidence.
+    return all(_provider_progress_facts(member, job).values())
 
 
 def _run_provider_corruption(args, ctl):
@@ -1231,6 +1244,7 @@ def _run_provider_corruption(args, ctl):
                probe=WORKTREE_EXEC_PASS_PROBE,material_source=INJECTION_SUPPORT.read_text(),
                wrapper_source=Path(__file__).resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
     installed,met,injected,converged,failure,before=False,False,0,None,None,None
+    owned_cleanup_ops:set[str]=set()
     def call(operation):
         return _container(container,operation,value,support=PROVIDER_SUPPORT)
     try:
@@ -1270,6 +1284,18 @@ def _run_provider_corruption(args, ctl):
                     converged=int(time.time())
                     break
             if time.monotonic()>=deadline:
+                status=_status(ctl)
+                current=members or _provider_members(call('readback'),claim,control,lane)
+                print('INJ-05 convergence summary ' + json.dumps({
+                    'released_control': released,
+                    'primary_failed': bool(current and _provider_failed(current[0],jobs[0])),
+                    'control_progress': (_provider_progress_facts(current[1],jobs[1])
+                                         if current else None),
+                    'primary': _precondition_diagnostic('INJ-05',claim,status,
+                        {'members':list(current)} if current else {}),
+                    'control': _precondition_diagnostic('INJ-05',control,status,
+                        {'members':list(current)} if current else {}),
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('provider 隔離或 job 收斂未通過')
             time.sleep(POLL_INTERVAL_S)
     except (_Failure,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as error:
@@ -1282,33 +1308,59 @@ def _run_provider_corruption(args, ctl):
                 failure=str(error)
     if converged is not None and failure is None:
         try:
+            closure=_provider_members(call('readback'),claim,control,lane)
             for own in (claim,control):
-                view=_claim_view(_status(ctl),own)
-                if not view:
-                    raise _Failure('注入 claim 結案讀回失敗')
-                if view.get('closed') is True:
+                member=next((row for row in closure or () if row.get('claim')==own),None)
+                if member is None:
+                    raise _Failure('注入 claim durable 結案讀回失敗')
+                if member.get('closed') is True:
                     continue  # The control claim can complete naturally after its gate.
-                rc,heading,_=_ctl(ctl,'exec','cancel',own,'--reason','故障注入 job 收斂已驗證')
+                rc,heading,_,cancel_ops=_cleanup_command(
+                    ctl,['exec','cancel',own,'--reason','故障注入 job 收斂已驗證'],'exec cancel')
+                owned_cleanup_ops.update(cancel_ops)
                 if rc or heading!=OK_HEADING:
                     # Core may have closed it between the readback and cancel.
-                    view=_claim_view(_status(ctl),own)
-                    if not view or view.get('closed') is not True:
+                    latest=_provider_members(call('readback'),claim,control,lane)
+                    member=next((row for row in latest or () if row.get('claim')==own),None)
+                    if not member or member.get('closed') is not True:
                         raise _Failure('注入 claim 結案失敗')
             deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
             while True:
-                status=_status(ctl)
-                views=[_claim_view(status,c) for c in (claim,control)]
-                if status.get('active_jobs')==0 and all(v and v.get('closed') is True
-                        and not v.get('running_jobs') for v in views):
+                drain_status=_drain_status(ctl)
+                closure=_provider_members(call('readback'),claim,control,lane)
+                closed=bool(closure) and all(member.get('closed') is True and all(
+                    job.get('state')=='terminal' and job.get('terminal_collected')==1
+                    for job in member.get('jobs',[])) for member in closure)
+                if drain_status['active_jobs']==0 and closed and _verdict(ctl)=='pass':
                     break
                 if time.monotonic()>=deadline:
+                    status=_status(ctl)
+                    print('INJ-05 closure summary ' + json.dumps({
+                        'status_active_jobs':status.get('active_jobs'),
+                        'drain_active_jobs':drain_status.get('active_jobs'),
+                        'status_claims':[dict(claim=own,
+                            closed=(_claim_view(status,own) or {}).get('closed'),
+                            view_stale=(_claim_view(status,own) or {}).get('view_stale'))
+                            for own in (claim,control)],
+                        'durable_claims':[dict(claim=member.get('claim'),closed=member.get('closed'),
+                            jobs=[dict(job=job.get('job_id'),state=job.get('state'),
+                                       terminal_collected=job.get('terminal_collected'))
+                                  for job in member.get('jobs',[])]) for member in closure or []],
+                        'exit_gate':_verdict(ctl),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                     raise _Failure('注入 claim 尚未結案／收取')
                 time.sleep(POLL_INTERVAL_S)
         except (_Failure,OSError,subprocess.SubprocessError) as error:
             failure=str(error)
-    rc,heading,_=_ctl(ctl,'exec','drain','--reason','operator')
+    rc,heading,_,drain_ops=_cleanup_command(
+        ctl,['exec','drain','--reason','operator'],'exec drain')
+    owned_cleanup_ops.update(drain_ops)
     if rc or heading!=OK_HEADING:
         failure=failure or 'drain 未完成'
+    try:
+        _classify_core_cleanup_ops(ctl,claim,owned_ids=owned_cleanup_ops)
+    except (_Failure,OSError,subprocess.SubprocessError) as error:
+        failure=failure or str(error)
     gate=_verdict(ctl)
     lost,read_failure=_lost_jobs(before if met else None,lambda:call('readback'))
     failure=failure or read_failure

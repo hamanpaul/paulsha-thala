@@ -5259,6 +5259,13 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
     execute = InjectionDriverTests.execute
     docker_calls = InjectionDriverTests.docker_calls
 
+    def test_provider_fixture_expands_the_real_claude_claim_guard(self):
+        provider = self.module._fixture_module('m5_provider_config_test', self.module.PROVIDER_SUPPORT)
+        injection = self.module._fixture_module('m5_provider_injection_test', self.module.INJECTION_SUPPORT)
+        shim = provider._expand_multi_claim_shim(injection.SHIM)
+        self.assertIn("and goal[1] in value['plans'])", shim)
+        self.assertNotIn("and goal[1] == value['claim'])", shim)
+
     def prepare_provider(self):
         self.prepare('INJ-05')
         self.control = self.claim + '-claude'
@@ -5275,16 +5282,27 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         self.before = dict(members=[member(self.claim,self.job), member(self.control,self.peer)])
         self.after = json.loads(json.dumps(self.before))
         main, peer = self.after['members']
+        for member in self.after['members']:
+            member['closed'] = True
+            for job in member['jobs']:
+                job.update(state='terminal', terminal_collected=1)
+        main['closed'] = False
         main['results'] = [dict(job_id='job-injected', attempt=1, outcome='failed',
             failure_class='executor_config', acceptance='applied', terminal_exit=78)]
         main['logs']['job-injected@1'] += '\nM5 INJ-05 corrupt job-injected@1'
         peer['results'] = [dict(job_id='job-claude', attempt=1, outcome='completed',
             failure_class=None, acceptance='applied', terminal_exit=0)]
-        peer['logs']['job-claude@1'] += '\nM5 INJ-05 continued job-claude@1'
-        peer['jobs'].append(dict(self.peer, job_id='job-unit', agent_harness='local', agent_model='gate'))
+        peer['jobs'].append(dict(self.peer, job_id='job-unit', agent_harness='local', agent_model='gate',
+                                 state='terminal', terminal_collected=1))
         peer['evidence'] = [dict(claim_id=self.control, origin_job_id='job-unit',
                                 origin_attempt=1, accepted=1, verdict='pass', producer_kind='gate', subject_kind='candidate', gate_identity='unit-digest')]
-        self.spec['readback'] = [dict(body=self.before),dict(body=self.after)]
+        finalized = json.loads(json.dumps(self.after))
+        finalized['members'][0]['closed'] = True
+        # Reads made after the successful cancel observe the committed closure.
+        # Repeat the final state because the driver polls durable readback.
+        self.spec['readback'] = [dict(body=self.before), dict(body=self.after),
+                                 dict(body=self.after), dict(body=finalized),
+                                 dict(body=finalized)]
         self.spec.update(corrupt={}, **{'release-control': {}})
         self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims': [
             claim_view(self.claim,lane='lane-7',running=['job-injected']),
@@ -5296,6 +5314,13 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         command = ['exec','submit','--file','/etc/thala/m5-inject/'+self.control+'.json','--lane','lane-7']
         self.answers[' '.join(command)] = ok_json({'claim':self.control})
         self.answers['exec cancel '+self.control+' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
+        self.answers['exec drain status --json'] = ok_json({'active_jobs':0,'pending_git_operations':0})
+
+    def test_provider_progress_is_proved_by_completed_job_and_accepted_gate(self):
+        self.prepare_provider()
+        facts = self.module._provider_progress_facts(self.after['members'][1], self.peer)
+        self.assertEqual(facts, {'no_failed_results':True, 'builder_completed':True,
+                                 'accepted_candidate_gate':True})
 
     def test_m5_inj05_provider_config_corruption_isolated_to_provider(self):
         self.prepare_provider()
@@ -5311,7 +5336,8 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         calls=self.docker_calls()
         operations=[c['argv'][-1] for c in calls[1:]]
         self.assertLess(operations.index('corrupt'),operations.index('release-control'))
-        self.assertEqual(operations[-2:],['restore','readback'])
+        self.assertIn('restore',operations)
+        self.assertEqual(operations[-1],'readback')
         self.assertIn(DOCTOR,self.calls())
         for claim in (self.claim,self.control):
             record=json.loads((self.claims_dir/(claim+'.json')).read_text())
@@ -5321,6 +5347,21 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         main=json.loads((self.claims_dir/(self.claim+'.json')).read_text())
         self.assertIn({'harness':'pi','model':'gemini-4-argon'},main['authorization']['allowed_agent_models'])
         self.assertEqual(main['authorization']['api_fallback'],'allowed_after_subscriptions')
+
+    def test_provider_classifies_only_cleanup_operations_owned_by_this_run(self):
+        self.prepare_provider()
+        owned=[]
+        def cleanup(_ctl, _argv, command):
+            op_id=f'owned-{len(owned)+1}'
+            owned.append((op_id,command))
+            return 0,self.module.OK_HEADING,'',{op_id}
+        with patch.object(self.module,'_cleanup_command',side_effect=cleanup), \
+             patch.object(self.module,'_classify_core_cleanup_ops',
+                          wraps=self.module._classify_core_cleanup_ops) as classify:
+            rc,output=self.execute('INJ-05')
+        self.assertEqual(rc,0,output)
+        self.assertEqual({op_id for op_id,_ in owned}, classify.call_args.kwargs['owned_ids'])
+        self.assertIn('exec drain', {command for _,command in owned})
 
     def test_provider_rejects_wrong_precondition_and_never_corrupts(self):
         for change in ('profile','claim','model','status','ready','lane','target'):
@@ -5350,15 +5391,18 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 if change=='acceptance': main['results'][0]['acceptance']='history_only'
                 if change=='attempt': main['results'][0]['attempt']=2
                 if change=='control-failed': peer['results'][0].update(outcome='failed',failure_class='executor_config')
-                if change=='no-progress': peer['logs'].clear()
+                if change=='no-progress': peer['results'].clear()
                 if change=='no-gate': peer['evidence'].clear()
                 if change=='gate-claim': peer['evidence'][0]['claim_id']=self.claim
                 if change=='gate-job': peer['evidence'][0]['origin_job_id']='other'
                 if change=='marker': main['logs'].clear()
+                self.spec['readback'][-1] = {'body': json.loads(json.dumps(self.after))}
                 rc,output=self.execute('INJ-05')
                 self.assertEqual(rc,4,output)
-                self.assertIsNone(self.records()[0]['converged_unix'])
-                self.assertEqual([c['argv'][-1] for c in self.docker_calls()][-2:],['restore','readback'])
+                self.assertNotIn('OK INJ-05',output)
+                operations=[c['argv'][-1] for c in self.docker_calls()]
+                self.assertIn('restore',operations)
+                self.assertEqual(operations[-1],'readback')
                 self.assertIn(DOCTOR,self.calls())
 
     def test_provider_install_and_corruption_errors_fail_closed(self):
@@ -5376,20 +5420,23 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         rc,output=self.execute('INJ-05')
         self.assertEqual(rc,0,output)
         self.assertFalse(any(c[:3]==['exec','cancel',self.control] for c in self.calls()))
-        self.assertTrue(any(c[:3]==['exec','cancel',self.claim] for c in self.calls()))
+        row, = self.records()
+        self.assertEqual(row['exit_gate'],'pass')
+        self.assertTrue(row['operator_audit_clean'])
 
     def test_provider_finalization_errors_do_not_pass(self):
         for mode in ('cancel','uncollected','drain','exit-gate'):
             with self.subTest(mode=mode):
                 self.setUp(); self.prepare_provider()
                 if mode=='cancel':
+                    self.after['members'][0]['closed']=False
+                    self.spec['readback'] = [dict(body=self.before), dict(body=self.after)]
                     self.answers['exec cancel '+self.claim+' --reason 故障注入 job 收斂已驗證']={
                         'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
                     self.answers[' '.join(STATUS)]=self.answers[' '.join(STATUS)][:3]
                 elif mode=='uncollected':
-                    self.answers[' '.join(STATUS)][-1]=ok_json({'claims':[
-                        claim_view(c,lane='lane-7',closed=True) for c in (self.claim,self.control)],
-                        'active_jobs':1})
+                    self.after['members'][0]['jobs'][0]['terminal_collected']=0
+                    self.spec['readback'][-1] = {'body': json.loads(json.dumps(self.after))}
                 elif mode=='drain':
                     self.answers['exec drain --reason operator']={'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
                 else:
@@ -5398,7 +5445,9 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 self.assertEqual(rc,4,output)
                 self.assertIn('FAILED INJ-05',output)
                 self.assertIn(DOCTOR,self.calls())
-                self.assertEqual([c['argv'][-1] for c in self.docker_calls()][-2:],['restore','readback'])
+                operations=[c['argv'][-1] for c in self.docker_calls()]
+                self.assertIn('restore',operations)
+                self.assertEqual(operations[-1],'readback')
 
     def test_provider_refuses_nonfake_release_image_and_other_active_claim(self):
         for mode in ('nonfake','release','cohort'):
@@ -6772,6 +6821,9 @@ class LostJobsMeasurementTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 test = self.scene(scenario)
                 self.drop_row(scenario, test.spec['readback'][-1]['body'])
+                if scenario == 'INJ-05':
+                    for response in test.spec['readback'][1:]:
+                        self.drop_row(scenario, response['body'])
                 rc, output = self.run_scene(test, scenario)
                 self.assertEqual(rc, 4, output)
                 self.assertNotIn('OK ' + scenario, output)
@@ -6795,6 +6847,10 @@ class LostJobsMeasurementTests(unittest.TestCase):
         test = self.scene('INJ-05')
         test.after['members'][1]['jobs'] = [job for job in test.after['members'][1]['jobs']
                                             if job['job_id'] != 'job-claude']
+        for response in test.spec['readback'][1:]:
+            member = next(row for row in response['body']['members']
+                          if row['claim'] == test.control)
+            member['jobs'] = [job for job in member['jobs'] if job['job_id'] != 'job-claude']
         rc, output = self.run_scene(test, 'INJ-05')
         self.assertEqual(rc, 4, output)
         row, = test.records()

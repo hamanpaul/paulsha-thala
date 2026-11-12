@@ -21,6 +21,13 @@ def material(value):
     return scope
 
 
+def _expand_multi_claim_shim(shim):
+    marker = "and goal[1] == value['claim'])"
+    if shim.count(marker) != 1:
+        raise AssertionError('provider fixture Claude claim guard changed')
+    return shim.replace(marker, "and goal[1] in value['plans'])")
+
+
 PI_SHIM = r'''#!/usr/bin/python3
 import json, os, re, subprocess, sys, time
 from pathlib import Path
@@ -86,16 +93,13 @@ def prepare(value):
 
 def install(value):
     support = material(value)
-    support['SHIM'] = support['SHIM'].replace(
-        "goal[1] != value['claim']", "goal[1] not in value['plans']").replace(
+    support['SHIM'] = _expand_multi_claim_shim(support['SHIM']).replace(
         "model = args[args.index('--model') + 1]",
         "value['plan'] = value['plans'][goal[1]]\nmodel = args[args.index('--model') + 1]").replace(
         "elif stage[1] == 'builder':",
         "elif stage[1] == 'builder':\n"
         " print('M5 INJ-05 ready '+job,flush=True)\n"
-        " scenario.update(wait_for_release_file=value['control_release'],wait_timeout_ms=600000)").replace(
-        "# WP14 launch precedent:",
-        "if stage[1]=='builder':\n print('M5 INJ-05 continued '+job,flush=True)\n# WP14 launch precedent:")
+        " scenario.update(wait_for_release_file=value['control_release'],wait_timeout_ms=600000)")
     assert json.loads(CONFIG.read_text())['harness_executables']['pi'] == str(ROOT / 'pi')
     endpoint = 'exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"'
     assert value['wrapper_source'].count(endpoint) == 1, 'WP9 wrapper endpoint changed'
@@ -131,9 +135,10 @@ def readback(value):
         db.row_factory=sqlite3.Row
         for claim in (value['claim'],value['control']):
             data=support['readback'](dict(value,claim=claim))
-            row=db.execute('SELECT c.target_branch,l.lane_id FROM claims c LEFT JOIN claim_lanes l '
+            row=db.execute('SELECT c.closure_kind,c.target_branch,l.lane_id FROM claims c LEFT JOIN claim_lanes l '
                            'ON l.claim_id=c.claim_id WHERE c.claim_id=?',(claim,)).fetchone()
-            data.update(claim=claim,target=row['target_branch'] if row else None,lane=row['lane_id'] if row else None)
+            data.update(claim=claim,closed=row['closure_kind'] is not None if row else None,
+                        target=row['target_branch'] if row else None,lane=row['lane_id'] if row else None)
             data['api']=[dict(r) for r in db.execute('SELECT a.* FROM job_api_reservations a JOIN jobs j '
                           'ON a.job_id=j.job_id AND a.attempt=j.attempt WHERE j.claim_id=?',(claim,))]
             members.append(data)

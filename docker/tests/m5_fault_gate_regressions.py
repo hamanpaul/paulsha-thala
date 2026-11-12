@@ -1795,6 +1795,11 @@ def gc_steps(case):
 class FaultGateGcHostTests(unittest.TestCase):
     """F-GC2 / F-GC4: gc-readback exits 3 while the loose object is still there."""
 
+    def test_gc_claim_fixture_targets_the_seeded_managed_repo_branch(self):
+        source = FAULT_GATE.read_text(encoding="utf-8")
+        self.assertIn('claim["repo"] = "repo"', source)
+        self.assertIn('claim["target_branch"] = "m5-trial"', source)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

@@ -20,3 +20,4 @@
 - F-CZ6 以 drain status 的 active-job 計數確認 release switch 前置條件，避免讀取不含此欄位的通用 status 投影。
 - Fake injection 在成功收斂後分類本 case 的 cancel／drain 操作，保留其他未分類操作的 fail-closed 檢查。
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
+- Set the GC2 fixture claim to the seeded managed repository and trial branch so Core can persist the required target snapshot.

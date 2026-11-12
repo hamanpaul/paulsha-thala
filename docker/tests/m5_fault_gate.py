@@ -1563,6 +1563,10 @@ class _GcRun(_Inj12Run):
         claim = json.loads(json.dumps(_fixture("cohort-claim.json")))
         try:
             claim["claim"] = GC_CLAIM
+            # gc-readback requires the active claim to have the managed target
+            # branch snapshot that Core synchronizes from its live repo.
+            claim["repo"] = "repo"
+            claim["target_branch"] = "m5-trial"
             claim["spec"]["id"] = "spec-" + GC_CLAIM
             claim["spec"]["goal"] = GC_CLAIM
             claim["budget"]["id"] = "budget-" + GC_CLAIM

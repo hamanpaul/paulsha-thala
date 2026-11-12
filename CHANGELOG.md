@@ -5,6 +5,8 @@
 格式基於 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-TW/1.1.0/)，本專案遵循 hamanpaul project policy v1.0.17。
 
 ## [Unreleased]
+
+- Fix the F-GC2 fixture claim target so the managed repo snapshot is available for the active-job refusal check.
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 
 ### Added

@@ -47,3 +47,4 @@
 - M5 WP18 B-3：INJ-02 在 recovery evidence 通過後，對不需 ship 的 disposable claim 明確拒絕 form_ship_candidate 授權問題，再執行既有收尾。
 - M5 WP18 B-3：等待 Core 收取 INJ-02 的 reject AnswerRequest 後才執行 claim cleanup，避免 decide/cancel 競速留下未答問題。
 - M5 WP18 B-3：INJ-02 answer receipt timeout 輸出 request outcome 與 decisions 摘要，區分 pending、applied 與 question-not-open。
+- Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.
 - Require INJ-10's reviewer result to be terminal and collected before injecting at the live candidate-test lease boundary; parse Resync lineage using its canonical tagged shape.
 - Preserve the original Resync candidate-ref creator when a successful CreateCandidateRef confirms the same live ref.
 - Determine INJ-09 closure from durable claim/job readback and drain counters when the status projection is stale; classify only its owned final-approval action using the lane signoff.

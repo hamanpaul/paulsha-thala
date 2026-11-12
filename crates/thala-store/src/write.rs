@@ -3055,6 +3055,18 @@ fn insert_candidate_ref_tx(
 /// was already atomically created by a valid operation for the same candidate.
 /// The original creator and retention are immutable; this only acknowledges
 /// the second operation's successful git effect.
+struct CandidateRefCreatorRow {
+    kind: String,
+    candidate: Option<String>,
+    child_candidate: Option<String>,
+    result: Option<String>,
+    result_candidate: Option<String>,
+    result_tree: Option<String>,
+    result_commit: Option<String>,
+    expected_source: Option<String>,
+    expected_tree: Option<String>,
+}
+
 fn candidate_ref_already_registered_for_operation_tx(
     tx: &Transaction<'_>,
     operation: &OperationId,
@@ -3100,52 +3112,32 @@ fn candidate_ref_already_registered_for_operation_tx(
         ));
     }
 
-    let (
-        creator_kind,
-        creator_candidate,
-        creator_child,
-        creator_result,
-        creator_result_candidate,
-        creator_tree,
-        creator_commit,
-        creator_expected_source,
-        creator_expected_tree,
-    ): (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = tx.query_row(
+    let creator: CandidateRefCreatorRow = tx.query_row(
         "SELECT kind, candidate_id, child_candidate_id, result_kind, result_candidate_id,
                 result_tree, receipt_commit, expected_source_commit, expected_result_id
          FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
         params![creator_id, claim.as_ref()],
         |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-            ))
+            Ok(CandidateRefCreatorRow {
+                kind: row.get(0)?,
+                candidate: row.get(1)?,
+                child_candidate: row.get(2)?,
+                result: row.get(3)?,
+                result_candidate: row.get(4)?,
+                result_tree: row.get(5)?,
+                result_commit: row.get(6)?,
+                expected_source: row.get(7)?,
+                expected_tree: row.get(8)?,
+            })
         },
     )?;
-    let creator_is_valid = match creator_kind.as_str() {
+    let creator_is_valid = match creator.kind.as_str() {
         "resync" => {
-            creator_result.as_deref() == Some("succeeded")
-                && creator_child.as_deref() == Some(candidate.as_ref())
-                && creator_result_candidate.as_deref() == Some(candidate.as_ref())
-                && creator_tree == new_tree
-                && creator_commit == new_source
+            creator.result.as_deref() == Some("succeeded")
+                && creator.child_candidate.as_deref() == Some(candidate.as_ref())
+                && creator.result_candidate.as_deref() == Some(candidate.as_ref())
+                && creator.result_tree == new_tree
+                && creator.result_commit == new_source
         }
         "create_candidate_ref" => {
             require_successful_operation_tx(
@@ -3154,10 +3146,10 @@ fn candidate_ref_already_registered_for_operation_tx(
                 "create_candidate_ref",
                 claim,
             )?;
-            creator_candidate.as_deref() == Some(candidate.as_ref())
-                && creator_expected_source == new_source
-                && creator_expected_tree == new_tree
-                && creator_tree.is_none()
+            creator.candidate.as_deref() == Some(candidate.as_ref())
+                && creator.expected_source == new_source
+                && creator.expected_tree == new_tree
+                && creator.result_tree.is_none()
         }
         _ => false,
     };

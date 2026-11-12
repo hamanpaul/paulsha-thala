@@ -69,16 +69,16 @@ def prepare(value):
 def install(value):
     support = material(value)
     support['install'](value)
-    # INJ-02 injects during the routed Pi/Argon review. Hold that reviewer after
-    # the Claude builder and local gate have completed; holding Claude here
-    # cannot satisfy the precondition because Claude is not the reviewer route.
+    # INJ-02/03 inject during the routed Pi/Argon review. Hold that reviewer
+    # after the Claude builder and local gate have completed; holding Claude
+    # here cannot satisfy the precondition because Claude is not the reviewer route.
     scenario_path = ROOT / value['scenario'] / value['claim'] / 'scenario.json'
     support['PI_SHIM'] = support['PI_SHIM'].replace(
         "payload = {'findings': []} if stage[1] == 'reviewer' else {}",
         "payload = {'findings': []} if stage[1] == 'reviewer' else {}\n"
         "if stage[1] == 'reviewer':\n"
         " scenario = json.loads(Path(" + repr(str(scenario_path)) + ").read_text())\n"
-        " if scenario.get('scenario') == 'INJ-02':\n"
+        " if scenario.get('scenario') in ('INJ-02', 'INJ-03'):\n"
         "  deadline = time.monotonic() + 180\n"
         "  while not Path(scenario['release']).exists():\n"
         "   assert time.monotonic() < deadline, 'review injection release timed out'\n"

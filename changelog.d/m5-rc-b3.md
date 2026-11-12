@@ -34,3 +34,4 @@
 - Record bounded CZ6 promotion state on timeout and verify GC2 snapshot availability after drain.
 - Provide the GC target-snapshot probe in every fault-gate mock configuration.
 - Match the explicit availability fields in the GC target-snapshot polling predicate.
+- Hold the routed Pi reviewer during both INJ-02 and INJ-03 so restart injection meets the intended running-reviewer precondition.

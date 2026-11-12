@@ -3764,6 +3764,7 @@ class RecoveryMaterialTests(unittest.TestCase):
         self.assertIn(self.value['claim'], pi_wrapper.read_text())
         self.assertNotIn("Path('/claim/m5-inj/active')", pi_wrapper.read_text())
         recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
+        self.assertIn("('INJ-02', 'INJ-03')", recovery_source)
         self.assertIn("'/comm').read_text()", recovery_source)
         self.assertNotIn("'/exe').resolve()", recovery_source)
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']

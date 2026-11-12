@@ -3051,6 +3051,116 @@ fn insert_candidate_ref_tx(
     Ok(())
 }
 
+/// Return true when a successful CreateCandidateRef is confirming a ref that
+/// was already atomically created by a valid operation for the same candidate.
+/// The original creator and retention are immutable; this only acknowledges
+/// the second operation's successful git effect.
+struct CandidateRefCreatorRow {
+    kind: String,
+    candidate: Option<String>,
+    child_candidate: Option<String>,
+    result: Option<String>,
+    result_candidate: Option<String>,
+    result_tree: Option<String>,
+    result_commit: Option<String>,
+    expected_source: Option<String>,
+    expected_tree: Option<String>,
+}
+
+fn candidate_ref_already_registered_for_operation_tx(
+    tx: &Transaction<'_>,
+    operation: &OperationId,
+    claim: &ClaimId,
+    candidate: &CandidateId,
+) -> Result<bool, StoreError> {
+    let ref_name = format!("refs/thala/candidates/{claim}/{candidate}");
+    let existing: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT candidate_id, created_by, recycled_by FROM candidate_refs
+             WHERE ref_name = ?1 AND claim_id = ?2",
+            params![ref_name, claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((existing_candidate, creator_id, recycled_by)) = existing else {
+        return Ok(false);
+    };
+    if existing_candidate != candidate.as_ref() || recycled_by.is_some() {
+        return Err(StoreError::InvalidData(
+            "candidate ref 已存在但其建立身分不一致".into(),
+        ));
+    }
+
+    let (new_source, new_tree): (Option<String>, Option<String>) = tx.query_row(
+        "SELECT expected_source_commit, expected_result_id FROM git_operations
+         WHERE operation_id = ?1 AND claim_id = ?2 AND kind = 'create_candidate_ref'
+           AND candidate_id = ?3 AND result_kind = 'succeeded' AND expected_result_kind = 'result_tree'",
+        params![operation.as_ref(), claim.as_ref(), candidate.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let candidate_tree: Option<String> = tx.query_row(
+        "SELECT tree_id FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2",
+        params![candidate.as_ref(), claim.as_ref()],
+        |row| row.get(0),
+    )?;
+    if new_tree.as_deref().is_none()
+        || new_tree != candidate_tree
+        || new_source.as_deref().is_none()
+    {
+        return Err(StoreError::InvalidData(
+            "CreateCandidateRef intent 與 candidate identity 不一致".into(),
+        ));
+    }
+
+    let creator: CandidateRefCreatorRow = tx.query_row(
+        "SELECT kind, candidate_id, child_candidate_id, result_kind, result_candidate_id,
+                result_tree, receipt_commit, expected_source_commit, expected_result_id
+         FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
+        params![creator_id, claim.as_ref()],
+        |row| {
+            Ok(CandidateRefCreatorRow {
+                kind: row.get(0)?,
+                candidate: row.get(1)?,
+                child_candidate: row.get(2)?,
+                result: row.get(3)?,
+                result_candidate: row.get(4)?,
+                result_tree: row.get(5)?,
+                result_commit: row.get(6)?,
+                expected_source: row.get(7)?,
+                expected_tree: row.get(8)?,
+            })
+        },
+    )?;
+    let creator_is_valid = match creator.kind.as_str() {
+        "resync" => {
+            creator.result.as_deref() == Some("succeeded")
+                && creator.child_candidate.as_deref() == Some(candidate.as_ref())
+                && creator.result_candidate.as_deref() == Some(candidate.as_ref())
+                && creator.result_tree == new_tree
+                && creator.result_commit == new_source
+        }
+        "create_candidate_ref" => {
+            require_successful_operation_tx(
+                tx,
+                &OperationId::from(creator_id),
+                "create_candidate_ref",
+                claim,
+            )?;
+            creator.candidate.as_deref() == Some(candidate.as_ref())
+                && creator.expected_source == new_source
+                && creator.expected_tree == new_tree
+                && creator.result_tree.is_none()
+        }
+        _ => false,
+    };
+    if !creator_is_valid {
+        return Err(StoreError::InvalidData(
+            "candidate ref 已存在但其建立身分不一致".into(),
+        ));
+    }
+    Ok(true)
+}
+
 /// Recycle a candidate ref only after the domain retention/reference checks pass.
 pub fn recycle_candidate_ref(
     connection: &rusqlite::Connection,
@@ -7064,17 +7174,21 @@ fn record_git_operation_result_with_ship_candidate_tx(
         if let Some((claim_id, candidate_id)) = create_candidate {
             let claim = ClaimId::from(claim_id);
             let candidate = CandidateId::from(candidate_id);
-            insert_candidate_ref_tx(
-                tx,
-                &CandidateRefRecord {
-                    claim: claim.clone(),
-                    candidate: candidate.clone(),
-                    ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
-                    created_by: operation.clone(),
-                    recycled_by: None,
-                    retain_until_unix: None,
-                },
-            )?;
+            if !candidate_ref_already_registered_for_operation_tx(
+                tx, operation, &claim, &candidate,
+            )? {
+                insert_candidate_ref_tx(
+                    tx,
+                    &CandidateRefRecord {
+                        claim: claim.clone(),
+                        candidate: candidate.clone(),
+                        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
+                        created_by: operation.clone(),
+                        recycled_by: None,
+                        retain_until_unix: None,
+                    },
+                )?;
+            }
         }
     }
     insert_notification_tx(

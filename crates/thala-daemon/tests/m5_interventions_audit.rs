@@ -3396,6 +3396,8 @@ fn install_frozen_command_map(
         tier_set_digest: Digest([3; 32]),
         command_map: frozen_command_map(),
         envelope: TrialEnvelopeRecord {
+            tokens_per_job_p90: None,
+            tokens_per_job_p90_by_route: None,
             per_harness: vec![HarnessEnvelopeRecord {
                 harness: HarnessKind::Pi,
                 model: Some("gemini-4-argon".into()),

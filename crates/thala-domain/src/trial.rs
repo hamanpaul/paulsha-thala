@@ -17,6 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct TrialEnvelopeRecord {
     pub per_harness: Vec<HarnessEnvelopeRecord>,
+    /// Frozen host p90 token estimates used to conservatively price trial jobs whose usage is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_job_p90: Option<u64>,
+    /// Frozen route overrides; invalid values fall back to `tokens_per_job_p90`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_job_p90_by_route: Option<BTreeMap<String, serde_json::Value>>,
     /// T0 保守校準的每模型千 token／週額度 basis point；隨凍結簽核，不從帳號訊號動態更新。
     /// AgentModel 為複合鍵，JSON 使用依鍵排序的 [AgentModel, u64] 配對陣列。
     #[serde(

@@ -29,10 +29,11 @@ def prepare(value):
 
 def install(value):
     support = material(value)
-    # One lock and one wrapper for the batch; select by exact claim goal and
-    # validated THALA_JOB before writing the per-job native fake scenario.
+    # One lock and one wrapper for the batch; select by the exact claim marker
+    # in the prompt plus the validated THALA_JOB before writing fake usage.
     support['SHIM'] = support['SHIM'].replace(
-        "goal[1] != value['claim']", "goal[1] not in value['plans']").replace(
+        "and goal[1] == value['claim'])",
+        "and goal[1] in value['plans'])").replace(
         "model = args[args.index('--model') + 1]",
         "value['plan'] = value['plans'][goal[1]]\nmodel = args[args.index('--model') + 1]").replace(
         "elif stage[1] == 'builder':",

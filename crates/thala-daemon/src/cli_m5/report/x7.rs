@@ -445,6 +445,8 @@ mod tests {
             tier_set_digest: Digest([3; 32]),
             command_map: Vec::new(),
             envelope: TrialEnvelopeRecord {
+                tokens_per_job_p90: None,
+                tokens_per_job_p90_by_route: None,
                 claude_kilo_tokens_per_basis_point: Default::default(),
                 per_harness: vec![HarnessEnvelopeRecord {
                     harness: thala_domain::agent::HarnessKind::Pi,

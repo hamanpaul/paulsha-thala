@@ -128,6 +128,8 @@ fn provider_throttle_deadlines_in(
         || {
             (
                 TrialEnvelopeRecord {
+                    tokens_per_job_p90: None,
+                    tokens_per_job_p90_by_route: None,
                     per_harness: Vec::new(),
                     per_claim_job_max: 24,
                     warn_basis_points: 8_000,
@@ -1633,6 +1635,8 @@ pub(super) mod tests {
 
     fn throttle_envelope() -> thala_domain::trial::TrialEnvelopeRecord {
         thala_domain::trial::TrialEnvelopeRecord {
+            tokens_per_job_p90: None,
+            tokens_per_job_p90_by_route: None,
             per_harness: vec![],
             per_claim_job_max: 24,
             warn_basis_points: 8_000,
@@ -1687,6 +1691,8 @@ pub(super) mod tests {
             tier_set_digest: Digest([3; 32]),
             command_map: Vec::new(),
             envelope: TrialEnvelopeRecord {
+                tokens_per_job_p90: None,
+                tokens_per_job_p90_by_route: None,
                 per_harness: vec![HarnessEnvelopeRecord {
                     harness: thala_domain::agent::HarnessKind::Pi,
                     model: Some("gemini-4-argon".into()),

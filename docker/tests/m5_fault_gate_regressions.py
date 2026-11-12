@@ -172,7 +172,12 @@ if (args[:3] == ["exec", "--user", "0"] and len(args) >= 7
 if args[:3] == ["exec", "--user", "0"]:
     if live.get(args[3]) != "running":
         finish({"rc": 1, "stderr": "Error response from daemon: container " + args[3] + " is not running\n"})
-    finish(respond(mode()))
+    key = mode()
+    entry = respond(key)
+    if key == "core-ready" and "--case" in args and entry.get("stdout", "").startswith("OK F-INJ-12 core-ready"):
+        case = args[args.index("--case") + 1]
+        entry = dict(entry, stdout=entry["stdout"].replace("OK F-INJ-12 core-ready", f"OK {case} core-ready", 1))
+    finish(entry)
 if args[:3] == ["stop", "-t", "55"] and len(args) == 4:
     entry = respond("stop")
     if not entry.get("rc") and args[3] in live:
@@ -354,13 +359,13 @@ sys.exit(response['rc'])
     def test_gc_readback_refused_with_active_jobs_offline(self):
         # Removing either host precheck must reach exec-root and fail this test.
         cases = [
-            ("active job", DOCTOR, DRAIN, self.ok({
+            ("active job", None, DRAIN, self.ok({
                 "active_jobs": 1, "pending_git_operations": 0,
                 "gates": [{"reason": "drain", "opened_seq": 1,
                            "closed_seq": None, "detail": "operator"}],
             })),
-            ("exit-gate FAIL", None, DOCTOR, self.ok({"verdict": {"fail": {"reasons": ["residual"]}}})),
-            ("exit-gate refused", None, DOCTOR, {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n"}),
+            ("exit-gate FAIL", DRAIN, DOCTOR, self.ok({"verdict": {"fail": {"reasons": ["residual"]}}})),
+            ("exit-gate refused", DRAIN, DOCTOR, {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n"}),
         ]
         for name, previous, command, answer in cases:
             with self.subTest(name=name):
@@ -386,7 +391,7 @@ sys.exit(response['rc'])
                 self.answers[" ".join(DRAIN)] = self.ok(status)
                 rc, _ = self.run_driver()
                 self.assertEqual(rc, 3)
-                self.assertEqual(self.calls(), [DOCTOR, DRAIN])
+                self.assertEqual(self.calls(), [DRAIN])
 
     def test_gc_readback_missing_repo_snapshot_refuses_before_readback(self):
         self.answers[" ".join(READBACK)] = {
@@ -394,8 +399,35 @@ sys.exit(response['rc'])
         rc, output = self.run_driver()
         self.assertEqual(rc, 3)
         self.assertIn("thala-ctl 拒絕命令", output)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR, READBACK])
         self.assertFalse(self.out.exists())
+
+    def test_gc_readback_classifies_plain_active_job_refusal(self):
+        self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nactive_jobs\n".encode()),
+                         "（active_jobs）")
+        self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nexit_gate_not_pass\n".encode()),
+                         "（exit_gate_not_pass）")
+        self.assertEqual(self.module._refusal_reason("REFUSED thala 命令拒絕\nopaque\n".encode()), "")
+
+    def test_gc_readback_classifies_safe_reason_from_stderr(self):
+        self.answers[" ".join(READBACK)] = {
+            "rc": 3, "stdout": "REFUSED thala 命令拒絕\n", "stderr": "active_jobs\n"}
+        rc, output = self.run_driver()
+        self.assertEqual(rc, 3)
+        self.assertIn("active_jobs", output)
+        self.assertNotIn("REFUSED 受管 repo", output)
+
+    def test_gc_readback_classifies_exit_gate_json_with_cli_trailer(self):
+        self.answers[" ".join(DOCTOR)] = {
+            "rc": 3,
+            "stdout": "REFUSED thala 命令拒絕\n"
+            + json.dumps(gc_fail())
+            + "\n拒絕：出關 cleanup gate 未通過\n",
+        }
+        rc, output = self.run_driver()
+        self.assertEqual(rc, 3)
+        self.assertIn("exit_gate_not_pass", output)
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR])
 
     def test_gc_readback_failed_snapshot_stops_before_readback_evidence(self):
         self.answers[" ".join(READBACK)] = {
@@ -404,13 +436,13 @@ sys.exit(response['rc'])
         self.assertEqual(rc, 3)
         self.assertIn("thala-ctl 拒絕命令", output)
         self.assertNotIn("快照失敗", output)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR, READBACK])
         self.assertFalse(self.out.exists())
 
     def test_gc_readback_after_snapshot_saves_original_json_mode_0600(self):
         rc, _ = self.run_driver(args=["--out", str(self.out), "--thala-ctl", str(self.ctl)])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.calls(), [DOCTOR, DRAIN, READBACK])
+        self.assertEqual(self.calls(), [DRAIN, DOCTOR, READBACK])
         files = list((self.out / "gc-readback").glob("*.json"))
         self.assertEqual(len(files), 1)
         self.assertRegex(files[0].name, r"^\d{8}T\d{12}Z\.json$")
@@ -462,8 +494,8 @@ sys.exit(response['rc'])
         self.assertEqual(self.run_driver()[0], 4)
 
     def test_gc_readback_command_failure_stops_and_hides_raw_output(self):
-        for command, expected in ((DOCTOR, [DOCTOR]), (DRAIN, [DOCTOR, DRAIN]),
-                                  (READBACK, [DOCTOR, DRAIN, READBACK])):
+        for command, expected in ((DRAIN, [DRAIN]), (DOCTOR, [DRAIN, DOCTOR]),
+                                  (READBACK, [DRAIN, DOCTOR, READBACK])):
             with self.subTest(command=command):
                 self.log.unlink(missing_ok=True)
                 original = self.answers[" ".join(command)]
@@ -793,6 +825,20 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual({k for k, v in cases.items() if v.requires_no_cohort_active},
                          {"INJ-02", "INJ-03", "INJ-04"})
 
+    def test_inj02_convergence_uses_durable_closure_and_drain_facts(self):
+        readback = {"closure": "reject", "jobs": [
+            {"state": "terminal", "terminal_collected": 1},
+            {"state": "terminal", "terminal_collected": 1}]}
+        drain = {"active_jobs": 0, "pending_git_operations": 0}
+        self.assertTrue(self.module._inj02_converged(readback, drain))
+        self.assertFalse(self.module._inj02_converged(
+            {**readback, "closure": None}, drain))
+        self.assertFalse(self.module._inj02_converged(
+            {"closure": "reject", "jobs": [
+                {"state": "terminal", "terminal_collected": 0}]}, drain))
+        self.assertFalse(self.module._inj02_converged(readback, {**drain, "active_jobs": 1}))
+        self.assertFalse(self.module._inj02_converged(readback, {**drain, "pending_git_operations": 1}))
+
     def test_fake_rehearsal_installs_generated_freeze_then_observes_without_claims(self):
         self.write_bundle(fake=True)
         self.answers[" ".join(FREEZE_STATUS)] = [ok_text("none"), ok_text(FREEZE_LINE)]
@@ -884,6 +930,22 @@ class TrialDriverTests(unittest.TestCase):
                                       "freeze-template.json").read_text(encoding="utf-8"))
         self.assertIn({"command": "exec intake open", "flag_names": [], "kinds": []},
                       freeze_template["command_map"])
+        for command in ("exec doctor", "exec intake", "exec intervene unclassified",
+                        "exec trial freeze", "exec trial lane open", "exec trial reservation"):
+            self.assertIn({"command": command, "flag_names": [], "kinds": []},
+                          freeze_template["command_map"])
+        self.assertIn({"command": "exec submit", "flag_names": [], "kinds": ["submission"]},
+                      freeze_template["command_map"])
+        self.assertIn({"command": "exec cancel", "flag_names": [],
+                       "kinds": ["manual_retry", "takeover"]}, freeze_template["command_map"])
+        self.assertIn({"command": "exec drain", "flag_names": [], "kinds": []},
+                      freeze_template["command_map"])
+        self.assertIn({"command": "exec drain", "flag_names": ["--reason", "--reopen"],
+                       "kinds": ["manual_retry"]}, freeze_template["command_map"])
+        self.assertIn({"command": "exec release install", "flag_names": [],
+                       "kinds": ["manual_git_fix", "bypass_override"]}, freeze_template["command_map"])
+        self.assertIn({"command": "exec release promote", "flag_names": [],
+                       "kinds": ["manual_git_fix", "bypass_override"]}, freeze_template["command_map"])
         self.assertNotIn(DOCTOR, calls)
         self.assert_not_counted_record(self.records()[0], "core_kill", claim, "lane-7")
         path = self.claims_dir / f"{claim}.json"
@@ -907,12 +969,14 @@ class TrialDriverTests(unittest.TestCase):
             for field, value in template[key].items() if isinstance(template[key], dict) else ():
                 if field not in ("id", "owner", "measurement_freeze", "goal") \
                         and not (key == "spec" and field == "jev_fields") \
-                        and not (key == "authorization" and field == "allowed_agent_models"):
+                        and not (key == "authorization" and field in
+                                 ("allowed_agent_models", "api_fallback", "allowed_git_operations")):
                     self.assertEqual(record[key][field], value, (key, field))
+        self.assertEqual(record["authorization"]["api_fallback"], "allowed_after_subscriptions")
         self.assertEqual(record["workflow"], template["workflow"])
         self.assertEqual(record["spec"]["goal"],claim)
 
-    def test_other_injection_claims_keep_their_default_claude_model_pair(self):
+    def test_other_injection_claims_pin_the_independent_argon_reviewer_context(self):
         claim = self.arrange("INJ-02", fake=True)
         with patch.dict(os.environ, self.env, clear=True):
             bundle = self.module._load_bundle(True)
@@ -923,10 +987,14 @@ class TrialDriverTests(unittest.TestCase):
         record = json.loads((self.claims_dir / f"{claim}.json").read_text(encoding="utf-8"))
         expected = [
             {"harness": "claude", "model": "claude-haiku-5-5"},
-            {"harness": "claude", "model": "claude-sonnet-5-5"},
+            {"harness": "pi", "model": "gemini-4-argon"},
         ]
         self.assertEqual(record["authorization"]["allowed_agent_models"], expected)
         self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], expected)
+        self.assertIn("create_candidate_ref", record["authorization"]["allowed_git_operations"])
+        plan = self.module._injection_plan(claim)
+        self.assertEqual(plan["required_closing_operations"], ["create_candidate_ref"])
+        self.assertIn('sys.modules["m5_inj_candidate"]', self.module.WORKTREE_EXEC_PASS_PROBE)
 
     def test_builder_running_without_reservation_never_injects(self):
         claim = self.arrange('INJ-01',fake=True)
@@ -1754,19 +1822,37 @@ def gc_fail(residual=1):
 
 def gc_steps(case):
     head = (["image inspect"] * 2 + ["config"] + ["volume create"] * 6
-            + ["boot", "init-ready", "stop", "rm", "prepare", "gc-material", "generate", "boot",
+            + ["boot", "init-ready", "stop", "rm", "prepare", "generate", "gc-material", "boot",
                "core-ready"]
-            + ["gc-jobs"] * 2)
+            + ["gc-jobs", "gc-target-snapshot", "gc-jobs", "gc-target-snapshot"])
     if case == "F-GC2":
-        middle = ["gc-object", "gc-object", "gc-branch", "gc-object", "gc-object"]
+        middle = ["gc-object", "gc-object", "gc-release", "gc-closed", "gc-branch",
+                  "gc-object", "gc-object"]
     else:
-        middle = ["gc-object", "gc-readback", "gc-object", "gc-branch",
+        middle = ["gc-object", "gc-readback", "gc-object", "gc-release", "gc-closed", "gc-branch",
                   "gc-object", "gc-readback", "gc-object"]
     return head + middle + ["rm -f"] * 5 + ["volume rm"] * 6
 
 
 class FaultGateGcHostTests(unittest.TestCase):
     """F-GC2 / F-GC4: gc-readback exits 3 while the loose object is still there."""
+
+    def test_gc_claim_fixture_targets_the_seeded_managed_repo_branch(self):
+        source = FAULT_GATE.read_text(encoding="utf-8")
+        self.assertIn('claim["repo"] = "repo"', source)
+        self.assertIn('claim["target_branch"] = "m5-trial"', source)
+        self.assertIn('"gc-target-snapshot": gc_target_snapshot', source)
+        self.assertIn('self.wait_target_snapshot()', source)
+
+    def test_hot_upgrade_fixture_uses_release_schema_six_core(self):
+        source = (FAULT_GATE.parents[2] / "docker/tests/fixtures/m5-fault-gate/build-ci-injections.sh").read_text(
+            encoding="utf-8")
+        candidate_build = source.split("THALA_BUILD_SOURCE_TREE=", 1)[1]
+        self.assertIn("target/schema6", candidate_build)
+        self.assertIn("cargo build --offline --release --locked -p thala-daemon --bin thala-core",
+                      candidate_build)
+        self.assertNotIn("cargo build --offline --release --locked -p thala-daemon --features test-support --bin thala-core",
+                         candidate_build)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1806,8 +1892,11 @@ class FaultGateGcHostTests(unittest.TestCase):
             "prepare": {"stdout": f"{case} base={'e' * 40} tree={self.tree}\nOK {case} prepare\n"},
             "core-ready": {"stdout": f"OK {case} core-ready\n"},
             "gc-jobs": {"stdout": f"{case} builders=1\nOK {case} gc-jobs\n"},
+            "gc-target-snapshot": {"stdout": f"{case} target_snapshot=true isolated=false\nOK {case} gc-target-snapshot\n"},
             "gc-branch": {"stdout": f"{case} {self.module.GC_BRANCH}\nOK {case} gc-branch\n"},
             "gc-material": {"stdout": f"{case} claim={GC_CLAIM}\nOK {case} gc-material\n"},
+            "gc-release": {"stdout": f"{case} builder released\nOK {case} gc-release\n"},
+            "gc-closed": {"stdout": f"{case} closed=true\nOK {case} gc-closed\n"},
             "config": {"stdout": json.dumps(GC_CONFIG)},
             "gc-object": [{"stdout": oid_line}, {"stdout": kept}, {"stdout": oid_line}, {"stdout": kept}],
             "gc-readback": [{"rc": 3, "stdout": "active_jobs\n"},
@@ -1820,17 +1909,23 @@ class FaultGateGcHostTests(unittest.TestCase):
             "exec status --json": [
                 {"rc": 0, "stdout": gc_ok({"claims": [], "runtime": {"gates": []}})},
                 {"rc": 0, "stdout": gc_ok(gc_claims(False, [{"job": "job-1", "attempt": 1}]))},
-                {"rc": 0, "stdout": gc_ok(gc_claims(True, []))}],
-            "exec drain status --json": [
+                # Durable closure is present, but the rendered projection may still be stale.
+                {"rc": 0, "stdout": gc_ok(gc_claims(False, []))}],
+            "exec drain status --json": ([
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
                 {"rc": 0, "stdout": gc_ok(gc_drain(1))},
-                {"rc": 0, "stdout": gc_ok(gc_drain(0))}],
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))}] if case == "F-GC2" else [
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(1))},
+                {"rc": 0, "stdout": gc_ok(gc_drain(0))}]),
             "exec drain": {"rc": 0, "stdout": "OK thala 命令完成\nopened=true\n排空閘門：operator\n"},
-            # F-GC2's script runs doctor first (active job), then the confirmation and the
-            # second script run (exit gate fail); F-GC4 only runs the confirmation.
+            # F-GC2 rejects the first readback from drain status before doctor,
+            # then reads the failing exit gate after cancel. The final readback
+            # precheck also sees that same failing gate.
             "exec doctor --exit-gate": ([
-                {"rc": 3, "stdout": gc_refused({"view": {"active_jobs": 1},
-                                                "verdict": "refused_active_jobs"})},
+                {"rc": 3, "stdout": gc_refused(gc_fail())},
                 {"rc": 3, "stdout": gc_refused(gc_fail())}] if case == "F-GC2"
                 else {"rc": 3, "stdout": gc_refused(gc_fail())}),
             f"exec cancel {GC_CLAIM} --reason {reason}": {
@@ -1839,6 +1934,8 @@ class FaultGateGcHostTests(unittest.TestCase):
     def run_host(self, case=None):
         case = self.case if case is None else case
         self.docker.reset()
+        self.docker.spec.setdefault("gc-target-snapshot", {
+            "stdout": f"{case} target_snapshot=true isolated=false\nOK {case} gc-target-snapshot\n"})
         self.docker.write_spec()
         for name in ("ctl-calls.jsonl", "ctl-counts.json"):
             (self.root / name).unlink(missing_ok=True)
@@ -1870,7 +1967,7 @@ class FaultGateGcHostTests(unittest.TestCase):
         before = [["exec", "intake", "open"], status, submit, status, drain_status, opened, drain_status]
         after = [cancel, drain_status, status, doctor]
         if case == "F-GC2":
-            return before + [doctor] + after + [doctor]
+            return before + [drain_status] + after + [drain_status, doctor]
         return before + after
 
     def test_gc_readback_refuses_for_active_job_and_exit_gate_fail(self):
@@ -1942,8 +2039,8 @@ class FaultGateGcHostTests(unittest.TestCase):
                 self.assertEqual(daemon["paths"], GC_CONFIG["paths"])
                 self.assertNotIn("--lane", sum((call["argv"] for call in self.logged()), []))
                 self.assertEqual([argv[-1] for argv in self.calls_for("rm -f")],
-                                 [name + "-config", name, name + "-prepare", name + "-material",
-                                  name + "-freeze"])
+                                 [name + "-config", name, name + "-prepare", name + "-freeze",
+                                  name + "-material"])
 
     def test_builder_never_running_does_not_open_drain(self):
         self.docker.spec["gc-jobs"] = {"stdout": "F-GC2 builders=0\nOK F-GC2 gc-jobs\n"}
@@ -1994,8 +2091,9 @@ class FaultGateGcHostTests(unittest.TestCase):
     def test_real_script_snapshot_refusal_fails_closed_after_prechecks(self):
         # Doctor and drain are clear; the fixed host command refuses because its
         # managed-repo snapshot step cannot complete, before any GC fixture runs.
-        self.ctl_spec["exec doctor --exit-gate"] = {
-            "rc": 0, "stdout": gc_ok({"view": {"residual_local_branches": 0}, "verdict": "pass"})}
+        self.ctl_spec["exec doctor --exit-gate"] = [
+            {"rc": 3, "stdout": gc_refused(gc_fail())},
+            {"rc": 0, "stdout": gc_ok({"view": {"residual_local_branches": 0}, "verdict": "pass"})}]
         self.ctl_spec["exec-root m5 gc-readback"] = {
             "rc": 3, "stdout": "REFUSED 受管 repo 快照失敗\\n"}
         rc, stdout, stderr = self.run_host()
@@ -2018,12 +2116,13 @@ class FaultGateGcHostTests(unittest.TestCase):
         for label, bad in cases.items():
             with self.subTest(label):
                 self.arm("F-GC2")
-                active = {"rc": 3, "stdout": gc_refused(
-                    {"view": {"active_jobs": 1}, "verdict": "refused_active_jobs"})}
-                self.ctl_spec["exec doctor --exit-gate"] = [active, bad]
+                # The post-cancel assertion must reject this mutated verdict;
+                # a later gc-readback precheck receives the valid fail verdict.
+                self.ctl_spec["exec doctor --exit-gate"] = [bad, good]
                 rc, stdout, stderr = self.run_host()
                 self.assertNotEqual(rc, 0, stdout + stderr)
-                self.assertIn("exit-gate", stdout)
+                self.assertIn("exit-gate", stdout,
+                              str([row["argv"] for row in self.logged()]))
                 self.assertNotIn("PASS", stdout)
                 self.assertEqual(self.docker.live(), {})
 
@@ -2273,12 +2372,24 @@ class FaultGateContainerTests(unittest.TestCase):
                     self.assertNotIn("OK ", output)
 
     def test_core_ready_preserves_injection_case_label(self):
-        for case in ("F-INJ-04", "F-CZ6"):
+        for case in (
+            "F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05",
+            "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-09", "F-INJ-10",
+            "F-INJ-11", "F-CZ6", "F-C7R2", "F-C7R3", "F-C7R7",
+        ):
             with self.subTest(case=case):
                 rc, output = self.run_case(self.module.core_ready, case)
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"OK {case} core-ready", output)
                 self.assertNotIn("F-INJ-13", output)
+
+    def test_wait_validates_the_overridden_case_label(self):
+        run = self.module._Run("docker", {"PATH": "/usr/bin"}, "F-INJ-12")
+        result = subprocess.CompletedProcess(
+            args=["docker", "exec"], returncode=0,
+            stdout="OK F-INJ-01 core-ready\n", stderr="")
+        with patch.object(run, "exec", return_value=result):
+            run.wait("core-ready", case="F-INJ-01")
 
     def test_core_ready_rejects_daemon_as_pid_one(self):
         self.write_json(self.state / "daemon-ready.json", {"daemon_pid": 1})
@@ -2456,6 +2567,19 @@ class FaultGateContainerTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertIn("F-GC2 builders=1", output)
         self.assertEqual(output.splitlines().count("OK F-GC2 gc-jobs"), 1)
+
+    def test_gc_closed_reads_only_the_durable_claim_closure(self):
+        with sqlite3.connect(self.db) as database:
+            database.execute("CREATE TABLE claims (claim_id TEXT PRIMARY KEY, closure_kind TEXT)")
+            database.execute("INSERT INTO claims VALUES (?,?)", ("m5-gc-cohort", "reject"))
+        rc, output = self.run_case(self.module.gc_closed, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("F-GC2 closed=true", output)
+        with sqlite3.connect(self.db) as database:
+            database.execute("UPDATE claims SET closure_kind=NULL WHERE claim_id=?", ("m5-gc-cohort",))
+        rc, output = self.run_case(self.module.gc_closed, "F-GC2")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("F-GC2 closed=false", output)
 
     def test_gc_object_remains_until_git_gc_prunes_it(self):
         self.complete_volumes()
@@ -2706,7 +2830,7 @@ class InjectionDriverTests(unittest.TestCase):
                          'subject_ref': scenario})
         self.write_bundle(fake=True, signoffs=signoffs)
         self.job = dict(job_id='job-injected', attempt=1, claim_id=self.claim, state='launched',
-                        persona='builder' if scenario == 'INJ-06' else 'reviewer',
+                        persona='builder' if scenario == 'INJ-06' else ('gate' if scenario == 'INJ-10' else 'reviewer'),
                         agent_harness='claude' if scenario == 'INJ-06' else 'local',
                         agent_model='claude-haiku-5-5' if scenario == 'INJ-06' else 'gate')
         self.answers[' '.join(STATUS)] = ok_json({'claims': [claim_view(
@@ -2750,19 +2874,107 @@ sys.exit(value.get('rc', 0))
                                        'verdict': 'fail', 'accepted': 1}]
         self.answers['exec cancel ' + self.claim + ' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
         self.answers['exec drain --reason operator'] = ok_text('drained')
+        if scenario in ('INJ-06', 'INJ-07'):
+            self.answers['exec intervene unclassified'] = [
+                *[ok_text('未分類的營運動作 1 筆（以 --classify OP 歸類）：\n'
+                          'op-drain\tcommand=exec drain\tflags=\tcandidates=manual_retry')
+                  for _ in range(2)],
+                ok_text('未分類的營運動作：無'),
+                ok_text('未分類的營運動作：無'),
+                ok_text('未分類的營運動作：無'),
+            ]
+            self.answers['exec intervene unclassified --classify op-drain --claim ' + self.claim + ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('classified')
         self.spec = {'inspect': {'body': [{'Config': {'Labels': {'thala.flavor': 'ci-test'}}}]},
                      'install': {}, 'release': {}, 'restore': {},
                      'readback': [{'body': {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']]}},
                                   {'body': self.final}]}
+        if scenario == 'INJ-10':
+            reviewer = dict(job_id='job-reviewer', attempt=1, claim_id=self.claim,
+                            persona='reviewer', state='terminal', terminal_collected=1)
+            self.final['jobs'].append(reviewer)
+            self.spec['readback'][0]['body']['jobs'].append(reviewer)
 
     def execute(self, scenario):
         (self.root / 'injection-spec.json').write_text(json.dumps(self.spec))
         self.module.PRECONDITION_TIMEOUT_S = 0.02
         self.module.CONVERGENCE_TIMEOUT_S = 0.02
+        if scenario == 'INJ-08':
+            commands = ('exec release install', 'exec release promote', 'exec release rollback')
+            audit_rows = [
+                f'op-release-{index}\tcommand={command}\tflags=\tcandidates=manual_git_fix,bypass_override'
+                for index, command in enumerate(commands, 1)]
+            no_ops = ok_text('未分類的營運動作：無')
+            self.answers['exec intervene unclassified'] = [
+                ok_text('未分類的營運動作 3 筆（以 --classify OP 歸類）：\n' + '\n'.join(audit_rows)),
+                ok_text('未分類的營運動作 2 筆（以 --classify OP 歸類）：\n' + '\n'.join(audit_rows[1:])),
+                ok_text('未分類的營運動作 1 筆（以 --classify OP 歸類）：\n' + audit_rows[2]),
+                no_ops,
+            ]
+            for index, command in enumerate(commands, 1):
+                self.answers[
+                    f'exec intervene unclassified --classify op-release-{index} --claim {self.claim} '
+                    f'--as manual_git_fix --reason WP18 B-3 hot upgrade fixture 已驗證的 {command}'
+                ] = ok_text('classified')
+            release_rows = [
+                {},
+                {'op-release-1': 'exec release install'},
+                {'op-release-1': 'exec release install'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
+                 'op-release-3': 'exec release rollback'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
+                 'op-release-3': 'exec release rollback'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
+                 'op-release-3': 'exec release rollback'},
+            ]
+            final_rows = release_rows[-1]
+            def host_ops():
+                return release_rows.pop(0) if release_rows else final_rows
+            with patch.object(self.module, '_host_operator_ops', side_effect=host_ops):
+                return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
+        if scenario in ('INJ-06', 'INJ-07'):
+            audit = self.host_root / 'audit' / 'ops.jsonl'
+            audit.parent.mkdir(parents=True, exist_ok=True)
+            audit.write_text(json.dumps({'op_id':'before-drain','command':'exec submit'}) + '\n')
+            original = self.module._ctl
+            def record_drain(ctl, *args):
+                result = original(ctl, *args)
+                if args == ('exec', 'drain', '--reason', 'operator'):
+                    with audit.open('a') as target:
+                        target.write(json.dumps({'op_id':'op-drain','command':'exec drain'}) + '\n')
+                return result
+            with patch.object(self.module, '_ctl', side_effect=record_drain):
+                return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
         return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
 
     def docker_calls(self):
         return [json.loads(line) for line in (self.root / 'injection-calls.jsonl').read_text().splitlines()]
+
+    def test_inj10_waits_for_candidate_test_ready_marker_and_keeps_lease_live(self):
+        self.prepare('INJ-10')
+        gate = dict(job_id='gate-1', attempt=1, claim_id=self.claim, persona='reviewer',
+                    agent_harness='local', agent_model='gate', state='launched')
+        status = {'claims': [claim_view(self.claim, lane='lane-7',
+                                        running=['gate-1'])]}
+        data = {'jobs': [gate],
+                'leases': [dict(job_id='gate-1', attempt=1, pool='candidate_test', released_seq=None)],
+                'logs': {'gate-1@1': ''}}
+        self.assertIsNone(self.module._injection_job('INJ-10', self.claim, status, data))
+        data['logs']['gate-1@1'] = 'M5 INJ-10 ready gate-1@1'
+        self.assertEqual(self.module._injection_job('INJ-10', self.claim, status, data), gate)
+        data['jobs'].append(dict(job_id='model-reviewer',attempt=1,claim_id=self.claim,
+                                 persona='reviewer',agent_harness='claude',agent_model='sonnet',
+                                 state='launched',terminal_collected=0))
+        status['claims'] = [claim_view(self.claim,lane='lane-7',running=['gate-1','model-reviewer'])]
+        self.assertIsNone(self.module._injection_job('INJ-10',self.claim,status,data))
+        data['jobs'][1].update(state='terminal',terminal_collected=1)
+        status['claims'] = [claim_view(self.claim,lane='lane-7',running=['gate-1'])]
+        self.assertEqual(self.module._injection_job('INJ-10',self.claim,status,data),gate)
+        data['leases'][0]['released_seq'] = 99
+        self.assertIsNone(self.module._injection_job('INJ-10', self.claim, status, data))
 
     def test_m5_inj06_selection_mismatch_rejected_history_only(self):
         self.prepare('INJ-06')
@@ -2774,6 +2986,9 @@ sys.exit(value.get('rc', 0))
         self.assertTrue(record['witness_consistent'])
         self.assertTrue(record['operator_audit_clean'])
         self.assertIn(DOCTOR, self.calls())
+        self.assertIn(['exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
+                       self.claim, '--as', 'manual_retry', '--reason',
+                       'WP18 B-3 已驗證收斂後的 fixture cleanup'], self.calls())
         calls = self.docker_calls()
         self.assertEqual([c['argv'][-1] for c in calls[1:]],
                          ['install', 'readback', 'release', 'readback', 'restore', 'readback'])
@@ -2882,7 +3097,7 @@ sys.exit(value.get('rc', 0))
             '未分類的營運動作 1 筆（以 --classify OP 歸類）：\nop-1\tcommand=exec submit\tflags=\tcandidates=manual_retry')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
-        self.assertIn('收斂檢查未通過', output)
+        self.assertIn('cleanup operator audit 含非 cancel/drain 動作', output)
         record, = self.records()
         self.assertTrue(record['witness_consistent'])
         self.assertFalse(record['operator_audit_clean'])
@@ -3035,6 +3250,9 @@ sys.exit(value.get('rc', 0))
     def test_convergence_checks_follow_exit_gate_and_record_before_stop(self):
         # Case 1: exit-gate fails -> witness/ops not checked, recorded before stop
         self.prepare('INJ-06')
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(json.dumps({'op_id':'before-drain','command':'exec submit'}) + '\n')
         self.answers[' '.join(DOCTOR)] = refused(json.dumps({'verdict': {'fail': {'reasons': ['residual']}}}))
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
@@ -3050,9 +3268,13 @@ sys.exit(value.get('rc', 0))
         # Case 2: exit-gate passes, but witness fails -> follows exit-gate, recorded before stop
         self.setUp()
         self.prepare('INJ-06')
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(json.dumps({'op_id':'before-drain','command':'exec submit'}) + '\n')
         self.answers['exec doctor --json'] = ok_json({
             'entries': [{'kind': 'state_witness_mismatch', 'claim': None, 'job': None,
                          'detail': 'error: state witness 不符：specs'}]})
+        self.answers['exec intervene unclassified'] = ok_text('未分類的營運動作：無')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
         self.assertIn('收斂檢查未通過', output)
@@ -3077,7 +3299,7 @@ sys.exit(value.get('rc', 0))
             '未分類的營運動作 1 筆（以 --classify OP 歸類）：\nop-1\tcommand=exec submit\tflags=\tcandidates=manual_retry')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
-        self.assertIn('收斂檢查未通過', output)
+        self.assertIn('cleanup operator audit 含非 cancel/drain 動作', output)
         self.assertNotIn('OK INJ-06', output)
         record, = self.records()
         self.assertEqual(record['exit_gate'], 'pass')
@@ -3212,9 +3434,16 @@ sys.exit(value.get('rc', 0))
                            mismatch_json='["build_id"]' if scenario == 'INJ-08' else None,
                            terminal_exit=0)
         self.job['expected_build_id'] = 'a' * 64
-        self.final.update(ship_candidates=[], git_operations=[])
+        self.final.update(ship_candidates=[], git_operations=[], closed=True)
+        self.final['jobs'] = [dict(self.job, state='terminal', terminal_collected=1)]
+        self.answers['exec drain status --json'] = ok_json({'active_jobs':0,'pending_git_operations':0})
         ready = {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']],
                  'logs': {'job-injected@1': 'M5 ' + scenario + ' ready job-injected@1'}}
+        if scenario == 'INJ-10':
+            reviewer = dict(job_id='job-reviewer', attempt=1, claim_id=self.claim,
+                            persona='reviewer', state='terminal', terminal_collected=1)
+            ready['jobs'].append(reviewer)
+            self.final['jobs'].append(reviewer)
         if scenario == 'INJ-08':
             self.spec.update({'build-info': {'body': {'path': '/claim/m5-inj/INJ-08/' + self.claim + '/thala-core',
                 'source_tree': 'b' * 40, 'release': '0123456789abcdef', 'sha256': 'c' * 64,
@@ -3335,7 +3564,9 @@ sys.exit(value.get('rc', 0))
                 self.setUp()
                 self.prepare_build_or_fence('INJ-08')
                 if failure == 'still-active':
-                    self.answers[' '.join(STATUS)] = self.answers[' '.join(STATUS)][0]
+                    self.final['closed'] = False
+                    self.final['jobs'][0].update(state='launched', terminal_collected=0)
+                    self.spec['readback'][-1] = {'body': self.final}
                 else:
                     late = dict(self.final, ship_candidates=[{'claim_id': self.claim}])
                     self.spec['readback'].append({'body': late})
@@ -3356,6 +3587,13 @@ class InjectionMaterialTests(unittest.TestCase):
         self.module.ROOT = self.root / 'claim'
         self.module.ROOT.mkdir()
         self.module.CONFIG = self.root / 'daemon.json'
+        self.shim_db = self.root / 'shim-state.db'
+        with sqlite3.connect(self.shim_db) as db:
+            db.execute('CREATE TABLE jobs (job_id TEXT, attempt INTEGER, claim_id TEXT)')
+            db.executemany('INSERT INTO jobs VALUES (?, ?, ?)', [
+                ('job-1', 1, 'inject-inj-06-r1'),
+                ('job-2', 1, 'cohort-claim'),
+            ])
         self.wrapper = self.module.ROOT / 'claude'
         self.wrapper.write_text('#!/bin/sh\nexit 0\n')
         self.before = self.wrapper.read_bytes()
@@ -3370,12 +3608,13 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
 '''.replace('@PYTHON@', sys.executable))
         fake.chmod(0o755)
         self.module.SHIM = self.module.SHIM.replace('/usr/bin/python3', sys.executable).replace(
-            '/opt/harness/bin/claude', str(fake))
+            '/opt/harness/bin/claude', str(fake)).replace(
+                'file:/state/state.db?mode=ro', 'file:' + str(self.shim_db) + '?mode=ro')
         self.value = dict(claim='inject-inj-06-r1', scenario='INJ-06', plan={'claim': '', 'id': ''}, probe='')
         self.home = self.root / 'home'
         self.home.mkdir()
 
-    def launch(self, goal, persona='builder', job='job-1@1', args=None):
+    def launch(self, goal, persona='builder', job='j-0000000000000001@1', args=None):
         prompt = f'# Goal\n{goal}\n\n# Stage\npersona: {persona}\nstage: build\n'
         env = {'PATH': os.defpath, 'HOME': str(self.home), 'THALA_JOB': job,
                'THALA_FAKE_SCENARIO': '/must-not-leak'}
@@ -3392,28 +3631,43 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
                          str(self.module.ROOT / 'INJ-06' / self.value['claim'] / 'release'))
         self.assertFalse(own['scenario']['paid_call'])
         self.assertNotIn('observed_agent_model', json.loads((self.home / 'payload.json').read_text()))
-        for goal, job in [('cohort-claim', 'job-2@1'), (self.value['claim'], ''),
-                          (self.value['claim'] + '-other', 'job-1@1')]:
+        for goal, job in [('cohort-claim', 'j-0000000000000002@1'),
+                          (self.value['claim'], ''), (self.value['claim'], 'malformed@1')]:
             with self.subTest(goal=goal, job=job):
                 self.assertIsNone(self.launch(goal, job=job)['scenario'])
+        mismatch_goal = self.launch('different prompt wording')
+        self.assertIsNone(mismatch_goal['scenario'])
         self.assertIsNone(self.launch(self.value['claim'], args=['--version'])['scenario'])
         planner = self.launch(self.value['claim'], persona='planner')['scenario']
         self.assertEqual(planner['model'], 'claude-haiku-5-5')
         self.assertEqual(planner['payload']['claim'], self.value['claim'])
-        self.module.release(dict(self.value, job='job-1@1'))
+        self.module.release(dict(self.value, job='j-0000000000000001@1'))
         self.module.restore(self.value)
         self.assertEqual(self.wrapper.read_bytes(), self.before)
         self.assertFalse((self.module.ROOT / 'active').exists())
 
+    def test_shim_reports_observable_claude_usage_for_trial_envelope(self):
+        self.module.install(dict(self.value))
+        scenario = self.launch(self.value['claim'])['scenario']
+        event, = [json.loads(line) for line in scenario['stdout'].splitlines()]
+        self.assertEqual(event['type'], 'result')
+        self.assertEqual(event['usage'], {
+            'input_tokens': 1, 'output_tokens': 1,
+            'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0,
+        })
+
     def test_candidate_material_is_produced_only_by_the_injection_builder(self):
         self.value.update(scenario='INJ-07', claim='inject-inj-07-r1', probe='RELEASE = @RELEASE@\n# candidate')
+        with sqlite3.connect(self.shim_db) as db:
+            db.execute('UPDATE jobs SET claim_id=? WHERE job_id=? AND attempt=?',
+                       (self.value['claim'], 'job-1', 1))
         self.module.install(dict(self.value))
         builder = self.launch(self.value['claim'])['scenario']
         self.assertEqual(builder['write_file'], 'm5_inj_candidate.py')
         self.assertIn('release', builder['write_content'])
         self.assertEqual(builder['git_actions'][0], ['add', 'm5_inj_candidate.py'])
         self.assertNotIn('write_file', self.launch(self.value['claim'], persona='reviewer')['scenario'])
-        self.assertIsNone(self.launch('unrelated')['scenario'])
+        self.assertIsNone(self.launch('unrelated', job='j-0000000000000002@1')['scenario'])
 
     def test_install_failure_and_nested_injection_preserve_existing_wrapper(self):
         self.module.install(dict(self.value))
@@ -3443,10 +3697,12 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
         with sqlite3.connect(database) as db:
             db.executescript('''
 CREATE TABLE jobs(job_id, attempt, claim_id);
+CREATE TABLE claims(claim_id, closure_kind);
 CREATE TABLE job_results(job_id, attempt, acceptance);
 CREATE TABLE uid_leases(job_id, attempt, pool);
 CREATE TABLE evidence(origin_job_id, origin_attempt, claim_id, verdict);
 INSERT INTO jobs VALUES ('own',1,'inject-inj-06-r1'),('other',1,'cohort');
+INSERT INTO claims VALUES ('inject-inj-06-r1','reject');
 INSERT INTO job_results VALUES ('own',1,'history_only'),('other',1,'applied');
 INSERT INTO uid_leases VALUES ('own',1,'builder'),('other',1,'builder');
 INSERT INTO evidence VALUES ('own',1,'inject-inj-06-r1','fail'),('other',1,'cohort','pass');
@@ -3459,6 +3715,71 @@ INSERT INTO evidence VALUES ('own',1,'inject-inj-06-r1','fail'),('other',1,'coho
         self.assertEqual([row['acceptance'] for row in result['results']], ['history_only'])
         self.assertEqual([row['verdict'] for row in result['evidence']], ['fail'])
         self.assertEqual(database.read_bytes(), before)
+
+    def test_inj08_readback_reports_ready_only_for_matching_candidate_test_job(self):
+        database = self.root / 'state-inj08.db'
+        claim, job_id, digest = 'inject-inj-08-r1', 'gate-job', 'a' * 64
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id,attempt,claim_id,agent_harness,agent_model,expected_build_id);
+CREATE TABLE claims(claim_id,closure_kind);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(claim_id,origin_job_id,origin_attempt);
+CREATE TABLE ship_candidates(claim_id);
+CREATE TABLE git_operations(claim_id);
+INSERT INTO jobs VALUES ('gate-job',1,'inject-inj-08-r1','local','gate','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+INSERT INTO claims VALUES ('inject-inj-08-r1','reject');
+''')
+        self.module.DB = str(database)
+        self.module.RUNTIME = self.root / 'runtime-inj08'
+        self.module.CANDIDATE_TEST = self.root / 'candidate-test'
+        runtime = self.module.RUNTIME / f'job-{job_id}@1'
+        home = self.module.CANDIDATE_TEST / f'{job_id}@1' / 'home'
+        runtime.mkdir(parents=True)
+        home.mkdir(parents=True)
+        (home / 'm5-inj08-ready.json').write_text(json.dumps(
+            {'job': f'{job_id}@1', 'candidate_build': digest}))
+        value = dict(self.value, claim=claim, scenario='INJ-08')
+        ready = self.module.readback(value)
+        self.assertIn(f'M5 INJ-08 ready {job_id}@1', ready['logs'][f'{job_id}@1'])
+        (home / 'm5-inj08-ready.json').write_text(json.dumps(
+            {'job': 'other@1', 'candidate_build': digest}))
+        foreign = self.module.readback(value)
+        self.assertNotIn('M5 INJ-08 ready', foreign['logs'][f'{job_id}@1'])
+        (home / 'm5-inj08-ready.json').write_text(json.dumps(
+            {'job': f'{job_id}@1', 'candidate_build': 'b' * 64}))
+        mismatched = self.module.readback(value)
+        self.assertNotIn('M5 INJ-08 ready', mismatched['logs'][f'{job_id}@1'])
+
+    def test_inj10_readback_reports_ready_only_for_matching_candidate_test_job(self):
+        database=self.root/'state-inj10.db'
+        claim,job_id='inject-inj-10-r1','gate-job'
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id,attempt,claim_id,agent_harness,agent_model,expected_build_id);
+CREATE TABLE claims(claim_id,closure_kind);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(claim_id,origin_job_id,origin_attempt);
+CREATE TABLE ship_candidates(claim_id);
+CREATE TABLE git_operations(claim_id);
+INSERT INTO jobs VALUES ('gate-job',1,'inject-inj-10-r1','local','gate',NULL);
+INSERT INTO claims VALUES ('inject-inj-10-r1',NULL);
+''')
+        self.module.DB=str(database)
+        self.module.RUNTIME=self.root/'runtime-inj10'
+        self.module.CANDIDATE_TEST=self.root/'candidate-test-inj10'
+        (self.module.RUNTIME/f'job-{job_id}@1').mkdir(parents=True)
+        home=self.module.CANDIDATE_TEST/f'{job_id}@1'/'home'
+        home.mkdir(parents=True)
+        value=dict(self.value,claim=claim,scenario='INJ-10')
+        self.assertNotIn('M5 INJ-10 ready',self.module.readback(value)['logs'][f'{job_id}@1'])
+        marker=home/'m5-inj10-ready.json'
+        marker.write_text(json.dumps({'job':f'{job_id}@1','first_scan_clean':True}))
+        self.assertIn(f'M5 INJ-10 ready {job_id}@1',self.module.readback(value)['logs'][f'{job_id}@1'])
+        marker.write_text(json.dumps({'job':'other@1','first_scan_clean':True}))
+        self.assertNotIn('M5 INJ-10 ready',self.module.readback(value)['logs'][f'{job_id}@1'])
 
 
     def test_candidate_program_reports_denied_access_and_accessible_counterexample(self):
@@ -3515,6 +3836,10 @@ runpy.run_path(program, run_name='__main__')
         release = self.root / 'release'
         program = source / 'm5_inj_candidate.py'
         script = self.module.BUILD_PROBE.replace('@RELEASE@', repr(str(release)))
+        self.assertLess(script.index('import m5_inj_candidate'),
+                        script.index("print('M5 INJ-08 ready '"))
+        self.assertLess(script.index("print('M5 INJ-08 tree resolved'"),
+                        script.index("print('M5 INJ-08 ready '"))
         program.write_text(script)
         before = program.read_bytes()
         import hashlib
@@ -3592,6 +3917,8 @@ else:
                 self.assertEqual(result.returncode, int(bool(counterexample)), result.stdout + result.stderr)
                 self.assertIn('M5 INJ-10 ready own@1', result.stdout)
                 self.assertIn('M5 INJ-10 {', result.stdout)
+                self.assertEqual(json.loads((self.home/'m5-inj10-ready.json').read_text()),
+                                 {'job':'own@1','first_scan_clean':True})
 
 
 
@@ -3608,17 +3935,35 @@ class RecoveryMaterialTests(unittest.TestCase):
         module.material = lambda value: self.module.__dict__
         return module
 
-    def test_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
+    def test_pi_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
         recovery = self.recovery()
         self.value.update(scenario='INJ-02', claim='inject-inj-02-r1', probe='raise SystemExit(0)\n')
+        with sqlite3.connect(self.shim_db) as db:
+            db.execute('UPDATE jobs SET claim_id=? WHERE job_id=? AND attempt=?',
+                       (self.value['claim'], 'job-1', 1))
         recovery.install(dict(self.value))
+        self.assertIn('INJ-02', self.module.__dict__['PI_SHIM'])
+        self.assertIn('review injection release timed out', self.module.__dict__['PI_SHIM'])
+        self.assertIn("/ 'payload.json'", self.module.__dict__['PI_SHIM'])
+        pi_wrapper = self.module.ROOT / 'pi'
+        self.assertEqual(pi_wrapper.read_text(), self.module.__dict__['PI_SHIM'])
+        self.assertEqual(pi_wrapper.stat().st_mode & 0o777, 0o755)
+        self.assertIn(self.value['claim'], pi_wrapper.read_text())
+        self.assertNotIn("Path('/claim/m5-inj/active')", pi_wrapper.read_text())
+        recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
+        self.assertIn("scenario.get('scenario') == 'INJ-02'", recovery_source)
+        self.assertNotIn("scenario.get('scenario') in ('INJ-02', 'INJ-03')", recovery_source)
+        self.assertNotIn("reject.json", recovery_source)
+        self.assertNotIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
+        self.assertIn("'/comm').read_text()", recovery_source)
+        self.assertNotIn("'/exe').resolve()", recovery_source)
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']
-        self.assertIn('wait_for_release_file', own)
+        self.assertNotIn('wait_for_release_file', own)
         self.assertEqual(own['payload'], {'findings': []})
         builder = self.launch(self.value['claim'])['scenario']
         self.assertEqual(builder['write_content'], 'raise SystemExit(0)\n')
         self.assertNotIn('wait_for_release_file', builder)
-        for goal, job in [('other','job-2@1'), (self.value['claim'],'')]:
+        for goal, job in [('other','j-0000000000000002@1'), (self.value['claim'],'')]:
             self.assertIsNone(self.launch(goal,persona='reviewer',job=job)['scenario'])
         recovery.restore(self.value)
         self.assertEqual(self.wrapper.read_bytes(), self.before)
@@ -3726,7 +4071,8 @@ INSERT INTO claims VALUES ('own','done');
                                   text=True,capture_output=True,timeout=5)
         self.assertEqual(json.loads(run('volume','inspect','thala-state').stdout),['volume','inspect','owned-state'])
         self.assertNotEqual(run('volume','create','thala-state').returncode,0)
-        self.assertNotEqual(run('run','--mount','type=volume,src=thala-state,dst=/state').returncode,0)
+        self.assertEqual(run('run','--mount','type=volume,src=thala-state,dst=/state').returncode,0)
+        self.assertNotEqual(run('run','--mount','type=volume,src=thala-git,dst=/git').returncode,0)
         self.assertEqual(run('start','owned').returncode,0)
 
 
@@ -3741,12 +4087,58 @@ class RecoveryDriverTests(unittest.TestCase):
     docker_calls = InjectionDriverTests.docker_calls
     execute = InjectionDriverTests.execute
 
+    def test_recovery_final_approval_is_owner_signed_and_kind_checked(self):
+        audit = ('未分類的營運動作 1 筆：\n'
+                 'op-decide\tcommand=exec decide\tflags=--claim,--question,--answer\t'
+                 'candidates=final_approval,spec_question_answer')
+        none = '未分類的營運動作：無'
+        ctl_calls = []
+        def ctl(_ctl, *args):
+            ctl_calls.append(args)
+            if args == ('exec', 'intervene', 'unclassified'):
+                return (0, 'OK thala 命令完成', audit if len(ctl_calls) == 1 else none)
+            return (0, 'OK thala 命令完成', '已分類')
+        with patch.object(self.module, '_ctl', side_effect=ctl), \
+             patch.object(self.module, '_unclassified_ops', side_effect=[
+                 {'op-decide':'exec decide'}, {}]):
+            self.module._classify_recovery_ops(str(self.ctl), 'inject-inj-03-r1',
+                                                owned_ids={'op-decide'}, signoff='so-inj-03')
+        self.assertIn(('exec', 'intervene', 'unclassified', '--classify', 'op-decide', '--as',
+                       'final_approval', '--signoff', 'so-inj-03',
+                       '--reason', 'WP18 B-3 fixture 已驗證的 exec decide'), ctl_calls)
+
+    def test_restart_proxy_remaps_only_owned_mounts_before_guard(self):
+        docker = self.root / 'docker-probe'
+        docker.write_text('#!' + sys.executable + '\nimport sys\nprint("\\n".join(sys.argv[1:]))\n')
+        docker.chmod(0o700)
+        proxy = self.root / 'docker'
+        proxy.write_text(self.module.RESTART_DOCKER.replace('@PYTHON@', sys.executable)
+                         .replace('@MAPPING@', repr({'thala-state':'owned-run-state',
+                                                     'thala-m5-case-skills':'thala-m5-case-skills'}))
+                         .replace('@DOCKER@', repr(str(docker))))
+        proxy.chmod(0o700)
+        owned = subprocess.run([str(proxy), 'run', '--mount',
+                                'type=volume,src=thala-state,dst=/state'],
+                               capture_output=True, text=True, check=False)
+        self.assertEqual(owned.returncode, 0, owned.stderr)
+        self.assertIn('src=owned-run-state,dst=/state', owned.stdout)
+        case_owned = subprocess.run([str(proxy), 'run', '--mount',
+                                     'type=volume,src=thala-m5-case-skills,dst=/skills'],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(case_owned.returncode, 0, case_owned.stderr)
+        self.assertIn('src=thala-m5-case-skills,dst=/skills', case_owned.stdout)
+        canonical = subprocess.run([str(proxy), 'run', '--mount',
+                                    'type=volume,src=thala-git,dst=/git'],
+                                   capture_output=True, text=True, check=False)
+        self.assertNotEqual(canonical.returncode, 0)
+        self.assertIn('refuses canonical volume mounts', canonical.stderr)
+
     def prepare(self, scenario):
         InjectionDriverTests.prepare(self, scenario)
         signoffs = json.loads((self.bundle_dir / 'signoffs.json').read_text())
         unique = {row['signoff_id']:row for row in signoffs}
         self.write_bundle(fake=True, signoffs=list(unique.values()))
-        self.job.update(persona='reviewer', agent_harness='claude', agent_model='claude-sonnet-5-5',
+        self.job.update(persona='reviewer', agent_harness='pi', agent_model='gemini-4-argon',
                         generation=2, runtime_instance_id='instance-1', pid=123,
                         process_start_time=987, nonce='nonce', terminal_collected=0, created_seq=10)
         self.result.update(acceptance='applied', outcome='completed', mismatch_json=None, terminal_exit=0)
@@ -3756,13 +4148,15 @@ class RecoveryDriverTests(unittest.TestCase):
                   expected_target_commit='a'*40, expected_result_id='c'*40, strategy='merge_commit',
                   expected_source_commit='d'*40, result_kind=None)
         self.ready = dict(jobs=[dict(self.job)], results=[], leases=[], exits=[],
-                          instance='instance-1', daemon={'daemon_pid': 44, 'runtime_instance_id':'instance-1'},
+                          instance='init-instance-1' if scenario == 'INJ-02' else 'instance-1',
+                          daemon={'daemon_pid': 44, 'runtime_instance_id':'instance-1'},
                           intents=[intent], git_operations=[op], target='a'*40,
                           cas={'operation':'merge-own', 'instance':'instance-1'}, questions=[], closure=None)
         self.restarted = json.loads(json.dumps(self.ready))
         self.restarted['daemon']['daemon_pid'] = 55
         self.final = json.loads(json.dumps(self.restarted))
-        self.final.update(results=[self.result], closure='done', evidence=[dict(origin_job_id='job-injected',origin_attempt=1,accepted=1,verdict='pass')])
+        self.final.update(results=[self.result], closure='reject' if scenario == 'INJ-02' else 'done',
+                          evidence=[dict(origin_job_id='job-injected',origin_attempt=1,accepted=1,verdict='pass')])
         self.final['jobs'][0].update(state='terminal', terminal_collected=1)
         if scenario == 'INJ-03':
             self.final.update(instance='instance-2', target='b'*40, first_parent=['b'*40])
@@ -3779,11 +4173,22 @@ class RecoveryDriverTests(unittest.TestCase):
         self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims': [view]}),
                                          ok_json({'claims': [view]}),
                                          ok_json({'claims': [dict(view, closed=True, running_jobs=[])], 'active_jobs':0})]
+        if scenario == 'INJ-02':
+            self.answers['exec drain status --json'] = ok_json(
+                {'active_jobs': 0, 'pending_git_operations': 0})
         self.answers['up --resume-fresh --installer-run owned-run'] = ok_text('resumed')
         if scenario == 'INJ-03':
             self.spec['readback'] = [{'body':self.ready},{'body':self.final}]
         self.env['THALA_IMAGE'] = TEST_IMAGE_ID
         self.answers[' '.join(inspect(self.claim, 'job-injected@1'))] = inspected('reviewer', LAUNCHED)
+
+    def test_recovery_ready_uses_daemon_runtime_id_not_init_container_id(self):
+        self.prepare('INJ-02')
+        status = {'claims': [claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])]}
+        self.assertNotEqual(self.ready['instance'], self.ready['daemon']['runtime_instance_id'])
+        self.assertTrue(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
+        self.ready['daemon']['runtime_instance_id'] = 'different-runtime'
+        self.assertFalse(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
 
     def test_m5_inj02_daemon_sigkill_during_review_keeps_instance(self):
         self.prepare('INJ-02')
@@ -3794,17 +4199,52 @@ class RecoveryDriverTests(unittest.TestCase):
         operations = [r['argv'][-1] for r in self.docker_calls()]
         self.assertLess(operations.index('kill-daemon'), operations.index('release'))
         self.assertIn('restore', operations)
+        self.assertFalse(any(call[:2] == ['exec', 'decide'] for call in self.calls()))
         self.assertTrue(self.records()[0]['witness_consistent'])
         self.assertTrue(self.records()[0]['operator_audit_clean'])
         self.assertEqual(self.records()[0]['lost_jobs'], 0)
         self.assertEqual(self.records()[0]['exit_gate'], 'pass')
+        submitted = json.loads((self.claims_dir / (self.claim + '.json')).read_text())
+        self.assertEqual(submitted['authorization']['max_concurrent_jobs_global'], 4)
+        self.assertEqual(submitted['authorization']['max_concurrent_jobs_per_subscription'], 1)
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
         self.prepare('INJ-03')
-        rc, output = self.execute('INJ-03')
+        status_rows = self.answers[' '.join(STATUS)]
+        status_rows[-1] = ok_json({'claims': [claim_view(self.claim, lane='lane-7', running=[])],
+                                   'active_jobs': None})
+        restart = 'op-up\tcommand=up\tflags=--resume-fresh,--installer-run\tcandidates=manual_retry'
+        none = ok_text('未分類的營運動作：無')
+        self.answers['exec intervene unclassified'] = [
+            *[ok_text('未分類的營運動作 1 筆：\n' + restart) for _ in range(2)],
+            none,
+            none,
+            none,
+        ]
+        self.answers['exec intervene unclassified --classify op-up --claim ' + self.claim + ' --as manual_retry --reason WP18 B-3 fixture 已驗證的 up'] = ok_text('已分類')
+        real_run = subprocess.run
+        ctl_environments = []
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(json.dumps({'op_id':'before-up','command':'exec submit'}) + '\n')
+        def capture_ctl_environment(argv, *args, **kwargs):
+            if argv and argv[0] == str(self.ctl) and argv[1:2] == ['up']:
+                ctl_environments.append(kwargs.get('env', {}))
+                result = real_run(argv, *args, **kwargs)
+                with audit.open('a') as target:
+                    target.write(json.dumps({'op_id':'op-up','command':'up'}) + '\n')
+                return result
+            return real_run(argv, *args, **kwargs)
+        with patch.object(subprocess, 'run', side_effect=capture_ctl_environment):
+            rc, output = self.execute('INJ-03')
         self.assertEqual(rc, 0, output)
         self.assertIn(['kill', 'ci-injection'], [r['argv'] for r in self.docker_calls()])
         self.assertIn(['up','--resume-fresh','--installer-run','owned-run'], self.calls())
+        self.assertIn(['exec','intervene','unclassified','--classify','op-up','--claim',self.claim,
+                       '--as','manual_retry','--reason','WP18 B-3 fixture 已驗證的 up'], self.calls())
+        self.assertEqual(len(ctl_environments), 1)
+        self.assertEqual(ctl_environments[0].get('THALA_CLAUDE_BIN'), '/claim/m5-inj/claude')
+        self.assertEqual(ctl_environments[0].get('THALA_PI_BIN'), '/claim/m5-inj/pi')
         self.assertFalse(any('down' in c or '--crash' in c for c in self.calls()))
         submitted = json.loads((self.claims_dir / (self.claim+'.json')).read_text())
         self.assertIn('merge', submitted['authorization']['allowed_git_operations'])
@@ -3879,6 +4319,8 @@ class RecoveryDriverTests(unittest.TestCase):
                 self.assertNotIn('OK INJ-',output)
                 self.assertEqual(len(self.records()),1)
                 self.assertIn(DOCTOR,self.calls())
+                if failure == 'up':
+                    self.assertIn("stdout='FAILED up", output)
                 if failure in ('kill-daemon','up'):
                     self.assertNotIn('restore',[row['argv'][-1] for row in self.docker_calls()])
 
@@ -3907,7 +4349,10 @@ class CoreKillDriverTests(unittest.TestCase):
     prepare = RecoveryDriverTests.prepare
     def prepare_core(self):
         self.prepare('INJ-01')
-        self.job.update(persona='builder', agent_model='claude-haiku-5-5', reservation_id='reserve-own')
+        self.job.update(persona='builder', agent_harness='claude', agent_model='claude-haiku-5-5',
+                        reservation_id='reserve-own')
+        self.ready.update(instance='init-instance-1',
+                          daemon=dict(daemon_pid=44, runtime_instance_id='instance-1'))
         self.ready.update(jobs=[dict(self.job)], core=dict(pid=77, process_start_time=7,
             nonce='core-1', build='a'*64, runtime_instance_id='instance-1'))
         self.ledger = [dict(reservation_id='reserve-own', kind='reserve', amount=10,
@@ -3919,6 +4364,8 @@ class CoreKillDriverTests(unittest.TestCase):
         self.restarted['core'].update(pid=88, process_start_time=8, nonce='core-2')
         self.final = json.loads(json.dumps(self.restarted))
         self.final['jobs'][0].update(state='terminal', terminal_collected=1)
+        self.final['claim_closure'] = {'closure_kind':'reject', 'closure_seq':99}
+        self.final['active_jobs'] = 0
         self.final['results'] = [dict(self.result, acceptance='applied', outcome='completed', mismatch_json=None)]
         self.final['ledger'] += [dict(self.ledger[1], kind='settle', amount=4,
                                      settlement_key='job-injected:1:terminal'),
@@ -3930,7 +4377,16 @@ class CoreKillDriverTests(unittest.TestCase):
         self.answers['exec trial reservation audit'] = [ok_json([self.audit]), ok_json([self.final_audit])]
         own = claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])
         self.answers[' '.join(STATUS)] = [ok_json({'claims':[own], 'active_jobs':1}),
-            ok_json({'claims':[dict(own,closed=True,running_jobs=[])], 'active_jobs':0})]
+            ok_json({'claims':[dict(own,closed=False,running_jobs=[],view_stale=True)]})]
+        self.answers['exec intervene unclassified'] = [
+            ok_text('未分類的營運動作 2 筆（以 --classify OP 歸類）：\n'
+                    'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
+                    'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry'),
+            ok_text('未分類的營運動作：無')]
+        self.answers['exec intervene unclassified --classify op-cancel' +
+                     ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('已分類')
+        self.answers['exec intervene unclassified --classify op-drain --claim ' + self.claim +
+                     ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('已分類')
         self.spec.update(readback=[{'body':self.ready},{'body':self.restarted},{'body':self.final}],
                          **{'kill-core':{}})
 
@@ -3949,6 +4405,56 @@ class CoreKillDriverTests(unittest.TestCase):
         self.assertTrue(record['witness_consistent'])
         self.assertTrue(record['operator_audit_clean'])
         self.assertEqual(record['exit_gate'], 'pass')
+
+    def test_core_runtime_identity_is_distinct_from_init_container_identity(self):
+        self.prepare_core()
+        self.assertEqual(self.ready['instance'], 'init-instance-1')
+        self.assertEqual(self.ready['core']['runtime_instance_id'],
+                         self.ready['daemon']['runtime_instance_id'])
+        self.assertIsNotNone(self.module._core_builder(
+            self.claim, {'claims': [claim_view(self.claim, lane='lane-7',
+                                               running=[self.job['job_id']])]}, self.ready))
+        self.assertTrue(self.module._core_reattached(self.claim, self.ready, self.restarted))
+
+    def test_core_cleanup_classifies_only_own_cancel_and_drain_actions(self):
+        rows = ('未分類的營運動作 2 筆：\n'
+                '窗內 idle 營運動作 1 筆（不需歸類，不擋定稿）：\n'
+                'op-idle\tcommand=exec doctor\treason=idle observation\n'
+                'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
+                'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry')
+        with patch.object(self.module, '_ctl', side_effect=[
+                (0, self.module.OK_HEADING, rows), (0, self.module.OK_HEADING, ''),
+                (0, self.module.OK_HEADING, ''), (0, self.module.OK_HEADING, '未分類的營運動作：無')]) as ctl:
+            self.module._classify_core_cleanup_ops('ctl', 'own-claim')
+        self.assertEqual([call.args[1:] for call in ctl.call_args_list], [
+            ('exec', 'intervene', 'unclassified'),
+            ('exec', 'intervene', 'unclassified', '--classify', 'op-cancel',
+             '--as', 'manual_retry', '--reason',
+             'WP18 B-3 已驗證收斂後的 fixture cleanup'),
+            ('exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
+             'own-claim', '--as', 'manual_retry', '--reason',
+             'WP18 B-3 已驗證收斂後的 fixture cleanup'),
+            ('exec', 'intervene', 'unclassified')])
+
+    def test_core_cleanup_rereads_audit_for_actions_appended_during_classification(self):
+        cancel = ('未分類的營運動作 1 筆：\n'
+                  'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover')
+        drain = ('未分類的營運動作 1 筆：\n'
+                 'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry')
+        with patch.object(self.module, '_ctl', side_effect=[
+                (0, self.module.OK_HEADING, cancel), (0, self.module.OK_HEADING, ''),
+                (0, self.module.OK_HEADING, drain), (0, self.module.OK_HEADING, ''),
+                (0, self.module.OK_HEADING, '未分類的營運動作：無')]) as ctl:
+            self.module._classify_core_cleanup_ops('ctl', 'own-claim')
+        self.assertEqual(ctl.call_count, 5)
+
+    def test_core_cleanup_refuses_unexpected_candidate_shape(self):
+        rows = ('未分類的營運動作 1 筆：\n'
+                'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry')
+        with patch.object(self.module, '_ctl', return_value=(0, self.module.OK_HEADING, rows)) as ctl:
+            with self.assertRaisesRegex(self.module._Failure, '候選種類不符'):
+                self.module._classify_core_cleanup_ops('ctl', 'own-claim')
+        self.assertEqual(ctl.call_count, 1)
 
     def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
         self.prepare_core()
@@ -4085,12 +4591,15 @@ class CoreKillMaterialTests(unittest.TestCase):
     def test_core_shim_holds_only_the_injection_builder(self):
         core = self.core_material()
         self.value.update(scenario='INJ-01',claim='inject-inj-01-r1',probe='raise SystemExit(0)')
+        with sqlite3.connect(self.shim_db) as db:
+            db.execute('UPDATE jobs SET claim_id=? WHERE job_id=? AND attempt=?',
+                       (self.value['claim'], 'job-1', 1))
         core.install(dict(self.value))
         own = self.launch(self.value['claim'])['scenario']
         self.assertIn('wait_for_release_file',own)
         self.assertEqual(own['model'],'claude-haiku-5-5')
         self.assertNotIn('wait_for_release_file',self.launch(self.value['claim'],persona='reviewer')['scenario'])
-        self.assertIsNone(self.launch('cohort')['scenario'])
+        self.assertIsNone(self.launch('cohort', job='job-2@1')['scenario'])
         self.module.restore(self.value)
         self.assertEqual(self.wrapper.read_bytes(),self.before)
 
@@ -4111,6 +4620,14 @@ class CoreKillMaterialTests(unittest.TestCase):
                 with self.assertRaises(AssertionError): core.kill_core(value)
                 kill.assert_not_called()
 
+    def test_core_process_identity_uses_readable_proc_metadata_without_ptrace(self):
+        core = self.core_material()
+        proc = self.root / 'proc'; process = proc / '123'; process.mkdir(parents=True)
+        (process / 'comm').write_text('thala-core\n')
+        (process / 'stat').write_text('123 (thala-core) S ' + ' '.join(['0'] * 18 + ['456']))
+        core.PROC = proc
+        self.assertEqual(core.process_identity(123), ('thala-core', 456))
+
     def test_core_readback_joins_reserve_via_own_bind_without_writing_store(self):
         core = self.core_material()
         core.STATE = self.root / 'state'; core.STATE.mkdir()
@@ -4121,12 +4638,14 @@ class CoreKillMaterialTests(unittest.TestCase):
         self.module.RUNTIME = self.root / 'runtime'
         with sqlite3.connect(self.module.DB) as db:
             db.executescript("""
-CREATE TABLE jobs(job_id,attempt,claim_id);
+CREATE TABLE jobs(job_id,attempt,claim_id,state);
 CREATE TABLE job_results(job_id,attempt);
 CREATE TABLE uid_leases(job_id,attempt);
 CREATE TABLE evidence(origin_job_id,origin_attempt,claim_id);
 CREATE TABLE budget_ledger(reservation_id,kind,job_id,attempt,seq);
-INSERT INTO jobs VALUES ('own-job',1,'own'),('other-job',1,'cohort');
+CREATE TABLE claims(claim_id,closure_kind,closure_seq);
+INSERT INTO claims VALUES ('own','reject',5);
+INSERT INTO jobs VALUES ('own-job',1,'own','launched'),('other-job',1,'cohort','queued');
 INSERT INTO budget_ledger VALUES ('own-reserve','reserve',NULL,NULL,1),
  ('own-reserve','bind','own-job',1,2),('other-reserve','reserve',NULL,NULL,3),
  ('other-reserve','bind','other-job',1,4);
@@ -4136,6 +4655,8 @@ INSERT INTO budget_ledger VALUES ('own-reserve','reserve',NULL,NULL,1),
         self.assertEqual([j['job_id'] for j in data['jobs']],['own-job'])
         self.assertEqual([r['kind'] for r in data['ledger']],['reserve','bind'])
         self.assertEqual({r['reservation_id'] for r in data['ledger']},{'own-reserve'})
+        self.assertEqual(data['claim_closure'],{'closure_kind':'reject','closure_seq':5})
+        self.assertEqual(data['active_jobs'],2)
         self.assertEqual(data['core'],{'pid':123,'nonce':'core'})
         self.assertEqual(data['instance'],'same')
         self.assertEqual(Path(self.module.DB).read_bytes(),before)
@@ -4164,6 +4685,59 @@ class HotUpgradeDriverTests(unittest.TestCase):
     records = TrialDriverTests.records
     docker_calls = InjectionDriverTests.docker_calls
     execute = InjectionDriverTests.execute
+
+    def test_hot_upgrade_runtime_keeps_three_slots_after_provider_defaults(self):
+        config = dict(harness_executables={}, harness_tables=[{'harness':'pi','dispatch_enabled':False}],
+                      api_profiles=[dict(profile='google-vertex', endpoint='google_vertex',
+                                         models=['gemini-4-argon'], key_file='pi/vertex-key')])
+        self.module._configure_injection_runtime(config, 'INJ-04')
+        self.assertEqual(config['concurrency_limits'], {
+            'global':3, 'default_per_subscription':3, 'per_subscription':{}, 'per_provider':{}})
+        self.assertEqual(config['job_timeout_secs'], dict(planner=180, builder=900, reviewer=180))
+        self.assertEqual(config['harness_executables']['claude'], '/claim/m5-inj/claude')
+        self.assertTrue(config['harness_tables'][0]['dispatch_enabled'])
+
+    def test_hot_upgrade_release_actions_are_owned_and_classified_as_manual_git_fix(self):
+        self.prepare()
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text('\n'.join(json.dumps(row) for row in (
+            {'op_id':'op-install','command':'exec release install'},
+            {'op_id':'op-promote','command':'exec release promote'},
+            {'op_id':'op-rollback','command':'exec release rollback'})) + '\n')
+        rows = [
+            '未分類的營運動作 3 筆（以 --classify OP 歸類）：',
+            'op-install\tcommand=exec release install\tflags=--from,--expect-source-tree\t'
+            'candidates=manual_git_fix,bypass_override',
+            'op-promote\tcommand=exec release promote\tflags=--approve-sha256\t'
+            'candidates=manual_git_fix,bypass_override',
+            'op-rollback\tcommand=exec release rollback\tflags=\t'
+            'candidates=manual_git_fix,bypass_override',
+        ]
+        classify_calls = []
+        unclassified_calls = 0
+        def ctl(_ctl, *args):
+            nonlocal unclassified_calls
+            if args == ('exec', 'intervene', 'unclassified'):
+                unclassified_calls += 1
+                return 0, self.module.OK_HEADING, ('\n'.join(rows) if unclassified_calls == 1
+                                                   else self.module._UNCLASSIFIED_NONE)
+            classify_calls.append(args)
+            return 0, self.module.OK_HEADING, 'classified'
+        owned = {'op-install', 'op-promote', 'op-rollback'}
+        with patch.object(self.module, '_ctl', side_effect=ctl):
+            self.module._classify_hot_upgrade_ops(str(self.ctl), self.claim, owned_ids=owned)
+        self.assertEqual(classify_calls, [
+            ('exec','intervene','unclassified','--classify','op-install','--claim',self.claim,
+             '--as','manual_git_fix','--reason',
+             'WP18 B-3 hot upgrade fixture 已驗證的 exec release install'),
+            ('exec','intervene','unclassified','--classify','op-promote','--claim',self.claim,
+             '--as','manual_git_fix','--reason',
+             'WP18 B-3 hot upgrade fixture 已驗證的 exec release promote'),
+            ('exec','intervene','unclassified','--classify','op-rollback','--claim',self.claim,
+             '--as','manual_git_fix','--reason',
+             'WP18 B-3 hot upgrade fixture 已驗證的 exec release rollback'),
+        ])
 
     def prepare(self, *, empty=False):
         import copy
@@ -4194,15 +4768,18 @@ class HotUpgradeDriverTests(unittest.TestCase):
                             exe='/releases/build-'+'b'*16+'/thala-core', exe_sha256='b'*64, promotion=dict(to_release='b'*16, state='healthy'))
         self.final = copy.deepcopy(self.healthy)
         for member in self.final['members']:
+            member['closed'] = True
             job = member['jobs'][0]
             job.update(state='terminal', terminal_collected=1)
             member['results'] = [dict(job_id=job['job_id'], attempt=1, acceptance='applied',
                                       outcome='completed', terminal_exit=0, mismatch_json=None)]
         running = dict(claims=[claim_view(m['claim'],lane='lane-7',running=[m['jobs'][0]['job_id']])
                                for m in members], active_jobs=len(members))
-        closed = dict(claims=[claim_view(c,lane='lane-7',closed=True) for c in self.claims],active_jobs=0)
+        # status projection does not own the durable active-job count; drain status does.
+        closed = dict(claims=[claim_view(c,lane='lane-7',closed=True) for c in self.claims])
         self.answers[' '.join(STATUS)] = [ok_json(dict(claims=[],active_jobs=0)),ok_json(running),
                                          ok_json(running),ok_json(closed)]
+        self.answers['exec drain status --json'] = ok_json(dict(active_jobs=0, pending_git_operations=0))
         self.answers[' '.join(DOCTOR)] = [refused(json.dumps({'verdict':
             {'fail':{'reasons':['git_effects_gate_closed']}} if empty else 'refused_active_jobs'})),
                                          ok_json({'verdict':'pass'})]
@@ -4385,25 +4962,35 @@ class HotUpgradeMaterialTests(unittest.TestCase):
     def test_batch_shim_scopes_all_three_plans_and_only_holds_their_builders(self):
         hot=self.hot()
         claims=['inject-inj-04-r1'+suffix for suffix in ('','-2','-3')]
+        job_ids=['j-0000000000000001','j-0000000000000002','j-0000000000000003']
         value=dict(self.value,claim=claims[0],scenario='INJ-04',claims=claims,
                    plans={c:dict(claim=c,id='plan-'+c) for c in claims},probe='raise SystemExit(0)\n')
+        with sqlite3.connect(self.shim_db) as db:
+            db.executemany('INSERT INTO jobs VALUES (?, ?, ?)', [
+                ('own', 1, claims[0]), ('own-2', 1, claims[1]), ('own-3', 1, claims[2]),
+            ])
         hot.install(value)
-        def launch(claim,persona='builder',job='own@1'):
+        def launch(claim,persona='builder',job=None):
+            if job is None:
+                index = claims.index(claim) if claim in claims else 0
+                job = job_ids[index] + '@1'
             env=dict(PATH=os.defpath,HOME=str(self.home),THALA_JOB=job,THALA_FAKE_SCENARIO='must-not-leak')
             result=subprocess.run([str(self.wrapper),'-p','--model','claude-haiku-5-5'],
                 input=f'# Goal\n{claim}\n\n# Stage\npersona: {persona}\nstage: build\n',
                 env=env,text=True,capture_output=True,check=True)
             return json.loads(result.stdout.splitlines()[-1])['scenario']
-        for c in claims:
-            builder=launch(c)
+        for index,c in enumerate(claims):
+            builder=launch(c,job=job_ids[index]+'@1')
             self.assertEqual(builder['model'],'claude-haiku-5-5')
             self.assertFalse(builder['paid_call'])
             self.assertTrue(builder['wait_for_release_file'].endswith('/INJ-04/'+claims[0]+'/release'))
             self.assertEqual(builder['write_content'],'raise SystemExit(0)\n')
-            self.assertEqual(launch(c,'planner')['payload']['claim'],c)
-            self.assertNotIn('wait_for_release_file',launch(c,'reviewer'))
-        for claim,job in [('cohort','other@1'),(claims[0]+'-other','own@1'),(claims[0],'')]:
-            self.assertIsNone(launch(claim,job=job))
+            job=job_ids[index]+'@1'
+            self.assertEqual(launch(c,'planner',job)['payload']['claim'],c)
+            self.assertNotIn('wait_for_release_file',launch(c,'reviewer',job))
+        for claim,job in [('cohort','j-0000000000000004@1'),
+                          (claims[0]+'-other','j-0000000000000005@1'),(claims[0],'')]:
+            self.assertIsNone(launch(claim,job=job), f'{claim} with {job}')
         self.module.release(value)
         self.assertTrue(Path(value['release']).is_file())
         self.module.restore(value)
@@ -4662,6 +5249,8 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                     self.assertEqual(options['env']['THALA_IMAGE'],TEST_IMAGE_ID)
                     boots = [a for a in self.docker.argv() if a[:2]==['run','-d']]
                     self.assertIn('--label',boots[-1])
+                    self.assertIn('THALA_CLAUDE_BIN=/claim/m5-inj/claude',boots[-1])
+                    self.assertIn('THALA_PI_BIN=/claim/m5-inj/pi',boots[-1])
                     volumes = [a for a in self.docker.argv() if a[:2]==['volume','create']]
                     self.assertTrue(any('--label' in a for a in volumes))
                 self.assertEqual((self.docker.live(),self.docker.volumes()),({},[]))
@@ -4825,6 +5414,13 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
     execute = InjectionDriverTests.execute
     docker_calls = InjectionDriverTests.docker_calls
 
+    def test_provider_fixture_expands_the_real_claude_claim_guard(self):
+        provider = self.module._fixture_module('m5_provider_config_test', self.module.PROVIDER_SUPPORT)
+        injection = self.module._fixture_module('m5_provider_injection_test', self.module.INJECTION_SUPPORT)
+        shim = provider._expand_multi_claim_shim(injection.SHIM)
+        self.assertIn("and goal[1] in value['plans'])", shim)
+        self.assertNotIn("and goal[1] == value['claim'])", shim)
+
     def prepare_provider(self):
         self.prepare('INJ-05')
         self.control = self.claim + '-claude'
@@ -4841,16 +5437,27 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         self.before = dict(members=[member(self.claim,self.job), member(self.control,self.peer)])
         self.after = json.loads(json.dumps(self.before))
         main, peer = self.after['members']
+        for member in self.after['members']:
+            member['closed'] = True
+            for job in member['jobs']:
+                job.update(state='terminal', terminal_collected=1)
+        main['closed'] = False
         main['results'] = [dict(job_id='job-injected', attempt=1, outcome='failed',
             failure_class='executor_config', acceptance='applied', terminal_exit=78)]
         main['logs']['job-injected@1'] += '\nM5 INJ-05 corrupt job-injected@1'
         peer['results'] = [dict(job_id='job-claude', attempt=1, outcome='completed',
             failure_class=None, acceptance='applied', terminal_exit=0)]
-        peer['logs']['job-claude@1'] += '\nM5 INJ-05 continued job-claude@1'
-        peer['jobs'].append(dict(self.peer, job_id='job-unit', agent_harness='local', agent_model='gate'))
+        peer['jobs'].append(dict(self.peer, job_id='job-unit', agent_harness='local', agent_model='gate',
+                                 state='terminal', terminal_collected=1))
         peer['evidence'] = [dict(claim_id=self.control, origin_job_id='job-unit',
                                 origin_attempt=1, accepted=1, verdict='pass', producer_kind='gate', subject_kind='candidate', gate_identity='unit-digest')]
-        self.spec['readback'] = [dict(body=self.before),dict(body=self.after)]
+        finalized = json.loads(json.dumps(self.after))
+        finalized['members'][0]['closed'] = True
+        # Reads made after the successful cancel observe the committed closure.
+        # Repeat the final state because the driver polls durable readback.
+        self.spec['readback'] = [dict(body=self.before), dict(body=self.after),
+                                 dict(body=self.after), dict(body=finalized),
+                                 dict(body=finalized)]
         self.spec.update(corrupt={}, **{'release-control': {}})
         self.answers[' '.join(STATUS)] = [ok_json({'claims': []}), ok_json({'claims': [
             claim_view(self.claim,lane='lane-7',running=['job-injected']),
@@ -4862,6 +5469,13 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         command = ['exec','submit','--file','/etc/thala/m5-inject/'+self.control+'.json','--lane','lane-7']
         self.answers[' '.join(command)] = ok_json({'claim':self.control})
         self.answers['exec cancel '+self.control+' --reason 故障注入 job 收斂已驗證'] = ok_text('cancelled')
+        self.answers['exec drain status --json'] = ok_json({'active_jobs':0,'pending_git_operations':0})
+
+    def test_provider_progress_is_proved_by_completed_job_and_accepted_gate(self):
+        self.prepare_provider()
+        facts = self.module._provider_progress_facts(self.after['members'][1], self.peer)
+        self.assertEqual(facts, {'no_failed_results':True, 'builder_completed':True,
+                                 'accepted_candidate_gate':True})
 
     def test_m5_inj05_provider_config_corruption_isolated_to_provider(self):
         self.prepare_provider()
@@ -4877,7 +5491,8 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         calls=self.docker_calls()
         operations=[c['argv'][-1] for c in calls[1:]]
         self.assertLess(operations.index('corrupt'),operations.index('release-control'))
-        self.assertEqual(operations[-2:],['restore','readback'])
+        self.assertIn('restore',operations)
+        self.assertEqual(operations[-1],'readback')
         self.assertIn(DOCTOR,self.calls())
         for claim in (self.claim,self.control):
             record=json.loads((self.claims_dir/(claim+'.json')).read_text())
@@ -4887,6 +5502,21 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         main=json.loads((self.claims_dir/(self.claim+'.json')).read_text())
         self.assertIn({'harness':'pi','model':'gemini-4-argon'},main['authorization']['allowed_agent_models'])
         self.assertEqual(main['authorization']['api_fallback'],'allowed_after_subscriptions')
+
+    def test_provider_classifies_only_cleanup_operations_owned_by_this_run(self):
+        self.prepare_provider()
+        owned=[]
+        def cleanup(_ctl, _argv, command):
+            op_id=f'owned-{len(owned)+1}'
+            owned.append((op_id,command))
+            return 0,self.module.OK_HEADING,'',{op_id}
+        with patch.object(self.module,'_cleanup_command',side_effect=cleanup), \
+             patch.object(self.module,'_classify_core_cleanup_ops',
+                          wraps=self.module._classify_core_cleanup_ops) as classify:
+            rc,output=self.execute('INJ-05')
+        self.assertEqual(rc,0,output)
+        self.assertEqual({op_id for op_id,_ in owned}, classify.call_args.kwargs['owned_ids'])
+        self.assertIn('exec drain', {command for _,command in owned})
 
     def test_provider_rejects_wrong_precondition_and_never_corrupts(self):
         for change in ('profile','claim','model','status','ready','lane','target'):
@@ -4916,15 +5546,18 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 if change=='acceptance': main['results'][0]['acceptance']='history_only'
                 if change=='attempt': main['results'][0]['attempt']=2
                 if change=='control-failed': peer['results'][0].update(outcome='failed',failure_class='executor_config')
-                if change=='no-progress': peer['logs'].clear()
+                if change=='no-progress': peer['results'].clear()
                 if change=='no-gate': peer['evidence'].clear()
                 if change=='gate-claim': peer['evidence'][0]['claim_id']=self.claim
                 if change=='gate-job': peer['evidence'][0]['origin_job_id']='other'
                 if change=='marker': main['logs'].clear()
+                self.spec['readback'][-1] = {'body': json.loads(json.dumps(self.after))}
                 rc,output=self.execute('INJ-05')
                 self.assertEqual(rc,4,output)
-                self.assertIsNone(self.records()[0]['converged_unix'])
-                self.assertEqual([c['argv'][-1] for c in self.docker_calls()][-2:],['restore','readback'])
+                self.assertNotIn('OK INJ-05',output)
+                operations=[c['argv'][-1] for c in self.docker_calls()]
+                self.assertIn('restore',operations)
+                self.assertEqual(operations[-1],'readback')
                 self.assertIn(DOCTOR,self.calls())
 
     def test_provider_install_and_corruption_errors_fail_closed(self):
@@ -4942,20 +5575,23 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
         rc,output=self.execute('INJ-05')
         self.assertEqual(rc,0,output)
         self.assertFalse(any(c[:3]==['exec','cancel',self.control] for c in self.calls()))
-        self.assertTrue(any(c[:3]==['exec','cancel',self.claim] for c in self.calls()))
+        row, = self.records()
+        self.assertEqual(row['exit_gate'],'pass')
+        self.assertTrue(row['operator_audit_clean'])
 
     def test_provider_finalization_errors_do_not_pass(self):
         for mode in ('cancel','uncollected','drain','exit-gate'):
             with self.subTest(mode=mode):
                 self.setUp(); self.prepare_provider()
                 if mode=='cancel':
+                    self.after['members'][0]['closed']=False
+                    self.spec['readback'] = [dict(body=self.before), dict(body=self.after)]
                     self.answers['exec cancel '+self.claim+' --reason 故障注入 job 收斂已驗證']={
                         'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
                     self.answers[' '.join(STATUS)]=self.answers[' '.join(STATUS)][:3]
                 elif mode=='uncollected':
-                    self.answers[' '.join(STATUS)][-1]=ok_json({'claims':[
-                        claim_view(c,lane='lane-7',closed=True) for c in (self.claim,self.control)],
-                        'active_jobs':1})
+                    self.after['members'][0]['jobs'][0]['terminal_collected']=0
+                    self.spec['readback'][-1] = {'body': json.loads(json.dumps(self.after))}
                 elif mode=='drain':
                     self.answers['exec drain --reason operator']={'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
                 else:
@@ -4964,7 +5600,9 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 self.assertEqual(rc,4,output)
                 self.assertIn('FAILED INJ-05',output)
                 self.assertIn(DOCTOR,self.calls())
-                self.assertEqual([c['argv'][-1] for c in self.docker_calls()][-2:],['restore','readback'])
+                operations=[c['argv'][-1] for c in self.docker_calls()]
+                self.assertIn('restore',operations)
+                self.assertEqual(operations[-1],'readback')
 
     def test_provider_refuses_nonfake_release_image_and_other_active_claim(self):
         for mode in ('nonfake','release','cohort'):
@@ -5184,7 +5822,7 @@ key = ' '.join(argv)"""))
         ship = dict(ship_candidate_id='ship-1', claim_id=self.claim, source_candidate_id='source-1',
                     expected_target_commit=self.old, created_seq=30, result_tree='d'*40)
         approval = dict(decision_id='approval-1', claim_id=self.claim, kind='final_approval', created_seq=35)
-        self.ready = dict(jobs=[dict(job_id='build-1',attempt=1,claim_id=self.claim,terminal_collected=1)],
+        self.ready = dict(jobs=[dict(job_id='build-1',attempt=1,claim_id=self.claim,state='terminal',terminal_collected=1)],
             results=[], evidence=[], questions=[],
             git_operations=[op], ships=[ship], approvals=[approval], candidates=[],
             intents=[dict(operation_id='merge-1',expected_old=self.old,planned_commit='e'*40)],
@@ -5201,8 +5839,8 @@ key = ' '.join(argv)"""))
             expected_target_commit=self.move,result_tree='f'*40,created_seq=60))
         self.final['candidates'] = [dict(candidate_id='source-1',claim_id=self.claim,work_diff_id='diff'),
             dict(candidate_id='source-2',claim_id=self.claim,work_diff_id='diff',base_commit=self.move,
-                 accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','from':'source-1','new_base':self.move}}))]
-        job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,terminal_collected=1)
+                 accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','data':{'from':'source-1','new_base':self.move}}}))]
+        job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,state='terminal',terminal_collected=1)
         self.final.update(closure='done',target=self.merged,target_marker='M5 target movement',parents=[self.move,'9'*40],jobs=self.final['jobs']+[job],
             results=[dict(job_id='verify-2',attempt=1,acceptance='applied',outcome='completed')],
             evidence=[dict(claim_id=self.claim,subject_kind='ship_candidate',subject_id='ship-2',
@@ -5213,7 +5851,9 @@ key = ' '.join(argv)"""))
                          commits={'body':dict(commit=self.move,old=self.old)})
         view=claim_view(self.claim,lane='lane-7')
         self.answers[' '.join(STATUS)] = [ok_json({'claims':[]}),ok_json({'claims':[view]}),
-            ok_json({'claims':[dict(view,closed=True)],'active_jobs':0})]
+            ok_json({'claims':[dict(view,closed=False,view_stale=True)]})]
+        self.answers['exec drain status --json'] = ok_json(
+            {'active_jobs':0,'pending_git_operations':0})
 
     def test_m5_inj09_target_moves_after_approval_resync_rebind(self):
         self.prepare()
@@ -5250,12 +5890,27 @@ key = ' '.join(argv)"""))
             lambda d:d['evidence'][0].update(subject_id='ship-1'),
             lambda d:d['evidence'][0].update(origin_job_id='another-claim-job'),
             lambda d:d['evidence'][0].update(created_seq=39),
+            lambda d:d['candidates'][1].update(lineage_json=json.dumps({'origin':{'kind':'resync','from':'source-1','new_base':self.move}})),
+            lambda d:d['candidates'][1].update(lineage_json=json.dumps({'origin':{'kind':'resync','data':{'from':'wrong-source','new_base':self.move}}})),
             lambda d:d['approvals'].append(dict(d['approvals'][0],decision_id='renewed')),
             lambda d:d['jobs'].pop(0)]
         for change in mutations:
             with self.subTest(change=change):
                 data=json.loads(json.dumps(self.final));change(data)
                 self.assertFalse(self.module._target_converged(self.claim,self.ready,data,self.move))
+
+    def test_target_close_uses_durable_jobs_and_drain_when_status_view_is_stale(self):
+        self.prepare()
+        drain={'active_jobs':0,'pending_git_operations':0}
+        self.assertTrue(self.module._target_closed_and_collected(self.final,drain))
+        self.assertFalse(self.module._target_closed_and_collected(
+            dict(self.final,closure=None),drain))
+        uncollected=json.loads(json.dumps(self.final));uncollected['jobs'][0]['terminal_collected']=0
+        self.assertFalse(self.module._target_closed_and_collected(uncollected,drain))
+        self.assertFalse(self.module._target_closed_and_collected(self.final,
+            {'active_jobs':1,'pending_git_operations':0}))
+        self.assertFalse(self.module._target_closed_and_collected(self.final,
+            {'active_jobs':0,'pending_git_operations':1}))
 
     def test_target_precondition_or_convergence_failure_never_counts_as_pass(self):
         for phase in ('precondition','convergence','advance','seed'):
@@ -6301,6 +6956,8 @@ class LostJobsMeasurementTests(unittest.TestCase):
             body['members'][0]['jobs'].clear()
         elif scenario == 'INJ-09':
             body['jobs'] = [job for job in body['jobs'] if job['job_id'] != 'build-1']
+        elif scenario == 'INJ-10':
+            body['jobs'] = [job for job in body['jobs'] if job['job_id'] == 'job-reviewer']
         else:
             body['jobs'].clear()
 
@@ -6338,6 +6995,9 @@ class LostJobsMeasurementTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 test = self.scene(scenario)
                 self.drop_row(scenario, test.spec['readback'][-1]['body'])
+                if scenario == 'INJ-05':
+                    for response in test.spec['readback'][1:]:
+                        self.drop_row(scenario, response['body'])
                 rc, output = self.run_scene(test, scenario)
                 self.assertEqual(rc, 4, output)
                 self.assertNotIn('OK ' + scenario, output)
@@ -6361,6 +7021,10 @@ class LostJobsMeasurementTests(unittest.TestCase):
         test = self.scene('INJ-05')
         test.after['members'][1]['jobs'] = [job for job in test.after['members'][1]['jobs']
                                             if job['job_id'] != 'job-claude']
+        for response in test.spec['readback'][1:]:
+            member = next(row for row in response['body']['members']
+                          if row['claim'] == test.control)
+            member['jobs'] = [job for job in member['jobs'] if job['job_id'] != 'job-claude']
         rc, output = self.run_scene(test, 'INJ-05')
         self.assertEqual(rc, 4, output)
         row, = test.records()
@@ -6368,7 +7032,7 @@ class LostJobsMeasurementTests(unittest.TestCase):
         self.assertEqual(row['lost_jobs'], 1)
 
     def test_unreadable_after_set_counts_every_job_and_never_passes(self):
-        expected = {'INJ-04': 3, 'INJ-05': 2}
+        expected = {'INJ-04': 3, 'INJ-05': 2, 'INJ-10': 2}
         for scenario in self.SCENARIOS:
             with self.subTest(scenario=scenario):
                 test = self.script_with_last_read(scenario, lambda test: {'rc': 1})

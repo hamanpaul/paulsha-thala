@@ -59,6 +59,19 @@ import time
 import uuid
 
 FIXTURE_CASES = {
+    # These entries also label the shared core-ready probe used by sibling
+    # host fixtures. Their setup remains owned by m5_trial_driver; accepting
+    # the IDs here only lets the probe preserve the caller's case label.
+    "F-INJ-01": "m5_inj01_core_kill_mid_builder_keeps_generation_and_budget",
+    "F-INJ-02": "m5_inj02_daemon_sigkill_during_review_keeps_instance",
+    "F-INJ-03": "m5_inj03_container_restart_after_merge_intent_reuses_intent",
+    "F-INJ-05": "m5_inj05_provider_config_corruption_isolated_to_provider",
+    "F-INJ-06": "m5_inj06_selection_mismatch_rejected_history_only",
+    "F-INJ-07": "m5_inj07_candidate_state_access_denied_eacces",
+    "F-INJ-08": "m5_inj08_build_id_mismatch_history_only_no_1302",
+    "F-INJ-09": "m5_inj09_target_moves_after_approval_resync_rebind",
+    "F-INJ-10": "m5_inj10_c9_concurrent_claim_during_fence_m5_rc",
+    "F-INJ-11": "m5_inj11_each_scenario_converges_exit_gate_witness_ops",
     "F-CZ1": "s17f_6_exit_gate_reports_four_numbers_and_exit_code",
     "F-CZ2": "s17f_6_exit_gate_refuses_with_active_jobs",
     "F-CZ3": "s17f_6_temporary_ref_classification_matches_plan",
@@ -68,6 +81,9 @@ FIXTURE_CASES = {
     "F-INJ-13": "m5_inj13_status_doctor_degrade_read_only_when_core_absent",
     "F-INJ-04": "m5_inj04_hot_upgrade_with_three_active_claims_no_job_lost",
     "F-CZ6": "m5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate",
+    "F-C7R2": "c7r2_target_advance",
+    "F-C7R3": "c7r3_target_refusal",
+    "F-C7R7": "c7r7_target_race_refusal",
     "F-AUD6": "m5_aud6_declared_purpose_exec_root_not_counted",
     "F-GC2": "s17f_7_gc_readback_refused_with_active_jobs",
     "F-GC4": "s17f_7_gc_readback_prechecks_inside_subcommand_exit3",
@@ -823,6 +839,52 @@ def gc_jobs(case: str = "F-GC2") -> int:
     return _run_mode(case, "gc-jobs", body)
 
 
+def gc_target_snapshot(case: str = "F-GC2") -> int:
+    """Read the exact managed target-tip snapshot needed by gc-readback's claim doctor."""
+    def body():
+        database = STATE_DIR / "state.db"
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5,
+                                                isolation_level=None)) as connection:
+            row = connection.execute(
+                "SELECT i.reason FROM snapshots s LEFT JOIN isolated_snapshots i "
+                "ON i.snapshot_id=s.snapshot_id WHERE s.kind='git_target_tip' "
+                "AND json_extract(s.body_json, '$.git_target_tip.repo')=? "
+                "AND json_extract(s.body_json, '$.git_target_tip.branch')=? "
+                "ORDER BY s.observed_seq DESC LIMIT 1",
+                ("repo", "m5-trial"),
+            ).fetchone()
+        available = row is not None and row[0] is None
+        isolated = row is not None and row[0] is not None
+        return f"target_snapshot={str(available).lower()} isolated={str(isolated).lower()}"
+    return _run_mode(case, "gc-target-snapshot", body)
+
+
+def gc_closed(case: str = "F-GC2") -> int:
+    """Read the claim's durable closure directly when its status projection is stale."""
+    def body():
+        database = STATE_DIR / "state.db"
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5,
+                                                isolation_level=None)) as connection:
+            row = connection.execute("SELECT closure_kind FROM claims WHERE claim_id=?",
+                                     (GC_CLAIM,)).fetchone()
+        if row is None:
+            raise _Failure("claim closure 讀回失敗")
+        return f"closed={str(row[0] is not None).lower()}"
+    return _run_mode(case, "gc-closed", body)
+
+
+def gc_release(case: str = "F-GC2") -> int:
+    """Release the held fake builder after the active-job refusal was observed."""
+    def body():
+        release = Path(GC_RELEASE)
+        release.parent.mkdir(parents=True, exist_ok=True)
+        release.touch(mode=0o644, exist_ok=True)
+        release.chmod(0o644)
+        _own_uid(release, CORE)
+        return "builder released"
+    return _run_mode(case, "gc-release", body)
+
+
 def gc_object(case: str = "F-GC2", oid: str | None = None) -> int:
     """Plant an unreachable loose object, or fail if a planted object was pruned."""
     def body():
@@ -1117,11 +1179,12 @@ class _Run:
             print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
             raise _Failure(f"{step}失敗（退出碼 {result.returncode}）")
 
-    def expect(self, result: subprocess.CompletedProcess, mode: str, step: str) -> None:
+    def expect(self, result: subprocess.CompletedProcess, mode: str, step: str,
+               *, case: str | None = None) -> None:
         print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
         if result.returncode:
             raise _Failure(f"{step}失敗（退出碼 {result.returncode}）")
-        if result.stdout.splitlines().count(_success(self.case, mode)) != 1:
+        if result.stdout.splitlines().count(_success(case or self.case, mode)) != 1:
             raise _Failure(f"{step}未回報成功")
 
     def exec(self, mode: str, *args: str, case: str | None = None) -> subprocess.CompletedProcess:
@@ -1143,7 +1206,7 @@ class _Run:
         while True:
             result = self.exec(mode, case=case)
             if result.returncode != NOT_READY:
-                self.expect(result, mode, f"{mode} 探測")
+                self.expect(result, mode, f"{mode} 探測", case=case)
                 return
             if time.monotonic() >= deadline:
                 print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
@@ -1520,6 +1583,10 @@ class _GcRun(_Inj12Run):
         claim = json.loads(json.dumps(_fixture("cohort-claim.json")))
         try:
             claim["claim"] = GC_CLAIM
+            # gc-readback requires the active claim to have the managed target
+            # branch snapshot that Core synchronizes from its live repo.
+            claim["repo"] = "repo"
+            claim["target_branch"] = "m5-trial"
             claim["spec"]["id"] = "spec-" + GC_CLAIM
             claim["spec"]["goal"] = GC_CLAIM
             claim["budget"]["id"] = "budget-" + GC_CLAIM
@@ -1571,6 +1638,19 @@ class _GcRun(_Inj12Run):
         def ready() -> bool:
             return self.builders() == 1 and self.drain_status()["active_jobs"] == 1
         self.poll("builder job 未進入 running", ready)
+
+    def wait_target_snapshot(self) -> None:
+        def ready() -> bool:
+            result = self.exec("gc-target-snapshot")
+            return result.returncode == 0 and result.stdout.startswith(
+                f"{self.case} target_snapshot=true isolated=false\n")
+        self.poll("managed repo target-tip snapshot 未同步", ready)
+
+    def confirm_target_snapshot(self) -> None:
+        result = self.exec("gc-target-snapshot")
+        self.expect(result, "gc-target-snapshot", "確認 gc-readback 的 target-tip snapshot")
+        if not result.stdout.startswith(f"{self.case} target_snapshot=true isolated=false\n"):
+            raise _Failure("drain 後 managed repo target-tip snapshot 不可用")
 
     def confirm_blocked(self) -> None:
         if self.builders() != 1:
@@ -1631,8 +1711,14 @@ class _GcRun(_Inj12Run):
             if status["active_jobs"] != 0 or status["pending_git_operations"] != 0:
                 return False
             view = self.claim_view(GC_CLAIM)
-            return (isinstance(view, dict) and view.get("closed") is True
-                    and view.get("running_jobs") == [])
+            if not isinstance(view, dict) or view.get("running_jobs") != []:
+                return False
+            if view.get("closed") is True:
+                return True
+            result = self.exec("gc-closed")
+            return (result.returncode == 0
+                    and re.search(rf"^{re.escape(self.case)} closed=true$", result.stdout, re.MULTILINE)
+                    is not None)
         self.poll("claim 未結束", ready)
 
     def confirm_exit_gate(self) -> None:
@@ -1676,20 +1762,27 @@ class _GcRun(_Inj12Run):
         self.add_inputs()
         self.initialize(image_id)
         self.seed_repo(image_id, tree, pack)
-        self.materialize(image_id)
+        # The fake-freeze generator verifies that the seeded base refs still
+        # point at the image source tree. Materializing the unit gate commits
+        # onto those refs, so generate the bundle before adding that test-only
+        # commit.
         self.write_bundle(self.generate(image_id))
+        self.materialize(image_id)
         self.attach_inputs()
         self.boot_env = ("--env", "THALA_CLAUDE_BIN=" + str(GC_DIR / "claude"))
         self.boot(image_id)
         self.wait("core-ready")
         self.submit_cohort()
         self.wait_running()
+        self.wait_target_snapshot()
         self.open_drain()
         self.confirm_blocked()
+        self.confirm_target_snapshot()
         oid = self.plant()
         self.refuse("active_jobs")
         self.retained(oid)
         self.cancel_claim()
+        self.expect(self.exec("gc-release"), "gc-release", "釋放測試 builder")
         self.wait_idle()
         self.expect(self.exec("gc-branch"), "gc-branch", "留下未登記分支")
         self.confirm_exit_gate()
@@ -1910,7 +2003,10 @@ def aud6_fixture(release: str, test: str, case: str) -> int:
 
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
                    "pause": pause, "inside": inside, "runtime-pids": runtime_pids,
-                   "gc-material": gc_material, "gc-jobs": gc_jobs, "gc-object": gc_object,
+                   "gc-material": gc_material, "gc-jobs": gc_jobs,
+                   "gc-target-snapshot": gc_target_snapshot, "gc-closed": gc_closed,
+                   "gc-release": gc_release,
+                   "gc-object": gc_object,
                    "gc-branch": gc_branch, "exit-gate": exit_gate}
 
 # F-RC4 / --rc-subset. The frozen list comes from `thala trial freeze status`.

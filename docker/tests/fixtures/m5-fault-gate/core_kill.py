@@ -8,12 +8,17 @@ import sys
 
 STATE = Path('/state')
 INSTANCE = Path('/run/thala/instance-id')
+PROC = Path('/proc')
 ROOT = Path('/claim/m5-inj')
 CREDENTIALS = Path('/run/thala-cred-src')
 PI_SHIM = '''#!/usr/bin/python3
 import json, re, sys
 from pathlib import Path
 args = sys.argv[1:]
+if not args or args[0] == '--version' or '--provider' not in args:
+    import os
+    original = '/opt/harness/bin/pi'
+    os.execve(original, [original, *args], dict(os.environ))
 if ('--provider' not in args or args[args.index('--provider') + 1] != 'google-vertex'
         or '--model' not in args or args[args.index('--model') + 1] != 'gemini-4-argon'):
     raise SystemExit(2)
@@ -77,14 +82,23 @@ def readback(value):
             '(SELECT b.reservation_id FROM budget_ledger b JOIN jobs j '
             'ON j.job_id=b.job_id AND j.attempt=b.attempt WHERE j.claim_id=?) '
             'ORDER BY l.seq', (value['claim'],))]
+        closure = db.execute(
+            'SELECT closure_kind, closure_seq FROM claims WHERE claim_id=?',
+            (value['claim'],)).fetchone()
+        data['claim_closure'] = dict(closure) if closure else None
+        data['active_jobs'] = db.execute(
+            "SELECT count(*) FROM jobs WHERE state IN ('queued','launched')").fetchone()[0]
     return data
 
 
 def process_identity(pid):
-    proc = Path('/proc') / str(pid)
+    proc = PROC / str(pid)
     # /proc/stat field 22; command names can contain spaces and parentheses.
     start = int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[19])
-    return (proc / 'exe').resolve().name, start
+    # Reading /proc/<pid>/exe requires CAP_SYS_PTRACE in this hardened
+    # container. comm and stat remain readable while still pinning PID reuse.
+    name = (proc / 'comm').read_text().strip()
+    return name, start
 
 
 def kill_core(value):

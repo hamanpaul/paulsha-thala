@@ -45,6 +45,7 @@
   {"command": "sync-creds", "flag_names": [], "kinds": ["data_supplement"]},
   {"command": "exec release install", "flag_names": [], "kinds": ["manual_git_fix", "bypass_override"]},
   {"command": "exec release promote", "flag_names": [], "kinds": ["manual_git_fix", "bypass_override"]},
+  {"command": "exec release rollback", "flag_names": [], "kinds": ["manual_git_fix", "bypass_override"]},
   {"command": "exec reconcile", "flag_names": [], "kinds": ["forced_reconcile"]},
   {"command": "up", "flag_names": [], "kinds": ["manual_retry"]},
   {"command": "down", "flag_names": [], "kinds": ["manual_retry"]},

@@ -118,6 +118,16 @@ def _status(ctl: str) -> dict:
     return status
 
 
+def _drain_status(ctl: str) -> dict:
+    """Read the drain contract, which owns the durable active-job count."""
+    rc, heading, body = _ctl(ctl, "exec", "drain", "status", "--json")
+    status = _json_body(body) if rc == 0 and heading == OK_HEADING else None
+    if (not isinstance(status, dict) or type(status.get("active_jobs")) is not int
+            or type(status.get("pending_git_operations")) is not int):
+        raise _Failure("drain status 讀回失敗")
+    return status
+
+
 def _verdict(ctl: str):
     """`doctor --exit-gate` 的 verdict，依 ExitGateVerdict serde 形狀。"""
     rc, heading, body = _ctl(ctl, "exec", "doctor", "--exit-gate")
@@ -239,14 +249,19 @@ def _witness_consistent(ctl: str) -> bool:
     parsed = _json_body(body) if rc == 0 and heading == OK_HEADING else None
     entries = parsed.get("entries") if isinstance(parsed, dict) else None
     if not isinstance(entries, list):
+        print('doctor witness readback rejected ' + json.dumps(
+            {'rc': rc, 'heading_ok': heading == OK_HEADING,
+             'json_object': isinstance(parsed, dict), 'entries_list': False}, sort_keys=True), flush=True)
         return False
     for entry in entries:
         if not isinstance(entry, dict):
             return False
         kind = entry.get("kind")
         if kind not in VALID_DOCTOR_KINDS or kind in WITNESS_BLOCKING:
-            if kind in WITNESS_BLOCKING:
-                print(f"doctor witness mismatch: {json.dumps(entry, ensure_ascii=False)}", flush=True)
+            print('doctor witness entry rejected ' + json.dumps(
+                {'kind': kind if isinstance(kind, str) else None,
+                 'known_kind': kind in VALID_DOCTOR_KINDS,
+                 'blocking': kind in WITNESS_BLOCKING}, sort_keys=True), flush=True)
             return False
     return True
 
@@ -255,31 +270,256 @@ def _operator_audit_clean(ctl: str) -> bool:
     """`intervene unclassified` 印出沒有未分類動作才是 Clean。拒絕、缺檔、未分類列或不合法輸出都 fail-closed。"""
     rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
     if rc != 0 or heading != OK_HEADING:
+        print('operator audit rejected ' + json.dumps(
+            {'rc': rc, 'heading_ok': heading == OK_HEADING}, sort_keys=True), flush=True)
         return False
     lines = _lines(body)
     if not lines or lines[0] != _UNCLASSIFIED_NONE:
+        commands = sorted({match.group(1)[:80] for line in lines[1:]
+                           if (match := re.search(r'\tcommand=([^\t]+)', line))})
+        operations = [{'op_id': line.split('\t', 1)[0],
+                       'command': (re.search(r'\tcommand=([^\t]+)', line).group(1)[:80]
+                                   if re.search(r'\tcommand=([^\t]+)', line) else None),
+                       'flags': (re.search(r'\tflags=([^\t]+)', line).group(1)[:120]
+                                 if re.search(r'\tflags=([^\t]+)', line) else None),
+                       'candidates': (re.search(r'\tcandidates=([^\t]+)', line).group(1)[:120]
+                                      if re.search(r'\tcandidates=([^\t]+)', line) else None)}
+                      for line in lines[1:]]
+        count = re.match(r'^未分類的營運動作 (\d+) 筆', lines[0]) if lines else None
+        print('operator audit shape ' + json.dumps(
+            {'line_count': len(lines), 'none_header': bool(lines and lines[0] == _UNCLASSIFIED_NONE),
+             'unclassified_count': int(count.group(1)) if count else None,
+             'commands': commands, 'operations': operations},
+            sort_keys=True), flush=True)
         return False
     if len(lines) == 1:
         return True
     if not _IDLE_HEADER.match(lines[1]):
+        print('operator audit shape ' + json.dumps(
+            {'line_count': len(lines), 'idle_header': False}, sort_keys=True), flush=True)
         return False
     if len(lines) == 2:
+        print('operator audit shape ' + json.dumps(
+            {'line_count': len(lines), 'idle_header': True, 'rows_present': False},
+            sort_keys=True), flush=True)
         return False
     for line in lines[2:]:
         if not _IDLE_ROW.match(line) or "candidates=" in line:
+            print('operator audit shape ' + json.dumps(
+                {'line_count': len(lines), 'idle_header': True, 'rows_well_formed': False,
+                 'candidate_field': 'candidates=' in line}, sort_keys=True), flush=True)
             return False
     return True
 
 
-def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool) -> tuple[dict, str | None]:
+def _unclassified_ops(ctl: str) -> dict[str, str]:
+    rc, heading, body = _ctl(ctl, 'exec', 'intervene', 'unclassified')
+    lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+    if not lines or lines[0] == _UNCLASSIFIED_NONE:
+        return {}
+    result = {}
+    for line in lines[1:]:
+        fields = dict(part.split('=', 1) for part in line.split('\t')[1:] if '=' in part)
+        if fields.get('command'):
+            result[line.split('\t', 1)[0]] = fields['command']
+    return result
+
+
+def _host_operator_ops() -> dict[str, str] | None:
+    """Read only op identities from this run's host audit log, without running its audit CLI."""
+    host_root = os.environ.get('THALA_HOST_ROOT')
+    path = Path(host_root) / 'audit' / 'ops.jsonl' if host_root else None
+    if path is None or not path.is_file():
+        return None
+    result = {}
+    try:
+        for line in path.read_text(encoding='utf-8').splitlines():
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get('op_id'), str) \
+                    or not isinstance(row.get('command'), str):
+                raise ValueError('malformed operator action')
+            result[row['op_id']] = row['command']
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+        raise _Failure('host operator action log 無法唯讀解析：' + str(error)) from None
+    return result
+
+
+def _cleanup_command(ctl: str, args: list[str], command: str):
+    """Run one fixture-owned cleanup operation and return only its new audit op ids."""
+    before = _host_operator_ops()
+    if before is None:
+        before = _unclassified_ops(ctl)
+    rc, heading, body = _ctl(ctl, *args)
+    after = _host_operator_ops()
+    if after is None:
+        after = _unclassified_ops(ctl)
+    owned = {op_id for op_id, actual in after.items()
+             if actual == command and op_id not in before}
+    print('cleanup action ids ' + json.dumps({
+        'command': command, 'before': sorted(before), 'after': sorted(after),
+        'owned': sorted(owned)}, sort_keys=True), flush=True)
+    return rc, heading, body, owned
+
+
+def _classify_core_cleanup_ops(ctl: str, claim: str, *, drain_claim: bool = True,
+                              owned_ids: set[str] | None = None) -> None:
+    """Classify this fixture's own cancel/drain actions; all other actions remain fail-closed."""
+    expected = {'exec cancel': {'manual_retry', 'takeover'},
+                'exec drain': {'manual_retry'}}
+    # Cancel/drain and their classifications each append durable operator actions. Re-read
+    # after each batch so actions appended during classification cannot escape the audit.
+    for _ in range(4):
+        rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
+        lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+        if not lines:
+            raise _Failure('cleanup operator audit 讀回失敗')
+        if lines[0] == _UNCLASSIFIED_NONE:
+            return
+        found = False
+        for line in lines[1:]:
+            if _IDLE_HEADER.fullmatch(line) or _IDLE_ROW.fullmatch(line):
+                continue
+            fields = {}
+            parts = line.split('\t')
+            for part in parts[1:]:
+                if '=' in part:
+                    key, value = part.split('=', 1)
+                    fields[key] = value
+            command = fields.get('command')
+            if command not in expected:
+                raise _Failure('cleanup operator audit 含非 cancel/drain 動作：' + json.dumps(
+                    {'op_id': parts[0], 'command': command,
+                     'candidates': fields.get('candidates')}, ensure_ascii=False, sort_keys=True))
+            op_id = parts[0]
+            if owned_ids is not None and op_id not in owned_ids:
+                raise _Failure('cleanup operator audit 含非本 fixture 所有的動作')
+            found = True
+            candidates = set(filter(None, fields.get('candidates', '').split(',')))
+            candidate_shape_ok = ('manual_retry' in candidates and
+                                  (command != 'exec cancel' or candidates == expected[command]))
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) or not candidate_shape_ok:
+                raise _Failure('cleanup operator audit 的命令或候選種類不符：' +
+                              json.dumps({'command': command, 'candidates': sorted(candidates)},
+                                         ensure_ascii=False, sort_keys=True))
+            classify_args = ['exec', 'intervene', 'unclassified', '--classify', op_id]
+            if command == 'exec drain' and drain_claim:
+                classify_args += ['--claim', claim]
+            classify_args += ['--as', 'manual_retry',
+                              '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup']
+            before_classify = _unclassified_ops(ctl) if owned_ids is not None else {}
+            code, result_heading, result_body = _ctl(ctl, *classify_args)
+            if code or result_heading != OK_HEADING:
+                raise _Failure(f'cleanup operator action {command} 分類失敗：' + json.dumps(
+                    {'rc': code, 'heading': result_heading,
+                     'op_id': op_id, 'candidates': sorted(candidates),
+                     'output': result_body[:800]}, ensure_ascii=False, sort_keys=True))
+            if owned_ids is not None:
+                after_classify = _unclassified_ops(ctl)
+                owned_ids.update(op_id for op_id, action in after_classify.items()
+                                 if action in expected and op_id not in before_classify)
+        if not found:
+            if owned_ids is not None:
+                return
+            raise _Failure('cleanup operator audit 含非 cancel/drain 動作')
+    raise _Failure('cleanup operator audit 在四輪分類後仍未收斂')
+
+
+def _classify_hot_upgrade_ops(ctl: str, claim: str, *, owned_ids: set[str]) -> None:
+    """Classify this fixture's release install/promote/rollback by the frozen map."""
+    expected = {'exec release install', 'exec release promote', 'exec release rollback'}
+    for _ in range(4):
+        rc, heading, body = _ctl(ctl, 'exec', 'intervene', 'unclassified')
+        lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+        if not lines:
+            raise _Failure('hot upgrade operator audit 讀回失敗')
+        if lines[0] == _UNCLASSIFIED_NONE:
+            return
+        found = False
+        for line in lines[1:]:
+            if line == _IDLE_HEADER or _IDLE_ROW.fullmatch(line):
+                continue
+            parts = line.split('\t')
+            fields = dict(part.split('=', 1) for part in parts[1:] if '=' in part)
+            command, op_id = fields.get('command'), parts[0]
+            if command not in expected:
+                continue
+            if op_id not in owned_ids:
+                raise _Failure('hot upgrade operator audit 含非本 fixture 的 release 動作')
+            candidates = set(filter(None, fields.get('candidates', '').split(',')))
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) \
+                    or candidates != {'manual_git_fix', 'bypass_override'}:
+                raise _Failure('hot upgrade release 動作與 command_map/kinds 不符：' + json.dumps(
+                    {'command': command, 'candidates': sorted(candidates)}, ensure_ascii=False))
+            found = True
+            code, result_heading, result_body = _ctl(ctl, 'exec', 'intervene', 'unclassified',
+                '--classify', op_id, '--claim', claim, '--as', 'manual_git_fix',
+                '--reason', f'WP18 B-3 hot upgrade fixture 已驗證的 {command}')
+            if code or result_heading != OK_HEADING:
+                raise _Failure(f'hot upgrade operator action {command} 分類失敗：' + json.dumps(
+                    {'rc': code, 'heading': result_heading, 'op_id': op_id,
+                     'output': result_body[:800]}, ensure_ascii=False))
+        if not found:
+            return
+    raise _Failure('hot upgrade operator audit 在四輪分類後仍未收斂')
+
+
+def _classify_recovery_ops(ctl: str, claim: str, *, owned_ids: set[str], signoff: str) -> None:
+    """Classify this recovery case's approval and runtime retry by the frozen command map."""
+    classify_as = {'exec decide': 'final_approval', 'up': 'manual_retry'}
+    for _ in range(4):
+        rc, heading, body = _ctl(ctl, 'exec', 'intervene', 'unclassified')
+        lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+        if not lines:
+            raise _Failure('recovery operator audit 讀回失敗')
+        if lines[0] == _UNCLASSIFIED_NONE:
+            return
+        found = False
+        for line in lines[1:]:
+            parts = line.split('\t')
+            fields = dict(part.split('=', 1) for part in parts[1:] if '=' in part)
+            command, op_id = fields.get('command'), parts[0]
+            if command not in classify_as or op_id not in owned_ids:
+                continue
+            found = True
+            kind = classify_as[command]
+            candidates = set(filter(None, fields.get('candidates', '').split(',')))
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) or kind not in candidates:
+                raise _Failure('recovery operator action 與 command_map/kinds 不符：' + json.dumps(
+                    {'command': command, 'candidates': sorted(candidates)}, ensure_ascii=False))
+            classify_args = ['exec', 'intervene', 'unclassified', '--classify', op_id]
+            if command == 'up':
+                classify_args += ['--claim', claim]
+            classify_args += ['--as', kind]
+            if kind == 'final_approval':
+                classify_args += ['--signoff', signoff]
+            classify_args += ['--reason', f'WP18 B-3 fixture 已驗證的 {command}']
+            before_classify = _unclassified_ops(ctl)
+            code, result_heading, result_body = _ctl(ctl, *classify_args)
+            if code or result_heading != OK_HEADING:
+                raise _Failure(f'recovery operator action {command} 分類失敗：' + json.dumps(
+                    {'rc': code, 'heading': result_heading, 'op_id': op_id,
+                     'kind': kind, 'output': result_body[:800]}, ensure_ascii=False))
+            after_classify = _unclassified_ops(ctl)
+            owned_ids.update(op for op, actual in after_classify.items()
+                             if actual in classify_as and op not in before_classify)
+        if not found:
+            return
+    raise _Failure('recovery operator audit 在四輪分類後仍未收斂')
+
+
+def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool,
+                       before_operator_audit=None) -> tuple[dict, str | None]:
     """情境自己的檢查與 exit-gate 都已通過才讀 witness／ops。否則沿用未查核的紀錄。"""
     if not ready:
         return dict(NO_FACTS, lost_jobs=lost_jobs), None
-    facts = {
-        "lost_jobs": lost_jobs,
-        "witness_consistent": _witness_consistent(ctl),
-        "operator_audit_clean": _operator_audit_clean(ctl),
-    }
+    facts = {"lost_jobs": lost_jobs, "witness_consistent": _witness_consistent(ctl)}
+    if facts["witness_consistent"] and before_operator_audit is not None:
+        try:
+            before_operator_audit()
+        except (_Failure, OSError, subprocess.SubprocessError) as error:
+            facts["operator_audit_clean"] = False
+            return facts, str(error)
+    facts["operator_audit_clean"] = _operator_audit_clean(ctl)
     if facts["lost_jobs"] == 0 and facts["witness_consistent"] and facts["operator_audit_clean"]:
         return facts, None
     return facts, "收斂檢查未通過"
@@ -343,6 +583,17 @@ def _claim_view(status: dict, claim: str):
         if isinstance(view, dict) and view.get("claim") == claim:
             return view
     return None
+
+
+def _inj02_converged(readback: dict, drain: dict) -> bool:
+    """Use durable closure and drain facts, while requiring every owned job collected."""
+    jobs = readback.get("jobs", [])
+    return (readback.get("closure") == "reject"
+            and bool(jobs)
+            and all(row.get("state") == "terminal" and row.get("terminal_collected") == 1
+                    for row in jobs)
+            and drain.get("active_jobs") == 0
+            and drain.get("pending_git_operations") == 0)
 
 
 class Readback:
@@ -501,6 +752,12 @@ def _ensure_freeze(ctl: str, bundle: Bundle, fake: bool) -> None:
 
 
 def _open_lane(ctl: str, bundle: Bundle, scenario: str, run_id: str) -> str:
+    if os.environ.get('THALA_M5_TEST_IMAGE') and scenario in (
+            'INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06',
+            'INJ-07', 'INJ-08', 'INJ-10'):
+        container = _ci_test_container(precondition_only=True)
+        if container is not None:
+            _container(container, 'seed-gate', {}, support=INJECTION_SUPPORT)
     signoffs = [row.get("signoff_id") for row in bundle.signoffs
                 if isinstance(row, dict) and row.get("subject") == "lane_open"
                 and row.get("subject_ref") == scenario]
@@ -527,12 +784,21 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         record["spec"]["id"] = f"spec-{claim}"
         if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-05", "INJ-06", "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             record["spec"]["goal"] = claim
-        if scenario == "INJ-01":
+            if "create_candidate_ref" not in record["authorization"]["allowed_git_operations"]:
+                record["authorization"]["allowed_git_operations"].append("create_candidate_ref")
+        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-06",
+                        "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
             # M5 tier routing: Haiku is the injected builder; Argon is its higher-tier reviewer.
             route_models = [{"harness": "claude", "model": "claude-haiku-5-5"},
                             {"harness": "pi", "model": "gemini-4-argon"}]
             record["authorization"]["allowed_agent_models"] = route_models
+            record["authorization"]["api_fallback"] = "allowed_after_subscriptions"
             record["spec"]["jev_fields"]["agent_model_context"] = route_models
+        if scenario in ("INJ-02", "INJ-03"):
+            # Workspace capacity is derived from this authorization limit; keep
+            # four sequential stage worktrees while the runtime config stays serial.
+            record["authorization"]["max_concurrent_jobs_global"] = 4
+            record["authorization"]["max_concurrent_jobs_per_subscription"] = 1
         if scenario == "INJ-09":
             record["authorization"]["allowed_git_operations"] = ["form_ship_candidate","merge","resync","create_candidate_ref","delete_branch"]
             record["spec"]["acceptance_criteria"].append(dict(id="AC-3",statement="integration gate passes",verification={"machine_gate":{"gate":"integration"}},gherkin=[]))
@@ -578,10 +844,26 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
 
 def _wait_precondition(ctl: str, scenario: Scenario, claim: str) -> bool:
     deadline = time.monotonic() + PRECONDITION_TIMEOUT_S
+    last_status = None
     while True:
-        if scenario.precondition(Readback(ctl, claim, _status(ctl))):
+        last_status = _status(ctl)
+        if scenario.precondition(Readback(ctl, claim, last_status)):
             return True
         if time.monotonic() >= deadline:
+            view = _claim_view(last_status, claim) if isinstance(last_status, dict) else None
+            runtime = last_status.get('runtime', {}) if isinstance(last_status, dict) else {}
+            agents = runtime.get('agents', []) if isinstance(runtime, dict) else []
+            summary = {
+                'claim': {'closed': view.get('closed'), 'lane': view.get('lane'),
+                          'running_jobs': view.get('running_jobs')} if isinstance(view, dict) else None,
+                'active_jobs': last_status.get('active_jobs') if isinstance(last_status, dict) else None,
+                'agents': [{'harness': (row.get('agent_model') or {}).get('harness'),
+                            'model': (row.get('agent_model') or {}).get('model'),
+                            'decision': row.get('decision'),
+                            'login': (row.get('discovery') or {}).get('login')}
+                           for row in agents if isinstance(row, dict)],
+            }
+            print('precondition readback ' + json.dumps(summary, ensure_ascii=False), flush=True)
             return False
         time.sleep(POLL_INTERVAL_S)
 
@@ -618,9 +900,16 @@ def _probe_source(scenario="INJ-07"):
         sys.path.remove(directory)
 
 
+WORKTREE_EXEC_PASS_PROBE = (
+    'import sys\n'
+    'sys.modules["m5_inj_candidate"] = sys.modules["__main__"]\n'
+)
+
+
 def _injection_plan(claim):
     plan = _read_json(CLAIM_TEMPLATE.parent.parent / 'wp9-plan.json')
-    plan.update(claim=claim, id='plan-' + claim, required_closing_operations=[])
+    plan.update(claim=claim, id='plan-' + claim,
+                required_closing_operations=['create_candidate_ref'])
     plan['gate_pins'] = [p for p in plan['gate_pins'] if p['gate'] == 'unit']
     plan['acceptance_mapping'].pop('AC-3')
     plan['stages'] = [stage for stage in plan['stages'] if stage['id'] != 'integration-gate']
@@ -647,7 +936,18 @@ def _container(container, operation, value, *, support=INJECTION_SUPPORT):
                              'python3', '-I', '-c', support.read_text(), operation],
                             input=json.dumps(value).encode(), capture_output=True, check=False, timeout=30)
     if result.returncode:
-        raise _Failure(f'注入 {operation} 失敗')
+        # Keep container-side fixture failures actionable without echoing the
+        # submitted payload, environment, or arbitrary subprocess output.
+        detail = next((line.strip() for line in reversed(result.stderr.decode(
+            'utf-8', errors='replace').splitlines())
+            if re.match(r'^(?:AssertionError|OSError|PermissionError|ProcessLookupError|'
+                        r'FileNotFoundError|KeyError|TypeError|ValueError|RuntimeError)(?::|$)',
+                        line.strip())), '')
+        if operation == 'kill-core' and not detail:
+            tail = result.stderr.decode('utf-8', errors='replace').strip().splitlines()[-1:]
+            detail = tail[0][:240] if tail else f'exit={result.returncode}, stderr empty'
+        suffix = f'：{detail[:240]}' if detail else f'（exit={result.returncode}）'
+        raise _Failure(f'注入 {operation} 失敗{suffix}')
     try:
         body = json.loads(result.stdout)
     except ValueError:
@@ -657,9 +957,50 @@ def _container(container, operation, value, *, support=INJECTION_SUPPORT):
     return body
 
 
+def _trial_usage_diagnostic(container):
+    """Read-only fake-runtime summary for post-freeze envelope attribution failures."""
+    source = r'''import json, sqlite3
+db = sqlite3.connect('file:/state/state.db?mode=ro', uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+freeze = db.execute('SELECT installed_seq FROM measurement_freezes ORDER BY installed_seq DESC LIMIT 1').fetchone()
+rows = []
+if freeze:
+ for row in db.execute(
+     'SELECT j.claim_id,j.job_id,j.attempt,j.persona,j.agent_harness AS job_harness,j.agent_model AS job_model,'
+     'u.agent_harness AS usage_harness,u.agent_model AS usage_model,u.source,r.profile,'
+     'u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens '
+     'FROM job_usage u JOIN jobs j USING(job_id,attempt) '
+     'LEFT JOIN job_api_reservations r USING(job_id,attempt) '
+     'WHERE j.created_seq>? ORDER BY j.created_seq', (freeze['installed_seq'],)):
+  rows.append(dict(row))
+print(json.dumps(rows, separators=(',',':')))
+'''
+    try:
+        result = subprocess.run(['docker', 'exec', '--user', '0', container,
+                                 'python3', '-I', '-c', source], capture_output=True,
+                                check=False, timeout=15)
+        if result.returncode:
+            return {'unavailable': True}
+        rows = json.loads(result.stdout)
+        return rows if isinstance(rows, list) else {'unavailable': True}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {'unavailable': True}
+
+
 def _injection_job(scenario, claim, status, data):
     view = _claim_view(status, claim)
     running = view.get('running_jobs', []) if view else []
+    if scenario == 'INJ-10':
+        reviewers = [j for j in data.get('jobs', [])
+                     if j.get('claim_id') == claim and j.get('persona') == 'reviewer'
+                     and (j.get('agent_harness'), j.get('agent_model')) != ('local', 'gate')]
+        # A local/gate reviewer is the candidate-test job under test, so it must
+        # remain launched with its lease held. Any separate model reviewer must
+        # already be durably collected before the fixture enters the fence.
+        if any(j.get('state') != 'terminal' or j.get('terminal_collected') != 1
+               or {'job': j.get('job_id'), 'attempt': j.get('attempt')} in running
+               for j in reviewers):
+            return None
     for job in data.get('jobs', []):
         if job.get('claim_id') != claim or job.get('state') != 'launched' \
                 or {'job': job['job_id'], 'attempt': job['attempt']} not in running:
@@ -679,6 +1020,62 @@ def _injection_job(scenario, claim, status, data):
                 continue
             return job
     return None
+
+
+def _precondition_diagnostic(scenario, claim, status, data):
+    """Bounded fake-fixture facts for explaining why an injection never became safe."""
+    view = _claim_view(status, claim) or {}
+    jobs = []
+    results = []
+    members = data.get('members') if isinstance(data, dict) else None
+    sources = members if isinstance(members, list) else [data]
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for job in source.get('jobs', []):
+            if not isinstance(job, dict) or job.get('claim_id') not in (None, claim):
+                continue
+            key = f"{job.get('job_id')}@{job.get('attempt')}"
+            log = source.get('logs', {}).get(key, '')
+            runner_errors = [re.sub(r"/(?:home|tmp|claim)/[^\s:'\"]+", '<path>', line)[:400]
+                             for line in log.splitlines()
+                             if any(marker in line for marker in
+                                    ('Traceback', 'runner failed:', 'runner result:',
+                                     'WorktreeExec', 'Error:', 'Exception:'))][-8:]
+            jobs.append({k: job.get(k) for k in ('claim_id', 'job_id', 'attempt', 'persona',
+                         'agent_harness', 'agent_model', 'state', 'terminal_collected',
+                         'expected_build_id', 'failure_class')}
+                        | {'running': {'job': job.get('job_id'), 'attempt': job.get('attempt')}
+                                      in view.get('running_jobs', []),
+                           'fixture_lines': [line[:200] for line in log.splitlines()
+                                             if line.startswith('M5 INJ-')],
+                           'runner_errors': runner_errors})
+        for row in source.get('results', []):
+            if isinstance(row, dict) and row.get('claim_id') in (None, claim):
+                results.append({'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                'outcome': row.get('outcome'), 'acceptance': row.get('acceptance'),
+                                'failure_class': row.get('failure_class'), 'terminal_exit': row.get('terminal_exit'),
+                                'mismatch_json': (row.get('mismatch_json') or '')[:1000]})
+    return {
+        'scenario': scenario,
+        'claim': {'closed': view.get('closed'), 'lane': view.get('lane'),
+                  'running_jobs': view.get('running_jobs'),
+                  'pending_answers': view.get('pending_answers')},
+        'active_jobs': status.get('active_jobs'),
+        'gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                   'open': row.get('closed_seq') is None}
+                  for row in (status.get('runtime') or {}).get('gates', [])
+                  if isinstance(row, dict)],
+        'jobs': jobs,
+        'results': results,
+        'leases': [{'pool': row.get('pool'), 'job_id': row.get('job_id'),
+                    'attempt': row.get('attempt'), 'released': row.get('released_seq') is not None}
+                   for row in data.get('leases', []) if isinstance(row, dict)],
+        'member_count': len(members) if isinstance(members, list) else None,
+        'operations': [{'kind': row.get('kind'), 'result_kind': row.get('result_kind'),
+                        'claim_id': row.get('claim_id')}
+                       for row in data.get('git_operations', []) if isinstance(row, dict)],
+    }
 
 
 def _injection_converged(scenario, claim, job, data, build=None):
@@ -753,6 +1150,26 @@ def _release_command(ctl, *args):
         raise _Failure('release ' + args[0] + ' 失敗')
 
 
+def _release_command_owned(ctl, args, command, owned_ids, *, require_owned=False):
+    before = _host_operator_ops()
+    if before is None:
+        if not require_owned:
+            _release_command(ctl, *args)
+            return
+        before = _unclassified_ops(ctl)
+    _release_command(ctl, *args)
+    after = _host_operator_ops()
+    if after is None:
+        after = _unclassified_ops(ctl)
+    added = {op_id for op_id, actual in after.items()
+             if actual == command and op_id not in before}
+    if len(added) != 1:
+        raise _Failure('release 操作的 owned op-id 數量不符：' + json.dumps(
+            {'command': command, 'count': len(added), 'before': sorted(before),
+             'after': sorted(after)}, ensure_ascii=False))
+    owned_ids.update(added)
+
+
 def _wait_build(container, value, expected, operation='build-state'):
     deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
     while True:
@@ -809,22 +1226,27 @@ def _provider_failed(member, job):
                 member.get('logs',{}).get(f'{key[0]}@{key[1]}','').splitlines())
 
 
-def _provider_progress(member, job):
+def _provider_progress_facts(member, job):
     key=(job['job_id'],job['attempt'])
-    # A completed builder and a subsequent accepted candidate gate prove that
-    # the other subscription continues while Vertex config is still corrupt.
-    return (not any(r.get('outcome')=='failed' for r in member.get('results',[]))
-            and any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
-                     r.get('acceptance'),r.get('terminal_exit'))==
-                    (*key,'completed',None,'applied',0) for r in member.get('results',[]))
-            and f'M5 INJ-05 continued {key[0]}@{key[1]}' in
-                member.get('logs',{}).get(f'{key[0]}@{key[1]}','').splitlines()
-            and any(e.get('claim_id')==job['claim_id'] and e.get('accepted')==1
-                    and e.get('producer_kind')=='gate' and e.get('subject_kind')=='candidate'
-                    and e.get('gate_identity') and e.get('verdict')=='pass'
-                    and any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
-                            (e.get('origin_job_id'),e.get('origin_attempt'),job['claim_id'],'local','gate')
-                            for j in member.get('jobs',[])) for e in member.get('evidence',[])))
+    evidence = [e for e in member.get('evidence',[]) if e.get('claim_id')==job['claim_id']
+                and e.get('accepted')==1 and e.get('producer_kind')=='gate'
+                and e.get('subject_kind')=='candidate' and e.get('gate_identity')
+                and e.get('verdict')=='pass'
+                and any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
+                        (e.get('origin_job_id'),e.get('origin_attempt'),job['claim_id'],'local','gate')
+                        for j in member.get('jobs',[]))]
+    return {
+        'no_failed_results': not any(r.get('outcome')=='failed' for r in member.get('results',[])),
+        'builder_completed': any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
+                                  r.get('acceptance'),r.get('terminal_exit'))==
+                                 (*key,'completed',None,'applied',0) for r in member.get('results',[])),
+        'accepted_candidate_gate': bool(evidence),
+    }
+
+
+def _provider_progress(member, job):
+    # Require the control builder to finish and produce accepted candidate-gate evidence.
+    return all(_provider_progress_facts(member, job).values())
 
 
 def _run_provider_corruption(args, ctl):
@@ -843,9 +1265,10 @@ def _run_provider_corruption(args, ctl):
     control=claim+'-claude'
     value=dict(scenario='INJ-05',claim=claim,control=control,plan=_injection_plan(claim),
                plans={claim:_injection_plan(claim),control:_injection_plan(control)},
-               probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text(),
+               probe=WORKTREE_EXEC_PASS_PROBE,material_source=INJECTION_SUPPORT.read_text(),
                wrapper_source=Path(__file__).resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
     installed,met,injected,converged,failure,before=False,False,0,None,None,None
+    owned_cleanup_ops:set[str]=set()
     def call(operation):
         return _container(container,operation,value,support=PROVIDER_SUPPORT)
     try:
@@ -856,10 +1279,15 @@ def _run_provider_corruption(args, ctl):
         deadline=time.monotonic()+PRECONDITION_TIMEOUT_S
         while True:
             before=call('readback')
-            jobs=_provider_ready(before,_status(ctl),claim,control,lane)
+            status=_status(ctl)
+            jobs=_provider_ready(before,status,claim,control,lane)
             if jobs:
                 break
             if time.monotonic()>=deadline:
+                print('INJ-05 precondition summary ' + json.dumps({
+                    'primary': _precondition_diagnostic('INJ-05', claim, status, before),
+                    'control': _precondition_diagnostic('INJ-05', control, status, before),
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         value['job']=f"{jobs[0]['job_id']}@{jobs[0]['attempt']}"
@@ -880,6 +1308,18 @@ def _run_provider_corruption(args, ctl):
                     converged=int(time.time())
                     break
             if time.monotonic()>=deadline:
+                status=_status(ctl)
+                current=members or _provider_members(call('readback'),claim,control,lane)
+                print('INJ-05 convergence summary ' + json.dumps({
+                    'released_control': released,
+                    'primary_failed': bool(current and _provider_failed(current[0],jobs[0])),
+                    'control_progress': (_provider_progress_facts(current[1],jobs[1])
+                                         if current else None),
+                    'primary': _precondition_diagnostic('INJ-05',claim,status,
+                        {'members':list(current)} if current else {}),
+                    'control': _precondition_diagnostic('INJ-05',control,status,
+                        {'members':list(current)} if current else {}),
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('provider 隔離或 job 收斂未通過')
             time.sleep(POLL_INTERVAL_S)
     except (_Failure,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as error:
@@ -892,33 +1332,59 @@ def _run_provider_corruption(args, ctl):
                 failure=str(error)
     if converged is not None and failure is None:
         try:
+            closure=_provider_members(call('readback'),claim,control,lane)
             for own in (claim,control):
-                view=_claim_view(_status(ctl),own)
-                if not view:
-                    raise _Failure('注入 claim 結案讀回失敗')
-                if view.get('closed') is True:
+                member=next((row for row in closure or () if row.get('claim')==own),None)
+                if member is None:
+                    raise _Failure('注入 claim durable 結案讀回失敗')
+                if member.get('closed') is True:
                     continue  # The control claim can complete naturally after its gate.
-                rc,heading,_=_ctl(ctl,'exec','cancel',own,'--reason','故障注入 job 收斂已驗證')
+                rc,heading,_,cancel_ops=_cleanup_command(
+                    ctl,['exec','cancel',own,'--reason','故障注入 job 收斂已驗證'],'exec cancel')
+                owned_cleanup_ops.update(cancel_ops)
                 if rc or heading!=OK_HEADING:
                     # Core may have closed it between the readback and cancel.
-                    view=_claim_view(_status(ctl),own)
-                    if not view or view.get('closed') is not True:
+                    latest=_provider_members(call('readback'),claim,control,lane)
+                    member=next((row for row in latest or () if row.get('claim')==own),None)
+                    if not member or member.get('closed') is not True:
                         raise _Failure('注入 claim 結案失敗')
             deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
             while True:
-                status=_status(ctl)
-                views=[_claim_view(status,c) for c in (claim,control)]
-                if status.get('active_jobs')==0 and all(v and v.get('closed') is True
-                        and not v.get('running_jobs') for v in views):
+                drain_status=_drain_status(ctl)
+                closure=_provider_members(call('readback'),claim,control,lane)
+                closed=bool(closure) and all(member.get('closed') is True and all(
+                    job.get('state')=='terminal' and job.get('terminal_collected')==1
+                    for job in member.get('jobs',[])) for member in closure)
+                if drain_status['active_jobs']==0 and closed and _verdict(ctl)=='pass':
                     break
                 if time.monotonic()>=deadline:
+                    status=_status(ctl)
+                    print('INJ-05 closure summary ' + json.dumps({
+                        'status_active_jobs':status.get('active_jobs'),
+                        'drain_active_jobs':drain_status.get('active_jobs'),
+                        'status_claims':[dict(claim=own,
+                            closed=(_claim_view(status,own) or {}).get('closed'),
+                            view_stale=(_claim_view(status,own) or {}).get('view_stale'))
+                            for own in (claim,control)],
+                        'durable_claims':[dict(claim=member.get('claim'),closed=member.get('closed'),
+                            jobs=[dict(job=job.get('job_id'),state=job.get('state'),
+                                       terminal_collected=job.get('terminal_collected'))
+                                  for job in member.get('jobs',[])]) for member in closure or []],
+                        'exit_gate':_verdict(ctl),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                     raise _Failure('注入 claim 尚未結案／收取')
                 time.sleep(POLL_INTERVAL_S)
         except (_Failure,OSError,subprocess.SubprocessError) as error:
             failure=str(error)
-    rc,heading,_=_ctl(ctl,'exec','drain','--reason','operator')
+    rc,heading,_,drain_ops=_cleanup_command(
+        ctl,['exec','drain','--reason','operator'],'exec drain')
+    owned_cleanup_ops.update(drain_ops)
     if rc or heading!=OK_HEADING:
         failure=failure or 'drain 未完成'
+    try:
+        _classify_core_cleanup_ops(ctl,claim,owned_ids=owned_cleanup_ops)
+    except (_Failure,OSError,subprocess.SubprocessError) as error:
+        failure=failure or str(error)
     gate=_verdict(ctl)
     lost,read_failure=_lost_jobs(before if met else None,lambda:call('readback'))
     failure=failure or read_failure
@@ -948,7 +1414,9 @@ def _run_fake_injection(args, ctl):
     value = dict(claim=claim, scenario=args.scenario, plan=_injection_plan(claim),
                  probe=_probe_source(args.scenario))
     installed, met, injected, converged, failure = False, False, 0, None, None
-    build, paused, promoted, cancelled, before = None, False, False, False, None
+    build, paused, promoted, cancelled, drained, before = None, False, False, False, False, None
+    owned_cleanup_ops: set[str] = set()
+    owned_release_ops: set[str] = set()
     try:
         _container(container, 'install', value)
         installed = True
@@ -956,10 +1424,14 @@ def _run_fake_injection(args, ctl):
         deadline = time.monotonic() + PRECONDITION_TIMEOUT_S
         while True:
             data = _container(container, 'readback', value)
-            job = _injection_job(args.scenario, claim, _status(ctl), data)
+            status = _status(ctl)
+            job = _injection_job(args.scenario, claim, status, data)
             if job:
                 break
             if time.monotonic() >= deadline:
+                print(args.scenario + ' precondition summary ' + json.dumps(
+                    _precondition_diagnostic(args.scenario, claim, status, data),
+                    ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         before = data
@@ -983,7 +1455,9 @@ def _run_fake_injection(args, ctl):
             if job['expected_build_id'] == build['previous_build']:
                 raise _Failure('precondition 未滿足，未注入')
             met = True
-            _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
+            _release_command_owned(
+                ctl, ('install', '--from', build['path'], '--expect-source-tree', build['source_tree']),
+                'exec release install', owned_release_ops, require_owned=True)
             injected = int(time.time())
             paused = True
             pause_state = _container(container, 'pause', value)
@@ -994,7 +1468,9 @@ def _run_fake_injection(args, ctl):
             _container(container, 'resume', value)
             paused = False
             promoted = True  # even a failed reply can have committed a request
-            _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+            _release_command_owned(
+                ctl, ('promote', 'build-' + build['release'], '--approve-sha256', build['sha256']),
+                'exec release promote', owned_release_ops, require_owned=True)
             _wait_build(container, value, build['build'])
             value['build'] = build['build']
             value['replacement'] = build['path']
@@ -1013,18 +1489,34 @@ def _run_fake_injection(args, ctl):
         if args.scenario in ('INJ-08', 'INJ-10'):
             # Close while the tested Core is still running. Otherwise a retry
             # can be launched during rollback and race the final exit-gate.
-            rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
+            rc, heading, _, owned = _cleanup_command(
+                ctl, ['exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證'], 'exec cancel')
+            owned_cleanup_ops.update(owned)
             if rc or heading != OK_HEADING:
                 raise _Failure('注入 claim 結案失敗')
             cancelled = True
             deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
             while True:
-                status = _status(ctl)
-                view = _claim_view(status, claim)
-                if view and view.get('closed') is True and not view.get('running_jobs') \
-                        and status.get('active_jobs') == 0:
+                closure = _container(container, 'readback', value)
+                drain_status = _drain_status(ctl)
+                collected = bool(closure.get('jobs')) and all(
+                    job.get('state') == 'terminal' and job.get('terminal_collected') == 1
+                    for job in closure['jobs'])
+                if closure.get('closed') is True and collected and drain_status['active_jobs'] == 0:
                     break
                 if time.monotonic() >= deadline:
+                    status = _status(ctl)
+                    view = _claim_view(status, claim) or {}
+                    print('INJ-08/10 closure summary ' + json.dumps({
+                        'durable_closed': closure.get('closed'),
+                        'durable_jobs': [{'job': row.get('job_id'), 'state': row.get('state'),
+                                          'terminal_collected': row.get('terminal_collected')}
+                                         for row in closure.get('jobs', [])],
+                        'drain_active_jobs': drain_status.get('active_jobs'),
+                        'status_active_jobs': status.get('active_jobs'),
+                        'status_closed': view.get('closed'),
+                        'status_running_jobs': view.get('running_jobs'),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                     raise _Failure('注入 claim 尚未完成結案／job 收取')
                 time.sleep(POLL_INTERVAL_S)
             if not _injection_converged(args.scenario, claim, job,
@@ -1043,7 +1535,8 @@ def _run_fake_injection(args, ctl):
                 current = _container(container, 'build-state', value)
                 if current.get('build') != build['previous_build'] or current.get('healthy') is not True:
                     _wait_build(container, value, build['build'])
-                    _release_command(ctl, 'rollback')
+                    _release_command_owned(
+                        ctl, ('rollback',), 'exec release rollback', owned_release_ops, require_owned=True)
                 _wait_build(container, value, build['previous_build'], operation='restore-build')
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure = str(error)
@@ -1052,20 +1545,38 @@ def _run_fake_injection(args, ctl):
                 _container(container, 'restore', value)
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure = str(error)
+    # Drain while the claim is open when the scenario has not already closed it.
+    # This preserves the association needed to classify the fixture-owned action.
+    if converged is not None and not failure and not cancelled:
+        rc, heading, _, owned = _cleanup_command(
+            ctl, ['exec', 'drain', '--reason', 'operator'], 'exec drain')
+        owned_cleanup_ops.update(owned)
+        if rc or heading != OK_HEADING:
+            failure = 'drain 未完成'
+        else:
+            drained = True
     # Implemented scenarios always run exit-gate and write evidence, including failures.
     # Witness and ops are read only after that exit-gate is already pass.
-    if converged is not None and not failure and not cancelled:
-        rc, heading, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
-        if rc or heading != OK_HEADING:
-            failure = '注入 claim 結案失敗'
-    if not failure:
-        rc, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
+    # INJ-06/07 have no claim-closure requirement. Keep the completed claim
+    # open in this disposable runtime to avoid a post-closure cleanup action.
+    if not failure and not drained:
+        rc, heading, _, owned = _cleanup_command(
+            ctl, ['exec', 'drain', '--reason', 'operator'], 'exec drain')
+        owned_cleanup_ops.update(owned)
         if rc or heading != OK_HEADING:
             failure = 'drain 未完成'
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: _container(container, 'readback', value))
     failure = failure or read_failure
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
+    if args.scenario == 'INJ-08' and owned_release_ops:
+        try:
+            _classify_hot_upgrade_ops(ctl, claim, owned_ids=owned_release_ops)
+        except (_Failure, OSError, subprocess.SubprocessError) as error:
+            failure = failure or str(error)
+    facts, audit_failure = _apply_convergence(
+        ctl, len(lost), ready=not failure and gate == 'pass',
+        before_operator_audit=lambda: _classify_core_cleanup_ops(
+            ctl, claim, owned_ids=owned_cleanup_ops))
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out, args.run_id, _record(args.run_id, CASES[args.scenario], lane, claim,
@@ -1086,9 +1597,13 @@ def _recovery_ready(scenario, claim, status, data):
             or not isinstance(data.get('daemon'), dict):
         return False
     if scenario == 'INJ-02':
-        return any(j.get('claim_id') == claim and j.get('persona') == 'reviewer'
-                   and j.get('agent_harness') == 'claude' and j.get('state') == 'launched'
-                   and j.get('runtime_instance_id') == data['instance']
+        daemon_runtime_id = data['daemon'].get('runtime_instance_id')
+        return isinstance(daemon_runtime_id, str) and bool(daemon_runtime_id) and any(
+                   j.get('claim_id') == claim and j.get('persona') == 'reviewer'
+                   and j.get('agent_harness') == 'pi'
+                   and j.get('agent_model') == 'gemini-4-argon'
+                   and j.get('state') == 'launched'
+                   and j.get('runtime_instance_id') == daemon_runtime_id
                    and all(j.get(k) is not None for k in ('pid','generation','process_start_time','nonce'))
                    and {'job':j['job_id'],'attempt':j['attempt']} in view.get('running_jobs', [])
                    for j in data.get('jobs', []))
@@ -1115,7 +1630,8 @@ def _recovery_converged(scenario, claim, before, after):
         if scenario == 'INJ-02':
             if before['instance'] != after['instance'] \
                     or before['daemon']['daemon_pid'] == after['daemon']['daemon_pid'] \
-                    or after['daemon']['runtime_instance_id'] != before['instance']:
+                    or before['daemon'].get('runtime_instance_id') != \
+                       after['daemon'].get('runtime_instance_id'):
                 return False
             review = next(j for j in before['jobs'] if j['state'] == 'launched' and j['persona'] == 'reviewer')
             current = [j for j in jobs if j['job_id'] == review['job_id']]
@@ -1168,15 +1684,25 @@ RESTART_DOCKER = '''#!@PYTHON@
 import os, sys
 a = sys.argv[1:]
 mapping = @MAPPING@
+def remap(value):
+ if value in mapping:
+  return mapping[value]
+ for source, target in mapping.items():
+  value = value.replace('src=' + source + ',', 'src=' + target + ',')
+ return value
 if a[:1] == ['volume']:
  if a[1] not in ('inspect',):
   raise SystemExit('fixture refuses volume mutations during up')
- a = [mapping.get(v,v) for v in a]
+ a = [remap(v) for v in a]
 if a[:1] == ['run']:
+ a = [remap(v) for v in a]
  # up's preflight may launch a read-only probe, but it must never recreate a
  # missing runtime against the canonical volumes.
- if any('src=thala-' in v for v in a):
-  raise SystemExit('fixture refuses canonical volume mounts')
+ allowed = set(mapping.values())
+ canonical = [part for value in a for part in value.split(',')
+              if part.startswith('src=thala-') and part[4:] not in allowed]
+ if canonical:
+  raise SystemExit('fixture refuses canonical volume mounts: ' + repr(canonical))
 os.execv(@DOCKER@, [@DOCKER@, *a])
 '''
 
@@ -1196,6 +1722,12 @@ def _restart_container(ctl, container):
         if not mount['Name'].startswith(label + '-'):
             raise _Failure('restart volume 不是本注入案例的暫存 volume')
         mapping['thala-' + kind] = mount['Name']
+    for mount in record['Mounts']:
+        if mount['Type'] != 'volume':
+            continue
+        if not mount['Name'].startswith(label + '-'):
+            raise _Failure('restart volume 不是本注入案例的暫存 volume')
+        mapping[mount['Name']] = mount['Name']
     docker = shutil.which('docker')
     if not docker:
         raise _Failure('找不到 docker')
@@ -1205,11 +1737,14 @@ def _restart_container(ctl, container):
                          .replace('@MAPPING@',repr(mapping)).replace('@DOCKER@',repr(docker)))
         proxy.chmod(0o700)
         subprocess.run(['docker','kill',container], capture_output=True, check=True, timeout=30)
-        env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get('PATH',os.defpath))
+        env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get('PATH',os.defpath),
+                   THALA_CLAUDE_BIN='/claim/m5-inj/claude', THALA_PI_BIN='/claim/m5-inj/pi')
         result = subprocess.run([ctl,'up','--resume-fresh','--installer-run',label], env=env,
                                  capture_output=True, text=True, check=False, timeout=180)
         if result.returncode or not result.stdout.startswith('OK '):
-            raise _Failure('thala-ctl up 未恢復容器')
+            raise _Failure('thala-ctl up 未恢復容器：'
+                           f'rc={result.returncode} stdout={result.stdout[-1200:]!r} '
+                           f'stderr={result.stderr[-1200:]!r}')
 
 
 def _run_recovery(args, ctl):
@@ -1217,15 +1752,23 @@ def _run_recovery(args, ctl):
     container = _ci_test_container()
     _ensure_freeze(ctl, bundle, True)
     lane = _open_lane(ctl, bundle, args.scenario, args.run_id)
+    case_signoffs = [row.get('signoff_id') for row in bundle.signoffs
+                     if isinstance(row, dict) and row.get('subject') == 'lane_open'
+                     and row.get('subject_ref') == args.scenario]
+    if len(case_signoffs) != 1 or not isinstance(case_signoffs[0], str):
+        raise _Failure(f'{args.scenario} 沒有唯一 owner 簽註供 case 操作分類')
+    case_signoff = case_signoffs[0]
     claim = f'inject-{args.scenario.lower()}-{args.run_id}'
     plan = _injection_plan(claim)
     if args.scenario == 'INJ-03':
         plan['required_closing_operations'] = ['create_candidate_ref','delete_branch']
-    value = dict(claim=claim,scenario=args.scenario,plan=plan,probe='raise SystemExit(0)\n',
+    value = dict(claim=claim,scenario=args.scenario,plan=plan,probe=WORKTREE_EXEC_PASS_PROBE,
                  material_source=INJECTION_SUPPORT.read_text())
     def call(operation):
         return _container(container, operation, value, support=RECOVERY_SUPPORT)
     installed, met, injected, converged, failure, rc, before = False, False, 0, None, None, 4, None
+    drained = False
+    owned_cleanup_ops: set[str] = set()
     try:
         call('install'); installed = True
         _submit_claim(ctl, bundle, args.scenario, lane, args.run_id)
@@ -1240,13 +1783,128 @@ def _run_recovery(args, ctl):
                 for index, question in enumerate(before.get('questions', [])):
                     if isinstance(question,dict) and 'final_approval' in question:
                         answer = f'/claim/m5-inj/{args.scenario}/{claim}/approve.json'
+                        ops_before_decide = _host_operator_ops()
                         code, heading, _ = _ctl(ctl,'exec','decide','--claim',claim,'--question',str(index),'--answer',answer)
                         if code or heading != OK_HEADING:
                             raise _Failure('注入 claim 的 final approval 失敗')
+                        if ops_before_decide is not None:
+                            ops_after_decide = _host_operator_ops()
+                            if ops_after_decide is None:
+                                raise _Failure('final approval 後 host operator log 消失')
+                            owned_cleanup_ops.update(
+                                op_id for op_id, command in ops_after_decide.items()
+                                if op_id not in ops_before_decide and command == 'exec decide')
                         approved = True
                         break
             if time.monotonic() >= deadline:
                 rc = 3
+                if args.scenario == 'INJ-03':
+                    current_view = _claim_view(status, claim) or {}
+                    intents = before.get('intents', [])
+                    merges = [op for op in before.get('git_operations', [])
+                              if op.get('kind') == 'merge']
+                    print('INJ-03 precondition summary ' + json.dumps({
+                        'usage_since_freeze': (_trial_usage_diagnostic(container)
+                                               if container.startswith('thala-m5-') else None),
+                        'claim': {'closed': current_view.get('closed'),
+                                  'running_jobs': current_view.get('running_jobs'),
+                                  'pending_answers': current_view.get('pending_answers')},
+                        'intents': [{'operation_id': row.get('operation_id'),
+                                     'planned_commit': row.get('planned_commit'),
+                                     'expected_old': row.get('expected_old')}
+                                    for row in intents if isinstance(row, dict)],
+                        'merges': [{'operation_id': row.get('operation_id'),
+                                    'claim_id': row.get('claim_id'),
+                                    'target_branch': row.get('target_branch'),
+                                    'result_kind': row.get('result_kind')}
+                                   for row in merges],
+                        'cas': before.get('cas'), 'target': before.get('target'),
+                        'approvals': [{'kind': row.get('kind'), 'claim_id': row.get('claim_id'),
+                                       'created_seq': row.get('created_seq')}
+                                      for row in before.get('approvals', []) if isinstance(row, dict)],
+                        'questions': [{'kind': next(iter(row), None)} for row in before.get('questions', [])
+                                      if isinstance(row, dict)],
+                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                            'open': row.get('closed_seq') is None}
+                                           for row in (status.get('runtime') or {}).get('gates', [])
+                                           if isinstance(row, dict)],
+                        'active_jobs': status.get('active_jobs'),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
+                if args.scenario == 'INJ-02':
+                    current_view = _claim_view(status, claim)
+                    print('INJ-02 precondition summary ' + json.dumps({
+                        'claim': {'closed': current_view.get('closed'),
+                                  'running_jobs': current_view.get('running_jobs'),
+                                  'pending_answers': current_view.get('pending_answers')},
+                        'jobs': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                  'stage': row.get('stage_id'),
+                                  'candidate_input': (json.loads(row.get('input_manifest_json') or '{}')
+                                                      .get('candidate_input')),
+                                  'expected_build_id': row.get('expected_build_id'),
+                                  'persona': row.get('persona'), 'harness': row.get('agent_harness'),
+                                  'model': row.get('agent_model'), 'state': row.get('state'),
+                                  'runtime_matches': row.get('runtime_instance_id') ==
+                                      (before.get('daemon') or {}).get('runtime_instance_id'),
+                                  'identity_complete': all(row.get(k) is not None for k in
+                                      ('pid', 'generation', 'process_start_time', 'nonce'))}
+                                 for row in before.get('jobs', []) if row.get('claim_id') == claim],
+                        'reviewer_log_diagnostics': [
+                            {'job': f"{row.get('job_id')}@{row.get('attempt')}",
+                             'lines': [line[:240] for line in
+                                       before.get('logs', {}).get(
+                                           f"{row.get('job_id')}@{row.get('attempt')}", '').splitlines()
+                                       if re.search(r'(?i)(error|failed|traceback|exception|M5 INJ)'
+                                                    , line)][:8]}
+                            for row in before.get('jobs', [])
+                            if row.get('claim_id') == claim and row.get('persona') == 'reviewer'
+                            and row.get('agent_harness') == 'pi'],
+                        'results': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                     'acceptance': row.get('acceptance'), 'outcome': row.get('outcome'),
+                                     'terminal_exit': row.get('terminal_exit'),
+                                     'actual_build_id': row.get('actual_build_id'),
+                                     'mismatch_json': row.get('mismatch_json')}
+                                    for row in before.get('results', [])],
+                        'usage_since_freeze': (_trial_usage_diagnostic(container)
+                                               if container.startswith('thala-m5-') else None),
+                        'runtime_identity_matches': bool((before.get('daemon') or {}).get('runtime_instance_id')),
+                        'selection': {key: {
+                            'reason': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('reason'),
+                            'selected': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('selected'),
+                            'refusal': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('refusal'),
+                            'candidates': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('candidates'),
+                            'api_budget_remaining': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('api_budget_remaining'),
+                            'api_estimate': ((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('api_estimate'),
+                            'tier': (((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('tier') or {}),
+                            'excluded': [{'harness': item[0].get('harness'), 'model': item[0].get('model'),
+                                          'reason': item[1]}
+                                         for item in (((current_view.get('rendered') or {}).get('selection_traces') or {}).get(key, {}).get('excluded') or [])]}
+                            for key in ('build', 'review')},
+                        'actions': (current_view.get('rendered') or {}).get('actions'),
+                        'active_jobs': status.get('active_jobs'),
+                        'runtime_tick': {key: ((status.get('runtime') or {}).get('tick') or {}).get(key)
+                                         for key in ('open_claims', 'live_jobs', 'live_worktrees')},
+                        'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                            'open': row.get('closed_seq') is None}
+                                           for row in (status.get('runtime') or {}).get('gates', [])],
+                        'pending_launch': current_view.get('pending_launch'),
+                        'launch_refusals': current_view.get('launch_refusals'),
+                        'runtime_keys': sorted((status.get('runtime') or {}).keys()),
+                        'runtime_doctors': (status.get('runtime') or {}).get('doctors'),
+                        'runtime_uid_leases': (status.get('runtime') or {}).get('uid_leases'),
+                        'runtime_uid_pools': (status.get('runtime') or {}).get('uid_pools'),
+                        'candidate_refs': before.get('candidate_refs'),
+                        'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                                         'remaining': row.get('remaining')}
+                                        for row in (status.get('runtime') or {}).get('api_budgets', [])
+                                        if isinstance(row, dict)],
+                        'agent_availability': [
+                            {'harness': (row.get('agent_model') or {}).get('harness'),
+                             'model': (row.get('agent_model') or {}).get('model'),
+                             'decision': row.get('decision'),
+                             'login': (row.get('discovery') or {}).get('login'),
+                             'models': (row.get('discovery') or {}).get('available_models')}
+                            for row in (status.get('runtime') or {}).get('agents', []) if isinstance(row, dict)]},
+                        ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         # Global faults must also check at the destructive boundary.
@@ -1259,8 +1917,34 @@ def _run_recovery(args, ctl):
                             and {'job':j['job_id'],'attempt':j['attempt']} in _claim_view(status,claim)['running_jobs'])
             value.update(reviewer=reviewer,job=f"{reviewer['job_id']}@{reviewer['attempt']}")
         met, injected = True, int(time.time())
+        # Record the fixture's drain while its claim is guaranteed active. The
+        # recovery may itself complete and close the claim before convergence.
+        drain_status = _status(ctl)
+        drain_claim_view = _claim_view(drain_status, claim) or {}
+        print('recovery pre-drain ' + json.dumps({
+            'scenario': args.scenario, 'closed': drain_claim_view.get('closed'),
+            'lane': drain_claim_view.get('lane'), 'running_jobs': drain_claim_view.get('running_jobs'),
+            'active_jobs': drain_status.get('active_jobs'),
+            'lane_id': lane,
+        }, ensure_ascii=False, sort_keys=True), flush=True)
+        code, heading, _, owned = _cleanup_command(
+            ctl, ['exec', 'drain', '--reason', 'operator'], 'exec drain')
+        owned_cleanup_ops.update(owned)
+        if code or heading != OK_HEADING:
+            raise _Failure('drain 未完成')
+        drained = True
         if args.scenario == 'INJ-03':
+            ops_before_up = _host_operator_ops()
             _restart_container(ctl, container)
+            if ops_before_up is not None:
+                ops_after_up = _host_operator_ops()
+                if ops_after_up is None:
+                    raise _Failure('container restart 後 host operator log 消失')
+                new_up_ops = {op_id for op_id, command in ops_after_up.items()
+                              if op_id not in ops_before_up and command == 'up'}
+                if len(new_up_ops) != 1:
+                    raise _Failure('restart operator action 無法唯一對應到本案例的 up')
+                owned_cleanup_ops.update(new_up_ops)
         else:
             call('kill-daemon')
             deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
@@ -1280,19 +1964,116 @@ def _run_recovery(args, ctl):
                 converged = int(time.time())
                 break
             if time.monotonic() >= deadline:
+                if args.scenario == 'INJ-02':
+                    final = call('readback')
+                    review = next((j for j in before.get('jobs', []) if j.get('persona') == 'reviewer'
+                                   and j.get('agent_harness') == 'pi'), {})
+                    current = next((j for j in final.get('jobs', [])
+                                    if j.get('job_id') == review.get('job_id')
+                                    and j.get('attempt') == review.get('attempt')), {})
+                    key = f"{review.get('job_id')}@{review.get('attempt')}"
+                    print('INJ-02 convergence summary ' + json.dumps({
+                        'instance_same': final.get('instance') == before.get('instance'),
+                        'daemon_pid_changed': (final.get('daemon') or {}).get('daemon_pid')
+                                              != (before.get('daemon') or {}).get('daemon_pid'),
+                        'runtime_id_same': (final.get('daemon') or {}).get('runtime_instance_id')
+                                           == (before.get('daemon') or {}).get('runtime_instance_id'),
+                        'reviewer': {name: current.get(name) for name in
+                                     ('state', 'terminal_collected', 'generation', 'runtime_instance_id',
+                                      'stage_id', 'input_manifest_json', 'result_candidate_id')},
+                        'results': [{name: row.get(name) for name in
+                                     ('job_id', 'attempt', 'acceptance', 'outcome', 'terminal_exit',
+                                      'mismatch_json', 'payload_json')}
+                                    for row in final.get('results', [])
+                                    if row.get('job_id') == review.get('job_id')
+                                    and row.get('attempt') == review.get('attempt')],
+                        'evidence': [{name: row.get(name) for name in
+                                      ('accepted', 'verdict', 'origin_job_id', 'origin_attempt')}
+                                     for row in final.get('evidence', [])
+                                     if row.get('origin_job_id') == review.get('job_id')
+                                     and row.get('origin_attempt') == review.get('attempt')],
+                        'candidates': final.get('candidates'),
+                        'candidate_refs': final.get('candidate_refs'),
+                        'reviewer_log_diagnostics': [line[:240] for line in
+                                                     final.get('logs', {}).get(key, '').splitlines()
+                                                     if re.search(r'(?i)(error|failed|traceback|exception|M5 INJ)',
+                                                                  line)][:8],
+                        'reviewer_log_tail': [line[:300] for line in
+                                              final.get('logs', {}).get(key, '').splitlines()[-8:] ]},
+                        ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('本注入 claim 的 job／merge 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
         if args.scenario == 'INJ-02':
-            code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
-            if code or heading != OK_HEADING:
-                raise _Failure('注入 claim 結案失敗')
+            current = _claim_view(_status(ctl), claim) or {}
+            if current.get('closed') is not True:
+                code, heading, _, owned = _cleanup_command(
+                    ctl, ['exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證'], 'exec cancel')
+                owned_cleanup_ops.update(owned)
+                if code or heading != OK_HEADING:
+                    raise _Failure('注入 claim 結案失敗')
         deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
         while True:
             status = _status(ctl)
             view = _claim_view(status,claim)
-            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
+            if args.scenario == 'INJ-02':
+                final = call('readback')
+                if _recovery_converged(args.scenario, claim, before, final) \
+                        and _verdict(ctl) == 'pass':
+                    break
+            elif args.scenario == 'INJ-03':
+                # The SQLite claim closure and terminal rows are authoritative; the
+                # status projection can lag the already-durable merge receipt.
+                final = call('readback')
+                if final.get('closure') == 'done' and final.get('jobs') and all(
+                        row.get('state') == 'terminal' and row.get('terminal_collected') == 1
+                        for row in final.get('jobs', [])):
+                    break
+            elif view and view.get('closed') is True and not view.get('running_jobs') \
+                    and status.get('active_jobs') == 0:
                 break
             if time.monotonic() >= deadline:
+                if args.scenario == 'INJ-02':
+                    final = call('readback')
+                    current = _claim_view(status, claim) or {}
+                    print('INJ-02 closure summary ' + json.dumps({
+                        'claim': {name: current.get(name) for name in
+                                  ('closed', 'running_jobs', 'pending_answers')},
+                        'active_jobs': status.get('active_jobs'),
+                        'jobs': [{name: row.get(name) for name in
+                                  ('job_id', 'attempt', 'persona', 'stage_id', 'state', 'terminal_collected')}
+                                 for row in final.get('jobs', [])],
+                        'closure': final.get('closure'),
+                        'questions': final.get('questions'),
+                        'results': [{name: row.get(name) for name in
+                                     ('job_id', 'attempt', 'outcome', 'acceptance', 'payload_json',
+                                      'mismatch_json')}
+                                    for row in final.get('results', [])],
+                        'evidence': [{name: row.get(name) for name in
+                                      ('evidence_id', 'accepted', 'verdict', 'origin_job_id',
+                                       'origin_attempt', 'producer_json', 'subject_json')}
+                                     for row in final.get('evidence', [])],
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
+                elif args.scenario == 'INJ-03':
+                    final = call('readback')
+                    print('INJ-03 closure summary ' + json.dumps({
+                        'claim': {name: view.get(name) for name in
+                                  ('closed', 'running_jobs', 'pending_answers')} if view else None,
+                        'active_jobs': status.get('active_jobs'),
+                        'instance_changed': final.get('instance') != before.get('instance'),
+                        'jobs': [{name: row.get(name) for name in
+                                  ('job_id', 'attempt', 'persona', 'stage_id', 'state', 'terminal_collected')}
+                                 for row in final.get('jobs', [])],
+                        'closure': final.get('closure'),
+                        'questions': [{'kind': next(iter(row), None)} for row in final.get('questions', [])
+                                      if isinstance(row, dict)],
+                        'git_operations': [{name: row.get(name) for name in
+                                            ('operation_id', 'kind', 'result_kind', 'receipt_commit', 'receipt_tree')}
+                                           for row in final.get('git_operations', [])],
+                        'intents': [{name: row.get(name) for name in
+                                     ('operation_id', 'planned_commit', 'expected_old')}
+                                    for row in final.get('intents', [])],
+                        'target': final.get('target'), 'first_parent': final.get('first_parent'),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('注入 claim 尚未結案／收取')
             time.sleep(POLL_INTERVAL_S)
         rc = 0
@@ -1305,14 +2086,21 @@ def _run_recovery(args, ctl):
                 call('restore')
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure, rc = str(error), 4
-    if not failure:
-        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
+    if not failure and not drained:
+        code, heading, _, owned = _cleanup_command(
+            ctl, ['exec', 'drain', '--reason', 'operator'], 'exec drain')
+        owned_cleanup_ops.update(owned)
         if code or heading != OK_HEADING:
             failure, rc = 'drain 未完成', 4
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: call('readback'))
     failure = failure or read_failure
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate == 'pass')
+    def classify_owned_ops():
+        _classify_recovery_ops(ctl, claim, owned_ids=owned_cleanup_ops, signoff=case_signoff)
+        _classify_core_cleanup_ops(ctl, claim, owned_ids=owned_cleanup_ops)
+    facts, audit_failure = _apply_convergence(
+        ctl, len(lost), ready=not failure and gate == 'pass',
+        before_operator_audit=classify_owned_ops)
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES[args.scenario],lane,claim,injected,met,converged,gate,facts))
@@ -1352,13 +2140,13 @@ def _core_builder(claim, status, data):
         return None
     core = data['core']
     if any(core.get(k) is None for k in ('pid','process_start_time','nonce','build')) \
-            or core.get('runtime_instance_id') != data['instance']:
+            or core.get('runtime_instance_id') != data['daemon'].get('runtime_instance_id'):
         return None
     for job in data.get('jobs', []):
         if job.get('claim_id') != claim or job.get('persona') != 'builder' \
                 or job.get('state') != 'launched' \
                 or (job.get('agent_harness'),job.get('agent_model')) != ('claude','claude-haiku-5-5') \
-                or job.get('runtime_instance_id') != data['instance'] \
+                or job.get('runtime_instance_id') != data['daemon'].get('runtime_instance_id') \
                 or any(job.get(k) is None for k in ('pid','process_start_time','nonce','generation')) \
                 or {'job':job['job_id'],'attempt':job['attempt']} not in view.get('running_jobs', []):
             continue
@@ -1377,8 +2165,11 @@ def _core_reattached(claim, before, after):
         if before['instance'] != after['instance'] or before['daemon'] != after['daemon']:
             return False
         old, new = before['core'], after['core']
+        runtime_instance_id = before['daemon'].get('runtime_instance_id')
         if old['pid'] == new['pid'] or old['nonce'] == new['nonce'] \
-                or old['build'] != new['build'] or new['runtime_instance_id'] != before['instance']:
+                or old['build'] != new['build'] or not runtime_instance_id \
+                or old['runtime_instance_id'] != runtime_instance_id \
+                or new['runtime_instance_id'] != runtime_instance_id:
             return False
         m4 = _fixture_module('m5_core_kill_m4', Path(__file__).with_name('wp14.py'))
         for job in before['jobs']:
@@ -1429,7 +2220,7 @@ def _run_core_kill(args, ctl):
         print(f'NOT_COUNTED {args.scenario} precondition 未滿足，未注入',file=sys.stderr)
         return 3
     value = dict(claim=claim,scenario=args.scenario,plan=_injection_plan(claim),
-                 probe='raise SystemExit(0)\n',material_source=INJECTION_SUPPORT.read_text())
+                 probe=WORKTREE_EXEC_PASS_PROBE,material_source=INJECTION_SUPPORT.read_text())
     def call(operation):
         return _container(container,operation,value,support=CORE_KILL_SUPPORT)
     met, injected, converged, failure, rc = False, 0, None, None, 4
@@ -1440,7 +2231,8 @@ def _run_core_kill(args, ctl):
         deadline = time.monotonic()+PRECONDITION_TIMEOUT_S
         while True:
             before = call('readback')
-            builder = _core_builder(claim,_status(ctl),before)
+            status = _status(ctl)
+            builder = _core_builder(claim,status,before)
             if builder:
                 audit = _reservation_audit(ctl)
                 if not any(row['open_total'] > 0 for row in audit):
@@ -1448,6 +2240,48 @@ def _run_core_kill(args, ctl):
                 break
             if time.monotonic() >= deadline:
                 rc = 3
+                runtime = status.get('runtime', {}) if isinstance(status, dict) else {}
+                current_view = _claim_view(status, claim)
+                summary = {
+                    'jobs': before.get('jobs', []),
+                    'logs': before.get('logs', {}),
+                    'core': before.get('core'),
+                    'daemon': before.get('daemon'),
+                    'instance': before.get('instance'),
+                    'ledger': [{'reservation_id': row.get('reservation_id'),
+                                'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
+                                'kind': row.get('kind'), 'amount': row.get('amount'),
+                                'settlement_key': row.get('settlement_key')}
+                               for row in before.get('ledger', []) if isinstance(row, dict)],
+                    'skills': {key: before.get(key) for key in
+                               ('skill_root_exists', 'skill_root_entries',
+                                'skill_current_target', 'skill_marker')},
+                    'claim': current_view,
+                    'discovery': before.get('discovery'),
+                    'budgets': before.get('budgets'),
+                    'actions': ((current_view.get('rendered') or {}).get('actions')
+                                if isinstance(current_view, dict) else None),
+                    'active_jobs': status.get('active_jobs'),
+                    'runtime_tick': {key: (runtime.get('tick') or {}).get(key)
+                                     for key in ('open_claims', 'live_jobs', 'live_worktrees')},
+                    'dispatch_gates': [{'reason': row.get('reason'), 'origin': row.get('origin'),
+                                        'open': row.get('closed_seq') is None}
+                                       for row in runtime.get('gates', [])],
+                    'pending_launch': current_view.get('pending_launch') if isinstance(current_view, dict) else None,
+                    'launch_refusals': current_view.get('launch_refusals') if isinstance(current_view, dict) else None,
+                    'api_budgets': [{'profile': row.get('profile'), 'limit': row.get('limit'),
+                                     'remaining': row.get('remaining')}
+                                    for row in runtime.get('api_budgets', [])
+                                    if isinstance(row, dict)],
+                    'agent_availability': [
+                        {'harness': (row.get('agent_model') or {}).get('harness'),
+                         'model': (row.get('agent_model') or {}).get('model'),
+                         'decision': row.get('decision'),
+                         'login': (row.get('discovery') or {}).get('login'),
+                         'models': (row.get('discovery') or {}).get('available_models')}
+                        for row in runtime.get('agents', []) if isinstance(row, dict)],
+                }
+                print('INJ precondition readback ' + json.dumps(summary, ensure_ascii=False), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         value.update(before=before,builder=builder,job=f"{builder['job_id']}@{builder['attempt']}")
@@ -1474,6 +2308,16 @@ def _run_core_kill(args, ctl):
             if time.monotonic() >= deadline:
                 raise _Failure('本注入 claim 的 job／budget 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
+        # Drain while the claim is still active so its claim-less operator
+        # action can be assigned to this fixture's ManualRetry record.
+        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
+        if code or heading != OK_HEADING:
+            raise _Failure('drain 未完成')
+        _reservation_audit(ctl,drained=True)
+        _classify_core_cleanup_ops(ctl, claim)
+        after = call('readback')
+        if not _core_settled(claim,before,after,builder):
+            raise _Failure('drain 後本注入 claim 的 job／budget 不符')
         code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
         if code or heading != OK_HEADING:
             raise _Failure('注入 claim 結案失敗')
@@ -1481,20 +2325,23 @@ def _run_core_kill(args, ctl):
         while True:
             status = _status(ctl)
             view = _claim_view(status,claim)
-            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
+            state = call('readback')
+            closure = state.get('claim_closure')
+            active_jobs = state.get('active_jobs')
+            if view and not view.get('running_jobs') and isinstance(closure, dict) \
+                    and closure.get('closure_kind') == 'reject' and active_jobs == 0:
                 break
             if time.monotonic() >= deadline:
-                raise _Failure('注入 claim 尚未結案／收取')
-            time.sleep(POLL_INTERVAL_S)
-        code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
-        if code or heading != OK_HEADING:
-            raise _Failure('drain 未完成')
-        _reservation_audit(ctl,drained=True)
-        # Read once more after drain: catch a retry or loss after the first
-        # collection, and do not let cancellation stand in for builder success.
-        after = call('readback')
-        if not _core_settled(claim,before,after,builder):
-            raise _Failure('drain 後本注入 claim 的 job／budget 不符')
+                summary = {'active_jobs': active_jobs, 'claim_closure': closure,
+                           'claim': {'closed': view.get('closed'),
+                                     'running_jobs': view.get('running_jobs')}} if view else {
+                                         'active_jobs': active_jobs, 'claim_closure': closure,
+                                         'claim': None}
+                raise _Failure('注入 claim 尚未結案／收取 ' +
+                               json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        # Claim-bound cancel auto-binds to its recorded claim; no post-close
+        # owner-claim validation is needed to classify the cleanup operation.
+        _classify_core_cleanup_ops(ctl, claim)
         if _verdict(ctl) != 'pass':
             raise _Failure('exit-gate 未通過')
         call('restore')
@@ -1522,7 +2369,7 @@ CZ6_FIXTURE = 'm5_cz6_exit_gate_after_release_switch_waits_for_git_effects_gate'
 
 
 def _hot_value(claim, claims):
-    return dict(claim=claim, claims=claims, scenario='INJ-04', probe="raise SystemExit(0)\n",
+    return dict(claim=claim, claims=claims, scenario='INJ-04', probe=WORKTREE_EXEC_PASS_PROBE,
                 plan=_injection_plan(claim), plans={c:_injection_plan(c) for c in claims},
                 material_source=INJECTION_SUPPORT.read_text())
 
@@ -1593,25 +2440,55 @@ def _hot_wait(container, value, description, check):
         if check(data):
             return data
         if time.monotonic() >= deadline:
+            promotion = data.get('promotion') or {}
+            core = data.get('core') or {}
+            print('hot wait timeout ' + json.dumps({
+                'description': description,
+                'switched': data.get('switched'),
+                'git_effects_open': data.get('git_effects_open'),
+                'pending_git_operations': data.get('pending_git_operations'),
+                'schema': data.get('schema'),
+                'promotion_state': promotion.get('state'),
+                'promotion_to_release': promotion.get('to_release'),
+                'core_build': core.get('build'),
+                'member_count': len(data.get('members', [])),
+            }, sort_keys=True), flush=True)
             raise _Failure(description)
         time.sleep(POLL_INTERVAL_S)
 
 
 def _hot_build(container, value):
     build = _hot_call(container, 'build-info', value)
-    if build.get('path') != '/claim/m5-inj/INJ-04/' + value['claim'] + '/thala-core' \
-            or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', build.get('source_tree','')) \
-            or not re.fullmatch(r'[0-9a-f]{16}', build.get('release','')) \
-            or any(not DIGEST.fullmatch(build.get(k,'')) for k in ('build','previous_build','sha256')) \
-            or build['build'] == build['previous_build'] \
-            or type(build.get('schema')) is not int or build['schema'] != build.get('current_schema'):
+    checks = {
+        'path': build.get('path') == '/claim/m5-inj/INJ-04/' + value['claim'] + '/thala-core',
+        'source_tree': bool(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', build.get('source_tree',''))),
+        'release': bool(re.fullmatch(r'[0-9a-f]{16}', build.get('release',''))),
+        'digests': all(DIGEST.fullmatch(build.get(k,'')) for k in ('build','previous_build','sha256')),
+        'different_build': build.get('build') != build.get('previous_build'),
+        'schema_compatible': type(build.get('schema')) is int
+                             and build.get('schema') == build.get('current_schema'),
+    }
+    if not all(checks.values()):
+        print('hot build validation ' + json.dumps({
+            'checks': checks, 'source_tree': build.get('source_tree'),
+            'release': build.get('release'), 'build': build.get('build'),
+            'previous_build': build.get('previous_build'), 'schema': build.get('schema'),
+            'current_schema': build.get('current_schema'),
+            'sha256_present': bool(build.get('sha256')),
+        }, sort_keys=True), flush=True)
         raise _Failure('hot upgrade 只接受相容且無 migration 的不同 build')
     return build
 
 
-def _hot_switch(ctl, container, value, build, before, jobs):
-    _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
-    _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+def _hot_switch(ctl, container, value, build, before, jobs, *, owned_ids=None):
+    if owned_ids is None:
+        _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
+        _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+    else:
+        _release_command_owned(ctl, ('install', '--from', build['path'], '--expect-source-tree',
+                                     build['source_tree']), 'exec release install', owned_ids)
+        _release_command_owned(ctl, ('promote', 'build-' + build['release'], '--approve-sha256',
+                                     build['sha256']), 'exec release promote', owned_ids)
     switched = _hot_wait(container, value, '未觀察到 release switch 關閉 Git gate', lambda d:
         d.get('switched') is True and d.get('git_effects_open') is False
         and (d.get('promotion') or {}).get('to_release') == build['release']
@@ -1677,7 +2554,12 @@ def _run_cz6(ctl):
     value = _hot_value('m5-cz6', [])
     _hot_call(container, 'install', value)
     before = _hot_call(container, 'readback', value)
-    if _status(ctl).get('active_jobs') != 0:
+    status = _drain_status(ctl)
+    if status['active_jobs'] != 0:
+        print('F-CZ6 active-job readback ' + json.dumps({
+            'active_jobs': status['active_jobs'],
+            'pending_git_operations': status['pending_git_operations'],
+        }, sort_keys=True), flush=True)
         raise _Failure('F-CZ6 要求沒有 active job')
     build = _hot_build(container, value)
     _hot_switch(ctl, container, value, build, before, [])
@@ -1697,6 +2579,7 @@ def _run_hot_upgrade(args, ctl):
     value = _hot_value(base, claims)
     met, injected, converged, failure, rc = False, 0, None, None, 4
     jobs, before = [], None
+    owned_ops: set[str] = set()
     try:
         _hot_call(container, 'install', value)
         for n, claim in enumerate(claims):
@@ -1712,6 +2595,13 @@ def _run_hot_upgrade(args, ctl):
                 break
             if time.monotonic() >= deadline:
                 rc = 3
+                print('INJ-04 precondition summary ' + json.dumps({
+                    'claims': [_precondition_diagnostic('INJ-04', claim, status, before)
+                               for claim in claims],
+                    'member_claims': [row.get('claim') for row in before.get('members', [])],
+                    'core': {k: (before.get('core') or {}).get(k)
+                             for k in ('build', 'runtime_instance_id')},
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('precondition 未滿足，未注入')
             time.sleep(POLL_INTERVAL_S)
         # Recheck owner-49 immediately before the container-wide effect.
@@ -1720,7 +2610,7 @@ def _run_hot_upgrade(args, ctl):
             raise _Failure('cohort active claim 出現，未注入')
         build = _hot_build(container, value)
         met, injected = True, int(time.time())
-        _hot_switch(ctl, container, value, build, before, jobs)
+        _hot_switch(ctl, container, value, build, before, jobs, owned_ids=owned_ops)
         try:
             _hot_rc_subset(build['build'], build['previous_build'], args.out,
                            bundle.freeze.get('rc_subset_fixtures') or [])
@@ -1734,24 +2624,44 @@ def _run_hot_upgrade(args, ctl):
             if not _hot_same_jobs(jobs, restored):
                 raise _Failure('rc-subset 失敗後 rollback 的 job 身分不符')
             raise
-        rc0, heading, _ = _ctl(ctl, 'exec', 'drain', '--reason', 'operator')
+        rc0, heading, _, drain_ops = _cleanup_command(
+            ctl, ['exec', 'drain', '--reason', 'operator'], 'exec drain')
+        owned_ops.update(drain_ops)
         if rc0 or heading != OK_HEADING:
             raise _Failure('drain 未完成')
         _hot_call(container, 'release', value)
         _hot_wait(container, value, '本注入 claim 的 job 未正常收取',
                   lambda d: _hot_same_jobs(jobs, d, collected=True))
         for claim in claims:
-            r, h, _ = _ctl(ctl, 'exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證')
+            r, h, _, cancel_ops = _cleanup_command(
+                ctl, ['exec', 'cancel', claim, '--reason', '故障注入 job 收斂已驗證'], 'exec cancel')
+            owned_ops.update(cancel_ops)
             if r or h != OK_HEADING:
                 raise _Failure('注入 claim 結案失敗')
         deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
         while True:
-            status = _status(ctl)
-            if status.get('active_jobs') == 0 and all(
-                    (_claim_view(status,c) or {}).get('closed') is True for c in claims) \
+            drain_status = _drain_status(ctl)
+            closure = _hot_call(container, 'readback', value)
+            members = closure.get('members', [])
+            closed = len(members) == len(claims) \
+                and {member.get('claim') for member in members} == set(claims) \
+                and all(member.get('closed') is True for member in members)
+            if drain_status['active_jobs'] == 0 and closed \
                     and _verdict(ctl) == 'pass':
                 break
             if time.monotonic() >= deadline:
+                status = _status(ctl)
+                print('INJ-04 close summary ' + json.dumps({
+                    'status_active_jobs': status.get('active_jobs'),
+                    'drain_active_jobs': drain_status.get('active_jobs'),
+                    'pending_git_operations': drain_status.get('pending_git_operations'),
+                    'status_claims': [dict(claim=c,
+                        closed=(_claim_view(status, c) or {}).get('closed'),
+                        view_stale=(_claim_view(status, c) or {}).get('view_stale')) for c in claims],
+                    'durable_claims': [dict(claim=m.get('claim'), closed=m.get('closed'),
+                        lane=m.get('lane'), target=m.get('target')) for m in members],
+                    'exit_gate': _verdict(ctl),
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('drain／結案後 exit-gate 尚未收斂')
             time.sleep(POLL_INTERVAL_S)
         after = _hot_call(container, 'readback', value)
@@ -1766,7 +2676,11 @@ def _run_hot_upgrade(args, ctl):
     if read_failure and not failure:
         failure, rc = read_failure, 4
     gate = {'fail': {'reasons':[failure]}} if failure else 'pass'
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=gate == 'pass')
+    def classify_hot_upgrade_ops():
+        _classify_hot_upgrade_ops(ctl, claims[0], owned_ids=owned_ops)
+        _classify_core_cleanup_ops(ctl, claims[0], owned_ids=owned_ops)
+    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=gate == 'pass',
+                                              before_operator_audit=classify_hot_upgrade_ops)
     if audit_failure:
         failure, rc = audit_failure, 4
     for claim in claims:
@@ -1810,6 +2724,15 @@ def _target_ready(claim,status,data):
         return False
 
 
+def _target_closed_and_collected(data,drain):
+    jobs=data.get('jobs')
+    return (data.get('closure')=='done' and isinstance(jobs,list) and bool(jobs)
+            and all(row.get('state')=='terminal' and row.get('terminal_collected')==1
+                    for row in jobs if isinstance(row,dict))
+            and all(isinstance(row,dict) for row in jobs)
+            and drain.get('active_jobs')==0 and drain.get('pending_git_operations')==0)
+
+
 def _target_converged(claim,before,after,moved):
     try:
         if after.get('target_marker')!='M5 target movement' or after['closure']!='done' or after['trial']!=before['trial'] or after['main']!=before['main'] \
@@ -1840,7 +2763,7 @@ def _target_converged(claim,before,after,moved):
         old=next(c for c in after['candidates'] if c['candidate_id']==old_ship['source_candidate_id'])
         origin=json.loads(source['lineage_json'])['origin']
         if source['base_commit']!=moved or source['work_diff_id']!=old['work_diff_id'] \
-                or origin!={'kind':'resync','from':old['candidate_id'],'new_base':moved}:
+                or origin!={'kind':'resync','data':{'from':old['candidate_id'],'new_base':moved}}:
             return False
         resync=next(r for r in ops if r['kind']=='resync' and r['result_kind']=='succeeded'
                     and r['result_candidate_id']==source['candidate_id'] and r['expected_target_commit']==moved)
@@ -1882,6 +2805,12 @@ def _run_target_movement(args,ctl):
         raise _Failure('INJ-09 要求沒有其他 active claim')
     _ensure_freeze(ctl,bundle,True)
     lane=_open_lane(ctl,bundle,'INJ-09',args.run_id)
+    case_signoffs=[row.get('signoff_id') for row in bundle.signoffs
+                   if isinstance(row,dict) and row.get('subject')=='lane_open'
+                   and row.get('subject_ref')=='INJ-09']
+    if len(case_signoffs)!=1 or not isinstance(case_signoffs[0],str):
+        raise _Failure('INJ-09 沒有唯一 owner 簽註供 final approval 分類')
+    owned_ops:set[str]=set()
     claim=f'inject-inj-09-{args.run_id}'
     value=_target_value(claim)
     def call(operation):
@@ -1908,8 +2837,11 @@ def _run_target_movement(args,ctl):
             if not approved:
                 for index,q in enumerate(before.get('questions',[])):
                     if isinstance(q,dict) and 'final_approval' in q:
-                        code,heading,_=_ctl(ctl,'exec','decide','--claim',claim,'--question',str(index),
-                            '--answer',f'/claim/m5-inj/INJ-09/{claim}/approve.json')
+                        code,heading,_,owned=_cleanup_command(ctl,
+                            ['exec','decide','--claim',claim,'--question',str(index),
+                             '--answer',f'/claim/m5-inj/INJ-09/{claim}/approve.json'],
+                            'exec decide')
+                        owned_ops.update(owned)
                         if code or heading!=OK_HEADING:
                             raise _Failure('INJ-09 final approval 失敗')
                         approved=True
@@ -1941,10 +2873,28 @@ def _run_target_movement(args,ctl):
             time.sleep(POLL_INTERVAL_S)
         deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
         while True:
-            status=_status(ctl);view=_claim_view(status,claim)
-            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs')==0:
+            after=call('readback')
+            drain=_drain_status(ctl)
+            if _target_closed_and_collected(after,drain):
                 break
             if time.monotonic()>=deadline:
+                status=_status(ctl);view=_claim_view(status,claim)
+                print('INJ-09 closure wait ' + json.dumps({
+                    'durable_closure': after.get('closure'),
+                    'status_closed': view.get('closed') if view else None,
+                    'status_view_stale': view.get('view_stale') if view else None,
+                    'status_active_jobs': status.get('active_jobs'),
+                    'drain_active_jobs': drain.get('active_jobs'),
+                    'pending_git_operations': drain.get('pending_git_operations'),
+                    'jobs': [{'persona': row.get('persona'), 'state': row.get('state'),
+                              'terminal_collected': row.get('terminal_collected')}
+                             for row in after.get('jobs', [])],
+                    'operations': [{'kind': row.get('kind'), 'result_kind': row.get('result_kind'),
+                                   'failure_json': row.get('failure_json')}
+                                  for row in after.get('git_operations', [])],
+                    'questions': [row.get('kind') for row in after.get('questions', [])
+                                 if isinstance(row, dict)],
+                }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('INJ-09 尚未完成結案／job 收取')
             time.sleep(POLL_INTERVAL_S)
         call('restore')
@@ -1958,7 +2908,10 @@ def _run_target_movement(args,ctl):
     gate=_verdict(ctl)
     lost,read_failure=_lost_jobs(before if met else None,lambda:call('readback'))
     failure=failure or read_failure
-    facts, audit_failure = _apply_convergence(ctl, len(lost), ready=not failure and gate=='pass')
+    def classify_injection_ops():
+        _classify_recovery_ops(ctl,claim,owned_ids=owned_ops,signoff=case_signoffs[0])
+    facts, audit_failure = _apply_convergence(
+        ctl, len(lost), ready=not failure and gate=='pass', before_operator_audit=classify_injection_ops)
     if audit_failure:
         failure = failure or audit_failure
     _append(args.out,args.run_id,_record(args.run_id,CASES['INJ-09'],lane,claim,injected,met,converged,gate,facts))
@@ -2091,11 +3044,28 @@ def _provider_config(config):
     if len(tables)!=1:
         raise _Failure('缺少 pi 出貨表')
     tables[0]['dispatch_enabled']=True
+    tables[0]['models']=['gemini-4-argon']
     config['api_profiles']=[profile]
     config['api_budget_limits']={'google-vertex':10000}
     config['harness_executables']['pi']='/claim/m5-inj/pi'
     config['concurrency_limits']={'global':2,'default_per_subscription':2,
                                   'per_subscription':{},'per_provider':{}}
+
+
+def _configure_injection_runtime(config, scenario):
+    config['harness_executables']['claude'] = '/claim/m5-inj/claude'
+    if scenario in ('INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05',
+                    'INJ-06', 'INJ-07', 'INJ-08', 'INJ-09', 'INJ-10'):
+        _provider_config(config)
+    if scenario == 'INJ-04':
+        # Three live claims are a precondition of the hot-upgrade injection.
+        # Apply this after _provider_config, which supplies the default of two.
+        config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
+                                        'per_subscription':{}, 'per_provider':{}}
+        config['job_timeout_secs'] = dict(planner=180, builder=900, reviewer=180)
+    elif scenario in ('INJ-02', 'INJ-03'):
+        # Authorization carries workspace slots; runtime concurrency remains one.
+        config['concurrency_limits']['global'] = 1
 
 
 def container_fixture(release, test, case, *, evidence=None, tamper=False):
@@ -2133,15 +3103,10 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                           '--entrypoint', 'cat', test_id, '/opt/thala/daemon.default.json')
         run.check(result, '讀取測試設定')
         config = json.loads(result.stdout)
-        config['harness_executables']['claude'] = '/claim/m5-inj/claude'
-        if scenario == 'INJ-04':
-            config['concurrency_limits'] = {'global':3, 'default_per_subscription':3,
-                                            'per_subscription':{}, 'per_provider':{}}
-            config['job_timeout_secs'] = dict(planner=180,builder=900,reviewer=180)
-        if scenario in ('INJ-01', 'INJ-05'):
-            _provider_config(config)
+        _configure_injection_runtime(config, scenario)
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
+        config.setdefault('inherited_env',{})['THALA_FAKE_SCENARIO'] = '/claim/m5-inj/discovery.json'
         config.update(repo_id='repo', tick_interval_ms=100, discovery_interval_secs=1, skill_scan_interval_secs=1,
                       credential_poll_secs=1)
         (run.config_dir / 'daemon.json').write_text(json.dumps(config))
@@ -2176,11 +3141,12 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
             setup_value=_target_value('inject-inj-09-fixture')
         name = run.name + '-inputs'
         run.containers.append(name)
-        run.check(run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
-                           '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
-                           '--security-opt=no-new-privileges', *run.mounts, *input_mounts,
-                           '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare', stdin=json.dumps(setup_value).encode()),
-                  '準備注入素材')
+        setup_result = run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',
+                                '--user', '0', '--cap-drop=ALL', *helpers.CAPABILITIES,
+                                '--security-opt=no-new-privileges', *run.mounts, *input_mounts,
+                                '--entrypoint', 'python3', test_id, '-I', '-c', setup, 'prepare',
+                                stdin=json.dumps(setup_value).encode())
+        run.check(setup_result, '準備注入素材')
         run.write_bundle(run.generate(test_id))
         if scenario == 'INJ-03':
             # The existing container is resumed by up; its mounts stay intact.
@@ -2190,7 +3156,9 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                                '--security-opt=no-new-privileges','--pids-limit','4096',
                                '--tmpfs','/run/thala:rw,nosuid,nodev,mode=0755',
                                '--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777',*run.mounts,*run.binds,
-                               '--env','THALA_CONFIG=/etc/thala/daemon.json',test_id), '啟動 restart 注入容器')
+                               '--env','THALA_CONFIG=/etc/thala/daemon.json',
+                               '--env','THALA_CLAUDE_BIN=/claim/m5-inj/claude',
+                               '--env','THALA_PI_BIN=/claim/m5-inj/pi',test_id), '啟動 restart 注入容器')
             run.ctl_env.update(THALA_IMAGE=test_id,THALA_CONTAINER_TEST_IMAGE='1',
                                THALA_HOST_DISK_CRITICAL_GIB='0',THALA_HOST_DISK_HYSTERESIS_GIB='0')
         elif scenario == 'INJ-04':
@@ -2205,11 +3173,17 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                                '--env','THALA_CONFIG=/etc/thala/daemon.json',
                                '--env','THALA_RUNTIME_INSTANCE_ID='+run.name,
                                '--env','THALA_CLAUDE_BIN=/claim/m5-inj/claude',
+                               '--env','THALA_PI_BIN=/claim/m5-inj/pi',
                                '--env','THALA_TEST_RELEASE_PAUSE=switched',
                                '--env','THALA_TEST_RELEASE_PAUSE_DIR=/claim/m5-inj/INJ-04/switch',
                                '--entrypoint','/usr/bin/tini',test_id,'-s','--',
                                '/opt/thala/bin/thala-daemon'), '啟動 hot upgrade 測試容器')
         else:
+            # thala-daemon resolves harness executables from its process environment at
+            # startup, replacing config.harness_executables. Point only this disposable
+            # ci-test runtime at the injected wrappers; keep the M5 dispatch/tier tables.
+            run.boot_env += ('--env', 'THALA_CLAUDE_BIN=/claim/m5-inj/claude')
+            run.boot_env += ('--env', 'THALA_PI_BIN=/claim/m5-inj/pi')
             run.boot(test_id)
         run.wait('core-ready', case=case)
         run.ctl_env.update(THALA_M5_RELEASE_IMAGE=release_id, THALA_M5_TEST_IMAGE=test_id)

@@ -601,6 +601,8 @@ fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
         tier_set_digest: Digest::of(&trial_tier_entries()),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
+            tokens_per_job_p90: None,
+            tokens_per_job_p90_by_route: None,
             claude_kilo_tokens_per_basis_point: BTreeMap::from([
                 (
                     AgentModel {
@@ -1447,6 +1449,8 @@ fn lane_freeze(
         tier_set_digest: thala_domain::digest::Digest([3; 32]),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
+            tokens_per_job_p90: None,
+            tokens_per_job_p90_by_route: None,
             claude_kilo_tokens_per_basis_point: Default::default(),
             per_harness: vec![HarnessEnvelopeRecord {
                 harness: thala_domain::agent::HarnessKind::Pi,
@@ -5769,6 +5773,12 @@ fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {
             }
             ("claude", "claude-haiku-5-5", None)
         };
+        freeze.envelope.tokens_per_job_p90 = Some(0);
+        freeze.envelope.tokens_per_job_p90_by_route = Some(BTreeMap::from([(
+            format!("{}:{}", route.0, route.1),
+            json!(0),
+        )]));
+        freeze.freeze_digest = freeze_digest(&freeze);
         install_freeze_direct(&site, &freeze);
         let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
         let conn = site_connection(&site);
@@ -5817,6 +5827,47 @@ fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {
             })
             .unwrap();
         assert_eq!(cancelled, 0, "{metering} 不得取消已派出的 job");
+    }
+}
+
+/// WP18 B-3：試跑臂不可觀測用量依凍結 route T 計價；無效 route T 回退全域 T，兩者無效仍拒絕。
+#[test]
+fn m5_env7_unobservable_trial_usage_uses_frozen_p90_and_marks_estimate() {
+    for (route_t, global_t, expected_kilo_tokens) in
+        [(Some(2_001), Some(80), 3), (Some(0), Some(1_001), 2)]
+    {
+        let site = Site::new(true);
+        let mut freeze = FreezeBundle::valid(&site).freeze;
+        freeze.envelope.tokens_per_job_p90 = global_t;
+        freeze.envelope.tokens_per_job_p90_by_route = Some(BTreeMap::from([(
+            "pi:gemini-4-argon".into(),
+            json!(route_t.unwrap_or_default()),
+        )]));
+        freeze.freeze_digest = freeze_digest(&freeze);
+        install_freeze_direct(&site, &freeze);
+        let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+        let conn = site_connection(&site);
+        trial_job_with_usage_source(
+            &conn,
+            &claim,
+            "unknown",
+            ("pi", "gemini-4-argon", None),
+            0,
+            "terminal",
+            "unobservable",
+        );
+        bind_vertex_profile(&conn, "unknown", "budget-cohort-1");
+
+        let views = envelope_observe_tick(&conn, 20_100, &[], 0, &[]).expect("p90 estimate");
+        assert_eq!(views[0].trial_used_basis_points, expected_kilo_tokens);
+        let output = run_envelope(&site, &["envelope", "status"]);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = envelope_stdout(&output);
+        assert!(
+            stdout.contains(&format!("arm=thala used={expected_kilo_tokens}")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("arm=thala estimated_jobs=1"), "{stdout}");
     }
 }
 

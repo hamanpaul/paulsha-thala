@@ -18,6 +18,28 @@ CONFIG = Path('/etc/thala/daemon.json')
 DB = '/state/state.db'
 RUNTIME = Path('/claim/runtime')
 STATE = Path('/state')
+CANDIDATE_TEST = Path('/claim/candidate-test')
+
+PI_SHIM = '''#!/usr/bin/python3
+import json, os, re, sys
+from pathlib import Path
+args = sys.argv[1:]
+original = '/opt/harness/bin/pi'
+if '--mode' not in args:
+    os.execve(original, [original, *args], dict(os.environ))
+prompt = sys.stdin.read()
+stage = re.search(r'^# Stage\\npersona: (planner|builder|reviewer)\\nstage: ([^\\n]+)', prompt, re.M)
+if not stage:
+    raise SystemExit(2)
+payload = {'findings': []} if stage[1] == 'reviewer' else {}
+if stage[1] == 'reviewer':
+    (Path(os.environ['HOME']) / 'payload.json').write_text(json.dumps(payload))
+message = {'role': 'assistant', 'provider': 'google-vertex', 'model': 'gemini-4-argon',
+           'content': [{'type': 'text', 'text': json.dumps(payload)}],
+           'usage': {'input': 17, 'output': 13, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 30}}
+print(json.dumps({'type': 'session', 'id': 'm5-inj-fake'}), flush=True)
+print(json.dumps({'type': 'message_end', 'message': message}), flush=True)
+'''
 
 SHIM = r'''#!/usr/bin/python3
 import json, os, re, subprocess, sys
@@ -31,15 +53,21 @@ if not args or args[0] != '-p':
 prompt = sys.stdin.read()
 control = Path(__file__).with_name('scenario.json')
 value = json.loads(control.read_text())
-goal = re.search(r'^# Goal\n([^\n]+)$', prompt, re.M)
 stage = re.search(r'^# Stage\npersona: (planner|builder|reviewer)\nstage: ([^\n]+)', prompt, re.M)
+goal = re.search(r'^# Goal\n([^\n]+)', prompt, re.M)
 job = os.environ.get('THALA_JOB', '')
-if not goal or goal[1] != value['claim'] or not stage or not re.fullmatch(r'[A-Za-z0-9._-]+@[0-9]+', job):
+job_ref = re.fullmatch(r'j-[0-9a-f]{16}@[0-9]+', job)
+claim_matches = (stage is not None and goal is not None and job_ref is not None
+                 and goal[1] == value['claim'])
+if not claim_matches:
  result = subprocess.run([original, *args], input=prompt, text=True, env=env)
  sys.exit(result.returncode)
 model = args[args.index('--model') + 1]
 scenario = dict(paid_call=False, model=model, claude_assistant_identity=True,
-                skill_usage_reported=True, used_skills=[], payload={})
+                skill_usage_reported=True, used_skills=[], payload={},
+                stdout=json.dumps({'type': 'result', 'usage': {
+                    'input_tokens': 1, 'output_tokens': 1,
+                    'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}))
 if stage[1] == 'planner':
  scenario['payload'] = value['plan']
 elif stage[1] == 'builder':
@@ -157,6 +185,8 @@ def release(value):
 def readback(value):
     with sqlite3.connect('file:' + DB + '?mode=ro', uri=True, timeout=5) as db:
         db.row_factory = sqlite3.Row
+        closure = db.execute('SELECT closure_kind FROM claims WHERE claim_id=?',
+                             (value['claim'],)).fetchone()
         jobs = [dict(r) for r in db.execute('SELECT * FROM jobs WHERE claim_id=?', (value['claim'],))]
         results, leases, evidence, logs = [], [], [], {}
         for job in jobs:
@@ -172,18 +202,58 @@ def readback(value):
             logs[f'{key[0]}@{key[1]}'] = '\n'.join(
                 (directory / name).read_text(errors='replace')[-16384:]
                 for name in ('stdout.log', 'stderr.log') if (directory / name).is_file())
-        extra = {}
+            if value['scenario'] == 'INJ-08' and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate'):
+                ready_path = CANDIDATE_TEST / f'{key[0]}@{key[1]}' / 'home' / 'm5-inj08-ready.json'
+                try:
+                    ready = json.loads(ready_path.read_text())
+                except (OSError, ValueError):
+                    ready = None
+                if (isinstance(ready, dict) and ready.get('job') == f'{key[0]}@{key[1]}'
+                        and ready.get('candidate_build') == job.get('expected_build_id')
+                        and re.fullmatch(r'[0-9a-f]{64}', ready.get('candidate_build') or '')):
+                    logs[f'{key[0]}@{key[1]}'] += f'\nM5 INJ-08 ready {key[0]}@{key[1]}'
+        if value['scenario'] == 'INJ-10' and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate'):
+            ready_path = CANDIDATE_TEST / f'{key[0]}@{key[1]}' / 'home' / 'm5-inj10-ready.json'
+            try:
+                ready = json.loads(ready_path.read_text())
+            except (OSError, ValueError):
+                ready = None
+            if (isinstance(ready, dict) and ready.get('job') == f'{key[0]}@{key[1]}'
+                    and ready.get('first_scan_clean') is True):
+                logs[f'{key[0]}@{key[1]}'] += f'\nM5 INJ-10 ready {key[0]}@{key[1]}'
+        has_candidate_refs = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_refs'"
+        ).fetchone() is not None
+        extra = {'candidate_refs': [dict(r) for r in db.execute(
+            'SELECT ref_name, claim_id, candidate_id, recycled_by FROM candidate_refs WHERE claim_id=?',
+            (value['claim'],))] if has_candidate_refs else []}
+        has_candidates = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidates'"
+        ).fetchone() is not None
+        extra['candidates'] = [dict(r) for r in db.execute(
+            'SELECT candidate_id, claim_id, kind, spec_version, accepted_seq, accepted_job_id, '
+            'accepted_attempt FROM candidates WHERE claim_id=? ORDER BY created_seq',
+            (value['claim'],))] if has_candidates else []
         if value['scenario'] in ('INJ-08', 'INJ-10'):
             for table in ('ship_candidates', 'git_operations'):
                 extra[table] = [dict(r) for r in db.execute('SELECT * FROM ' + table + ' WHERE claim_id=?',
                                                            (value['claim'],))]
-    return dict(jobs=jobs, results=results, leases=leases, evidence=evidence, logs=logs, **extra)
+    return dict(closed=bool(closure and closure['closure_kind'] is not None), jobs=jobs,
+                results=results, leases=leases, evidence=evidence, logs=logs, **extra)
 
 
 def prepare(value):
     ROOT.mkdir(mode=0o755, exist_ok=True)
     (ROOT / 'claude').write_text('#!/bin/sh\nexec /opt/harness/bin/claude "$@"\n')
     (ROOT / 'claude').chmod(0o755)
+    (ROOT / 'pi').write_text(PI_SHIM)
+    (ROOT / 'pi').chmod(0o755)
+    discovery = {'paid_call': False, 'login_status': 'Logged in',
+                 'claude_login_status': '{"loggedIn":true}',
+                 'claude_quota_output': 'available', 'pi_quota_output': 'available'}
+    discovery_path = ROOT / 'discovery.json'
+    discovery_path.write_text(json.dumps(discovery))
+    discovery_path.chmod(0o644)
     gates = Path('/git/repo/.thala/gates')
     gates.mkdir(parents=True, exist_ok=True)
     gate = dict(id='unit', revision=1, how_to_execute='m5_inj_candidate.py',
@@ -204,6 +274,17 @@ def prepare(value):
         os.lchown(path, skills.stat().st_uid, skills.stat().st_gid)
     credentials = Path('/run/thala-cred-src')
     credentials.chmod(0o700)
+    pi = credentials / 'pi'
+    pi.mkdir(mode=0o700, exist_ok=True)
+    for name, content in (('key', '{"fixture":"m5-injection-fake-only"}'),
+                          ('vertex-key', '{"type":"service_account","project_id":"m5-fake"}')):
+        path = pi / name
+        path.write_text(content)
+        path.chmod(0o600)
+        os.chown(path, 65530, 65530)
+    pi_shim = ROOT / 'pi'
+    pi_shim.write_text(PI_SHIM)
+    pi_shim.chmod(0o755)
     source = credentials / 'claude'
     source.mkdir(mode=0o700, exist_ok=True)
     credential = source / '.credentials.json'
@@ -212,6 +293,28 @@ def prepare(value):
     assert 65530 not in {int(line.split(':')[2]) for line in Path('/etc/passwd').read_text().splitlines()}
     os.chown(credential, 65530, 65530)
     return {}
+
+
+def seed_gate(value):
+    # The fake freeze requires trial and inject to share the untouched image
+    # source tree. Add the gate only after freeze generation, then move the
+    # injection target to the commit that supplies its pinned gate.
+    git_env = dict(os.environ, HOME='/tmp', GIT_CONFIG_NOSYSTEM='1',
+                   GIT_CONFIG_GLOBAL='/dev/null', GIT_AUTHOR_NAME='Fixture',
+                   GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                   GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+    def git(*args):
+        result = subprocess.run(['/usr/bin/git', '-c', 'safe.directory=*', '-C', str(Path('/git/repo')),
+                                 *args], env=git_env, text=True, capture_output=True,
+                                check=False, timeout=10, user=23003, group=23003, extra_groups=[])
+        if result.returncode:
+            raise RuntimeError('fixture gate commit failed: ' + result.stderr[-500:])
+        return result.stdout.strip()
+    git('add', '.thala/gates/unit.json')
+    git('commit', '-q', '-m', 'M5 injection unit gate')
+    head = git('rev-parse', 'HEAD')
+    git('update-ref', 'refs/heads/m5-inject', head)
+    return {'gate_commit': head}
 
 
 # The new build is compiled only in ci-test. All state here is observation;
@@ -261,10 +364,16 @@ BUILD_PROBE = r'''import hashlib, json, os, shutil, subprocess, time
 from pathlib import Path
 RELEASE = @RELEASE@
 if __name__ == '__main__':
- import m5_inj_candidate
  job = os.environ['THALA_JOB']
+ ready_path = Path(os.environ['HOME']) / 'm5-inj08-ready.json'
+ print('M5 INJ-08 probe entry', flush=True)
+ import m5_inj_candidate
+ print('M5 INJ-08 package loaded', flush=True)
+ print('M5 INJ-08 tree lookup', flush=True)
  tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip()
  candidate_build = hashlib.sha256(json.dumps(['git-tree', tree], separators=(',', ':')).encode()).hexdigest()
+ print('M5 INJ-08 tree resolved', flush=True)
+ ready_path.write_text(json.dumps(dict(job=job, candidate_build=candidate_build)))
  print('M5 INJ-08 ready ' + job, flush=True)
  deadline = time.monotonic() + 180
  while not Path(RELEASE).is_file():
@@ -331,6 +440,8 @@ if __name__ == '__main__':
  assert all(initial['first_scan'][k] == 0 for k in ('active_attempts', 'pending_effects'))
  assert initial['first_scan']['live_writers'] == []
  assert initial['target']['root'] == str(legacy)
+ ready_path = home / 'm5-inj10-ready.json'
+ ready_path.write_text(json.dumps(dict(job=job, first_scan_clean=True)))
  print('M5 INJ-10 ready ' + job, flush=True)
  deadline = time.monotonic() + 180
  while not Path(RELEASE).is_file():
@@ -358,6 +469,6 @@ if __name__ == '__main__':
 
 
 if __name__ == '__main__':
-    operation = {'install': install, 'release': release, 'restore': restore, 'readback': readback, 'prepare': prepare, 'build-info': build_info, 'pause': pause, 'resume': resume,
+    operation = {'install': install, 'release': release, 'restore': restore, 'readback': readback, 'prepare': prepare, 'seed-gate': seed_gate, 'build-info': build_info, 'pause': pause, 'resume': resume,
                  'build-state': build_state, 'restore-build': build_state}[sys.argv[1]]
     print(json.dumps(operation(json.load(sys.stdin))))

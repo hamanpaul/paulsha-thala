@@ -6,7 +6,57 @@
 
 ## [Unreleased]
 
+- Require INJ-10's reviewer result to be terminal and collected before injecting at the live candidate-test lease boundary; parse Resync lineage using its canonical tagged shape.
+- Preserve the original Resync candidate-ref creator when a successful CreateCandidateRef confirms the same live ref.
+- Determine INJ-09 closure from durable claim/job readback and drain counters when the status projection is stale; classify only its owned final-approval action using the lane signoff.
+- Make INJ-10 wait for the candidate-test probe's job-bound clean first-scan marker while its candidate-test lease remains live.
+- Fix the F-GC2 fixture claim target so the managed repo snapshot is available for the active-job refusal check.
+- Wait for the GC2 managed target-tip snapshot before asserting the active-job gc-readback refusal.
+- Use a schema-6 compatible hot-upgrade fixture for CZ6's freeze-gate assertion.
+- Correct the fixture build regression's repository-root lookup.
+- Add bounded readback diagnostics for CZ6 promotion timeout and GC2 post-drain snapshot state.
+- Supply the target-snapshot probe response in all fault-gate regression mocks.
+- Match the GC snapshot polling predicate to its reported availability fields.
+- Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
+- Close the Git effects gate during same-schema release switches.
+- Classify GC readback refusal reasons from safe stderr tokens as well as stdout.
+- Check GC readback's durable drain counters before exit-gate so active-job refusals are identified from their authoritative count.
+- Ignore only zero-token, unobservable local-gate bookkeeping during trial-envelope attribution; reject any metered local-gate usage.
+- Install the recovery-specific Pi reviewer hold into the disposable harness so INJ-02 kills the daemon while its reviewer is still running.
+- Read the Pi review hold's case scenario directly; the root-only active lock remains unreadable to the ordinary harness UID.
+- Verify the recovery target through readable `/proc/<pid>/comm`, avoiding a CAP_SYS_PTRACE dependency when checking another UID's daemon.
+- Hold the routed Pi reviewer during both INJ-02 and INJ-03 so restart injection meets the intended running-reviewer precondition.
+- Price unobservable trial usage from frozen route p90 reservations, fall back to the frozen global p90, and report estimated trial jobs.
+- Report claim-scoped candidates, candidate refs, and reviewer payload on INJ-02 timeout; preserve readback compatibility with minimal read-only regression stores.
+- Write structured Pi fake reviewer findings to the job payload file so recovery tests exercise the complete evidence collection contract.
+- Report safe INJ-02 closure, active-job, result, and evidence counts when claim collection times out after reviewer convergence.
+- Include the INJ-02 required questions, evidence verdict/subject, stage, and result mismatch in bounded closure diagnostics.
+- Explicitly reject INJ-02's unused ship-candidate authorization question after recovery evidence passes, then complete the disposable claim cleanup.
+- Wait for Core to consume the INJ-02 reject AnswerRequest before cleanup, avoiding a decide/cancel race with a still-open question.
+- Report INJ-02 answer request outcomes and decision kinds when the Core receipt wait expires.
+
 ### Added
+- M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。
+- M5 WP18 B-3：GC fault fixture 在確認 active-job 拒絕後釋放假 builder，並辨識 product 回傳的純文字拒絕原因，避免測試停留於 fixture 前置階段。
+- M5 WP18 B-3：GC fixture 在狀態投影標示 stale 時，以唯讀 store closure 與 active-job 狀態共同確認 claim 收斂。
+- M5 WP18 B-3：未指定 runtime 容器時，F-SEC2 使用受控的暫存 prod 容器取得安全設定快照，避免檢查不存在的固定名稱。
+- M5 WP18 B-3：F-SEC2 將 Docker capability 的 `CAP_` 前綴正規化後再與 baseline 比對。
+- M5 WP18 B-3：注入測試補齊 Pi 的通用 credential source 與 Vertex 假 profile，讓獨立 reviewer 的可用性與 JEV model context 對齊；前置條件失敗時輸出遮蔽後的 route/build 摘要。
+- M5 WP18 B-3：注入測試以 daemon runtime ID 對齊 Core 與 builder 身分（與 init container ID 分開），並透過可讀的 `/proc` metadata 驗證 Core PID，不依賴 `CAP_SYS_PTRACE`；容器操作失敗時只輸出限長錯誤摘要。
+- M5 WP18 B-3：INJ-01 遇到 stale status projection 時，以只讀 store closure 與全域 active job 數確認結案，避免把已結案 claim 誤判為仍開啟。
+- M5 WP18 B-3：fake freeze 為注入 driver 自己執行的流程命令補齊依規格的 command map，區分 Submission、需分類的 cancel 與自身已記錄的非計入操作，保留未分類動作檢查。
+- M5 WP18 B-3：operator audit 未通過時只輸出摘要欄位與標準化命令名稱，不列 operation ID 或旗標值。
+- M5 WP18 B-3：Core-kill fixture 先在 claim 仍 active 時 drain 並將無 claim 的 drain 記為 ManualRetry，再結案 claim；cancel 依既有 claim 綁定分類，最終 operator audit 仍拒絕其他未分類操作。
+- M5 WP18 B-3：INJ-02 recovery driver 以 daemon runtime ID 比對 reviewer job，並在 daemon SIGKILL 後確認 daemon runtime ID 保持不變；init container ID 繼續獨立驗證。
+- M5 WP18 B-3：INJ-02/03 recovery fixture 預留四個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
+- M5 WP18 B-3：INJ-02 前置條件失敗摘要加入 claim-scoped candidate-ref 診斷，定位 local gate worktree 準備失敗；查詢相容於最小 regression database。
+- M5 WP18 B-3：注入 claim 保留 plan 必要的 candidate-ref 操作並授權建立，使 unit-gate 與 reviewer worktree 可解析已接受 candidate commit。
+- M5 WP18 B-3：通過用的 worktree-exec gate fixture 依 pin 套件名註冊 entry module，使 gate 的 package observation 與 candidate build binding 可驗證。
+- M5 WP18 B-3：Core-kill regression fixture 將 INJ-01 builder mock 對齊 Claude Haiku route；claim fixture regression 保留 driver 必需的 candidate-ref 授權。
+- M5 WP18 B-3：INJ Pi fake harness 對 Argon 回報非零 native usage，讓試跑包絡可按 frozen model/profile 歸屬並觀測用量。
+- M5 WP18 B-3：Core-kill precondition 診斷可處理尚未建立的 claim projection；INJ-04 的 authorization concurrency 與三個 active claims 對齊。
+- M5 WP18 B-3：INJ recovery fake Claude 依精確 claim goal 與 runtime job ID 套用目標場景；不讀取受 Core UID 保護的 state DB，並保留錯誤 goal 不套用的隔離檢查。
+- M5 WP18 B-3：INJ-03 初次啟動與 `up --resume-fresh` 都傳遞 ci-test Claude／Pi shim 路徑，確保重啟後仍使用可觀測、可歸屬的假用量。
 - M5 多 claim 並行自我開發試跑（`feature/m5-core`）：規格 `docs/m5-spec.md` 暫定版（r5，owner 裁決 m5-owner-1～26 已寫入）；工作包依規格 §13 推進，完整條目由 WP19 定稿。
 - M4 容器化自我開發與真實環境出關（`feature/m4-core`）：完成單一 Docker 容器部署（`thala-init`、volume 組配與憑證／skill 世代同步）、host 端 `thala-ctl` 與 M4 `thala` 子命令、Core hot release 與 C8-D 自動回退／備份還原、C9 `thala-installer` 十七步取代、quota／API budget 與 pi fallback、本機 CAS merge 與 GitHub conditional refresh、逐 attempt UID 隔離與真實 harness 容器實機驗證（詳見 `docs/m4-exit-report.md` 與 `changelog.d/m4-core.md`）。
 - M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。
@@ -19,3 +69,5 @@
 - M4 PR #6 GitHub CI 修正（`m4-ci-fix`）：Windows 上有根無磁碟代號的 skill 路徑（`/skills/x`）改以絕對路徑判定，mechanical skill 觀測不再誤標 unparsed；pack 發佈的 fsync 在 Windows 以寫入模式開檔（唯讀屬性暫時解除再恢復），目錄不 fsync；FIFO、容器 job 環境白名單、wp14 容器驅動等 Linux／Unix 專屬測試加平台限定並註明規格依據；thala-init 寫完即 exec 的 5 個 lifecycle 測試改用事先提交的 fixture 腳本，消除 ETXTBSY；container CI job 建 image 前釋放 runner 磁碟。
 - M4 PR #6 第二輪 CI 修正（`m4-ci-fix2`）：`s17f_5` 持久化路徑的單次處理上限放寬為 900 毫秒（Windows runner 無 /dev/shm，故障檔落實體磁碟 fsync），最短退避 1 秒仍可分辨 daemon 是否睡過退避。
 - M4 PR #6 第三輪 CI 修正（`m4-ci-fix3`）：Windows 整合測試四項——`capacity` c6 依 m3-spec §12（平台 Linux、非出關 smoke）限定 Linux；pi discovery 測試改依執行順序比對（Windows PID 不遞增）；c4 #1302 parity 在 Windows 比對前正規化 worktree 路徑；c5 容器 image 預設設定測試限定 Linux（設定只供容器內 daemon 讀取）。
+- M5 WP18 B-3：F-CZ6 改從 `drain status --json` 讀取 active job 數，使用該命令的計數契約判斷 release switch 後的閒置狀態。
+- M5 WP18 B-3：fake injection 成功收斂後，只將本 case 的 cancel／drain 操作依 ManualRetry 分類，再檢查 operator audit。

@@ -202,6 +202,13 @@ def readback(value):
         extra = {'candidate_refs': [dict(r) for r in db.execute(
             'SELECT ref_name, claim_id, candidate_id, recycled_by FROM candidate_refs WHERE claim_id=?',
             (value['claim'],))] if has_candidate_refs else []}
+        has_candidates = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidates'"
+        ).fetchone() is not None
+        extra['candidates'] = [dict(r) for r in db.execute(
+            'SELECT candidate_id, claim_id, kind, spec_version, accepted_seq, accepted_job_id, '
+            'accepted_attempt FROM candidates WHERE claim_id=? ORDER BY created_seq',
+            (value['claim'],))] if has_candidates else []
         if value['scenario'] in ('INJ-08', 'INJ-10'):
             for table in ('ship_candidates', 'git_operations'):
                 extra[table] = [dict(r) for r in db.execute('SELECT * FROM ' + table + ' WHERE claim_id=?',

@@ -1543,7 +1543,7 @@ def _run_recovery(args, ctl):
                                       'stage_id', 'input_manifest_json', 'result_candidate_id')},
                         'results': [{name: row.get(name) for name in
                                      ('job_id', 'attempt', 'acceptance', 'outcome', 'terminal_exit',
-                                      'mismatch_json')}
+                                      'mismatch_json', 'payload_json')}
                                     for row in final.get('results', [])
                                     if row.get('job_id') == review.get('job_id')
                                     and row.get('attempt') == review.get('attempt')],
@@ -1552,6 +1552,8 @@ def _run_recovery(args, ctl):
                                      for row in final.get('evidence', [])
                                      if row.get('origin_job_id') == review.get('job_id')
                                      and row.get('origin_attempt') == review.get('attempt')],
+                        'candidates': final.get('candidates'),
+                        'candidate_refs': final.get('candidate_refs'),
                         'reviewer_log_diagnostics': [line[:240] for line in
                                                      final.get('logs', {}).get(key, '').splitlines()
                                                      if re.search(r'(?i)(error|failed|traceback|exception|M5 INJ)',

@@ -36,3 +36,4 @@
 - Match the explicit availability fields in the GC target-snapshot polling predicate.
 - Hold the routed Pi reviewer during both INJ-02 and INJ-03 so restart injection meets the intended running-reviewer precondition.
 - M5 WP18 B-3：試跑臂不可觀測用量依凍結 route p90 預留計價，無效時回退凍結全域 p90，並輸出估計 job 數；兩者皆無有效值時維持拒絕。
+- M5 WP18 B-3：INJ-02 timeout 診斷補上 claim 範圍 candidates、candidate refs 與 reviewer payload；候選表不存在的最小唯讀 regression store 仍可讀回。

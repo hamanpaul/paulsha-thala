@@ -3894,10 +3894,20 @@ class RecoveryDriverTests(unittest.TestCase):
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
         self.prepare('INJ-03')
-        rc, output = self.execute('INJ-03')
+        real_run = subprocess.run
+        ctl_environments = []
+        def capture_ctl_environment(argv, *args, **kwargs):
+            if argv and argv[0] == str(self.ctl) and argv[1:2] == ['up']:
+                ctl_environments.append(kwargs.get('env', {}))
+            return real_run(argv, *args, **kwargs)
+        with patch.object(subprocess, 'run', side_effect=capture_ctl_environment):
+            rc, output = self.execute('INJ-03')
         self.assertEqual(rc, 0, output)
         self.assertIn(['kill', 'ci-injection'], [r['argv'] for r in self.docker_calls()])
         self.assertIn(['up','--resume-fresh','--installer-run','owned-run'], self.calls())
+        self.assertEqual(len(ctl_environments), 1)
+        self.assertEqual(ctl_environments[0].get('THALA_CLAUDE_BIN'), '/claim/m5-inj/claude')
+        self.assertEqual(ctl_environments[0].get('THALA_PI_BIN'), '/claim/m5-inj/pi')
         self.assertFalse(any('down' in c or '--crash' in c for c in self.calls()))
         submitted = json.loads((self.claims_dir / (self.claim+'.json')).read_text())
         self.assertIn('merge', submitted['authorization']['allowed_git_operations'])
@@ -4828,6 +4838,8 @@ class InjectionContainerDispatchTests(unittest.TestCase):
                     self.assertEqual(options['env']['THALA_IMAGE'],TEST_IMAGE_ID)
                     boots = [a for a in self.docker.argv() if a[:2]==['run','-d']]
                     self.assertIn('--label',boots[-1])
+                    self.assertIn('THALA_CLAUDE_BIN=/claim/m5-inj/claude',boots[-1])
+                    self.assertIn('THALA_PI_BIN=/claim/m5-inj/pi',boots[-1])
                     volumes = [a for a in self.docker.argv() if a[:2]==['volume','create']]
                     self.assertTrue(any('--label' in a for a in volumes))
                 self.assertEqual((self.docker.live(),self.docker.volumes()),({},[]))

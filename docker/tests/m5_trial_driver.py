@@ -1349,7 +1349,8 @@ def _restart_container(ctl, container):
                          .replace('@MAPPING@',repr(mapping)).replace('@DOCKER@',repr(docker)))
         proxy.chmod(0o700)
         subprocess.run(['docker','kill',container], capture_output=True, check=True, timeout=30)
-        env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get('PATH',os.defpath))
+        env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get('PATH',os.defpath),
+                   THALA_CLAUDE_BIN='/claim/m5-inj/claude', THALA_PI_BIN='/claim/m5-inj/pi')
         result = subprocess.run([ctl,'up','--resume-fresh','--installer-run',label], env=env,
                                  capture_output=True, text=True, check=False, timeout=180)
         if result.returncode or not result.stdout.startswith('OK '):
@@ -2489,7 +2490,9 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
                                '--security-opt=no-new-privileges','--pids-limit','4096',
                                '--tmpfs','/run/thala:rw,nosuid,nodev,mode=0755',
                                '--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777',*run.mounts,*run.binds,
-                               '--env','THALA_CONFIG=/etc/thala/daemon.json',test_id), '啟動 restart 注入容器')
+                               '--env','THALA_CONFIG=/etc/thala/daemon.json',
+                               '--env','THALA_CLAUDE_BIN=/claim/m5-inj/claude',
+                               '--env','THALA_PI_BIN=/claim/m5-inj/pi',test_id), '啟動 restart 注入容器')
             run.ctl_env.update(THALA_IMAGE=test_id,THALA_CONTAINER_TEST_IMAGE='1',
                                THALA_HOST_DISK_CRITICAL_GIB='0',THALA_HOST_DISK_HYSTERESIS_GIB='0')
         elif scenario == 'INJ-04':

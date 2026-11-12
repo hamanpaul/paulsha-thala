@@ -16,3 +16,4 @@
 - INJ Pi fake harness reports non-zero native Argon usage so the trial envelope can attribute and observe frozen model/profile usage.
 - Core-kill precondition diagnostics tolerate a claim projection that is not yet present; INJ-04 authorization concurrency matches its three active claims.
 - INJ recovery fake Claude scenarios match the exact claim goal and runtime job ID without reading the Core-UID-protected state DB, so target jobs emit observable profile/model-matched fake usage while mismatched goals fall through.
+- INJ-03 passes the ci-test Claude/Pi shim paths on initial startup and `up --resume-fresh`, keeping restarted jobs on the observable, attributable fake-usage route.

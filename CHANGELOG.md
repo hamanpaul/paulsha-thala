@@ -27,6 +27,7 @@
 - M5 WP18 B-3：INJ Pi fake harness 對 Argon 回報非零 native usage，讓試跑包絡可按 frozen model/profile 歸屬並觀測用量。
 - M5 WP18 B-3：Core-kill precondition 診斷可處理尚未建立的 claim projection；INJ-04 的 authorization concurrency 與三個 active claims 對齊。
 - M5 WP18 B-3：INJ recovery fake Claude 依精確 claim goal 與 runtime job ID 套用目標場景；不讀取受 Core UID 保護的 state DB，並保留錯誤 goal 不套用的隔離檢查。
+- M5 WP18 B-3：INJ-03 初次啟動與 `up --resume-fresh` 都傳遞 ci-test Claude／Pi shim 路徑，確保重啟後仍使用可觀測、可歸屬的假用量。
 - M5 多 claim 並行自我開發試跑（`feature/m5-core`）：規格 `docs/m5-spec.md` 暫定版（r5，owner 裁決 m5-owner-1～26 已寫入）；工作包依規格 §13 推進，完整條目由 WP19 定稿。
 - M4 容器化自我開發與真實環境出關（`feature/m4-core`）：完成單一 Docker 容器部署（`thala-init`、volume 組配與憑證／skill 世代同步）、host 端 `thala-ctl` 與 M4 `thala` 子命令、Core hot release 與 C8-D 自動回退／備份還原、C9 `thala-installer` 十七步取代、quota／API budget 與 pi fallback、本機 CAS merge 與 GitHub conditional refresh、逐 attempt UID 隔離與真實 harness 容器實機驗證（詳見 `docs/m4-exit-report.md` 與 `changelog.d/m4-core.md`）。
 - M4 本機 prod image 內含 agy（本機檔來源 `THALA_AGY_FILE`，sha256 核對）與 pi（npm lock 安裝、Anthropic `claude-haiku-5-5` 測試 profile、API budget 72,000 kilo_tokens）；詳見 `changelog.d/m4-core.md`。

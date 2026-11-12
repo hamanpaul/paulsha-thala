@@ -56,6 +56,11 @@ pub fn arm_pause(point: Option<String>, directory: Option<PathBuf>) -> io::Resul
 fn invalid(detail: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.into())
 }
+
+fn close_release_switch_gate(connection: &Connection) -> io::Result<()> {
+    crate::gates::set_gate(connection, "ReleaseSwitch", true)
+}
+
 fn store(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -1707,7 +1712,7 @@ pub fn tick(
             return Ok(false);
         }
         if migration {
-            crate::gates::set_gate(c, "ReleaseSwitch", true)?;
+            close_release_switch_gate(c)?;
             // Drain already excludes active jobs and pending Git. Existing workers observe the
             // durable gate before any followup; wait for their checked handles before backup.
             set_maintenance(Path::new(&config.paths.state_db), true);
@@ -1771,6 +1776,10 @@ pub fn tick(
             )?;
             retain_backups(c, config)?;
             pause("backed_up")?;
+        } else {
+            // Hot switches do not need a schema backup, but Git effects must still
+            // stop while the executable and Core are being replaced.
+            close_release_switch_gate(c)?;
         }
         p = advance(c, &p, PromotionEvent::CurrentSwitched, None)?;
         pause("switched")?;
@@ -2865,6 +2874,23 @@ mod tests {
             }) => assert_eq!((actual, want), (db, required)),
             other => panic!("expected SchemaNeedsMigration, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hot_switch_closes_release_switch_gate_without_schema_migration() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+
+        close_release_switch_gate(&connection).unwrap();
+
+        let open: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates
+                 WHERE reason = 'release_switch' AND closed_seq IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1);
     }
 
     #[test]

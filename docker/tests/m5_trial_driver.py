@@ -992,13 +992,14 @@ def _injection_job(scenario, claim, status, data):
     running = view.get('running_jobs', []) if view else []
     if scenario == 'INJ-10':
         reviewers = [j for j in data.get('jobs', [])
-                     if j.get('claim_id') == claim and j.get('persona') == 'reviewer']
-        # Inject only after review has been durably collected. Keep the target
-        # candidate-test job and lease live: that is the boundary the probe
-        # must hold while the concurrent fence operation is exercised.
-        if not reviewers or any(j.get('state') != 'terminal' or j.get('terminal_collected') != 1
-                                or {'job': j.get('job_id'), 'attempt': j.get('attempt')} in running
-                                for j in reviewers):
+                     if j.get('claim_id') == claim and j.get('persona') == 'reviewer'
+                     and (j.get('agent_harness'), j.get('agent_model')) != ('local', 'gate')]
+        # A local/gate reviewer is the candidate-test job under test, so it must
+        # remain launched with its lease held. Any separate model reviewer must
+        # already be durably collected before the fixture enters the fence.
+        if any(j.get('state') != 'terminal' or j.get('terminal_collected') != 1
+               or {'job': j.get('job_id'), 'attempt': j.get('attempt')} in running
+               for j in reviewers):
             return None
     for job in data.get('jobs', []):
         if job.get('claim_id') != claim or job.get('state') != 'launched' \

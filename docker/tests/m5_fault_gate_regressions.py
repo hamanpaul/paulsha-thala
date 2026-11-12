@@ -2953,21 +2953,26 @@ sys.exit(value.get('rc', 0))
     def docker_calls(self):
         return [json.loads(line) for line in (self.root / 'injection-calls.jsonl').read_text().splitlines()]
 
-    def test_inj10_waits_for_collected_reviewer_but_keeps_candidate_test_lease_live(self):
+    def test_inj10_waits_for_candidate_test_ready_marker_and_keeps_lease_live(self):
         self.prepare('INJ-10')
-        reviewer = dict(job_id='review-1', attempt=1, claim_id=self.claim,
-                        persona='reviewer', state='launched', terminal_collected=0)
-        gate = dict(job_id='gate-1', attempt=1, claim_id=self.claim, persona='gate',
+        gate = dict(job_id='gate-1', attempt=1, claim_id=self.claim, persona='reviewer',
                     agent_harness='local', agent_model='gate', state='launched')
         status = {'claims': [claim_view(self.claim, lane='lane-7',
-                                        running=['review-1', 'gate-1'])]}
-        data = {'jobs': [reviewer, gate],
+                                        running=['gate-1'])]}
+        data = {'jobs': [gate],
                 'leases': [dict(job_id='gate-1', attempt=1, pool='candidate_test', released_seq=None)],
-                'logs': {'gate-1@1': 'M5 INJ-10 ready gate-1@1'}}
+                'logs': {'gate-1@1': ''}}
         self.assertIsNone(self.module._injection_job('INJ-10', self.claim, status, data))
-        reviewer.update(state='terminal', terminal_collected=1)
-        status['claims'] = [claim_view(self.claim, lane='lane-7', running=['gate-1'])]
+        data['logs']['gate-1@1'] = 'M5 INJ-10 ready gate-1@1'
         self.assertEqual(self.module._injection_job('INJ-10', self.claim, status, data), gate)
+        data['jobs'].append(dict(job_id='model-reviewer',attempt=1,claim_id=self.claim,
+                                 persona='reviewer',agent_harness='claude',agent_model='sonnet',
+                                 state='launched',terminal_collected=0))
+        status['claims'] = [claim_view(self.claim,lane='lane-7',running=['gate-1','model-reviewer'])]
+        self.assertIsNone(self.module._injection_job('INJ-10',self.claim,status,data))
+        data['jobs'][1].update(state='terminal',terminal_collected=1)
+        status['claims'] = [claim_view(self.claim,lane='lane-7',running=['gate-1'])]
+        self.assertEqual(self.module._injection_job('INJ-10',self.claim,status,data),gate)
         data['leases'][0]['released_seq'] = 99
         self.assertIsNone(self.module._injection_job('INJ-10', self.claim, status, data))
 
@@ -3747,6 +3752,35 @@ INSERT INTO claims VALUES ('inject-inj-08-r1','reject');
         mismatched = self.module.readback(value)
         self.assertNotIn('M5 INJ-08 ready', mismatched['logs'][f'{job_id}@1'])
 
+    def test_inj10_readback_reports_ready_only_for_matching_candidate_test_job(self):
+        database=self.root/'state-inj10.db'
+        claim,job_id='inject-inj-10-r1','gate-job'
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id,attempt,claim_id,agent_harness,agent_model,expected_build_id);
+CREATE TABLE claims(claim_id,closure_kind);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(claim_id,origin_job_id,origin_attempt);
+CREATE TABLE ship_candidates(claim_id);
+CREATE TABLE git_operations(claim_id);
+INSERT INTO jobs VALUES ('gate-job',1,'inject-inj-10-r1','local','gate',NULL);
+INSERT INTO claims VALUES ('inject-inj-10-r1',NULL);
+''')
+        self.module.DB=str(database)
+        self.module.RUNTIME=self.root/'runtime-inj10'
+        self.module.CANDIDATE_TEST=self.root/'candidate-test-inj10'
+        (self.module.RUNTIME/f'job-{job_id}@1').mkdir(parents=True)
+        home=self.module.CANDIDATE_TEST/f'{job_id}@1'/'home'
+        home.mkdir(parents=True)
+        value=dict(self.value,claim=claim,scenario='INJ-10')
+        self.assertNotIn('M5 INJ-10 ready',self.module.readback(value)['logs'][f'{job_id}@1'])
+        marker=home/'m5-inj10-ready.json'
+        marker.write_text(json.dumps({'job':f'{job_id}@1','first_scan_clean':True}))
+        self.assertIn(f'M5 INJ-10 ready {job_id}@1',self.module.readback(value)['logs'][f'{job_id}@1'])
+        marker.write_text(json.dumps({'job':'other@1','first_scan_clean':True}))
+        self.assertNotIn('M5 INJ-10 ready',self.module.readback(value)['logs'][f'{job_id}@1'])
+
 
     def test_candidate_program_reports_denied_access_and_accessible_counterexample(self):
         spec = importlib.util.spec_from_file_location('m5_probe_driver', DRIVER)
@@ -3883,6 +3917,8 @@ else:
                 self.assertEqual(result.returncode, int(bool(counterexample)), result.stdout + result.stderr)
                 self.assertIn('M5 INJ-10 ready own@1', result.stdout)
                 self.assertIn('M5 INJ-10 {', result.stdout)
+                self.assertEqual(json.loads((self.home/'m5-inj10-ready.json').read_text()),
+                                 {'job':'own@1','first_scan_clean':True})
 
 
 

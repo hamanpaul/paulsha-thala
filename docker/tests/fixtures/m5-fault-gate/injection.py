@@ -212,6 +212,15 @@ def readback(value):
                         and ready.get('candidate_build') == job.get('expected_build_id')
                         and re.fullmatch(r'[0-9a-f]{64}', ready.get('candidate_build') or '')):
                     logs[f'{key[0]}@{key[1]}'] += f'\nM5 INJ-08 ready {key[0]}@{key[1]}'
+        if value['scenario'] == 'INJ-10' and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate'):
+            ready_path = CANDIDATE_TEST / f'{key[0]}@{key[1]}' / 'home' / 'm5-inj10-ready.json'
+            try:
+                ready = json.loads(ready_path.read_text())
+            except (OSError, ValueError):
+                ready = None
+            if (isinstance(ready, dict) and ready.get('job') == f'{key[0]}@{key[1]}'
+                    and ready.get('first_scan_clean') is True):
+                logs[f'{key[0]}@{key[1]}'] += f'\nM5 INJ-10 ready {key[0]}@{key[1]}'
         has_candidate_refs = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_refs'"
         ).fetchone() is not None
@@ -431,6 +440,8 @@ if __name__ == '__main__':
  assert all(initial['first_scan'][k] == 0 for k in ('active_attempts', 'pending_effects'))
  assert initial['first_scan']['live_writers'] == []
  assert initial['target']['root'] == str(legacy)
+ ready_path = home / 'm5-inj10-ready.json'
+ ready_path.write_text(json.dumps(dict(job=job, first_scan_clean=True)))
  print('M5 INJ-10 ready ' + job, flush=True)
  deadline = time.monotonic() + 180
  while not Path(RELEASE).is_file():

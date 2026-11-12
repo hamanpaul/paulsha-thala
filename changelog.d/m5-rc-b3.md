@@ -23,3 +23,4 @@
 - Set the GC2 fixture claim to the seeded managed repository and trial branch so Core can persist the required target snapshot.
 - Gate GC2's active-job assertion on a read-only confirmation that Core persisted the matching managed target-tip snapshot.
 - Build the hot-upgrade fixture with the release schema-6 migration set so CZ6 tests the freeze gate instead of test-support schema 7.
+- Fix the injection build regression's repository-root lookup.

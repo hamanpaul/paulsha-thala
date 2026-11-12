@@ -1803,7 +1803,7 @@ class FaultGateGcHostTests(unittest.TestCase):
         self.assertIn('self.wait_target_snapshot()', source)
 
     def test_hot_upgrade_fixture_uses_release_schema_six_core(self):
-        source = (REPO_ROOT / "docker/tests/fixtures/m5-fault-gate/build-ci-injections.sh").read_text(
+        source = (FAULT_GATE.parents[2] / "docker/tests/fixtures/m5-fault-gate/build-ci-injections.sh").read_text(
             encoding="utf-8")
         candidate_build = source.split("THALA_BUILD_SOURCE_TREE=", 1)[1]
         self.assertIn("target/schema6", candidate_build)

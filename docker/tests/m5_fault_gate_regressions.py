@@ -3781,6 +3781,53 @@ INSERT INTO claims VALUES ('inject-inj-10-r1',NULL);
         marker.write_text(json.dumps({'job':'other@1','first_scan_clean':True}))
         self.assertNotIn('M5 INJ-10 ready',self.module.readback(value)['logs'][f'{job_id}@1'])
 
+    def test_inj10_readback_handles_empty_jobs_before_core_creates_gate_job(self):
+        database=self.root/'state-inj10-empty.db'
+        claim='inject-inj-10-empty-r1'
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id,attempt,claim_id,agent_harness,agent_model,expected_build_id);
+CREATE TABLE claims(claim_id,closure_kind);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(claim_id,origin_job_id,origin_attempt);
+CREATE TABLE ship_candidates(claim_id);
+CREATE TABLE git_operations(claim_id);
+INSERT INTO claims VALUES ('inject-inj-10-empty-r1',NULL);
+''')
+        self.module.DB=str(database)
+        self.module.RUNTIME=self.root/'runtime-inj10-empty'
+        self.module.CANDIDATE_TEST=self.root/'candidate-test-inj10-empty'
+        result=self.module.readback(dict(self.value,claim=claim,scenario='INJ-10'))
+        self.assertEqual(result['jobs'], [])
+        self.assertEqual(result['logs'], {})
+
+    def test_inj10_readback_checks_gate_marker_when_reviewer_job_is_later(self):
+        database=self.root/'state-inj10-gate-first.db'
+        claim,gate_id='inject-inj-10-gate-first-r1','gate-first'
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id,attempt,claim_id,agent_harness,agent_model,expected_build_id);
+CREATE TABLE claims(claim_id,closure_kind);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(claim_id,origin_job_id,origin_attempt);
+CREATE TABLE ship_candidates(claim_id);
+CREATE TABLE git_operations(claim_id);
+INSERT INTO jobs VALUES ('gate-first',1,'inject-inj-10-gate-first-r1','local','gate',NULL);
+INSERT INTO jobs VALUES ('reviewer-last',1,'inject-inj-10-gate-first-r1','pi','vertex',NULL);
+INSERT INTO claims VALUES ('inject-inj-10-gate-first-r1',NULL);
+''')
+        self.module.DB=str(database)
+        self.module.RUNTIME=self.root/'runtime-inj10-gate-first'
+        self.module.CANDIDATE_TEST=self.root/'candidate-test-inj10-gate-first'
+        home=self.module.CANDIDATE_TEST/f'{gate_id}@1'/'home'
+        home.mkdir(parents=True)
+        (home/'m5-inj10-ready.json').write_text(json.dumps(
+            {'job':f'{gate_id}@1','first_scan_clean':True}))
+        result=self.module.readback(dict(self.value,claim=claim,scenario='INJ-10'))
+        self.assertIn(f'M5 INJ-10 ready {gate_id}@1',result['logs'][f'{gate_id}@1'])
+
 
     def test_candidate_program_reports_denied_access_and_accessible_counterexample(self):
         spec = importlib.util.spec_from_file_location('m5_probe_driver', DRIVER)

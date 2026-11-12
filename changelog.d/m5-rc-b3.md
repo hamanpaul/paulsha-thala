@@ -48,3 +48,4 @@
 - M5 WP18 B-3：等待 Core 收取 INJ-02 的 reject AnswerRequest 後才執行 claim cleanup，避免 decide/cancel 競速留下未答問題。
 - M5 WP18 B-3：INJ-02 answer receipt timeout 輸出 request outcome 與 decisions 摘要，區分 pending、applied 與 question-not-open。
 - Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.
+- Keep INJ-10's candidate-test readiness marker lookup inside the per-job readback loop, covering empty jobs and a gate job followed by another job.

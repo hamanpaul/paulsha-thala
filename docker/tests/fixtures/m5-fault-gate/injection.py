@@ -21,6 +21,7 @@ STATE = Path('/state')
 
 PI_SHIM = '''#!/usr/bin/python3
 import json, os, re, sys
+from pathlib import Path
 args = sys.argv[1:]
 original = '/opt/harness/bin/pi'
 if '--mode' not in args:
@@ -30,6 +31,8 @@ stage = re.search(r'^# Stage\\npersona: (planner|builder|reviewer)\\nstage: ([^\
 if not stage:
     raise SystemExit(2)
 payload = {'findings': []} if stage[1] == 'reviewer' else {}
+if stage[1] == 'reviewer':
+    (Path(os.environ['HOME']) / 'payload.json').write_text(json.dumps(payload))
 message = {'role': 'assistant', 'provider': 'google-vertex', 'model': 'gemini-4-argon',
            'content': [{'type': 'text', 'text': json.dumps(payload)}],
            'usage': {'input': 17, 'output': 13, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 30}}

@@ -3758,6 +3758,7 @@ class RecoveryMaterialTests(unittest.TestCase):
         recovery.install(dict(self.value))
         self.assertIn('INJ-02', self.module.__dict__['PI_SHIM'])
         self.assertIn('review injection release timed out', self.module.__dict__['PI_SHIM'])
+        self.assertIn("/ 'payload.json'", self.module.__dict__['PI_SHIM'])
         pi_wrapper = self.module.ROOT / 'pi'
         self.assertEqual(pi_wrapper.read_text(), self.module.__dict__['PI_SHIM'])
         self.assertEqual(pi_wrapper.stat().st_mode & 0o777, 0o755)

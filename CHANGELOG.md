@@ -24,6 +24,7 @@
 - Hold the routed Pi reviewer during both INJ-02 and INJ-03 so restart injection meets the intended running-reviewer precondition.
 - Price unobservable trial usage from frozen route p90 reservations, fall back to the frozen global p90, and report estimated trial jobs.
 - Report claim-scoped candidates, candidate refs, and reviewer payload on INJ-02 timeout; preserve readback compatibility with minimal read-only regression stores.
+- Write structured Pi fake reviewer findings to the job payload file so recovery tests exercise the complete evidence collection contract.
 
 ### Added
 - M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。

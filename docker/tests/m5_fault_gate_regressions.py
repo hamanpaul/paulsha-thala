@@ -2830,7 +2830,7 @@ class InjectionDriverTests(unittest.TestCase):
                          'subject_ref': scenario})
         self.write_bundle(fake=True, signoffs=signoffs)
         self.job = dict(job_id='job-injected', attempt=1, claim_id=self.claim, state='launched',
-                        persona='builder' if scenario == 'INJ-06' else 'reviewer',
+                        persona='builder' if scenario == 'INJ-06' else ('gate' if scenario == 'INJ-10' else 'reviewer'),
                         agent_harness='claude' if scenario == 'INJ-06' else 'local',
                         agent_model='claude-haiku-5-5' if scenario == 'INJ-06' else 'gate')
         self.answers[' '.join(STATUS)] = ok_json({'claims': [claim_view(
@@ -2888,6 +2888,11 @@ sys.exit(value.get('rc', 0))
                      'install': {}, 'release': {}, 'restore': {},
                      'readback': [{'body': {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']]}},
                                   {'body': self.final}]}
+        if scenario == 'INJ-10':
+            reviewer = dict(job_id='job-reviewer', attempt=1, claim_id=self.claim,
+                            persona='reviewer', state='terminal', terminal_collected=1)
+            self.final['jobs'].append(reviewer)
+            self.spec['readback'][0]['body']['jobs'].append(reviewer)
 
     def execute(self, scenario):
         (self.root / 'injection-spec.json').write_text(json.dumps(self.spec))
@@ -2947,6 +2952,24 @@ sys.exit(value.get('rc', 0))
 
     def docker_calls(self):
         return [json.loads(line) for line in (self.root / 'injection-calls.jsonl').read_text().splitlines()]
+
+    def test_inj10_waits_for_collected_reviewer_but_keeps_candidate_test_lease_live(self):
+        self.prepare('INJ-10')
+        reviewer = dict(job_id='review-1', attempt=1, claim_id=self.claim,
+                        persona='reviewer', state='launched', terminal_collected=0)
+        gate = dict(job_id='gate-1', attempt=1, claim_id=self.claim, persona='gate',
+                    agent_harness='local', agent_model='gate', state='launched')
+        status = {'claims': [claim_view(self.claim, lane='lane-7',
+                                        running=['review-1', 'gate-1'])]}
+        data = {'jobs': [reviewer, gate],
+                'leases': [dict(job_id='gate-1', attempt=1, pool='candidate_test', released_seq=None)],
+                'logs': {'gate-1@1': 'M5 INJ-10 ready gate-1@1'}}
+        self.assertIsNone(self.module._injection_job('INJ-10', self.claim, status, data))
+        reviewer.update(state='terminal', terminal_collected=1)
+        status['claims'] = [claim_view(self.claim, lane='lane-7', running=['gate-1'])]
+        self.assertEqual(self.module._injection_job('INJ-10', self.claim, status, data), gate)
+        data['leases'][0]['released_seq'] = 99
+        self.assertIsNone(self.module._injection_job('INJ-10', self.claim, status, data))
 
     def test_m5_inj06_selection_mismatch_rejected_history_only(self):
         self.prepare('INJ-06')
@@ -3411,6 +3434,11 @@ sys.exit(value.get('rc', 0))
         self.answers['exec drain status --json'] = ok_json({'active_jobs':0,'pending_git_operations':0})
         ready = {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']],
                  'logs': {'job-injected@1': 'M5 ' + scenario + ' ready job-injected@1'}}
+        if scenario == 'INJ-10':
+            reviewer = dict(job_id='job-reviewer', attempt=1, claim_id=self.claim,
+                            persona='reviewer', state='terminal', terminal_collected=1)
+            ready['jobs'].append(reviewer)
+            self.final['jobs'].append(reviewer)
         if scenario == 'INJ-08':
             self.spec.update({'build-info': {'body': {'path': '/claim/m5-inj/INJ-08/' + self.claim + '/thala-core',
                 'source_tree': 'b' * 40, 'release': '0123456789abcdef', 'sha256': 'c' * 64,
@@ -5775,7 +5803,7 @@ key = ' '.join(argv)"""))
             expected_target_commit=self.move,result_tree='f'*40,created_seq=60))
         self.final['candidates'] = [dict(candidate_id='source-1',claim_id=self.claim,work_diff_id='diff'),
             dict(candidate_id='source-2',claim_id=self.claim,work_diff_id='diff',base_commit=self.move,
-                 accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','from':'source-1','new_base':self.move}}))]
+                 accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','data':{'from':'source-1','new_base':self.move}}}))]
         job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,terminal_collected=1)
         self.final.update(closure='done',target=self.merged,target_marker='M5 target movement',parents=[self.move,'9'*40],jobs=self.final['jobs']+[job],
             results=[dict(job_id='verify-2',attempt=1,acceptance='applied',outcome='completed')],
@@ -5824,6 +5852,8 @@ key = ' '.join(argv)"""))
             lambda d:d['evidence'][0].update(subject_id='ship-1'),
             lambda d:d['evidence'][0].update(origin_job_id='another-claim-job'),
             lambda d:d['evidence'][0].update(created_seq=39),
+            lambda d:d['candidates'][1].update(lineage_json=json.dumps({'origin':{'kind':'resync','from':'source-1','new_base':self.move}})),
+            lambda d:d['candidates'][1].update(lineage_json=json.dumps({'origin':{'kind':'resync','data':{'from':'wrong-source','new_base':self.move}}})),
             lambda d:d['approvals'].append(dict(d['approvals'][0],decision_id='renewed')),
             lambda d:d['jobs'].pop(0)]
         for change in mutations:
@@ -6875,6 +6905,8 @@ class LostJobsMeasurementTests(unittest.TestCase):
             body['members'][0]['jobs'].clear()
         elif scenario == 'INJ-09':
             body['jobs'] = [job for job in body['jobs'] if job['job_id'] != 'build-1']
+        elif scenario == 'INJ-10':
+            body['jobs'] = [job for job in body['jobs'] if job['job_id'] == 'job-reviewer']
         else:
             body['jobs'].clear()
 
@@ -6949,7 +6981,7 @@ class LostJobsMeasurementTests(unittest.TestCase):
         self.assertEqual(row['lost_jobs'], 1)
 
     def test_unreadable_after_set_counts_every_job_and_never_passes(self):
-        expected = {'INJ-04': 3, 'INJ-05': 2}
+        expected = {'INJ-04': 3, 'INJ-05': 2, 'INJ-10': 2}
         for scenario in self.SCENARIOS:
             with self.subTest(scenario=scenario):
                 test = self.script_with_last_read(scenario, lambda test: {'rc': 1})

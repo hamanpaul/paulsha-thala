@@ -990,6 +990,16 @@ print(json.dumps(rows, separators=(',',':')))
 def _injection_job(scenario, claim, status, data):
     view = _claim_view(status, claim)
     running = view.get('running_jobs', []) if view else []
+    if scenario == 'INJ-10':
+        reviewers = [j for j in data.get('jobs', [])
+                     if j.get('claim_id') == claim and j.get('persona') == 'reviewer']
+        # Inject only after review has been durably collected. Keep the target
+        # candidate-test job and lease live: that is the boundary the probe
+        # must hold while the concurrent fence operation is exercised.
+        if not reviewers or any(j.get('state') != 'terminal' or j.get('terminal_collected') != 1
+                                or {'job': j.get('job_id'), 'attempt': j.get('attempt')} in running
+                                for j in reviewers):
+            return None
     for job in data.get('jobs', []):
         if job.get('claim_id') != claim or job.get('state') != 'launched' \
                 or {'job': job['job_id'], 'attempt': job['attempt']} not in running:
@@ -2743,7 +2753,7 @@ def _target_converged(claim,before,after,moved):
         old=next(c for c in after['candidates'] if c['candidate_id']==old_ship['source_candidate_id'])
         origin=json.loads(source['lineage_json'])['origin']
         if source['base_commit']!=moved or source['work_diff_id']!=old['work_diff_id'] \
-                or origin!={'kind':'resync','from':old['candidate_id'],'new_base':moved}:
+                or origin!={'kind':'resync','data':{'from':old['candidate_id'],'new_base':moved}}:
             return False
         resync=next(r for r in ops if r['kind']=='resync' and r['result_kind']=='succeeded'
                     and r['result_candidate_id']==source['candidate_id'] and r['expected_target_commit']==moved)

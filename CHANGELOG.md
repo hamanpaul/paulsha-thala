@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- Require INJ-10's reviewer result to be terminal and collected before injecting at the live candidate-test lease boundary; parse Resync lineage using its canonical tagged shape.
 - Preserve the original Resync candidate-ref creator when a successful CreateCandidateRef confirms the same live ref.
 - Fix the F-GC2 fixture claim target so the managed repo snapshot is available for the active-job refusal check.
 - Wait for the GC2 managed target-tip snapshot before asserting the active-job gc-readback refusal.

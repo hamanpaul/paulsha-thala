@@ -420,15 +420,6 @@ def _claim_view(status: dict, claim: str):
     return None
 
 
-def _inj02_reject_collected(readback: dict) -> bool:
-    """An applied answer request plus its Reject decision proves Core collection."""
-    requests = readback.get("answer_requests", [])
-    decisions = readback.get("decisions", [])
-    return (bool(requests)
-            and requests[-1].get("outcome") == "applied"
-            and any(item.get("kind") == "reject" for item in decisions))
-
-
 def _inj02_converged(readback: dict, drain: dict) -> bool:
     """Use durable closure and drain facts, while requiring every owned job collected."""
     jobs = readback.get("jobs", [])
@@ -1584,28 +1575,6 @@ def _run_recovery(args, ctl):
                 raise _Failure('本注入 claim 的 job／merge 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
         if args.scenario == 'INJ-02':
-            final = call('readback')
-            for index, question in enumerate(final.get('questions', [])):
-                if isinstance(question, dict) and question.get('reject_or_adjust_authorization') == 'form_ship_candidate':
-                    answer = f'/claim/m5-inj/{args.scenario}/{claim}/reject.json'
-                    code, heading, _ = _ctl(ctl, 'exec', 'decide', '--claim', claim,
-                                            '--question', str(index), '--answer', answer)
-                    if code or heading != OK_HEADING:
-                        raise _Failure('INJ-02 拒絕 ship-candidate 授權問題失敗')
-                    answer_deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
-                    while True:
-                        answered = call('readback')
-                        if _inj02_reject_collected(answered):
-                            break
-                        if time.monotonic() >= answer_deadline:
-                            print('INJ-02 answer receipt summary ' + json.dumps({
-                                'questions': answered.get('questions'),
-                                'answer_requests': answered.get('answer_requests'),
-                                'decisions': answered.get('decisions'),
-                            }, ensure_ascii=False, sort_keys=True), flush=True)
-                            raise _Failure('INJ-02 拒絕答案未由 Core 收取')
-                        time.sleep(POLL_INTERVAL_S)
-                    break
             current = _claim_view(_status(ctl), claim) or {}
             if current.get('closed') is not True:
                 code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')

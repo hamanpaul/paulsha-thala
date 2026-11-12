@@ -825,16 +825,6 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual({k for k, v in cases.items() if v.requires_no_cohort_active},
                          {"INJ-02", "INJ-03", "INJ-04"})
 
-    def test_inj02_reject_collection_uses_applied_request_and_reject_decision(self):
-        collected = {"answer_requests": [{"outcome": "applied"}],
-                     "decisions": [{"kind": "reject"}],
-                     "questions": [{"reject_or_adjust_authorization": "form_ship_candidate"}]}
-        self.assertTrue(self.module._inj02_reject_collected(collected))
-        self.assertFalse(self.module._inj02_reject_collected(
-            {"answer_requests": [{"outcome": "pending"}], "decisions": [{"kind": "reject"}]}))
-        self.assertFalse(self.module._inj02_reject_collected(
-            {"answer_requests": [{"outcome": "applied"}], "decisions": [{"kind": "plan_adopted"}]}))
-
     def test_inj02_convergence_uses_durable_closure_and_drain_facts(self):
         readback = {"closure": "reject", "jobs": [
             {"state": "terminal", "terminal_collected": 1},
@@ -3790,11 +3780,8 @@ class RecoveryMaterialTests(unittest.TestCase):
         self.assertNotIn("Path('/claim/m5-inj/active')", pi_wrapper.read_text())
         recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
         self.assertIn("('INJ-02', 'INJ-03')", recovery_source)
-        self.assertIn("reject.json", recovery_source)
-        self.assertIn("'reject': {'reason':", recovery_source)
-        self.assertIn("'SELECT request_id, origin, outcome, requested_seq, processed_seq FROM answer_requests '", recovery_source)
-        self.assertIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
-        self.assertIn("拒絕答案未由 Core 收取", Path(__file__).with_name('m5_trial_driver.py').read_text())
+        self.assertNotIn("reject.json", recovery_source)
+        self.assertNotIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("'/comm').read_text()", recovery_source)
         self.assertNotIn("'/exe').resolve()", recovery_source)
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']
@@ -3992,6 +3979,7 @@ class RecoveryDriverTests(unittest.TestCase):
         operations = [r['argv'][-1] for r in self.docker_calls()]
         self.assertLess(operations.index('kill-daemon'), operations.index('release'))
         self.assertIn('restore', operations)
+        self.assertFalse(any(call[:2] == ['exec', 'decide'] for call in self.calls()))
         self.assertTrue(self.records()[0]['witness_consistent'])
         self.assertTrue(self.records()[0]['operator_audit_clean'])
         self.assertEqual(self.records()[0]['lost_jobs'], 0)

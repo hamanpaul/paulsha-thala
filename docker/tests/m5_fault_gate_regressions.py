@@ -3438,7 +3438,7 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
         self.home = self.root / 'home'
         self.home.mkdir()
 
-    def launch(self, goal, persona='builder', job='job-1@1', args=None):
+    def launch(self, goal, persona='builder', job='j-0000000000000001@1', args=None):
         prompt = f'# Goal\n{goal}\n\n# Stage\npersona: {persona}\nstage: build\n'
         env = {'PATH': os.defpath, 'HOME': str(self.home), 'THALA_JOB': job,
                'THALA_FAKE_SCENARIO': '/must-not-leak'}
@@ -3455,17 +3455,17 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
                          str(self.module.ROOT / 'INJ-06' / self.value['claim'] / 'release'))
         self.assertFalse(own['scenario']['paid_call'])
         self.assertNotIn('observed_agent_model', json.loads((self.home / 'payload.json').read_text()))
-        for goal, job in [('cohort-claim', 'job-2@1'), (self.value['claim'], ''),
-                          (self.value['claim'], 'job-3@1')]:
+        for goal, job in [('cohort-claim', 'j-0000000000000002@1'),
+                          (self.value['claim'], ''), (self.value['claim'], 'malformed@1')]:
             with self.subTest(goal=goal, job=job):
                 self.assertIsNone(self.launch(goal, job=job)['scenario'])
-        mismatch_goal = self.launch('different prompt wording', job='job-1@1')
-        self.assertEqual(mismatch_goal['scenario']['model'], 'claude-sonnet-5-5')
+        mismatch_goal = self.launch('different prompt wording')
+        self.assertIsNone(mismatch_goal['scenario'])
         self.assertIsNone(self.launch(self.value['claim'], args=['--version'])['scenario'])
         planner = self.launch(self.value['claim'], persona='planner')['scenario']
         self.assertEqual(planner['model'], 'claude-haiku-5-5')
         self.assertEqual(planner['payload']['claim'], self.value['claim'])
-        self.module.release(dict(self.value, job='job-1@1'))
+        self.module.release(dict(self.value, job='j-0000000000000001@1'))
         self.module.restore(self.value)
         self.assertEqual(self.wrapper.read_bytes(), self.before)
         self.assertFalse((self.module.ROOT / 'active').exists())
@@ -3491,7 +3491,7 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
         self.assertIn('release', builder['write_content'])
         self.assertEqual(builder['git_actions'][0], ['add', 'm5_inj_candidate.py'])
         self.assertNotIn('write_file', self.launch(self.value['claim'], persona='reviewer')['scenario'])
-        self.assertIsNone(self.launch('unrelated', job='job-2@1')['scenario'])
+        self.assertIsNone(self.launch('unrelated', job='j-0000000000000002@1')['scenario'])
 
     def test_install_failure_and_nested_injection_preserve_existing_wrapper(self):
         self.module.install(dict(self.value))
@@ -3699,7 +3699,7 @@ class RecoveryMaterialTests(unittest.TestCase):
         builder = self.launch(self.value['claim'])['scenario']
         self.assertEqual(builder['write_content'], 'raise SystemExit(0)\n')
         self.assertNotIn('wait_for_release_file', builder)
-        for goal, job in [('other','job-2@1'), (self.value['claim'],'')]:
+        for goal, job in [('other','j-0000000000000002@1'), (self.value['claim'],'')]:
             self.assertIsNone(self.launch(goal,persona='reviewer',job=job)['scenario'])
         recovery.restore(self.value)
         self.assertEqual(self.wrapper.read_bytes(), self.before)
@@ -4541,6 +4541,7 @@ class HotUpgradeMaterialTests(unittest.TestCase):
     def test_batch_shim_scopes_all_three_plans_and_only_holds_their_builders(self):
         hot=self.hot()
         claims=['inject-inj-04-r1'+suffix for suffix in ('','-2','-3')]
+        job_ids=['j-0000000000000001','j-0000000000000002','j-0000000000000003']
         value=dict(self.value,claim=claims[0],scenario='INJ-04',claims=claims,
                    plans={c:dict(claim=c,id='plan-'+c) for c in claims},probe='raise SystemExit(0)\n')
         with sqlite3.connect(self.shim_db) as db:
@@ -4551,22 +4552,23 @@ class HotUpgradeMaterialTests(unittest.TestCase):
         def launch(claim,persona='builder',job=None):
             if job is None:
                 index = claims.index(claim) if claim in claims else 0
-                job = ('own' if index == 0 else f'own-{index + 1}') + '@1'
+                job = job_ids[index] + '@1'
             env=dict(PATH=os.defpath,HOME=str(self.home),THALA_JOB=job,THALA_FAKE_SCENARIO='must-not-leak')
             result=subprocess.run([str(self.wrapper),'-p','--model','claude-haiku-5-5'],
                 input=f'# Goal\n{claim}\n\n# Stage\npersona: {persona}\nstage: build\n',
                 env=env,text=True,capture_output=True,check=True)
             return json.loads(result.stdout.splitlines()[-1])['scenario']
         for index,c in enumerate(claims):
-            builder=launch(c,job=('own' if index == 0 else f'own-{index + 1}')+'@1')
+            builder=launch(c,job=job_ids[index]+'@1')
             self.assertEqual(builder['model'],'claude-haiku-5-5')
             self.assertFalse(builder['paid_call'])
             self.assertTrue(builder['wait_for_release_file'].endswith('/INJ-04/'+claims[0]+'/release'))
             self.assertEqual(builder['write_content'],'raise SystemExit(0)\n')
-            job=('own' if index == 0 else f'own-{index + 1}')+'@1'
+            job=job_ids[index]+'@1'
             self.assertEqual(launch(c,'planner',job)['payload']['claim'],c)
             self.assertNotIn('wait_for_release_file',launch(c,'reviewer',job))
-        for claim,job in [('cohort','other@1'),(claims[0]+'-other','unknown@1'),(claims[0],'')]:
+        for claim,job in [('cohort','j-0000000000000004@1'),
+                          (claims[0]+'-other','j-0000000000000005@1'),(claims[0],'')]:
             self.assertIsNone(launch(claim,job=job), f'{claim} with {job}')
         self.module.release(value)
         self.assertTrue(Path(value['release']).is_file())

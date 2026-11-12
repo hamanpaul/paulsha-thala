@@ -2868,12 +2868,13 @@ sys.exit(value.get('rc', 0))
         self.answers['exec drain --reason operator'] = ok_text('drained')
         if scenario in ('INJ-06', 'INJ-07'):
             self.answers['exec intervene unclassified'] = [
-                ok_text('未分類的營運動作 2 筆（以 --classify OP 歸類）：\n'
-                        'op-cancel\tcommand=exec cancel\tflags=\tcandidates=manual_retry,takeover\n'
-                        'op-drain\tcommand=exec drain\tflags=\tcandidates=manual_retry'),
+                *[ok_text('未分類的營運動作 1 筆（以 --classify OP 歸類）：\n'
+                          'op-drain\tcommand=exec drain\tflags=\tcandidates=manual_retry')
+                  for _ in range(2)],
+                ok_text('未分類的營運動作：無'),
+                ok_text('未分類的營運動作：無'),
                 ok_text('未分類的營運動作：無'),
             ]
-            self.answers['exec intervene unclassified --classify op-cancel --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('classified')
             self.answers['exec intervene unclassified --classify op-drain --claim ' + self.claim + ' --as manual_retry --reason WP18 B-3 已驗證收斂後的 fixture cleanup'] = ok_text('classified')
         self.spec = {'inspect': {'body': [{'Config': {'Labels': {'thala.flavor': 'ci-test'}}}]},
                      'install': {}, 'release': {}, 'restore': {},
@@ -2884,6 +2885,19 @@ sys.exit(value.get('rc', 0))
         (self.root / 'injection-spec.json').write_text(json.dumps(self.spec))
         self.module.PRECONDITION_TIMEOUT_S = 0.02
         self.module.CONVERGENCE_TIMEOUT_S = 0.02
+        if scenario in ('INJ-06', 'INJ-07'):
+            audit = self.host_root / 'audit' / 'ops.jsonl'
+            audit.parent.mkdir(parents=True, exist_ok=True)
+            audit.write_text(json.dumps({'op_id':'before-drain','command':'exec submit'}) + '\n')
+            original = self.module._ctl
+            def record_drain(ctl, *args):
+                result = original(ctl, *args)
+                if args == ('exec', 'drain', '--reason', 'operator'):
+                    with audit.open('a') as target:
+                        target.write(json.dumps({'op_id':'op-drain','command':'exec drain'}) + '\n')
+                return result
+            with patch.object(self.module, '_ctl', side_effect=record_drain):
+                return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
         return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
 
     def docker_calls(self):
@@ -2899,9 +2913,6 @@ sys.exit(value.get('rc', 0))
         self.assertTrue(record['witness_consistent'])
         self.assertTrue(record['operator_audit_clean'])
         self.assertIn(DOCTOR, self.calls())
-        self.assertIn(['exec', 'intervene', 'unclassified', '--classify', 'op-cancel',
-                       '--as', 'manual_retry', '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup'],
-                      self.calls())
         self.assertIn(['exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
                        self.claim, '--as', 'manual_retry', '--reason',
                        'WP18 B-3 已驗證收斂後的 fixture cleanup'], self.calls())
@@ -3166,6 +3177,9 @@ sys.exit(value.get('rc', 0))
     def test_convergence_checks_follow_exit_gate_and_record_before_stop(self):
         # Case 1: exit-gate fails -> witness/ops not checked, recorded before stop
         self.prepare('INJ-06')
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(json.dumps({'op_id':'before-drain','command':'exec submit'}) + '\n')
         self.answers[' '.join(DOCTOR)] = refused(json.dumps({'verdict': {'fail': {'reasons': ['residual']}}}))
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
@@ -3181,6 +3195,9 @@ sys.exit(value.get('rc', 0))
         # Case 2: exit-gate passes, but witness fails -> follows exit-gate, recorded before stop
         self.setUp()
         self.prepare('INJ-06')
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(json.dumps({'op_id':'before-drain','command':'exec submit'}) + '\n')
         self.answers['exec doctor --json'] = ok_json({
             'entries': [{'kind': 'state_witness_mismatch', 'claim': None, 'job': None,
                          'detail': 'error: state witness 不符：specs'}]})
@@ -3779,7 +3796,8 @@ class RecoveryMaterialTests(unittest.TestCase):
         self.assertIn(self.value['claim'], pi_wrapper.read_text())
         self.assertNotIn("Path('/claim/m5-inj/active')", pi_wrapper.read_text())
         recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
-        self.assertIn("('INJ-02', 'INJ-03')", recovery_source)
+        self.assertIn("scenario.get('scenario') == 'INJ-02'", recovery_source)
+        self.assertNotIn("scenario.get('scenario') in ('INJ-02', 'INJ-03')", recovery_source)
         self.assertNotIn("reject.json", recovery_source)
         self.assertNotIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("'/comm').read_text()", recovery_source)
@@ -3898,7 +3916,8 @@ INSERT INTO claims VALUES ('own','done');
                                   text=True,capture_output=True,timeout=5)
         self.assertEqual(json.loads(run('volume','inspect','thala-state').stdout),['volume','inspect','owned-state'])
         self.assertNotEqual(run('volume','create','thala-state').returncode,0)
-        self.assertNotEqual(run('run','--mount','type=volume,src=thala-state,dst=/state').returncode,0)
+        self.assertEqual(run('run','--mount','type=volume,src=thala-state,dst=/state').returncode,0)
+        self.assertNotEqual(run('run','--mount','type=volume,src=thala-git,dst=/git').returncode,0)
         self.assertEqual(run('start','owned').returncode,0)
 
 
@@ -3912,6 +3931,52 @@ class RecoveryDriverTests(unittest.TestCase):
     records = TrialDriverTests.records
     docker_calls = InjectionDriverTests.docker_calls
     execute = InjectionDriverTests.execute
+
+    def test_recovery_final_approval_is_owner_signed_and_kind_checked(self):
+        audit = ('未分類的營運動作 1 筆：\n'
+                 'op-decide\tcommand=exec decide\tflags=--claim,--question,--answer\t'
+                 'candidates=final_approval,spec_question_answer')
+        none = '未分類的營運動作：無'
+        ctl_calls = []
+        def ctl(_ctl, *args):
+            ctl_calls.append(args)
+            if args == ('exec', 'intervene', 'unclassified'):
+                return (0, 'OK thala 命令完成', audit if len(ctl_calls) == 1 else none)
+            return (0, 'OK thala 命令完成', '已分類')
+        with patch.object(self.module, '_ctl', side_effect=ctl), \
+             patch.object(self.module, '_unclassified_ops', side_effect=[
+                 {'op-decide':'exec decide'}, {}]):
+            self.module._classify_recovery_ops(str(self.ctl), 'inject-inj-03-r1',
+                                                owned_ids={'op-decide'}, signoff='so-inj-03')
+        self.assertIn(('exec', 'intervene', 'unclassified', '--classify', 'op-decide', '--as',
+                       'final_approval', '--signoff', 'so-inj-03',
+                       '--reason', 'WP18 B-3 fixture 已驗證的 exec decide'), ctl_calls)
+
+    def test_restart_proxy_remaps_only_owned_mounts_before_guard(self):
+        docker = self.root / 'docker-probe'
+        docker.write_text('#!' + sys.executable + '\nimport sys\nprint("\\n".join(sys.argv[1:]))\n')
+        docker.chmod(0o700)
+        proxy = self.root / 'docker'
+        proxy.write_text(self.module.RESTART_DOCKER.replace('@PYTHON@', sys.executable)
+                         .replace('@MAPPING@', repr({'thala-state':'owned-run-state',
+                                                     'thala-m5-case-skills':'thala-m5-case-skills'}))
+                         .replace('@DOCKER@', repr(str(docker))))
+        proxy.chmod(0o700)
+        owned = subprocess.run([str(proxy), 'run', '--mount',
+                                'type=volume,src=thala-state,dst=/state'],
+                               capture_output=True, text=True, check=False)
+        self.assertEqual(owned.returncode, 0, owned.stderr)
+        self.assertIn('src=owned-run-state,dst=/state', owned.stdout)
+        case_owned = subprocess.run([str(proxy), 'run', '--mount',
+                                     'type=volume,src=thala-m5-case-skills,dst=/skills'],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(case_owned.returncode, 0, case_owned.stderr)
+        self.assertIn('src=thala-m5-case-skills,dst=/skills', case_owned.stdout)
+        canonical = subprocess.run([str(proxy), 'run', '--mount',
+                                    'type=volume,src=thala-git,dst=/git'],
+                                   capture_output=True, text=True, check=False)
+        self.assertNotEqual(canonical.returncode, 0)
+        self.assertIn('refuses canonical volume mounts', canonical.stderr)
 
     def prepare(self, scenario):
         InjectionDriverTests.prepare(self, scenario)
@@ -3990,17 +4055,38 @@ class RecoveryDriverTests(unittest.TestCase):
 
     def test_m5_inj03_container_restart_after_merge_intent_reuses_intent(self):
         self.prepare('INJ-03')
+        status_rows = self.answers[' '.join(STATUS)]
+        status_rows[-1] = ok_json({'claims': [claim_view(self.claim, lane='lane-7', running=[])],
+                                   'active_jobs': None})
+        restart = 'op-up\tcommand=up\tflags=--resume-fresh,--installer-run\tcandidates=manual_retry'
+        none = ok_text('未分類的營運動作：無')
+        self.answers['exec intervene unclassified'] = [
+            *[ok_text('未分類的營運動作 1 筆：\n' + restart) for _ in range(2)],
+            none,
+            none,
+            none,
+        ]
+        self.answers['exec intervene unclassified --classify op-up --claim ' + self.claim + ' --as manual_retry --reason WP18 B-3 fixture 已驗證的 up'] = ok_text('已分類')
         real_run = subprocess.run
         ctl_environments = []
+        audit = self.host_root / 'audit' / 'ops.jsonl'
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(json.dumps({'op_id':'before-up','command':'exec submit'}) + '\n')
         def capture_ctl_environment(argv, *args, **kwargs):
             if argv and argv[0] == str(self.ctl) and argv[1:2] == ['up']:
                 ctl_environments.append(kwargs.get('env', {}))
+                result = real_run(argv, *args, **kwargs)
+                with audit.open('a') as target:
+                    target.write(json.dumps({'op_id':'op-up','command':'up'}) + '\n')
+                return result
             return real_run(argv, *args, **kwargs)
         with patch.object(subprocess, 'run', side_effect=capture_ctl_environment):
             rc, output = self.execute('INJ-03')
         self.assertEqual(rc, 0, output)
         self.assertIn(['kill', 'ci-injection'], [r['argv'] for r in self.docker_calls()])
         self.assertIn(['up','--resume-fresh','--installer-run','owned-run'], self.calls())
+        self.assertIn(['exec','intervene','unclassified','--classify','op-up','--claim',self.claim,
+                       '--as','manual_retry','--reason','WP18 B-3 fixture 已驗證的 up'], self.calls())
         self.assertEqual(len(ctl_environments), 1)
         self.assertEqual(ctl_environments[0].get('THALA_CLAUDE_BIN'), '/claim/m5-inj/claude')
         self.assertEqual(ctl_environments[0].get('THALA_PI_BIN'), '/claim/m5-inj/pi')
@@ -4078,6 +4164,8 @@ class RecoveryDriverTests(unittest.TestCase):
                 self.assertNotIn('OK INJ-',output)
                 self.assertEqual(len(self.records()),1)
                 self.assertIn(DOCTOR,self.calls())
+                if failure == 'up':
+                    self.assertIn("stdout='FAILED up", output)
                 if failure in ('kill-daemon','up'):
                     self.assertNotIn('restore',[row['argv'][-1] for row in self.docker_calls()])
 

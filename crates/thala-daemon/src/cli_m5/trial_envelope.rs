@@ -51,6 +51,7 @@ struct EnvelopeRowUsage {
     view: EnvelopeUsageView,
     thala_used: u64,
     control_used: u64,
+    trial_estimated_jobs: usize,
     trial_over: bool,
 }
 
@@ -61,6 +62,7 @@ struct EnvelopeRowUsage {
 /// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** token 計量列（fail-closed）。
 /// - `control_samples`：對照臂樣本。只計 `DirectSubagent`，且必須恰對到一列（harness，以及列有 model 時的 model）。
 ///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。`Unobservable` 用配對 issue 的持久預留上限估計；缺預留 → `REFUSED`。
+/// - 試跑臂 `Unobservable` 依凍結的 route `tokens_per_job_p90`（無效時回退全域值）估計。
 ///
 /// 回傳本 tick 算出的每列觀測；節流未到期時不寫列，但仍回傳算出的值，且暫停判定每 tick 都執行。
 /// 無 active 凍結 → 回空（沒有包絡可觀測）。對照臂歸屬先於任何寫入。
@@ -239,7 +241,7 @@ fn read_control_group_report(
                     && limit.model == row.view.model
             })
             .ok_or_else(|| StoreError::InvalidData("REFUSED：對照臂包絡列不存在".into()))?;
-        let (_, limit) = usage_and_limit(limit, &[], 0)?;
+        let (_, limit) = usage_and_limit(limit, &[], 0, &freeze.envelope)?;
         used_bp = used_bp.max(basis_points(row.control_used, limit)?);
     }
     thala_store::write::record_control_group_report(
@@ -630,7 +632,18 @@ fn calculate_rows(
             continue;
         }
         let records = usage_records_for(&usage, row, &freeze.envelope.per_harness)?;
-        let (mut thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        let (mut thala_used, limit) = usage_and_limit(row, &records, 0, &freeze.envelope)?;
+        let trial_estimated_jobs = if matches!(
+            row.limit,
+            EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_)
+        ) {
+            records
+                .iter()
+                .filter(|record| record.source == UsageSourceKind::Unobservable)
+                .count()
+        } else {
+            0
+        };
         // §9.6：Requests 以凍結後的試跑 job 數計，每 job 以預留上限（1 request）計，
         // 與 preflight 估算同口徑；已派出但未收取、沒有 usage 列的 job 也要計入。
         if matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
@@ -691,6 +704,7 @@ fn calculate_rows(
             view,
             thala_used,
             control_used,
+            trial_estimated_jobs,
             trial_over,
         });
     }
@@ -1031,6 +1045,12 @@ fn format_status(
             condition_label(row.view.condition),
         ));
         lines.push(format!("arm=thala used={}", row.thala_used));
+        if row.trial_estimated_jobs > 0 {
+            lines.push(format!(
+                "arm=thala estimated_jobs={}",
+                row.trial_estimated_jobs
+            ));
+        }
         lines.push(format!("arm=control used={}", row.control_used));
         let estimated = samples
             .iter()
@@ -1186,6 +1206,7 @@ fn usage_and_limit(
     row: &HarnessEnvelopeRecord,
     records: &[&UsageRecord],
     extra_usage_kilo_tokens: u64,
+    envelope: &TrialEnvelopeRecord,
 ) -> Result<(u64, u64), StoreError> {
     let limit = match row.limit {
         EnvelopeLimitKind::KiloTokens(limit) | EnvelopeLimitKind::Requests(limit) => limit,
@@ -1195,19 +1216,48 @@ fn usage_and_limit(
         EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => records
             .iter()
             .try_fold(extra_usage_kilo_tokens, |used, record| {
-                trial_units(record).map(|units| used.saturating_add(units))
+                trial_units(record, row, envelope).map(|units| used.saturating_add(units))
             })?,
         EnvelopeLimitKind::Requests(_) => records.len() as u64,
     };
     Ok((used, limit))
 }
 
-fn trial_units(record: &UsageRecord) -> Result<u64, StoreError> {
+fn trial_units(
+    record: &UsageRecord,
+    row: &HarnessEnvelopeRecord,
+    envelope: &TrialEnvelopeRecord,
+) -> Result<u64, StoreError> {
     usage_units(BudgetUnitKind::KiloTokens, record)
         .map(|units| units.0)
-        .ok_or_else(|| {
-            StoreError::InvalidData("REFUSED：試跑臂用量不可觀測，規格未給包絡預留上限".into())
-        })
+        .map_or_else(
+            || {
+                route_tokens_per_job_p90(row, envelope)
+                    .map(|tokens| tokens.div_ceil(1_000))
+                    .ok_or_else(|| {
+                        StoreError::InvalidData(
+                            "REFUSED：試跑臂用量不可觀測，凍結檔缺少有效 tokens_per_job_p90 預留上限".into(),
+                        )
+                    })
+            },
+            Ok,
+        )
+}
+
+fn route_tokens_per_job_p90(
+    row: &HarnessEnvelopeRecord,
+    envelope: &TrialEnvelopeRecord,
+) -> Option<u64> {
+    let route = row.model.as_deref().and_then(|model| {
+        let harness = harness_tag(row.harness).ok()?;
+        envelope
+            .tokens_per_job_p90_by_route
+            .as_ref()
+            .and_then(|routes| routes.get(&format!("{harness}:{model}")))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|tokens| *tokens > 0)
+    });
+    route.or_else(|| envelope.tokens_per_job_p90.filter(|tokens| *tokens > 0))
 }
 
 /// 指定模型時精確查表；共用包絡以最保守的非零基準做可行性估計。
@@ -1248,7 +1298,11 @@ fn claude_model_units(
     let mut pools: std::collections::BTreeMap<AgentModel, (u64, u64)> = Default::default();
     for record in records {
         let pool = pools.entry(record.agent_model.clone()).or_default();
-        pool.0 = pool.0.saturating_add(trial_units(record)?);
+        let mut model_row = row.clone();
+        model_row.model = Some(record.agent_model.model.clone());
+        pool.0 = pool
+            .0
+            .saturating_add(trial_units(record, &model_row, envelope)?);
     }
     for sample in samples {
         if sample.arm == ArmKind::DirectSubagent && row_matches_sample(row, sample)? {

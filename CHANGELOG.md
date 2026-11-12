@@ -22,6 +22,7 @@
 - Read the Pi review hold's case scenario directly; the root-only active lock remains unreadable to the ordinary harness UID.
 - Verify the recovery target through readable `/proc/<pid>/comm`, avoiding a CAP_SYS_PTRACE dependency when checking another UID's daemon.
 - Hold the routed Pi reviewer during both INJ-02 and INJ-03 so restart injection meets the intended running-reviewer precondition.
+- Price unobservable trial usage from frozen route p90 reservations, fall back to the frozen global p90, and report estimated trial jobs.
 
 ### Added
 - M5 WP18 B-3：GC fault fixtures 先以原始 image source tree 產生凍結包，再加入 unit gate 測試提交，避免測試用 gate 改動破壞凍結包基準。

@@ -1331,6 +1331,8 @@ fn freeze() -> MeasurementFreezeRecord {
         tier_set_digest: Digest([3; 32]),
         command_map: Vec::new(),
         envelope: TrialEnvelopeRecord {
+            tokens_per_job_p90: None,
+            tokens_per_job_p90_by_route: None,
             per_harness: vec![HarnessEnvelopeRecord {
                 harness: thala_domain::agent::HarnessKind::Pi,
                 model: Some("gemini-4-argon".into()),

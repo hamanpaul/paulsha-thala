@@ -1574,6 +1574,22 @@ def _run_recovery(args, ctl):
             if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs') == 0:
                 break
             if time.monotonic() >= deadline:
+                if args.scenario == 'INJ-02':
+                    final = call('readback')
+                    current = _claim_view(status, claim) or {}
+                    print('INJ-02 closure summary ' + json.dumps({
+                        'claim': {name: current.get(name) for name in
+                                  ('closed', 'running_jobs', 'pending_answers')},
+                        'active_jobs': status.get('active_jobs'),
+                        'jobs': [{name: row.get(name) for name in
+                                  ('job_id', 'attempt', 'persona', 'state', 'terminal_collected')}
+                                 for row in final.get('jobs', [])],
+                        'closure': final.get('closure'),
+                        'results': [{name: row.get(name) for name in
+                                     ('job_id', 'attempt', 'outcome', 'acceptance', 'payload_json')}
+                                    for row in final.get('results', [])],
+                        'evidence_count': len(final.get('evidence', [])),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('注入 claim 尚未結案／收取')
             time.sleep(POLL_INTERVAL_S)
         rc = 0

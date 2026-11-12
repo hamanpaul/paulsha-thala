@@ -38,3 +38,4 @@
 - M5 WP18 B-3：試跑臂不可觀測用量依凍結 route p90 預留計價，無效時回退凍結全域 p90，並輸出估計 job 數；兩者皆無有效值時維持拒絕。
 - M5 WP18 B-3：INJ-02 timeout 診斷補上 claim 範圍 candidates、candidate refs 與 reviewer payload；候選表不存在的最小唯讀 regression store 仍可讀回。
 - M5 WP18 B-3：Pi 假 reviewer 將結構化 findings 寫入 job 指定的 payload 檔，讓 recovery 測試走完整 evidence 收取契約。
+- M5 WP18 B-3：INJ-02 claim 收取逾時摘要列出 claim closure、active job、result 與 evidence 數量，定位 reviewer 已收取後仍未結案的原因。

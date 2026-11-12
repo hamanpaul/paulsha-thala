@@ -21,3 +21,4 @@
 - Fake injection 在成功收斂後分類本 case 的 cancel／drain 操作，保留其他未分類操作的 fail-closed 檢查。
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 - Set the GC2 fixture claim to the seeded managed repository and trial branch so Core can persist the required target snapshot.
+- Gate GC2's active-job assertion on a read-only confirmation that Core persisted the matching managed target-tip snapshot.

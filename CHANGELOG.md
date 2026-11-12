@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - Fix the F-GC2 fixture claim target so the managed repo snapshot is available for the active-job refusal check.
+- Wait for the GC2 managed target-tip snapshot before asserting the active-job gc-readback refusal.
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 
 ### Added

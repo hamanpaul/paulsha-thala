@@ -1782,7 +1782,7 @@ def gc_steps(case):
     head = (["image inspect"] * 2 + ["config"] + ["volume create"] * 6
             + ["boot", "init-ready", "stop", "rm", "prepare", "generate", "gc-material", "boot",
                "core-ready"]
-            + ["gc-jobs"] * 2)
+            + ["gc-jobs"] * 2 + ["gc-target-snapshot"])
     if case == "F-GC2":
         middle = ["gc-object", "gc-object", "gc-release", "gc-closed", "gc-branch",
                   "gc-object", "gc-object"]
@@ -1799,6 +1799,8 @@ class FaultGateGcHostTests(unittest.TestCase):
         source = FAULT_GATE.read_text(encoding="utf-8")
         self.assertIn('claim["repo"] = "repo"', source)
         self.assertIn('claim["target_branch"] = "m5-trial"', source)
+        self.assertIn('"gc-target-snapshot": gc_target_snapshot', source)
+        self.assertIn('self.wait_target_snapshot()', source)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1838,6 +1840,7 @@ class FaultGateGcHostTests(unittest.TestCase):
             "prepare": {"stdout": f"{case} base={'e' * 40} tree={self.tree}\nOK {case} prepare\n"},
             "core-ready": {"stdout": f"OK {case} core-ready\n"},
             "gc-jobs": {"stdout": f"{case} builders=1\nOK {case} gc-jobs\n"},
+            "gc-target-snapshot": {"stdout": f"{case} target_snapshot=true\nOK {case} gc-target-snapshot\n"},
             "gc-branch": {"stdout": f"{case} {self.module.GC_BRANCH}\nOK {case} gc-branch\n"},
             "gc-material": {"stdout": f"{case} claim={GC_CLAIM}\nOK {case} gc-material\n"},
             "gc-release": {"stdout": f"{case} builder released\nOK {case} gc-release\n"},

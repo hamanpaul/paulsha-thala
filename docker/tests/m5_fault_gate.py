@@ -839,6 +839,24 @@ def gc_jobs(case: str = "F-GC2") -> int:
     return _run_mode(case, "gc-jobs", body)
 
 
+def gc_target_snapshot(case: str = "F-GC2") -> int:
+    """Read the exact managed target-tip snapshot needed by gc-readback's claim doctor."""
+    def body():
+        database = STATE_DIR / "state.db"
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5,
+                                                isolation_level=None)) as connection:
+            row = connection.execute(
+                "SELECT body_json FROM snapshots s WHERE s.kind='git_target_tip' "
+                "AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id=s.snapshot_id) "
+                "AND json_extract(s.body_json, '$.git_target_tip.repo')=? "
+                "AND json_extract(s.body_json, '$.git_target_tip.branch')=? "
+                "ORDER BY s.observed_seq DESC LIMIT 1",
+                ("repo", "m5-trial"),
+            ).fetchone()
+        return f"target_snapshot={str(row is not None).lower()}"
+    return _run_mode(case, "gc-target-snapshot", body)
+
+
 def gc_closed(case: str = "F-GC2") -> int:
     """Read the claim's durable closure directly when its status projection is stale."""
     def body():
@@ -1619,6 +1637,13 @@ class _GcRun(_Inj12Run):
             return self.builders() == 1 and self.drain_status()["active_jobs"] == 1
         self.poll("builder job 未進入 running", ready)
 
+    def wait_target_snapshot(self) -> None:
+        def ready() -> bool:
+            result = self.exec("gc-target-snapshot")
+            return result.returncode == 0 and result.stdout.startswith(
+                f"{self.case} target_snapshot=true\n")
+        self.poll("managed repo target-tip snapshot 未同步", ready)
+
     def confirm_blocked(self) -> None:
         if self.builders() != 1:
             raise _Failure("drain 後 builder job 不在")
@@ -1741,6 +1766,7 @@ class _GcRun(_Inj12Run):
         self.wait("core-ready")
         self.submit_cohort()
         self.wait_running()
+        self.wait_target_snapshot()
         self.open_drain()
         self.confirm_blocked()
         oid = self.plant()
@@ -1968,7 +1994,8 @@ def aud6_fixture(release: str, test: str, case: str) -> int:
 
 CONTAINER_MODES = {"init-ready": init_ready, "prepare": prepare, "core-ready": core_ready,
                    "pause": pause, "inside": inside, "runtime-pids": runtime_pids,
-                   "gc-material": gc_material, "gc-jobs": gc_jobs, "gc-closed": gc_closed,
+                   "gc-material": gc_material, "gc-jobs": gc_jobs,
+                   "gc-target-snapshot": gc_target_snapshot, "gc-closed": gc_closed,
                    "gc-release": gc_release,
                    "gc-object": gc_object,
                    "gc-branch": gc_branch, "exit-gate": exit_gate}

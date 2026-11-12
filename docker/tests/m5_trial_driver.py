@@ -2723,6 +2723,15 @@ def _target_ready(claim,status,data):
         return False
 
 
+def _target_closed_and_collected(data,drain):
+    jobs=data.get('jobs')
+    return (data.get('closure')=='done' and isinstance(jobs,list) and bool(jobs)
+            and all(row.get('state')=='terminal' and row.get('terminal_collected')==1
+                    for row in jobs if isinstance(row,dict))
+            and all(isinstance(row,dict) for row in jobs)
+            and drain.get('active_jobs')==0 and drain.get('pending_git_operations')==0)
+
+
 def _target_converged(claim,before,after,moved):
     try:
         if after.get('target_marker')!='M5 target movement' or after['closure']!='done' or after['trial']!=before['trial'] or after['main']!=before['main'] \
@@ -2854,15 +2863,12 @@ def _run_target_movement(args,ctl):
             time.sleep(POLL_INTERVAL_S)
         deadline=time.monotonic()+CONVERGENCE_TIMEOUT_S
         while True:
-            status=_status(ctl);view=_claim_view(status,claim)
-            if view and view.get('closed') is True and not view.get('running_jobs') and status.get('active_jobs')==0:
+            after=call('readback')
+            drain=_drain_status(ctl)
+            if _target_closed_and_collected(after,drain):
                 break
             if time.monotonic()>=deadline:
-                after=call('readback')
-                try:
-                    drain=_drain_status(ctl)
-                except _Failure:
-                    drain={}
+                status=_status(ctl);view=_claim_view(status,claim)
                 print('INJ-09 closure wait ' + json.dumps({
                     'durable_closure': after.get('closure'),
                     'status_closed': view.get('closed') if view else None,

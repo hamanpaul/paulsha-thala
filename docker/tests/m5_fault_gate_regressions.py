@@ -5786,7 +5786,7 @@ key = ' '.join(argv)"""))
         ship = dict(ship_candidate_id='ship-1', claim_id=self.claim, source_candidate_id='source-1',
                     expected_target_commit=self.old, created_seq=30, result_tree='d'*40)
         approval = dict(decision_id='approval-1', claim_id=self.claim, kind='final_approval', created_seq=35)
-        self.ready = dict(jobs=[dict(job_id='build-1',attempt=1,claim_id=self.claim,terminal_collected=1)],
+        self.ready = dict(jobs=[dict(job_id='build-1',attempt=1,claim_id=self.claim,state='terminal',terminal_collected=1)],
             results=[], evidence=[], questions=[],
             git_operations=[op], ships=[ship], approvals=[approval], candidates=[],
             intents=[dict(operation_id='merge-1',expected_old=self.old,planned_commit='e'*40)],
@@ -5804,7 +5804,7 @@ key = ' '.join(argv)"""))
         self.final['candidates'] = [dict(candidate_id='source-1',claim_id=self.claim,work_diff_id='diff'),
             dict(candidate_id='source-2',claim_id=self.claim,work_diff_id='diff',base_commit=self.move,
                  accepted_seq=50,lineage_json=json.dumps({'origin':{'kind':'resync','data':{'from':'source-1','new_base':self.move}}}))]
-        job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,terminal_collected=1)
+        job = dict(job_id='verify-2',attempt=1,claim_id=self.claim,state='terminal',terminal_collected=1)
         self.final.update(closure='done',target=self.merged,target_marker='M5 target movement',parents=[self.move,'9'*40],jobs=self.final['jobs']+[job],
             results=[dict(job_id='verify-2',attempt=1,acceptance='applied',outcome='completed')],
             evidence=[dict(claim_id=self.claim,subject_kind='ship_candidate',subject_id='ship-2',
@@ -5815,7 +5815,9 @@ key = ' '.join(argv)"""))
                          commits={'body':dict(commit=self.move,old=self.old)})
         view=claim_view(self.claim,lane='lane-7')
         self.answers[' '.join(STATUS)] = [ok_json({'claims':[]}),ok_json({'claims':[view]}),
-            ok_json({'claims':[dict(view,closed=True)],'active_jobs':0})]
+            ok_json({'claims':[dict(view,closed=False,view_stale=True)]})]
+        self.answers['exec drain status --json'] = ok_json(
+            {'active_jobs':0,'pending_git_operations':0})
 
     def test_m5_inj09_target_moves_after_approval_resync_rebind(self):
         self.prepare()
@@ -5860,6 +5862,19 @@ key = ' '.join(argv)"""))
             with self.subTest(change=change):
                 data=json.loads(json.dumps(self.final));change(data)
                 self.assertFalse(self.module._target_converged(self.claim,self.ready,data,self.move))
+
+    def test_target_close_uses_durable_jobs_and_drain_when_status_view_is_stale(self):
+        self.prepare()
+        drain={'active_jobs':0,'pending_git_operations':0}
+        self.assertTrue(self.module._target_closed_and_collected(self.final,drain))
+        self.assertFalse(self.module._target_closed_and_collected(
+            dict(self.final,closure=None),drain))
+        uncollected=json.loads(json.dumps(self.final));uncollected['jobs'][0]['terminal_collected']=0
+        self.assertFalse(self.module._target_closed_and_collected(uncollected,drain))
+        self.assertFalse(self.module._target_closed_and_collected(self.final,
+            {'active_jobs':1,'pending_git_operations':0}))
+        self.assertFalse(self.module._target_closed_and_collected(self.final,
+            {'active_jobs':0,'pending_git_operations':1}))
 
     def test_target_precondition_or_convergence_failure_never_counts_as_pass(self):
         for phase in ('precondition','convergence','advance','seed'):

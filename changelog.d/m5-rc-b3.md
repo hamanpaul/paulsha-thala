@@ -25,3 +25,4 @@
 - Build the hot-upgrade fixture with the release schema-6 migration set so CZ6 tests the freeze gate instead of test-support schema 7.
 - Fix the injection build regression's repository-root lookup.
 - Record bounded CZ6 promotion state on timeout and verify GC2 snapshot availability after drain.
+- Provide the GC target-snapshot probe in every fault-gate mock configuration.

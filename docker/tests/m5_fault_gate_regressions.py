@@ -1887,6 +1887,8 @@ class FaultGateGcHostTests(unittest.TestCase):
     def run_host(self, case=None):
         case = self.case if case is None else case
         self.docker.reset()
+        self.docker.spec.setdefault("gc-target-snapshot", {
+            "stdout": f"{case} target_snapshot=true isolated=false\nOK {case} gc-target-snapshot\n"})
         self.docker.write_spec()
         for name in ("ctl-calls.jsonl", "ctl-counts.json"):
             (self.root / name).unlink(missing_ok=True)

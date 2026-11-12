@@ -764,7 +764,8 @@ def _container(container, operation, value, *, support=INJECTION_SUPPORT):
         # submitted payload, environment, or arbitrary subprocess output.
         detail = next((line.strip() for line in reversed(result.stderr.decode(
             'utf-8', errors='replace').splitlines())
-            if re.match(r'^(?:AssertionError|OSError|KeyError|TypeError|ValueError|RuntimeError)(?::|$)',
+            if re.match(r'^(?:AssertionError|OSError|PermissionError|ProcessLookupError|'
+                        r'FileNotFoundError|KeyError|TypeError|ValueError|RuntimeError)(?::|$)',
                         line.strip())), '')
         if operation == 'kill-core' and not detail:
             tail = result.stderr.decode('utf-8', errors='replace').strip().splitlines()[-1:]
@@ -1433,6 +1434,16 @@ def _run_recovery(args, ctl):
                                   'identity_complete': all(row.get(k) is not None for k in
                                       ('pid', 'generation', 'process_start_time', 'nonce'))}
                                  for row in before.get('jobs', []) if row.get('claim_id') == claim],
+                        'reviewer_log_diagnostics': [
+                            {'job': f"{row.get('job_id')}@{row.get('attempt')}",
+                             'lines': [line[:240] for line in
+                                       before.get('logs', {}).get(
+                                           f"{row.get('job_id')}@{row.get('attempt')}", '').splitlines()
+                                       if re.search(r'(?i)(error|failed|traceback|exception|M5 INJ)'
+                                                    , line)][:8]}
+                            for row in before.get('jobs', [])
+                            if row.get('claim_id') == claim and row.get('persona') == 'reviewer'
+                            and row.get('agent_harness') == 'pi'],
                         'results': [{'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
                                      'acceptance': row.get('acceptance'), 'outcome': row.get('outcome'),
                                      'terminal_exit': row.get('terminal_exit'),
@@ -1513,6 +1524,41 @@ def _run_recovery(args, ctl):
                 converged = int(time.time())
                 break
             if time.monotonic() >= deadline:
+                if args.scenario == 'INJ-02':
+                    final = call('readback')
+                    review = next((j for j in before.get('jobs', []) if j.get('persona') == 'reviewer'
+                                   and j.get('agent_harness') == 'pi'), {})
+                    current = next((j for j in final.get('jobs', [])
+                                    if j.get('job_id') == review.get('job_id')
+                                    and j.get('attempt') == review.get('attempt')), {})
+                    key = f"{review.get('job_id')}@{review.get('attempt')}"
+                    print('INJ-02 convergence summary ' + json.dumps({
+                        'instance_same': final.get('instance') == before.get('instance'),
+                        'daemon_pid_changed': (final.get('daemon') or {}).get('daemon_pid')
+                                              != (before.get('daemon') or {}).get('daemon_pid'),
+                        'runtime_id_same': (final.get('daemon') or {}).get('runtime_instance_id')
+                                           == (before.get('daemon') or {}).get('runtime_instance_id'),
+                        'reviewer': {name: current.get(name) for name in
+                                     ('state', 'terminal_collected', 'generation', 'runtime_instance_id',
+                                      'stage_id', 'input_manifest_json', 'result_candidate_id')},
+                        'results': [{name: row.get(name) for name in
+                                     ('job_id', 'attempt', 'acceptance', 'outcome', 'terminal_exit',
+                                      'mismatch_json')}
+                                    for row in final.get('results', [])
+                                    if row.get('job_id') == review.get('job_id')
+                                    and row.get('attempt') == review.get('attempt')],
+                        'evidence': [{name: row.get(name) for name in
+                                      ('accepted', 'verdict', 'origin_job_id', 'origin_attempt')}
+                                     for row in final.get('evidence', [])
+                                     if row.get('origin_job_id') == review.get('job_id')
+                                     and row.get('origin_attempt') == review.get('attempt')],
+                        'reviewer_log_diagnostics': [line[:240] for line in
+                                                     final.get('logs', {}).get(key, '').splitlines()
+                                                     if re.search(r'(?i)(error|failed|traceback|exception|M5 INJ)',
+                                                                  line)][:8],
+                        'reviewer_log_tail': [line[:300] for line in
+                                              final.get('logs', {}).get(key, '').splitlines()[-8:] ]},
+                        ensure_ascii=False, sort_keys=True), flush=True)
                 raise _Failure('本注入 claim 的 job／merge 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
         if args.scenario == 'INJ-02':

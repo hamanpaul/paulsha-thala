@@ -3758,6 +3758,14 @@ class RecoveryMaterialTests(unittest.TestCase):
         recovery.install(dict(self.value))
         self.assertIn('INJ-02', self.module.__dict__['PI_SHIM'])
         self.assertIn('review injection release timed out', self.module.__dict__['PI_SHIM'])
+        pi_wrapper = self.module.ROOT / 'pi'
+        self.assertEqual(pi_wrapper.read_text(), self.module.__dict__['PI_SHIM'])
+        self.assertEqual(pi_wrapper.stat().st_mode & 0o777, 0o755)
+        self.assertIn(self.value['claim'], pi_wrapper.read_text())
+        self.assertNotIn("Path('/claim/m5-inj/active')", pi_wrapper.read_text())
+        recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
+        self.assertIn("'/comm').read_text()", recovery_source)
+        self.assertNotIn("'/exe').resolve()", recovery_source)
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']
         self.assertNotIn('wait_for_release_file', own)
         self.assertEqual(own['payload'], {'findings': []})

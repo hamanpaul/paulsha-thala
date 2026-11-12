@@ -68,27 +68,28 @@ def prepare(value):
 
 def install(value):
     support = material(value)
+    support['install'](value)
     # INJ-02 injects during the routed Pi/Argon review. Hold that reviewer after
     # the Claude builder and local gate have completed; holding Claude here
     # cannot satisfy the precondition because Claude is not the reviewer route.
+    scenario_path = ROOT / value['scenario'] / value['claim'] / 'scenario.json'
     support['PI_SHIM'] = support['PI_SHIM'].replace(
         "payload = {'findings': []} if stage[1] == 'reviewer' else {}",
         "payload = {'findings': []} if stage[1] == 'reviewer' else {}\n"
         "if stage[1] == 'reviewer':\n"
-        " try:\n"
-        "  marker = Path('/claim/m5-inj/active')\n"
-        "  directory = Path(marker.read_text().strip())\n"
-        "  scenario = json.loads((directory / 'scenario.json').read_text())\n"
-        "  if scenario.get('scenario') == 'INJ-02':\n"
-        "   deadline = time.monotonic() + 180\n"
-        "   while not Path(scenario['release']).exists():\n"
-        "    assert time.monotonic() < deadline, 'review injection release timed out'\n"
-        "    time.sleep(.05)\n"
-        " except FileNotFoundError:\n"
-        "  pass")
+        " scenario = json.loads(Path(" + repr(str(scenario_path)) + ").read_text())\n"
+        " if scenario.get('scenario') == 'INJ-02':\n"
+        "  deadline = time.monotonic() + 180\n"
+        "  while not Path(scenario['release']).exists():\n"
+        "   assert time.monotonic() < deadline, 'review injection release timed out'\n"
+        "   time.sleep(.05)")
     support['PI_SHIM'] = support['PI_SHIM'].replace(
         "import json, os, re, sys", "import json, os, re, sys, time\nfrom pathlib import Path")
-    support['install'](value)
+    # prepare() installed the initial PI shim before this recovery-specific
+    # hold was added; write the modified source into the disposable harness path.
+    pi_wrapper = ROOT / 'pi'
+    pi_wrapper.write_text(support['PI_SHIM'])
+    pi_wrapper.chmod(0o755)
     directory = ROOT / value['scenario'] / value['claim']
     (directory / 'approve.json').write_text('"approve"\n')
     (directory / 'approve.json').chmod(0o644)
@@ -143,17 +144,22 @@ def readback(value):
 def kill_daemon(value):
     # Recheck both the reviewer envelope and the daemon immediately before kill.
     data = readback(value)
-    assert data['instance'] == value['before']['instance']
-    assert data['daemon'] == value['before']['daemon']
+    assert data['instance'] == value['before']['instance'], 'instance_changed_before_kill'
+    assert data['daemon'] == value['before']['daemon'], 'daemon_changed_before_kill'
     own = [j for j in data['jobs'] if f"{j['job_id']}@{j['attempt']}" == value['job']]
-    assert len(own) == 1 and own[0]['state'] == 'launched' and own[0]['persona'] == 'reviewer'
+    assert len(own) == 1 and own[0]['state'] == 'launched' and own[0]['persona'] == 'reviewer', \
+        'reviewer_not_running_at_injection_boundary'
     for key in ('runtime_instance_id','pid','generation','nonce','process_start_time'):
-        assert own[0][key] == value['reviewer'][key]
+        assert own[0][key] == value['reviewer'][key], 'reviewer_identity_changed:' + key
     pid = data['daemon']['daemon_pid']
-    assert isinstance(pid,int) and pid > 1
+    assert isinstance(pid,int) and pid > 1, 'daemon_pid_invalid'
     # PID reuse would be destructive: verify that this PID is the daemon.
-    assert Path('/proc/' + str(pid) + '/exe').resolve().name == 'thala-daemon'
-    os.kill(pid, signal.SIGKILL)
+    assert Path('/proc/' + str(pid) + '/comm').read_text().strip() == 'thala-daemon', \
+        'daemon_pid_not_thala_daemon'
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError as error:
+        raise RuntimeError('daemon_kill_oserror_errno:' + str(error.errno)) from None
     return {}
 
 

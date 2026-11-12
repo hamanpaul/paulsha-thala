@@ -49,3 +49,4 @@
 - M5 WP18 B-3：INJ-02 answer receipt timeout 輸出 request outcome 與 decisions 摘要，區分 pending、applied 與 question-not-open。
 - Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.
 - Keep INJ-10's candidate-test readiness marker lookup inside the per-job readback loop, covering empty jobs and a gate job followed by another job.
+- 2026-11-13 WP18 編排者追補（§13.5 第 50、51 列）：核准既有 Resync candidate ref 的 CreateCandidateRef 冪等結果登記（保留 creator/retention，守護 `create_candidate_ref_result_keeps_existing_resync_creator_and_retention`、F-INJ-09、F-C7R2），以及同 schema release switch 的持久 ReleaseSwitch gate（守護 `hot_switch_closes_release_switch_gate_without_schema_migration`、F-CZ6）。兩項已存在程式變更的規格追補與理由見 docs/m5-spec.md §4.15a WP18；未放寬 ref 身分檢查或 trigger。

@@ -21,6 +21,7 @@
 - Close the Git effects gate during same-schema release switches, with regression coverage.
 - Classify GC readback refusal reasons from safe stderr tokens as well as stdout.
 - Check GC readback's durable drain counters before exit-gate so active-job refusals use their authoritative count.
+- Ignore zero-token, unobservable local-gate bookkeeping during trial-envelope attribution while rejecting any metered local-gate usage.
 - Fake injection 在成功收斂後分類本 case 的 cancel／drain 操作，保留其他未分類操作的 fail-closed 檢查。
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 - Set the GC2 fixture claim to the seeded managed repository and trial branch so Core can persist the required target snapshot.

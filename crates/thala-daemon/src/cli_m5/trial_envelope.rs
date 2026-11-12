@@ -1108,6 +1108,23 @@ fn usage_records_for<'a>(
 ) -> Result<Vec<&'a UsageRecord>, StoreError> {
     for ((harness, profile), records) in usage {
         for record in records {
+            // Local gates have the reserved local/gate identity and never invoke
+            // a metered harness. Their zero-valued Unobservable accounting row
+            // is bookkeeping, not trial usage; any nonzero or observed local
+            // gate usage remains invalid and fail-closed.
+            if record.agent_model == AgentModel::local_gate() {
+                if record.source == UsageSourceKind::Unobservable
+                    && record.input_tokens == 0
+                    && record.output_tokens == 0
+                    && record.cache_read_tokens == 0
+                    && record.cache_write_tokens == 0
+                {
+                    continue;
+                }
+                return Err(StoreError::InvalidData(
+                    "REFUSED：local gate 不得產生可計量的試跑用量".into(),
+                ));
+            }
             let mut attributed = false;
             for candidate in rows {
                 let model_matches = match candidate.model.as_deref() {
@@ -1357,6 +1374,33 @@ mod usage_attribution_tests {
         let result = usage_records_for(&usage, &rows[0], &rows);
 
         assert!(is_refused(&result), "model 不符的用量不得靜默丟棄");
+    }
+
+    #[test]
+    fn zero_unobservable_local_gate_bookkeeping_is_not_trial_usage() {
+        let mut gate = record("local", "gate");
+        gate.source = UsageSourceKind::Unobservable;
+        gate.input_tokens = 0;
+        gate.output_tokens = 0;
+        gate.cache_read_tokens = 0;
+        gate.cache_write_tokens = 0;
+        let usage = usage_of(vec![(("local", None), gate)]);
+        let rows = [row(HarnessKind::Claude, Some("m1"), None)];
+
+        let result = usage_records_for(&usage, &rows[0], &rows);
+
+        assert!(matches!(result, Ok(records) if records.is_empty()));
+    }
+
+    #[test]
+    fn nonzero_local_gate_usage_is_refused() {
+        let gate = record("local", "gate");
+        let usage = usage_of(vec![(("local", None), gate)]);
+        let rows = [row(HarnessKind::Claude, Some("m1"), None)];
+
+        let result = usage_records_for(&usage, &rows[0], &rows);
+
+        assert!(is_refused(&result), "非零 local gate 用量仍須拒絕");
     }
 
     #[test]

@@ -825,6 +825,16 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual({k for k, v in cases.items() if v.requires_no_cohort_active},
                          {"INJ-02", "INJ-03", "INJ-04"})
 
+    def test_inj02_reject_collection_uses_applied_request_and_reject_decision(self):
+        collected = {"answer_requests": [{"outcome": "applied"}],
+                     "decisions": [{"kind": "reject"}],
+                     "questions": [{"reject_or_adjust_authorization": "form_ship_candidate"}]}
+        self.assertTrue(self.module._inj02_reject_collected(collected))
+        self.assertFalse(self.module._inj02_reject_collected(
+            {"answer_requests": [{"outcome": "pending"}], "decisions": [{"kind": "reject"}]}))
+        self.assertFalse(self.module._inj02_reject_collected(
+            {"answer_requests": [{"outcome": "applied"}], "decisions": [{"kind": "plan_adopted"}]}))
+
     def test_fake_rehearsal_installs_generated_freeze_then_observes_without_claims(self):
         self.write_bundle(fake=True)
         self.answers[" ".join(FREEZE_STATUS)] = [ok_text("none"), ok_text(FREEZE_LINE)]

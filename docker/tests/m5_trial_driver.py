@@ -420,6 +420,15 @@ def _claim_view(status: dict, claim: str):
     return None
 
 
+def _inj02_reject_collected(readback: dict) -> bool:
+    """An applied answer request plus its Reject decision proves Core collection."""
+    requests = readback.get("answer_requests", [])
+    decisions = readback.get("decisions", [])
+    return (bool(requests)
+            and requests[-1].get("outcome") == "applied"
+            and any(item.get("kind") == "reject" for item in decisions))
+
+
 class Readback:
     """precondition 的唯讀讀回：status 與注入 claim 的 running job（`thala inspect`）。"""
 
@@ -1575,9 +1584,7 @@ def _run_recovery(args, ctl):
                     answer_deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
                     while True:
                         answered = call('readback')
-                        if not any(isinstance(item, dict) and
-                                   item.get('reject_or_adjust_authorization') == 'form_ship_candidate'
-                                   for item in answered.get('questions', [])):
+                        if _inj02_reject_collected(answered):
                             break
                         if time.monotonic() >= answer_deadline:
                             print('INJ-02 answer receipt summary ' + json.dumps({

@@ -10,6 +10,7 @@
 - Wait for the GC2 managed target-tip snapshot before asserting the active-job gc-readback refusal.
 - Use a schema-6 compatible hot-upgrade fixture for CZ6's freeze-gate assertion.
 - Correct the fixture build regression's repository-root lookup.
+- Add bounded readback diagnostics for CZ6 promotion timeout and GC2 post-drain snapshot state.
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 
 ### Added

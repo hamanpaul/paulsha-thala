@@ -1885,6 +1885,19 @@ def _hot_wait(container, value, description, check):
         if check(data):
             return data
         if time.monotonic() >= deadline:
+            promotion = data.get('promotion') or {}
+            core = data.get('core') or {}
+            print('hot wait timeout ' + json.dumps({
+                'description': description,
+                'switched': data.get('switched'),
+                'git_effects_open': data.get('git_effects_open'),
+                'pending_git_operations': data.get('pending_git_operations'),
+                'schema': data.get('schema'),
+                'promotion_state': promotion.get('state'),
+                'promotion_to_release': promotion.get('to_release'),
+                'core_build': core.get('build'),
+                'member_count': len(data.get('members', [])),
+            }, sort_keys=True), flush=True)
             raise _Failure(description)
         time.sleep(POLL_INTERVAL_S)
 

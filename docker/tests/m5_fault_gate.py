@@ -846,14 +846,16 @@ def gc_target_snapshot(case: str = "F-GC2") -> int:
         with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5,
                                                 isolation_level=None)) as connection:
             row = connection.execute(
-                "SELECT body_json FROM snapshots s WHERE s.kind='git_target_tip' "
-                "AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id=s.snapshot_id) "
+                "SELECT i.reason FROM snapshots s LEFT JOIN isolated_snapshots i "
+                "ON i.snapshot_id=s.snapshot_id WHERE s.kind='git_target_tip' "
                 "AND json_extract(s.body_json, '$.git_target_tip.repo')=? "
                 "AND json_extract(s.body_json, '$.git_target_tip.branch')=? "
                 "ORDER BY s.observed_seq DESC LIMIT 1",
                 ("repo", "m5-trial"),
             ).fetchone()
-        return f"target_snapshot={str(row is not None).lower()}"
+        available = row is not None and row[0] is None
+        isolated = row is not None and row[0] is not None
+        return f"target_snapshot={str(available).lower()} isolated={str(isolated).lower()}"
     return _run_mode(case, "gc-target-snapshot", body)
 
 
@@ -1644,6 +1646,12 @@ class _GcRun(_Inj12Run):
                 f"{self.case} target_snapshot=true\n")
         self.poll("managed repo target-tip snapshot 未同步", ready)
 
+    def confirm_target_snapshot(self) -> None:
+        result = self.exec("gc-target-snapshot")
+        self.expect(result, "gc-target-snapshot", "確認 gc-readback 的 target-tip snapshot")
+        if not result.stdout.startswith(f"{self.case} target_snapshot=true isolated=false\n"):
+            raise _Failure("drain 後 managed repo target-tip snapshot 不可用")
+
     def confirm_blocked(self) -> None:
         if self.builders() != 1:
             raise _Failure("drain 後 builder job 不在")
@@ -1769,6 +1777,7 @@ class _GcRun(_Inj12Run):
         self.wait_target_snapshot()
         self.open_drain()
         self.confirm_blocked()
+        self.confirm_target_snapshot()
         oid = self.plant()
         self.refuse("active_jobs")
         self.retained(oid)

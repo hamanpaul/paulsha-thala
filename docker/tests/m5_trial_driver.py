@@ -423,8 +423,8 @@ def _classify_core_cleanup_ops(ctl: str, claim: str, *, drain_claim: bool = True
 
 
 def _classify_hot_upgrade_ops(ctl: str, claim: str, *, owned_ids: set[str]) -> None:
-    """Record this fixture's release install/promote as the mapped ManualGitFix actions."""
-    expected = {'exec release install', 'exec release promote'}
+    """Classify this fixture's release install/promote/rollback by the frozen map."""
+    expected = {'exec release install', 'exec release promote', 'exec release rollback'}
     for _ in range(4):
         rc, heading, body = _ctl(ctl, 'exec', 'intervene', 'unclassified')
         lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
@@ -1024,13 +1024,19 @@ def _precondition_diagnostic(scenario, claim, status, data):
                 continue
             key = f"{job.get('job_id')}@{job.get('attempt')}"
             log = source.get('logs', {}).get(key, '')
+            runner_errors = [re.sub(r"/(?:home|tmp|claim)/[^\s:'\"]+", '<path>', line)[:400]
+                             for line in log.splitlines()
+                             if any(marker in line for marker in
+                                    ('Traceback', 'runner failed:', 'runner result:',
+                                     'WorktreeExec', 'Error:', 'Exception:'))][-8:]
             jobs.append({k: job.get(k) for k in ('claim_id', 'job_id', 'attempt', 'persona',
                          'agent_harness', 'agent_model', 'state', 'terminal_collected',
                          'expected_build_id', 'failure_class')}
                         | {'running': {'job': job.get('job_id'), 'attempt': job.get('attempt')}
                                       in view.get('running_jobs', []),
                            'fixture_lines': [line[:200] for line in log.splitlines()
-                                             if line.startswith('M5 INJ-')]})
+                                             if line.startswith('M5 INJ-')],
+                           'runner_errors': runner_errors})
         for row in source.get('results', []):
             if isinstance(row, dict) and row.get('claim_id') in (None, claim):
                 results.append({'job_id': row.get('job_id'), 'attempt': row.get('attempt'),
@@ -1131,19 +1137,24 @@ def _release_command(ctl, *args):
         raise _Failure('release ' + args[0] + ' 失敗')
 
 
-def _release_command_owned(ctl, args, command, owned_ids):
+def _release_command_owned(ctl, args, command, owned_ids, *, require_owned=False):
     before = _host_operator_ops()
+    if before is None:
+        if not require_owned:
+            _release_command(ctl, *args)
+            return
+        before = _unclassified_ops(ctl)
     _release_command(ctl, *args)
-    if before is not None:
-        after = _host_operator_ops()
-        if after is None:
-            raise _Failure('release 操作後 host operator log 消失')
-        added = {op_id for op_id, actual in after.items()
-                 if actual == command and op_id not in before}
-        if len(added) != 1:
-            raise _Failure('release 操作的 owned op-id 數量不符：' + json.dumps(
-                {'command': command, 'count': len(added)}, ensure_ascii=False))
-        owned_ids.update(added)
+    after = _host_operator_ops()
+    if after is None:
+        after = _unclassified_ops(ctl)
+    added = {op_id for op_id, actual in after.items()
+             if actual == command and op_id not in before}
+    if len(added) != 1:
+        raise _Failure('release 操作的 owned op-id 數量不符：' + json.dumps(
+            {'command': command, 'count': len(added), 'before': sorted(before),
+             'after': sorted(after)}, ensure_ascii=False))
+    owned_ids.update(added)
 
 
 def _wait_build(container, value, expected, operation='build-state'):
@@ -1392,6 +1403,7 @@ def _run_fake_injection(args, ctl):
     installed, met, injected, converged, failure = False, False, 0, None, None
     build, paused, promoted, cancelled, drained, before = None, False, False, False, False, None
     owned_cleanup_ops: set[str] = set()
+    owned_release_ops: set[str] = set()
     try:
         _container(container, 'install', value)
         installed = True
@@ -1430,7 +1442,9 @@ def _run_fake_injection(args, ctl):
             if job['expected_build_id'] == build['previous_build']:
                 raise _Failure('precondition 未滿足，未注入')
             met = True
-            _release_command(ctl, 'install', '--from', build['path'], '--expect-source-tree', build['source_tree'])
+            _release_command_owned(
+                ctl, ('install', '--from', build['path'], '--expect-source-tree', build['source_tree']),
+                'exec release install', owned_release_ops, require_owned=True)
             injected = int(time.time())
             paused = True
             pause_state = _container(container, 'pause', value)
@@ -1441,7 +1455,9 @@ def _run_fake_injection(args, ctl):
             _container(container, 'resume', value)
             paused = False
             promoted = True  # even a failed reply can have committed a request
-            _release_command(ctl, 'promote', 'build-' + build['release'], '--approve-sha256', build['sha256'])
+            _release_command_owned(
+                ctl, ('promote', 'build-' + build['release'], '--approve-sha256', build['sha256']),
+                'exec release promote', owned_release_ops, require_owned=True)
             _wait_build(container, value, build['build'])
             value['build'] = build['build']
             value['replacement'] = build['path']
@@ -1468,12 +1484,26 @@ def _run_fake_injection(args, ctl):
             cancelled = True
             deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
             while True:
-                status = _status(ctl)
-                view = _claim_view(status, claim)
-                if view and view.get('closed') is True and not view.get('running_jobs') \
-                        and status.get('active_jobs') == 0:
+                closure = _container(container, 'readback', value)
+                drain_status = _drain_status(ctl)
+                collected = bool(closure.get('jobs')) and all(
+                    job.get('state') == 'terminal' and job.get('terminal_collected') == 1
+                    for job in closure['jobs'])
+                if closure.get('closed') is True and collected and drain_status['active_jobs'] == 0:
                     break
                 if time.monotonic() >= deadline:
+                    status = _status(ctl)
+                    view = _claim_view(status, claim) or {}
+                    print('INJ-08/10 closure summary ' + json.dumps({
+                        'durable_closed': closure.get('closed'),
+                        'durable_jobs': [{'job': row.get('job_id'), 'state': row.get('state'),
+                                          'terminal_collected': row.get('terminal_collected')}
+                                         for row in closure.get('jobs', [])],
+                        'drain_active_jobs': drain_status.get('active_jobs'),
+                        'status_active_jobs': status.get('active_jobs'),
+                        'status_closed': view.get('closed'),
+                        'status_running_jobs': view.get('running_jobs'),
+                    }, ensure_ascii=False, sort_keys=True), flush=True)
                     raise _Failure('注入 claim 尚未完成結案／job 收取')
                 time.sleep(POLL_INTERVAL_S)
             if not _injection_converged(args.scenario, claim, job,
@@ -1492,7 +1522,8 @@ def _run_fake_injection(args, ctl):
                 current = _container(container, 'build-state', value)
                 if current.get('build') != build['previous_build'] or current.get('healthy') is not True:
                     _wait_build(container, value, build['build'])
-                    _release_command(ctl, 'rollback')
+                    _release_command_owned(
+                        ctl, ('rollback',), 'exec release rollback', owned_release_ops, require_owned=True)
                 _wait_build(container, value, build['previous_build'], operation='restore-build')
             except (_Failure, OSError, subprocess.SubprocessError) as error:
                 failure = str(error)
@@ -1524,6 +1555,11 @@ def _run_fake_injection(args, ctl):
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: _container(container, 'readback', value))
     failure = failure or read_failure
+    if args.scenario == 'INJ-08' and owned_release_ops:
+        try:
+            _classify_hot_upgrade_ops(ctl, claim, owned_ids=owned_release_ops)
+        except (_Failure, OSError, subprocess.SubprocessError) as error:
+            failure = failure or str(error)
     facts, audit_failure = _apply_convergence(
         ctl, len(lost), ready=not failure and gate == 'pass',
         before_operator_audit=lambda: _classify_core_cleanup_ops(

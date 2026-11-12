@@ -18,6 +18,7 @@ CONFIG = Path('/etc/thala/daemon.json')
 DB = '/state/state.db'
 RUNTIME = Path('/claim/runtime')
 STATE = Path('/state')
+CANDIDATE_TEST = Path('/claim/candidate-test')
 
 PI_SHIM = '''#!/usr/bin/python3
 import json, os, re, sys
@@ -184,6 +185,8 @@ def release(value):
 def readback(value):
     with sqlite3.connect('file:' + DB + '?mode=ro', uri=True, timeout=5) as db:
         db.row_factory = sqlite3.Row
+        closure = db.execute('SELECT closure_kind FROM claims WHERE claim_id=?',
+                             (value['claim'],)).fetchone()
         jobs = [dict(r) for r in db.execute('SELECT * FROM jobs WHERE claim_id=?', (value['claim'],))]
         results, leases, evidence, logs = [], [], [], {}
         for job in jobs:
@@ -199,6 +202,16 @@ def readback(value):
             logs[f'{key[0]}@{key[1]}'] = '\n'.join(
                 (directory / name).read_text(errors='replace')[-16384:]
                 for name in ('stdout.log', 'stderr.log') if (directory / name).is_file())
+            if value['scenario'] == 'INJ-08' and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate'):
+                ready_path = CANDIDATE_TEST / f'{key[0]}@{key[1]}' / 'home' / 'm5-inj08-ready.json'
+                try:
+                    ready = json.loads(ready_path.read_text())
+                except (OSError, ValueError):
+                    ready = None
+                if (isinstance(ready, dict) and ready.get('job') == f'{key[0]}@{key[1]}'
+                        and ready.get('candidate_build') == job.get('expected_build_id')
+                        and re.fullmatch(r'[0-9a-f]{64}', ready.get('candidate_build') or '')):
+                    logs[f'{key[0]}@{key[1]}'] += f'\nM5 INJ-08 ready {key[0]}@{key[1]}'
         has_candidate_refs = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_refs'"
         ).fetchone() is not None
@@ -216,7 +229,8 @@ def readback(value):
             for table in ('ship_candidates', 'git_operations'):
                 extra[table] = [dict(r) for r in db.execute('SELECT * FROM ' + table + ' WHERE claim_id=?',
                                                            (value['claim'],))]
-    return dict(jobs=jobs, results=results, leases=leases, evidence=evidence, logs=logs, **extra)
+    return dict(closed=bool(closure and closure['closure_kind'] is not None), jobs=jobs,
+                results=results, leases=leases, evidence=evidence, logs=logs, **extra)
 
 
 def prepare(value):
@@ -341,10 +355,16 @@ BUILD_PROBE = r'''import hashlib, json, os, shutil, subprocess, time
 from pathlib import Path
 RELEASE = @RELEASE@
 if __name__ == '__main__':
- import m5_inj_candidate
  job = os.environ['THALA_JOB']
+ ready_path = Path(os.environ['HOME']) / 'm5-inj08-ready.json'
+ print('M5 INJ-08 probe entry', flush=True)
+ import m5_inj_candidate
+ print('M5 INJ-08 package loaded', flush=True)
+ print('M5 INJ-08 tree lookup', flush=True)
  tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip()
  candidate_build = hashlib.sha256(json.dumps(['git-tree', tree], separators=(',', ':')).encode()).hexdigest()
+ print('M5 INJ-08 tree resolved', flush=True)
+ ready_path.write_text(json.dumps(dict(job=job, candidate_build=candidate_build)))
  print('M5 INJ-08 ready ' + job, flush=True)
  deadline = time.monotonic() + 180
  while not Path(RELEASE).is_file():

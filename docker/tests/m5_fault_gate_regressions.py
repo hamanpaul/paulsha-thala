@@ -2893,6 +2893,43 @@ sys.exit(value.get('rc', 0))
         (self.root / 'injection-spec.json').write_text(json.dumps(self.spec))
         self.module.PRECONDITION_TIMEOUT_S = 0.02
         self.module.CONVERGENCE_TIMEOUT_S = 0.02
+        if scenario == 'INJ-08':
+            commands = ('exec release install', 'exec release promote', 'exec release rollback')
+            audit_rows = [
+                f'op-release-{index}\tcommand={command}\tflags=\tcandidates=manual_git_fix,bypass_override'
+                for index, command in enumerate(commands, 1)]
+            no_ops = ok_text('未分類的營運動作：無')
+            self.answers['exec intervene unclassified'] = [
+                ok_text('未分類的營運動作 3 筆（以 --classify OP 歸類）：\n' + '\n'.join(audit_rows)),
+                ok_text('未分類的營運動作 2 筆（以 --classify OP 歸類）：\n' + '\n'.join(audit_rows[1:])),
+                ok_text('未分類的營運動作 1 筆（以 --classify OP 歸類）：\n' + audit_rows[2]),
+                no_ops,
+            ]
+            for index, command in enumerate(commands, 1):
+                self.answers[
+                    f'exec intervene unclassified --classify op-release-{index} --claim {self.claim} '
+                    f'--as manual_git_fix --reason WP18 B-3 hot upgrade fixture 已驗證的 {command}'
+                ] = ok_text('classified')
+            release_rows = [
+                {},
+                {'op-release-1': 'exec release install'},
+                {'op-release-1': 'exec release install'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
+                 'op-release-3': 'exec release rollback'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
+                 'op-release-3': 'exec release rollback'},
+                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
+                 'op-release-3': 'exec release rollback'},
+            ]
+            final_rows = release_rows[-1]
+            def host_ops():
+                return release_rows.pop(0) if release_rows else final_rows
+            with patch.object(self.module, '_host_operator_ops', side_effect=host_ops):
+                return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
         if scenario in ('INJ-06', 'INJ-07'):
             audit = self.host_root / 'audit' / 'ops.jsonl'
             audit.parent.mkdir(parents=True, exist_ok=True)
@@ -3369,7 +3406,9 @@ sys.exit(value.get('rc', 0))
                            mismatch_json='["build_id"]' if scenario == 'INJ-08' else None,
                            terminal_exit=0)
         self.job['expected_build_id'] = 'a' * 64
-        self.final.update(ship_candidates=[], git_operations=[])
+        self.final.update(ship_candidates=[], git_operations=[], closed=True)
+        self.final['jobs'] = [dict(self.job, state='terminal', terminal_collected=1)]
+        self.answers['exec drain status --json'] = ok_json({'active_jobs':0,'pending_git_operations':0})
         ready = {'jobs': [dict(self.job)], 'leases': [dict(r) for r in self.final['leases']],
                  'logs': {'job-injected@1': 'M5 ' + scenario + ' ready job-injected@1'}}
         if scenario == 'INJ-08':
@@ -3492,7 +3531,9 @@ sys.exit(value.get('rc', 0))
                 self.setUp()
                 self.prepare_build_or_fence('INJ-08')
                 if failure == 'still-active':
-                    self.answers[' '.join(STATUS)] = self.answers[' '.join(STATUS)][0]
+                    self.final['closed'] = False
+                    self.final['jobs'][0].update(state='launched', terminal_collected=0)
+                    self.spec['readback'][-1] = {'body': self.final}
                 else:
                     late = dict(self.final, ship_candidates=[{'claim_id': self.claim}])
                     self.spec['readback'].append({'body': late})
@@ -3623,10 +3664,12 @@ print(json.dumps({'scenario': value, 'prompt': sys.stdin.read() if sys.argv[1:2]
         with sqlite3.connect(database) as db:
             db.executescript('''
 CREATE TABLE jobs(job_id, attempt, claim_id);
+CREATE TABLE claims(claim_id, closure_kind);
 CREATE TABLE job_results(job_id, attempt, acceptance);
 CREATE TABLE uid_leases(job_id, attempt, pool);
 CREATE TABLE evidence(origin_job_id, origin_attempt, claim_id, verdict);
 INSERT INTO jobs VALUES ('own',1,'inject-inj-06-r1'),('other',1,'cohort');
+INSERT INTO claims VALUES ('inject-inj-06-r1','reject');
 INSERT INTO job_results VALUES ('own',1,'history_only'),('other',1,'applied');
 INSERT INTO uid_leases VALUES ('own',1,'builder'),('other',1,'builder');
 INSERT INTO evidence VALUES ('own',1,'inject-inj-06-r1','fail'),('other',1,'cohort','pass');
@@ -3639,6 +3682,42 @@ INSERT INTO evidence VALUES ('own',1,'inject-inj-06-r1','fail'),('other',1,'coho
         self.assertEqual([row['acceptance'] for row in result['results']], ['history_only'])
         self.assertEqual([row['verdict'] for row in result['evidence']], ['fail'])
         self.assertEqual(database.read_bytes(), before)
+
+    def test_inj08_readback_reports_ready_only_for_matching_candidate_test_job(self):
+        database = self.root / 'state-inj08.db'
+        claim, job_id, digest = 'inject-inj-08-r1', 'gate-job', 'a' * 64
+        with sqlite3.connect(database) as db:
+            db.executescript('''
+CREATE TABLE jobs(job_id,attempt,claim_id,agent_harness,agent_model,expected_build_id);
+CREATE TABLE claims(claim_id,closure_kind);
+CREATE TABLE job_results(job_id,attempt);
+CREATE TABLE uid_leases(job_id,attempt);
+CREATE TABLE evidence(claim_id,origin_job_id,origin_attempt);
+CREATE TABLE ship_candidates(claim_id);
+CREATE TABLE git_operations(claim_id);
+INSERT INTO jobs VALUES ('gate-job',1,'inject-inj-08-r1','local','gate','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+INSERT INTO claims VALUES ('inject-inj-08-r1','reject');
+''')
+        self.module.DB = str(database)
+        self.module.RUNTIME = self.root / 'runtime-inj08'
+        self.module.CANDIDATE_TEST = self.root / 'candidate-test'
+        runtime = self.module.RUNTIME / f'job-{job_id}@1'
+        home = self.module.CANDIDATE_TEST / f'{job_id}@1' / 'home'
+        runtime.mkdir(parents=True)
+        home.mkdir(parents=True)
+        (home / 'm5-inj08-ready.json').write_text(json.dumps(
+            {'job': f'{job_id}@1', 'candidate_build': digest}))
+        value = dict(self.value, claim=claim, scenario='INJ-08')
+        ready = self.module.readback(value)
+        self.assertIn(f'M5 INJ-08 ready {job_id}@1', ready['logs'][f'{job_id}@1'])
+        (home / 'm5-inj08-ready.json').write_text(json.dumps(
+            {'job': 'other@1', 'candidate_build': digest}))
+        foreign = self.module.readback(value)
+        self.assertNotIn('M5 INJ-08 ready', foreign['logs'][f'{job_id}@1'])
+        (home / 'm5-inj08-ready.json').write_text(json.dumps(
+            {'job': f'{job_id}@1', 'candidate_build': 'b' * 64}))
+        mismatched = self.module.readback(value)
+        self.assertNotIn('M5 INJ-08 ready', mismatched['logs'][f'{job_id}@1'])
 
 
     def test_candidate_program_reports_denied_access_and_accessible_counterexample(self):
@@ -3695,6 +3774,10 @@ runpy.run_path(program, run_name='__main__')
         release = self.root / 'release'
         program = source / 'm5_inj_candidate.py'
         script = self.module.BUILD_PROBE.replace('@RELEASE@', repr(str(release)))
+        self.assertLess(script.index('import m5_inj_candidate'),
+                        script.index("print('M5 INJ-08 ready '"))
+        self.assertLess(script.index("print('M5 INJ-08 tree resolved'"),
+                        script.index("print('M5 INJ-08 ready '"))
         program.write_text(script)
         before = program.read_bytes()
         import hashlib
@@ -4554,12 +4637,15 @@ class HotUpgradeDriverTests(unittest.TestCase):
         audit.parent.mkdir(parents=True, exist_ok=True)
         audit.write_text('\n'.join(json.dumps(row) for row in (
             {'op_id':'op-install','command':'exec release install'},
-            {'op_id':'op-promote','command':'exec release promote'})) + '\n')
+            {'op_id':'op-promote','command':'exec release promote'},
+            {'op_id':'op-rollback','command':'exec release rollback'})) + '\n')
         rows = [
-            '未分類的營運動作 2 筆（以 --classify OP 歸類）：',
+            '未分類的營運動作 3 筆（以 --classify OP 歸類）：',
             'op-install\tcommand=exec release install\tflags=--from,--expect-source-tree\t'
             'candidates=manual_git_fix,bypass_override',
             'op-promote\tcommand=exec release promote\tflags=--approve-sha256\t'
+            'candidates=manual_git_fix,bypass_override',
+            'op-rollback\tcommand=exec release rollback\tflags=\t'
             'candidates=manual_git_fix,bypass_override',
         ]
         classify_calls = []
@@ -4572,7 +4658,7 @@ class HotUpgradeDriverTests(unittest.TestCase):
                                                    else self.module._UNCLASSIFIED_NONE)
             classify_calls.append(args)
             return 0, self.module.OK_HEADING, 'classified'
-        owned = {'op-install', 'op-promote'}
+        owned = {'op-install', 'op-promote', 'op-rollback'}
         with patch.object(self.module, '_ctl', side_effect=ctl):
             self.module._classify_hot_upgrade_ops(str(self.ctl), self.claim, owned_ids=owned)
         self.assertEqual(classify_calls, [
@@ -4582,6 +4668,9 @@ class HotUpgradeDriverTests(unittest.TestCase):
             ('exec','intervene','unclassified','--classify','op-promote','--claim',self.claim,
              '--as','manual_git_fix','--reason',
              'WP18 B-3 hot upgrade fixture 已驗證的 exec release promote'),
+            ('exec','intervene','unclassified','--classify','op-rollback','--claim',self.claim,
+             '--as','manual_git_fix','--reason',
+             'WP18 B-3 hot upgrade fixture 已驗證的 exec release rollback'),
         ])
 
     def prepare(self, *, empty=False):

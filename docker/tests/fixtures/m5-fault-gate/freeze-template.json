@@ -122,6 +122,14 @@
         "manual_git_fix",
         "bypass_override"
       ]
+    },
+    {
+      "command": "exec release rollback",
+      "flag_names": [],
+      "kinds": [
+        "manual_git_fix",
+        "bypass_override"
+      ]
     }
   ],
   "envelope": {

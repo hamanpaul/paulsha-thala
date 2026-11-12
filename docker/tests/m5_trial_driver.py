@@ -377,7 +377,7 @@ def _classify_core_cleanup_ops(ctl: str, claim: str, *, drain_claim: bool = True
             return
         found = False
         for line in lines[1:]:
-            if line == _IDLE_HEADER or _IDLE_ROW.fullmatch(line):
+            if _IDLE_HEADER.fullmatch(line) or _IDLE_ROW.fullmatch(line):
                 continue
             fields = {}
             parts = line.split('\t')
@@ -387,7 +387,9 @@ def _classify_core_cleanup_ops(ctl: str, claim: str, *, drain_claim: bool = True
                     fields[key] = value
             command = fields.get('command')
             if command not in expected:
-                raise _Failure('cleanup operator audit 含非 cancel/drain 動作')
+                raise _Failure('cleanup operator audit 含非 cancel/drain 動作：' + json.dumps(
+                    {'op_id': parts[0], 'command': command,
+                     'candidates': fields.get('candidates')}, ensure_ascii=False, sort_keys=True))
             op_id = parts[0]
             if owned_ids is not None and op_id not in owned_ids:
                 raise _Failure('cleanup operator audit 含非本 fixture 所有的動作')

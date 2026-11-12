@@ -4354,6 +4354,8 @@ class CoreKillDriverTests(unittest.TestCase):
 
     def test_core_cleanup_classifies_only_own_cancel_and_drain_actions(self):
         rows = ('未分類的營運動作 2 筆：\n'
+                '窗內 idle 營運動作 1 筆（不需歸類，不擋定稿）：\n'
+                'op-idle\tcommand=exec doctor\treason=idle observation\n'
                 'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
                 'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry')
         with patch.object(self.module, '_ctl', side_effect=[

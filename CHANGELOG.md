@@ -12,6 +12,7 @@
 - Correct the fixture build regression's repository-root lookup.
 - Add bounded readback diagnostics for CZ6 promotion timeout and GC2 post-drain snapshot state.
 - Supply the target-snapshot probe response in all fault-gate regression mocks.
+- Match the GC snapshot polling predicate to its reported availability fields.
 - Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
 
 ### Added

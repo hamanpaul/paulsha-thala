@@ -1643,7 +1643,7 @@ class _GcRun(_Inj12Run):
         def ready() -> bool:
             result = self.exec("gc-target-snapshot")
             return result.returncode == 0 and result.stdout.startswith(
-                f"{self.case} target_snapshot=true\n")
+                f"{self.case} target_snapshot=true isolated=false\n")
         self.poll("managed repo target-tip snapshot 未同步", ready)
 
     def confirm_target_snapshot(self) -> None:

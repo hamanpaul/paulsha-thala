@@ -3013,7 +3013,7 @@ sys.exit(value.get('rc', 0))
             '未分類的營運動作 1 筆（以 --classify OP 歸類）：\nop-1\tcommand=exec submit\tflags=\tcandidates=manual_retry')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
-        self.assertIn('收斂檢查未通過', output)
+        self.assertIn('cleanup operator audit 含非 cancel/drain 動作', output)
         record, = self.records()
         self.assertTrue(record['witness_consistent'])
         self.assertFalse(record['operator_audit_clean'])
@@ -3187,7 +3187,7 @@ sys.exit(value.get('rc', 0))
         self.answers['exec intervene unclassified'] = ok_text('未分類的營運動作：無')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
-        self.assertIn('收斂檢查未通過', output)
+        self.assertIn('cleanup operator audit 含非 cancel/drain 動作', output)
         self.assertNotIn('OK INJ-06', output)
         record, = self.records()
         self.assertEqual(record['exit_gate'], 'pass')
@@ -3209,7 +3209,7 @@ sys.exit(value.get('rc', 0))
             '未分類的營運動作 1 筆（以 --classify OP 歸類）：\nop-1\tcommand=exec submit\tflags=\tcandidates=manual_retry')
         rc, output = self.execute('INJ-06')
         self.assertEqual(rc, 4, output)
-        self.assertIn('收斂檢查未通過', output)
+        self.assertIn('cleanup operator audit 含非 cancel/drain 動作', output)
         self.assertNotIn('OK INJ-06', output)
         record, = self.records()
         self.assertEqual(record['exit_gate'], 'pass')
@@ -4178,7 +4178,8 @@ class CoreKillDriverTests(unittest.TestCase):
                 'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover\n'
                 'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry')
         with patch.object(self.module, '_ctl', side_effect=[
-                (0, self.module.OK_HEADING, rows), (0, self.module.OK_HEADING, ''), (0, self.module.OK_HEADING, '')]) as ctl:
+                (0, self.module.OK_HEADING, rows), (0, self.module.OK_HEADING, ''),
+                (0, self.module.OK_HEADING, ''), (0, self.module.OK_HEADING, '未分類的營運動作：無')]) as ctl:
             self.module._classify_core_cleanup_ops('ctl', 'own-claim')
         self.assertEqual([call.args[1:] for call in ctl.call_args_list], [
             ('exec', 'intervene', 'unclassified'),
@@ -4187,7 +4188,20 @@ class CoreKillDriverTests(unittest.TestCase):
              'WP18 B-3 已驗證收斂後的 fixture cleanup'),
             ('exec', 'intervene', 'unclassified', '--classify', 'op-drain', '--claim',
              'own-claim', '--as', 'manual_retry', '--reason',
-             'WP18 B-3 已驗證收斂後的 fixture cleanup')])
+             'WP18 B-3 已驗證收斂後的 fixture cleanup'),
+            ('exec', 'intervene', 'unclassified')])
+
+    def test_core_cleanup_rereads_audit_for_actions_appended_during_classification(self):
+        cancel = ('未分類的營運動作 1 筆：\n'
+                  'op-cancel\tcommand=exec cancel\tflags=reason\tcandidates=manual_retry,takeover')
+        drain = ('未分類的營運動作 1 筆：\n'
+                 'op-drain\tcommand=exec drain\tflags=reason\tcandidates=manual_retry')
+        with patch.object(self.module, '_ctl', side_effect=[
+                (0, self.module.OK_HEADING, cancel), (0, self.module.OK_HEADING, ''),
+                (0, self.module.OK_HEADING, drain), (0, self.module.OK_HEADING, ''),
+                (0, self.module.OK_HEADING, '未分類的營運動作：無')]) as ctl:
+            self.module._classify_core_cleanup_ops('ctl', 'own-claim')
+        self.assertEqual(ctl.call_count, 5)
 
     def test_core_cleanup_refuses_unexpected_candidate_shape(self):
         rows = ('未分類的營運動作 1 筆：\n'

@@ -306,40 +306,48 @@ def _operator_audit_clean(ctl: str) -> bool:
 
 def _classify_core_cleanup_ops(ctl: str, claim: str) -> None:
     """Classify this fixture's own cancel/drain actions; all other actions remain fail-closed."""
-    rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
-    lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
-    if not lines or lines[0] == _UNCLASSIFIED_NONE:
-        if rc == 0 and heading == OK_HEADING and lines:
-            return
-        raise _Failure('cleanup operator audit 讀回失敗')
     expected = {'exec cancel': {'manual_retry', 'takeover'},
                 'exec drain': {'manual_retry'}}
-    for line in lines[1:]:
-        fields = {}
-        parts = line.split('\t')
-        for part in parts[1:]:
-            if '=' in part:
-                key, value = part.split('=', 1)
-                fields[key] = value
-        command = fields.get('command')
-        if command not in expected:
-            continue
-        op_id = parts[0]
-        candidates = set(filter(None, fields.get('candidates', '').split(',')))
-        candidate_shape_ok = ('manual_retry' in candidates and
-                              (command != 'exec cancel' or candidates == expected[command]))
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) or not candidate_shape_ok:
-            raise _Failure('cleanup operator audit 的命令或候選種類不符：' +
-                          json.dumps({'command': command, 'candidates': sorted(candidates)},
-                                     ensure_ascii=False, sort_keys=True))
-        classify_args = ['exec', 'intervene', 'unclassified', '--classify', op_id]
-        if command == 'exec drain':
-            classify_args += ['--claim', claim]
-        classify_args += ['--as', 'manual_retry',
-                          '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup']
-        code, result_heading, _ = _ctl(ctl, *classify_args)
-        if code or result_heading != OK_HEADING:
-            raise _Failure(f'cleanup operator action {command} 分類失敗')
+    # Cancel/drain and their classifications each append durable operator actions. Re-read
+    # after each batch so actions appended during classification cannot escape the audit.
+    for _ in range(4):
+        rc, heading, body = _ctl(ctl, "exec", "intervene", "unclassified")
+        lines = _lines(body) if rc == 0 and heading == OK_HEADING else []
+        if not lines:
+            raise _Failure('cleanup operator audit 讀回失敗')
+        if lines[0] == _UNCLASSIFIED_NONE:
+            return
+        found = False
+        for line in lines[1:]:
+            fields = {}
+            parts = line.split('\t')
+            for part in parts[1:]:
+                if '=' in part:
+                    key, value = part.split('=', 1)
+                    fields[key] = value
+            command = fields.get('command')
+            if command not in expected:
+                continue
+            found = True
+            op_id = parts[0]
+            candidates = set(filter(None, fields.get('candidates', '').split(',')))
+            candidate_shape_ok = ('manual_retry' in candidates and
+                                  (command != 'exec cancel' or candidates == expected[command]))
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', op_id) or not candidate_shape_ok:
+                raise _Failure('cleanup operator audit 的命令或候選種類不符：' +
+                              json.dumps({'command': command, 'candidates': sorted(candidates)},
+                                         ensure_ascii=False, sort_keys=True))
+            classify_args = ['exec', 'intervene', 'unclassified', '--classify', op_id]
+            if command == 'exec drain':
+                classify_args += ['--claim', claim]
+            classify_args += ['--as', 'manual_retry',
+                              '--reason', 'WP18 B-3 已驗證收斂後的 fixture cleanup']
+            code, result_heading, _ = _ctl(ctl, *classify_args)
+            if code or result_heading != OK_HEADING:
+                raise _Failure(f'cleanup operator action {command} 分類失敗')
+        if not found:
+            raise _Failure('cleanup operator audit 含非 cancel/drain 動作')
+    raise _Failure('cleanup operator audit 在四輪分類後仍未收斂')
 
 
 def _apply_convergence(ctl: str, lost_jobs: int, *, ready: bool,

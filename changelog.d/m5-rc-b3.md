@@ -40,3 +40,4 @@
 - M5 WP18 B-3：Pi 假 reviewer 將結構化 findings 寫入 job 指定的 payload 檔，讓 recovery 測試走完整 evidence 收取契約。
 - M5 WP18 B-3：INJ-02 claim 收取逾時摘要列出 claim closure、active job、result 與 evidence 數量，定位 reviewer 已收取後仍未結案的原因。
 - M5 WP18 B-3：INJ-02 closure 診斷列出必要 questions、evidence verdict/subject、stage 與 result mismatch，定位 claim closure reject。
+- M5 WP18 B-3：INJ-02 在 recovery evidence 通過後，對不需 ship 的 disposable claim 明確拒絕 form_ship_candidate 授權問題，再執行既有收尾。

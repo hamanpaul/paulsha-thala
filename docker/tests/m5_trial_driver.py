@@ -1564,9 +1564,20 @@ def _run_recovery(args, ctl):
                 raise _Failure('本注入 claim 的 job／merge 未通過收斂檢查')
             time.sleep(POLL_INTERVAL_S)
         if args.scenario == 'INJ-02':
-            code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
-            if code or heading != OK_HEADING:
-                raise _Failure('注入 claim 結案失敗')
+            final = call('readback')
+            for index, question in enumerate(final.get('questions', [])):
+                if isinstance(question, dict) and question.get('reject_or_adjust_authorization') == 'form_ship_candidate':
+                    answer = f'/claim/m5-inj/{args.scenario}/{claim}/reject.json'
+                    code, heading, _ = _ctl(ctl, 'exec', 'decide', '--claim', claim,
+                                            '--question', str(index), '--answer', answer)
+                    if code or heading != OK_HEADING:
+                        raise _Failure('INJ-02 拒絕 ship-candidate 授權問題失敗')
+                    break
+            current = _claim_view(_status(ctl), claim) or {}
+            if current.get('closed') is not True:
+                code, heading, _ = _ctl(ctl,'exec','cancel',claim,'--reason','故障注入 job 收斂已驗證')
+                if code or heading != OK_HEADING:
+                    raise _Failure('注入 claim 結案失敗')
         deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
         while True:
             status = _status(ctl)

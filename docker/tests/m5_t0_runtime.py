@@ -482,6 +482,23 @@ class Runtime:
                     errors.append(f"{kind} 清理未完成：{name}：有界 inspect 後仍無法確認資源狀態")
         return errors
 
+    def _stop_runtime_for_snapshot(self) -> list[str]:
+        """Stop the owned runtime so SQLite DB/WAL are quiescent before volume snapshots (R11)."""
+        container_id = self.registered_containers.get(self.name)
+        if not container_id:
+            return []
+        try:
+            self._inspect_container_owned(self.name, container_id)
+            result = self._docker("stop", "--time", "20", container_id, timeout=60)
+            if result.returncode:
+                raise RuntimeError(f"退出碼 {result.returncode}: {(result.stderr or result.stdout).strip()}")
+            state = self._docker("inspect", "--format", "{{.State.Running}}", container_id)
+            if state.returncode or state.stdout.strip() != "false":
+                raise RuntimeError("停止後 runtime 仍在執行或狀態無法確認")
+        except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError) as error:
+            return [f"停止 runtime 以取得一致 snapshot 失敗，volume 保留：{error}"]
+        return []
+
     def _save_failure_evidence(self) -> list[str]:
         """Preserve logs, inspect, inputs and volume snapshots before exception cleanup."""
         evidence = self.run_root / "failure-evidence"
@@ -508,6 +525,10 @@ class Runtime:
                     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
                         errors.append(f"保存 {filename} 失敗：{error}")
             if self.image_id:
+                stop_errors = self._stop_runtime_for_snapshot()
+                if stop_errors:
+                    # SQLite DB／WAL 仍可能在寫入：snapshot 不保證一致，原 volume 一律保留。
+                    errors.extend(stop_errors)
                 for name in self.registered_volumes:
                     kind = name.rsplit("-", 1)[-1]
                     errors.extend(self._snapshot_volume(name, kind, evidence))

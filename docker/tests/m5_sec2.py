@@ -186,32 +186,61 @@ def _t0_run_id(volume_map):
     return target[len("thala-m5-t0-"):-len(suffix)]
 
 
-def _validate_t0_raw_mounts(inspect_data, host_root, run_id):
-    """Check original Docker inspect bind sources and readonly flags before normalization."""
+def _is_within(path, parent):
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_t0_raw_mounts(inspect_data, host_root, run_id, volume_map, baseline):
+    """Check original Docker inspect bind and data-volume permissions before normalization."""
     if not isinstance(inspect_data, dict) or not isinstance(inspect_data.get("Mounts"), list):
         raise ValueError("invalid raw inspect mounts")
     root = Path(host_root).expanduser().resolve(strict=False)
     if (not root.is_absolute() or root.name != "host"
             or root.parent.name != f"thala-m5-t0-{run_id}"):
         raise ValueError("T0 host root must be inside the mapped run root")
+    home = Path.home().resolve(strict=False)
+    protected_roots = (home / "thala-host", home / ".thala-cred-src")
+    if any(_is_within(root, protected.resolve(strict=False)) for protected in protected_roots):
+        raise ValueError("T0 host root overlaps a protected host directory")
     expected = {
         "/skills": root / "skills",
         "/run/thala-cred-src": root / "creds",
         "/etc/thala": root / "config",
     }
     found = set()
+    expected_volumes = {
+        volume_map[mount["Source"]]: mount["Destination"]
+        for mount in baseline["snapshot"]["Mounts"]
+        if mount.get("Type") == "volume" and mount.get("Source") in volume_map
+    }
+    found_volumes = set()
     for mount in inspect_data["Mounts"]:
-        if not isinstance(mount, dict) or mount.get("Destination") not in expected:
+        if not isinstance(mount, dict):
             continue
-        destination = mount["Destination"]
-        source = Path(str(mount.get("Source", ""))).expanduser().resolve(strict=False)
         mode = {part.strip().lower() for part in str(mount.get("Mode", "")).split(",") if part.strip()}
-        if (mount.get("Type") != "bind" or source != expected[destination]
-                or mount.get("RW") is not False or "ro" not in mode or "rw" in mode):
-            raise ValueError("T0 bind source or readonly mode mismatch")
-        found.add(destination)
+        destination = mount.get("Destination")
+        if destination in expected:
+            source = Path(str(mount.get("Source", ""))).expanduser().resolve(strict=False)
+            if (mount.get("Type") != "bind" or source != expected[destination]
+                    or any(_is_within(source, protected.resolve(strict=False))
+                           for protected in protected_roots)
+                    or mount.get("RW") is not False or "rw" in mode):
+                raise ValueError("T0 bind source or readonly mode mismatch")
+            found.add(destination)
+        elif mount.get("Type") == "volume" and mount.get("Name") in expected_volumes:
+            name = mount["Name"]
+            if (destination != expected_volumes[name] or mount.get("RW") is not True
+                    or "ro" in mode):
+                raise ValueError("T0 data volume must remain writable")
+            found_volumes.add(name)
     if found != set(expected):
         raise ValueError("T0 bind mounts are incomplete")
+    if found_volumes != set(expected_volumes):
+        raise ValueError("T0 data volumes are incomplete")
 
 
 def _baseline_with_volume_map(baseline, volume_map):
@@ -402,7 +431,8 @@ def main(argv=None):
         stage = "container inspection"
         image_id, inspect_data = _docker_inspect(container)
         if volume_map:
-            _validate_t0_raw_mounts(inspect_data, args.host_root, run_id)
+            _validate_t0_raw_mounts(inspect_data, args.host_root, run_id, volume_map,
+                                    {"snapshot": dict(baseline)})
         snapshot = normalize_snapshot(inspect_data)
         comparison_baseline = {"snapshot": dict(baseline)}
         if throwaway is not None:

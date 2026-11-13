@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -41,7 +42,8 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
             else:
                 relative = item.pop("Source").removeprefix("$THALA_HOST_ROOT/")
                 item["Source"] = str(Path(host_root) / relative)
-                item.update(RW=False, Mode="ro")
+                # Moby reports --mount readonly binds with RW=false and Mode="".
+                item.update(RW=False, Mode="")
             mounts.append(item)
         return {
             "Image": "sha256:" + "b" * 64,
@@ -159,6 +161,23 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
                 self.assertNotEqual(result, 0, out.getvalue())
                 self.assertIn("container inspection error", out.getvalue())
 
+    def test_t0_cli_rejects_protected_home_roots_and_subpaths_from_raw_inspect(self):
+        cases = (
+            ("host-root", "thala-host"),
+            ("credential-root", ".thala-cred-src"),
+        )
+        for label, protected_name in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp_home:
+                host_root = Path(temp_home) / protected_name / f"thala-m5-t0-{self.run_id}" / "host"
+                raw = self.raw_inspect(host_root)
+                out = io.StringIO()
+                with tempfile.TemporaryDirectory() as out_dir, \
+                        patch.dict(os.environ, {"HOME": temp_home}), \
+                        contextlib.redirect_stdout(out):
+                    result = self.run_t0_cli_with_raw_inspect(raw, out_dir, host_root)
+                self.assertNotEqual(result, 0, out.getvalue())
+                self.assertIn("container inspection error", out.getvalue())
+
     def test_t0_cli_rejects_writable_bind_from_raw_inspect_json(self):
         for change in ({"RW": True, "Mode": "ro"}, {"RW": False, "Mode": "rw"}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as temp_root:
@@ -170,6 +189,33 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
                         contextlib.redirect_stdout(out):
                     result = self.run_t0_cli_with_raw_inspect(raw, out_dir, host_root)
                 self.assertNotEqual(result, 0, out.getvalue())
+
+    def test_t0_cli_rejects_each_readonly_data_volume_from_raw_inspect_json(self):
+        for volume_name in self.mapping.values():
+            with self.subTest(volume=volume_name), tempfile.TemporaryDirectory() as temp_root:
+                host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+                raw = self.raw_inspect(host_root)
+                volume_mount = next(mount for mount in raw["Mounts"]
+                                    if mount.get("Name") == volume_name)
+                volume_mount.update(RW=False, Mode="ro")
+                out = io.StringIO()
+                with tempfile.TemporaryDirectory() as out_dir, \
+                        contextlib.redirect_stdout(out):
+                    result = self.run_t0_cli_with_raw_inspect(raw, out_dir, host_root)
+                self.assertNotEqual(result, 0, out.getvalue())
+                self.assertIn("container inspection error", out.getvalue())
+
+    def test_t0_cli_rejects_explicit_readonly_mode_on_writable_data_volume(self):
+        with tempfile.TemporaryDirectory() as temp_root:
+            host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+            raw = self.raw_inspect(host_root)
+            raw["Mounts"][0].update(RW=True, Mode="ro")
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as out_dir, \
+                    contextlib.redirect_stdout(out):
+                result = self.run_t0_cli_with_raw_inspect(raw, out_dir, host_root)
+            self.assertNotEqual(result, 0, out.getvalue())
+            self.assertIn("container inspection error", out.getvalue())
 
 
 if __name__ == "__main__":

@@ -1,41 +1,50 @@
-# T0-04b 第五輪進度
+# T0-04b 第六輪進度（R21）
 
-狀態：停線待編排者裁決；尚未實作修正、未執行短窗口 smoke 或 1800 秒正式驗收。
-本輪只讀取指定失敗現場與本 worktree 原始碼，沒有建立或操作 Docker 資源。
+- 開始：2026-11-13T16:31Z；停線上限三小時。
+- 已核對 R20／R21、前輪診斷與目前程式，工作分支正確且初始乾淨。
+- 目前狀態：已修正並實跑 coverage／pi／allowlist／shadow；完整 smoke 在正式 J20 遇到本包外的契約缺口，依規則停線，部分交付。
+- 本輪只跑短窗口 smoke；1800 秒正式驗收留給編排者。不 push、不碰正式部署。
 
-## coverage reviewer 卡住的診斷
+- 16:45Z：rehearsal base 已建為 `450efd232b225c368e565f213cbc7d63b68ff6a4`，tree `a7b6a0fc0b25839460eee69271a79198f511a3e9`，僅加入四個 gate 相關檔；image 尚在下載 Ubuntu snapshot 套件。
+- 已實作 coverage 正式 candidate-ref 授權／plan、done closure oracle、分段 fake job barrier、fake pi 憑證／budget、localhost allowlist、fake JEV curl 唯讀 bind 與正式 worker 設定；待容器 smoke 驗證。
+- 既有 runtime regressions 此 checkout 實際為 19 項，第一輪全過；新增 transport mount／拒絕越界兩項後會再跑整套。
+- 16:49Z：runtime regressions 21/21（既有 19＋新增 2）通過；workload 28/28 通過。coverage 開啟正式 `allowed_after_subscriptions`，否則即使有 pi 授權與 budget 也不會派 pi。
+- shadow 採明示的 offline fake provider unavailable 路徑（HTTP 503、單次嘗試），由正式 worker 收斂；成功 answer 需要真實的 passed CONNECT 事件，這輪不偽造該事件，亦不將 unavailable 冒充 answer。
+- 16:52Z：smoke-01 發現首次啟動已持久化 Vertex v1=0，後改同版 config 無法改寫 budget。正式 selection 顯示 pi 與 72000，但 DB v1 仍 0。修正採新 budget version v2；已補 regression。第一場診斷現場完整保存、四個 volumes／runtime 清理通過。smoke-02 重跑中。
+- 另外把 T0 reviewer timeout 設為 3600，避免 coverage pi 提早啟動後等待正式 1800 秒視窗時撞到 image 預設的 1800 秒 reviewer timeout；不動正式 T1 設定。
+- 16:55Z：smoke-02 已真正派出 pi argon，Haiku／pi／Sonnet 同時 launched；q oracle 卻把短命 machine gate job 也當作必須持續存活的 agent，故誤判視窗變動。修正只讀 build／review agents，並核對兩次觀測的共同 job／attempt／UID；最後仍回讀 terminal clocks。第二場 failure evidence 已保存，清理通過；smoke-03 正跑 120 秒。
+- 收尾 oracle 已要求四根 claim 都 done、全部 job terminal 且已收集，shadow 分母／結果須跨多輪 worker polling 穩定；smoke.json 加入 driver／fixture SHA-256，與 image source tree 分列。
+- 17:00Z：smoke-03 的 pi job 已跑完且模型／payload 正確，但因 fixture 回報 `skill_usage_reported=true`，與 pi 出貨表的 false 衝突，被正式 harvest 判為 output_invalid（`agent.rs:781`）。pi scenario 改為不宣稱 skill reporting；pi 改用完整 fake wrapper，移除跨 harness 共用的 `THALA_FAKE_AS=claude`，使正式來源核對辨識為 fake。第三場現場已保存，清理通過；smoke-04 重跑中。
+- 17:06Z：smoke-04 的 pi reviewer 已 terminal/completed，coverage 兩份 review 都 accepted；尚缺收尾授權。Core 明確要求 form_ship_candidate，coverage 佔住 merge queue，後方 cohort-2／3 因而等待。保留 CrossValidation／兩份獨立 review／coverage lane，補齊 fixture 的正式 form_ship_candidate、merge、create_candidate_ref、delete_branch，plan 宣告 create/delete，final approval 僅回答 Core 顯示的問題。第四場現場與清理均通過；smoke-05 重跑中。
 
-- 指定失敗 DB 以 SQLite `mode=ro` 開啟。job `j-89666ff77130155c@1` 為 `ready`，選定 `claude:claude-sonnet-5-5`；selection trace 的 `entered_api=false`。
-- 失敗現場 `state.tar` 的 `daemon-doctor.json` 對該 job 記錄 `worktree_add_failed`：「連續三次 worktree 準備失敗（含 candidate ref 無法解析），停止解析與準備」。
-- reviewer 的 candidate `d5a41cfda28e33bf2b9b77b23d595cbf263a28d02041ed3aeb6e0d04488ad1aa` 已接受，卻沒有任何 live `candidate_refs`；coverage 亦沒有 git operation。
-- coverage fixture 的 `authorization.allowed_git_operations=[]`，adapter 產生的 coverage plan 亦為 `required_closing_operations=[]`。`candidate_ref_producers` 要求這兩處都有 `create_candidate_ref` 才會建立 ref（`crates/thala-domain/src/next_step.rs:5854`）；reviewer 的 `checkout_for_job` 必須解析 live candidate ref（`crates/thala-daemon/src/launch.rs:2032`）。這是目前可追溯的直接阻擋鏈，應同時補齊授權與 plan，並補真 CLI 回歸。
-- `api_budget_remaining=0` 另有原因：pi discovery 為 `logged_out`、兩個 profile key 均不存在，google-vertex budget 為 0；`apply_api_budget_config` 在 pi 不可用時回報 0（`crates/thala-daemon/src/core_loop.rs:9844`）。它不能解釋本次走 Claude 訂閱的 reviewer 卡住，仍須依 R20 補 fake pi、API budget 與 discovery。
-- coverage 使用 `cross_validation`，產品 workflow 要求兩份獨立 review。既有完成 oracle 只要求一份 accepted pass，沒有檢查 closure；修正時必須一併保留 closure 的正式驗收，不能僅讓第一個 reviewer terminal 即宣告成功。
 
-## R20(m) 與指定 image 的衝突
+## 停線結論與實跑結果
 
-指定失敗 runtime inspect 的 image source tree 為 `24e1e6aca2f694d8cb9da66561651be960faac75`（406c6ad）。以 `git cat-file -e <tree>:<path>` 核對，以下四檔全部不存在：
+第五場 `t04b-r21-smoke-05`（120 秒短窗口）產品事實已證明：
 
-- `.thala/gates/unit.json`
-- `.thala/gates/integration.json`
-- `gate.py`
-- `m5_t0_candidate.py`
+- 四個根 claim 都 `done`，所有 job terminal 且已收集；三 cohort 的 unit／integration gate 均完成，四次 merge（包含 coverage）皆由產品正式執行。
+- coverage 是 CrossValidation／coverage lane，兩份獨立 review（Sonnet 與 pi argon）均接受；正式 cohort report 分母仍恰為三個 cohort。
+- pi argon 真 job terminal/completed；不同 UID 的 Haiku／pi／兩個實派 Sonnet 有共同 5 秒產品時鐘區間（24201、24202、24102、24200）。這是 facts 讀回，不冒充 q／t 定稿 verdict。
+- 每個已啟動 agent job 都有非空 hosts 的正式 allowlist resolution；shadow 正式 worker 已產生 7 inputs／7 results、pending=0。fake JEV 回 HTTP 503，結果為 unavailable，不算成功 answer。
+- **完整 smoke 仍 FAIL**：正式 `trial parallel-window certify` 回傳時長 150 秒的視窗，`isolation_violations=4`、`certified=false`。不是通過的 J20，也不是 1800 秒正式驗收。
 
-R20(m) 要求這些 gate fixtures 在 seed 的 base commit 內，且 J14 後不得再直接 commit。可是 fake-freeze generator 的 `managed_repo_base` 強制 base tree 等於 image source tree（`crates/thala-testkit/src/m5_fake_freeze.rs:160`），正式 J14 的 `check_target_branches` 也強制同一條件（`crates/thala-daemon/src/cli_m5/trial_freeze.rs:415`，F-FRZ7）。因此單純把 `_install_fixture_gates` 移到 seed 前，會在 generator／正式 J14 被拒絕。改 generator 一處亦不足以解決，不能覆寫 build/source identity 或安裝後改 freeze 繞過。
+J20 缺口已由唯讀 facts 精確核對：38 筆隔離探針 attempts=denied、無 leaked／residue；隔離事故 0。恰有四個 planning job 位於正式視窗內、都有前後探針，但完全沒有 worktree_digests。`crates/thala-store/src/facts/m5.rs:2331`～`:2334` 將所有 launched job 納入 interval；`:2642`～`:2646` 對沒有摘要的 job 一律累計 violation，沒有無 worktree 的 planner 分支。缺的四筆正是 cohort-1／2／3 與 coverage 的 planner，各缺一筆要求，共四個 violation。完整列表與原始觀測在 `target/m5-t0-04/j20-diagnosis.json`；現場亦保留同份檔案。
 
-依本輪指令「規格不明或與計畫衝突時，照裁決處理；裁決沒涵蓋的，停下來」，在修改實作前停線；尚未修改任何 Rust、runtime、adapter、harness、claim fixture 或 Dockerfile。
+依「裁決沒涵蓋就停線」與本包檔案邊界，沒有修改 Rust validator、沒有降低 J20／isolation 驗收、沒有補寫摘要或 SQL、沒有直接寫 Clean。此缺口在 R20／R21 尚未裁決。
 
 編排者選項：
 
-1. 建議提供新的、source tree 已含上述 gate fixtures 的匹配 ci-test image，並允許本包用該 image 取代固定 406c6ad；保留正式 J14 的 base-tree 契約。
-2. 若必須固定 406c6ad，需另行明確裁決 T0 fixture base 與 image source tree 的關係，並授權必要的 generator／正式 J14／規格與回歸變更；這會擴大本包範圍，不自行採用。
+1. 建議由產品 owner 定義無 worktree planning job 的 J20 契約，修正 producer／validator 並新增具名回歸，再重建匹配 rehearsal image。
+2. 另行裁決是否接受 T0 專用的正式 plan-review barrier，讓被認證的視窗避開 planning；須先核對其介入計數，這輪未實作此 workaround。
 
-## 其餘 R20 盤點與交付
+## 交付與驗證
 
-- q：現有 claim 授權沒有 pi argon，harness helper 只支援 Claude／Codex；尚未修正共同視窗與 UID 驗收。
-- t：失敗 daemon config 沒有 `egress_allowlist`；尚未修正。
-- shadow：失敗設定已是 `shadow_recording=true`，但 JEV `monthly_cost_cap_micros=0`，doctor 明確記為未註冊；須補合法 provider cap、fake credential 與經正式 transport／worker 的離線 fake 接線，尚未實作。
-- 診斷斷言通過：ready job、accepted candidate、缺 live ref、缺 coverage git operation、空授權、doctor、非 API selection、四個 gate 路徑缺失均核對一致。
-- `target/m5-t0-04/smoke.json` 明確記錄 `status=blocked`、`executed=false` 與上述診斷證據；它不是通過的煙霧測試。
-- Python／Rust 沒有變更，因此未執行 py_compile、regressions 或 Cargo。runtime 未修改，其 20 項 regression 未重跑。
-- 未完成：coverage 修正與 closure、q／m／t／shadow 接線、短窗口完整通關。沒有 push／PR／merge／部署。
+- 主分支修改 12 檔：`m5_t0_adapter.py`、`m5_t0_workload.py`、`m5_t0_workload_acceptance.py`、`m5_t0_runtime.py`、`m5_t0_runtime_regressions.py`、`m5_t0_workload_regressions.py`、`m5_t0_rehearsal_base.sh`、fixtures 下的 `coverage-claim.json`／`harness.py`／`fake_jev_curl.py`、本檔、`changelog.d/m5-t0-04.md`。
+- workload 30／runtime 21／adapter 5 項 regression 通過；runtime 此 checkout 原為 19 項，本輪加 2 項，沒有漏跑現存測試。8 個改動 Python 的 `python3 -I -m py_compile`、shell `bash -n`、`git diff --check` 與限定檔案秘密／路徑掃描通過。
+- 無 Rust 原始碼變更，未跑 native Cargo gates；Docker build 已成功且以 cached rebuild 再驗 exit=0。
+- rehearsal base：`450efd232b225c368e565f213cbc7d63b68ff6a4`，parent `0db9b2a`，唯一 commit 只加四個 gate 相關檔。tree=`a7b6a0fc0b25839460eee69271a79198f511a3e9`；image=`thala-ci-test:t0-rehearsal`，ID=`sha256:37fca249d456474bb53139ebb953f02e35e60411b421ab91f113129681c31010`。該分支永不合入。
+- 重現 base／建 image：`THALA_T0_BUILD_IMAGE=1 bash docker/tests/m5_t0_rehearsal_base.sh 0db9b2a`。短跑：`python3 docker/tests/m5_t0_workload_acceptance.py --run-id <新 ID> --parallel-window-secs 120 --timeout-secs 420`。在 J20 缺口修正前，預期仍會拒絕。
+- 未完成：短窗口整體通過、J20 正式認證；1800 秒驗收依指令未執行。q／t 定稿、J13～J26 全流程與 J25 正向驗收仍由整合包／編排者負責。
+- 整合注意：fake JEV transport 增加本 run host root → `/usr/local/bin/curl` 唯讀 bind，Runtime 會逐項 inspect 驗證；F-SEC2 的顯式 mount 映射須帶入它。未修改 Dockerfile。
+- 17:15Z closeout：第五場依衝突停線；失敗證據目錄為 `/tmp/thala-m5-t0-t04b-r21-smoke-05/failure-evidence`，host logs、DB／Git／claim／release snapshot 與診斷輸入均保存成功，runtime 與四個 volume 逐一清理成功，沒有 snapshot／cleanup error。前四場也均清理成功。
+- `target/m5-t0-04/smoke.json` 保留 `status=failed`、`executed=true`、J20 阻擋及各項已完成的事實；9 個 driver／fixture source SHA-256 與目前候選逐一相符。主分支僅 commit 本包 12 檔；不 push／PR／merge／部署。沒有對正式部署執行任何 Docker 命令。

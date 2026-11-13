@@ -32,6 +32,7 @@ class WorkloadPort(Protocol):
     def record_empty_control_group(self) -> str: ...
     def observe(self) -> dict: ...
     def release_harness(self) -> None: ...
+    def release_model_window(self) -> None: ...
 
 
 def claim_inputs() -> tuple[list[dict], dict]:
@@ -49,8 +50,8 @@ def claim_inputs() -> tuple[list[dict], dict]:
         item["budget"]["owner"]["claim"] = claim_id
         # T0 must hold all three submitted roots open together. This is a
         # T0-only authorization limit; the shipped T1 fixture remains frozen.
-        item["authorization"]["max_concurrent_jobs_global"] = 3
-        item["authorization"]["max_concurrent_jobs_per_subscription"] = 3
+        item["authorization"]["max_concurrent_jobs_global"] = 8
+        item["authorization"]["max_concurrent_jobs_per_subscription"] = 6
         cohort.append(item)
     return cohort, coverage
 
@@ -215,6 +216,8 @@ def assert_workload_complete(snapshot: dict) -> None:
     if coverage.get("workflow_kind") == "satisfy_until_done":
         raise WorkloadError("coverage claim workflow 不得為 SatisfyUntilDone")
 
+    if coverage.get("closure_kind") != "done":
+        raise WorkloadError("coverage 尚未達到 done closure")
     jobs = _require_rows(snapshot, "jobs")
     for claim_id in (*COHORT_IDS, COVERAGE_ID):
         own_jobs = [job for job in jobs if job.get("claim_id") == claim_id]
@@ -239,6 +242,10 @@ def assert_workload_complete(snapshot: dict) -> None:
                        and job.get("terminal_collected") for job in own_jobs):
                 raise WorkloadError(f"{claim_id} 缺少已收集的正式 {stage_id} gate job")
 
+    if any(cohort[claim_id].get("closure_kind") != "done" for claim_id in COHORT_IDS):
+        raise WorkloadError("cohort 尚未全部達到 done closure")
+    if any(job.get("state") != "terminal" or not job.get("terminal_collected") for job in jobs):
+        raise WorkloadError("workload 尚有未收集的 job")
     operations = _require_rows(snapshot, "git_operations")
     merged = {row.get("claim_id") for row in operations
               if row.get("kind") == "merge" and row.get("result_kind") == "succeeded"}
@@ -262,7 +269,7 @@ def approve_ready_ship_candidates(port: WorkloadPort, snapshot: dict,
     if not isinstance(views, list):
         return
     for row in views:
-        if not isinstance(row, dict) or row.get("claim_id") not in COHORT_IDS:
+        if not isinstance(row, dict) or row.get("claim_id") not in (*COHORT_IDS, COVERAGE_ID):
             continue
         try:
             view = json.loads(row.get("view_json", "{}"))
@@ -281,15 +288,87 @@ def approve_ready_ship_candidates(port: WorkloadPort, snapshot: dict,
                 break
 
 
+def model_window_jobs(snapshot: dict) -> list[dict]:
+    """Find all actually launched models, including dynamically selected Sonnet."""
+    running = [job for job in _require_rows(snapshot, "jobs")
+               if job.get("state") == "launched" and job.get("uid") is not None
+               and job.get("stage_id") in {"build", "review"}]
+    models = {(job.get("agent_harness"), job.get("agent_model")) for job in running}
+    required = {("claude", "claude-haiku-5-5"), ("pi", "gemini-4-argon")}
+    if not required.issubset(models):
+        raise WorkloadError("q 共同視窗缺少 launched Haiku／pi argon")
+    # Include every live Sonnet model instead of assuming a fixed roster.
+    if not any(harness == "claude" and "sonnet" in model for harness, model in models):
+        raise WorkloadError("q 共同視窗缺少實際派出的 Sonnet")
+    if len({job["uid"] for job in running}) != len(running):
+        raise WorkloadError("q 共同視窗的 UID 必須彼此不同")
+    return running
+
+
+def hold_model_window(port: WorkloadPort, timeout_s: int, poll_interval_s: float) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        snapshot = port.observe()
+        try:
+            jobs = model_window_jobs(snapshot)
+        except WorkloadError:
+            time.sleep(poll_interval_s)
+            continue
+        start = int(time.time())
+        time.sleep(3)
+        after = model_window_jobs(port.observe())
+        after_keys = {(j["job_id"], j["attempt"], j["uid"]) for j in after}
+        jobs = [j for j in jobs if (j["job_id"], j["attempt"], j["uid"]) in after_keys]
+        # Short-lived unrelated jobs may finish between samples. The common
+        # jobs themselves must still cover the full required model roster.
+        model_window_jobs({"jobs": jobs})
+        return {"start_unix": start, "end_unix": int(time.time()), "jobs": jobs,
+                "source": "T0 fake harness; product launch and UID facts"}
+    raise WorkloadError("等待 q 的 Haiku／pi argon／Sonnet 共同視窗逾時")
+
+
+def certify_model_window(snapshot: dict, window: dict) -> dict:
+    """Bind the observed common interval back to terminal product facts."""
+    if window["end_unix"] <= window["start_unix"]:
+        raise WorkloadError("q 共同視窗必須為正長度")
+    rows = {(row["job_id"], row["attempt"]): row for row in snapshot["jobs"]}
+    for live in window["jobs"]:
+        final = rows.get((live["job_id"], live["attempt"]))
+        if (not final or final.get("uid") != live["uid"]
+                or final.get("launched_unix") is None or final.get("terminal_unix") is None
+                or final["launched_unix"] > window["start_unix"]
+                or final["terminal_unix"] < window["end_unix"]):
+            raise WorkloadError("q 視窗未對齊 job／attempt／UID／產品時間窗")
+    return window
+
+
+def assert_r20_complete(snapshot: dict) -> None:
+    jobs = _require_rows(snapshot, "jobs")
+    if not any(j.get("agent_harness") == "pi" and j.get("agent_model") == "gemini-4-argon"
+               and j.get("state") == "terminal" and j.get("terminal_collected")
+               and j.get("result_outcome") == "completed" for j in jobs):
+        raise WorkloadError("缺少成功的 pi argon 真 job")
+    agents = [j for j in jobs if j.get("launched_unix") is not None
+              and j.get("stage_id") not in {"unit-gate", "integration-gate"}]
+    resolutions = _require_rows(snapshot, "egress_resolutions")
+    for job in agents:
+        if not any(row.get("job_id") == job["job_id"] and row.get("attempt") == job["attempt"]
+                   and json.loads(row.get("hosts_json", "[]")) for row in resolutions):
+            raise WorkloadError("launch allowlist resolution 缺少 hosts")
+    shadow = snapshot.get("shadow", {})
+    if shadow.get("inputs", 0) <= 0 or shadow.get("results", 0) <= 0 or shadow.get("pending", 1) != 0:
+        raise WorkloadError("shadow inputs／results 尚未收斂")
+
+
 def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
                  parallel_window_secs: int = 1800,
-                 poll_interval_s: float = 1.0) -> dict:
+                 poll_interval_s: float = 1.0, smoke: bool = False) -> dict:
     """Submit claims through the real CLI, release the fake-harness barrier,
     and wait for externally observed jobs, gates, merges, and report facts.
     """
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise WorkloadError("run_id 格式不合法")
-    if parallel_window_secs < 1800:
+    if parallel_window_secs <= 0 or (parallel_window_secs < 1800 and not smoke):
         raise WorkloadError("正式 T0-04 parallel window 必須至少 1800 秒")
     cohort, coverage = claim_inputs()
     validate_claim_inputs(cohort, coverage)
@@ -349,16 +428,34 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
     hold_parallel_window(port, parallel_window_secs, poll_interval_s)
 
     port.release_harness()
+    model_window = hold_model_window(port, timeout_s, poll_interval_s)
+    port.release_model_window()
     completion_deadline = time.monotonic() + timeout_s
     approved: set[str] = set()
+    last_error = "未取得觀測"
+    stable_shadow = None
+    stable_since = time.monotonic()
     while time.monotonic() < completion_deadline:
         last = port.observe()
         approve_ready_ship_candidates(port, last, approved)
         try:
             assert_workload_complete(last)
+            assert_r20_complete(last)
+            # The worker may derive a final input after the last job closes.
+            # Require stable counts across several worker polls before cleanup.
+            counts = (last["shadow"]["inputs"], last["shadow"]["results"])
+            if counts != stable_shadow:
+                stable_shadow = counts
+                stable_since = time.monotonic()
+            if time.monotonic() - stable_since < 3:
+                time.sleep(poll_interval_s)
+                continue
+            last["model_window"] = certify_model_window(last, model_window)
             last["parallel_window_certification"] = certify_parallel_window(
                 port, parallel_window_secs)
             return last
-        except WorkloadError:
+        except WorkloadError as error:
+            stable_shadow = None
+            last_error = str(error)
             time.sleep(poll_interval_s)
-    raise WorkloadError("job/gate/merge/cohort report 驗收逾時")
+    raise WorkloadError("job/gate/merge/cohort report 驗收逾時；" + last_error)

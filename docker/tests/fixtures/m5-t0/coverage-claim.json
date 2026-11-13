@@ -21,7 +21,8 @@
       "candidate_context": "T0 coverage lane",
       "agent_model_context": [
         {"harness": "claude", "model": "claude-haiku-5-5"},
-        {"harness": "claude", "model": "claude-sonnet-5-5"}
+        {"harness": "claude", "model": "claude-sonnet-5-5"},
+        {"harness": "pi", "model": "gemini-4-argon"}
       ]
     }
   },
@@ -29,16 +30,17 @@
     "version": 1,
     "allowed_agent_models": [
       {"harness": "claude", "model": "claude-haiku-5-5"},
-      {"harness": "claude", "model": "claude-sonnet-5-5"}
+      {"harness": "claude", "model": "claude-sonnet-5-5"},
+      {"harness": "pi", "model": "gemini-4-argon"}
     ],
     "retry_limit": 1,
     "adversarial_review_limit": 1,
-    "allowed_git_operations": [],
-    "api_fallback": "forbidden",
+    "allowed_git_operations": ["form_ship_candidate", "merge", "create_candidate_ref", "delete_branch"],
+    "api_fallback": "allowed_after_subscriptions",
     "auto_adopt_judgment": {},
     "independence": "different_agent_model",
-    "max_concurrent_jobs_global": 2,
-    "max_concurrent_jobs_per_subscription": 1,
+    "max_concurrent_jobs_global": 8,
+    "max_concurrent_jobs_per_subscription": 6,
     "cancel_running_on_tighten": false,
     "require_plan_review_on_risk": false,
     "blocked_ask_after_secs": null

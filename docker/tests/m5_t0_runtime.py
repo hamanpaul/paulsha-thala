@@ -57,6 +57,7 @@ class Runtime:
         if expected_source_tree is not None and SOURCE_TREE.fullmatch(expected_source_tree) is None:
             raise IsolationError("預期 source tree 格式不合法")
         self.image_ref = image
+        self.fake_judgment_curl: Path | None = None
         self.image_id: str | None = None
         self.source_tree: str | None = None
         self.docker = docker
@@ -345,13 +346,15 @@ class Runtime:
         expected_volumes = {(self.volumes[kind], self.volume_mountpoints[self.volumes[kind]],
                              f"/{kind}", True) for kind in VOLUME_KINDS}
         expected_binds = {(str(self.config_dir), "/etc/thala", False)}
+        if self.fake_judgment_curl is not None:
+            expected_binds.add((str(self.fake_judgment_curl), "/usr/local/bin/curl", False))
         host_config = record.get("HostConfig", {})
         config = record.get("Config", {})
         if (labels.get("thala.flavor") != "ci-test"
                 or config.get("Image") != self.image_id
                 or record.get("Image") != self.image_id
                 or host_config.get("NetworkMode") != "none"
-                or len(actual_mounts) != len(VOLUME_KINDS) + 1
+                or len(actual_mounts) != len(expected_volumes) + len(expected_binds)
                 or volume_mounts != expected_volumes or bind_mounts != expected_binds):
             raise IsolationError("inspect runtime 的實際 image／network／mount 不符合 T0 契約：" +
                                  json.dumps({"flavor": labels.get("thala.flavor"),
@@ -380,7 +383,8 @@ class Runtime:
                 raise TimeoutError("T0 runtime 初始化健康檢查逾時")
             time.sleep(1)
 
-    def recreate_runtime(self, *, extra_env: Sequence[tuple[str, str]] = ()) -> None:
+    def recreate_runtime(self, *, extra_env: Sequence[tuple[str, str]] = (),
+                         fake_judgment_curl: Path | None = None) -> None:
         """Replace the owned runtime through the same pending-create safeguards."""
         self._check_host_root(self.host_root)
         if not self.image_id:
@@ -388,16 +392,22 @@ class Runtime:
         for name in self.volumes.values():
             self._check_volume_name(name)
             self._inspect_volume_owned(name, self.registered_volumes[name])
+        if fake_judgment_curl is not None:
+            curl = _resolved(fake_judgment_curl)
+            if (not curl.is_relative_to(self.host_root) or not curl.is_file()
+                    or Path(fake_judgment_curl).is_symlink() or not os.access(curl, os.X_OK)):
+                raise IsolationError("fake JEV curl 必須是本 run host root 下的 executable")
+            self.fake_judgment_curl = curl
+        allowed_env = {"THALA_CONFIG", "THALA_CLAUDE_BIN", "THALA_PI_BIN"}
+        if (any(not isinstance(pair, tuple) or len(pair) != 2 for pair in extra_env)
+                or any(key not in allowed_env or not value or "\n" in value or "\x00" in value
+                       for key, value in extra_env)):
+            raise IsolationError("runtime recreate environment 不符合 T0 allowlist")
         if self.name in self.registered_containers:
             self.remove_container(self.name)
         elif ("container", self.name) in self.pending_creates or ("container", self.name) in self.unresolved_creates:
             raise IsolationError("runtime create 尚未完成所有權回查")
 
-        allowed_env = {"THALA_CONFIG", "THALA_CLAUDE_BIN"}
-        if (any(not isinstance(pair, tuple) or len(pair) != 2 for pair in extra_env)
-                or any(key not in allowed_env or not value or "\n" in value or "\x00" in value
-                       for key, value in extra_env)):
-            raise IsolationError("runtime recreate environment 不符合 T0 allowlist")
         argv = ["create", "--name", self.name,
                 "--label", f"{RUN_LABEL}={self.run_id}",
                 "--label", f"{OWNER_LABEL}={self.owner_token}",
@@ -409,6 +419,8 @@ class Runtime:
         for kind, name in self.volumes.items():
             argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
         argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"))
+        if self.fake_judgment_curl is not None:
+            argv.extend(("--mount", f"type=bind,src={self.fake_judgment_curl},dst=/usr/local/bin/curl,readonly"))
         argv.extend(arg for key, value in extra_env for arg in ("--env", f"{key}={value}"))
         argv.append(self.image_id or "")
         try:

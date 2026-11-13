@@ -131,6 +131,42 @@ class RuntimeIsolationRegressions(unittest.TestCase):
     def calls_json(self): return [json.loads(x) for x in self.calls.read_text().splitlines()] if self.calls.exists() else []
     def reset_case(self): self.tearDown(); self.setUp()
 
+    def test_fake_judgment_transport_mount_is_scoped_readonly_and_inspected(self):
+        rt = self.runtime()
+        rt.create()
+        transport = rt.host_root / "fake-curl"
+        transport.write_text("#!/bin/sh\nexit 0\n")
+        transport.chmod(0o555)
+        rt.recreate_runtime(fake_judgment_curl=transport,
+                            extra_env=(("THALA_PI_BIN", "/claim/m5-t0/bin/pi"),))
+        record = rt.inspect()
+        curl = next(m for m in record["Mounts"] if m["Destination"] == "/usr/local/bin/curl")
+        self.assertEqual(curl["Source"], str(transport))
+        self.assertFalse(curl["RW"])
+        state = json.loads(self.state.read_text())
+        for mount in state["containers"][rt.name]["Mounts"]:
+            if mount["Destination"] == "/usr/local/bin/curl":
+                mount["RW"] = True
+        self.state.write_text(json.dumps(state))
+        with self.assertRaises(runtime_mod.IsolationError):
+            rt.inspect()
+        self.assertEqual(rt.cleanup(), [])
+
+    def test_fake_judgment_transport_rejects_external_path_before_runtime_removal(self):
+        rt = self.runtime()
+        rt.create()
+        external = self.root / "external-curl"
+        external.write_text("#!/bin/sh\nexit 0\n")
+        external.chmod(0o555)
+        with self.assertRaises(runtime_mod.IsolationError):
+            rt.recreate_runtime(fake_judgment_curl=external)
+        self.assertIn(rt.name, rt.registered_containers)
+        link = rt.host_root / "curl-link"
+        link.symlink_to(external)
+        with self.assertRaises(runtime_mod.IsolationError):
+            rt.recreate_runtime(fake_judgment_curl=link)
+        self.assertEqual(rt.cleanup(), [])
+
     def test_real_argv_and_raw_inspect_include_all_mounts_and_config(self):
         rt=self.runtime(); rt.create(); calls=self.calls_json()
         run=next(x for x in calls if x[:1]==["create"] and "--name" in x and x[x.index("--name")+1]==rt.name)

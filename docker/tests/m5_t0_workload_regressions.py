@@ -41,10 +41,10 @@ assert ACCEPTANCE_SPEC.loader is not None
 ACCEPTANCE_SPEC.loader.exec_module(acceptance)
 
 
-def positive_snapshot():
+def positive_snapshot(active=False):
     ids = (*workload.COHORT_IDS, workload.COVERAGE_ID)
     return {
-        "claims": [dict(claim_id=claim, root_claim_id=claim, closure_kind=None,
+        "claims": [dict(claim_id=claim, root_claim_id=claim, closure_kind=None if active and claim != workload.COVERAGE_ID else "done",
                          lane_kind="coverage" if claim == workload.COVERAGE_ID else None,
                          workflow_kind="cross_validation" if claim == workload.COVERAGE_ID else "satisfy_until_done")
                    for claim in ids],
@@ -86,6 +86,8 @@ class WorkloadRegressions(unittest.TestCase):
 
     def test_coverage_requires_builder_reviewer_success_and_accepted_ac_evidence(self):
         for mutation, message in (
+            (lambda s: next(c for c in s["claims"] if c["claim_id"] == workload.COVERAGE_ID)
+             .update(closure_kind=None), "coverage 尚未達到 done closure"),
             (lambda s: s["jobs"].remove(next(j for j in s["jobs"]
                                             if j.get("claim_id") == workload.COVERAGE_ID
                                             and j.get("persona") == "reviewer")), "reviewer job"),
@@ -123,8 +125,10 @@ class WorkloadRegressions(unittest.TestCase):
         workload.approve_ready_ship_candidates(Port(), {"derived_views": views}, approved)
         workload.approve_ready_ship_candidates(Port(), {"derived_views": views}, approved)
         self.assertEqual(calls, [("decide", "--claim", workload.COHORT_IDS[0],
+                                  "--question", "0", "--answer", "/claim/m5-t0/approve.json"),
+                                 ("decide", "--claim", workload.COVERAGE_ID,
                                   "--question", "0", "--answer", "/claim/m5-t0/approve.json")])
-        self.assertEqual(approved, {workload.COHORT_IDS[0]})
+        self.assertEqual(approved, {workload.COHORT_IDS[0], workload.COVERAGE_ID})
 
     def test_missing_merge_is_rejected(self):
         snapshot = positive_snapshot()
@@ -147,7 +151,7 @@ class WorkloadRegressions(unittest.TestCase):
             workload.assert_shared_active(snapshot)
 
     def test_parallel_window_requires_all_three_real_builders(self):
-        snapshot = positive_snapshot()
+        snapshot = positive_snapshot(active=True)
         snapshot["jobs"] = [dict(claim_id=claim, state="launched", persona="builder")
                             for claim in workload.COHORT_IDS]
         workload.assert_parallel_builders(snapshot)
@@ -163,7 +167,7 @@ class WorkloadRegressions(unittest.TestCase):
             cli_args = []
 
             def observe(self):
-                snapshot = positive_snapshot()
+                snapshot = positive_snapshot(active=True)
                 snapshot["jobs"] = [dict(claim_id=claim, state="launched", persona="builder")
                                     for claim in workload.COHORT_IDS]
                 return snapshot
@@ -196,7 +200,7 @@ class WorkloadRegressions(unittest.TestCase):
     def test_parallel_window_rejects_bad_formal_certification_and_short_acceptance(self):
         class Port:
             def observe(self):
-                snapshot = positive_snapshot()
+                snapshot = positive_snapshot(active=True)
                 snapshot["jobs"] = [dict(claim_id=claim, state="launched", persona="builder")
                                     for claim in workload.COHORT_IDS]
                 return snapshot
@@ -256,14 +260,22 @@ class WorkloadRegressions(unittest.TestCase):
             def observe(self):
                 if self.released:
                     self.jobs_complete = True
-                    return positive_snapshot()
+                    snapshot = positive_snapshot()
+                    snapshot["shadow"] = {"inputs": 1, "results": 1}
+                    return snapshot
                 return launch
 
             def release_harness(self):
                 self.released = True
 
+            def release_model_window(self):
+                pass
+
         port = Port()
-        with mock.patch.object(workload, "hold_parallel_window", return_value=launch):
+        with mock.patch.object(workload, "hold_parallel_window", return_value=launch), \
+                mock.patch.object(workload, "hold_model_window", return_value={}), \
+                mock.patch.object(workload, "assert_r20_complete"), \
+                mock.patch.object(workload, "certify_model_window", return_value={}):
             result = workload.run_workload(port, run_id="ordering-regression")
         self.assertTrue(port.certified_after_release)
         self.assertTrue(port.asserted_completed)
@@ -322,7 +334,18 @@ class WorkloadRegressions(unittest.TestCase):
         configured = adapter_module._configure_fake_runtime(config)
         self.assertIn("claude-sonnet-5-5", configured["api_profiles"][0]["models"])
         self.assertEqual(configured["api_budget_limits"]["anthropic"], 72000)
+        self.assertEqual(configured["job_timeout_secs"]["reviewer"], 3600)
         self.assertIs(configured, config)
+
+    def test_fake_vertex_uses_fresh_version_after_zero_budget_bootstrap(self):
+        config = {"api_profiles": [{"profile": "anthropic", "models": []},
+                                   {"profile": "google-vertex", "models": ["gemini-4-argon"],
+                                    "budget_version": 1}],
+                  "api_budget_limits": {"google-vertex": 0}}
+        configured = adapter_module._configure_fake_runtime(config)
+        vertex = next(p for p in configured["api_profiles"] if p["profile"] == "google-vertex")
+        self.assertEqual(vertex["budget_version"], 2)
+        self.assertEqual(configured["api_budget_limits"]["google-vertex"], 72000)
 
     def test_coverage_builder_commits_a_distinct_candidate_after_cohort_merges(self):
         scenario = harness.scenario("claude", "# Goal\nT0 coverage lane smoke claim\npersona: builder")
@@ -362,6 +385,86 @@ class WorkloadRegressions(unittest.TestCase):
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout
             self.assertTrue(bundle.is_file())
             self.assertEqual(after, before)
+
+    def test_coverage_authorization_and_plan_require_formal_candidate_ref(self):
+        _, coverage = workload.claim_inputs()
+        self.assertEqual(set(coverage["authorization"]["allowed_git_operations"]),
+                         {"create_candidate_ref", "form_ship_candidate", "merge", "delete_branch"})
+        self.assertEqual(coverage["authorization"]["api_fallback"], "allowed_after_subscriptions")
+        self.assertIn({"harness": "pi", "model": "gemini-4-argon"},
+                      coverage["authorization"]["allowed_agent_models"])
+        with tempfile.TemporaryDirectory() as root:
+            runtime = SimpleNamespace(host_root=Path(root), run_root=Path(root), name="thala-m5-t0-plan-test-runtime")
+            adapter = adapter_module.RuntimeAdapter(runtime, thala_ctl="/unused")
+            with mock.patch.object(adapter, "_docker"):
+                adapter._install_workload_plans("a" * 64)
+            plan = json.loads((Path(root) / "plans/m5-t0-coverage.json").read_text())
+            self.assertEqual(set(plan["required_closing_operations"]),
+                             {"create_candidate_ref", "delete_branch"})
+
+    def test_model_window_requires_pi_sonnet_and_distinct_uid(self):
+        jobs = [dict(job_id=str(i), attempt=1, uid=24000+i, state="launched", stage_id="review",
+                     agent_harness=h, agent_model=m) for i, (h, m) in enumerate([
+                     ("claude", "claude-haiku-5-5"), ("pi", "gemini-4-argon"),
+                     ("claude", "claude-sonnet-5-5")])]
+        self.assertEqual(len(workload.model_window_jobs({"jobs": jobs})), 3)
+        gate = {**jobs[-1], "job_id": "unit-gate", "uid": 24300, "stage_id": "unit-gate"}
+        self.assertEqual(len(workload.model_window_jobs({"jobs": jobs + [gate]})), 3)
+        with self.assertRaisesRegex(workload.WorkloadError, "Sonnet"):
+            workload.model_window_jobs({"jobs": jobs[:2]})
+        jobs[-1]["uid"] = jobs[0]["uid"]
+        with self.assertRaisesRegex(workload.WorkloadError, "UID"):
+            workload.model_window_jobs({"jobs": jobs})
+
+    def test_model_window_checks_terminal_job_attempt_uid_and_clock(self):
+        job = dict(job_id="q-job", attempt=1, uid=24100, launched_unix=10, terminal_unix=30)
+        window = {"start_unix": 15, "end_unix": 20, "jobs": [job.copy()]}
+        self.assertEqual(workload.certify_model_window({"jobs": [job]}, window), window)
+        for field, value in (("uid", 24200), ("attempt", 2), ("launched_unix", 16),
+                             ("terminal_unix", 19), ("terminal_unix", None)):
+            mutated = {**job, field: value}
+            with self.subTest(field=field), self.assertRaisesRegex(workload.WorkloadError, "產品時間窗"):
+                workload.certify_model_window({"jobs": [mutated]}, window)
+
+    def test_pi_and_last_cohort_use_final_release_barrier(self):
+        pi = harness.scenario("pi", "persona: reviewer")
+        self.assertIs(pi["skill_usage_reported"], False)
+        last = harness.scenario("claude", "T0 cohort claim 3\npersona: builder")
+        sonnet = harness.scenario("claude", "T0 cohort claim 1\npersona: reviewer")
+        for value in (pi, last, sonnet):
+            self.assertEqual(value["wait_for_release_file"], "/claim/m5-t0/release-final")
+            self.assertIs(value["paid_call"], False)
+
+    def test_r20_oracle_requires_real_pi_hosts_and_converged_shadow(self):
+        pi = dict(job_id="pi-job", attempt=1, claim_id=workload.COVERAGE_ID,
+                  agent_harness="pi", agent_model="gemini-4-argon", state="terminal",
+                  terminal_collected=1, result_outcome="completed", launched_unix=10)
+        snapshot = {"jobs": [pi], "egress_resolutions": [
+            dict(job_id="pi-job", attempt=1, hosts_json='["localhost"]')],
+            "shadow": {"inputs": 2, "results": 2, "pending": 0}}
+        workload.assert_r20_complete(snapshot)
+        for key, value, message in (("egress_resolutions", [], "hosts"),
+                                    ("shadow", {"inputs": 2, "results": 1, "pending": 1}, "尚未收斂"),
+                                    ("jobs", [{**pi, "result_outcome": "failed"}], "pi argon")):
+            with self.subTest(key=key), self.assertRaisesRegex(workload.WorkloadError, message):
+                workload.assert_r20_complete({**snapshot, key: value})
+
+    def test_fake_jev_runs_formal_unavailable_transport_without_echoing_stdin_key(self):
+        spec = importlib.util.spec_from_file_location("fake_jev", HERE / "fixtures/m5-t0/fake_jev_curl.py")
+        provider = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provider)
+        args = ["curl", "--proxy", "http://127.0.0.1:39443", "--data-binary",
+                "@/run/thala/judgment/test-1.json", "https://api.typesafe.ai/v1/systemone"]
+        request = '{"model":"jev-latest","questions":{"size":{"type":"score"}}}'
+        stream = SimpleNamespace(buffer=io.BytesIO(b"synthetic-key-not-for-output"))
+        with mock.patch.object(provider.os, "getuid", return_value=23013), \
+                mock.patch.object(provider.sys, "argv", args), \
+                mock.patch.object(provider.sys, "stdin", stream), \
+                mock.patch.object(provider.Path, "read_text", return_value=request), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(provider.main(), 0)
+        self.assertIn("- 0 503", output.getvalue())
+        self.assertNotIn("synthetic-key-not-for-output", output.getvalue())
 
     def test_snapshot_failure_preserves_volumes_and_cannot_report_cleanup_pass(self):
         class RuntimeStub:

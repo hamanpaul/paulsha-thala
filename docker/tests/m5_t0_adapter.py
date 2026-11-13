@@ -54,6 +54,27 @@ def _configure_fake_runtime(config: dict[str, Any]) -> dict[str, Any]:
         models.append("claude-sonnet-5-5")
     config["api_budget_limits"] = dict(config.get("api_budget_limits") or {})
     config["api_budget_limits"].setdefault("anthropic", 72000)
+    config["api_budget_limits"]["google-vertex"] = 72000
+    # First boot has already persisted the image's zero-budget Vertex v1.
+    # Budgets are immutable/versioned: install a fresh configured version.
+    for profile in profiles:
+        if profile.get("profile") == "google-vertex":
+            profile["budget_version"] = int(profile.get("budget_version", 1)) + 1
+    config["egress_allowlist"] = {"claude": ["localhost"], "pi": ["localhost"]}
+    config["price_table_path"] = "/etc/thala/m5-exit/price-table.json"
+    # Coverage's pi reviewer starts before the 1800s cohort hold. Keep this
+    # T0-only barrier from racing the image's 1800s reviewer timeout.
+    config.setdefault("job_timeout_secs", {})["reviewer"] = 3600
+    config["shadow_recording"] = True
+    config["shadow_poll_secs"] = 1
+    config["shadow_result_deadline_secs"] = 60
+    for provider in config.get("judgment_providers", []):
+        provider["monthly_cost_cap_micros"] = 10000000
+        provider["max_calls_per_hour"] = 10000
+        provider["max_attempts"] = 1
+    for table in config.get("harness_tables", []):
+        if table.get("harness") == "pi":
+            table["dispatch_enabled"] = True
     return config
 
 
@@ -221,7 +242,7 @@ raise SystemExit(subprocess.call([real, *args]))
 set -eu
 case "${1:-}" in
   --version|version|auth|login|usage|quota)
-    export THALA_FAKE_AS=claude THALA_FAKE_SCENARIO=/claim/m5-t0/discovery.json
+    export THALA_FAKE_AS="${THALA_FAKE_AS:-claude}" THALA_FAKE_SCENARIO=/claim/m5-t0/discovery.json
     exec /opt/harness/libexec/thala-fake-harness "$@"
     ;;
 esac
@@ -245,6 +266,11 @@ exit "$status"
         self._docker("cp", str(shim_file), f"{self.runtime.name}:/claim/m5-t0/bin/claude")
         self._docker("exec", "--user", "0", self.runtime.name,
                      "chmod", "0555", "/claim/m5-t0/bin/claude")
+        pi_shim = self.runtime.host_root / "pi-shim"
+        pi_shim.write_text(shim.replace("set -eu\n", "set -eu\nexport THALA_FAKE_AS=pi\n", 1), encoding="utf-8")
+        self._docker("cp", str(pi_shim), f"{self.runtime.name}:/claim/m5-t0/bin/pi")
+        self._docker("exec", "--user", "0", self.runtime.name,
+                     "chmod", "0555", "/claim/m5-t0/bin/pi")
         self._docker("exec", "--user", "0", self.runtime.name,
                      "mkdir", "-p", "/claim/m5-t0/credentials/claude")
         credential_file = self.runtime.host_root / "t0-fake-claude-credentials.json"
@@ -253,6 +279,21 @@ exit "$status"
                      f"{self.runtime.name}:/claim/m5-t0/credentials/claude/.credentials.json")
         self._docker("exec", "--user", "0", self.runtime.name,
                      "chmod", "0444", "/claim/m5-t0/credentials/claude/.credentials.json")
+        # These are authored fake values, never read from the user's auth stores.
+        creds = self.runtime.host_root / "creds"
+        for relative, content in (("pi/key", "t0-fake-anthropic-key"),
+                                  ("pi/vertex-key", "t0-fake-vertex-key"),
+                                  ("jev/key", "t0-fake-judgment-key-123456")):
+            path = creds / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content + "\n", encoding="utf-8")
+        for name in ("pi", "jev"):
+            self._docker("cp", str(creds / name), f"{self.runtime.name}:/claim/m5-t0/credentials")
+        self._docker("exec", "--user", "0", self.runtime.name,
+                     "chmod", "-R", "a+rX", "/claim/m5-t0/credentials")
+        fake_curl = self.runtime.host_root / "fake-jev-curl.py"
+        shutil.copyfile(fixture.parent / "fake_jev_curl.py", fake_curl)
+        fake_curl.chmod(0o555)
         discovery = {
             "paid_call": False, "login_status": "Logged in",
             "claude_login_status": "{\"loggedIn\":true}",
@@ -274,10 +315,11 @@ exit "$status"
         config["paths"]["credential_source_dir"] = "/claim/m5-t0/credentials"
         config["paths"]["credential_source_home"] = "/claim/m5-t0/credentials"
         inherited = config.setdefault("inherited_env", {})
-        inherited["THALA_FAKE_AS"] = "claude"
+        inherited.pop("THALA_FAKE_AS", None)
         inherited["THALA_FAKE_SCENARIO"] = "/claim/m5-t0/discovery.json"
         inherited["PATH"] = "/claim/m5-t0/bin:" + inherited.get("PATH", os.defpath)
         config.setdefault("harness_executables", {})["claude"] = "/claim/m5-t0/bin/claude"
+        config["harness_executables"]["pi"] = "/claim/m5-t0/bin/pi"
         (self.runtime.config_dir / "daemon.json").write_text(
             json.dumps(config, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
         self._fixture_config_file.write_text(
@@ -326,7 +368,15 @@ exit "$status"
         fetched = git(source_repo, "fetch", "--no-tags", str(repo_root), "HEAD:refs/heads/source")
         if fetched.returncode:
             raise AdapterError("無法匯入本 run 的 image source tree repo snapshot")
-        history = git(source_repo, "log", "refs/heads/source", "--format=%H %T")
+        rehearsal_ref = "refs/heads/wt/m5-core/m5-t0-rehearsal-base"
+        exists = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", rehearsal_ref],
+                                env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if exists.returncode == 0:
+            fetched = git(source_repo, "fetch", "--no-tags", str(repo_root),
+                          rehearsal_ref + ":refs/heads/rehearsal")
+            if fetched.returncode:
+                raise AdapterError("無法匯入指定 rehearsal base")
+        history = git(source_repo, "log", "--all", "--format=%H %T")
         base_commit = next((line.split()[0] for line in history.stdout.splitlines()
                             if len(line.split()) == 2 and line.split()[1] == source_tree), None)
         if history.returncode or not base_commit:
@@ -460,7 +510,7 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         coverage.update(claim="m5-t0-coverage", id="plan-m5-t0-coverage",
                         workflow=CROSS_VALIDATION_IDENTITY, skill_list_digest=skill_list_digest,
                         acceptance_mapping={"AC-1": {"stage": "review"}}, gate_pins=[],
-                        required_closing_operations=[])
+                        required_closing_operations=["create_candidate_ref", "delete_branch"])
         coverage["stages"] = [
             {"id": "build", "inputs": ["spec"], "outputs": ["candidate"],
              "persona": "builder", "required_skill_digests": []},
@@ -478,7 +528,7 @@ print(json.dumps({"rows":rows}, sort_keys=True))
                      "chmod", "-R", "a+rX", "/claim/m5-t0/plans")
         return names
 
-    def install_fake_freeze(self, *, source_tree: str, stamp: str) -> dict:
+    def install_fake_freeze(self, *, source_tree: str, stamp: str, parallel_window_secs: int = 1800) -> dict:
         """Build an isolated fixture repo, generate the signed fake bundle, and install J14."""
         if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp):
             raise AdapterError("preflight stamp 格式無效")
@@ -490,6 +540,16 @@ print(json.dumps({"rows":rows}, sort_keys=True))
             "price_table": json.loads((fixtures / "price-table.json").read_text(encoding="utf-8")),
             "signoffs": json.loads((fixtures / "signoffs.json").read_text(encoding="utf-8")),
         }
+        if parallel_window_secs <= 0:
+            raise AdapterError("parallel window 必須為正值")
+        templates["freeze"]["parallel_window_secs"] = parallel_window_secs
+        templates["price_table"]["entries"].append({
+            "agent_model": {"harness": "jev", "model": "jev-latest"},
+            "input_micros_per_mtok": 1, "output_micros_per_mtok": 1,
+            "cache_read_micros_per_mtok": 1, "cache_write_micros_per_mtok": 1,
+            "per_request_micros": None,
+        })
+        gates = self._verify_fixture_gates(j2["base_commit"])
         template_bytes = json.dumps(templates, ensure_ascii=False, sort_keys=True).encode()
         generated_raw = self._docker(
             "exec", "-i", "--user", "thala-core", self.runtime.name,
@@ -513,56 +573,23 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         status = self.cli("trial", "freeze", "status")
         if "freeze=" not in status:
             raise AdapterError("freeze install 後沒有讀回有效 freeze")
-        gates = self._install_fixture_gates()
         return {"freeze_status": status, "files": sorted(generated),
                 "base_commit": j2["base_commit"], "source_tree": source_tree,
                 "gates": gates, "j2": j2}
 
-    def _install_fixture_gates(self) -> dict:
-        """Add local gate fixtures after fake-freeze has verified the image base tree."""
+    def _verify_fixture_gates(self, base_commit: str) -> dict:
+        """Read the immutable seed commit; never patch the repo after J14."""
         fixture_dir = Path(__file__).resolve().parent / "fixtures" / "m5-t0"
-        staged = self.runtime.host_root / "gate-fixtures"
-        staged.mkdir(mode=0o700)
-        (staged / "gates").mkdir(mode=0o755)
-        for name in ("unit.json", "integration.json"):
-            shutil.copyfile(fixture_dir / "gates" / name, staged / "gates" / name)
-        for name in ("gate.py", "m5_t0_candidate.py"):
-            shutil.copyfile(fixture_dir / name, staged / name)
-        self._docker("exec", "--user", "0", self.runtime.name,
-                     "mkdir", "-p", "/claim/m5-t0/gate-fixtures")
-        self._docker("cp", str(staged / "gates"), f"{self.runtime.name}:/claim/m5-t0/gate-fixtures")
-        for name in ("gate.py", "m5_t0_candidate.py"):
-            self._docker("cp", str(staged / name),
-                         f"{self.runtime.name}:/claim/m5-t0/gate-fixtures/{name}")
-        self._docker("exec", "--user", "0", self.runtime.name,
-                     "chmod", "-R", "a+rX", "/claim/m5-t0/gate-fixtures")
-        self._docker("exec", "--user", "thala-core", self.runtime.name,
-                     "git", "-c", "safe.directory=/git/repo", "-C", "/git/repo", "checkout", "m5-trial")
-        self._docker("exec", "--user", "thala-core", self.runtime.name,
-                     "mkdir", "-p", "/git/repo/.thala/gates")
-        for name in ("unit.json", "integration.json"):
-            self._docker("exec", "--user", "thala-core", self.runtime.name,
-                         "cp", f"/claim/m5-t0/gate-fixtures/gates/{name}",
-                         f"/git/repo/.thala/gates/{name}")
-        for name in ("gate.py", "m5_t0_candidate.py"):
-            self._docker("exec", "--user", "thala-core", self.runtime.name,
-                         "cp", f"/claim/m5-t0/gate-fixtures/{name}", f"/git/repo/{name}")
-        for key, value in (("user.name", "T0 fixture"),
-                           ("user.email", "t0-fixture@example.invalid")):
-            self._docker("exec", "--user", "thala-core", self.runtime.name,
-                         "git", "-c", "safe.directory=/git/repo", "-C", "/git/repo",
-                         "config", key, value)
-        self._docker("exec", "--user", "thala-core", self.runtime.name,
-                     "git", "-c", "safe.directory=/git/repo", "-C", "/git/repo",
-                     "add", ".thala/gates", "gate.py", "m5_t0_candidate.py")
-        self._docker("exec", "--user", "thala-core", self.runtime.name,
-                     "git", "-c", "safe.directory=/git/repo", "-C", "/git/repo",
-                     "commit", "-m", "Add isolated T0 gate fixtures")
-        commit = self._docker("exec", "--user", "thala-core", self.runtime.name,
-                              "git", "-c", "safe.directory=/git/repo", "-C", "/git/repo",
-                              "rev-parse", "m5-trial").decode("utf-8").strip()
-        self.cli("reload")
-        return {"commit": commit, "branch": "m5-trial", "gates": ["unit", "integration"]}
+        for source, target in (("gates/unit.json", ".thala/gates/unit.json"),
+                               ("gates/integration.json", ".thala/gates/integration.json"),
+                               ("gate.py", "gate.py"), ("m5_t0_candidate.py", "m5_t0_candidate.py")):
+            actual = self._docker("exec", "--user", "thala-core", self.runtime.name,
+                                  "git", "-c", "safe.directory=/git/repo", "-C", "/git/repo",
+                                  "show", f"{base_commit}:{target}")
+            if actual != (fixture_dir / source).read_bytes():
+                raise AdapterError("rehearsal base gate fixture 與目前 fixture 不符")
+        return {"commit": base_commit, "branch": "m5-trial", "gates": ["unit", "integration"],
+                "seeded_before_freeze": True}
 
     def _recreate_runtime_with_fixture_config(self) -> None:
         """Restart this registered runtime after fixture repo and config are in place."""
@@ -574,9 +601,10 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         if not self._fixture_config_file.is_file():
             raise AdapterError("重建 runtime 前缺少本 run fake harness 設定")
         shutil.copyfile(self._fixture_config_file, self.runtime.config_dir / "daemon.json")
-        self.runtime.recreate_runtime(extra_env=(
+        self.runtime.recreate_runtime(fake_judgment_curl=self.runtime.host_root / "fake-jev-curl.py", extra_env=(
             ("THALA_CONFIG", "/etc/thala/daemon.json"),
             ("THALA_CLAUDE_BIN", "/claim/m5-t0/bin/claude"),
+            ("THALA_PI_BIN", "/claim/m5-t0/bin/pi"),
         ))
 
     def release_harness(self) -> None:
@@ -584,6 +612,10 @@ print(json.dumps({"rows":rows}, sort_keys=True))
             raise AdapterError("fake harness 尚未安裝")
         self._docker("exec", "--user", "0", self.runtime.name,
                      "touch", "/claim/m5-t0/release")
+
+    def release_model_window(self) -> None:
+        self._docker("exec", "--user", "0", self.runtime.name,
+                     "touch", "/claim/m5-t0/release-final")
 
     def observe(self) -> dict:
         """Read product status, per-claim status and cohort report; never writes state."""
@@ -597,6 +629,7 @@ print(json.dumps({"rows":rows}, sort_keys=True))
 ids = ("m5-t0-cohort-1", "m5-t0-cohort-2", "m5-t0-cohort-3", "m5-t0-coverage")
 db = sqlite3.connect("file:/state/state.db?mode=ro", uri=True)
 db.row_factory = sqlite3.Row
+db.execute("BEGIN")
 marks = ",".join("?" for _ in ids)
 claims = [dict(row) for row in db.execute(
     f"SELECT c.claim_id,c.root_claim_id,c.closure_kind,w.kind AS workflow_kind,l.kind AS lane_kind "
@@ -605,6 +638,9 @@ claims = [dict(row) for row in db.execute(
     f"LEFT JOIN measurement_lanes l ON l.lane_id=cl.lane_id WHERE c.claim_id IN ({marks})", ids)]
 jobs = [dict(row) for row in db.execute(
     f"SELECT j.claim_id,j.job_id,j.attempt,j.stage_id,j.persona,j.state,j.terminal_collected, "
+    f"j.agent_harness,j.agent_model,j.launched_unix, "
+    f"(SELECT uid FROM uid_leases u WHERE u.job_id=j.job_id AND u.attempt=j.attempt ORDER BY leased_seq DESC LIMIT 1) AS uid, "
+    f"(SELECT terminal_unix FROM job_result_clock k WHERE k.job_id=j.job_id AND k.attempt=j.attempt) AS terminal_unix, "
     f"(SELECT r.outcome FROM job_results r WHERE r.job_id=j.job_id AND r.attempt=j.attempt "
     f"AND r.acceptance='applied' ORDER BY r.result_seq DESC LIMIT 1) AS result_outcome "
     f"FROM jobs j WHERE j.claim_id IN ({marks})", ids)]
@@ -618,7 +654,13 @@ tips = [dict(row) for row in db.execute(
     "SELECT body_json FROM snapshots WHERE kind='git_target_tip'")]
 views = [dict(row) for row in db.execute(
     f"SELECT claim_id,view_json FROM derived_views WHERE claim_id IN ({marks})", ids)]
-print(json.dumps({"claims":claims,"jobs":jobs,"git_operations":operations,
+egress = [dict(row) for row in db.execute("SELECT job_id,attempt,harness,hosts_json,ips_json FROM egress_resolutions")]
+shadow = {"inputs": db.execute("SELECT count(*) FROM judgment_shadow_inputs").fetchone()[0],
+          "results": db.execute("SELECT count(*) FROM judgment_shadow_results").fetchone()[0],
+          "pending": db.execute("SELECT count(*) FROM judgment_shadow_inputs i WHERE NOT EXISTS "
+                                "(SELECT 1 FROM judgment_shadow_results r WHERE r.shadow_id=i.shadow_id)").fetchone()[0],
+          "outcomes": [dict(row) for row in db.execute("SELECT outcome,count(*) AS count FROM judgment_provider_calls GROUP BY outcome")]}
+print(json.dumps({"claims":claims,"jobs":jobs,"git_operations":operations,"egress_resolutions":egress,"shadow":shadow,
                   "coverage_evidence":coverage_evidence,
                   "target_tip_snapshots":tips,"derived_views":views},sort_keys=True))
 '''
@@ -638,6 +680,8 @@ print(json.dumps({"claims":claims,"jobs":jobs,"git_operations":operations,
             == "hamanpaul/paulsha-thala"
             and body["git_target_tip"].get("branch") == "m5-trial"
             for row in tips if isinstance(row, dict))
+        (self.runtime.host_root / "last-observation.json").write_text(
+            json.dumps(observed, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         return observed
 
 

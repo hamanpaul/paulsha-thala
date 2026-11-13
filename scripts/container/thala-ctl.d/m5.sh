@@ -965,9 +965,11 @@ for row in rows:
 }
 
 thala_ctl_m5_preflight() {
-  local work="" facts="" view_raw="" ready="" ts="" dest="" bind_copy="" status=0
+  local work="" cleanup="" facts="" view_raw="" ready="" ts="" dest="" bind_copy="" status=0
   work="$(thala_ctl_m5_work_dir)"
-  trap 'rm -rf "$work"' EXIT
+  # ready 會 return；EXIT 發生時 local work 已失效，故設定時即固定並引用路徑。
+  printf -v cleanup 'rm -rf -- %q' "$work"
+  trap "$cleanup" EXIT
   thala_ctl_m5_collect "$work"
   facts="$(thala_ctl_m5_write_facts "$work")"
   thala_ctl_m5_exec_stdin "$facts" trial preflight --format json || status=$?

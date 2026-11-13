@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- T0-13 合入 R30／R31 修正後重建專用 rehearsal images，依序驗證包絡、完整旅程／B-11、確定性與 blocker；保留逐場證據、清理讀回及編排者專用 1800 秒命令。
+- T0-13 合入 R30／R31 修正後重建專用 rehearsal images，120 秒容器場次的包絡、完整旅程／B-11、確定性與 blocker 四案全通過；保留逐場證據、清理讀回及編排者專用 1800 秒命令，正式驗收尚未執行。
 
 - 修正 M5 並行 claim 收取：採認退出觀測時有效的同 repo worktree 登記，避免 Deleted 持久化與實體清理交錯造成 BranchMutation 誤判；未登記、他 repo、晚登記與 launch 前已刪除的路徑仍拒絕。
 

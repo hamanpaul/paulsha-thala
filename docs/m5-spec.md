@@ -3991,6 +3991,8 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 ### 4.15a 實作期契約追補（2026-10-23，編排者裁決；細節見各包 spec gap 紀錄）
 
+**2026-11-14，編排者（R26 Unobservable 計價）**：`item_cost` 對已有 `Unobservable` usage 的 job 仍須載入同 job／attempt 的預留上限，交由 `normalized_cost` 保守估算並計入 `estimated_jobs`。價格表明列且 token／cache／per-request 各項單價全為 0 的 AgentModel（例如 `local:gate`）即使無預留上限也計為 0，仍計入 `estimated_jobs`；未知模型與非零價但缺預留上限者仍為 `unpriced`。T0 fixture 加入本機 gate 零價列，安裝前由 fake-freeze generator 重算 digest；T1 價格草稿由 G04 另行處理。R28 追加授權 daemon `validate_price_table` 只接受 `harness == "local"` 的全零列；provider 列仍須至少一項非零單價，重複列與其餘形狀檢查不變。
+
 **2026-11-14，編排者（R22 J20 worktree 摘要只對持有 worktree 的 job）**：並行視窗的 worktree 摘要要求依 store 中 job／attempt 與 worktree 的實際關聯判定，不得依 stage 名稱推斷。持有 worktree 卻缺摘要、或摘要 verdict 不乾淨，仍算隔離違規；已清理的 worktree 仍保留歷史摘要要求。不持有 worktree 的 job（例如 planner）只檢查 isolation probe verdict，探針缺失或不乾淨仍不得 certified。
 
 **2026-11-13，編排者（T0-03 m5 preflight EXIT trap 缺陷修正）**：R15 授權修正 `scripts/container/thala-ctl.d/m5.sh` 的 `thala_ctl_m5_preflight`，設定 EXIT trap 時以 `printf %q` 固化清理路徑，避免 ready 返回後讀取失效的區域變數 `work`。守護為 `m5_thala_ctl_scripts.rs::m5_preflight_exit_trap_cleans_work_for_ready_refused_and_malformed`：ready → OK／0、REFUSED → 3、無法解析 → 4，三路均刪除暫存目錄、不出現 unbound 錯誤，且涵蓋路徑中的空白、引號與 shell 特殊字元。不變更 preflight 判定與證據選取契約。

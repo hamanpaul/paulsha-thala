@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from m5_t0_evidence import (EvidenceError, FINAL_FILES, OWNER_EMAIL, SOURCE, control_files,
-                            configure_fixture_owner, exec_fixture, finalize_evidence, json_bytes, lane_signoffs, prepare_checkout,
+                            classify_approval_ops, configure_fixture_owner, exec_fixture, finalize_evidence, json_bytes, lane_signoffs, prepare_checkout,
                             require_shadow_converged, verify_finalized)
 
 
@@ -28,6 +28,42 @@ class EvidenceTests(unittest.TestCase):
         self.issues = [{"issue": self.pair}]
         self.report = {"freeze": self.freeze["freeze_digest"], "items": [{"item": self.pair}],
                        "lanes": [[{"signoff": "m5-t0-owner", "lane_id": "actual-lane"}, []]]}
+
+    def classification_adapter(self, *, command="exec decide", after="未分類的營運動作：無"):
+        host = self.root / "host"
+        (host / "audit").mkdir(parents=True)
+        action = {"op_id": "123-0", "command": command, "claim": "m5-t0-cohort-1",
+                  "flag_names": ["--claim", "--question", "--answer"]}
+        (host / "audit/ops.jsonl").write_text(json.dumps(action) + "\n")
+        self.commands = []
+        replies = iter(["OK thala 命令完成\n  123-0\tcommand=" + command
+                        + "\tcandidates=final_approval\n", "classified", "OK thala 命令完成\n  " + after])
+        def cli(*args):
+            self.commands.append(args)
+            return next(replies)
+        return SimpleNamespace(runtime=SimpleNamespace(name="thala-m5-t0-unit-runtime", run_id="unit",
+                               run_root=self.root, host_root=host), _verify=lambda: None, cli=cli)
+
+    def test_r27_approval_uses_formal_classification_and_bound_signoff(self):
+        adapter = self.classification_adapter()
+        ops = adapter.runtime.host_root / "audit/ops.jsonl"
+        before = ops.read_bytes()
+        rows = classify_approval_ops(adapter)
+        self.assertEqual(self.commands[1][2:6], ("--classify", "123-0", "--as", "final_approval"))
+        self.assertEqual(rows[0]["subject_ref"], "123-0")
+        self.assertEqual(rows[0]["subject"], "not_counted_classification")
+        self.assertIn(rows[0]["signoff_id"], self.commands[1])
+        self.assertIn(SOURCE, rows[0]["note"])
+        self.assertEqual(ops.read_bytes(), before)
+
+    def test_r27_unknown_op_is_never_reclassified_as_approval(self):
+        with self.assertRaisesRegex(EvidenceError, "not a T0 workload approval"):
+            classify_approval_ops(self.classification_adapter(command="exec unknown"))
+        self.assertEqual(len(self.commands), 1)
+
+    def test_r27_requires_clean_product_readback_after_classification(self):
+        with self.assertRaisesRegex(EvidenceError, "left unresolved"):
+            classify_approval_ops(self.classification_adapter(after="still pending\tcandidates=takeover"))
 
     def test_control_raw_matches_digest_and_last_result_usage(self):
         files = control_files(self.freeze, self.issues, self.report, image_id="sha256:fixture")
@@ -152,7 +188,9 @@ class EvidenceTests(unittest.TestCase):
         raw = {"source": SOURCE, "freeze": self.freeze["freeze_digest"], "host_events": []}
         report = dict(self.report)
         report["lanes"] = [[{"signoff": "so-t0-fake-inj-01", "lane_id": "fault-lane-9"}, []]]
-        checkout = prepare_checkout(adapter, report, raw=raw)
+        approval = {"signoff_id": "so-t0-approval-123-0", "subject": "not_counted_classification",
+                    "subject_ref": "123-0", "note": SOURCE, "signed_date": "2026-11-14"}
+        checkout = prepare_checkout(adapter, report, raw=raw, approval_signoffs=[approval])
         head = subprocess.check_output(["git", "-C", str(checkout), "log", "-1", "--format=%ae %P"], env=env).decode().strip()
         self.assertEqual(head, OWNER_EMAIL + " " + self.freeze["base_commit"])
         branch = subprocess.check_output(["git", "-C", str(checkout), "branch", "--show-current"], env=env).decode().strip()
@@ -162,6 +200,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse((out / "egress/summary.json").exists())
         self.assertFalse((out / "uid-recheck.json").exists())
         checkout_signoffs = json.loads((out / "signoffs.json").read_bytes())
+        self.assertIn(approval, checkout_signoffs)
         inj01 = next(row for row in checkout_signoffs if row["signoff_id"] == "so-t0-fake-inj-01")
         self.assertEqual(inj01["subject_ref"], "fault-lane-9")
         self.assertIn("T0 lane binding=fault-lane-9", inj01["note"])
@@ -218,7 +257,8 @@ class EvidenceTests(unittest.TestCase):
             raise EvidenceError("REFUSED\n(q) F-ISO8 missing\n(m) Bypassed")
         adapter = SimpleNamespace(runtime=runtime, _verify=lambda: None, cli=cli,
                                   _docker=lambda *args: copies.append(args))
-        with patch("m5_t0_evidence.exec_fixture", side_effect=[{"source": SOURCE}, {"witness_findings": []}]), \
+        with patch("m5_t0_evidence.classify_approval_ops", return_value=[]), \
+                patch("m5_t0_evidence.exec_fixture", side_effect=[{"source": SOURCE}, {"witness_findings": []}]), \
                 patch("m5_t0_evidence.prepare_checkout", return_value=checkout):
             with self.assertRaisesRegex(EvidenceError, "REFUSED"):
                 finalize_evidence(adapter, fixture_binary="fixture")

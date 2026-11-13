@@ -249,7 +249,11 @@ def _configure_fake_runtime(config: dict[str, Any]) -> dict[str, Any]:
 
 
 class RuntimeAdapter:
-    def __init__(self, runtime: Runtime, *, thala_ctl: str | Path):
+    def __init__(self, runtime: Runtime, *, thala_ctl: str | Path,
+                 rehearsal_branch: str = "wt/m5-core/m5-t0-rehearsal-base"):
+        if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal(?:-base)?(?:-[a-z0-9-]+)?", rehearsal_branch):
+            raise AdapterError("rehearsal branch 必須為 T0 專用分支")
+        self.rehearsal_branch = rehearsal_branch
         self.runtime = runtime
         self.thala_ctl = str(Path(thala_ctl).resolve())
         self._scenario_ready = False
@@ -293,7 +297,9 @@ class RuntimeAdapter:
     def cli(self, *args: str, input_text: str | None = None) -> str:
         if not args:
             raise AdapterError("產品命令不可為空")
-        if args[0] not in {"reload", "seed-repo", "sync-skills", "admin", "intake", "report", "status", "submit", "decide", "trial"}:
+        if args[0] == "intervene" and args[1:2] != ("unclassified",):
+            raise AdapterError("T0 evidence 僅允許 intervene unclassified")
+        if args[0] not in {"intervene", "reload", "seed-repo", "sync-skills", "admin", "intake", "report", "status", "submit", "decide", "trial"}:
             raise AdapterError("產品命令不在 T0-04 adapter allowlist")
         self._verify()
         env = dict(self.runtime.docker_env)
@@ -541,8 +547,10 @@ exit "$status"
         if (probe.returncode or not Path(probe.stdout.strip()).resolve().is_relative_to(
                 self.runtime.run_root.resolve())):
             raise AdapterError("來源 snapshot git-dir 未位於本 run")
-        rehearsal_branch = os.environ.get(
-            "THALA_T0_REHEARSAL_BRANCH", "wt/m5-core/m5-t0-rehearsal-base")
+        # 建構參數明確指定時優先（T0-09）；否則讀 THALA_T0_REHEARSAL_BRANCH，再退回共用預設（T0-08）。
+        default_branch = "wt/m5-core/m5-t0-rehearsal-base"
+        rehearsal_branch = (self.rehearsal_branch if self.rehearsal_branch != default_branch
+                            else os.environ.get("THALA_T0_REHEARSAL_BRANCH", default_branch))
         rehearsal_ref = "refs/heads/" + rehearsal_branch
         valid = git(source_repo, "check-ref-format", rehearsal_ref)
         if not rehearsal_branch or valid.returncode:

@@ -224,7 +224,8 @@ fn validate_price_table(table: &PriceTableRecord) -> Result<(), ReportInputError
     let mut models = BTreeSet::new();
     for entry in &table.entries {
         if !models.insert(&entry.agent_model)
-            || (entry.input_micros_per_mtok == 0
+            || (entry.agent_model.harness != "local"
+                && entry.input_micros_per_mtok == 0
                 && entry.output_micros_per_mtok == 0
                 && entry.cache_read_micros_per_mtok == 0
                 && entry.cache_write_micros_per_mtok == 0
@@ -432,6 +433,53 @@ mod tests {
             Err(ReportInputError::InvalidShape),
             "{name}"
         );
+    }
+
+    fn zero_price_table(harness: &str) -> PriceTableRecord {
+        let mut table = price_table();
+        let entry = &mut table.entries[0];
+        entry.agent_model.harness = harness.into();
+        entry.agent_model.model = "gate".into();
+        entry.input_micros_per_mtok = 0;
+        entry.output_micros_per_mtok = 0;
+        entry.cache_read_micros_per_mtok = 0;
+        entry.cache_write_micros_per_mtok = 0;
+        entry.per_request_micros = Some(0);
+        table
+    }
+
+    #[test]
+    fn m5_r28_local_zero_price_row_is_accepted() {
+        let directory = tempfile::tempdir().unwrap();
+        for per_request in [None, Some(0)] {
+            let mut table = zero_price_table("local");
+            table.entries[0].per_request_micros = per_request;
+            // Exercise the same mixed local/provider table consumed by finalize.
+            table.entries.extend(price_table().entries);
+            let freeze = freeze_with_price_table_digest(Digest::of(&table));
+            let path = write_table(directory.path(), "local-zero.json", &table);
+            assert_eq!(load_price_table(&path, &freeze), Ok(table));
+        }
+    }
+
+    #[test]
+    fn m5_r28_provider_zero_price_row_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        for harness in ["claude", "pi", "copilot", "codex", "agy", "Local", "local "] {
+            for per_request in [None, Some(0)] {
+                let mut table = zero_price_table(harness);
+                table.entries[0].per_request_micros = per_request;
+                assert_invalid_table(directory.path(), "provider-zero.json", &table);
+            }
+        }
+    }
+
+    #[test]
+    fn m5_r28_duplicate_local_zero_price_row_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut table = zero_price_table("local");
+        table.entries.push(table.entries[0].clone());
+        assert_invalid_table(directory.path(), "duplicate-local-zero.json", &table);
     }
 
     /// F-BM1: malformed tables are refused, while equivalent JSON field orders share the frozen digest.

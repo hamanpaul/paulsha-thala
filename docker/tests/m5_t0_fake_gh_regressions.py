@@ -2,11 +2,13 @@
 """Host-only regressions for the T0 fixture-backed GitHub CLI."""
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,8 +31,8 @@ class FakeGhRegressionTests(unittest.TestCase):
         (self.bin / "gh-fixture.json").write_bytes(FIXTURE.read_bytes())
         self.env = {
             "PATH": os.pathsep.join((str(self.bin), os.environ.get("PATH", ""))),
-            "M5_T0_FAKE_GH_LOG": str(self.log),
-            "M5_T0_RUN_ID": self.run_id,
+            "THALA_FAKE_GH_LOG": str(self.log),
+            "THALA_FAKE_GH_SCENARIO": f"m5-t0:{self.run_id}",
             "GH_TOKEN": "fixture-token-only",
         }
 
@@ -73,7 +75,15 @@ class FakeGhRegressionTests(unittest.TestCase):
         self.assertTrue(self.calls()[0]["accepted"])
 
     def test_formal_worker_include_argv_returns_parser_complete_issue(self):
-        result = self.run_gh("api", "--include", f"repos/{REPOSITORY}/issues/701")
+        # GhCli uses env_clear and forwards this exact test-support allowlist.
+        formal_env = {
+            key: self.env[key]
+            for key in ("PATH", "GH_TOKEN", "THALA_FAKE_GH_SCENARIO", "THALA_FAKE_GH_LOG")
+        }
+        result = subprocess.run(
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            check=False, capture_output=True, text=True, env=formal_env,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         body = result.stdout.split("\n\n", 1)[1]
         issue = json.loads(body)
@@ -109,7 +119,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         self.assertEqual([row["accepted"] for row in self.calls()], [False, False])
 
     def test_malformed_nested_fixture_is_rejected_and_audited(self):
-        broken = Path(self.tmp.name) / "broken-fixture.json"
+        broken = self.scope / "broken-fixture.json"
         data = json.loads(FIXTURE.read_text())
         data["issues"] = []
         broken.write_text(json.dumps(data))
@@ -128,7 +138,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         link = self.scope / "calls-link.jsonl"
         link.symlink_to(protected)
         env = self.env.copy()
-        env["M5_T0_FAKE_GH_LOG"] = str(link)
+        env["THALA_FAKE_GH_LOG"] = str(link)
         result = subprocess.run(
             ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
             check=False, capture_output=True, text=True, env=env,
@@ -142,20 +152,58 @@ class FakeGhRegressionTests(unittest.TestCase):
             str(self.scope / "thala-host" / "calls.jsonl"),
         ):
             env = self.env.copy()
-            env["M5_T0_FAKE_GH_LOG"] = bad_path
+            env["THALA_FAKE_GH_LOG"] = bad_path
             result = subprocess.run(
                 ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
                 check=False, capture_output=True, text=True, env=env,
             )
             self.assertEqual(result.returncode, 70)
         env = self.env.copy()
-        env.pop("M5_T0_RUN_ID")
+        env.pop("THALA_FAKE_GH_SCENARIO")
         result = subprocess.run(
             ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
             check=False, capture_output=True, text=True, env=env,
         )
         self.assertEqual(result.returncode, 70)
         self.assertFalse((self.scope / "thala-host").exists())
+
+    def test_fixture_rejects_protected_paths_and_symlinks_before_read(self):
+        protected_host = Path(self.tmp.name) / "thala-host"
+        protected_host.mkdir()
+        protected_fixture = protected_host / "gh-fixture.json"
+        protected_fixture.write_text(FIXTURE.read_text())
+        link = self.scope / "fixture-link.json"
+        link.symlink_to(protected_fixture)
+        env = self.env.copy()
+        env["M5_T0_FAKE_GH_FIXTURE"] = str(link)
+
+        spec = importlib.util.spec_from_file_location("m5_t0_fake_gh", FAKE_GH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(Path, "read_text", side_effect=AssertionError("fixture read before path rejection")):
+                result = module.main(["api", "--include", f"repos/{REPOSITORY}/issues/701"])
+        self.assertEqual(result, 70)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertFalse(self.calls()[0]["accepted"])
+
+    def test_fixture_rejects_protected_named_root_before_read(self):
+        protected_root = Path(self.tmp.name) / ".thala-cred-src"
+        protected_root.mkdir()
+        fixture = protected_root / "gh-fixture.json"
+        fixture.write_text(FIXTURE.read_text())
+        env = self.env.copy()
+        env["M5_T0_FAKE_GH_FIXTURE"] = str(fixture)
+
+        spec = importlib.util.spec_from_file_location("m5_t0_fake_gh_protected", FAKE_GH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(Path, "read_text", side_effect=AssertionError("fixture read before path rejection")):
+                result = module.main(["api", "--include", f"repos/{REPOSITORY}/issues/701"])
+        self.assertEqual(result, 70)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertFalse(self.calls()[0]["accepted"])
 
 
 if __name__ == "__main__":

@@ -11,10 +11,47 @@ import time
 
 DEFAULT_FIXTURE = Path(__file__).with_name("gh-fixture.json")
 PROTECTED_NAMES = {"thala-runtime", "thala-state", "thala-git", "thala-claim", "thala-releases", "thala-host", ".thala-cred-src"}
+T0_SCENARIO_PREFIX = "m5-t0:"
+
+
+def _run_id():
+    scenario = os.environ.get("THALA_FAKE_GH_SCENARIO", "")
+    if not scenario.startswith(T0_SCENARIO_PREFIX):
+        return None
+    run_id = scenario[len(T0_SCENARIO_PREFIX):]
+    return run_id if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id) else None
+
+
+def _fixture_path():
+    raw = os.environ.get("M5_T0_FAKE_GH_FIXTURE")
+    if raw is None:
+        resolved = DEFAULT_FIXTURE.resolve(strict=True)
+        if any(part in PROTECTED_NAMES for part in resolved.parts):
+            raise ValueError("bundled fixture resolves to a protected path")
+        return resolved
+
+    run_id = _run_id()
+    path = Path(raw)
+    if run_id is None or not path.is_absolute():
+        raise ValueError("fixture path is outside the T0 run")
+    scope = f"thala-m5-t0-{run_id}"
+    if scope not in path.parts or any(part in PROTECTED_NAMES for part in path.parts):
+        raise ValueError("fixture path is outside the T0 run")
+    # Check each component before resolving so a link into protected state is rejected
+    # before read_text can follow it.
+    cursor = Path(path.anchor)
+    for part in path.parts[1:]:
+        cursor /= part
+        if cursor.is_symlink():
+            raise ValueError("fixture path contains a symlink")
+    resolved = path.resolve(strict=True)
+    if scope not in resolved.parts or any(part in PROTECTED_NAMES for part in resolved.parts):
+        raise ValueError("fixture path resolves outside the T0 run")
+    return resolved
 
 
 def _load_fixture():
-    path = Path(os.environ.get("M5_T0_FAKE_GH_FIXTURE", DEFAULT_FIXTURE))
+    path = _fixture_path()
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("fixture must be an object")
@@ -126,10 +163,10 @@ def _audit(argv, operation, accepted):
     }
     payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
     try:
-        run_id = os.environ["M5_T0_RUN_ID"]
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id):
+        run_id = _run_id()
+        if run_id is None:
             return False
-        raw_path = Path(os.environ["M5_T0_FAKE_GH_LOG"])
+        raw_path = Path(os.environ["THALA_FAKE_GH_LOG"])
         if not raw_path.is_absolute() or any(part in PROTECTED_NAMES for part in raw_path.parts):
             return False
         scope = f"thala-m5-t0-{run_id}"

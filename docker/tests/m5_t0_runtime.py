@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable Docker runtime for the M5 T0 rehearsal.
-
-Every mutating Docker call is scoped to resources registered by this Runtime.
-The normal deployment names and host paths are denied explicitly.
-"""
+"""Create and safely clean up one disposable M5 T0 Docker runtime."""
 
 from __future__ import annotations
 
@@ -11,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from typing import Sequence
 
 PREFIX = "thala-m5-t0-"
@@ -24,11 +22,15 @@ VOLUME_KINDS = ("state", "git", "claim", "releases")
 CAPABILITIES = ("--cap-add=DAC_OVERRIDE", "--cap-add=SETUID", "--cap-add=SETGID",
                 "--cap-add=CHOWN", "--cap-add=FOWNER", "--cap-add=KILL")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
+SOURCE_TREE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}\Z")
 READY_TIMEOUT_S = 180
+OWNER_LABEL = "thala.m5-t0.owner"
+RUN_LABEL = "thala.m5-t0.run"
 
 
 class IsolationError(RuntimeError):
-    """The requested resource or inspected runtime violates the T0 boundary."""
+    """A Docker resource is outside this T0 run's verified ownership."""
 
 
 def _resolved(path: str | Path) -> Path:
@@ -42,16 +44,21 @@ def _safe_run_id(run_id: str) -> str:
 
 
 class Runtime:
-    """One isolated ci-test container and its four registered data volumes."""
+    """One ci-test container and its four private data volumes."""
 
     def __init__(self, run_id: str, *, temp_root: str | Path | None = None,
                  docker: str = "docker", user_home: str | Path | None = None,
                  env: dict[str, str] | None = None, image: str = TEST_IMAGE,
+                 expected_source_tree: str | None = None,
                  ready_timeout_s: int = READY_TIMEOUT_S):
         self.run_id = _safe_run_id(run_id)
-        if image != TEST_IMAGE:
-            raise IsolationError(f"T0 runtime 只接受 {TEST_IMAGE}")
-        self.image = image
+        if not isinstance(image, str) or not image or image.startswith("-"):
+            raise IsolationError("T0 image 參照不合法")
+        if expected_source_tree is not None and SOURCE_TREE.fullmatch(expected_source_tree) is None:
+            raise IsolationError("預期 source tree 格式不合法")
+        self.image_ref = image
+        self.image_id: str | None = None
+        self.source_tree: str | None = None
         self.docker = docker
         base = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
         self.run_root = _resolved(base / f"{PREFIX}{self.run_id}")
@@ -60,8 +67,11 @@ class Runtime:
         self.config_dir = self.host_root / "config"
         self.name = f"{PREFIX}{self.run_id}-runtime"
         self.volumes = {kind: f"{PREFIX}{self.run_id}-{kind}" for kind in VOLUME_KINDS}
-        self.registered_containers: set[str] = set()
-        self.registered_volumes: set[str] = set()
+        self.volume_mountpoints: dict[str, str] = {}
+        self.owner_token = uuid.uuid4().hex
+        self.expected_source_tree = expected_source_tree
+        self.registered_containers: dict[str, str] = {}
+        self.registered_volumes: dict[str, str] = {}
         self.user_home = _resolved(user_home or os.environ.get("HOME", str(Path.home())))
         self.protected_host_roots = {
             _resolved(self.user_home / "thala-host"),
@@ -114,68 +124,150 @@ class Runtime:
             raise RuntimeError(f"{action}失敗（退出碼 {result.returncode}）：{detail}")
         return result.stdout
 
+    @staticmethod
+    def _json_one(raw: str, action: str) -> dict:
+        try:
+            rows = json.loads(raw)
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                raise ValueError("expected one object")
+            return rows[0]
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise IsolationError(f"{action} 回傳格式無效") from error
+
+    def _assert_absent(self, kind: str, name: str) -> None:
+        args = ("inspect", name) if kind == "container" else ("volume", "inspect", name)
+        result = self._docker(*args)
+        if result.returncode == 0:
+            raise IsolationError(f"拒絕沿用既有 {kind}：{name}")
+        if "no such" not in result.stderr.lower() and "not found" not in result.stderr.lower():
+            raise RuntimeError(f"無法確認 {kind} 不存在：{name}")
+
+    def _pin_image(self) -> None:
+        raw = self._require(self._docker("image", "inspect", self.image_ref), "inspect T0 image")
+        record = self._json_one(raw, "inspect T0 image")
+        labels = record.get("Config", {}).get("Labels") or {}
+        image_id = record.get("Id")
+        source_tree = labels.get("org.opencontainers.image.revision")
+        if (not isinstance(image_id, str) or IMAGE_ID.fullmatch(image_id) is None
+                or labels.get("thala.flavor") != "ci-test"
+                or not isinstance(source_tree, str) or SOURCE_TREE.fullmatch(source_tree) is None):
+            raise IsolationError("T0 image 缺少有效 image ID、ci-test flavor 或 source tree")
+        if self.expected_source_tree and source_tree != self.expected_source_tree:
+            raise IsolationError("T0 image source tree 與指定值不符")
+        self.image_id = image_id
+        self.source_tree = source_tree
+
+    def _inspect_volume_owned(self, name: str, volume_id: str) -> None:
+        raw = self._require(self._docker("volume", "inspect", name), f"inspect volume {name}")
+        record = self._json_one(raw, f"inspect volume {name}")
+        labels = record.get("Labels") or {}
+        mountpoint = record.get("Mountpoint")
+        if (record.get("Name") != name or labels.get(RUN_LABEL) != self.run_id
+                or labels.get(OWNER_LABEL) != self.owner_token
+                or labels.get("thala.m5-t0.resource") != name
+                or not isinstance(mountpoint, str) or not Path(mountpoint).is_absolute()
+                or volume_id != self.owner_token):
+            raise IsolationError(f"volume 所有權驗證失敗：{name}")
+        self.volume_mountpoints[name] = str(_resolved(mountpoint))
+
+    def _inspect_container_owned(self, name: str, container_id: str) -> dict:
+        raw = self._require(self._docker("inspect", name), f"inspect container {name}")
+        record = self._json_one(raw, f"inspect container {name}")
+        labels = record.get("Config", {}).get("Labels") or {}
+        if (record.get("Id") != container_id or record.get("Name", "").lstrip("/") != name
+                or labels.get(RUN_LABEL) != self.run_id
+                or labels.get(OWNER_LABEL) != self.owner_token):
+            raise IsolationError(f"container 所有權驗證失敗：{name}")
+        return record
+
     def create(self) -> None:
-        """Create isolated host directories, volumes, container, then verify inspect."""
+        """Create only absent resources, verify the raw runtime inspect, then initialize."""
         self._check_host_root(self.host_root)
-        self.host_root.mkdir(parents=True, mode=0o700, exist_ok=False)
-        self.config_dir.mkdir(mode=0o700)
+        if self.run_root.exists():
+            raise IsolationError(f"T0 暫存目錄已存在，拒絕沿用：{self.run_root}")
+        self._pin_image()
+        self._assert_absent("container", self.name)
+        for name in self.volumes.values():
+            self._assert_absent("volume", name)
+        self.run_root.mkdir(parents=True, mode=0o700, exist_ok=False)
+        self.host_root.mkdir(mode=0o700)
+        self.config_dir.mkdir(mode=0o755)
         self.home.mkdir(mode=0o700)
         (self.run_root / "docker-config").mkdir(mode=0o700)
         try:
             for kind, name in self.volumes.items():
-                self.registered_volumes.add(name)
-                self._require(self._docker("volume", "create", "--label",
-                                           f"thala.m5-t0.run={self.run_id}", name),
+                self._require(self._docker("volume", "create", "--label", f"{RUN_LABEL}={self.run_id}",
+                                           "--label", f"{OWNER_LABEL}={self.owner_token}",
+                                           "--label", f"thala.m5-t0.resource={name}", name),
                               f"建立 {kind} volume")
-            self.registered_containers.add(self.name)
+                self.registered_volumes[name] = self.owner_token
+                self._inspect_volume_owned(name, self.owner_token)
             argv = ["run", "-d", "--name", self.name,
-                    "--label", f"thala.m5-t0.run={self.run_id}",
+                    "--label", f"{RUN_LABEL}={self.run_id}",
+                    "--label", f"{OWNER_LABEL}={self.owner_token}",
                     "--label", "thala.flavor=ci-test", "--network", "none", "--read-only",
                     "--cap-drop=ALL", *CAPABILITIES, "--security-opt=no-new-privileges",
                     "--pids-limit", "4096", "--tmpfs", "/run/thala:rw,nosuid,nodev,mode=0755",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"]
             for kind, name in self.volumes.items():
                 argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
-            argv.append(self.image)
-            self._require(self._docker(*argv, timeout=60), "啟動 T0 runtime")
-            self.inspect()
+            argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly",
+                         "--env", "THALA_CONFIG=/opt/thala/daemon.default.json", self.image_id or ""))
+            container_id = self._require(self._docker(*argv, timeout=60), "啟動 T0 runtime").strip()
+            if not container_id:
+                raise IsolationError("Docker 未回報新建容器 ID")
+            # Record ownership only after `run` succeeded; conflicts never enter cleanup.
+            self.registered_containers[self.name] = container_id
+            self.verify_runtime_inspect()
             self.initialize()
         except BaseException as error:
+            evidence_error = self._save_failure_evidence()
             failures = self.cleanup()
-            if failures:
-                raise RuntimeError(f"{error}；例外清理未完成：{'；'.join(failures)}") from error
+            details = ([f"失敗現場保存失敗：{evidence_error}"] if evidence_error else [])
+            details.extend(failures)
+            if details:
+                raise RuntimeError(f"{error}；{'；'.join(details)}") from error
             raise
 
-    def inspect(self) -> dict:
+    def verify_runtime_inspect(self) -> dict:
         self._check_container_name(self.name)
-        raw = self._require(self._docker("inspect", self.name), "inspect runtime")
-        try:
-            rows = json.loads(raw)
-            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
-                raise ValueError("inspect shape")
-            record = rows[0]
-            labels = record["Config"]["Labels"] or {}
-            actual_mounts = {(m["Type"], m.get("Name"), m["Destination"])
-                             for m in record["Mounts"]}
-            expected_mounts = {("volume", self.volumes[kind], f"/{kind}")
-                               for kind in VOLUME_KINDS}
-            if (record["Name"].lstrip("/") != self.name
-                    or labels.get("thala.m5-t0.run") != self.run_id
-                    or labels.get("thala.flavor") != "ci-test"
-                    or record["Config"].get("Image") != self.image
-                    or record["HostConfig"].get("NetworkMode") != "none"
-                    or actual_mounts != expected_mounts):
-                raise IsolationError("inspect runtime 資源／image／network／mount 不符合 T0 契約")
-            return record
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise IsolationError("inspect runtime 回傳格式無效") from error
+        record = self._inspect_container_owned(self.name, self.registered_containers[self.name])
+        labels = record.get("Config", {}).get("Labels") or {}
+        actual_mounts = record.get("Mounts", [])
+        volume_mounts = {(mount.get("Name"), str(_resolved(mount.get("Source", "/invalid"))),
+                          mount.get("Destination"), bool(mount.get("RW")))
+                         for mount in actual_mounts if mount.get("Type") == "volume"
+                         and isinstance(mount.get("Source"), str) and mount["Source"]}
+        bind_mounts = {(mount.get("Source"), mount.get("Destination"), bool(mount.get("RW")))
+                       for mount in actual_mounts if mount.get("Type") == "bind"}
+        expected_volumes = {(self.volumes[kind], self.volume_mountpoints[self.volumes[kind]],
+                             f"/{kind}", True) for kind in VOLUME_KINDS}
+        expected_binds = {(str(self.config_dir), "/etc/thala", False)}
+        host_config = record.get("HostConfig", {})
+        config = record.get("Config", {})
+        if (labels.get("thala.flavor") != "ci-test"
+                or config.get("Image") != self.image_id
+                or record.get("Image") != self.image_id
+                or host_config.get("NetworkMode") != "none"
+                or len(actual_mounts) != len(VOLUME_KINDS) + 1
+                or volume_mounts != expected_volumes or bind_mounts != expected_binds):
+            raise IsolationError("inspect runtime 的實際 image／network／mount 不符合 T0 契約：" +
+                                 json.dumps({"flavor": labels.get("thala.flavor"),
+                                             "image": record.get("Image"), "expected_image": self.image_id,
+                                             "network": host_config.get("NetworkMode"),
+                                             "mounts": actual_mounts}, ensure_ascii=False))
+        return record
+
+    def inspect(self) -> dict:
+        """Compatibility alias used by callers; validates unmodified Docker inspect JSON."""
+        return self.verify_runtime_inspect()
 
     def initialize(self) -> None:
-        """Wait for the image's real thala-init path to make the daemon healthy."""
         self._check_container_name(self.name)
         deadline = time.monotonic() + self.ready_timeout_s
         while True:
-            result = self._docker("exec", "--user", "0", self.name,
+            result = self._docker("exec", "--user", "0", "--env",
+                                  "THALA_CONFIG=/opt/thala/daemon.default.json", self.name,
                                   "thala", "health", "--quiet", timeout=20)
             if result.returncode == 0:
                 return
@@ -188,16 +280,54 @@ class Runtime:
 
     def remove_container(self, name: str) -> None:
         self._check_container_name(name)
-        self._require(self._docker("rm", "-f", name, timeout=60), "移除已登記容器")
-        self.registered_containers.remove(name)
+        container_id = self.registered_containers[name]
+        self._inspect_container_owned(name, container_id)
+        self._require(self._docker("rm", "-f", container_id), "移除已登記容器")
+        self.registered_containers.pop(name)
 
     def remove_volume(self, name: str) -> None:
         self._check_volume_name(name)
-        self._require(self._docker("volume", "rm", name, timeout=60), "移除已登記 volume")
-        self.registered_volumes.remove(name)
+        token = self.registered_volumes[name]
+        self._inspect_volume_owned(name, token)
+        self._require(self._docker("volume", "rm", name), "移除已登記 volume")
+        self.registered_volumes.pop(name)
+
+    def _save_failure_evidence(self) -> str | None:
+        """Preserve logs, inspect, inputs and volume snapshots before exception cleanup."""
+        evidence = self.run_root / "failure-evidence"
+        try:
+            evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if self.host_root.exists():
+                shutil.copytree(self.host_root, evidence / "host-root", dirs_exist_ok=True)
+            (evidence / "run.json").write_text(json.dumps({
+                "run_id": self.run_id, "image_ref": self.image_ref,
+                "image_id": self.image_id, "source_tree": self.source_tree,
+                "container_id": self.registered_containers.get(self.name),
+                "volumes": self.registered_volumes,
+            }, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            if self.name in self.registered_containers:
+                for command, filename in ((("logs", self.registered_containers[self.name]), "runtime.log"),
+                                          (("inspect", self.registered_containers[self.name]), "runtime-inspect.json")):
+                    result = self._docker(*command)
+                    (evidence / filename).write_text(result.stdout + result.stderr, encoding="utf-8")
+            if self.image_id:
+                for name in self.registered_volumes:
+                    kind = name.rsplit("-", 1)[-1]
+                    result = subprocess.run(
+                        [self.docker, "run", "--rm", "--network", "none", "--read-only",
+                         "--mount", f"type=volume,src={name},dst=/snapshot,readonly",
+                         "--entrypoint", "tar", self.image_id, "-C", "/snapshot", "-cf", "-", "."],
+                        env=self.docker_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, check=False, timeout=60)
+                    if result.returncode:
+                        raise RuntimeError(f"volume snapshot {kind} 失敗")
+                    (evidence / f"{kind}.tar").write_bytes(result.stdout)
+            return None
+        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+            return str(error)
 
     def cleanup(self) -> list[str]:
-        """Remove only registered resources, one at a time; never prune by prefix."""
+        """Delete only registered resources after rechecking ID and ownership labels."""
         errors: list[str] = []
         for name in sorted(tuple(self.registered_containers)):
             try:
@@ -212,7 +342,6 @@ class Runtime:
         return errors
 
     def temporary_environment(self) -> dict[str, str]:
-        """Return only the T0 host paths and isolated HOME for child processes."""
         self._check_host_root(self.host_root)
         return {"HOME": str(self.home), "THALA_HOST_ROOT": str(self.host_root),
                 "THALA_CONTAINER": self.name}
@@ -224,18 +353,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--temp-root", default=None)
+    parser.add_argument("--image", default=TEST_IMAGE)
+    parser.add_argument("--source-tree", default=None)
     parser.add_argument("--keep", action="store_true", help="保留本 run 資源供後續 T0 場次使用")
     args = parser.parse_args(argv)
-    runtime = Runtime(args.run_id, temp_root=args.temp_root)
+    runtime = Runtime(args.run_id, temp_root=args.temp_root, image=args.image,
+                      expected_source_tree=args.source_tree)
     try:
         runtime.create()
-        print(f"PASS F-T0-1 runtime={runtime.name} image={runtime.image}")
+        print(f"PASS F-T0-1 runtime={runtime.name} image_id={runtime.image_id} "
+              f"source_tree={runtime.source_tree}")
         if args.keep:
-            print(json.dumps({"run_root": str(runtime.run_root),
-                              "host_root": str(runtime.host_root),
-                              "home": str(runtime.home),
-                              "container": runtime.name,
-                              "volumes": runtime.volumes}, sort_keys=True))
+            print(json.dumps({"run_root": str(runtime.run_root), "host_root": str(runtime.host_root),
+                              "home": str(runtime.home), "container": runtime.name,
+                              "volumes": runtime.volumes, "image_id": runtime.image_id,
+                              "source_tree": runtime.source_tree}, sort_keys=True))
             return 0
     except Exception as error:
         print(f"FAIL F-T0-1 {error}", file=os.sys.stderr)

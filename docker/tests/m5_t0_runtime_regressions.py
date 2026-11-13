@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Focused regressions for M5 T0 runtime resource isolation."""
-
+"""Regressions against original argv and raw fake-Docker inspect documents."""
 from __future__ import annotations
-
 import importlib.util
 import json
 import os
@@ -10,142 +8,174 @@ from pathlib import Path
 import tempfile
 import unittest
 
-
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("m5_t0_runtime", HERE / "m5_t0_runtime.py")
 runtime_mod = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(runtime_mod)
-
-
+IMAGE_ID = "sha256:" + "a" * 64
+SOURCE_TREE = "b" * 40
 FAKE_DOCKER = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, sys
 from pathlib import Path
-a = sys.argv[1:]
-calls = Path("@CALLS@")
-fail_run = Path("@FAIL_RUN@")
-with calls.open("a", encoding="utf-8") as f:
-    f.write(json.dumps(a) + "\n")
-if fail_run.exists() and a[:1] == ["run"]:
-    print("simulated run failure", file=sys.stderr)
-    raise SystemExit(1)
-if a[:2] == ["volume", "create"]:
-    print(a[-1])
-elif a[:1] == ["run"]:
-    print("container-id")
-elif a[:1] == ["inspect"] and "--format" in a:
-    print("true")
-elif a[:1] == ["inspect"]:
-    name = a[-1]
-    mounts = []
-    for index, value in enumerate(a):
-        if value == "--mount":
-            parts = dict(part.split("=", 1) for part in a[index + 1].split(","))
-            mounts.append({"Type": parts["type"], "Name": parts["src"], "Destination": parts["dst"]})
-    if not mounts:
-        # Runtime.inspect is called after run. The mount names follow the run id.
-        run_id = name.removeprefix("thala-m5-t0-").removesuffix("-runtime")
-        mounts = [{"Type": "volume", "Name": f"thala-m5-t0-{run_id}-{kind}",
-                   "Destination": f"/{kind}"}
-                  for kind in ("state", "git", "claim", "releases")]
-    record = {"Name": "/" + name,
-              "Config": {"Labels": {"thala.m5-t0.run": name.removeprefix("thala-m5-t0-").removesuffix("-runtime"),
-                                     "thala.flavor": "ci-test"},
-                         "Image": "thala-ci-test:406c6ad"},
-              "HostConfig": {"NetworkMode": "none"}, "Mounts": mounts}
-    print(json.dumps([record]))
-elif a[:1] == ["exec"]:
-    print("healthy")
-elif a[:1] in (["rm"], ["volume"]):
-    pass
-else:
-    print("unsupported fake docker request: " + repr(a), file=sys.stderr)
-    raise SystemExit(2)
+a=sys.argv[1:]; calls=Path("@CALLS@"); state_path=Path("@STATE@"); control_path=Path("@CONTROL@")
+with calls.open("a") as f: f.write(json.dumps(a)+"\n")
+state=json.loads(state_path.read_text()) if state_path.exists() else {"volumes":{},"containers":{}}
+c=json.loads(control_path.read_text()) if control_path.exists() else {}
+def save(): state_path.write_text(json.dumps(state))
+def out(v): print(json.dumps(v))
+def missing(kind): print("Error: No such "+kind,file=sys.stderr); raise SystemExit(1)
+if a[:2]==["image","inspect"]:
+ out([{"Id":c.get("image_id","@IMAGE_ID@"),"Config":{"Labels":{"thala.flavor":c.get("image_flavor","ci-test"),"org.opencontainers.image.revision":c.get("source_tree","@SOURCE_TREE@")}}}])
+elif a[:2]==["volume","inspect"]:
+ n=a[-1]; v=state["volumes"].get(n)
+ if v is None: missing("volume")
+ labels=dict(v["labels"])
+ if c.get("bad_volume_owner")==n: labels["thala.m5-t0.owner"]="foreign"
+ out([{"Name":n,"Mountpoint":"/fake-volumes/"+n,"Labels":labels}])
+elif a[:2]==["volume","create"]:
+ n=a[-1]
+ if n in state["volumes"]: print(n)
+ else:
+  labels={}; i=2
+  while i<len(a) and a[i]=="--label":
+   k,v=a[i+1].split("=",1); labels[k]=v; i+=2
+  state["volumes"][n]={"labels":labels}; save(); print(n)
+elif a[:2]==["volume","rm"]: state["volumes"].pop(a[-1],None); save()
+elif a[:2]==["inspect","--format"]:
+ if a[-1] not in state["containers"]: missing("container")
+ print("true")
+elif a[:1]==["inspect"]:
+ n=a[-1]
+ if n not in state["containers"]: missing("container")
+ r=json.loads(json.dumps(state["containers"][n]))
+ if c.get("bad_container_owner"): r["Config"]["Labels"]["thala.m5-t0.owner"]="foreign"
+ if c.get("bad_container_id"): r["Id"]="foreign-id"
+ if c.get("bad_container_image"): r["Image"]="sha256:"+"c"*64
+ if c.get("bad_container_label"): r["Config"]["Labels"]["thala.flavor"]="prod"
+ if c.get("drop_mount"): r["Mounts"].pop()
+ if c.get("wrong_mount_source"):
+  for m in r["Mounts"]:
+   if m.get("Destination")=="/etc/thala": m["Source"]="/foreign/config"
+ if c.get("wrong_volume_source"):
+  for m in r["Mounts"]:
+   if m.get("Type")=="volume": m["Source"]="/foreign/volume"
+ if c.get("writable_bind"):
+  for m in r["Mounts"]:
+   if m.get("Destination")=="/etc/thala": m["RW"]=True
+ out([r])
+elif a[:1]==["run"] and "--entrypoint" in a: sys.stdout.buffer.write(b"snapshot")
+elif a[:1]==["run"]:
+ if c.get("fail_run"): print("simulated run failure",file=sys.stderr); raise SystemExit(1)
+ n=a[a.index("--name")+1]
+ if n in state["containers"]: print("container name already in use",file=sys.stderr); raise SystemExit(1)
+ labels={}; mounts=[]; i=0
+ while i<len(a):
+  if a[i]=="--label": k,v=a[i+1].split("=",1); labels[k]=v; i+=2; continue
+  if a[i]=="--mount":
+   p=dict(x.split("=",1) for x in a[i+1].split(",") if "=" in x); mounts.append({"Type":p["type"],"Name":p.get("src") if p["type"]=="volume" else None,"Source":p.get("src") if p["type"]=="bind" else "/fake-volumes/"+p.get("src",""),"Destination":p["dst"],"RW":"readonly" not in a[i+1]}); i+=2; continue
+  i+=1
+ image=a[-1]; item={"Id":"container-id-"+n,"Name":"/"+n,"Image":image,"Config":{"Image":image,"Labels":labels},"HostConfig":{"NetworkMode":a[a.index("--network")+1]},"Mounts":mounts}
+ state["containers"][n]=item; save(); print(item["Id"])
+elif a[:1]==["logs"]: print("fake runtime log")
+elif a[:1]==["exec"]:
+ if c.get("health_fail"): print("health unavailable",file=sys.stderr); raise SystemExit(1)
+ if "--env" not in a or "THALA_CONFIG=/opt/thala/daemon.default.json" not in a: print("missing config",file=sys.stderr); raise SystemExit(2)
+ print("healthy")
+elif a[:2]==["rm","-f"]:
+ target=a[-1]
+ for n,v in list(state["containers"].items()):
+  if v["Id"]==target: del state["containers"][n]
+ save()
+else: print("unsupported fake docker request: "+repr(a),file=sys.stderr); raise SystemExit(2)
 '''
-
 
 class RuntimeIsolationRegressions(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
-        self.home = self.root / "user-home"
-        self.home.mkdir()
-        self.calls = self.root / "calls.jsonl"
-        self.fail_run = self.root / "fail-run"
-        self.fake = self.root / "docker"
-        self.fake.write_text(FAKE_DOCKER.replace("@CALLS@", str(self.calls)).replace(
-            "@FAIL_RUN@", str(self.fail_run)), encoding="utf-8")
-        self.fake.chmod(0o700)
-        self.env = {"PATH": os.environ.get("PATH", "")}
+        self.temp=tempfile.TemporaryDirectory(); self.root=Path(self.temp.name)
+        self.home=self.root/"user-home"; self.home.mkdir(); self.calls=self.root/"calls.jsonl"
+        self.state=self.root/"state.json"; self.control=self.root/"control.json"; self.fake=self.root/"docker"
+        self.fake.write_text(FAKE_DOCKER.replace("@CALLS@",str(self.calls)).replace("@STATE@",str(self.state)).replace("@CONTROL@",str(self.control)).replace("@IMAGE_ID@",IMAGE_ID).replace("@SOURCE_TREE@",SOURCE_TREE))
+        self.fake.chmod(0o700); self.env={"PATH":os.environ.get("PATH","")}
+    def tearDown(self): self.temp.cleanup()
+    def runtime(self,run_id="regression-01",**kwargs):
+        kwargs.setdefault("temp_root",self.root/"tmp")
+        return runtime_mod.Runtime(run_id,docker=str(self.fake),user_home=self.home,env=self.env,ready_timeout_s=1,**kwargs)
+    def set_control(self,**data): self.control.write_text(json.dumps(data))
+    def calls_json(self): return [json.loads(x) for x in self.calls.read_text().splitlines()] if self.calls.exists() else []
+    def reset_case(self): self.tearDown(); self.setUp()
 
-    def tearDown(self):
-        self.temp.cleanup()
+    def test_real_argv_and_raw_inspect_include_all_mounts_and_config(self):
+        rt=self.runtime(); rt.create(); calls=self.calls_json()
+        run=next(x for x in calls if x[:1]==["run"] and "--name" in x)
+        mounts=[run[i+1] for i,v in enumerate(run[:-1]) if v=="--mount"]
+        self.assertEqual(len(mounts),5)
+        self.assertIn(f"type=bind,src={rt.config_dir},dst=/etc/thala,readonly",mounts)
+        self.assertIn("--env",run); self.assertIn("THALA_CONFIG=/opt/thala/daemon.default.json",run)
+        self.assertEqual(run[-1],IMAGE_ID); self.assertEqual(rt.inspect()["Image"],IMAGE_ID)
+        health=next(x for x in calls if x[:1]==["exec"])
+        self.assertIn("THALA_CONFIG=/opt/thala/daemon.default.json",health)
+        self.assertEqual(rt.cleanup(),[])
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),4)
+        self.assertFalse(any("prune" in x for x in self.calls_json()))
 
-    def runtime(self, run_id="regression-01", **kwargs):
-        return runtime_mod.Runtime(run_id, temp_root=self.root / "tmp",
-                                   docker=str(self.fake), user_home=self.home,
-                                   env=self.env, ready_timeout_s=1, **kwargs)
+    def test_raw_inspect_rejects_mount_source_mode_label_image_id_and_owner(self):
+        for control in ({"drop_mount":True},{"wrong_mount_source":True},{"wrong_volume_source":True},{"writable_bind":True},{"bad_container_label":True},{"bad_container_image":True},{"bad_container_id":True},{"bad_container_owner":True}):
+            with self.subTest(control=control):
+                self.reset_case(); self.set_control(**control); rt=self.runtime()
+                with self.assertRaises((runtime_mod.IsolationError,RuntimeError)): rt.create()
+                if control.get("bad_container_id") or control.get("bad_container_owner"):
+                    self.assertFalse(any(x[:2]==["rm","-f"] for x in self.calls_json()))
+                else:
+                    self.assertTrue(any(x[:2]==["rm","-f"] for x in self.calls_json()))
 
-    def calls_json(self):
-        if not self.calls.exists():
-            return []
-        return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
+    def test_preexisting_container_or_volume_never_enters_cleanup(self):
+        rt=self.runtime(); self.state.write_text(json.dumps({"volumes":{rt.volumes["state"]:{"labels":{}}},"containers":{}}))
+        with self.assertRaisesRegex(runtime_mod.IsolationError,"沿用既有 volume"): rt.create()
+        self.assertFalse(any(x[:2] in (["volume","rm"],["rm","-f"]) for x in self.calls_json()))
+        self.reset_case(); rt=self.runtime(); self.state.write_text(json.dumps({"volumes":{},"containers":{rt.name:{"Id":"foreign-id","Name":"/"+rt.name}}}))
+        with self.assertRaisesRegex(runtime_mod.IsolationError,"沿用既有 container"): rt.create()
+        self.assertFalse(any(x[:2] in (["volume","rm"],["rm","-f"]) for x in self.calls_json()))
 
-    def test_create_initializes_and_inspects_only_run_scoped_resources(self):
-        runtime = self.runtime()
-        runtime.create()
-        self.assertEqual(runtime.inspect()["Name"], "/" + runtime.name)
-        self.assertTrue(Path(runtime.temporary_environment()["THALA_HOST_ROOT"]).is_dir())
-        self.assertTrue(any(call[:1] == ["exec"] for call in self.calls_json()))
-        self.assertEqual(runtime.cleanup(), [])
-        calls = self.calls_json()
-        self.assertFalse(any(call[:1] == ["volume"] and "prune" in call for call in calls))
-        self.assertEqual(sum(call[:2] == ["volume", "rm"] for call in calls), 4)
+    def test_formal_names_and_unregistered_resources_refused_before_docker(self):
+        rt=self.runtime()
+        for name in ("thala-runtime",rt.name+"-unregistered"):
+            with self.subTest(name=name),self.assertRaises(runtime_mod.IsolationError): rt.remove_container(name)
+        for name in sorted(runtime_mod.FORMAL_VOLUMES|{rt.name+"-unregistered"}):
+            with self.subTest(name=name),self.assertRaises(runtime_mod.IsolationError): rt.remove_volume(name)
+        self.assertEqual(self.calls_json(),[])
 
-    def test_formal_container_and_each_formal_volume_are_refused_before_docker(self):
-        runtime = self.runtime()
-        for name in ("thala-runtime", runtime.name + "-not-registered"):
-            with self.subTest(name=name), self.assertRaises(runtime_mod.IsolationError):
-                runtime.remove_container(name)
-        for name in sorted(runtime_mod.FORMAL_VOLUMES | {runtime.name + "-unregistered"}):
-            with self.subTest(name=name), self.assertRaises(runtime_mod.IsolationError):
-                runtime.remove_volume(name)
-        self.assertEqual(self.calls_json(), [])
+    def test_formal_host_roots_refused(self):
+        rt=self.runtime()
+        for path in (self.home/"thala-host",self.home/".thala-cred-src"):
+            with self.assertRaises(runtime_mod.IsolationError): rt._check_host_root(path)
+        for root in (self.home/"thala-host",self.home):
+            nested=self.runtime("nested-"+root.name,temp_root=root)
+            with self.assertRaises(runtime_mod.IsolationError): nested._check_host_root(nested.host_root)
+        self.assertEqual(self.calls_json(),[])
 
-    def test_formal_host_roots_are_refused(self):
-        runtime = self.runtime()
-        for path in (self.home / "thala-host", self.home / ".thala-cred-src"):
-            with self.subTest(path=path), self.assertRaises(runtime_mod.IsolationError):
-                runtime._check_host_root(path)
-        nested = runtime_mod.Runtime("nested-formal-root", temp_root=self.home / "thala-host",
-                                     docker=str(self.fake), user_home=self.home, env=self.env)
-        with self.assertRaises(runtime_mod.IsolationError):
-            nested._check_host_root(nested.host_root)
-        home_nested = runtime_mod.Runtime("nested-home", temp_root=self.home,
-                                          docker=str(self.fake), user_home=self.home, env=self.env)
-        with self.assertRaises(runtime_mod.IsolationError):
-            home_nested._check_host_root(home_nested.host_root)
-        self.assertEqual(self.calls_json(), [])
+    def test_image_id_flavor_source_tree_are_checked_before_volume_creation(self):
+        for control,expected in (({"image_id":"wrong"},None),({"image_flavor":"prod"},None),({"source_tree":"unknown"},None),({},"c"*40)):
+            with self.subTest(control=control,expected=expected):
+                self.reset_case(); self.set_control(**control); rt=self.runtime(expected_source_tree=expected)
+                with self.assertRaises(runtime_mod.IsolationError): rt.create()
+                self.assertFalse(any(x[:2]==["volume","create"] for x in self.calls_json()))
 
-    def test_run_failure_cleans_registered_resources_one_by_one(self):
-        self.fail_run.touch()
-        runtime = runtime_mod.Runtime("exception-cleanup", temp_root=self.root / "tmp",
-                                      docker=str(self.fake), user_home=self.home, env=self.env,
-                                      ready_timeout_s=1)
-        with self.assertRaisesRegex(RuntimeError, "啟動 T0 runtime"):
-            runtime.create()
-        self.assertEqual(runtime.registered_containers, set())
-        self.assertEqual(runtime.registered_volumes, set())
-        calls = self.calls_json()
-        self.assertEqual(sum(call[:2] == ["volume", "rm"] for call in calls), 4)
-        self.assertEqual(sum(call[:2] == ["rm", "-f"] for call in calls), 1)
-        self.assertFalse(any("prune" in call for call in calls))
+    def test_health_failure_preserves_logs_inputs_and_volume_snapshots_before_cleanup(self):
+        self.set_control(health_fail=True); rt=self.runtime()
+        with self.assertRaisesRegex(TimeoutError,"逾時"): rt.create()
+        evidence=rt.run_root/"failure-evidence"
+        for name in ("runtime.log","runtime-inspect.json","run.json","host-root/config"):
+            self.assertTrue((evidence/name).exists(),name)
+        for kind in runtime_mod.VOLUME_KINDS:
+            self.assertTrue((evidence/f"{kind}.tar").is_file(), self.calls_json())
+        self.assertEqual(rt.registered_containers,{}); self.assertEqual(rt.registered_volumes,{})
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),4)
 
-    def test_non_t0_image_is_refused(self):
-        with self.assertRaises(runtime_mod.IsolationError):
-            self.runtime(image="thala-runtime:latest")
-        self.assertEqual(self.calls_json(), [])
+    def test_cleanup_refuses_after_container_ownership_changes(self):
+        rt=self.runtime(); rt.create(); self.set_control(bad_container_owner=True)
+        failures=rt.cleanup()
+        self.assertTrue(any("容器清理失敗" in x for x in failures))
+        self.assertFalse(any(x[:2]==["rm","-f"] for x in self.calls_json()))
 
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+if __name__=="__main__": unittest.main(verbosity=2)

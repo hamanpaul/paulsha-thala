@@ -73,6 +73,7 @@ class Runtime:
         self.registered_containers: dict[str, str] = {}
         self.registered_volumes: dict[str, str] = {}
         self.pending_creates: dict[tuple[str, str], str] = {}
+        self.attempted_creates: dict[tuple[str, str], str] = {}
         self.unresolved_creates: dict[tuple[str, str], str] = {}
         self.preserve_volumes_on_cleanup = False
         self.user_home = _resolved(user_home or os.environ.get("HOME", str(Path.home())))
@@ -175,8 +176,9 @@ class Runtime:
         self.volume_mountpoints[name] = str(_resolved(mountpoint))
 
     def _begin_create(self, kind: str, name: str) -> None:
-        """Track a resource before invoking Docker, whose response may be lost."""
+        """Track every attempted resource name before Docker can create it."""
         self.pending_creates[(kind, name)] = "create 結果待確認"
+        self.attempted_creates[(kind, name)] = "create 曾嘗試"
 
     def _recover_created_resource(self, kind: str, name: str) -> bool:
         """Register a pending resource only after validating its original inspect JSON."""
@@ -194,7 +196,6 @@ class Runtime:
             if result.returncode:
                 detail = (result.stderr or result.stdout).strip()
                 if "no such" in detail.lower() or "not found" in detail.lower():
-                    self.pending_creates.pop(key, None)
                     self.unresolved_creates.pop(key, None)
                     return False
                 if attempt == 0:
@@ -226,6 +227,7 @@ class Runtime:
                 else:
                     raise ValueError(f"unsupported Docker resource kind: {kind}")
                 self.pending_creates.pop(key, None)
+                self.attempted_creates.pop(key, None)
                 self.unresolved_creates.pop(key, None)
                 return True
             except (IsolationError, TypeError, ValueError) as error:
@@ -447,10 +449,43 @@ class Runtime:
                     errors.append(f"snapshot helper 清理失敗：{kind}：{error}")
         return errors
 
+    def _reconcile_attempted_creates(self) -> list[str]:
+        """Reinspect every attempted name with bounded retries before evidence or deletion."""
+        errors: list[str] = []
+        for kind, name in sorted(tuple(self.attempted_creates)):
+            key = (kind, name)
+            confirmed_absent = False
+            saw_uncertainty = False
+            for attempt in range(3):
+                try:
+                    found = self._recover_created_resource(kind, name)
+                except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+                    saw_uncertainty = True
+                    self.unresolved_creates[key] = str(error)
+                    if attempt < 2:
+                        time.sleep(0.02)
+                        continue
+                    errors.append(f"{kind} 清理未完成：{name}：無法確認所有權（{error}）")
+                    break
+                if found:
+                    confirmed_absent = False
+                    break
+                confirmed_absent = True
+                if attempt < 2:
+                    time.sleep(0.02)
+            else:
+                if confirmed_absent and not saw_uncertainty:
+                    self.attempted_creates.pop(key, None)
+                    self.pending_creates.pop(key, None)
+                    self.unresolved_creates.pop(key, None)
+                elif saw_uncertainty:
+                    errors.append(f"{kind} 清理未完成：{name}：有界 inspect 後仍無法確認資源狀態")
+        return errors
+
     def _save_failure_evidence(self) -> list[str]:
         """Preserve logs, inspect, inputs and volume snapshots before exception cleanup."""
         evidence = self.run_root / "failure-evidence"
-        errors: list[str] = []
+        errors: list[str] = self._reconcile_attempted_creates()
         try:
             evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self.host_root.exists():
@@ -481,10 +516,10 @@ class Runtime:
         return errors
 
     def cleanup(self, *, preserve_volumes: bool | None = None) -> list[str]:
-        """Delete only registered resources after rechecking ID and ownership labels."""
+        """Reconcile every attempted name, then delete only inspected owned resources."""
         if preserve_volumes is None:
             preserve_volumes = self.preserve_volumes_on_cleanup
-        errors: list[str] = []
+        errors: list[str] = self._reconcile_attempted_creates()
         for name in sorted(tuple(self.registered_containers)):
             try:
                 self.remove_container(name)

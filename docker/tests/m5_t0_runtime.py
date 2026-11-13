@@ -525,7 +525,12 @@ class Runtime:
                 self.remove_container(name)
             except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError):
                 errors.append(f"容器清理失敗：{name}")
-        if not preserve_volumes:
+        if preserve_volumes:
+            reason = ("因失敗現場保存失敗而保留" if self.preserve_volumes_on_cleanup
+                      else "依呼叫端要求保留")
+            errors.extend(f"volume {reason}：{name}"
+                          for name in sorted(self.registered_volumes))
+        else:
             for name in sorted(tuple(self.registered_volumes)):
                 try:
                     self.remove_volume(name)

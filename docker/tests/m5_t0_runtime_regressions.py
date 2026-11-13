@@ -378,7 +378,7 @@ class RuntimeIsolationRegressions(unittest.TestCase):
                 self.assertNotIn(name,state["deferred_containers"])
                 self.assertNotIn(("volume" if kind=="volume" else "container",name),rt.attempted_creates)
 
-    def test_failure_evidence_checks_each_snapshot_and_retains_volumes_on_any_capture_error(self):
+    def test_failure_evidence_checks_each_snapshot_and_reports_retained_volumes(self):
         rt=self.runtime(); self.set_control(health_fail=True,fail_snapshot_start="state",fail_logs=True)
         with self.assertRaises(RuntimeError) as raised:
             rt.create()
@@ -391,7 +391,13 @@ class RuntimeIsolationRegressions(unittest.TestCase):
         for argv in [x for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]:
             helper=argv[argv.index("--name")+1]
             self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+helper for x in calls))
-        self.assertEqual(rt.cleanup(),[])
+        failures=rt.cleanup()
+        self.assertEqual(set(failures), {
+            f"volume 因失敗現場保存失敗而保留：{name}"
+            for name in rt.volumes.values()
+        })
+        state=json.loads(self.state.read_text())
+        self.assertEqual(set(state["volumes"]),set(rt.volumes.values()))
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),0)
 
     def test_snapshot_helper_uses_run_name_labels_registration_and_individual_cleanup(self):

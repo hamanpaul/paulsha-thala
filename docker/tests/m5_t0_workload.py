@@ -90,6 +90,19 @@ def _json_payload(output: str, action: str) -> dict:
     return value
 
 
+def _json_array_payload(output: str, action: str) -> list[dict]:
+    start = output.find("[")
+    if start < 0:
+        raise WorkloadError(f"{action} 缺少 JSON array")
+    try:
+        value, _ = json.JSONDecoder().raw_decode(output[start:])
+    except json.JSONDecodeError as error:
+        raise WorkloadError(f"{action} JSON array 無效") from error
+    if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+        raise WorkloadError(f"{action} JSON array 必須只包含 object")
+    return value
+
+
 def assert_shared_active(snapshot: dict) -> None:
     """Prove the required overlap before releasing fake jobs to finish."""
     claims = _require_rows(snapshot, "claims")
@@ -112,6 +125,8 @@ def assert_parallel_builders(snapshot: dict) -> None:
 def hold_parallel_window(port: WorkloadPort, parallel_window_secs: int,
                          poll_interval_s: float, refresh_interval_s: int = 600) -> dict:
     """Keep builders active and refresh the formal empty control report before its 1200s TTL."""
+    if parallel_window_secs < 0:
+        raise WorkloadError("parallel window 不得為負值")
     if refresh_interval_s <= 0 or refresh_interval_s >= 1200:
         raise WorkloadError("control-group refresh interval 必須小於 1200 秒")
     started = time.monotonic()
@@ -120,6 +135,11 @@ def hold_parallel_window(port: WorkloadPort, parallel_window_secs: int,
     while True:
         elapsed = time.monotonic() - started
         if elapsed >= parallel_window_secs:
+            # Read the exact final observation while all three builders are
+            # still launched. Formal certification follows after they finish,
+            # when the product has both isolation checkpoints and digests.
+            last = port.observe()
+            assert_parallel_builders(last)
             return last
         if elapsed >= next_refresh:
             port.record_empty_control_group()
@@ -129,6 +149,28 @@ def hold_parallel_window(port: WorkloadPort, parallel_window_secs: int,
         remaining = parallel_window_secs - (time.monotonic() - started)
         until_refresh = next_refresh - (time.monotonic() - started)
         time.sleep(min(poll_interval_s, max(0, remaining), max(0, until_refresh)))
+
+
+def certify_parallel_window(port: WorkloadPort, parallel_window_secs: int) -> list[dict]:
+    """Read and validate the product certification after all cohort jobs finish."""
+    certification = _json_array_payload(
+        port.cli("trial", "parallel-window", "certify"), "正式 parallel-window certify")
+    matching = []
+    for row in certification:
+        claims = row.get("claims")
+        if (row.get("repo") == "hamanpaul/paulsha-thala" and isinstance(claims, list)
+                and all(isinstance(claim, str) for claim in claims)
+                and set(claims) >= set(COHORT_IDS)
+                and isinstance(row.get("start_unix"), int)
+                and isinstance(row.get("end_unix"), int)
+                and row["end_unix"] - row["start_unix"] >= parallel_window_secs):
+            matching.append(row)
+    if not any(row.get("certified") is True and row.get("isolation_violations") == 0
+               and row.get("min_concurrent_claims", 0) >= 3 for row in matching):
+        raise WorkloadError(
+            "正式 parallel-window certification 未證明三 cohort、完整時長與零 isolation violations; "
+            + json.dumps(certification, ensure_ascii=False, sort_keys=True))
+    return matching
 
 
 def assert_target_tip_ready(snapshot: dict) -> None:
@@ -178,6 +220,18 @@ def assert_workload_complete(snapshot: dict) -> None:
         own_jobs = [job for job in jobs if job.get("claim_id") == claim_id]
         if not own_jobs or not any(job.get("state") == "terminal" and job.get("terminal_collected") for job in own_jobs):
             raise WorkloadError(f"{claim_id} 缺少已收集的真實 terminal job")
+    coverage_jobs = [job for job in jobs if job.get("claim_id") == COVERAGE_ID]
+    for persona in ("builder", "reviewer"):
+        if not any(job.get("persona") == persona and job.get("state") == "terminal"
+                   and job.get("terminal_collected") and job.get("result_outcome") == "completed"
+                   for job in coverage_jobs):
+            raise WorkloadError(f"coverage 缺少成功且已收集的 {persona} job")
+    coverage_evidence = _require_rows(snapshot, "coverage_evidence")
+    if not any(row.get("producer_kind") == "reviewer" and row.get("persona") == "reviewer"
+               and row.get("verdict") == "pass" and row.get("accepted") == 1
+               and '"AC-1"' in row.get("criteria_json", "")
+               for row in coverage_evidence):
+        raise WorkloadError("coverage 缺少 AC-1 對應的 accepted reviewer pass evidence")
     for claim_id in COHORT_IDS:
         own_jobs = [job for job in jobs if job.get("claim_id") == claim_id]
         for stage_id in ("unit-gate", "integration-gate"):
@@ -235,6 +289,8 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
     """
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise WorkloadError("run_id 格式不合法")
+    if parallel_window_secs < 1800:
+        raise WorkloadError("正式 T0-04 parallel window 必須至少 1800 秒")
     cohort, coverage = claim_inputs()
     validate_claim_inputs(cohort, coverage)
     freeze_output = port.cli("trial", "freeze", "status")
@@ -300,6 +356,8 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
         approve_ready_ship_candidates(port, last, approved)
         try:
             assert_workload_complete(last)
+            last["parallel_window_certification"] = certify_parallel_window(
+                port, parallel_window_secs)
             return last
         except WorkloadError:
             time.sleep(poll_interval_s)

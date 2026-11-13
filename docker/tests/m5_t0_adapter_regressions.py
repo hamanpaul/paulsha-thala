@@ -97,7 +97,9 @@ class AdapterRegressions(unittest.TestCase):
             self.assertIn("seed-repo-", source)
             self.assertIn("formal deployment target refused", source)
             adapter_source = (HERE / "m5_t0_adapter.py").read_text(encoding="utf-8")
-            self.assertIn("THALA_CLAUDE_BIN=/claim/m5-t0/bin/claude", adapter_source)
+            # 重建改走 Runtime.recreate_runtime()：env 以 (name, value) 交給 runtime 組 argv。
+            self.assertIn('("THALA_CLAUDE_BIN", "/claim/m5-t0/bin/claude")', adapter_source)
+            self.assertNotIn('"docker", "run"', adapter_source)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,21 @@ def _skill_list_digest(entries: list[dict]) -> str:
     return hashlib.sha256(canonical_entries).hexdigest()
 
 
+def _configure_fake_runtime(config: dict[str, Any]) -> dict[str, Any]:
+    """Route both fake Claude models through the budgeted fake Anthropic profile."""
+    profiles = config.get("api_profiles", [])
+    anthropic = next((profile for profile in profiles
+                      if profile.get("profile") == "anthropic"), None)
+    if anthropic is None:
+        raise AdapterError("fake runtime 缺少 Anthropic API profile")
+    models = anthropic.setdefault("models", [])
+    if "claude-sonnet-5-5" not in models:
+        models.append("claude-sonnet-5-5")
+    config["api_budget_limits"] = dict(config.get("api_budget_limits") or {})
+    config["api_budget_limits"].setdefault("anthropic", 72000)
+    return config
+
+
 class RuntimeAdapter:
     def __init__(self, runtime: Runtime, *, thala_ctl: str | Path):
         self.runtime = runtime
@@ -253,6 +268,7 @@ exit "$status"
             config = json.loads(raw_config)
         except json.JSONDecodeError as error:
             raise AdapterError("image default daemon config 無效") from error
+        config = _configure_fake_runtime(config)
         config["repo_id"] = "hamanpaul/paulsha-thala"
         config.setdefault("paths", {})["skills_root"] = "/claim/m5-t0/skills"
         config["paths"]["credential_source_dir"] = "/claim/m5-t0/credentials"
@@ -272,44 +288,73 @@ exit "$status"
         """Create offline m5-trial/m5-inject refs and a seed-repo bundle."""
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", source_tree):
             raise AdapterError("image source tree 格式無效")
-        fixture_repo = self.runtime.run_root / "fixture-repo"
-        fixture_repo.mkdir(mode=0o700)
-        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_AUTHOR_NAME="T0 fixture", GIT_AUTHOR_EMAIL="t0-fixture@example.invalid",
-                   GIT_COMMITTER_NAME="T0 fixture", GIT_COMMITTER_EMAIL="t0-fixture@example.invalid")
+        git_env = {"PATH": os.environ.get("PATH", os.defpath),
+                   "HOME": str(self.runtime.home), "LANG": os.environ.get("LANG", "C.UTF-8")}
         repo_root = Path(__file__).resolve().parents[2]
-        history = subprocess.run(["git", "-C", str(repo_root), "log", "--all", "--format=%H %T"],
-                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 check=False, text=True)
+
+        def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+            cwd = cwd.resolve()
+            if not cwd.is_relative_to(self.runtime.run_root.resolve()):
+                raise AdapterError("T0 git 工作目錄超出本 run 暫存根")
+            probe = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--absolute-git-dir"],
+                                   env=git_env, cwd=cwd, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, check=False, text=True)
+            if probe.returncode:
+                raise AdapterError("無法確認 T0 git-dir")
+            git_dir = Path(probe.stdout.strip()).resolve()
+            if not git_dir.is_relative_to(self.runtime.run_root.resolve()):
+                raise AdapterError("拒絕操作本 run 暫存根外的 git-dir")
+            return subprocess.run(["git", "-C", str(cwd), *args], env=git_env, cwd=cwd,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                                  text=True)
+
+        # Copy only reachable source history into this run before resolving
+        # the image tree. All ref writes then target repositories under run_root.
+        source_repo = self.runtime.run_root / "source-snapshot.git"
+        source_repo.mkdir(mode=0o700)
+        initialized = subprocess.run(["git", "init", "--bare", str(source_repo)], env=git_env,
+                                     cwd=self.runtime.run_root, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, check=False, text=True)
+        if initialized.returncode:
+            raise AdapterError("無法建立本 run 的來源 repo snapshot")
+        probe = subprocess.run(["git", "-C", str(source_repo), "rev-parse", "--absolute-git-dir"],
+                              env=git_env, cwd=source_repo, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, check=False, text=True)
+        if (probe.returncode or not Path(probe.stdout.strip()).resolve().is_relative_to(
+                self.runtime.run_root.resolve())):
+            raise AdapterError("來源 snapshot git-dir 未位於本 run")
+        fetched = git(source_repo, "fetch", "--no-tags", str(repo_root), "HEAD:refs/heads/source")
+        if fetched.returncode:
+            raise AdapterError("無法匯入本 run 的 image source tree repo snapshot")
+        history = git(source_repo, "log", "refs/heads/source", "--format=%H %T")
         base_commit = next((line.split()[0] for line in history.stdout.splitlines()
                             if len(line.split()) == 2 and line.split()[1] == source_tree), None)
         if history.returncode or not base_commit:
-            raise AdapterError("host repository does not contain the image source tree")
-        for argv in (["git", "init", str(fixture_repo)],
-                     ["git", "-C", str(fixture_repo), "fetch", str(repo_root), base_commit]):
-            result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-            if result.returncode:
-                raise AdapterError("無法以 image source tree 建立隔離 fixture repo")
-        commit = subprocess.run(["git", "-C", str(fixture_repo), "rev-parse", "FETCH_HEAD"], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, text=True)
+            raise AdapterError("本 run repo snapshot 不包含 image source tree")
+        fixture_repo = self.runtime.run_root / "fixture-repo"
+        fixture_repo.mkdir(mode=0o700)
+        initialized = subprocess.run(["git", "init", str(fixture_repo)], env=git_env,
+                                     cwd=self.runtime.run_root, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, check=False, text=True)
+        if initialized.returncode:
+            raise AdapterError("無法初始化本 run fixture repo")
+        fetched = git(fixture_repo, "fetch", str(source_repo), base_commit)
+        if fetched.returncode:
+            raise AdapterError("無法以 image source tree 建立隔離 fixture repo")
+        commit = git(fixture_repo, "rev-parse", "FETCH_HEAD")
         if commit.returncode or not re.fullmatch(r"[0-9a-f]{40}\n?", commit.stdout):
             raise AdapterError("無法確認 fixture repo base commit")
         fixture_base = commit.stdout.strip()
         for branch in ("m5-trial", "m5-inject"):
-            result = subprocess.run(["git", "-C", str(fixture_repo), "update-ref",
-                                     f"refs/heads/{branch}", fixture_base], env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            result = git(fixture_repo, "update-ref", f"refs/heads/{branch}", fixture_base)
             if result.returncode:
                 raise AdapterError(f"無法建立 fixture branch {branch}")
         (fixture_repo / ".git" / "HEAD").write_text("ref: refs/heads/m5-trial\n", encoding="ascii")
         bundle = self.runtime.run_root / "fixture-repo.bundle"
-        result = subprocess.run(["git", "-C", str(fixture_repo), "bundle", "create", str(bundle),
-                                 "HEAD", "m5-trial", "m5-inject"], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, text=True)
+        result = git(fixture_repo, "bundle", "create", str(bundle), "HEAD", "m5-trial", "m5-inject")
         if result.returncode:
             raise AdapterError("無法建立離線 fixture repo bundle")
-        heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], env=env,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, text=True)
+        heads = git(fixture_repo, "bundle", "list-heads", str(bundle))
         refs = {line.split()[-1] for line in heads.stdout.splitlines() if line.split()}
         if heads.returncode or not {"HEAD", "refs/heads/m5-trial", "refs/heads/m5-inject"}.issubset(refs):
             raise AdapterError("fixture bundle 缺少 HEAD 或受管 branches")
@@ -526,31 +571,13 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         for volume in self.runtime.volumes.values():
             self.runtime._check_volume_name(volume)
             self.runtime._inspect_volume_owned(volume, self.runtime.registered_volumes[volume])
-        self.runtime.remove_container(self.runtime.name)
-        args = ["run", "-d", "--name", self.runtime.name,
-                "--label", f"{RUN_LABEL}={self.runtime.run_id}",
-                "--label", f"{OWNER_LABEL}={self.runtime.owner_token}",
-                "--label", "thala.flavor=ci-test", "--network", "none", "--read-only",
-                "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=SETUID",
-                "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=FOWNER", "--cap-add=KILL",
-                "--security-opt=no-new-privileges", "--pids-limit", "4096",
-                "--tmpfs", "/run/thala:rw,nosuid,nodev,mode=0755",
-                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"]
-        for kind, name in self.runtime.volumes.items():
-            args.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
-        args.extend(("--mount", f"type=bind,src={self.runtime.config_dir},dst=/etc/thala,readonly",
-                     "--env", "THALA_CONFIG=/etc/thala/daemon.json",
-                     "--env", "THALA_CLAUDE_BIN=/claim/m5-t0/bin/claude", self.runtime.image_id or ""))
-        result = self.runtime._docker(*args, timeout=60)
-        container_id = self.runtime._require(result, "以 fixture 設定重建 T0 runtime").strip()
-        if not container_id:
-            raise AdapterError("重建 runtime 未回報 container id")
-        self.runtime.registered_containers[self.runtime.name] = container_id
-        self.runtime.verify_runtime_inspect()
-        self.runtime.initialize()
         if not self._fixture_config_file.is_file():
-            raise AdapterError("重建 runtime 後缺少本 run fake harness 設定")
+            raise AdapterError("重建 runtime 前缺少本 run fake harness 設定")
         shutil.copyfile(self._fixture_config_file, self.runtime.config_dir / "daemon.json")
+        self.runtime.recreate_runtime(extra_env=(
+            ("THALA_CONFIG", "/etc/thala/daemon.json"),
+            ("THALA_CLAUDE_BIN", "/claim/m5-t0/bin/claude"),
+        ))
 
     def release_harness(self) -> None:
         if not self._scenario_ready:
@@ -577,7 +604,14 @@ claims = [dict(row) for row in db.execute(
     f"LEFT JOIN claim_lanes cl ON cl.claim_id=c.claim_id "
     f"LEFT JOIN measurement_lanes l ON l.lane_id=cl.lane_id WHERE c.claim_id IN ({marks})", ids)]
 jobs = [dict(row) for row in db.execute(
-    f"SELECT claim_id,job_id,attempt,stage_id,persona,state,terminal_collected FROM jobs WHERE claim_id IN ({marks})", ids)]
+    f"SELECT j.claim_id,j.job_id,j.attempt,j.stage_id,j.persona,j.state,j.terminal_collected, "
+    f"(SELECT r.outcome FROM job_results r WHERE r.job_id=j.job_id AND r.attempt=j.attempt "
+    f"AND r.acceptance='applied' ORDER BY r.result_seq DESC LIMIT 1) AS result_outcome "
+    f"FROM jobs j WHERE j.claim_id IN ({marks})", ids)]
+coverage_evidence = [dict(row) for row in db.execute(
+    "SELECT e.claim_id,e.producer_kind,e.verdict,e.accepted,e.criteria_json,j.persona,j.stage_id "
+    "FROM evidence e JOIN jobs j ON j.job_id=e.origin_job_id AND j.attempt=e.origin_attempt "
+    "WHERE e.claim_id=?", ("m5-t0-coverage",))]
 operations = [dict(row) for row in db.execute(
     f"SELECT claim_id,kind,result_kind FROM git_operations WHERE claim_id IN ({marks})", ids)]
 tips = [dict(row) for row in db.execute(
@@ -585,6 +619,7 @@ tips = [dict(row) for row in db.execute(
 views = [dict(row) for row in db.execute(
     f"SELECT claim_id,view_json FROM derived_views WHERE claim_id IN ({marks})", ids)]
 print(json.dumps({"claims":claims,"jobs":jobs,"git_operations":operations,
+                  "coverage_evidence":coverage_evidence,
                   "target_tip_snapshots":tips,"derived_views":views},sort_keys=True))
 '''
         observed = _json_output(self._docker("exec", "--user", "0", self.runtime.name,

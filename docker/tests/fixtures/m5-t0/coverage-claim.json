@@ -37,12 +37,12 @@
     "api_fallback": "forbidden",
     "auto_adopt_judgment": {},
     "independence": "different_agent_model",
-    "max_concurrent_jobs_global": 1,
+    "max_concurrent_jobs_global": 2,
     "max_concurrent_jobs_per_subscription": 1,
     "cancel_running_on_tighten": false,
     "require_plan_review_on_risk": false,
     "blocked_ask_after_secs": null
   },
-  "budget": {"id": "budget-m5-t0-coverage", "scope": "claim", "owner": {"claim": "m5-t0-coverage"}, "limit": 100},
+  "budget": {"id": "budget-m5-t0-coverage", "scope": "claim", "owner": {"claim": "m5-t0-coverage"}, "limit": 1000},
   "workflow": "cross_validation"
 }

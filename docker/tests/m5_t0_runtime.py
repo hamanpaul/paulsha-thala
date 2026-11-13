@@ -380,6 +380,64 @@ class Runtime:
                 raise TimeoutError("T0 runtime 初始化健康檢查逾時")
             time.sleep(1)
 
+    def recreate_runtime(self, *, extra_env: Sequence[tuple[str, str]] = ()) -> None:
+        """Replace the owned runtime through the same pending-create safeguards."""
+        self._check_host_root(self.host_root)
+        if not self.image_id:
+            self._pin_image()
+        for name in self.volumes.values():
+            self._check_volume_name(name)
+            self._inspect_volume_owned(name, self.registered_volumes[name])
+        if self.name in self.registered_containers:
+            self.remove_container(self.name)
+        elif ("container", self.name) in self.pending_creates or ("container", self.name) in self.unresolved_creates:
+            raise IsolationError("runtime create 尚未完成所有權回查")
+
+        allowed_env = {"THALA_CONFIG", "THALA_CLAUDE_BIN"}
+        if (any(not isinstance(pair, tuple) or len(pair) != 2 for pair in extra_env)
+                or any(key not in allowed_env or not value or "\n" in value or "\x00" in value
+                       for key, value in extra_env)):
+            raise IsolationError("runtime recreate environment 不符合 T0 allowlist")
+        argv = ["create", "--name", self.name,
+                "--label", f"{RUN_LABEL}={self.run_id}",
+                "--label", f"{OWNER_LABEL}={self.owner_token}",
+                "--label", f"thala.m5-t0.resource={self.name}",
+                "--label", "thala.flavor=ci-test", "--network", "none", "--read-only",
+                "--cap-drop=ALL", *CAPABILITIES, "--security-opt=no-new-privileges",
+                "--pids-limit", "4096", "--tmpfs", "/run/thala:rw,nosuid,nodev,mode=0755",
+                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"]
+        for kind, name in self.volumes.items():
+            argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
+        argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"))
+        argv.extend(arg for key, value in extra_env for arg in ("--env", f"{key}={value}"))
+        argv.append(self.image_id or "")
+        try:
+            self._begin_create("container", self.name)
+            try:
+                created = self._docker(*argv, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                self._recover_created_container(self.name)
+                raise
+            if created.returncode:
+                self._recover_created_container(self.name)
+                self._require(created, "重建 T0 runtime")
+            container_id = created.stdout.strip()
+            if not container_id:
+                self._recover_created_container(self.name)
+                container_id = self.registered_containers.get(self.name, "")
+            self._register_created_container(self.name, container_id)
+            self._require(self._docker("start", container_id, timeout=60), "啟動重建的 T0 runtime")
+            self.verify_runtime_inspect()
+            self.initialize()
+        except BaseException as error:
+            evidence_errors = self._save_failure_evidence()
+            self.preserve_volumes_on_cleanup = bool(evidence_errors)
+            cleanup_errors = self.cleanup()
+            details = [*evidence_errors, *cleanup_errors]
+            if details:
+                raise RuntimeError(f"{error}；{'；'.join(details)}") from error
+            raise
+
     def remove_container(self, name: str) -> None:
         self._check_container_name(name)
         container_id = self.registered_containers[name]
@@ -451,6 +509,7 @@ class Runtime:
         """Preserve logs, inspect, inputs and volume snapshots before exception cleanup."""
         evidence = self.run_root / "failure-evidence"
         errors: list[str] = []
+        runtime_stopped = self.name not in self.registered_containers
         try:
             evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self.host_root.exists():
@@ -472,10 +531,20 @@ class Runtime:
                         (evidence / filename).write_text(result.stdout + result.stderr, encoding="utf-8")
                     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
                         errors.append(f"保存 {filename} 失敗：{error}")
-            if self.image_id:
+                try:
+                    self._inspect_container_owned(self.name, self.registered_containers[self.name])
+                    stopped = self._docker("stop", self.registered_containers[self.name])
+                    if stopped.returncode:
+                        raise RuntimeError(f"退出碼 {stopped.returncode}: {(stopped.stderr or stopped.stdout).strip()}")
+                    runtime_stopped = True
+                except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+                    errors.append(f"停止 runtime 以保存 volume snapshot 失敗：{error}")
+            if self.image_id and runtime_stopped:
                 for name in self.registered_volumes:
                     kind = name.rsplit("-", 1)[-1]
                     errors.extend(self._snapshot_volume(name, kind, evidence))
+            elif not runtime_stopped:
+                errors.append("runtime 未停止，拒絕擷取 volume snapshot")
         except (OSError, subprocess.SubprocessError, RuntimeError) as error:
             errors.append(f"失敗現場保存失敗：{error}")
         return errors

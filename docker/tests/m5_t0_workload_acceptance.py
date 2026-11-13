@@ -38,6 +38,16 @@ def write_progress(run_id: str, stage: str, *, started: float | None = None,
         encoding="utf-8")
 
 
+def cleanup_with_evidence_policy(runtime: Runtime, evidence_errors: list[str]) -> tuple[list[str], str]:
+    """Keep volumes when the failure snapshot is incomplete and report FAIL."""
+    if evidence_errors:
+        runtime.preserve_volumes_on_cleanup = True
+    cleanup_failures = runtime.cleanup()
+    status = "passed" if (not evidence_errors and not cleanup_failures
+                           and not runtime.preserve_volumes_on_cleanup) else "failed"
+    return cleanup_failures, status
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
@@ -46,6 +56,8 @@ def main() -> int:
     parser.add_argument("--parallel-window-secs", type=int, default=1800)
     parser.add_argument("--timeout-secs", type=int, default=900)
     args = parser.parse_args()
+    if args.parallel_window_secs < 1800:
+        parser.error("T0-04 parallel window 必須至少 1800 秒")
 
     started = time.monotonic()
     runtime = Runtime(args.run_id, temp_root=args.temp_root, image=args.image)
@@ -61,6 +73,7 @@ def main() -> int:
         "status": "running",
     }
     log_path: Path | None = None
+    failure_evidence_errors: list[str] = []
     heartbeat_stop = threading.Event()
 
     def log(message: str) -> None:
@@ -128,6 +141,7 @@ def main() -> int:
                 row.get("workflow_kind") for row in workload["claims"]
                 if row.get("claim_id") == COVERAGE_ID),
             "parallel_window_secs_observed": args.parallel_window_secs,
+            "parallel_window_certification": workload["parallel_window_certification"],
         }
         result["status"] = "passed"
         log("workload passed: three cohort roots completed jobs/gates/merges; coverage excluded from denominator")
@@ -145,21 +159,24 @@ def main() -> int:
                        detail=f"{type(error).__name__}: {error}")
         try:
             evidence_errors = runtime._save_failure_evidence()
+            failure_evidence_errors = list(evidence_errors)
+            if failure_evidence_errors:
+                runtime.preserve_volumes_on_cleanup = True
             result["failure_evidence"] = str(runtime.run_root / "failure-evidence")
             result["failure_evidence_errors"] = evidence_errors
         except BaseException as evidence_error:
             result["failure_evidence_errors"] = [f"{type(evidence_error).__name__}: {evidence_error}"]
     finally:
         heartbeat_stop.set()
-        failures = runtime.cleanup()
+        failures, cleanup_status = cleanup_with_evidence_policy(runtime, failure_evidence_errors)
         result["cleanup_failures"] = failures
         result["ended_at"] = utc_now()
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        if failures:
+        if failures or failure_evidence_errors or runtime.preserve_volumes_on_cleanup:
             result["status"] = "failed"
-            result["cleanup_status"] = "failed"
+            result["cleanup_status"] = cleanup_status
         else:
-            result["cleanup_status"] = "passed"
+            result["cleanup_status"] = cleanup_status
         if runtime.run_root.exists():
             run_result = runtime.run_root / "acceptance.json"
             result["run_result"] = str(run_result)

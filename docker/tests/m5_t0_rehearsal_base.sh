@@ -5,7 +5,10 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY G
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 base="${1:-HEAD}"
-branch=wt/m5-core/m5-t0-rehearsal-base
+branch="${THALA_T0_REHEARSAL_BRANCH:-wt/m5-core/m5-t0-rehearsal-base}"
+image_tag="${THALA_T0_IMAGE_TAG:-thala-ci-test:t0-rehearsal}"
+[[ "$branch" =~ ^wt/m5-core/m5-t0-rehearsal(-base)?(-[a-z0-9-]+)?$ ]] || exit 2
+[[ "$image_tag" =~ ^thala-ci-test:t0-rehearsal(-[a-z0-9-]+)?$ ]] || exit 2
 base="$(git rev-parse "$base^{commit}")"
 mkdir -p target/m5-t0-04
 scratch="$(mktemp -d "$repo_root/target/m5-t0-04/rehearsal-index.XXXXXX")"
@@ -68,5 +71,5 @@ fi
 if [[ "${THALA_T0_BUILD_IMAGE:-0}" == 1 ]]; then
   build_home="$repo_root/target/m5-t0-04/build-home"
   mkdir -p "$build_home/docker-config"
-  (cd "$build_dir"; HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" bash docker/build.sh --target ci-test --tag thala-ci-test:t0-rehearsal)
+  (cd "$build_dir"; HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" bash docker/build.sh --target ci-test --tag "$image_tag")
 fi

@@ -246,7 +246,11 @@ def _configure_fake_runtime(config: dict[str, Any]) -> dict[str, Any]:
 
 
 class RuntimeAdapter:
-    def __init__(self, runtime: Runtime, *, thala_ctl: str | Path):
+    def __init__(self, runtime: Runtime, *, thala_ctl: str | Path,
+                 rehearsal_branch: str = "wt/m5-core/m5-t0-rehearsal-base"):
+        if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal(?:-base)?(?:-[a-z0-9-]+)?", rehearsal_branch):
+            raise AdapterError("rehearsal branch 必須為 T0 專用分支")
+        self.rehearsal_branch = rehearsal_branch
         self.runtime = runtime
         self.thala_ctl = str(Path(thala_ctl).resolve())
         self._scenario_ready = False
@@ -290,7 +294,9 @@ class RuntimeAdapter:
     def cli(self, *args: str, input_text: str | None = None) -> str:
         if not args:
             raise AdapterError("產品命令不可為空")
-        if args[0] not in {"reload", "seed-repo", "sync-skills", "admin", "intake", "report", "status", "submit", "decide", "trial"}:
+        if args[0] == "intervene" and args[1:2] != ("unclassified",):
+            raise AdapterError("T0 evidence 僅允許 intervene unclassified")
+        if args[0] not in {"intervene", "reload", "seed-repo", "sync-skills", "admin", "intake", "report", "status", "submit", "decide", "trial"}:
             raise AdapterError("產品命令不在 T0-04 adapter allowlist")
         self._verify()
         env = dict(self.runtime.docker_env)
@@ -540,7 +546,7 @@ exit "$status"
         fetched = git(source_repo, "fetch", "--no-tags", str(repo_root), "HEAD:refs/heads/source")
         if fetched.returncode:
             raise AdapterError("無法匯入本 run 的 image source tree repo snapshot")
-        rehearsal_ref = "refs/heads/wt/m5-core/m5-t0-rehearsal-base"
+        rehearsal_ref = "refs/heads/" + self.rehearsal_branch
         exists = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", rehearsal_ref],
                                 env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if exists.returncode == 0:

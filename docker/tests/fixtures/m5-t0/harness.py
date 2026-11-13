@@ -36,6 +36,19 @@ def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
         return {"paid_call": False, "model": "claude-sonnet-5-5", "payload": {"findings": []},
                 "claude_assistant_identity": True,
                 "skill_usage_reported": True, "used_skills": [], "stdout": ZERO_USAGE}
+    if harness == "claude" and "persona: builder" in prompt and "T0 coverage lane smoke claim" in prompt:
+        return {
+            "paid_call": False,
+            "model": "claude-haiku-5-5",
+            "claude_assistant_identity": True,
+            "write_file": "m5-t0-coverage-result.txt",
+            "write_content": "T0 coverage candidate\n",
+            "git_actions": [["add", "m5-t0-coverage-result.txt"],
+                            ["commit", "-m", "T0 coverage candidate"]],
+            "skill_usage_reported": True,
+            "used_skills": [],
+            "stdout": ZERO_USAGE,
+        }
     if harness == "claude" and "persona: builder" in prompt:
         return {
             "paid_call": False,

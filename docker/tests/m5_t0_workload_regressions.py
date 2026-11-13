@@ -181,6 +181,13 @@ class WorkloadRegressions(unittest.TestCase):
         self.assertIs(scenario["paid_call"], False)
         self.assertIs(scenario["claude_assistant_identity"], True)
 
+    def test_coverage_builder_commits_a_distinct_candidate_after_cohort_merges(self):
+        scenario = harness.scenario("claude", "# Goal\nT0 coverage lane smoke claim\npersona: builder")
+        self.assertIs(scenario["paid_call"], False)
+        self.assertIs(scenario["claude_assistant_identity"], True)
+        self.assertEqual(scenario["write_file"], "m5-t0-coverage-result.txt")
+        self.assertEqual(scenario["git_actions"][0], ["add", "m5-t0-coverage-result.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()

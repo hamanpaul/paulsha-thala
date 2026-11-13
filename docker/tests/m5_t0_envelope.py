@@ -15,6 +15,7 @@ class EnvelopeError(RuntimeError):
 class EnvelopePort(Protocol):
     def cli(self, *args: str, input_text: str | None = None) -> str: ...
     def observe(self) -> dict: ...
+    def active_freeze(self) -> tuple[str, str]: ...
 
 
 def simulated_over_limit_sample(freeze: dict) -> list[dict]:
@@ -56,14 +57,47 @@ def simulated_over_limit_sample(freeze: dict) -> list[dict]:
     }]
 
 
-def _freeze_identity(port: EnvelopePort, expected_envelope: dict) -> tuple[str, dict]:
+def _active_freeze(port: EnvelopePort) -> tuple[str, str]:
+    reader = getattr(port, "active_freeze", None)
+    if reader is not None:
+        return reader()
+    docker = getattr(port, "_docker", None)
+    runtime = getattr(port, "runtime", None)
+    if docker is None or runtime is None:
+        raise EnvelopeError("無法唯讀讀取產品 active freeze")
+    query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
+             "r=d.execute('SELECT freeze_digest,content_json FROM measurement_freezes "
+             "WHERE active=1').fetchone(); "
+             "print(json.dumps({'freeze_digest':r[0],'content_json':r[1]} if r else None))")
+    raw = docker("exec", "--user", "0", runtime.name, "python3", "-I", "-c", query)
+    row = json.loads(raw.decode("utf-8"))
+    if not isinstance(row, dict):
+        raise EnvelopeError("產品 store 沒有唯一 active freeze")
+    return row["freeze_digest"], row["content_json"]
+
+
+def _freeze_identity(port: EnvelopePort, expected_freeze: dict) -> tuple[str, dict]:
     status = port.cli("trial", "freeze", "status")
     match = re.search(r"\bfreeze=([0-9a-f]{64})", status)
     if not match:
         raise EnvelopeError("active freeze status 缺少 digest")
-    if not isinstance(expected_envelope, dict) or not expected_envelope:
-        raise EnvelopeError("缺少安裝前保存的凍結包絡上限")
-    return match.group(1), expected_envelope
+    if not isinstance(expected_freeze, dict) or not expected_freeze:
+        raise EnvelopeError("缺少安裝前保存的凍結內容")
+    active_digest, active_raw = _active_freeze(port)
+    try:
+        active = json.loads(active_raw)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise EnvelopeError("active freeze content_json 無效") from error
+    if active_digest != match.group(1):
+        raise EnvelopeError("freeze status digest 與唯讀 active freeze 不一致")
+    if active.get("freeze_digest") != active_digest:
+        raise EnvelopeError("active freeze 內容 digest 與 store 列不一致")
+    if active != expected_freeze:
+        raise EnvelopeError("產品 active freeze 與安裝前凍結快照不同")
+    envelope = active.get("envelope")
+    if not isinstance(envelope, dict) or not envelope:
+        raise EnvelopeError("active freeze 缺少包絡上限")
+    return active_digest, envelope
 
 
 def _status(port: EnvelopePort, samples: list[dict]) -> str:
@@ -123,9 +157,11 @@ def _gates_open(port: EnvelopePort) -> bool:
 
 
 def manual_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
-                          control_samples: list[dict]) -> dict:
+                          control_samples: list[dict],
+                          expected_freeze: dict | None = None) -> dict:
     """Manual pause restores the pre-pause gates after a signed resume."""
-    digest_before, envelope_before = _freeze_identity(port, expected_envelope)
+    expected = expected_freeze or {"envelope": expected_envelope}
+    digest_before, envelope_before = _freeze_identity(port, expected)
     if not _gates_open(port):
         raise EnvelopeError("manual 暫停前 intake／dispatch 必須都已開啟")
     suspend = port.cli("trial", "envelope", "suspend", "--reason", "T0 F-T0-4 manual pause")
@@ -141,7 +177,7 @@ def manual_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
                         input_text=json.dumps(control_samples, separators=(",", ":")))
     recovered = "ended" in restored and "intake=open" in restored
     _assert_gates(port, open_=recovered)
-    digest_after, envelope_after = _freeze_identity(port, expected_envelope)
+    digest_after, envelope_after = _freeze_identity(port, expected)
     if digest_after != digest_before or envelope_after != envelope_before:
         raise EnvelopeError("resume 改變了凍結 digest 或包絡上限")
     if not recovered:
@@ -153,9 +189,11 @@ def manual_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
 
 def automatic_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
                              over_limit_samples: list[dict],
-                             restored_samples: list[dict]) -> dict:
+                             restored_samples: list[dict],
+                             expected_freeze: dict | None = None) -> dict:
     """Drive automatic envelope_trial_usage pause and recover by restoring quota only."""
-    digest_before, envelope_before = _freeze_identity(port, expected_envelope)
+    expected = expected_freeze or {"envelope": expected_envelope}
+    digest_before, envelope_before = _freeze_identity(port, expected)
     status = _status(port, over_limit_samples)
     if "condition=suspended" not in status or not re.search(
             r"active_span=[^\s,]*:envelope_trial_usage", status):
@@ -165,6 +203,9 @@ def automatic_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
     first_open = [row for row in first if row.get("ended_unix") is None]
     if len(first_open) != 1 or first_open[0].get("cause") != "envelope_trial_usage":
         raise EnvelopeError("超額狀態必須恰有一筆開啟中的 envelope_trial_usage span")
+    original_span_id = first_open[0].get("span_id")
+    if not original_span_id:
+        raise EnvelopeError("原始超額 span 缺少 span_id")
     resumed = _resume(port, over_limit_samples, "T0 confirm still over envelope")
     if "ended" not in resumed:
         raise EnvelopeError("超額 resume 應成功結束原 span")
@@ -172,12 +213,18 @@ def automatic_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
     second = _spans(port)
     same_cause = [row for row in second if row.get("cause") == "envelope_trial_usage"]
     open_again = [row for row in same_cause if row.get("ended_unix") is None]
-    if len(same_cause) < 2 or len(open_again) != 1:
+    original = [row for row in same_cause if row.get("span_id") == original_span_id]
+    if (len(same_cause) < 2 or len(original) != 1
+            or original[0].get("ended_unix") is None
+            or len(open_again) != 1
+            or open_again[0].get("span_id") == original_span_id):
         raise EnvelopeError("超額 resume 必須留下已結束舊 span 並續開同 cause 新 span")
-    digest_after, envelope_after = _freeze_identity(port, expected_envelope)
+    digest_after, envelope_after = _freeze_identity(port, expected)
     if digest_after != digest_before or envelope_after != envelope_before:
         raise EnvelopeError("自動恢復改變了凍結 digest 或包絡上限")
     return {"path": "automatic_over_limit_resume", "resume_ends_old_span": True,
+            "original_span_id": original_span_id,
+            "continued_span_id": open_again[0].get("span_id"),
             "continued_span_count": len(same_cause), "gates_remain_closed": True,
             "freeze_digest": digest_before, "envelope": envelope_before,
             "status": status, "resume": resumed}
@@ -185,9 +232,11 @@ def automatic_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
 
 def external_exhaustion_resume(port: EnvelopePort, *, expected_envelope: dict,
                                exhausted_samples: list[dict],
-                               restored_samples: list[dict]) -> dict:
+                               restored_samples: list[dict],
+                               expected_freeze: dict | None = None) -> dict:
     """Verify fake account exhaustion pauses independently of trial usage, then clears."""
-    digest_before, envelope_before = _freeze_identity(port, expected_envelope)
+    expected = expected_freeze or {"envelope": expected_envelope}
+    digest_before, envelope_before = _freeze_identity(port, expected)
     status = _status(port, exhausted_samples)
     if "condition=suspended" not in status or not re.search(
             r"active_span=[^\s,]*:external_exhaustion", status):
@@ -196,7 +245,7 @@ def external_exhaustion_resume(port: EnvelopePort, *, expected_envelope: dict,
     resumed = _resume(port, restored_samples, "T0 fake account quota restored")
     recovered = "ended" in resumed and "intake=open" in resumed
     _assert_gates(port, open_=recovered)
-    digest_after, envelope_after = _freeze_identity(port, expected_envelope)
+    digest_after, envelope_after = _freeze_identity(port, expected)
     if digest_after != digest_before or envelope_after != envelope_before:
         raise EnvelopeError("external exhaustion 恢復改變凍結 digest 或包絡上限")
     if not recovered:

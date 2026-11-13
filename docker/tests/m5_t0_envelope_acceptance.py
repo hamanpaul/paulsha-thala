@@ -17,6 +17,43 @@ from m5_t0_runtime import Runtime
 from m5_t0_workload import run_workload
 
 
+def install_freeze_with_snapshot(adapter: RuntimeAdapter, *, source_tree: str,
+                                 stamp: str) -> tuple[dict, dict]:
+    """Capture the exact freeze input immediately before the real install argv."""
+    original_cli = adapter.cli
+    snapshots: list[dict] = []
+
+    def capture_cli(*args: str, input_text: str | None = None) -> str:
+        if args[:3] == ("trial", "freeze", "install"):
+            path = adapter.runtime.config_dir / "m5-exit/freeze.json"
+            snapshots.append(json.loads(path.read_text(encoding="utf-8")))
+        return original_cli(*args, input_text=input_text)
+
+    adapter.cli = capture_cli
+    try:
+        installed = adapter.install_fake_freeze(source_tree=source_tree, stamp=stamp)
+    finally:
+        adapter.cli = original_cli
+    if len(snapshots) != 1:
+        raise RuntimeError("未能在正式 freeze install argv 前保存唯一凍結快照")
+    return installed, snapshots[0]
+
+
+def preserve_failure_evidence(runtime: Runtime, result: dict) -> None:
+    errors = runtime._save_failure_evidence()
+    result["failure_evidence_errors"] = errors
+    if errors:
+        runtime.preserve_volumes_on_cleanup = True
+
+
+def cleanup_acceptance(runtime: Runtime, result: dict) -> None:
+    """Use Runtime's preservation decision; never override it from the caller."""
+    result["cleanup"] = runtime.cleanup()
+    result["cleanup_ok"] = not result["cleanup"]
+    if not result["cleanup_ok"]:
+        result["passed"] = False
+
+
 def main() -> int:
     run_id = "11-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     runtime = Runtime(run_id)
@@ -28,9 +65,9 @@ def main() -> int:
         runtime.create()
         adapter = RuntimeAdapter(runtime, thala_ctl=source / "scripts/container/thala-ctl")
         adapter.install_harness_scenario()
-        freeze = adapter.install_fake_freeze(source_tree=runtime.source_tree,
-                                             stamp=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
-        frozen = json.loads((runtime.config_dir / "m5-exit/freeze.json").read_text())
+        freeze, frozen = install_freeze_with_snapshot(
+            adapter, source_tree=runtime.source_tree,
+            stamp=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
         # Open the intake explicitly and observe it before the workload and pause paths.
         adapter.cli("intake", "open")
         result["gates_before_pause"] = adapter._docker(
@@ -44,7 +81,8 @@ def main() -> int:
             raise RuntimeError("F-T0-4 暫停前 intake／dispatch 沒有同時開啟")
         over = simulated_over_limit_sample(frozen)
         result["paths"].append(manual_suspend_resume(
-            adapter, expected_envelope=frozen["envelope"], control_samples=[]))
+            adapter, expected_envelope=frozen["envelope"], control_samples=[],
+            expected_freeze=frozen))
         # Submit and complete real fixture jobs after manual recovery to prove
         # the reopened intake and dispatch gates allow forward progress.
         workload = run_workload(adapter, run_id=run_id, timeout_s=900,
@@ -55,7 +93,7 @@ def main() -> int:
         }
         result["paths"].append(automatic_suspend_resume(
             adapter, expected_envelope=frozen["envelope"], over_limit_samples=over,
-            restored_samples=[]))
+            restored_samples=[], expected_freeze=frozen))
         result["suspension_spans"] = adapter._docker(
             "exec", "--user", "0", runtime.name, "python3", "-I", "-c",
             "import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
@@ -76,12 +114,9 @@ def main() -> int:
         result["error"] = str(error)
         result["traceback"] = traceback.format_exc()
         result["run_root"] = str(runtime.run_root)
-        result["failure_evidence_errors"] = runtime._save_failure_evidence()
+        preserve_failure_evidence(runtime, result)
     finally:
-        result["cleanup"] = runtime.cleanup(preserve_volumes=False)
-        result["cleanup_ok"] = not result["cleanup"]
-        if not result["cleanup_ok"]:
-            result["passed"] = False
+        cleanup_acceptance(runtime, result)
         artifact.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
                             encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))

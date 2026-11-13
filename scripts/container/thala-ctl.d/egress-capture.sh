@@ -247,6 +247,27 @@ PY
 }
 
 # 在新 session 啟動一條擷取管線並印出 pid；stderr 永不進 jsonl。
+# 只丟棄格式完全相符的已知資訊行，其餘 stderr 位元組原樣輸出。
+thala_ctl_egress_capture_filter_stderr() {
+  python3 -c '
+import os, re, sys
+
+root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
+                + b" and group " + bytes([34]) + b"root" + bytes([34])
+                + b". This could be dangerous.")
+patterns = (
+    re.compile(rb"Capturing on [\047][^\047]+[\047]"),
+    re.compile(rb"conntrack v1[.]4[.]8 [(]conntrack-tools[)]: [0-9]+ flow events have been shown[.]"),
+)
+for line in sys.stdin.buffer:
+    text = line[:-1] if line.endswith(b"\n") else line
+    if text == root_warning or any(pattern.fullmatch(text) for pattern in patterns):
+        continue
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+'
+}
+
 # 父 setsid 立刻結束，所以 thala-ctl 的命令替換不會等擷取結束。
 thala_ctl_egress_capture_spawn() {
   local jsonl="$1" token="$2" session="$3" source="$4" container="$5"
@@ -254,15 +275,23 @@ thala_ctl_egress_capture_spawn() {
   local pid_file="$jsonl.$token.pid" pid="" i=0
   rm -f -- "$pid_file"
   (umask 077; : >"$jsonl.$token.stderr") || return 1
-  export -f thala_ctl_egress_capture_decode
+  export -f thala_ctl_egress_capture_decode thala_ctl_egress_capture_filter_stderr
   if ! setsid -f bash -c '
     set -o pipefail
     pid_file="$1"; jsonl="$2"; token="$3"; session="$4"; source="$5"; container="$6"; shift 6
+    stderr_fifo="$jsonl.$token.stderr.fifo"
     exec 2>>"$jsonl.$token.stderr"
-    trap "wait; exit 0" TERM INT
+    python3 -c '\''import os, sys; os.mkfifo(sys.argv[1])'\'' "$stderr_fifo"
+    trap '\''wait; rm -f -- "$stderr_fifo"; exit 0'\'' TERM INT
+    (trap "" TERM INT; thala_ctl_egress_capture_filter_stderr <"$stderr_fifo" >>"$jsonl.$token.stderr") &
+    filter_pid=$!
     printf "%s\n" "$$" >"$pid_file"
-    "$@" </dev/null | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl"
+    "$@" </dev/null 2>"$stderr_fifo" | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl" &
+    pipeline_pid=$!
+    wait "$pipeline_pid"
     status=$?
+    wait "$filter_pid"
+    rm -f -- "$stderr_fifo"
     # 正常 stop 經 TERM/INT trap 收尾；自行結束（即使 rc=0）代表擷取已中斷。
     printf "capture pipeline exited unexpectedly (status=%s)\n" "$status" >&2
     exit "$status"
@@ -330,7 +359,7 @@ thala_ctl_egress_capture_start() {
   # 來源限定目標容器（finding #5）：docker0 只收目標容器發出的 TLS ClientHello 與 DNS 查詢。
   # 不擷取 eth0：dockerd 上游 DNS 的來源是 host，無法歸到目標容器，也不得成為它的證據。
   local docker0_bpf="host ${container_addr} and (tcp port 443 or tcp port 53 or udp port 53)"
-  local -a fields=(-n -l -Y 'tls.handshake.type == 1 or dns.flags.response == 0'
+  local -a fields=(-Q -n -l -Y 'tls.handshake.type == 1 or dns.flags.response == 0'
     -T fields -E separator=/t -E occurrence=f
     -e frame.time_epoch -e ip.src -e ipv6.src -e tcp.srcport -e udp.srcport
     -e ip.dst -e ipv6.dst -e tcp.dstport -e udp.dstport

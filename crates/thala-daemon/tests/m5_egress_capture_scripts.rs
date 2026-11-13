@@ -119,10 +119,17 @@ if [[ "$*" == *"--version"* ]]; then
   echo "conntrack v1.4.8 (conntrack-tools)"
   exit 0
 fi
-trap 'exit 0' TERM INT
-while true; do
-  sleep 1
-done
+if [[ -n "${THALA_EGRESS_STUB_CONNTRACK_STDERR:-}" ]]; then
+  printf '%s\n' "$THALA_EGRESS_STUB_CONNTRACK_STDERR" >&2
+fi
+exec python3 -c 'import os, signal, time
+def stop(*_):
+    line = os.environ.get("THALA_EGRESS_STUB_CONNTRACK_STOP_LINE", "conntrack v1.4.8 (conntrack-tools): 4 flow events have been shown.")
+    os.write(2, (line + "\n").encode())
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True: time.sleep(1)'
 "#,
         );
 
@@ -134,8 +141,14 @@ if [[ "$*" == *"--version"* ]]; then
   echo "TShark (Wireshark) 4.2.0"
   exit 0
 fi
-trap 'exit 0' TERM INT
-while true; do sleep 1; done
+if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR:-}" ]]; then
+  printf '%s\n' "$THALA_EGRESS_STUB_TSHARK_STDERR" >&2
+fi
+exec python3 -c 'import signal, time
+def stop(*_): raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True: time.sleep(1)'
 "#,
         );
 
@@ -212,6 +225,26 @@ fn is_session_id(session: &str) -> bool {
         && seq.chars().all(|c| c.is_ascii_digit())
 }
 
+fn capture_complete_after_stop(env: &StubEnv, session: &str) -> bool {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/container/thala-ctl.d/egress-capture.sh");
+    let jsonl = env
+        .thala_host_root
+        .join("audit/egress")
+        .join(format!("{session}.jsonl"));
+    Command::new("/bin/bash")
+        .arg("-c")
+        .arg("source \"$1\"; thala_ctl_egress_capture_complete \"$2\" \"$3\"")
+        .arg("test")
+        .arg(script)
+        .arg(jsonl)
+        .arg(session)
+        .env("THALA_HOST_ROOT", &env.thala_host_root)
+        .status()
+        .unwrap()
+        .success()
+}
+
 fn argv_has_payload_flag(line: &str) -> bool {
     line.split_whitespace()
         .any(|token| matches!(token, "-w" | "-A" | "-X" | "-xx" | "-XX"))
@@ -232,6 +265,7 @@ fn assert_capture_argv(log: &str) {
         lines.iter().any(|line| {
             line.starts_with("sudo -n ")
                 && line.contains(" tshark ")
+                && line.split_whitespace().any(|arg| arg == "-Q")
                 && line.contains("-i docker0")
                 && line.contains("host 172.17.0.2")
                 && line.contains("-T fields")
@@ -525,6 +559,84 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         stdout_stop_idem.starts_with("OK"),
         "stop must be idempotent: {stdout_stop_idem}"
     );
+}
+
+#[test]
+fn m5_egr_capture_filters_only_exact_known_stderr_lines() {
+    for (name, tshark_stderr, expected_complete, retained) in [
+        (
+            "known-lines",
+            "Running as user \"root\" and group \"root\". This could be dangerous.\nCapturing on 'docker0'",
+            true,
+            "",
+        ),
+        (
+            "other-error",
+            "Running as user \"root\" and group \"root\". This could be dangerous.\nCapturing on 'docker0'\ntshark failed unexpectedly\ncapture device vanished",
+            false,
+            "tshark failed unexpectedly\ncapture device vanished\n",
+        ),
+        (
+            "near-match",
+            "Capturing on 'docker0'.",
+            false,
+            "Capturing on 'docker0'.\n",
+        ),
+    ] {
+        let env = StubEnv::new();
+        let out = env.run_ctl_env(
+            &["m5", "egress-capture", "start"],
+            &[
+                (
+                    "THALA_EGRESS_STUB_CONNTRACK_STDERR",
+                    "conntrack v1.4.8 (conntrack-tools): 17 flow events have been shown.",
+                ),
+                ("THALA_EGRESS_STUB_TSHARK_STDERR", tshark_stderr),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+
+        let state = fs::read_to_string(env.thala_host_root.join("audit/egress/.state")).unwrap();
+        let session = state
+            .lines()
+            .find_map(|line| line.strip_prefix("session="))
+            .unwrap();
+        let docker0_stderr = env
+            .thala_host_root
+            .join("audit/egress")
+            .join(format!("{session}.jsonl.docker0.stderr"));
+        for _ in 0..20 {
+            if expected_complete || fs::metadata(&docker0_stderr).unwrap().len() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = env.run_ctl(&["m5", "egress-capture", "status"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.contains("running=true"),
+            expected_complete,
+            "{name}: {stdout}"
+        );
+
+        let out = env.run_ctl(&["m5", "egress-capture", "stop"]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+        let egress_dir = env.thala_host_root.join("audit/egress");
+        for source in ["conntrack", "docker0"] {
+            let stderr = fs::read_to_string(egress_dir.join(format!("{session}.jsonl.{source}.stderr")))
+                .unwrap();
+            if source == "docker0" {
+                assert_eq!(stderr, retained, "{name}: unexpected preserved stderr");
+            } else {
+                assert!(stderr.is_empty(), "{name}: {stderr:?}");
+            }
+        }
+        assert_eq!(
+            capture_complete_after_stop(&env, session),
+            expected_complete,
+            "{name}: completeness must persist after stop"
+        );
+    }
 }
 
 // F-EGR8 / finding #9：即使另一條管線仍存活，少一個 PID 或任何 stderr 都不能回報 running。

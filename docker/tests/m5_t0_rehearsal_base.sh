@@ -68,5 +68,21 @@ fi
 if [[ "${THALA_T0_BUILD_IMAGE:-0}" == 1 ]]; then
   build_home="$repo_root/target/m5-t0-04/build-home"
   mkdir -p "$build_home/docker-config"
-  (cd "$build_dir"; HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" bash docker/build.sh --target ci-test --tag thala-ci-test:t0-rehearsal)
+  image_tag="${THALA_T0_IMAGE_TAG:-thala-ci-test:t0-rehearsal}"
+  [[ "$image_tag" =~ ^thala-ci-test:t0-rehearsal(-[a-zA-Z0-9-]+)?$ ]] || {
+    echo 'invalid T0 rehearsal image tag' >&2; exit 3;
+  }
+  (cd "$build_dir"; HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" bash docker/build.sh --target ci-test --tag "$image_tag-base")
+  # R24: JEV searches a fixed system PATH. Only this rehearsal layer adds a
+  # link into the private claim volume; the fake executable is staged by cp.
+  cat > "$scratch/Dockerfile" <<'DOCKERFILE'
+ARG T0_BASE
+FROM ${T0_BASE}
+RUN ln -s /claim/m5-t0/bin/curl /usr/local/bin/curl
+LABEL thala.m5-t0.judgment-transport="claim-cp"
+DOCKERFILE
+  HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" docker build \
+    --network none --build-arg "T0_BASE=$image_tag-base" \
+    --file "$scratch/Dockerfile" --tag "$image_tag" "$scratch"
+  printf 'image=%s\n' "$image_tag"
 fi

@@ -37,7 +37,7 @@ with (root / "calls.jsonl").open("a") as stream:
 records = json.loads((root / "inspect.json").read_text())
 if args[:1] == ["inspect"] or args[:2] == ["volume", "inspect"]:
     target = args[-1]
-    row = records.get(target)
+    row = records.get(target) or next((row for row in records.values() if row.get("Id") == target), None)
     if row is None:
         print("No such object", file=sys.stderr)
         raise SystemExit(1)
@@ -99,7 +99,10 @@ else:
                 "HostConfig": {"NetworkMode": "none"},
                 "Mounts": [dict(Type="volume", Name=vol, Source=r.volume_mountpoints[vol],
                                 Destination="/" + kind, RW=True) for kind, vol in r.volumes.items()]
-                          + [dict(Type="bind", Source=str(r.config_dir), Destination="/etc/thala", RW=False)]}
+                          + [dict(Type="bind", Source=str(path), Destination=destination, RW=False)
+                             for path, destination in ((r.config_dir, "/etc/thala"),
+                                                       (r.skills_dir, "/skills"),
+                                                       (r.creds_dir, "/run/thala-cred-src"))]}
 
     def save_records(self):
         self.records.write_text(json.dumps(self.raw))
@@ -124,6 +127,37 @@ else:
                 self.runtime.image_ref, "-", "0", "1", str(bundle)]
         return helper, bundle, args
 
+    def test_harness_uses_readonly_skill_and_credential_sources(self):
+        original = self.adapter._docker
+        config = {"api_profiles": [{"profile": "anthropic", "models": []}],
+                  "paths": {}, "inherited_env": {}}
+        def command(*args, **kwargs):
+            if args[-2:] == ("cat", "/opt/thala/daemon.default.json"):
+                return json.dumps(config).encode()
+            return original(*args, **kwargs)
+        with patch.object(self.adapter, "_docker", side_effect=command):
+            self.adapter.install_harness_scenario()
+        staged = json.loads(self.adapter._fixture_config_file.read_text())
+        self.assertEqual(staged["paths"]["skills_root"], "/skills/current")
+        self.assertEqual(staged["paths"]["credential_source_dir"], "/run/thala-cred-src")
+        self.assertEqual(staged["paths"]["credential_source_home"], "/run/thala-cred-src")
+        self.assertTrue((self.runtime.creds_dir / "claude/.credentials.json").is_file())
+        self.assertTrue((self.runtime.creds_dir / "pi/vertex-key").is_file())
+        with patch.object(self.runtime, "recreate_runtime") as recreate, \
+                patch.object(self.adapter, "_docker", return_value=b"/claim/m5-t0/bin/curl\n"):
+            self.adapter._recreate_runtime_with_fixture_config()
+        self.assertEqual(recreate.call_args.kwargs["fake_judgment_curl"],
+                         self.runtime.host_root / "fake-jev-curl.py")
+        self.assertEqual(len([m for m in self.runtime.inspect()["Mounts"] if m["Type"] == "bind"]), 3)
+
+    def test_recreate_rejects_image_without_claim_curl_link(self):
+        self.adapter._scenario_ready = True
+        self.adapter._fixture_config_file.write_text("{}")
+        with patch.object(self.runtime, "recreate_runtime"), \
+                patch.object(self.adapter, "_docker", return_value=b"/usr/bin/curl\n"):
+            with self.assertRaisesRegex(adapter_module.AdapterError, "R24"):
+                self.adapter._recreate_runtime_with_fixture_config()
+
     def test_actual_argv_rejected_by_adapter_and_executed_guard(self):
         r = self.runtime
         argv = [
@@ -138,6 +172,9 @@ else:
             ["run", "--volumes-from=" + "c" * 64, r.image_ref],
             ["exec", "--volumes-from", r.name, "thala-runtime", "true"],
             ["inspect", r.name, "thala-runtime"],
+            ["inspect", "--type", "container", "thala-runtime"],
+            ["inspect", "--type", "volume", r.name],
+            ["inspect", "--type", "container", r.name, "thala-runtime"],
             ["volume", "inspect", "thala-state"],
             ["volume", "rm", r.volumes["git"]],
             ["cp", "thala-runtime:/state/state.db", str(r.run_root / "db")],
@@ -164,6 +201,13 @@ else:
         for target in (self.runtime.name, "b" * 64):
             args = ["exec", "--user", "0", target, "true"]
             self.assertEqual(self.adapter._docker(*args), b"ok\n")
+            self.assertEqual(self.guard(args).returncode, 0)
+            self.assertIn(args, self.dispatched())
+
+    def test_formal_sec2_typed_inspect_checks_owned_target_before_dispatch(self):
+        for target in (self.runtime.name, "b" * 64):
+            args = ["inspect", "--type", "container", target]
+            self.assertTrue(json.loads(self.adapter._docker(*args)))
             self.assertEqual(self.guard(args).returncode, 0)
             self.assertIn(args, self.dispatched())
 

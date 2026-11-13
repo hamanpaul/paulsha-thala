@@ -178,5 +178,63 @@ class BlockerRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
 
 
+
+class LiveRunFinalizationRegressions(unittest.TestCase):
+    """R11：live_run 收尾只在 create() 成功後保存現場；保存失敗必須保留 volume 並判 FAIL。"""
+
+    def _run(self, *, create_error=None, setup_error=None, evidence_errors=()):
+        import sys, types
+        from unittest import mock
+        import m5_t0_blockers_core as core
+        temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name); run_root = tmp / "run-root"
+        events = []
+
+        class FakeRuntime:
+            def __init__(self, *args, **kwargs):
+                self.run_root = run_root; self.name = "thala-m5-t0-reg-runtime"
+                self.image_id = "sha256:x"; self.source_tree = "t"; self.preserve_volumes_on_cleanup = False
+            def create(self):
+                if create_error: raise create_error
+                run_root.mkdir(parents=True); events.append("create")
+            def _save_failure_evidence(self):
+                events.append("save_evidence"); return list(evidence_errors)
+            def cleanup(self):
+                events.append(("cleanup", self.preserve_volumes_on_cleanup)); return []
+
+        class FakeAdapter:
+            def __init__(self, *args, **kwargs): pass
+            def install_harness_scenario(self):
+                if setup_error: raise setup_error
+
+        saved = []
+        fake_runtime = types.SimpleNamespace(Runtime=FakeRuntime)
+        fake_adapter = types.SimpleNamespace(RuntimeAdapter=FakeAdapter)
+        fake_workload = types.SimpleNamespace(run_workload=lambda *a, **k: None)
+        fake_evidence = types.SimpleNamespace(configure_fixture_owner=lambda a: None,
+                                              finalize_evidence=lambda *a, **k: None)
+        args = types.SimpleNamespace(run_id="reg", image="img", source_tree=None,
+                                     rehearsal_branch=None, parallel_window_secs=10)
+        with mock.patch.dict(sys.modules, {"m5_t0_runtime": fake_runtime, "m5_t0_adapter": fake_adapter,
+                                           "m5_t0_workload": fake_workload, "m5_t0_evidence": fake_evidence}), \
+             mock.patch.object(core, "HERE", tmp / "docker" / "tests" / "x.py"), \
+             mock.patch.object(core, "save", lambda path, value: saved.append(Path(path))):
+            result = core.live_run(args)
+        return result, events, saved, run_root
+
+    def test_create_refused_never_writes_evidence_into_run_root(self):
+        result, events, saved, run_root = self._run(create_error=RuntimeError("isolation refused"))
+        self.assertNotIn("save_evidence", events)
+        self.assertFalse(any(path.is_relative_to(run_root) for path in saved), saved)
+        self.assertFalse(result["passed"])
+
+    def test_evidence_save_failure_preserves_volumes_and_fails(self):
+        result, events, saved, run_root = self._run(setup_error=RuntimeError("setup boom"),
+                                                    evidence_errors=["state snapshot failed"])
+        self.assertIn("save_evidence", events)
+        self.assertIn(("cleanup", True), events)
+        self.assertFalse(result["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

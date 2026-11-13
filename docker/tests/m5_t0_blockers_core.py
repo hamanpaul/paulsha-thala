@@ -463,9 +463,11 @@ def live_run(args) -> dict:
                          rehearsal_branch=args.rehearsal_branch)
     result = {"source": SOURCE, "run_id": args.run_id, "passed": False,
               "formal_1800s_acceptance": False, "parallel_window_secs": args.parallel_window_secs}
+    created = False
     try:
         note("建立本 run runtime")
         r.create()
+        created = True
         result.update(run_root=str(r.run_root), image_id=r.image_id, source_tree=r.source_tree)
         a.install_harness_scenario()
         configure_fixture_owner(a)
@@ -521,12 +523,15 @@ for name in ('report.json','report.md','follow-up-issues.json','manifest.json'):
         result["error"] = traceback.format_exc()
         note("FAIL：" + result["error"])
     finally:
-        result["snapshot_errors"] = r._save_failure_evidence()
+        # R11：只有本次 create() 成功、取得 run_root 所有權後才保存現場；保存失敗時保留 volume 並判 FAIL。
+        result["snapshot_errors"] = r._save_failure_evidence() if created else []
+        if result["snapshot_errors"]:
+            r.preserve_volumes_on_cleanup = True
         result["cleanup_errors"] = r.cleanup()
-        if result["snapshot_errors"] or result["cleanup_errors"]:
+        if result["snapshot_errors"] or result["cleanup_errors"] or not created:
             result["passed"] = False
         save(repo / "target/m5-t0-09/acceptance.json", result)
-        if r.run_root.exists():
+        if created and r.run_root.exists():
             save(r.run_root / "acceptance.json", result)
         note(f"完成：passed={result['passed']}；snapshot={result['snapshot_errors']}；cleanup={result['cleanup_errors']}")
     return result

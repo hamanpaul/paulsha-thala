@@ -269,11 +269,10 @@ fn harvest_job_with_throttle_fence(
         .iter()
         .map(|path| comparable_worktree_path(path))
         .collect();
-    // The wrapper's repository-wide observation includes worktrees from other
-    // claims created after launch, including ones cleaned up after observation.
-    // Registrations already deleted before launch cannot authorize a recreated path.
-    // If a worktree was deleted by Thala after launch, it is only accepted if it is
-    // confirmed absent at harvest time; if it still exists, it was recreated by the job.
+    // The wrapper observes all claims in this repo. R30/R31: a registration live
+    // at exit observation stays authoritative even if Thala has since requested
+    // deletion but not yet removed the path. Earlier deletions still need the
+    // existing absence check; pre-launch deletions cannot authorize a recreated path.
     let mut cached_git_worktrees: Option<io::Result<BTreeSet<String>>> = None;
     let mut git_worktrees_error = None;
     let registered_worktrees = match registered_worktrees_for_job(connection, &job.r#ref, |path| {
@@ -887,8 +886,13 @@ where
     // Exit observation bounds the terminal interval even if collection is delayed.
     let mut statement = connection
         .prepare(
-            "SELECT w.path, w.deleted_seq FROM worktrees w JOIN jobs j ON j.job_id = ?1 AND j.attempt = ?2
-             WHERE (w.deleted_seq IS NULL OR w.deleted_seq > COALESCE(j.launch_pending_seq,
+            "SELECT w.path, w.deleted_seq,
+                    (SELECT observed_seq FROM process_tree_exits WHERE job_id = j.job_id AND attempt = j.attempt)
+             FROM worktrees w JOIN jobs j ON j.job_id = ?1 AND j.attempt = ?2
+             JOIN claims current_claim ON current_claim.claim_id = j.claim_id
+             JOIN claims registered_claim ON registered_claim.claim_id = w.claim_id
+             WHERE registered_claim.repo = current_claim.repo
+               AND (w.deleted_seq IS NULL OR w.deleted_seq > COALESCE(j.launch_pending_seq,
                    (SELECT MIN(seq) FROM budget_ledger
                     WHERE job_id = j.job_id AND attempt = j.attempt AND kind = 'bind')))
                AND w.created_seq <= COALESCE(
@@ -898,16 +902,27 @@ where
         .map_err(store_error)?;
     let rows = statement
         .query_map(rusqlite::params![job.job.as_ref(), job.attempt], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
         })
         .map_err(store_error)?;
 
     let mut live_paths = BTreeSet::new();
     let mut deleted_paths = Vec::new();
     for row in rows {
-        let (path, deleted_seq) = row.map_err(store_error)?;
+        let (path, deleted_seq, observed_seq) = row.map_err(store_error)?;
         let comparable = comparable_worktree_path(&path);
-        if deleted_seq.is_none() {
+        // Deleted requests physical cleanup; it does not prove the path is gone.
+        // A later request cannot invalidate a registration live at observation.
+        // Without a durable exit boundary, retain the existing presence check.
+        if deleted_seq.is_none()
+            || deleted_seq
+                .zip(observed_seq)
+                .is_some_and(|(deleted, observed)| deleted > observed)
+        {
             live_paths.insert(comparable);
         } else {
             deleted_paths.push((path, comparable));
@@ -2846,25 +2861,159 @@ mod tests {
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
 
+    fn m5_t0_pfix_worktree_observation_fixture() -> (Connection, LaunchRecord) {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("
+            CREATE TABLE claims(claim_id TEXT, repo TEXT);
+            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER,
+                              launch_pending_seq INTEGER, claim_id TEXT);
+            CREATE TABLE process_tree_exits(job_id TEXT, attempt INTEGER, observed_seq INTEGER);
+            CREATE TABLE budget_ledger(job_id TEXT, attempt INTEGER, kind TEXT, seq INTEGER);
+            CREATE TABLE sequence(name TEXT, next INTEGER);
+            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER, claim_id TEXT);
+            INSERT INTO claims VALUES('current-claim', 'example/current');
+            INSERT INTO claims VALUES('concurrent-claim', 'example/current');
+            INSERT INTO claims VALUES('other-repo-claim', 'example/other');
+            INSERT INTO jobs VALUES('current', 1, 10, 20, 'current-claim');
+            INSERT INTO process_tree_exits VALUES('current', 1, 30);
+            INSERT INTO budget_ledger VALUES('current', 1, 'bind', 20);
+            INSERT INTO sequence VALUES('facts', 100);
+        ").unwrap();
+        let (_, mut launch, _) = reviewer_scenario("current-claim", serde_json::Value::Null);
+        launch.job = JobRef {
+            job: JobId::from("current"),
+            attempt: 1,
+        };
+        launch.persona = Persona::Builder;
+        launch.launch_commit = Some("launch".into());
+        (connection, launch)
+    }
+
+    fn m5_t0_pfix_worktree_violation(
+        connection: &Connection,
+        launch: &LaunchRecord,
+        path: &str,
+    ) -> Option<FailureClass> {
+        let registered = registered_worktrees_for_job(connection, &launch.job, |path| {
+            Ok(Path::new(path).exists())
+        })
+        .unwrap();
+        let check = thala_domain::job::WorkspaceCheckFacts {
+            head_branch: None,
+            head_commit: Some("builder-output".into()),
+            head_descends_from_launch: true,
+            registered_branch: None,
+            worktrees_after: BTreeSet::from([path.into()]),
+            seed_digests_after: BTreeMap::new(),
+        };
+        thala_domain::agent::workspace_violation(launch, Some(&check), &registered)
+    }
+
+    #[test]
+    fn m5_t0_pfix_concurrent_claim_worktree_registered_during_job_is_accepted() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 25, NULL, 'concurrent-claim')",
+                ["peer"],
+            )
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            None
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_deleted_after_observation_still_present_at_harvest_is_accepted() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_str().unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 25, 35, 'concurrent-claim')",
+                [path],
+            )
+            .unwrap();
+        assert!(
+            worktree.path().exists(),
+            "Deleted is persisted before physical removal"
+        );
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, path),
+            None
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_unregistered_worktree_is_branch_mutation() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "unregistered"),
+            Some(FailureClass::BranchMutation)
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_other_repo_registration_is_branch_mutation() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 25, NULL, 'other-repo-claim')",
+                ["peer"],
+            )
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            Some(FailureClass::BranchMutation)
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_registration_after_observation_is_branch_mutation() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 31, NULL, 'concurrent-claim')",
+                ["peer"],
+            )
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            Some(FailureClass::BranchMutation)
+        );
+        // The same registration is valid for a later observation; harvest's current seq=99
+        // must never replace the durable exit observation at seq=30.
+        connection
+            .execute("UPDATE process_tree_exits SET observed_seq = 32", [])
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            None
+        );
+    }
+
     #[test]
     fn c6_subset_historical_worktree_recreated_after_launch_is_not_registered() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("
-            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER, launch_pending_seq INTEGER);
+            CREATE TABLE claims(claim_id TEXT, repo TEXT);
+            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER, launch_pending_seq INTEGER, claim_id TEXT);
             CREATE TABLE process_tree_exits(job_id TEXT, attempt INTEGER, observed_seq INTEGER);
             CREATE TABLE budget_ledger(job_id TEXT, attempt INTEGER, kind TEXT, seq INTEGER);
             CREATE TABLE sequence(name TEXT, next INTEGER);
-            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER);
-            INSERT INTO jobs VALUES('current', 1, 10, 20);
+            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER, claim_id TEXT);
+            INSERT INTO claims VALUES('current-claim', 'example/current');
+            INSERT INTO jobs VALUES('current', 1, 10, 20, 'current-claim');
             INSERT INTO process_tree_exits VALUES('current', 1, 30);
             INSERT INTO budget_ledger VALUES('current', 1, 'bind', 20);
             INSERT INTO sequence VALUES('facts', 100);
-            INSERT INTO worktrees VALUES('historical-recreated', 2, 15);
-            INSERT INTO worktrees VALUES('deleted-while-ready', 11, 19);
-            INSERT INTO worktrees VALUES('overlapping', 12, NULL);
-            INSERT INTO worktrees VALUES('cleaned-after-observation', 22, 35);
-            INSERT INTO worktrees VALUES('cleaned-during-job', 21, 25);
-            INSERT INTO worktrees VALUES('created-after-observation', 31, NULL);
+            INSERT INTO worktrees VALUES('historical-recreated', 2, 15, 'current-claim');
+            INSERT INTO worktrees VALUES('deleted-while-ready', 11, 19, 'current-claim');
+            INSERT INTO worktrees VALUES('overlapping', 12, NULL, 'current-claim');
+            INSERT INTO worktrees VALUES('cleaned-after-observation', 22, 35, 'current-claim');
+            INSERT INTO worktrees VALUES('cleaned-during-job', 21, 25, 'current-claim');
+            INSERT INTO worktrees VALUES('created-after-observation', 31, NULL, 'current-claim');
         ").unwrap();
         let job = JobRef {
             job: JobId::from("current"),
@@ -2972,12 +3121,12 @@ mod tests {
             None
         );
 
-        // Counterexample 1: `cleaned-after-observation` still exists at harvest -> BranchMutation; absent -> accepted
+        // R31: registration live at exit observation is accepted even while cleanup is pending.
         let registered_after_present = registered_worktrees_for_job(&connection, &job, |p| {
             Ok(p == "cleaned-after-observation")
         })
         .unwrap();
-        assert!(!registered_after_present.contains("cleaned-after-observation"));
+        assert!(registered_after_present.contains("cleaned-after-observation"));
         let check_after = WorkspaceCheckFacts {
             head_branch: None,
             head_commit: None,
@@ -2992,7 +3141,7 @@ mod tests {
                 Some(&check_after),
                 &registered_after_present
             ),
-            Some(FailureClass::BranchMutation)
+            None
         );
         assert_eq!(
             thala_domain::agent::workspace_violation(
@@ -3028,7 +3177,7 @@ mod tests {
         );
         connection
             .execute(
-                "INSERT INTO worktrees VALUES('historical-recreated', 23, NULL)",
+                "INSERT INTO worktrees VALUES('historical-recreated', 23, NULL, 'current-claim')",
                 [],
             )
             .unwrap();

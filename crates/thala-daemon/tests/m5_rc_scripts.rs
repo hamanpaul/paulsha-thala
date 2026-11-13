@@ -591,7 +591,7 @@ elif args[:1] == ["inspect"]:
     if os.environ.get("M5_SEC2_RELAX") == "1":
         snapshot["CapAdd"] = list(snapshot["CapAdd"]) + ["SYS_ADMIN"]
     host = {key: value for key, value in snapshot.items() if key not in ("Mounts", "User")}
-    print(json.dumps([{"Image": "sha256:" + "a" * 64, "HostConfig": host,
+    print(json.dumps([{"Name": "/" + args[-1], "Image": "sha256:" + "a" * 64, "HostConfig": host,
                        "Config": {"User": snapshot["User"]}, "Mounts": snapshot["Mounts"]}]))
 else:
     print("unexpected fake docker command", file=sys.stderr)

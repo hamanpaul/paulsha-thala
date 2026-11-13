@@ -806,7 +806,9 @@ fn m5_report_loads_parallel_reservation_and_queue_facts() {
         claims: claim_ids.into_iter().map(ClaimId::from).collect(),
         min_concurrent_claims: 3,
         gap_tolerance_secs: fixture.freeze.parallel_gap_tolerance_secs,
-        isolation_violations: 6,
+        // R22：三個 job 都沒有 worktree 紀錄，只計缺 isolation probe（每 job 1 筆），
+        // 不再把「無 worktree 的 job 缺摘要」算成違規；舊值 6 是修正前的語意。
+        isolation_violations: 3,
         certified: false,
     };
     assert_eq!(windows, vec![expected_window]);

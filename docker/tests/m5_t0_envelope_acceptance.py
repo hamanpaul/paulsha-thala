@@ -71,6 +71,15 @@ def preserve_failure_evidence(runtime: Runtime, result: dict) -> None:
         runtime.preserve_volumes_on_cleanup = True
 
 
+def preserve_owned_failure_evidence(runtime: Runtime, result: dict, *,
+                                    runtime_owned: bool) -> bool:
+    """A rejected create grants no ownership of run_root and permits no writes."""
+    if not runtime_owned:
+        return False
+    preserve_failure_evidence(runtime, result)
+    return True
+
+
 def cleanup_acceptance(runtime: Runtime, result: dict) -> None:
     """Use Runtime's preservation decision; never override it from the caller."""
     result["cleanup"] = runtime.cleanup()
@@ -146,6 +155,54 @@ for (raw,) in rows:
     return json.loads(raw) if raw else None
 
 
+def _probe_job_facts(adapter: RuntimeAdapter, claim_ids: tuple[str, ...]) -> list[dict]:
+    query = '''import json, sqlite3
+claim_ids = __CLAIM_IDS__
+db = sqlite3.connect("file:/state/state.db?mode=ro", uri=True)
+marks = ",".join("?" for _ in claim_ids)
+rows = db.execute(
+    f"SELECT claim_id,job_id,attempt,stage_id,state,launched_unix "
+    f"FROM jobs WHERE claim_id IN ({marks}) ORDER BY claim_id,job_id,attempt", claim_ids
+).fetchall()
+print(json.dumps([dict(zip(("claim_id","job_id","attempt","stage_id","state","launched_unix"), row))
+                  for row in rows], sort_keys=True))
+'''.replace("__CLAIM_IDS__", json.dumps(claim_ids))
+    raw = adapter._docker("exec", "--user", "0", adapter.runtime.name,
+                          "python3", "-I", "-c", query)
+    rows = json.loads(raw.decode("utf-8"))
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise RuntimeError("probe claim job facts 格式無效")
+    return rows
+
+
+def claim_progress_advanced(before: list[dict], after: list[dict]) -> bool:
+    """Require a new launch, a launch transition, or a changed claim stage."""
+    prior = {(row.get("claim_id"), row.get("job_id"), row.get("attempt")): row
+             for row in before}
+    for row in after:
+        key = (row.get("claim_id"), row.get("job_id"), row.get("attempt"))
+        old = prior.get(key)
+        if old is None:
+            if row.get("launched_unix") is not None:
+                return True
+        elif ((old.get("launched_unix") is None and row.get("launched_unix") is not None)
+              or row.get("stage_id") != old.get("stage_id")):
+            return True
+    return False
+
+
+def wait_for_claim_progress(adapter: RuntimeAdapter, claim_ids: tuple[str, ...],
+                            before: list[dict], *, timeout_s: float = 120) -> list[dict]:
+    deadline = time.monotonic() + timeout_s
+    latest = before
+    while time.monotonic() < deadline:
+        latest = _probe_job_facts(adapter, claim_ids)
+        if claim_progress_advanced(before, latest):
+            return latest
+        time.sleep(1)
+    raise RuntimeError("external_exhaustion 恢復後 probe claim 在期限內沒有 job launch 或階段進展")
+
+
 def run_external_exhaustion_journey(adapter: RuntimeAdapter, freeze: dict,
                                     skill_list_digest: str) -> dict:
     """Harvest exhausted and recovered fake account events around formal suspend/resume."""
@@ -192,14 +249,19 @@ def run_external_exhaustion_journey(adapter: RuntimeAdapter, freeze: dict,
     else:
         raise RuntimeError("recovery rate_limit_event 未經 harvest 寫入 quota snapshot")
 
+    progress_before = _probe_job_facts(adapter, (exhaustion_id, recovery_id))
     path = external_exhaustion_resume(
         adapter, expected_envelope=freeze["envelope"], exhausted_samples=[],
         restored_samples=[], expected_freeze=freeze, observed_status=exhausted_status)
+    progress_after = wait_for_claim_progress(
+        adapter, (exhaustion_id, recovery_id), progress_before)
     path.update({"exhaustion_claim": exhaustion_id, "recovery_claim": recovery_id,
                  "fake_vertex_exhaustion": vertex_exhausted.strip(),
                  "fake_vertex_restoration": vertex_restored.strip(),
                  "harvested_exhausted_quota": exhausted_quota,
                  "harvested_restored_quota": restored_quota,
+                 "claim_progress_before_resume": progress_before,
+                 "claim_progress_after_resume": progress_after,
                  "source": "t0-fake-account-quota-not-t1-t2"})
     return path
 
@@ -212,8 +274,10 @@ def main() -> int:
     result = {"source": "t0-fake-external-observations-not-t1-t2", "run_id": run_id,
               "passed": False, "paths": [], "image": REHEARSAL_IMAGE,
               "rehearsal_branch": REHEARSAL_BRANCH}
+    runtime_owned = False
     try:
         runtime.create()
+        runtime_owned = True
         os.environ["THALA_T0_REHEARSAL_BRANCH"] = REHEARSAL_BRANCH
         adapter = RuntimeAdapter(runtime, thala_ctl=source / "scripts/container/thala-ctl")
         adapter.install_harness_scenario()
@@ -266,9 +330,10 @@ def main() -> int:
         result["error"] = str(error)
         result["traceback"] = traceback.format_exc()
         result["run_root"] = str(runtime.run_root)
-        preserve_failure_evidence(runtime, result)
+        preserve_owned_failure_evidence(runtime, result, runtime_owned=runtime_owned)
     finally:
-        cleanup_acceptance(runtime, result)
+        if runtime_owned:
+            cleanup_acceptance(runtime, result)
         artifact.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
                             encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))

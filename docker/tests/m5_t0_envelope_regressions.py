@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import io
 from pathlib import Path
 import os
 import sqlite3
@@ -10,6 +11,8 @@ import sys
 import tempfile
 import unittest
 import shutil
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -17,8 +20,11 @@ from m5_t0_envelope import (EnvelopeError, _assert_gates, _gates_open, automatic
                             external_exhaustion_resume, gate_state_from_connection,
                             manual_suspend_resume)
 from m5_t0_envelope_acceptance import (cleanup_acceptance,
+                                       claim_progress_advanced,
                                        preserve_failure_evidence,
+                                       _probe_job_facts,
                                        _external_probe_claims)
+import m5_t0_envelope_acceptance as envelope_acceptance
 sys.path.insert(0, str(HERE / "fixtures" / "m5-t0"))
 from harness import EXTERNAL_EXHAUSTION_GOAL, EXHAUSTION_RELEASE, RECOVERY_RELEASE, scenario
 
@@ -321,6 +327,75 @@ class CleanupRuntime:
 
 
 class AcceptanceCleanupRegressionTests(unittest.TestCase):
+    def test_probe_job_query_embeds_the_requested_claim_ids_in_real_argv(self):
+        class QueryAdapter:
+            runtime = type("R", (), {"name": "thala-m5-t0-regression-runtime"})()
+
+            def _docker(self, *argv):
+                self.argv = argv
+                return b"[]"
+
+        adapter = QueryAdapter()
+        self.assertEqual(_probe_job_facts(adapter, ("probe-a", "probe-b")), [])
+        query = adapter.argv[-1]
+        self.assertIn('claim_ids = ["probe-a", "probe-b"]', query)
+        self.assertIn("FROM jobs WHERE claim_id IN", query)
+        self.assertNotIn("__CLAIM_IDS__", query)
+
+    def test_runtime_create_rejection_does_not_create_or_write_run_root(self):
+        with tempfile.TemporaryDirectory(prefix="m5-t0-denied-create-") as raw:
+            run_root = Path(raw) / "thala-m5-t0-denied-runtime"
+            repo = Path(raw) / "repo"
+
+            class DeniedRuntime:
+                preserve_volumes_on_cleanup = False
+
+                def __init__(self):
+                    self.run_root = run_root
+                    self.writes = 0
+
+                def create(self):
+                    raise RuntimeError("formal root collision")
+
+                def _save_failure_evidence(self):
+                    self.writes += 1
+                    self.run_root.mkdir(parents=True)
+                    (self.run_root / "failure-evidence.json").write_text("{}")
+                    return []
+
+                def cleanup(self):
+                    raise AssertionError("unowned runtime must not be cleaned")
+
+            runtime = DeniedRuntime()
+            with (patch.object(envelope_acceptance, "source", repo),
+                  patch.object(envelope_acceptance, "Runtime", return_value=runtime),
+                  redirect_stdout(io.StringIO())):
+                result_code = envelope_acceptance.main()
+            self.assertEqual(result_code, 1)
+            self.assertEqual(runtime.writes, 0)
+            self.assertFalse(run_root.exists())
+            result = json.loads((repo / "target/m5-t0-11/acceptance.json").read_text())
+            self.assertEqual(result["error"], "formal root collision")
+
+    def test_external_resume_without_claim_progress_is_rejected(self):
+        before = [{"claim_id": "probe", "job_id": "job-1", "attempt": 1,
+                   "stage_id": "build", "state": "ready", "launched_unix": None}]
+        still_stalled = json.loads(json.dumps(before))
+        self.assertFalse(claim_progress_advanced(before, still_stalled))
+
+    def test_external_resume_with_unlaunched_ready_job_is_not_claim_progress(self):
+        before = []
+        after = [{"claim_id": "probe", "job_id": "job-1", "attempt": 1,
+                  "stage_id": "build", "state": "ready", "launched_unix": None}]
+        self.assertFalse(claim_progress_advanced(before, after))
+
+    def test_external_resume_accepts_new_job_launch_as_claim_progress(self):
+        before = [{"claim_id": "probe", "job_id": "job-1", "attempt": 1,
+                   "stage_id": "build", "state": "ready", "launched_unix": None}]
+        after = json.loads(json.dumps(before))
+        after[0].update(state="launched", launched_unix=123)
+        self.assertTrue(claim_progress_advanced(before, after))
+
     def test_failure_evidence_error_preserves_volumes_through_acceptance_finally(self):
         runtime = CleanupRuntime()
         result = {"passed": False}

@@ -95,10 +95,10 @@ def _spans(port: EnvelopePort) -> list[dict]:
 
 
 def _assert_gates(port: EnvelopePort, *, open_: bool) -> None:
-    state = port.observe()
+    state = port.observe() if not hasattr(port, "_docker") else {}
     intake = state.get("intake_open")
     dispatch = state.get("dispatch_open")
-    if (intake is None or dispatch is None) and hasattr(port, "_docker"):
+    if hasattr(port, "_docker"):
         query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
                  "r=[x[0] for x in d.execute('SELECT reason FROM dispatch_gates WHERE closed_seq IS NULL')]; "
                  "print(json.dumps({'intake_open':'intake_closed' not in r,'dispatch_open':not r}))")
@@ -110,9 +110,9 @@ def _assert_gates(port: EnvelopePort, *, open_: bool) -> None:
 
 
 def _gates_open(port: EnvelopePort) -> bool:
-    state = port.observe()
+    state = port.observe() if not hasattr(port, "_docker") else {}
     intake, dispatch = state.get("intake_open"), state.get("dispatch_open")
-    if (intake is None or dispatch is None) and hasattr(port, "_docker"):
+    if hasattr(port, "_docker"):
         query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
                  "r=[x[0] for x in d.execute('SELECT reason FROM dispatch_gates WHERE closed_seq IS NULL')]; "
                  "print(json.dumps({'intake_open':'intake_closed' not in r,'dispatch_open':not r}))")

@@ -42,14 +42,17 @@ def main() -> int:
         gates = json.loads(result["gates_before_pause"])
         if not gates["intake_open"] or not gates["dispatch_open"]:
             raise RuntimeError("F-T0-4 暫停前 intake／dispatch 沒有同時開啟")
-        # Submit and complete real fixture jobs through the product CLI before pausing.
-        workload = run_workload(adapter, run_id=run_id, timeout_s=900,
-                                parallel_window_secs=0, poll_interval_s=1)
-        result["workload"] = {"claims": len(workload.get("claims", [])),
-                              "jobs": len(workload.get("jobs", []))}
         over = simulated_over_limit_sample(frozen)
         result["paths"].append(manual_suspend_resume(
             adapter, expected_envelope=frozen["envelope"], control_samples=[]))
+        # Submit and complete real fixture jobs after manual recovery to prove
+        # the reopened intake and dispatch gates allow forward progress.
+        workload = run_workload(adapter, run_id=run_id, timeout_s=900,
+                                parallel_window_secs=0, poll_interval_s=1)
+        result["workload_after_manual_resume"] = {
+            "claims": len(workload.get("claims", [])),
+            "jobs": len(workload.get("jobs", [])),
+        }
         result["paths"].append(automatic_suspend_resume(
             adapter, expected_envelope=frozen["envelope"], over_limit_samples=over,
             restored_samples=[]))

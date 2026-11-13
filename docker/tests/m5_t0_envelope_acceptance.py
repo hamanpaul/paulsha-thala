@@ -94,7 +94,8 @@ def _budget_api_create(adapter: RuntimeAdapter, limit: int) -> str:
     return output.stdout
 
 
-def _external_probe_claims(adapter: RuntimeAdapter, freeze: dict) -> tuple[str, str]:
+def _external_probe_claims(adapter: RuntimeAdapter, freeze: dict,
+                           skill_list_digest: str) -> tuple[str, str]:
     """Stage two real, isolated claims with separate fake harness barriers."""
     fixtures = source / "docker/tests/fixtures/m5-t0"
     template = json.loads((fixtures / "cohort-claim.json").read_text(encoding="utf-8"))
@@ -118,7 +119,7 @@ def _external_probe_claims(adapter: RuntimeAdapter, freeze: dict) -> tuple[str, 
         plan = copy.deepcopy(plan_template)
         plan.update(claim=claim_id, id="plan-" + claim_id,
                     workflow=SATISFY_UNTIL_DONE_IDENTITY,
-                    skill_list_digest=adapter._verify_j2_readiness()["skill_list_digest"])
+                    skill_list_digest=skill_list_digest)
         plan["acceptance_mapping"]["AC-3"] = {"stage": "integration-gate"}
         adapter.stage_json(f"/claim/m5-t0/plans/m5-t0-external-{suffix}.json", plan)
     return ids
@@ -142,9 +143,11 @@ for (raw,) in rows:
     return json.loads(raw) if raw else None
 
 
-def run_external_exhaustion_journey(adapter: RuntimeAdapter, freeze: dict) -> dict:
+def run_external_exhaustion_journey(adapter: RuntimeAdapter, freeze: dict,
+                                    skill_list_digest: str) -> dict:
     """Harvest exhausted and recovered fake account events around formal suspend/resume."""
-    exhaustion_id, recovery_id = _external_probe_claims(adapter, freeze)
+    exhaustion_id, recovery_id = _external_probe_claims(
+        adapter, freeze, skill_list_digest)
     # The frozen NoCopilot roster has both Claude Haiku and Pi builders. Claude is
     # exhausted through the fake harness's harvested rate_limit_event; Pi's fake
     # account fact is the formally versioned T0 API budget observation.
@@ -215,6 +218,8 @@ def main() -> int:
             adapter, source_tree=runtime.source_tree,
             stamp=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
             parallel_window_secs=SHORT_WINDOW_SECS)
+        # Capture J2 readiness before workload jobs advance the managed repo refs.
+        skill_list_digest = adapter._verify_j2_readiness()["skill_list_digest"]
         # Open the intake explicitly and observe it before the workload and pause paths.
         adapter.cli("intake", "open")
         result["gates_before_pause"] = adapter._docker(
@@ -239,7 +244,8 @@ def main() -> int:
             "claims": len(workload.get("claims", [])),
             "jobs": len(workload.get("jobs", [])),
         }
-        result["paths"].append(run_external_exhaustion_journey(adapter, frozen))
+        result["paths"].append(run_external_exhaustion_journey(
+            adapter, frozen, skill_list_digest))
         result["paths"].append(automatic_suspend_resume(
             adapter, expected_envelope=frozen["envelope"], over_limit_samples=over,
             restored_samples=[], expected_freeze=frozen))

@@ -17,7 +17,8 @@ from m5_t0_envelope import (EnvelopeError, _assert_gates, _gates_open, automatic
                             external_exhaustion_resume, gate_state_from_connection,
                             manual_suspend_resume)
 from m5_t0_envelope_acceptance import (cleanup_acceptance,
-                                       preserve_failure_evidence)
+                                       preserve_failure_evidence,
+                                       _external_probe_claims)
 sys.path.insert(0, str(HERE / "fixtures" / "m5-t0"))
 from harness import EXTERNAL_EXHAUSTION_GOAL, EXHAUSTION_RELEASE, RECOVERY_RELEASE, scenario
 
@@ -68,6 +69,27 @@ class RehearsalBaseScriptRegressionTests(unittest.TestCase):
             self.assertFalse(subprocess.run(
                 ["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
                  "refs/heads/wt/m5-core/m5-t0-rehearsal-base"], check=False).returncode == 0)
+
+
+class ExternalProbeClaimRegressionTests(unittest.TestCase):
+    def test_probe_plans_reuse_pre_workload_skill_digest(self):
+        class StageAdapter:
+            def __init__(self):
+                self.staged = {}
+
+            def stage_json(self, path, value):
+                self.staged[path] = value
+
+            def _verify_j2_readiness(self):
+                raise AssertionError("J2 readiness must not be rechecked after workload ref updates")
+
+        adapter = StageAdapter()
+        expected_digest = "b" * 64
+        ids = _external_probe_claims(adapter, FREEZE, expected_digest)
+        self.assertEqual(ids, ("m5-t0-external-exhaustion", "m5-t0-external-recovery"))
+        plans = [value for path, value in adapter.staged.items() if "/plans/" in path]
+        self.assertEqual(len(plans), 2)
+        self.assertEqual({plan["skill_list_digest"] for plan in plans}, {expected_digest})
 
 
 class FakePort:

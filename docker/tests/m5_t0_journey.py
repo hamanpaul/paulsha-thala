@@ -18,7 +18,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import time
 import traceback
 
@@ -27,7 +26,7 @@ from m5_t0_blockers_core import host_preflight, read, save
 from m5_t0_evidence import classify_approval_ops, configure_fixture_owner, finalize_evidence, verify_finalized
 from m5_t0_report import complete_positive_baseline, run_snapshot_suite
 from m5_t0_runtime import Runtime
-from m5_t0_upgrade import Images, T0_RC_FIXTURES, Upgrade, ctl_json, pin_images
+from m5_t0_upgrade import T0_RC_FIXTURES, Upgrade, ctl_json, pin_images
 from m5_t0_workload import COHORT_IDS, run_workload
 
 HERE = Path(__file__).resolve().parent
@@ -145,6 +144,9 @@ class Journey:
                        "passed": False, "formal_1800s_acceptance": not config.smoke,
                        "parallel_window_secs": config.parallel_window_secs,
                        "steps": [], "runs": []}
+        self.result["driver_sha256"] = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
+            for name in ("m5_t0.py", "m5_t0_journey.py", "m5_trial_driver.py", "m5_t0_workload.py",
+                         "m5_t0_report.py", "m5_t0_upgrade.py", "m5_t0_envelope.py")}
         self.runtimes: list[Runtime] = []
         config.output.mkdir(parents=True, exist_ok=True)
         self.progress = config.output / "progress.md"
@@ -184,7 +186,8 @@ class Journey:
         self.runtimes.append(r)
         r.create()
         self.result["runs"].append({"run_id": r.run_id, "run_root": str(r.run_root),
-                                   "source_tree": r.source_tree, "image_id": r.image_id})
+                                   "source_tree": r.source_tree, "image_id": r.image_id,
+                                   "volumes": dict(r.volumes), "container": r.name})
         a = JourneyAdapter(r, thala_ctl=REPO / "scripts/container/thala-ctl",
                            rehearsal_branch=c.rehearsal_branch)
         a.install_harness_scenario()
@@ -296,12 +299,26 @@ class Journey:
         return row
 
     def classify_approvals(self, a):
+        before = ctl_json(a.cli("report", "--cohort", "--format", "json"))
+        if not any(message.startswith("(c) ") for message in before.get("blockers", [])):
+            raise JourneyError("J17 未分類核准未觸發 blocker (c)")
+        save(a.runtime.run_root / "j17-unclassified-report.json", before)
         signoffs = classify_approval_ops(a)
         if not signoffs:
             raise JourneyError("J17 沒有觀測到 workload 的未分類核准 op")
         path = a.runtime.config_dir / "m5-exit/signoffs.json"
         save(path, read(path) + signoffs)
         return {"classified": len(signoffs), "source": SOURCE}
+
+    def main_counts(self, final):
+        report = read(Path(final["finalize"]["out"]) / "report.json")
+        claims = [claim for item in report["items"] for claim in item["claims"]]
+        lanes = report["lanes"]
+        if (report["denominator"] != 3 or len(claims) != 3 or set(claims) != set(COHORT_IDS)
+                or len(lanes) != 2
+                or {lane[0]["kind"]: lane[1] for lane in lanes} != {"coverage": 1, "fault_injection": 1}):
+            raise JourneyError("主場次不是 3 cohort＋1 coverage＋1 fault，或 lane 混入分母")
+        return {"denominator": 3, "lanes": lanes}
 
     def drain_gc(self, a):
         a.host("exec", "drain", "--reason", "operator", "--wait", "--timeout", "120")
@@ -406,6 +423,7 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
         self.step("J22 same-runtime INJ-06", lambda: self.fault(a))
         self.step("J24 drain/exit-gate/gc-readback", lambda: self.drain_gc(a))
         final = self.step("J25 positive finalization", lambda: complete_positive_baseline(a, release_image=self.config.release))
+        self.step("J25 3+1+1 readback", lambda: self.main_counts(final))
         self.step("J26 supersede/history", lambda: self.supersede(a, final))
         self.step("J23 sibling upgrade/B-11", self.upgrade)
 
@@ -423,9 +441,41 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
             evidence = importlib.import_module("m5_t0_blockers_evidence")
         except ModuleNotFoundError as error:
             raise JourneyError("T0-10 尚未合入；F-T0-3 i～v 未完成，禁止宣告通過") from error
-        # T0-10 owns the suite protocol. Resolve the final interface once its
-        # integration commit arrives rather than treating missing work as skip.
-        raise JourneyError("T0-10 suite 尚待整合：" + str(evidence.__file__))
+        import m5_t0_blockers_core as core
+        from m5_t0_report import snapshot_root as report_root
+        r = a.runtime
+        root = core.prepare_snapshot_root(a)
+        staged = r.run_root / "m5_t0_blockers_evidence.py"
+        shutil.copyfile(HERE / staged.name, staged)
+        a._docker("cp", str(staged), r.name + ":/claim/m5-t0/" + staged.name)
+
+        def seed():
+            # Both suites derive from the exact successful T0-12 baseline;
+            # neither gets to reuse mutations made by the other suite.
+            script = """import pathlib,shutil,sys
+root=pathlib.Path(sys.argv[1])
+for child in root.iterdir():
+    if child.is_dir() and not child.is_symlink(): shutil.rmtree(child)
+    else: child.unlink()
+shutil.copytree(pathlib.Path(sys.argv[2])/'seed',root/'seed',symlinks=True)
+"""
+            a._docker("exec", "--user", "thala-core", r.name, "python3", "-c",
+                      script, root, report_root(r), timeout=180)
+
+        seed()
+        first = self.step("F-T0-3 blockers a～h", lambda: core.run_snapshot_suite(a))
+        if first["baseline"]["blockers"] or {row["target"] for row in first["cases"]} != set("abcdefgh"):
+            raise JourneyError("F-T0-3 core 缺少成功正向基準或 a～h 反例")
+        (r.run_root / "blockers").rename(r.run_root / "blockers-core")
+        (r.run_root / "blockers.tar.gz").rename(r.run_root / "blockers-core.tar.gz")
+        seed()
+        second = self.step("F-T0-3 blockers i～v incl. RC", lambda: evidence.run_snapshot_suite(a, include_rc=True))
+        if (second.get("full_i_to_v_acceptance") is not True or second.get("deferred")
+                or {row["target"] for row in second["cases"]} != set("ijklmnopqrstuv")):
+            raise JourneyError("F-T0-3 evidence 缺少 i～v、RC 反例或仍有 deferred")
+        self.result["blocker_coverage"] = {"targets": list("abcdefghijklmnopqrstuv"),
+            "core_cases": len(first["cases"]), "evidence_cases": len(second["cases"]),
+            "baseline_finalized": True, "deferred": []}
 
     def envelope(self):
         from m5_t0_envelope import manual_suspend_resume, automatic_suspend_resume, simulated_over_limit_sample
@@ -450,11 +500,15 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
             self.result["error"] = traceback.format_exc()
             self.note("FAIL " + self.result["error"])
         finally:
+            owned_roots = []
             for r in reversed(self.runtimes):
                 # create may reject an existing root: only actual owned resources
                 # or our exclusive create marker grant evidence-write authority.
                 owned = bool(r.registered_containers or r.registered_volumes or r.attempted_creates)
-                snapshot_errors = r._save_failure_evidence() if owned else []
+                try:
+                    snapshot_errors = r._save_failure_evidence() if owned else []
+                except Exception:
+                    snapshot_errors = [traceback.format_exc()]
                 if snapshot_errors:
                     r.preserve_volumes_on_cleanup = True
                 cleanup_errors = r.cleanup()
@@ -465,11 +519,24 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
                 if snapshot_errors or cleanup_errors or r.registered_containers or r.registered_volumes:
                     self.result["passed"] = False
                 if owned:
-                    save(r.run_root / "journey-result.json", self.result)
-            self.result["evidence_index"] = [{"run_root": row["run_root"],
-                "result": str(Path(row["run_root"]) / "journey-result.json"),
-                "snapshots": str(Path(row["run_root"]) / "failure-evidence")}
-                for row in self.result["runs"]]
+                    owned_roots.append(r.run_root)
+            self.result["evidence_index"] = []
+            artifacts = ("setup.json", "host-preflight.json", "cli-readiness.json", "workload.json",
+                "journey-commands.jsonl", "host-docker-calls.jsonl", "gh-calls.jsonl", "watch.stdout",
+                "docs/m5-exit/watch.jsonl", "approval-classification.jsonl", "faults", "j21-report.json",
+                "j17-unclassified-report.json",
+                "j22-driver.json", "j24.json", "j26-history.json", "final-evidence", "report-snapshot",
+                "blockers-core", "blockers", "upgrade-commands.jsonl", "upgrade-evidence", "failure-evidence")
+            for root in owned_roots:
+                files = {}
+                for name in artifacts:
+                    path = root / name
+                    if path.exists():
+                        files[name] = {"path": str(path), "kind": "directory" if path.is_dir() else "file"}
+                self.result["evidence_index"].append({"run_root": str(root), "artifacts": files})
+            for root in owned_roots:
+                save(root / "evidence-index.json", self.result["evidence_index"])
+                save(root / "journey-result.json", self.result)
             self.write_result()
             self.note(self.case + " 完成 passed=" + str(self.result["passed"]))
         return self.result

@@ -1,12 +1,93 @@
 #!/usr/bin/env python3
 """Offline integration guards; container acceptance remains a separate gate."""
 import copy
+from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from m5_t0_journey import JourneyError, verify_cleanup_gate, verify_fault, verify_history
+from m5_t0_journey import Config, Journey, JourneyError, verify_cleanup_gate, verify_fault, verify_history
 
 
 class JourneyRegressions(unittest.TestCase):
+    def test_isolated_rehearsal_entry_reaches_shared_validation_without_docker(self):
+        driver = Path(__file__).with_name('m5_trial_driver.py')
+        with TemporaryDirectory() as raw:
+            result = subprocess.run([sys.executable, '-I', str(driver), '--mode', 'rehearsal',
+                '--fake', '--out', raw, '--smoke', '--parallel-window-secs', '1800'],
+                capture_output=True, text=True,
+                env={'PATH': os.environ.get('PATH', os.defpath)}, timeout=10)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('--smoke', result.stderr)
+
+    def test_t0_fault_changes_only_fixture_transport_and_rejects_foreign_runtime(self):
+        import m5_trial_driver as driver
+        original = driver.INJECTION_SUPPORT.read_text()
+        with patch.dict('os.environ', {}, clear=True):
+            self.assertEqual(driver._injection_source(driver.INJECTION_SUPPORT), original)
+        with patch.dict('os.environ', {'THALA_M5_T0_RUN_ID': '13-reg',
+                'THALA_CONTAINER': 'thala-m5-t0-13-reg-runtime'}, clear=True):
+            source = driver._injection_source(driver.INJECTION_SUPPORT)
+            self.assertIn("assert wrapper == Path('/claim/m5-t0/bin/claude')", source)
+            self.assertIn("scenario.update(model='claude-sonnet-5-5'", source)
+            self.assertIn("wait_for_release_file=value['release']", source)
+            compile(source, 't0-injection', 'exec')
+        with patch.dict('os.environ', {'THALA_M5_T0_RUN_ID': '13-reg',
+                'THALA_CONTAINER': 'thala-runtime'}, clear=True):
+            with self.assertRaises(driver._Failure):
+                driver._injection_source(driver.INJECTION_SUPPORT)
+
+    def test_formal_window_and_short_smoke_are_separate_and_scenario_is_rejected(self):
+        config = Config("13-reg", "R", "T")
+        with patch.dict('os.environ', {}, clear=True):
+            config.validate()
+            replace(config, parallel_window_secs=120, smoke=True).validate()
+            for broken in (replace(config, parallel_window_secs=120), replace(config, smoke=True),
+                           replace(config, run_id="08-r24-20261113T190942Z-other")):
+                with self.assertRaises(JourneyError):
+                    broken.validate()
+        with patch.dict('os.environ', {'THALA_M5_RC_SCENARIO': ''}, clear=True):
+            with self.assertRaises(JourneyError):
+                config.validate()
+
+    def test_step_failure_stops_later_work_but_saves_and_cleans_owned_runtime(self):
+        with TemporaryDirectory() as raw, patch.dict('os.environ', {}, clear=True):
+            journey = Journey(Config("13-reg", "R", "T", output=Path(raw)), "F-T0-1")
+            order = []
+            runtime = SimpleNamespace(run_id="13-reg", run_root=Path(raw),
+                registered_containers={"owned": "id"}, registered_volumes={}, attempted_creates={},
+                _save_failure_evidence=Mock(side_effect=lambda: order.append("snapshot") or []))
+            def cleanup():
+                order.append("cleanup")
+                runtime.registered_containers.clear()
+                return []
+            runtime.cleanup = cleanup
+            journey.runtimes.append(runtime)
+            def action(j):
+                j.step("failure", lambda: (_ for _ in ()).throw(JourneyError("specific reason")))
+                order.append("must not happen")
+            result = journey.execute(action)
+            self.assertFalse(result["passed"])
+            self.assertEqual(order, ["snapshot", "cleanup"])
+            self.assertIn("specific reason", result["error"])
+
+    def test_cleanup_failure_cannot_be_reported_as_a_passing_case(self):
+        with TemporaryDirectory() as raw, patch.dict('os.environ', {}, clear=True):
+            journey = Journey(Config("13-reg", "R", "T", output=Path(raw)), "F-T0-2")
+            runtime = SimpleNamespace(run_id="13-reg", run_root=Path(raw),
+                registered_containers={}, registered_volumes={"owned-volume": "token"},
+                attempted_creates={}, _save_failure_evidence=lambda: [],
+                cleanup=lambda: ["owned-volume removal failed"])
+            journey.runtimes.append(runtime)
+            result = journey.execute(lambda j: None)
+            self.assertFalse(result["passed"])
+            self.assertIn("removal failed", result["cleanup"][0]["cleanup_errors"][0])
+
     def test_cleanup_gate_requires_all_four_counts_even_when_verdict_says_pass(self):
         gate = {"verdict": "pass", "view": dict(orphan_worktrees=0,
             residual_local_branches=0, residual_temporary_refs=0,

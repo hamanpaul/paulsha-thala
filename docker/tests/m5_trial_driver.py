@@ -3053,6 +3053,7 @@ def _run_rehearsal(args, ctl: str) -> int:
     # T0 uses a disposable ci-test volume and the image-generated fake freeze.
     # Never install a fake freeze in the real trial path.
     if args.fake:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
         from m5_t0 import main as t0_main
         command = ['--case', 'F-T0-1', '--release', args.release_image,
                    '--test', args.test_image, '--run-id', args.run_id, '--out', str(args.out),

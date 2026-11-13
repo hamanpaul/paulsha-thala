@@ -2735,6 +2735,7 @@ class M5ShDispatchTests(unittest.TestCase):
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
         wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4", "F-GHR1", "F-INT14", "F-SEC2"}
+        wired.update({"F-T0-1", "F-T0-2", "F-T0-3", "F-T0-4"})
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2751,6 +2752,17 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertIn("THALA_M5_EXIT_DIR", result.stderr)
         self.assertNotIn("not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
+
+    def test_t0_dispatch_reaches_journey_and_refuses_invalid_runtime_image(self):
+        for case in ("F-T0-1", "F-T0-2", "F-T0-3", "F-T0-4"):
+            with self.subTest(case=case):
+                result = self.run_m5("--case", case)
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertIn("FAIL " + case + " m5_t0_", result.stdout)
+                self.assertNotIn("not_implemented", result.stdout)
+                self.assertNotIn("PASS", result.stdout)
+                self.assertEqual(self.docker.live(), {})
+                self.assertEqual(self.docker.volumes(), [])
 
     def test_m5_sh_exit_gate_and_aud11_dispatch_to_fake_docker_host_runner(self):
         expected = {

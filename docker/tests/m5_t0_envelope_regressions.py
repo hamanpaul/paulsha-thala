@@ -87,6 +87,11 @@ class ExternalProbeClaimRegressionTests(unittest.TestCase):
         expected_digest = "b" * 64
         ids = _external_probe_claims(adapter, FREEZE, expected_digest)
         self.assertEqual(ids, ("m5-t0-external-exhaustion", "m5-t0-external-recovery"))
+        claims = [value for path, value in adapter.staged.items()
+                  if "/plans/" not in path and
+                  (path.endswith("m5-t0-external-exhaustion.json")
+                   or path.endswith("m5-t0-external-recovery.json"))]
+        self.assertEqual([claim["issue"] for claim in claims], ["4", "5"])
         plans = [value for path, value in adapter.staged.items() if "/plans/" in path]
         self.assertEqual(len(plans), 2)
         self.assertEqual({plan["skill_list_digest"] for plan in plans}, {expected_digest})

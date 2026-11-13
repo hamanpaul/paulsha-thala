@@ -103,10 +103,13 @@ def _external_probe_claims(adapter: RuntimeAdapter, freeze: dict,
     from m5_t0_adapter import SATISFY_UNTIL_DONE_IDENTITY
 
     ids = ("m5-t0-external-exhaustion", "m5-t0-external-recovery")
-    for suffix, claim_id in zip(("exhaustion", "recovery"), ids, strict=True):
+    for suffix, claim_id, issue in zip(("exhaustion", "recovery"), ids, ("4", "5"),
+                                       strict=True):
         claim = copy.deepcopy(template)
         claim["claim"] = claim_id
-        claim["issue"] = None
+        # Workload consumes registered items 1-3; continue the frozen registry
+        # sequence with items 4-5 so the product submit validator accepts them.
+        claim["issue"] = issue
         claim["spec"]["id"] = "spec-" + claim_id
         claim["spec"]["goal"] = f"T0 external exhaustion probe {suffix}"
         claim["authorization"]["measurement_freeze"] = freeze["freeze_digest"]

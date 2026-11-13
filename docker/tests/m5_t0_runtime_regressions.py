@@ -123,6 +123,9 @@ elif a[:2]==["inspect","--format"] and a[2]=="{{.State.Running}}":
 elif a[:1]==["logs"]:
  if c.get("fail_logs"): print("simulated logs failure",file=sys.stderr); raise SystemExit(1)
  print("fake runtime log")
+elif a[:1]==["cp"]:
+ if c.get("fail_cp"): print("simulated cp failure",file=sys.stderr); raise SystemExit(1)
+ print("copied")
 elif a[:1]==["exec"]:
  if c.get("health_fail"): print("health unavailable",file=sys.stderr); raise SystemExit(1)
  if "--env" not in a or "THALA_CONFIG=/opt/thala/daemon.default.json" not in a: print("missing config",file=sys.stderr); raise SystemExit(2)
@@ -150,7 +153,7 @@ class RuntimeIsolationRegressions(unittest.TestCase):
     def calls_json(self): return [json.loads(x) for x in self.calls.read_text().splitlines()] if self.calls.exists() else []
     def reset_case(self): self.tearDown(); self.setUp()
 
-    def test_fake_judgment_transport_mount_is_scoped_readonly_and_inspected(self):
+    def test_fake_judgment_transport_is_copied_without_fourth_bind(self):
         rt = self.runtime()
         rt.create()
         transport = rt.host_root / "fake-curl"
@@ -159,13 +162,16 @@ class RuntimeIsolationRegressions(unittest.TestCase):
         rt.recreate_runtime(fake_judgment_curl=transport,
                             extra_env=(("THALA_PI_BIN", "/claim/m5-t0/bin/pi"),))
         record = rt.inspect()
-        curl = next(m for m in record["Mounts"] if m["Destination"] == "/usr/local/bin/curl")
-        self.assertEqual(curl["Source"], str(transport))
-        self.assertFalse(curl["RW"])
+        binds = [m for m in record["Mounts"] if m["Type"] == "bind"]
+        self.assertEqual(len(binds), 3)
+        self.assertFalse(any(m["Destination"] == "/usr/local/bin/curl" for m in binds))
+        calls = self.calls_json()
+        copied = ["cp", str(transport), f"{rt.name}:/claim/m5-t0/bin/curl"]
+        self.assertIn(copied, calls)
+        self.assertLess(calls.index(copied), max(i for i, call in enumerate(calls) if call[0] == "start"))
         state = json.loads(self.state.read_text())
-        for mount in state["containers"][rt.name]["Mounts"]:
-            if mount["Destination"] == "/usr/local/bin/curl":
-                mount["RW"] = True
+        state["containers"][rt.name]["Mounts"].append(
+            {"Type": "bind", "Source": str(transport), "Destination": "/usr/local/bin/curl", "RW": False})
         self.state.write_text(json.dumps(state))
         with self.assertRaises(runtime_mod.IsolationError):
             rt.inspect()
@@ -186,11 +192,48 @@ class RuntimeIsolationRegressions(unittest.TestCase):
             rt.recreate_runtime(fake_judgment_curl=link)
         self.assertEqual(rt.cleanup(), [])
 
+    def test_skills_and_creds_wrong_source_writable_or_missing_are_rejected(self):
+        rt = self.runtime()
+        rt.create()
+        original = json.loads(self.state.read_text())
+        for destination in ("/skills", "/run/thala-cred-src"):
+            for mutation in ("source", "writable", "missing"):
+                state = json.loads(json.dumps(original))
+                mounts = state["containers"][rt.name]["Mounts"]
+                mount = next(m for m in mounts if m["Destination"] == destination)
+                if mutation == "source":
+                    mount["Source"] = str(rt.run_root / "foreign")
+                elif mutation == "writable":
+                    mount["RW"] = True
+                else:
+                    mounts.remove(mount)
+                self.state.write_text(json.dumps(state))
+                with self.subTest(destination=destination, mutation=mutation):
+                    with self.assertRaises(runtime_mod.IsolationError):
+                        rt.inspect()
+        self.state.write_text(json.dumps(original))
+        self.assertEqual(rt.cleanup(), [])
+
+    def test_fake_curl_copy_failure_preserves_failure_and_cleans_resources(self):
+        rt = self.runtime()
+        rt.create()
+        transport = rt.host_root / "fake-curl"
+        transport.write_text("#!/bin/sh\nexit 0\n")
+        transport.chmod(0o555)
+        self.set_control(fail_cp=True)
+        with self.assertRaisesRegex(RuntimeError, "fake curl"):
+            rt.recreate_runtime(fake_judgment_curl=transport)
+        self.assertFalse(rt.registered_containers)
+        self.assertFalse(rt.registered_volumes)
+        self.assertEqual(rt.cleanup(), [])
+
     def test_real_argv_and_raw_inspect_include_all_mounts_and_config(self):
         rt=self.runtime(); rt.create(); calls=self.calls_json()
         run=next(x for x in calls if x[:1]==["create"] and "--name" in x and x[x.index("--name")+1]==rt.name)
         mounts=[run[i+1] for i,v in enumerate(run[:-1]) if v=="--mount"]
-        self.assertEqual(len(mounts),5)
+        self.assertEqual(len(mounts),7)
+        self.assertIn(f"type=bind,src={rt.skills_dir},dst=/skills,readonly",mounts)
+        self.assertIn(f"type=bind,src={rt.creds_dir},dst=/run/thala-cred-src,readonly",mounts)
         self.assertIn(f"type=bind,src={rt.config_dir},dst=/etc/thala,readonly",mounts)
         self.assertIn("--env",run); self.assertIn("THALA_CONFIG=/opt/thala/daemon.default.json",run)
         self.assertEqual(run[-1],IMAGE_ID); self.assertEqual(rt.inspect()["Image"],IMAGE_ID)

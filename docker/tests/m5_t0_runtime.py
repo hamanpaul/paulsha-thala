@@ -66,6 +66,8 @@ class Runtime:
         self.host_root = self.run_root / "host"
         self.home = self.run_root / "home"
         self.config_dir = self.host_root / "config"
+        self.skills_dir = self.host_root / "skills"
+        self.creds_dir = self.host_root / "creds"
         self.name = f"{PREFIX}{self.run_id}-runtime"
         self.volumes = {kind: f"{PREFIX}{self.run_id}-{kind}" for kind in VOLUME_KINDS}
         self.volume_mountpoints: dict[str, str] = {}
@@ -273,6 +275,8 @@ class Runtime:
         self.run_root.mkdir(parents=True, mode=0o700, exist_ok=False)
         self.host_root.mkdir(mode=0o700)
         self.config_dir.mkdir(mode=0o755)
+        self.skills_dir.mkdir(mode=0o755)
+        self.creds_dir.mkdir(mode=0o755)
         self.home.mkdir(mode=0o700)
         (self.run_root / "docker-config").mkdir(mode=0o700)
         try:
@@ -303,8 +307,11 @@ class Runtime:
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"]
             for kind, name in self.volumes.items():
                 argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
-            argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly",
-                         "--env", "THALA_CONFIG=/opt/thala/daemon.default.json", self.image_id or ""))
+            for path, destination in ((self.config_dir, "/etc/thala"),
+                                      (self.skills_dir, "/skills"),
+                                      (self.creds_dir, "/run/thala-cred-src")):
+                argv.extend(("--mount", f"type=bind,src={path},dst={destination},readonly"))
+            argv.extend(("--env", "THALA_CONFIG=/opt/thala/daemon.default.json", self.image_id or ""))
             try:
                 self._begin_create("container", self.name)
                 created = self._docker(*argv, timeout=60)
@@ -347,9 +354,9 @@ class Runtime:
                        for mount in actual_mounts if mount.get("Type") == "bind"}
         expected_volumes = {(self.volumes[kind], self.volume_mountpoints[self.volumes[kind]],
                              f"/{kind}", True) for kind in VOLUME_KINDS}
-        expected_binds = {(str(self.config_dir), "/etc/thala", False)}
-        if self.fake_judgment_curl is not None:
-            expected_binds.add((str(self.fake_judgment_curl), "/usr/local/bin/curl", False))
+        expected_binds = {(str(self.config_dir), "/etc/thala", False),
+                          (str(self.skills_dir), "/skills", False),
+                          (str(self.creds_dir), "/run/thala-cred-src", False)}
         host_config = record.get("HostConfig", {})
         config = record.get("Config", {})
         if (labels.get("thala.flavor") != "ci-test"
@@ -420,9 +427,10 @@ class Runtime:
                 "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"]
         for kind, name in self.volumes.items():
             argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
-        argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"))
-        if self.fake_judgment_curl is not None:
-            argv.extend(("--mount", f"type=bind,src={self.fake_judgment_curl},dst=/usr/local/bin/curl,readonly"))
+        for path, destination in ((self.config_dir, "/etc/thala"),
+                                  (self.skills_dir, "/skills"),
+                                  (self.creds_dir, "/run/thala-cred-src")):
+            argv.extend(("--mount", f"type=bind,src={path},dst={destination},readonly"))
         argv.extend(arg for key, value in extra_env for arg in ("--env", f"{key}={value}"))
         argv.append(self.image_id or "")
         try:
@@ -440,6 +448,13 @@ class Runtime:
                 self._recover_created_container(self.name)
                 container_id = self.registered_containers.get(self.name, "")
             self._register_created_container(self.name, container_id)
+            if self.fake_judgment_curl is not None:
+                # R24: the adapter prepares this directory in the private claim
+                # volume. The rehearsal image resolves curl here via its PATH.
+                self._check_container_name(self.name)
+                self._inspect_container_owned(self.name, container_id)
+                self._require(self._docker("cp", str(self.fake_judgment_curl),
+                                          f"{self.name}:/claim/m5-t0/bin/curl"), "安裝 T0 fake curl")
             self._require(self._docker("start", container_id, timeout=60), "啟動重建的 T0 runtime")
             self.verify_runtime_inspect()
             self.initialize()

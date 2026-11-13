@@ -90,6 +90,7 @@ def main() -> int:
                              "successful_answer_proven": False},
     }
     log_path: Path | None = None
+    runtime_created = False
     failure_evidence_errors: list[str] = []
     heartbeat_stop = threading.Event()
 
@@ -108,6 +109,7 @@ def main() -> int:
     try:
         write_progress(args.run_id, "creating isolated runtime", started=started)
         runtime.create()
+        runtime_created = True
         log_path = runtime.run_root / "acceptance.log"
         result.update(source_tree=runtime.source_tree, image_id=runtime.image_id,
                       runtime=runtime.name, volumes=runtime.volumes,
@@ -176,23 +178,24 @@ def main() -> int:
         result["failure"] = {"type": type(error).__name__, "message": str(error),
                              "traceback": traceback.format_exc()}
         log(f"acceptance failed: {type(error).__name__}: {error}")
-        if log_path is None and runtime.run_root.exists():
-            log_path = runtime.run_root / "acceptance.log"
         if log_path is not None:
             log(traceback.format_exc())
         write_progress(args.run_id, "acceptance failed; preserving evidence", started=started,
                        detail=f"{type(error).__name__}: {error}")
-        try:
-            evidence_errors = runtime._save_failure_evidence()
-            failure_evidence_errors = list(evidence_errors)
-            if failure_evidence_errors:
+        # Runtime.create owns preservation/cleanup of its own partial failures.
+        # A rejected existing root never grants this caller permission to write.
+        if runtime_created:
+            try:
+                evidence_errors = runtime._save_failure_evidence()
+                failure_evidence_errors = list(evidence_errors)
+                if failure_evidence_errors:
+                    runtime.preserve_volumes_on_cleanup = True
+                result["failure_evidence"] = str(runtime.run_root / "failure-evidence")
+                result["failure_evidence_errors"] = evidence_errors
+            except BaseException as evidence_error:
+                failure_evidence_errors = [f"{type(evidence_error).__name__}: {evidence_error}"]
                 runtime.preserve_volumes_on_cleanup = True
-            result["failure_evidence"] = str(runtime.run_root / "failure-evidence")
-            result["failure_evidence_errors"] = evidence_errors
-        except BaseException as evidence_error:
-            failure_evidence_errors = [f"{type(evidence_error).__name__}: {evidence_error}"]
-            runtime.preserve_volumes_on_cleanup = True
-            result["failure_evidence_errors"] = failure_evidence_errors
+                result["failure_evidence_errors"] = failure_evidence_errors
     finally:
         heartbeat_stop.set()
         failures, cleanup_status = cleanup_with_evidence_policy(runtime, failure_evidence_errors)
@@ -204,7 +207,7 @@ def main() -> int:
             result["cleanup_status"] = cleanup_status
         else:
             result["cleanup_status"] = cleanup_status
-        if runtime.run_root.exists():
+        if runtime_created:
             run_result = runtime.run_root / "acceptance.json"
             result["run_result"] = str(run_result)
             run_result.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n",

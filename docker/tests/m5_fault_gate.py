@@ -2050,8 +2050,29 @@ def rc_entry_command(fixture: str, release: str, test: str,
         container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
         exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
         out_dir = exit_dir / "rc-subset-details" / "sec2"
+        t0_args = []
+        if container.startswith("thala-m5-t0-"):
+            # R17: only an explicit, complete mapping for this sibling run may
+            # reach F-SEC2. Missing inputs must never select canonical mounts.
+            match = re.fullmatch(r"thala-m5-t0-([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)-runtime", container)
+            if match is None:
+                return None, None
+            run_id = match.group(1)
+            try:
+                mapping = json.loads(os.environ["THALA_M5_T0_VOLUME_MAP"])
+                host = Path(os.environ["THALA_M5_T0_HOST_ROOT"])
+            except (KeyError, ValueError, TypeError):
+                return None, None
+            expected = {"thala-" + kind: f"thala-m5-t0-{run_id}-{kind}"
+                        for kind in ("state", "git", "claim", "releases")}
+            if (mapping != expected or not host.is_absolute() or host.name != "host"
+                    or host.parent.name != f"thala-m5-t0-{run_id}"):
+                return None, None
+            for canonical, scoped in expected.items():
+                t0_args.extend(("--volume-map", canonical + "=" + scoped))
+            t0_args.extend(("--host-root", str(host)))
         return [sys.executable, "-I", str(script), "--release", release,
-                "--container", container, "--out", str(out_dir)], script.name
+                "--container", container, "--out", str(out_dir), *t0_args], script.name
     if fixture == RC_SMOKE_FIXTURE:
         script = HOST_DIR / "m5_probe_sampler_smoke.py"
         container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
@@ -2068,11 +2089,8 @@ def _rc_recorded_command(fixture: str, release: str, test: str, prod: str) -> li
     if fixture == "F-EGR8":
         return ["bash", "m5-isolation-egress.sh", prod, release, test]
     if fixture == "F-SEC2":
-        container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
-        exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
-        out_dir = exit_dir / "rc-subset-details" / "sec2"
-        return ["python3", "-I", "m5_sec2.py", "--release", release,
-                "--container", container, "--out", str(out_dir)]
+        argv, _ = rc_entry_command(fixture, release, test, prod)
+        return ["python3", "-I", "m5_sec2.py", *argv[3:]] if argv else None
     if fixture == RC_SMOKE_FIXTURE:
         container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
         exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))

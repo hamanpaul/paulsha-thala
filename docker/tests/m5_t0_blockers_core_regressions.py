@@ -6,10 +6,26 @@ import tempfile
 import unittest
 
 from m5_t0_blockers_core import (BlockerError, EXPECTED, FINAL_FILES, compare_case,
-                                 no_final_files, parse_refusal, safe_root, validate_seed, run_snapshot_suite)
+                                 no_final_files, parse_refusal, safe_root, validate_seed, run_snapshot_suite, prepare_snapshot_root)
 
 
 class BlockerRegressions(unittest.TestCase):
+    def test_snapshot_directory_ownership_changes_only_the_new_run_child(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, call
+        runtime = SimpleNamespace(run_id="archive-test", name="thala-m5-t0-archive-test-runtime")
+        adapter = SimpleNamespace(runtime=runtime, _docker=Mock())
+        root = prepare_snapshot_root(adapter)
+        self.assertEqual(root, "/claim/m5-t0/thala-m5-t0-archive-test-blockers")
+        self.assertEqual(adapter._docker.call_args_list, [
+            call("exec", "--user", "0", runtime.name, "mkdir", root),
+            call("exec", "--user", "0", runtime.name, "chown", "thala-core:thala-core", root)])
+        adapter._docker.reset_mock(side_effect=True)
+        adapter._docker.side_effect = RuntimeError("already exists")
+        with self.assertRaisesRegex(RuntimeError, "already exists"):
+            prepare_snapshot_root(adapter)
+        self.assertEqual(adapter._docker.call_count, 1)
+
     def test_snapshot_suite_failure_preserves_archive_result_and_original_error(self):
         import io
         import json

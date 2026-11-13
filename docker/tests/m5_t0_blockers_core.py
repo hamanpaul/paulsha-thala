@@ -395,6 +395,15 @@ def snapshot_root(runtime) -> str:
     return "/claim/m5-t0/thala-m5-t0-" + runtime.run_id + "-blockers"
 
 
+def prepare_snapshot_root(adapter) -> str:
+    """Allocate only this run's directory; never widen the staging parent permissions."""
+    root = snapshot_root(adapter.runtime)
+    adapter._docker("exec", "--user", "0", adapter.runtime.name, "mkdir", root)
+    adapter._docker("exec", "--user", "0", adapter.runtime.name, "chown",
+                    "thala-core:thala-core", root)
+    return root
+
+
 def run_snapshot_suite(adapter) -> dict:
     """Keep the suite on the registered claim volume; export even on CLI failure.
 
@@ -475,7 +484,7 @@ def live_run(args) -> dict:
             result["initial_finalize_error"] = str(error)
             if "REFUSED" not in str(error) or "(r) last_build_rc_subset_not_passed" not in str(error):
                 raise
-        container_root = snapshot_root(r)
+        container_root = prepare_snapshot_root(a)
         result["container_snapshot_root"] = container_root
         # Copy the driver into the verified T0 container; no product executable is replaced.
         for filename in ("m5_t0_blockers_core.py", "m5_t0_evidence.py"):
@@ -491,7 +500,7 @@ def live_run(args) -> dict:
         a._docker("exec", "--user", "0", r.name, "chown", "thala-core:thala-core",
                   "/claim/m5-t0/blocker-ops.jsonl")
         script = '''import pathlib,shutil,sqlite3,sys
-root=pathlib.Path(sys.argv[1]); root.mkdir(); seed=root/'seed'; seed.mkdir()
+root=pathlib.Path(sys.argv[1]); seed=root/'seed'; seed.mkdir()
 with sqlite3.connect('file:/state/state.db?mode=ro',uri=True) as source, sqlite3.connect(seed/'state.db') as dest:
     source.backup(dest)
 shutil.copytree('/git/repo',seed/'repo',symlinks=True)

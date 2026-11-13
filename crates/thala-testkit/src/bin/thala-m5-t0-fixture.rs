@@ -2,7 +2,7 @@
 //! No default DB/config path. All state must be explicitly provided by the disposable run.
 
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,7 @@ fn run() -> Result<Value, (u8, String)> {
     let path = PathBuf::from(&args[2]);
     match (args[0].to_str(), args[1].to_str()) {
         (Some("material"), Some("--config")) => {
+            let path = check_existing_io_path(&path).map_err(|error| (3, error))?;
             let bytes = std::fs::read(path).map_err(|_| (4, "無法讀取測試設定".into()))?;
             let config =
                 serde_json::from_slice(&bytes).map_err(|_| (3, "測試設定格式錯誤".into()))?;
@@ -48,7 +49,7 @@ fn run() -> Result<Value, (u8, String)> {
             material(&config, now).map_err(|error| (3, error))
         }
         (Some(command @ ("seed-readiness" | "readback")), Some("--db")) => {
-            check_disposable_db(&path).map_err(|error| (3, error))?;
+            let path = check_disposable_db(&path).map_err(|error| (3, error))?;
             if command == "readback" {
                 return readback(&path).map_err(|error| (4, error));
             }
@@ -68,19 +69,8 @@ fn run() -> Result<Value, (u8, String)> {
     }
 }
 
-fn check_disposable_db(path: &Path) -> Result<(), String> {
-    let canonical = path.canonicalize().map_err(|_| "須提供已初始化的 T0 DB")?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|path| path.canonicalize().ok());
-    if home.as_ref().is_some_and(|home| {
-        [home.join("thala-host"), home.join(".thala-cred-src")]
-            .iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .any(|root| canonical == root || canonical.starts_with(root))
-    }) {
-        return Err("正式 host root 不允許用於 T0 DB".into());
-    }
+fn check_disposable_db(path: &Path) -> Result<PathBuf, String> {
+    let canonical = check_existing_io_path(path)?;
     // Host tests use run-scoped temporary roots; container callers use T0-01's inspected /state.
     let scoped = canonical.ancestors().any(|ancestor| {
         ancestor
@@ -91,20 +81,116 @@ fn check_disposable_db(path: &Path) -> Result<(), String> {
     let container = canonical == Path::new("/state/state.db")
         && std::env::var("THALA_CONTAINER")
             .ok()
-            .is_some_and(|name| name.starts_with("thala-m5-t0-") && name.ends_with("-runtime"))
-        && std::fs::read_to_string("/proc/self/mountinfo")
-            .ok()
-            .is_some_and(|mountinfo| has_state_mount(&mountinfo));
+            .and_then(|name| expected_state_volume(&name))
+            .is_some_and(|volume| {
+                std::fs::read_to_string("/proc/self/mountinfo")
+                    .ok()
+                    .is_some_and(|mountinfo| has_state_mount(&mountinfo, &volume))
+            });
     if !scoped && !container {
         return Err("DB 不在本次 T0 暫存目錄或經隔離檢查的 T0 runtime /state mount".into());
     }
-    Ok(())
+    Ok(canonical)
 }
 
-fn has_state_mount(mountinfo: &str) -> bool {
-    mountinfo
-        .lines()
-        .any(|line| line.split_whitespace().nth(4) == Some("/state"))
+/// Resolve an existing input before any fixture read or store operation, and reject both the
+/// requested path and its symlink target when either touches a protected host root.
+fn check_existing_io_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "須提供存在且可解析的 T0 輸入路徑")?;
+    let requested = lexical_absolute(path)?;
+    let mut protected = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let logical_home = lexical_absolute(&home)?;
+        let canonical_home = home.canonicalize().unwrap_or(logical_home.clone());
+        for root in [
+            logical_home.join("thala-host"),
+            logical_home.join(".thala-cred-src"),
+            canonical_home.join("thala-host"),
+            canonical_home.join(".thala-cred-src"),
+        ] {
+            protected.push(root.clone());
+            if let Ok(canonical_root) = root.canonicalize() {
+                protected.push(canonical_root);
+            }
+        }
+    }
+    if protected.iter().any(|root| {
+        requested == *root
+            || requested.starts_with(root)
+            || canonical == *root
+            || canonical.starts_with(root)
+    }) {
+        return Err("正式 host root 不允許 fixture 讀寫".into());
+    }
+    Ok(canonical)
+}
+
+fn lexical_absolute(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "無法解析 T0 輸入路徑")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Ok(normalized)
+}
+
+fn expected_state_volume(container: &str) -> Option<String> {
+    let run_id = container
+        .strip_prefix("thala-m5-t0-")?
+        .strip_suffix("-runtime")?;
+    if run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("thala-m5-t0-{run_id}-state"))
+}
+
+fn has_state_mount(mountinfo: &str, expected_volume: &str) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mount_fields: Vec<_> = mount.split_whitespace().collect();
+        let filesystem_fields: Vec<_> = filesystem.split_whitespace().collect();
+        if mount_fields.get(4) != Some(&"/state") || filesystem_fields.len() < 2 {
+            return false;
+        }
+        // Docker named-volume mountinfo exposes its host volume directory in either the mount
+        // root or filesystem source, depending on the storage driver. Require the exact run-owned
+        // name; a /state mount alone, including a formal or another run's volume, is insufficient.
+        [
+            mount_fields.get(3).copied(),
+            filesystem_fields.get(1).copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|path| named_volume_path(path, expected_volume))
+    })
+}
+
+fn named_volume_path(path: &str, expected_volume: &str) -> bool {
+    let components: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+    components.windows(3).any(|window| {
+        window[0] == "volumes" && window[1] == expected_volume && window[2] == "_data"
+    })
 }
 
 fn fail(code: u8, message: &str) -> ExitCode {
@@ -114,15 +200,31 @@ fn fail(code: u8, message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::has_state_mount;
+    use super::{expected_state_volume, has_state_mount};
 
     #[test]
-    fn t0_state_mapping_requires_a_real_state_mount_entry() {
+    fn t0_state_mapping_requires_the_exact_run_owned_volume_source() {
+        let expected = "thala-m5-t0-run-01-state";
         assert!(has_state_mount(
-            "31 20 0:28 / /state rw,nosuid - ext4 /dev/mock rw"
+            "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw",
+            expected,
         ));
         assert!(!has_state_mount(
-            "31 20 0:28 / / rw,nosuid - ext4 /dev/mock rw"
+            "31 20 0:28 / /state rw - ext4 /var/lib/docker/volumes/thala-state/_data rw",
+            expected,
         ));
+        assert!(!has_state_mount(
+            "31 20 0:28 / /state rw - ext4 /var/lib/docker/volumes/thala-m5-t0-other-state/_data rw",
+            expected,
+        ));
+        assert!(!has_state_mount(
+            "31 20 0:28 / / rw - ext4 /dev/mock rw",
+            expected,
+        ));
+        assert_eq!(
+            expected_state_volume("thala-m5-t0-run-01-runtime").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(expected_state_volume("thala-m5-t0--runtime"), None);
     }
 }

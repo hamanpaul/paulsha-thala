@@ -238,6 +238,57 @@ fn m5_t0_fixture_refuses_formal_host_roots_and_nested_t0_lookalikes() {
 }
 
 #[test]
+fn m5_t0_fixture_material_uses_real_argv_and_refuses_protected_config_paths() {
+    let site = Site::new();
+    for relative in [
+        "thala-host/config.json",
+        ".thala-cred-src/nested/config.json",
+    ] {
+        let protected = site.root.join(relative);
+        std::fs::create_dir_all(protected.parent().unwrap()).unwrap();
+        std::fs::write(&protected, site.config.to_str().unwrap()).unwrap();
+        let before = std::fs::read(&protected).unwrap();
+        let out = site.fixture(
+            &["material", "--config", protected.to_str().unwrap()],
+            &Value::Null,
+        );
+        assert_eq!(out.status.code(), Some(3), "{relative}: {out:?}");
+        assert_eq!(std::fs::read(&protected).unwrap(), before, "{relative}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_t0_fixture_refuses_symlinks_to_protected_config_and_database() {
+    use std::os::unix::fs::symlink;
+
+    let site = Site::new();
+    let protected_config = site.root.join("thala-host/config.json");
+    std::fs::create_dir_all(protected_config.parent().unwrap()).unwrap();
+    std::fs::write(&protected_config, std::fs::read(&site.config).unwrap()).unwrap();
+    let config_alias = site.root.join("config-alias.json");
+    symlink(&protected_config, &config_alias).unwrap();
+    let out = site.fixture(
+        &["material", "--config", config_alias.to_str().unwrap()],
+        &Value::Null,
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+
+    let protected_db = site.root.join(".thala-cred-src/nested/state.db");
+    std::fs::create_dir_all(protected_db.parent().unwrap()).unwrap();
+    drop(thala_store::connection::open_for_migration(&protected_db, None, None).unwrap());
+    let before = std::fs::read(&protected_db).unwrap();
+    let db_alias = site.root.join("db-alias.db");
+    symlink(&protected_db, &db_alias).unwrap();
+    let out = site.fixture(
+        &["seed-readiness", "--db", db_alias.to_str().unwrap()],
+        &site.material(),
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(std::fs::read(&protected_db).unwrap(), before);
+}
+
+#[test]
 fn m5_t0_r13_generator_registry_matches_fake_gh_and_recomputes_all_digests() {
     let site = Site::new();
     site.git(&["init", "-q", "-b", "main"]);

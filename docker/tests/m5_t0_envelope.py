@@ -12,6 +12,37 @@ class EnvelopeError(RuntimeError):
     """The runtime did not enforce the expected envelope transition."""
 
 
+_GATE_STATE_SQL = """
+SELECT
+  NOT EXISTS(SELECT 1 FROM dispatch_gates
+             WHERE reason = 'intake_closed' AND closed_seq IS NULL) AS intake_open,
+  NOT EXISTS(SELECT 1 FROM dispatch_gates
+             WHERE reason <> 'intake_closed' AND closed_seq IS NULL) AS dispatch_open,
+  EXISTS(SELECT 1 FROM dispatch_gates
+         WHERE reason = 'intake_closed' AND origin = 'trial_envelope'
+           AND closed_seq IS NULL) AS trial_envelope_intake_closed,
+  EXISTS(SELECT 1 FROM dispatch_gates
+         WHERE reason = 'drain' AND origin = 'trial_envelope'
+           AND closed_seq IS NULL) AS trial_envelope_drain_closed
+"""
+
+
+def gate_state_from_connection(connection) -> dict[str, bool]:
+    """Read gates using the same SQL as the container acceptance path."""
+    row = connection.execute(_GATE_STATE_SQL).fetchone()
+    if row is None:
+        raise EnvelopeError("無法讀取 dispatch gate 狀態")
+    intake_open, dispatch_open, envelope_intake_closed, envelope_drain_closed = row
+    if bool(envelope_intake_closed) != bool(envelope_drain_closed):
+        raise EnvelopeError("trial_envelope 來源必須同時關閉 IntakeClosed 與 Drain")
+    return {
+        "intake_open": bool(intake_open),
+        "dispatch_open": bool(dispatch_open),
+        "trial_envelope_intake_closed": bool(envelope_intake_closed),
+        "trial_envelope_drain_closed": bool(envelope_drain_closed),
+    }
+
+
 class EnvelopePort(Protocol):
     def cli(self, *args: str, input_text: str | None = None) -> str: ...
     def observe(self) -> dict: ...
@@ -129,30 +160,38 @@ def _spans(port: EnvelopePort) -> list[dict]:
 
 
 def _assert_gates(port: EnvelopePort, *, open_: bool) -> None:
-    state = port.observe() if not hasattr(port, "_docker") else {}
-    intake = state.get("intake_open")
-    dispatch = state.get("dispatch_open")
     if hasattr(port, "_docker"):
         query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
-                 "r=[x[0] for x in d.execute('SELECT reason FROM dispatch_gates WHERE closed_seq IS NULL')]; "
-                 "print(json.dumps({'intake_open':'intake_closed' not in r,'dispatch_open':not r}))")
+                 f"r=d.execute({json.dumps(_GATE_STATE_SQL)}).fetchone(); "
+                 "print(json.dumps(dict(zip(('intake_open','dispatch_open',"
+                 "'trial_envelope_intake_closed','trial_envelope_drain_closed'),r))))")
         state = json.loads(port._docker("exec", "--user", "0", port.runtime.name,
                                         "python3", "-I", "-c", query).decode("utf-8"))
-        intake, dispatch = state["intake_open"], state["dispatch_open"]
+        if state["trial_envelope_intake_closed"] != state["trial_envelope_drain_closed"]:
+            raise EnvelopeError("trial_envelope 來源必須同時關閉 IntakeClosed 與 Drain")
+    else:
+        state = port.observe()
+    intake, dispatch = state.get("intake_open"), state.get("dispatch_open")
+    if not open_ and (state.get("trial_envelope_intake_closed") is not True
+                      or state.get("trial_envelope_drain_closed") is not True):
+        raise EnvelopeError("暫停時缺少 trial_envelope 來源的 IntakeClosed／Drain")
     if intake is not open_ or dispatch is not open_:
         raise EnvelopeError(f"閘門狀態不符：intake={intake} dispatch={dispatch} expected={open_}")
 
 
 def _gates_open(port: EnvelopePort) -> bool:
-    state = port.observe() if not hasattr(port, "_docker") else {}
-    intake, dispatch = state.get("intake_open"), state.get("dispatch_open")
     if hasattr(port, "_docker"):
         query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
-                 "r=[x[0] for x in d.execute('SELECT reason FROM dispatch_gates WHERE closed_seq IS NULL')]; "
-                 "print(json.dumps({'intake_open':'intake_closed' not in r,'dispatch_open':not r}))")
+                 f"r=d.execute({json.dumps(_GATE_STATE_SQL)}).fetchone(); "
+                 "print(json.dumps(dict(zip(('intake_open','dispatch_open',"
+                 "'trial_envelope_intake_closed','trial_envelope_drain_closed'),r))))")
         state = json.loads(port._docker("exec", "--user", "0", port.runtime.name,
                                         "python3", "-I", "-c", query).decode("utf-8"))
-        intake, dispatch = state["intake_open"], state["dispatch_open"]
+        if state["trial_envelope_intake_closed"] != state["trial_envelope_drain_closed"]:
+            raise EnvelopeError("trial_envelope 來源必須同時關閉 IntakeClosed 與 Drain")
+    else:
+        state = port.observe()
+    intake, dispatch = state.get("intake_open"), state.get("dispatch_open")
     return intake is True and dispatch is True
 
 

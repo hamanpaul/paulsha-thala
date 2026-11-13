@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from m5_t0_envelope import (EnvelopeError, automatic_suspend_resume,
-                            external_exhaustion_resume, manual_suspend_resume)
+from m5_t0_envelope import (EnvelopeError, _assert_gates, automatic_suspend_resume,
+                            external_exhaustion_resume, gate_state_from_connection,
+                            manual_suspend_resume)
 from m5_t0_envelope_acceptance import (cleanup_acceptance,
                                        preserve_failure_evidence)
 
@@ -31,6 +33,30 @@ class FakePort:
         self.freeze_row = actual_freeze or json.loads(json.dumps(FREEZE))
         self.keep_original_span_open = keep_original_span_open
         self.history: list[dict] = []
+        self.gates = sqlite3.connect(":memory:")
+        self.gates.execute(
+            "CREATE TABLE dispatch_gates (gate_id TEXT, reason TEXT, origin TEXT, "
+            "detail TEXT, opened_seq INTEGER, closed_seq INTEGER)"
+        )
+        self.next_gate_id = 0
+
+    def _close_envelope_gates(self):
+        for reason in ("intake_closed", "drain"):
+            self.next_gate_id += 1
+            self.gates.execute(
+                "INSERT INTO dispatch_gates VALUES (?, ?, 'trial_envelope', 'T0 pause', ?, NULL)",
+                (f"g{self.next_gate_id}", reason, self.next_gate_id),
+            )
+
+    def _open_envelope_gates(self):
+        self.gates.execute(
+            "UPDATE dispatch_gates SET closed_seq = ? WHERE origin = 'trial_envelope' "
+            "AND closed_seq IS NULL",
+            (self.next_gate_id + 1,),
+        )
+
+    def _gate_state(self):
+        return gate_state_from_connection(self.gates)
 
     def cli(self, *args, input_text=None):
         command = " ".join(args)
@@ -38,6 +64,7 @@ class FakePort:
             return f"freeze={self.freeze_row['freeze_digest']}\n"
         if command.startswith("trial envelope suspend"):
             self.paused, self.cause = True, "manual"
+            self._close_envelope_gates()
             self.history.append({"span_id": "s1", "cause": "manual", "started_unix": 1,
                                  "ended_unix": None})
             return "OK span=s1 cause=manual intake=closed"
@@ -46,6 +73,7 @@ class FakePort:
             cause = payload[0].get("cause") if payload else None
             if cause in {"envelope_trial_usage", "external_exhaustion"} and not self.paused:
                 self.paused, self.cause = True, cause
+                self._close_envelope_gates()
                 span_id = "s2" if cause == "envelope_trial_usage" else "s3"
                 self.history.append({"span_id": span_id, "cause": cause, "started_unix": 2,
                                      "ended_unix": None})
@@ -66,12 +94,13 @@ class FakePort:
                                      "started_unix": 4, "ended_unix": None})
                 return "OK span=s2 ended intake=closed"
             self.paused, self.cause, self.resumed = False, "", True
+            self._open_envelope_gates()
             next(row for row in self.history if row["ended_unix"] is None)["ended_unix"] = 5
             return "OK span=s1 ended intake=open"
         raise AssertionError(command)
 
     def observe(self):
-        return {"intake_open": not self.paused, "dispatch_open": not self.paused}
+        return self._gate_state()
 
     def active_freeze(self) -> tuple[str, str]:
         # Raw product DB shape: measurement_freezes.freeze_digest/content_json.
@@ -83,6 +112,15 @@ class FakePort:
 
 
 class EnvelopeRegressionTests(unittest.TestCase):
+    def test_trial_envelope_intake_without_drain_is_rejected_by_raw_sql_readback(self):
+        port = FakePort()
+        port.gates.execute(
+            "INSERT INTO dispatch_gates VALUES ('g1', 'intake_closed', 'trial_envelope', "
+            "'T0 pause', 1, NULL)"
+        )
+        with self.assertRaisesRegex(EnvelopeError, "同時關閉 IntakeClosed 與 Drain"):
+            _assert_gates(port, open_=False)
+
     def test_manual_pause_restores_gates_and_preserves_raw_active_freeze(self):
         port = FakePort()
         result = manual_suspend_resume(port, expected_envelope=FREEZE["envelope"],

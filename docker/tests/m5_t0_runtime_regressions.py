@@ -30,6 +30,9 @@ if a[:2]==["image","inspect"]:
 elif a[:2]==["volume","inspect"]:
  n=a[-1]; v=state["volumes"].get(n)
  if v is None: missing("volume")
+ if c.get("fail_first_volume_inspect")==n:
+  seen=state.setdefault("volume_inspect_seen",{}); count=seen.get(n,0); seen[n]=count+1; save()
+  if count==0: print("temporary inspect failure",file=sys.stderr); raise SystemExit(1)
  labels=dict(v["labels"])
  if c.get("bad_volume_owner")==n: labels["thala.m5-t0.owner"]="foreign"
  out([{"Name":n,"Mountpoint":"/fake-volumes/"+n,"Labels":labels}])
@@ -42,6 +45,7 @@ elif a[:2]==["volume","create"]:
    k,v=a[i+1].split("=",1); labels[k]=v; i+=2
   if c.get("foreign_volume_on_create")==n: labels["thala.m5-t0.owner"]="foreign"
   state["volumes"][n]={"labels":labels}; save(); print(n)
+  if c.get("volume_create_then_fail")==n: print("simulated volume create response loss",file=sys.stderr); raise SystemExit(1)
 elif a[:2]==["volume","rm"]: state["volumes"].pop(a[-1],None); save()
 elif a[:2]==["inspect","--format"]:
  item=next((v for v in state["containers"].values() if v["Id"]==a[-1]),None)
@@ -51,6 +55,9 @@ elif a[:1]==["inspect"]:
  n=a[-1]
  r=state["containers"].get(n) or next((v for v in state["containers"].values() if v["Id"]==n),None)
  if r is None: missing("container")
+ if c.get("fail_first_container_inspect")==n:
+  seen=state.setdefault("container_inspect_seen",{}); count=seen.get(n,0); seen[n]=count+1; save()
+  if count==0: print("temporary inspect failure",file=sys.stderr); raise SystemExit(1)
  r=json.loads(json.dumps(r))
  if c.get("bad_container_owner"): r["Config"]["Labels"]["thala.m5-t0.owner"]="foreign"
  if c.get("bad_container_id"): r["Id"]="foreign-id"
@@ -190,10 +197,12 @@ class RuntimeIsolationRegressions(unittest.TestCase):
 
     def test_unowned_volume_created_after_absence_check_is_never_registered_or_snapshotted(self):
         rt=self.runtime(); self.set_control(foreign_volume_on_create=rt.volumes["state"])
-        with self.assertRaisesRegex(RuntimeError,"所有權驗證失敗"):
+        with self.assertRaisesRegex(RuntimeError,"volume 清理未完成") as raised:
             rt.create()
         calls=self.calls_json()
+        self.assertIn("所有權驗證失敗",str(raised.exception))
         self.assertNotIn(rt.volumes["state"],rt.registered_volumes)
+        self.assertIn(("volume",rt.volumes["state"]),rt.unresolved_creates)
         self.assertFalse(any(x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1] for x in calls))
         self.assertFalse(any(x[:2]==["volume","rm"] and x[-1]==rt.volumes["state"] for x in calls))
 
@@ -214,6 +223,106 @@ class RuntimeIsolationRegressions(unittest.TestCase):
         self.assertTrue(any(x[:1]==["inspect"] and x[-1]==rt.name for x in calls))
         self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+rt.name for x in calls))
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),4)
+
+    def test_volume_create_error_after_daemon_creation_recovers_raw_inspect_and_cleans(self):
+        rt=self.runtime(); name=rt.volumes["state"]; self.set_control(volume_create_then_fail=name)
+        with self.assertRaisesRegex(RuntimeError,"建立 state volume失敗"):
+            rt.create()
+        calls=self.calls_json()
+        create=next(x for x in calls if x[:2]==["volume","create"] and x[-1]==name)
+        self.assertIn(f"thala.m5-t0.run={rt.run_id}",create)
+        self.assertIn(f"thala.m5-t0.owner={rt.owner_token}",create)
+        self.assertTrue(any(x[:2]==["volume","inspect"] and x[-1]==name for x in calls))
+        self.assertTrue(any(x[:2]==["volume","rm"] and x[-1]==name for x in calls))
+        self.assertEqual(rt.unresolved_creates,{})
+
+    def test_volume_create_timeout_after_daemon_creation_recovers_and_cleans(self):
+        rt=self.runtime(); name=rt.volumes["state"]
+        original=rt._docker
+        def lose_create_response(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[:2]==("volume","create") and args[-1]==name:
+                raise runtime_mod.subprocess.TimeoutExpired([rt.docker,*args],timeout=0.01)
+            return result
+        rt._docker=lose_create_response
+        with self.assertRaises(runtime_mod.subprocess.TimeoutExpired):
+            rt.create()
+        calls=self.calls_json()
+        self.assertTrue(any(x[:2]==["volume","create"] and x[-1]==name for x in calls))
+        self.assertTrue(any(x[:2]==["volume","inspect"] and x[-1]==name for x in calls))
+        self.assertTrue(any(x[:2]==["volume","rm"] and x[-1]==name for x in calls))
+        self.assertEqual(rt.unresolved_creates,{})
+
+    def test_first_volume_owner_inspect_failure_recovers_and_continues(self):
+        rt=self.runtime(); name=rt.volumes["state"]; self.set_control(fail_first_volume_inspect=name)
+        rt.create()
+        calls=self.calls_json()
+        inspects=[x for x in calls if x[:2]==["volume","inspect"] and x[-1]==name]
+        self.assertEqual(len(inspects),3)
+        self.assertEqual(rt.registered_volumes[name],rt.owner_token)
+        self.assertEqual(rt.unresolved_creates,{})
+        self.assertEqual(rt.cleanup(),[])
+
+    def test_uncertain_create_recovery_is_parameterized_for_volume_runtime_and_snapshot_helper(self):
+        """Each Docker resource kind recovers errors, timeouts, and first-inspect failures."""
+        for kind in ("volume", "runtime", "snapshot-helper"):
+            for uncertain in ("response-error", "timeout", "first-inspect"):
+                with self.subTest(kind=kind, uncertain=uncertain):
+                    self.reset_case()
+                    rt=self.runtime()
+                    if kind == "volume":
+                        name=rt.volumes["state"]
+                        key={"response-error":"volume_create_then_fail",
+                             "first-inspect":"fail_first_volume_inspect"}.get(uncertain)
+                        if key: self.set_control(**{key:name})
+                        if uncertain == "timeout":
+                            original=rt._docker
+                            def lose_volume_response(*args,**kwargs):
+                                result=original(*args,**kwargs)
+                                if args[:2]==("volume","create") and args[-1]==name:
+                                    raise runtime_mod.subprocess.TimeoutExpired([rt.docker,*args],timeout=0.01)
+                                return result
+                            rt._docker=lose_volume_response
+                        if uncertain == "first-inspect":
+                            rt.create()
+                        else:
+                            with self.assertRaises((RuntimeError,runtime_mod.subprocess.TimeoutExpired)):
+                                rt.create()
+                        calls=self.calls_json()
+                        self.assertTrue(any(x[:2]==["volume","inspect"] and x[-1]==name for x in calls))
+                        self.assertNotIn(("volume",name),rt.unresolved_creates)
+                        self.assertEqual(rt.cleanup(preserve_volumes=False),[])
+                    else:
+                        name=rt.name if kind == "runtime" else f"thala-m5-t0-{rt.run_id}-snapshot-state"
+                        config={}
+                        if uncertain == "response-error": config["create_then_fail"]=name
+                        if uncertain == "first-inspect": config["fail_first_container_inspect"]=name
+                        if kind == "snapshot-helper": config["health_fail"]=True
+                        if config: self.set_control(**config)
+                        if uncertain == "timeout":
+                            if kind == "snapshot-helper": self.set_control(health_fail=True)
+                            original=rt._docker
+                            def lose_container_response(*args,**kwargs):
+                                result=original(*args,**kwargs)
+                                if args[:1]==("create",) and "--name" in args and args[args.index("--name")+1]==name:
+                                    raise runtime_mod.subprocess.TimeoutExpired([rt.docker,*args],timeout=0.01)
+                                return result
+                            rt._docker=lose_container_response
+                        if kind == "runtime" and uncertain == "first-inspect":
+                            rt.create()
+                        elif kind == "runtime":
+                            with self.assertRaises((RuntimeError,runtime_mod.subprocess.TimeoutExpired)):
+                                rt.create()
+                        else:
+                            with self.assertRaises((RuntimeError,TimeoutError)):
+                                rt.create()
+                        calls=self.calls_json()
+                        self.assertTrue(any(x[:1]==["inspect"] and x[-1]==name for x in calls))
+                        self.assertNotIn(("container",name),rt.unresolved_creates)
+                        self.assertEqual(rt.cleanup(preserve_volumes=False),[])
+                        state=json.loads(self.state.read_text())
+                        self.assertEqual(state["containers"],{})
+                        self.assertEqual(state["volumes"],{})
 
     def test_failure_evidence_checks_each_snapshot_and_retains_volumes_on_any_capture_error(self):
         rt=self.runtime(); self.set_control(health_fail=True,fail_snapshot_start="state",fail_logs=True)

@@ -344,8 +344,18 @@ class Journey:
 
     def drain_gc(self, a):
         a.host("exec", "drain", "--reason", "operator", "--wait", "--timeout", "120")
-        gate = ctl_json(a.host("exec", "doctor", "--exit-gate").stdout)
-        verify_cleanup_gate(gate)
+        # Cancel closes the fault claim synchronously, while Core collects its
+        # remaining Git cleanup on a later tick. Wait read-only for that receipt.
+        deadline = time.monotonic() + 120
+        while True:
+            observed = a.host("exec", "doctor", "--exit-gate", check=False)
+            if observed.returncode == 0:
+                gate = ctl_json(observed.stdout)
+                verify_cleanup_gate(gate)
+                break
+            if time.monotonic() >= deadline:
+                raise JourneyError("J24 exit-gate 未在 drain 後收斂：" + observed.stdout + observed.stderr)
+            time.sleep(1)
         gc = ctl_json(a.host("exec-root", "m5", "gc-readback").stdout)
         if gc.get("missing") != [] or set(gc.get("scenarios", {})) != {"reject", "squash_merge", "child_closed"}:
             raise JourneyError("J24 GC readback 不完整或物件遺失")

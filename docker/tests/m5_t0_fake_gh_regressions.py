@@ -19,7 +19,10 @@ class FakeGhRegressionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="m5-t0-fake-gh-")
         self.addCleanup(self.tmp.cleanup)
-        self.log = Path(self.tmp.name) / "calls.jsonl"
+        self.run_id = "regression-01"
+        self.scope = Path(self.tmp.name) / f"thala-m5-t0-{self.run_id}"
+        self.scope.mkdir()
+        self.log = self.scope / "calls.jsonl"
         self.bin = Path(self.tmp.name) / "bin"
         self.bin.mkdir()
         (self.bin / "gh").symlink_to(FAKE_GH)
@@ -27,6 +30,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         self.env = {
             "PATH": os.pathsep.join((str(self.bin), os.environ.get("PATH", ""))),
             "M5_T0_FAKE_GH_LOG": str(self.log),
+            "M5_T0_RUN_ID": self.run_id,
             "GH_TOKEN": "fixture-token-only",
         }
 
@@ -68,6 +72,17 @@ class FakeGhRegressionTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["number"], 701)
         self.assertTrue(self.calls()[0]["accepted"])
 
+    def test_formal_worker_include_argv_returns_parser_complete_issue(self):
+        result = self.run_gh("api", "--include", f"repos/{REPOSITORY}/issues/701")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = result.stdout.split("\n\n", 1)[1]
+        issue = json.loads(body)
+        self.assertEqual(issue["repository_url"], f"https://api.github.com/repos/{REPOSITORY}")
+        self.assertEqual(issue["created_at"], "2026-01-02T03:04:05Z")
+        self.assertEqual(issue["user"]["login"], "m5-t0-fixture")
+        self.assertEqual(self.calls()[0]["argv"], ["api", "--include", f"repos/{REPOSITORY}/issues/701"])
+        self.assertTrue(self.calls()[0]["accepted"])
+
     def test_commit_tip_supports_host_jq_shape(self):
         result = self.run_gh(
             "api", f"repos/{REPOSITORY}/commits/m5-trial", "--jq", ".sha"
@@ -92,6 +107,55 @@ class FakeGhRegressionTests(unittest.TestCase):
         self.assertEqual(wrong_repo.returncode, 70)
         self.assertEqual(no_token.returncode, 70)
         self.assertEqual([row["accepted"] for row in self.calls()], [False, False])
+
+    def test_malformed_nested_fixture_is_rejected_and_audited(self):
+        broken = Path(self.tmp.name) / "broken-fixture.json"
+        data = json.loads(FIXTURE.read_text())
+        data["issues"] = []
+        broken.write_text(json.dumps(data))
+        env = self.env.copy()
+        env["M5_T0_FAKE_GH_FIXTURE"] = str(broken)
+        result = subprocess.run(
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            check=False, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 70)
+        self.assertEqual([row["accepted"] for row in self.calls()], [False])
+
+    def test_audit_rejects_symlink_without_touching_target(self):
+        protected = self.scope / "protected.jsonl"
+        protected.write_text("keep\n")
+        link = self.scope / "calls-link.jsonl"
+        link.symlink_to(protected)
+        env = self.env.copy()
+        env["M5_T0_FAKE_GH_LOG"] = str(link)
+        result = subprocess.run(
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            check=False, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 70)
+        self.assertEqual(protected.read_text(), "keep\n")
+
+    def test_audit_requires_run_scoped_log_and_rejects_protected_path(self):
+        for bad_path in (
+            str(Path(self.tmp.name) / "outside.jsonl"),
+            str(self.scope / "thala-host" / "calls.jsonl"),
+        ):
+            env = self.env.copy()
+            env["M5_T0_FAKE_GH_LOG"] = bad_path
+            result = subprocess.run(
+                ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+                check=False, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(result.returncode, 70)
+        env = self.env.copy()
+        env.pop("M5_T0_RUN_ID")
+        result = subprocess.run(
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            check=False, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 70)
+        self.assertFalse((self.scope / "thala-host").exists())
 
 
 if __name__ == "__main__":

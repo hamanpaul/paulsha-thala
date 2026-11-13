@@ -12,6 +12,8 @@
     "701": {
       "number": 701,
       "repository_url": "https://api.github.com/repos/m5-t0/fixture",
+      "created_at": "2026-01-02T03:04:05Z",
+      "user": {"login": "m5-t0-fixture"},
       "state": "open",
       "title": "T0 fixture issue",
       "body": "Fixture-only issue for offline rehearsal."

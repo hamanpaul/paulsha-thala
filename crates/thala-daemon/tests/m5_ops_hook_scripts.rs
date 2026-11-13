@@ -43,10 +43,11 @@ case "$sub" in
     exit 0
     ;;
   exec)
-    # Capture only audit import or envelope resume stdin. Docker requires -i to forward it.
+    # Capture only audit import or envelope status/resume stdin. Docker requires -i to forward it.
     if [[ -n "${DOCKER_STDIN_CAPTURE:-}" ]] && {
       [[ " $* " == *" intervene "* && " $* " == *" unclassified "* ]] \
-        || [[ " $* " == *" trial "* && " $* " == *" envelope "* && " $* " == *" resume "* ]];
+        || [[ " $* " == *" trial "* && " $* " == *" envelope "* \
+          && ( " $* " == *" status "* || " $* " == *" resume "* ) ]];
     }; then
       if [[ " $* " == *" -i "* ]]; then
         cat > "$DOCKER_STDIN_CAPTURE"
@@ -1618,6 +1619,35 @@ fn m5_t0_05_envelope_resume_forwards_caller_stdin() {
         env.read_ops_records()[0].flag_names,
         vec!["--control-group-stdin"],
         "the existing ops hook must record the resume flag"
+    );
+}
+
+/// T0-05：envelope status 的對照臂 stdin 也須原樣經 docker exec -i 轉送。
+#[test]
+fn m5_t0_05_envelope_status_forwards_caller_stdin() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let capture = env._dir.path().join("status-stdin");
+    let sample = br#"[{"source":"fixture","harness":"claude","available":true}]"#;
+
+    let (code, stdout, stderr) = env.run_ctl_with_env(
+        &[
+            "exec",
+            "trial",
+            "envelope",
+            "status",
+            "--control-group-stdin",
+        ],
+        Some(sample),
+        &[("DOCKER_STDIN_CAPTURE", capture.to_str().unwrap())],
+    );
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(fs::read(&capture).unwrap(), sample);
+    let docker_log = env.docker_log();
+    assert!(
+        docker_log.contains(" -i --user ") && docker_log.contains("trial envelope status"),
+        "status must invoke docker exec with -i: {docker_log}"
     );
 }
 

@@ -3995,7 +3995,7 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 **2026-11-13，編排者（T0-03 ci-test fixture 工具）**：授權 `docker/Dockerfile` 在 `test-builder` 編譯 thala-testkit 的 `thala-m5-t0-fixture`，僅在 `ci-test` COPY 至 `/usr/local/libexec/thala-m5-t0-fixture` 並設 0555；`prod`、`ci-release` 不得包含它。工具只提供標明 fake 來源的 J13 原始觀測與 store API 讀寫，正式 host `thala-ctl m5 preflight` 與容器 `thala trial preflight` 自行重算判定（R3）。守護為 `m5_dockerfile_lint.rs::m5_t0_fixture_is_built_in_test_builder_and_copied_only_to_ci_test`。R13：T0 freeze 的 `source_repo`／`target_repo` 與 fake gh 統一為邏輯身分 `hamanpaul/paulsha-thala`；generator 登記的 issues 與 fake gh open m5-cohort 集合一致，至少 `min_cohort_items + skip_cap`，全程離線且不更動正式來源契約。
 
-**2026-11-13，編排者（T0-05 host exec stdin 轉送）**：`thala-ctl exec trial envelope resume --control-group-stdin` 必須以 `docker exec -i` 將 caller stdin 原樣轉送給容器 CLI；範圍限於此明確要求 stdin 的命令。`report` 與 `intervene` 的 ops stdin 仍由 host 私有 `ops.jsonl` 提供，caller stdin 不得替換該稽核鏈。
+**2026-11-13，編排者（T0-05 host exec stdin 轉送）**：`thala-ctl exec trial envelope status|resume --control-group-stdin` 必須以 `docker exec -i` 將 caller stdin 原樣轉送給容器 CLI；`status` 已接受此旗標並從 stdin 讀取對照臂樣本，`resume` 亦必須提供。範圍限於這兩個明確要求 stdin 的命令。`report` 與 `intervene` 的 ops stdin 仍由 host 私有 `ops.jsonl` 提供，caller stdin 不得替換該稽核鏈。
 
 既有型別 additive 欄位（不新增型別）：`EgressSampleRecord.uid: Option<u32>`（0006 `egress_samples.uid` 可空欄）、`SlotUsage.pending_ready_per_provider`／`launched_per_provider: BTreeMap<ProviderKind, u32>`、`DaemonConfig.concurrency_limits: Option<ConcurrencyLimitRecord>`、`RuntimeStatusView` 並行度欄、`HarvestRecord` quality 欄；store 派工入口加 `configured_limits: Option<&ConcurrencyLimitRecord>` 參數（§8.2 第 3 點三處同一輸入）。
 

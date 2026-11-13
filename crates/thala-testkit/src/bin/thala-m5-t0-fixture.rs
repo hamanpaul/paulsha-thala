@@ -70,6 +70,17 @@ fn run() -> Result<Value, (u8, String)> {
 
 fn check_disposable_db(path: &Path) -> Result<(), String> {
     let canonical = path.canonicalize().map_err(|_| "須提供已初始化的 T0 DB")?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|path| path.canonicalize().ok());
+    if home.as_ref().is_some_and(|home| {
+        [home.join("thala-host"), home.join(".thala-cred-src")]
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| canonical == root || canonical.starts_with(root))
+    }) {
+        return Err("正式 host root 不允許用於 T0 DB".into());
+    }
     // Host tests use run-scoped temporary roots; container callers use T0-01's inspected /state.
     let scoped = canonical.ancestors().any(|ancestor| {
         ancestor
@@ -80,14 +91,38 @@ fn check_disposable_db(path: &Path) -> Result<(), String> {
     let container = canonical == Path::new("/state/state.db")
         && std::env::var("THALA_CONTAINER")
             .ok()
-            .is_some_and(|name| name.starts_with("thala-m5-t0-") && name.ends_with("-runtime"));
+            .is_some_and(|name| name.starts_with("thala-m5-t0-") && name.ends_with("-runtime"))
+        && std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .is_some_and(|mountinfo| has_state_mount(&mountinfo));
     if !scoped && !container {
-        return Err("DB 不在本次 T0 暫存目錄或已宣告的 T0 runtime /state".into());
+        return Err("DB 不在本次 T0 暫存目錄或經隔離檢查的 T0 runtime /state mount".into());
     }
     Ok(())
+}
+
+fn has_state_mount(mountinfo: &str) -> bool {
+    mountinfo
+        .lines()
+        .any(|line| line.split_whitespace().nth(4) == Some("/state"))
 }
 
 fn fail(code: u8, message: &str) -> ExitCode {
     eprintln!("thala-m5-t0-fixture: {message}");
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_state_mount;
+
+    #[test]
+    fn t0_state_mapping_requires_a_real_state_mount_entry() {
+        assert!(has_state_mount(
+            "31 20 0:28 / /state rw,nosuid - ext4 /dev/mock rw"
+        ));
+        assert!(!has_state_mount(
+            "31 20 0:28 / / rw,nosuid - ext4 /dev/mock rw"
+        ));
+    }
 }

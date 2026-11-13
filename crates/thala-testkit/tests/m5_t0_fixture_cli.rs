@@ -217,6 +217,27 @@ fn m5_t0_fixture_requires_explicit_paths_and_refuses_unscoped_database() {
 }
 
 #[test]
+fn m5_t0_fixture_refuses_formal_host_roots_and_nested_t0_lookalikes() {
+    let site = Site::new();
+    for relative in [
+        "thala-host/thala-m5-t0-bypass/state.db",
+        "thala-host/nested/thala-m5-t0-bypass/state.db",
+        ".thala-cred-src/thala-m5-t0-bypass/state.db",
+    ] {
+        let protected = site.root.join(relative);
+        std::fs::create_dir_all(protected.parent().unwrap()).unwrap();
+        drop(thala_store::connection::open_for_migration(&protected, None, None).unwrap());
+        let before = std::fs::read(&protected).unwrap();
+        let out = site.fixture(
+            &["seed-readiness", "--db", protected.to_str().unwrap()],
+            &site.material(),
+        );
+        assert_eq!(out.status.code(), Some(3), "{relative}: {out:?}");
+        assert_eq!(std::fs::read(&protected).unwrap(), before, "{relative}");
+    }
+}
+
+#[test]
 fn m5_t0_r13_generator_registry_matches_fake_gh_and_recomputes_all_digests() {
     let site = Site::new();
     site.git(&["init", "-q", "-b", "main"]);

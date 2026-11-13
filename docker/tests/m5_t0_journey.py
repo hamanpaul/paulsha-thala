@@ -473,7 +473,7 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
     def blockers(self):
         a = self.step("J13/J14", self.setup)
         self.step("J15/J20 workload", lambda: self.workload(a))
-        self.step("J25 positive baseline", lambda: complete_positive_baseline(a, release_image=self.config.release))
+        baseline = self.step("J25 positive baseline", lambda: complete_positive_baseline(a, release_image=self.config.release))
         try:
             evidence = importlib.import_module("m5_t0_blockers_evidence")
         except ModuleNotFoundError as error:
@@ -482,9 +482,6 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
         from m5_t0_report import snapshot_root as report_root
         r = a.runtime
         root = core.prepare_snapshot_root(a)
-        staged = r.run_root / "m5_t0_blockers_evidence.py"
-        shutil.copyfile(HERE / staged.name, staged)
-        a._docker("cp", str(staged), r.name + ":/claim/m5-t0/" + staged.name)
 
         def seed():
             # Both suites derive from the exact successful T0-12 baseline;
@@ -505,8 +502,17 @@ shutil.copytree(pathlib.Path(sys.argv[2])/'seed',root/'seed',symlinks=True)
             raise JourneyError("F-T0-3 core 缺少成功正向基準或 a～h 反例")
         (r.run_root / "blockers").rename(r.run_root / "blockers-core")
         (r.run_root / "blockers.tar.gz").rename(r.run_root / "blockers-core.tar.gz")
-        seed()
-        second = self.step("F-T0-3 blockers i～v incl. RC", lambda: evidence.run_snapshot_suite(a, include_rc=True))
+        if core.validate_seed(r.run_root / "blockers-core/seed") != first["seed_sha256"]:
+            raise JourneyError("core blocker host seed export 不一致，保留容器內 staging")
+        script = """import pathlib,shutil,sys
+root=pathlib.Path(sys.argv[1])
+for child in root.iterdir():
+    if child.is_dir() and not child.is_symlink(): shutil.rmtree(child)
+    else: child.unlink()
+"""
+        a._docker("exec", "--user", "thala-core", r.name, "python3", "-c", script, root, timeout=180)
+        second = self.step("F-T0-3 blockers i～v incl. RC", lambda: evidence.run_blockers_evidence(
+            a, positive_baseline=baseline))
         if (second.get("full_i_to_v_acceptance") is not True or second.get("deferred")
                 or {row["target"] for row in second["cases"]} != set("ijklmnopqrstuv")):
             raise JourneyError("F-T0-3 evidence 缺少 i～v、RC 反例或仍有 deferred")
@@ -563,7 +569,7 @@ shutil.copytree(pathlib.Path(sys.argv[2])/'seed',root/'seed',symlinks=True)
                 "docs/m5-exit/watch.jsonl", "approval-classification.jsonl", "faults", "j21-report.json",
                 "j17-unclassified-report.json",
                 "j22-driver.json", "j24.json", "j26-history.json", "final-evidence", "report-snapshot",
-                "blockers-core", "blockers", "upgrade-commands.jsonl", "upgrade-evidence",
+                "blockers-core", "blockers", "blockers-evidence", "upgrade-commands.jsonl", "upgrade-evidence",
                 "upgrade-rc-subset-details", "rc-evidence", "rc-subset-command.json", "failure-evidence")
             for root in owned_roots:
                 files = {}

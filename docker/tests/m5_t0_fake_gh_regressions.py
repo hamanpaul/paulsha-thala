@@ -14,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_GH = ROOT / "docker/tests/fixtures/m5-t0/fake_gh.py"
 FIXTURE = ROOT / "docker/tests/fixtures/m5-t0/gh-fixture.json"
-REPOSITORY = "m5-t0/fixture"
+REPOSITORY = "hamanpaul/paulsha-thala"
 
 
 class FakeGhRegressionTests(unittest.TestCase):
@@ -61,17 +61,17 @@ class FakeGhRegressionTests(unittest.TestCase):
             "--state", "all", "--limit", "100", "--json", "number",
         )
         self.assertEqual(cohort.returncode, 0, cohort.stderr)
-        self.assertEqual(json.loads(cohort.stdout), [{"number": 701}, {"number": 702}, {"number": 703}])
+        self.assertEqual(json.loads(cohort.stdout), [{"number": n} for n in range(1, 13)])
         self.assertEqual(control.returncode, 0, control.stderr)
         self.assertEqual(json.loads(control.stdout), [{"number": 801}])
         self.assertEqual([row["accepted"] for row in self.calls()], [True, True])
 
     def test_issue_get_returns_headers_and_fixture_body(self):
-        result = self.run_gh("api", "-i", f"repos/{REPOSITORY}/issues/701")
+        result = self.run_gh("api", "-i", f"repos/{REPOSITORY}/issues/1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("HTTP/1.1 200 OK\n"))
         body = result.stdout.split("\n\n", 1)[1]
-        self.assertEqual(json.loads(body)["number"], 701)
+        self.assertEqual(json.loads(body)["number"], 1)
         self.assertTrue(self.calls()[0]["accepted"])
 
     def test_formal_worker_include_argv_returns_parser_complete_issue(self):
@@ -81,7 +81,7 @@ class FakeGhRegressionTests(unittest.TestCase):
             for key in ("PATH", "GH_TOKEN", "THALA_FAKE_GH_SCENARIO", "THALA_FAKE_GH_LOG")
         }
         result = subprocess.run(
-            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/1"],
             check=False, capture_output=True, text=True, env=formal_env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -90,7 +90,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         self.assertEqual(issue["repository_url"], f"https://api.github.com/repos/{REPOSITORY}")
         self.assertEqual(issue["created_at"], "2026-01-02T03:04:05Z")
         self.assertEqual(issue["user"]["login"], "m5-t0-fixture")
-        self.assertEqual(self.calls()[0]["argv"], ["api", "--include", f"repos/{REPOSITORY}/issues/701"])
+        self.assertEqual(self.calls()[0]["argv"], ["api", "--include", f"repos/{REPOSITORY}/issues/1"])
         self.assertTrue(self.calls()[0]["accepted"])
 
     def test_commit_tip_supports_host_jq_shape(self):
@@ -113,7 +113,7 @@ class FakeGhRegressionTests(unittest.TestCase):
             "issue", "list", "--repo", "example/other", "--label", "m5-cohort",
             "--state", "open", "--limit", "100", "--json", "number",
         )
-        no_token = self.run_gh("api", "-i", f"repos/{REPOSITORY}/issues/701", token=False)
+        no_token = self.run_gh("api", "-i", f"repos/{REPOSITORY}/issues/1", token=False)
         self.assertEqual(wrong_repo.returncode, 70)
         self.assertEqual(no_token.returncode, 70)
         self.assertEqual([row["accepted"] for row in self.calls()], [False, False])
@@ -126,7 +126,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         env = self.env.copy()
         env["M5_T0_FAKE_GH_FIXTURE"] = str(broken)
         result = subprocess.run(
-            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/1"],
             check=False, capture_output=True, text=True, env=env,
         )
         self.assertEqual(result.returncode, 70)
@@ -140,7 +140,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         env = self.env.copy()
         env["THALA_FAKE_GH_LOG"] = str(link)
         result = subprocess.run(
-            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/1"],
             check=False, capture_output=True, text=True, env=env,
         )
         self.assertEqual(result.returncode, 70)
@@ -154,14 +154,14 @@ class FakeGhRegressionTests(unittest.TestCase):
             env = self.env.copy()
             env["THALA_FAKE_GH_LOG"] = bad_path
             result = subprocess.run(
-                ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+                ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/1"],
                 check=False, capture_output=True, text=True, env=env,
             )
             self.assertEqual(result.returncode, 70)
         env = self.env.copy()
         env.pop("THALA_FAKE_GH_SCENARIO")
         result = subprocess.run(
-            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/701"],
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/issues/1"],
             check=False, capture_output=True, text=True, env=env,
         )
         self.assertEqual(result.returncode, 70)
@@ -182,7 +182,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         spec.loader.exec_module(module)
         with mock.patch.dict(os.environ, env, clear=True):
             with mock.patch.object(Path, "read_text", side_effect=AssertionError("fixture read before path rejection")):
-                result = module.main(["api", "--include", f"repos/{REPOSITORY}/issues/701"])
+                result = module.main(["api", "--include", f"repos/{REPOSITORY}/issues/1"])
         self.assertEqual(result, 70)
         self.assertEqual(len(self.calls()), 1)
         self.assertFalse(self.calls()[0]["accepted"])
@@ -200,7 +200,7 @@ class FakeGhRegressionTests(unittest.TestCase):
         spec.loader.exec_module(module)
         with mock.patch.dict(os.environ, env, clear=True):
             with mock.patch.object(Path, "read_text", side_effect=AssertionError("fixture read before path rejection")):
-                result = module.main(["api", "--include", f"repos/{REPOSITORY}/issues/701"])
+                result = module.main(["api", "--include", f"repos/{REPOSITORY}/issues/1"])
         self.assertEqual(result, 70)
         self.assertEqual(len(self.calls()), 1)
         self.assertFalse(self.calls()[0]["accepted"])

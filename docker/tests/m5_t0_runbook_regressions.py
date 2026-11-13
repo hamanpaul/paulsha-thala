@@ -1,5 +1,6 @@
 """Raw runbook argv regressions for the T0 report journey."""
 
+import json
 from pathlib import Path
 import re
 import shlex
@@ -20,6 +21,17 @@ def report_argv_for(journey: str) -> list[str]:
 
 
 class T0RunbookReportArgvRegressions(unittest.TestCase):
+    def test_r13_freeze_and_fake_gh_share_offline_source_identity_and_supply(self):
+        fixtures = RUNBOOK.parents[2] / "docker/tests/fixtures/m5-t0"
+        freeze = json.loads((fixtures / "freeze-template.json").read_text())
+        gh = json.loads((fixtures / "gh-fixture.json").read_text())
+        self.assertEqual(freeze["source_repo"], "hamanpaul/paulsha-thala")
+        self.assertEqual(freeze["target_repo"], gh["repository"])
+        cohort = {row["number"] for row in gh["cohort"]}
+        self.assertGreaterEqual(len(cohort), freeze["min_cohort_items"] + freeze["skip_cap"])
+        self.assertTrue(cohort.isdisjoint(row["number"] for row in gh["control"]))
+        self.assertTrue(all(str(number) in gh["issues"] for number in cohort))
+
     def test_j21_raw_argv_selects_cohort_report_and_checks_clean_bypass(self):
         argv = report_argv_for("J21 push／bypass")
 

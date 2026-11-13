@@ -75,6 +75,9 @@ def authorize_docker(runtime: Runtime, args: tuple[str, ...] | list[str]) -> Non
             raise AdapterError("Docker exec 缺少目標或命令")
         container(rest[0])
         return
+    if command == "inspect" and len(rest) == 3 and rest[:2] == ["--type", "container"]:
+        container(rest[2])
+        return
     if command in {"inspect", "logs"}:
         rest = options(rest, {"--format"} if command == "inspect" else {"--since", "--tail"}, set())
         if len(rest) != 1:
@@ -445,7 +448,8 @@ exit "$status"
                      "chmod", "0555", "/claim/m5-t0/bin/pi")
         self._docker("exec", "--user", "0", self.runtime.name,
                      "mkdir", "-p", "/claim/m5-t0/credentials/claude")
-        credential_file = self.runtime.host_root / "t0-fake-claude-credentials.json"
+        credential_file = self.runtime.creds_dir / "claude" / ".credentials.json"
+        credential_file.parent.mkdir(parents=True, exist_ok=True)
         credential_file.write_text('{"t0_fixture":true}\n', encoding="utf-8")
         self._docker("cp", str(credential_file),
                      f"{self.runtime.name}:/claim/m5-t0/credentials/claude/.credentials.json")
@@ -483,9 +487,9 @@ exit "$status"
             raise AdapterError("image default daemon config 無效") from error
         config = _configure_fake_runtime(config)
         config["repo_id"] = "hamanpaul/paulsha-thala"
-        config.setdefault("paths", {})["skills_root"] = "/claim/m5-t0/skills"
-        config["paths"]["credential_source_dir"] = "/claim/m5-t0/credentials"
-        config["paths"]["credential_source_home"] = "/claim/m5-t0/credentials"
+        config.setdefault("paths", {})["skills_root"] = "/skills/current"
+        config["paths"]["credential_source_dir"] = "/run/thala-cred-src"
+        config["paths"]["credential_source_home"] = "/run/thala-cred-src"
         inherited = config.setdefault("inherited_env", {})
         inherited.pop("THALA_FAKE_AS", None)
         inherited["THALA_FAKE_SCENARIO"] = "/claim/m5-t0/discovery.json"
@@ -537,22 +541,21 @@ exit "$status"
         if (probe.returncode or not Path(probe.stdout.strip()).resolve().is_relative_to(
                 self.runtime.run_root.resolve())):
             raise AdapterError("來源 snapshot git-dir 未位於本 run")
-        fetched = git(source_repo, "fetch", "--no-tags", str(repo_root), "HEAD:refs/heads/source")
+        rehearsal_branch = os.environ.get(
+            "THALA_T0_REHEARSAL_BRANCH", "wt/m5-core/m5-t0-rehearsal-base")
+        rehearsal_ref = "refs/heads/" + rehearsal_branch
+        valid = git(source_repo, "check-ref-format", rehearsal_ref)
+        if not rehearsal_branch or valid.returncode:
+            raise AdapterError("THALA_T0_REHEARSAL_BRANCH 分支格式無效")
+        fetched = git(source_repo, "fetch", "--no-tags", str(repo_root),
+                      rehearsal_ref + ":refs/heads/rehearsal")
         if fetched.returncode:
-            raise AdapterError("無法匯入本 run 的 image source tree repo snapshot")
-        rehearsal_ref = "refs/heads/wt/m5-core/m5-t0-rehearsal-base"
-        exists = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", rehearsal_ref],
-                                env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        if exists.returncode == 0:
-            fetched = git(source_repo, "fetch", "--no-tags", str(repo_root),
-                          rehearsal_ref + ":refs/heads/rehearsal")
-            if fetched.returncode:
-                raise AdapterError("無法匯入指定 rehearsal base")
-        history = git(source_repo, "log", "--all", "--format=%H %T")
+            raise AdapterError(f"無法匯入指定 rehearsal 分支：{rehearsal_branch}")
+        history = git(source_repo, "log", "refs/heads/rehearsal", "--format=%H %T")
         base_commit = next((line.split()[0] for line in history.stdout.splitlines()
                             if len(line.split()) == 2 and line.split()[1] == source_tree), None)
         if history.returncode or not base_commit:
-            raise AdapterError("本 run repo snapshot 不包含 image source tree")
+            raise AdapterError("指定 rehearsal 分支歷史不包含 image source tree")
         fixture_repo = self.runtime.run_root / "fixture-repo"
         fixture_repo.mkdir(mode=0o700)
         initialized = subprocess.run(["git", "init", str(fixture_repo)], env=git_env,
@@ -613,8 +616,9 @@ exit "$status"
                      "mkdir", "-p", "/claim/m5-t0")
         self._docker("cp", str(self.runtime.host_root / "skills"),
                      f"{self.runtime.name}:/claim/m5-t0")
-        self._docker("exec", "--user", "0", self.runtime.name,
-                     "chmod", "-R", "a+rX", "/claim/m5-t0/skills")
+        for path in self.runtime.skills_dir.rglob("*"):
+            if not path.is_symlink():
+                path.chmod(0o755 if path.is_dir() else 0o644)
 
         self._recreate_runtime_with_fixture_config()
         reload = self.cli("reload")
@@ -656,7 +660,7 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         if set(branches) != {"m5-trial", "m5-inject"} or len(set(branches.values())) != 1:
             raise AdapterError("受管 repo branches 不存在或未共用 fixture base tip")
         self._docker("exec", "--user", "0", self.runtime.name,
-                     "test", "-f", "/claim/m5-t0/skills/current/.complete")
+                     "test", "-f", "/skills/current/.complete")
         list_digest = _skill_list_digest(entries)
         return {"skill_snapshot_id": rows[0]["snapshot_id"], "branch_tips": branches,
                 "skill_generation_complete": True, "skill_list_digest": list_digest}
@@ -778,6 +782,10 @@ print(json.dumps({"rows":rows}, sort_keys=True))
             ("THALA_CLAUDE_BIN", "/claim/m5-t0/bin/claude"),
             ("THALA_PI_BIN", "/claim/m5-t0/bin/pi"),
         ))
+        curl_target = self._docker("exec", "--user", "0", self.runtime.name,
+                                   "readlink", "/usr/local/bin/curl").decode("utf-8").strip()
+        if curl_target != "/claim/m5-t0/bin/curl":
+            raise AdapterError("rehearsal image 缺少 R24 claim curl 接線")
 
     def release_harness(self) -> None:
         if not self._scenario_ready:

@@ -38,12 +38,17 @@ def claim_inputs() -> tuple[list[dict], dict]:
     template = json.loads((FIXTURES / "cohort-claim.json").read_text(encoding="utf-8"))
     coverage = json.loads((FIXTURES / "coverage-claim.json").read_text(encoding="utf-8"))
     cohort = []
-    for claim_id in COHORT_IDS:
+    for index, claim_id in enumerate(COHORT_IDS, start=1):
         item = copy.deepcopy(template)
         item["claim"] = claim_id
+        item["issue"] = str(index)
         item["spec"]["id"] = "spec-" + claim_id
         item["budget"]["id"] = "budget-" + claim_id
         item["budget"]["owner"]["claim"] = claim_id
+        # T0 must hold all three submitted roots open together. This is a
+        # T0-only authorization limit; the shipped T1 fixture remains frozen.
+        item["authorization"]["max_concurrent_jobs_global"] = 3
+        item["authorization"]["max_concurrent_jobs_per_subscription"] = 3
         cohort.append(item)
     return cohort, coverage
 
@@ -57,7 +62,8 @@ def validate_claim_inputs(cohort: list[dict], coverage: dict) -> None:
     if coverage.get("claim") != COVERAGE_ID:
         raise WorkloadError("coverage claim ID 不符")
     workflow = coverage.get("workflow", {})
-    if workflow == "satisfy_until_done" or workflow.get("kind") == "satisfy_until_done":
+    if (workflow == "satisfy_until_done"
+            or isinstance(workflow, dict) and workflow.get("kind") == "satisfy_until_done"):
         raise WorkloadError("coverage claim 不得使用 SatisfyUntilDone")
 
 
@@ -66,6 +72,20 @@ def _require_rows(snapshot: dict, key: str) -> list[dict]:
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise WorkloadError(f"唯讀觀測缺少有效的 {key}")
     return rows
+
+
+def _json_payload(output: str, action: str) -> dict:
+    """Parse JSON from thala-ctl's documented verdict wrapper output."""
+    start = output.find("{")
+    if start < 0:
+        raise WorkloadError(f"{action} 缺少 JSON payload")
+    try:
+        value, _ = json.JSONDecoder().raw_decode(output[start:])
+    except json.JSONDecodeError as error:
+        raise WorkloadError(f"{action} JSON payload 無效") from error
+    if not isinstance(value, dict):
+        raise WorkloadError(f"{action} JSON payload 必須是 object")
+    return value
 
 
 def assert_shared_active(snapshot: dict) -> None:
@@ -124,6 +144,14 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
         raise WorkloadError("run_id 格式不合法")
     cohort, coverage = claim_inputs()
     validate_claim_inputs(cohort, coverage)
+    freeze_output = port.cli("trial", "freeze", "status")
+    freeze_match = re.search(r"\bfreeze=([0-9a-f]{64})", freeze_output)
+    if not freeze_match:
+        raise WorkloadError("未讀回有效的 active freeze digest")
+    freeze_digest = freeze_match.group(1)
+    for item in cohort:
+        item["authorization"]["measurement_freeze"] = freeze_digest
+    coverage["authorization"]["measurement_freeze"] = freeze_digest
     for item in cohort:
         port.stage_json(f"/claim/m5-t0/{item['claim']}.json", item)
     port.stage_json(f"/claim/m5-t0/{COVERAGE_ID}.json", coverage)
@@ -132,8 +160,8 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
     lane_result = port.cli("trial", "lane", "open", "--kind", "coverage",
                            "--reason", f"T0 {run_id} coverage workload",
                            "--signoff", "m5-t0-owner")
-    lane = json.loads(lane_result)
-    lane_id = lane.get("lane_id")
+    lane_match = re.search(r"\blane=([A-Za-z0-9._-]+)", lane_result)
+    lane_id = lane_match.group(1) if lane_match else None
     if not isinstance(lane_id, str) or not lane_id:
         raise WorkloadError("coverage lane open 未回報 lane_id")
 

@@ -540,7 +540,11 @@ exit "$status"
         fetched = git(source_repo, "fetch", "--no-tags", str(repo_root), "HEAD:refs/heads/source")
         if fetched.returncode:
             raise AdapterError("無法匯入本 run 的 image source tree repo snapshot")
-        rehearsal_ref = "refs/heads/wt/m5-core/m5-t0-rehearsal-base"
+        rehearsal_branch = os.environ.get(
+            "THALA_T0_REHEARSAL_BRANCH", "wt/m5-core/m5-t0-rehearsal-base")
+        if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal-[A-Za-z0-9._-]+", rehearsal_branch):
+            raise AdapterError("T0 rehearsal branch 不符合專用隔離命名")
+        rehearsal_ref = "refs/heads/" + rehearsal_branch
         exists = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", rehearsal_ref],
                                 env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if exists.returncode == 0:

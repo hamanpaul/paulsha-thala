@@ -5,7 +5,16 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY G
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 base="${1:-HEAD}"
-branch=wt/m5-core/m5-t0-rehearsal-base
+branch="${2:-wt/m5-core/m5-t0-rehearsal-base}"
+image_tag="${3:-${THALA_T0_IMAGE_TAG:-thala-ci-test:t0-rehearsal}}"
+[[ "$branch" =~ ^wt/m5-core/m5-t0-rehearsal-[A-Za-z0-9._-]+$ ]] || {
+  echo 'rehearsal branch must use the dedicated T0 rehearsal namespace' >&2
+  exit 2
+}
+[[ "$image_tag" =~ ^[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+$ ]] || {
+  echo 'rehearsal image tag is invalid' >&2
+  exit 2
+}
 base="$(git rev-parse "$base^{commit}")"
 mkdir -p target/m5-t0-04
 scratch="$(mktemp -d "$repo_root/target/m5-t0-04/rehearsal-index.XXXXXX")"
@@ -57,7 +66,7 @@ else
   git branch "$branch" "$commit"
 fi
 unset GIT_INDEX_FILE
-printf 'commit=%s\nsource_tree=%s\nbranch=%s\n' "$commit" "$tree" "$branch"
+printf 'commit=%s\nsource_tree=%s\nbranch=%s\nimage_tag=%s\n' "$commit" "$tree" "$branch" "$image_tag"
 # Clone inside this worktree; do not check out or modify a sibling worktree.
 build_dir="$repo_root/target/m5-t0-04/rehearsal-build-$commit"
 if [[ ! -e "$build_dir" ]]; then
@@ -68,5 +77,5 @@ fi
 if [[ "${THALA_T0_BUILD_IMAGE:-0}" == 1 ]]; then
   build_home="$repo_root/target/m5-t0-04/build-home"
   mkdir -p "$build_home/docker-config"
-  (cd "$build_dir"; HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" bash docker/build.sh --target ci-test --tag thala-ci-test:t0-rehearsal)
+  (cd "$build_dir"; HOME="$build_home" DOCKER_CONFIG="$build_home/docker-config" bash docker/build.sh --target ci-test --tag "$image_tag")
 fi

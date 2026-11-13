@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import copy
+import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 import traceback
@@ -11,10 +14,28 @@ import traceback
 source = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source / "docker/tests"))
 from m5_t0_adapter import RuntimeAdapter
-from m5_t0_envelope import (automatic_suspend_resume, manual_suspend_resume,
-                            simulated_over_limit_sample)
+from m5_t0_envelope import (automatic_suspend_resume, external_exhaustion_resume,
+                            manual_suspend_resume, simulated_over_limit_sample)
 from m5_t0_runtime import Runtime
 from m5_t0_workload import run_workload
+
+REHEARSAL_IMAGE = "thala-ci-test:t0-rehearsal-11"
+REHEARSAL_BRANCH = "wt/m5-core/m5-t0-rehearsal-11"
+
+
+def _assert_gates(port: RuntimeAdapter, *, open_: bool) -> None:
+    query = '''import json, sqlite3
+db = sqlite3.connect("file:/state/state.db?mode=ro", uri=True)
+rows = db.execute("""SELECT
+  NOT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL),
+  NOT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason<>'intake_closed' AND closed_seq IS NULL)
+""").fetchone()
+print(json.dumps({"intake_open": bool(rows[0]), "dispatch_open": bool(rows[1])}))
+'''
+    state = json.loads(port._docker("exec", "--user", "0", port.runtime.name,
+                                    "python3", "-I", "-c", query).decode("utf-8"))
+    if state["intake_open"] is not open_ or state["dispatch_open"] is not open_:
+        raise RuntimeError("閘門狀態與 external_exhaustion journey 預期不符")
 
 
 def install_freeze_with_snapshot(adapter: RuntimeAdapter, *, source_tree: str,
@@ -54,15 +75,136 @@ def cleanup_acceptance(runtime: Runtime, result: dict) -> None:
         result["passed"] = False
 
 
+def _budget_api_create(adapter: RuntimeAdapter, limit: int) -> str:
+    """Use the product CLI to model the fake Vertex account fact; keep Docker guarded."""
+    adapter._verify()
+    env = dict(adapter.runtime.docker_env)
+    env.update(adapter.runtime.temporary_environment())
+    env["PATH"] = f"{adapter._guard_dir()}:{env.get('PATH', '/usr/bin:/bin')}"
+    command = [adapter.thala_ctl, "exec", "budget", "api", "create",
+               "--profile", "google-vertex", "--limit", str(limit)]
+    output = subprocess.run(command, env=env, capture_output=True, text=True,
+                            encoding="utf-8", timeout=60)
+    if output.returncode:
+        raise RuntimeError("T0 fake Vertex quota CLI failed: " + output.stderr[-800:])
+    return output.stdout
+
+
+def _external_probe_claims(adapter: RuntimeAdapter, freeze: dict) -> tuple[str, str]:
+    """Stage two real, isolated claims with separate fake harness barriers."""
+    fixtures = source / "docker/tests/fixtures/m5-t0"
+    template = json.loads((fixtures / "cohort-claim.json").read_text(encoding="utf-8"))
+    plan_template = json.loads((source / "docker/tests/fixtures/wp9-plan.json").read_text(encoding="utf-8"))
+    from m5_t0_adapter import SATISFY_UNTIL_DONE_IDENTITY
+
+    ids = ("m5-t0-external-exhaustion", "m5-t0-external-recovery")
+    for suffix, claim_id in zip(("exhaustion", "recovery"), ids, strict=True):
+        claim = copy.deepcopy(template)
+        claim["claim"] = claim_id
+        claim["issue"] = None
+        claim["spec"]["id"] = "spec-" + claim_id
+        claim["spec"]["goal"] = f"T0 external exhaustion probe {suffix}"
+        claim["authorization"]["measurement_freeze"] = freeze["freeze_digest"]
+        claim["authorization"]["max_concurrent_jobs_global"] = 8
+        claim["authorization"]["max_concurrent_jobs_per_subscription"] = 8
+        claim["budget"]["id"] = "budget-" + claim_id
+        claim["budget"]["owner"]["claim"] = claim_id
+        adapter.stage_json(f"/claim/m5-t0/{claim_id}.json", claim)
+
+        plan = copy.deepcopy(plan_template)
+        plan.update(claim=claim_id, id="plan-" + claim_id,
+                    workflow=SATISFY_UNTIL_DONE_IDENTITY,
+                    skill_list_digest=adapter._verify_j2_readiness()["skill_list_digest"])
+        plan["acceptance_mapping"]["AC-3"] = {"stage": "integration-gate"}
+        adapter.stage_json(f"/claim/m5-t0/plans/m5-t0-external-{suffix}.json", plan)
+    return ids
+
+
+def _latest_claude_quota(adapter: RuntimeAdapter) -> dict | None:
+    query = '''import json, sqlite3
+db = sqlite3.connect("file:/state/state.db?mode=ro", uri=True)
+rows = db.execute("SELECT body_json FROM snapshots WHERE kind='quota' ORDER BY observed_seq DESC").fetchall()
+for (raw,) in rows:
+    try:
+        body = json.loads(raw).get("quota", {})
+    except (TypeError, json.JSONDecodeError):
+        continue
+    model = body.get("agent_model", {})
+    if model.get("harness") == "claude" and model.get("model") == "claude-haiku-5-5":
+        print(json.dumps(body, sort_keys=True)); break
+'''
+    raw = adapter._docker("exec", "--user", "0", adapter.runtime.name,
+                          "python3", "-I", "-c", query).decode("utf-8").strip()
+    return json.loads(raw) if raw else None
+
+
+def run_external_exhaustion_journey(adapter: RuntimeAdapter, freeze: dict) -> dict:
+    """Harvest exhausted and recovered fake account events around formal suspend/resume."""
+    exhaustion_id, recovery_id = _external_probe_claims(adapter, freeze)
+    # The frozen NoCopilot roster has both Claude Haiku and Pi builders. Claude is
+    # exhausted through the fake harness's harvested rate_limit_event; Pi's fake
+    # account fact is the formally versioned T0 API budget observation.
+    vertex_exhausted = _budget_api_create(adapter, 0)
+    if "剩餘：0" not in vertex_exhausted:
+        raise RuntimeError("T0 Vertex fake account fact was not recorded as exhausted")
+    for claim_id in (exhaustion_id, recovery_id):
+        adapter.cli("submit", "--file", f"/claim/m5-t0/{claim_id}.json")
+
+    adapter._docker("exec", "--user", "0", adapter.runtime.name,
+                    "touch", "/claim/m5-t0/external-exhaustion-release")
+    deadline = time.monotonic() + 180
+    exhausted_status = ""
+    exhausted_quota = None
+    while time.monotonic() < deadline:
+        exhausted_quota = _latest_claude_quota(adapter)
+        if exhausted_quota and exhausted_quota.get("weekly_remaining_pct") == 0:
+            exhausted_status = adapter.cli("trial", "envelope", "status",
+                                           "--control-group-stdin", input_text="[]")
+            if "condition=suspended" in exhausted_status and "external_exhaustion" in exhausted_status:
+                break
+        time.sleep(1)
+    else:
+        raise RuntimeError("harvest 後未由完整凍結 builder roster 觸發 external_exhaustion")
+    _assert_gates(adapter, open_=False)
+
+    vertex_restored = _budget_api_create(adapter, 72000)
+    if "剩餘：72000" not in vertex_restored:
+        raise RuntimeError("T0 Vertex fake account restoration was not recorded")
+    adapter._docker("exec", "--user", "0", adapter.runtime.name,
+                    "touch", "/claim/m5-t0/external-recovery-release")
+    deadline = time.monotonic() + 180
+    restored_quota = None
+    while time.monotonic() < deadline:
+        restored_quota = _latest_claude_quota(adapter)
+        if restored_quota and restored_quota.get("weekly_remaining_pct", 0) > 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("recovery rate_limit_event 未經 harvest 寫入 quota snapshot")
+
+    path = external_exhaustion_resume(
+        adapter, expected_envelope=freeze["envelope"], exhausted_samples=[],
+        restored_samples=[], expected_freeze=freeze, observed_status=exhausted_status)
+    path.update({"exhaustion_claim": exhaustion_id, "recovery_claim": recovery_id,
+                 "fake_vertex_exhaustion": vertex_exhausted.strip(),
+                 "fake_vertex_restoration": vertex_restored.strip(),
+                 "harvested_exhausted_quota": exhausted_quota,
+                 "harvested_restored_quota": restored_quota,
+                 "source": "t0-fake-account-quota-not-t1-t2"})
+    return path
+
+
 def main() -> int:
     run_id = "11-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    runtime = Runtime(run_id)
+    runtime = Runtime(run_id, image=REHEARSAL_IMAGE)
     artifact = source / "target/m5-t0-11/acceptance.json"
     artifact.parent.mkdir(parents=True, exist_ok=True)
     result = {"source": "t0-fake-external-observations-not-t1-t2", "run_id": run_id,
-              "passed": False, "paths": []}
+              "passed": False, "paths": [], "image": REHEARSAL_IMAGE,
+              "rehearsal_branch": REHEARSAL_BRANCH}
     try:
         runtime.create()
+        os.environ["THALA_T0_REHEARSAL_BRANCH"] = REHEARSAL_BRANCH
         adapter = RuntimeAdapter(runtime, thala_ctl=source / "scripts/container/thala-ctl")
         adapter.install_harness_scenario()
         freeze, frozen = install_freeze_with_snapshot(
@@ -91,6 +233,7 @@ def main() -> int:
             "claims": len(workload.get("claims", [])),
             "jobs": len(workload.get("jobs", [])),
         }
+        result["paths"].append(run_external_exhaustion_journey(adapter, frozen))
         result["paths"].append(automatic_suspend_resume(
             adapter, expected_envelope=frozen["envelope"], over_limit_samples=over,
             restored_samples=[], expected_freeze=frozen))
@@ -101,15 +244,9 @@ def main() -> int:
             "for r in d.execute('SELECT span_id,cause,started_unix,ended_unix "
             "FROM suspension_spans ORDER BY started_unix,span_id')]))"
         ).decode("utf-8").strip()
-        # T0-03 fixture only seeds readiness/available-quota observations. It has
-        # no store API for a fake account-exhaustion signal, so do not synthesize
-        # product state with direct SQL or claim this third path passed.
-        result["external_exhaustion"] = {
-            "passed": False,
-            "blocked_by": "T0 fixture has no supported account-exhaustion fact injection API",
-            "needed": "fixture store API to seed quota=0 or weekly_quota_exhausted, then restore it",
-        }
-        raise RuntimeError("F-T0-4 external_exhaustion 路徑缺少受支援的 fake 帳號事實注入介面")
+        result["external_exhaustion"] = result["paths"][-2]
+        result["passed"] = len(result["paths"]) == 3 and all(
+            path.get("recovered", path.get("resume_ends_old_span")) for path in result["paths"])
     except Exception as error:
         result["error"] = str(error)
         result["traceback"] = traceback.format_exc()

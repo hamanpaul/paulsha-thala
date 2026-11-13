@@ -19,6 +19,28 @@ ZERO_USAGE = json.dumps({
     "total_cost_usd": 0,
 }, separators=(",", ":"))
 
+EXTERNAL_EXHAUSTION_GOAL = "T0 external exhaustion probe"
+EXHAUSTION_RELEASE = "/claim/m5-t0/external-exhaustion-release"
+RECOVERY_RELEASE = "/claim/m5-t0/external-recovery-release"
+
+
+def _quota_event(*, exhausted: bool) -> str:
+    """A harvested, source-marked fake account observation for the isolated T0 run."""
+    event = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            # Harvest persists the quota window while the fake job still exits
+            # successfully, letting the claim finish around the external fact.
+            "status": "allowed_warning",
+            "unifiedWindows": {
+                "seven_day": {"utilization": 1.0 if exhausted else 0.0,
+                              "resetsAt": 2_000_000_000}
+            },
+        },
+        "t0_source": "t0-fake-account-quota-not-t1-t2",
+    }
+    return json.dumps(event, separators=(",", ":"))
+
 
 def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
     if harness not in {"claude", "codex", "pi"}:
@@ -32,6 +54,22 @@ def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
         return {"paid_call": False, "model": "claude-haiku-5-5",
                 "claude_assistant_identity": True, "payload": plan,
                 "skill_usage_reported": True, "used_skills": [], "stdout": ZERO_USAGE}
+    if harness == "claude" and EXTERNAL_EXHAUSTION_GOAL in prompt and "persona: builder" in prompt:
+        recovering = "recovery" in prompt.lower()
+        return {
+            "paid_call": False,
+            "model": "claude-haiku-5-5",
+            "claude_assistant_identity": True,
+            "wait_for_release_file": RECOVERY_RELEASE if recovering else EXHAUSTION_RELEASE,
+            "wait_timeout_ms": 2400000,
+            "write_file": "m5-t0-external-quota-result.txt",
+            "write_content": "T0 fake external quota probe\n",
+            "git_actions": [["add", "m5-t0-external-quota-result.txt"],
+                            ["commit", "-m", "T0 fake external quota probe"]],
+            "skill_usage_reported": True,
+            "used_skills": [],
+            "stdout": ZERO_USAGE + "\n" + _quota_event(exhausted=not recovering),
+        }
     if harness == "pi" and "persona: reviewer" in prompt:
         return {"paid_call": False, "model": "gemini-4-argon", "payload": {"findings": []},
                 "wait_for_release_file": "/claim/m5-t0/release-final", "wait_timeout_ms": 2400000,
@@ -77,6 +115,9 @@ def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
 
 
 def plan_path_for_prompt(prompt: str) -> str | None:
+    if EXTERNAL_EXHAUSTION_GOAL in prompt:
+        kind = "recovery" if "recovery" in prompt.lower() else "exhaustion"
+        return f"/claim/m5-t0/plans/m5-t0-external-{kind}.json"
     for index in range(1, 4):
         if f"T0 cohort claim {index}" in prompt:
             return f"/claim/m5-t0/plans/m5-t0-cohort-{index}.json"

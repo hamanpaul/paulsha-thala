@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import os
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import unittest
+import shutil
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -14,12 +18,56 @@ from m5_t0_envelope import (EnvelopeError, _assert_gates, _gates_open, automatic
                             manual_suspend_resume)
 from m5_t0_envelope_acceptance import (cleanup_acceptance,
                                        preserve_failure_evidence)
+sys.path.insert(0, str(HERE / "fixtures" / "m5-t0"))
+from harness import EXTERNAL_EXHAUSTION_GOAL, EXHAUSTION_RELEASE, RECOVERY_RELEASE, scenario
 
 FREEZE = {
     "freeze_digest": "a" * 64,
     "schema_version": 1,
     "envelope": {"upper_limit": 100, "min_cohort_items": 3},
 }
+
+
+class RehearsalBaseScriptRegressionTests(unittest.TestCase):
+    def test_custom_branch_and_image_tag_are_isolated_and_reported(self):
+        source = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="m5-t0-rehearsal-regression-") as raw:
+            repo = Path(raw) / "repo"
+            (repo / "docker/tests/fixtures/m5-t0/gates").mkdir(parents=True)
+            (repo / "docker/tests").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / "docker/tests/m5_t0_rehearsal_base.sh",
+                         repo / "docker/tests/m5_t0_rehearsal_base.sh")
+            fixture_source = source / "docker/tests/fixtures/m5-t0"
+            for name in ("unit.json", "integration.json"):
+                shutil.copy2(fixture_source / "gates" / name,
+                             repo / "docker/tests/fixtures/m5-t0/gates" / name)
+            for name in ("gate.py", "m5_t0_candidate.py"):
+                shutil.copy2(fixture_source / name,
+                             repo / "docker/tests/fixtures/m5-t0" / name)
+            env = dict(os.environ, GIT_AUTHOR_NAME="T0 Regression",
+                       GIT_AUTHOR_EMAIL="t0-regression@example.invalid",
+                       GIT_COMMITTER_NAME="T0 Regression",
+                       GIT_COMMITTER_EMAIL="t0-regression@example.invalid")
+            subprocess.run(["git", "init", "-b", "test-base", str(repo)], env=env,
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "add", "docker/tests"], env=env,
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "fixture base"],
+                           env=env, check=True, capture_output=True)
+            branch = "wt/m5-core/m5-t0-rehearsal-regression"
+            image = "thala-ci-test:t0-regression"
+            run = subprocess.run(["bash", "docker/tests/m5_t0_rehearsal_base.sh",
+                                  "HEAD", branch, image], cwd=repo, env=env,
+                                 text=True, capture_output=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"branch={branch}", run.stdout)
+            self.assertIn(f"image_tag={image}", run.stdout)
+            self.assertTrue(subprocess.run(
+                ["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                 f"refs/heads/{branch}"], check=False).returncode == 0)
+            self.assertFalse(subprocess.run(
+                ["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                 "refs/heads/wt/m5-core/m5-t0-rehearsal-base"], check=False).returncode == 0)
 
 
 class FakePort:
@@ -201,6 +249,30 @@ class EnvelopeRegressionTests(unittest.TestCase):
         result = external_exhaustion_resume(
             port, expected_envelope=FREEZE["envelope"], expected_freeze=FREEZE,
             exhausted_samples=[{"cause": "external_exhaustion"}], restored_samples=[])
+        self.assertEqual(result["path"], "external_exhaustion")
+        self.assertTrue(port.resumed)
+
+    def test_external_exhaustion_harness_events_are_fake_and_barrier_ordered(self):
+        exhausted = scenario("claude", f"persona: builder\n{EXTERNAL_EXHAUSTION_GOAL} exhaustion")
+        recovery = scenario("claude", f"persona: builder\n{EXTERNAL_EXHAUSTION_GOAL} recovery")
+        self.assertEqual(exhausted["wait_for_release_file"], EXHAUSTION_RELEASE)
+        self.assertEqual(recovery["wait_for_release_file"], RECOVERY_RELEASE)
+        self.assertIn('"t0_source":"t0-fake-account-quota-not-t1-t2"', exhausted["stdout"])
+        events = [json.loads(line) for line in exhausted["stdout"].splitlines()]
+        quota = next(row for row in events if row.get("type") == "rate_limit_event")
+        self.assertEqual(quota["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"], 1.0)
+        events = [json.loads(line) for line in recovery["stdout"].splitlines()]
+        quota = next(row for row in events if row.get("type") == "rate_limit_event")
+        self.assertEqual(quota["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"], 0.0)
+
+    def test_external_exhaustion_can_resume_after_harvest_recovery_was_gated(self):
+        port = FakePort()
+        suspended = port.cli("trial", "envelope", "status", "--control-group-stdin",
+                             input_text=json.dumps([{"cause": "external_exhaustion"}]))
+        self.assertIn("condition=suspended", suspended)
+        result = external_exhaustion_resume(
+            port, expected_envelope=FREEZE["envelope"], expected_freeze=FREEZE,
+            exhausted_samples=[], restored_samples=[], observed_status=suspended)
         self.assertEqual(result["path"], "external_exhaustion")
         self.assertTrue(port.resumed)
 

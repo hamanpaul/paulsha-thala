@@ -280,11 +280,15 @@ def automatic_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,
 def external_exhaustion_resume(port: EnvelopePort, *, expected_envelope: dict,
                                exhausted_samples: list[dict],
                                restored_samples: list[dict],
-                               expected_freeze: dict | None = None) -> dict:
+                               expected_freeze: dict | None = None,
+                               observed_status: str | None = None) -> dict:
     """Verify fake account exhaustion pauses independently of trial usage, then clears."""
     expected = expected_freeze or {"envelope": expected_envelope}
     digest_before, envelope_before = _freeze_identity(port, expected)
-    status = _status(port, exhausted_samples)
+    # The caller may have held a fake recovery job behind a barrier: first observe
+    # the exhausted account and close gates, then let harvest record restoration,
+    # and only then call resume with that already captured suspension response.
+    status = observed_status if observed_status is not None else _status(port, exhausted_samples)
     if "condition=suspended" not in status or not re.search(
             r"active_span=[^\s,]*:external_exhaustion", status):
         raise EnvelopeError("fake 帳號耗盡未觸發 external_exhaustion")

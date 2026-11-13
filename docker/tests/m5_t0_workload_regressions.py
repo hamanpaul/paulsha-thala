@@ -432,40 +432,55 @@ class WorkloadRegressions(unittest.TestCase):
         self.assertEqual(scenario["git_actions"][0], ["add", "m5-t0-coverage-result.txt"])
 
     def test_host_git_dir_override_cannot_redirect_fixture_ref_updates(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            run_root = root / "thala-m5-t0-git-env"
-            run_root.mkdir()
-            home = run_root / "home"
-            home.mkdir()
-            external = root / "external.git"
-            external.mkdir()
-            minimal_env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home),
-                           "LANG": os.environ.get("LANG", "C.UTF-8")}
-            repo_root = HERE.parents[1]
-            source_tree = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "HEAD^{tree}"], env=minimal_env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout.strip()
-            source_branch = subprocess.run(
-                ["git", "-C", str(repo_root), "symbolic-ref", "--short", "HEAD"], env=minimal_env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout.strip()
-            subprocess.run(["git", "init", "--bare", str(external)], env=minimal_env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            subprocess.run(["git", "--git-dir", str(external), "fetch", str(repo_root),
-                            "HEAD:refs/heads/m5-trial"], env=minimal_env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            before = subprocess.run(["git", "--git-dir", str(external), "show-ref"], env=minimal_env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout
-            runtime = SimpleNamespace(run_root=run_root, home=home, host_root=run_root / "host")
-            adapter = adapter_module.RuntimeAdapter(runtime, thala_ctl="/unused")
-            with mock.patch.dict(os.environ, {"GIT_DIR": str(external),
-                                              "GIT_WORK_TREE": str(root),
-                                              "THALA_T0_REHEARSAL_BRANCH": source_branch}):
-                bundle, _ = adapter._fixture_repo_bundle(source_tree)
-            after = subprocess.run(["git", "--git-dir", str(external), "show-ref"], env=minimal_env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout
-            self.assertTrue(bundle.is_file())
-            self.assertEqual(after, before)
+        for checkout_branch in ("wt/m5-core/m5-t0-11", "wt/m5-core/m5-t0"):
+            with self.subTest(checkout_branch=checkout_branch), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                run_root = root / "thala-m5-t0-git-env"
+                run_root.mkdir()
+                home = run_root / "home"
+                home.mkdir()
+                minimal_env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home),
+                               "LANG": os.environ.get("LANG", "C.UTF-8")}
+
+                def git(repo, *args):
+                    return subprocess.run(["git", "-C", str(repo), *args], env=minimal_env,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                          check=True, text=True).stdout.strip()
+
+                # Build the source history locally: neither the checkout's branch
+                # nor any shared repository refs participate in this regression.
+                source_repo = root / "source"
+                source_repo.mkdir()
+                git(source_repo, "init", "-b", checkout_branch)
+                (source_repo / "fixture.txt").write_text("T0 Git environment isolation fixture\n")
+                git(source_repo, "add", "fixture.txt")
+                git(source_repo, "-c", "user.name=T0 fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-m", "T0 fixture")
+                rehearsal_branch = "wt/m5-core/m5-t0-rehearsal-git-env"
+                git(source_repo, "branch", rehearsal_branch)
+                source_tree = git(source_repo, "rev-parse", "HEAD^{tree}")
+                source_refs = git(source_repo, "show-ref")
+                external = root / "external.git"
+                external.mkdir()
+                git(external, "init", "--bare")
+                git(external, "fetch", str(source_repo), "HEAD:refs/heads/m5-trial")
+                before = git(external, "show-ref")
+                runtime = SimpleNamespace(run_root=run_root, home=home, host_root=run_root / "host")
+                adapter = adapter_module.RuntimeAdapter(runtime, thala_ctl="/unused")
+                source_file = source_repo / "docker/tests/m5_t0_adapter.py"
+                with mock.patch.object(adapter_module, "__file__", str(source_file)), \
+                     mock.patch.dict(os.environ, {"GIT_DIR": str(external),
+                                                  "GIT_WORK_TREE": str(root),
+                                                  "THALA_T0_REHEARSAL_BRANCH": rehearsal_branch}):
+                    bundle, base = adapter._fixture_repo_bundle(source_tree)
+                self.assertTrue(bundle.is_file())
+                self.assertEqual(base, git(source_repo, "rev-parse", "HEAD"))
+                heads = git(run_root / "fixture-repo", "bundle", "list-heads", str(bundle))
+                self.assertEqual({line.split()[1] for line in heads.splitlines()},
+                                 {"HEAD", "refs/heads/m5-trial", "refs/heads/m5-inject"})
+                self.assertEqual(git(external, "show-ref"), before)
+                self.assertEqual(git(source_repo, "show-ref"), source_refs)
+                self.assertEqual(git(source_repo, "branch", "--show-current"), checkout_branch)
 
     def test_coverage_authorization_and_plan_require_formal_candidate_ref(self):
         _, coverage = workload.claim_inputs()

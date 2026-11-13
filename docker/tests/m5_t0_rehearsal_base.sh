@@ -5,10 +5,17 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY G
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 base="${1:-HEAD}"
-branch="${THALA_T0_REHEARSAL_BRANCH:-wt/m5-core/m5-t0-rehearsal-base}"
-image_tag="${THALA_T0_IMAGE_TAG:-thala-ci-test:t0-rehearsal}"
-[[ "$branch" =~ ^wt/m5-core/m5-t0-rehearsal(-base)?(-[a-z0-9-]+)?$ ]] || exit 2
-[[ "$image_tag" =~ ^thala-ci-test:t0-rehearsal(-[a-z0-9-]+)?$ ]] || exit 2
+# 位置參數優先（T0-11），其次環境變數（整合分支），最後才是共用預設。
+branch="${2:-${THALA_T0_REHEARSAL_BRANCH:-wt/m5-core/m5-t0-rehearsal-base}}"
+image_tag="${3:-${THALA_T0_IMAGE_TAG:-thala-ci-test:t0-rehearsal}}"
+[[ "$branch" =~ ^wt/m5-core/m5-t0-rehearsal-[a-z0-9-]+$ ]] || {
+  echo 'rehearsal branch must use the dedicated T0 rehearsal namespace' >&2
+  exit 2
+}
+[[ "$image_tag" =~ ^thala-ci-test:t0-rehearsal(-[a-z0-9-]+)?$ ]] || {
+  echo 'rehearsal image tag is invalid' >&2
+  exit 2
+}
 base="$(git rev-parse "$base^{commit}")"
 mkdir -p target/m5-t0-04
 scratch="$(mktemp -d "$repo_root/target/m5-t0-04/rehearsal-index.XXXXXX")"
@@ -60,7 +67,7 @@ else
   git branch "$branch" "$commit"
 fi
 unset GIT_INDEX_FILE
-printf 'commit=%s\nsource_tree=%s\nbranch=%s\n' "$commit" "$tree" "$branch"
+printf 'commit=%s\nsource_tree=%s\nbranch=%s\nimage_tag=%s\n' "$commit" "$tree" "$branch" "$image_tag"
 # Clone inside this worktree; do not check out or modify a sibling worktree.
 build_dir="$repo_root/target/m5-t0-04/rehearsal-build-$commit"
 if [[ ! -e "$build_dir" ]]; then

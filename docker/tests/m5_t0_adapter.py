@@ -141,9 +141,24 @@ def seed_create_argv(runtime: Runtime, args: list[str], helper: str, bundle: str
     return translated
 
 
-def guard_main(config_path: str, args: list[str]) -> int:
-    """Host CLI entry point using the same Runtime ownership and argv checks."""
-    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+def docker_guard_config(runtime: Runtime) -> dict:
+    """Snapshot the registered resources for either generated Docker guard."""
+    real_docker = shutil.which(runtime.docker)
+    if not real_docker:
+        raise AdapterError("找不到 Docker CLI")
+    config = {key: getattr(runtime, key) for key in (
+        "run_id", "owner_token", "image_id", "image_ref", "registered_containers",
+        "registered_volumes", "volume_mountpoints", "docker_env")}
+    config.update(docker=real_docker, temp_root=str(runtime.run_root.parent),
+                  user_home=str(runtime.user_home),
+                  fake_judgment_curl=str(runtime.fake_judgment_curl)
+                  if runtime.fake_judgment_curl else None,
+                  pending_creates=list(runtime.pending_creates.items()))
+    return config
+
+
+def docker_guard_runtime(config: dict) -> Runtime:
+    """Restore the shared registry and verify raw runtime ownership and mounts."""
     runtime = Runtime(config["run_id"], temp_root=config["temp_root"], docker=config["docker"],
                       env=config["docker_env"], user_home=config["user_home"], image=config["image_ref"])
     for key in ("owner_token", "image_id", "registered_containers", "registered_volumes",
@@ -153,6 +168,13 @@ def guard_main(config_path: str, args: list[str]) -> int:
     if config["fake_judgment_curl"]:
         runtime.fake_judgment_curl = Path(config["fake_judgment_curl"])
     runtime.verify_runtime_inspect()
+    return runtime
+
+
+def guard_main(config_path: str, args: list[str]) -> int:
+    """Host CLI entry point using the same Runtime ownership and argv checks."""
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    runtime = docker_guard_runtime(config)
     if args == ["volume", "inspect", "thala-git"] and config.get("seed_helper"):
         args = ["volume", "inspect", runtime.volumes["git"]]
     if args[:1] == ["run"]:
@@ -368,18 +390,8 @@ class RuntimeAdapter:
 
     def _guard_dir(self, *, seed_helper: str | None = None, seed_bundle: str | None = None) -> str:
         self._docker_guard.mkdir(parents=True, exist_ok=True, mode=0o700)
-        real_docker = shutil.which(self.runtime.docker)
-        if not real_docker:
-            raise AdapterError("找不到 Docker CLI")
-        config = {key: getattr(self.runtime, key) for key in (
-            "run_id", "owner_token", "image_id", "image_ref", "registered_containers",
-            "registered_volumes", "volume_mountpoints", "docker_env")}
-        config.update(docker=real_docker, temp_root=str(self.runtime.run_root.parent),
-                      user_home=str(self.runtime.user_home),
-                      fake_judgment_curl=str(self.runtime.fake_judgment_curl)
-                      if self.runtime.fake_judgment_curl else None,
-                      pending_creates=list(self.runtime.pending_creates.items()),
-                      seed_helper=seed_helper, seed_bundle=seed_bundle)
+        config = docker_guard_config(self.runtime)
+        config.update(seed_helper=seed_helper, seed_bundle=seed_bundle)
         config_path = self._docker_guard / "config.json"
         config_path.write_text(json.dumps(config, sort_keys=True) + "\n", encoding="utf-8")
         script = f'''#!/usr/bin/env python3
@@ -551,6 +563,8 @@ exit "$status"
         default_branch = "wt/m5-core/m5-t0-rehearsal-base"
         rehearsal_branch = (self.rehearsal_branch if self.rehearsal_branch != default_branch
                             else os.environ.get("THALA_T0_REHEARSAL_BRANCH", default_branch))
+        if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal-[A-Za-z0-9._-]+", rehearsal_branch):
+            raise AdapterError("T0 rehearsal branch 不符合專用隔離命名")
         rehearsal_ref = "refs/heads/" + rehearsal_branch
         valid = git(source_repo, "check-ref-format", rehearsal_ref)
         if not rehearsal_branch or valid.returncode:
@@ -712,10 +726,15 @@ print(json.dumps({"rows":rows}, sort_keys=True))
                      "chmod", "-R", "a+rX", "/claim/m5-t0/plans")
         return names
 
-    def install_fake_freeze(self, *, source_tree: str, stamp: str, parallel_window_secs: int = 1800) -> dict:
+    def install_fake_freeze(self, *, source_tree: str, stamp: str, parallel_window_secs: int = 1800,
+                            rc_subset_fixtures: list[str] | None = None) -> dict:
         """Build an isolated fixture repo, generate the signed fake bundle, and install J14."""
         if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp):
             raise AdapterError("preflight stamp 格式無效")
+        if rc_subset_fixtures is not None and (
+                not rc_subset_fixtures or len(set(rc_subset_fixtures)) != len(rc_subset_fixtures)
+                or any(not re.fullmatch(r"[A-Za-z0-9_-]+", item) for item in rc_subset_fixtures)):
+            raise AdapterError("RC subset fixture 集合無效")
         j2 = self.initialize_j2_environment(source_tree=source_tree)
 
         fixtures = Path(__file__).resolve().parent / "fixtures" / "m5-t0"
@@ -727,6 +746,9 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         if parallel_window_secs <= 0:
             raise AdapterError("parallel window 必須為正值")
         templates["freeze"]["parallel_window_secs"] = parallel_window_secs
+        if rc_subset_fixtures is not None:
+            # R17: override generator input, before digest calculation and J14.
+            templates["freeze"]["rc_subset_fixtures"] = list(rc_subset_fixtures)
         templates["price_table"]["entries"].append({
             "agent_model": {"harness": "jev", "model": "jev-latest"},
             "input_micros_per_mtok": 1, "output_micros_per_mtok": 1,

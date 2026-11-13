@@ -46,6 +46,8 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
                 item.update(RW=False, Mode="")
             mounts.append(item)
         return {
+            "Id": "a" * 64,
+            "Name": f"/thala-m5-t0-{self.run_id}-runtime",
             "Image": "sha256:" + "b" * 64,
             "HostConfig": {key: baseline[key] for key in (
                 "Privileged", "ReadonlyRootfs", "CapDrop", "CapAdd", "SecurityOpt",
@@ -119,7 +121,8 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as out_dir, \
                 patch.object(m5_sec2, "_docker_inspect", return_value=(
-                    "sha256:" + "a" * 64, self.baseline["snapshot"])) as inspect, \
+                    "sha256:" + "a" * 64,
+                    {**self.baseline["snapshot"], "Name": "/thala-runtime"})) as inspect, \
                 patch.object(m5_sec2, "_start_throwaway") as launch, \
                 patch.object(m5_sec2, "_remove_throwaway") as remove, \
                 contextlib.redirect_stdout(out):
@@ -132,7 +135,46 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
         launch.assert_not_called()
         remove.assert_not_called()
 
-    def test_t0_runtime_without_mapping_or_host_root_is_rejected_before_raw_inspect(self):
+    def test_inspected_t0_identity_rejects_id_and_slash_name_without_mapping(self):
+        """Raw inspect identity must trigger the T0 guard regardless of CLI selector."""
+        with tempfile.TemporaryDirectory() as temp_root:
+            host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+            raw = self.raw_inspect(host_root)
+            inspect_result = m5_sec2.subprocess.CompletedProcess(
+                args=["docker", "inspect"], returncode=0,
+                stdout=json.dumps([raw]).encode("utf-8"), stderr=b"")
+            for selector in (raw["Id"], f"/{raw['Name'].lstrip('/')}"):
+                with self.subTest(selector=selector), tempfile.TemporaryDirectory() as out_dir:
+                    output = io.StringIO()
+                    with patch.object(m5_sec2.subprocess, "run", return_value=inspect_result) as docker_run, \
+                            contextlib.redirect_stdout(output):
+                        result = m5_sec2.main([
+                            "--release", "ci-test:t0", "--container", selector,
+                            "--out", out_dir,
+                        ])
+                    self.assertNotEqual(result, 0, output.getvalue())
+                    self.assertIn("container inspection error", output.getvalue())
+                    docker_run.assert_called_once_with(
+                        ["docker", "inspect", "--type", "container", selector],
+                        stdin=m5_sec2.subprocess.DEVNULL, capture_output=True,
+                        timeout=30, check=False)
+
+    def test_slash_t0_name_with_explicit_mapping_still_checks_raw_mounts(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp_root:
+            host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+            raw = self.raw_inspect(host_root)
+            inspect_result = m5_sec2.subprocess.CompletedProcess(
+                args=["docker", "inspect"], returncode=0,
+                stdout=json.dumps([raw]).encode("utf-8"), stderr=b"")
+            argv = self.t0_argv(temp_root, host_root)
+            argv[argv.index("--container") + 1] = f"/{raw['Name'].lstrip('/')}"
+            with patch.object(m5_sec2.subprocess, "run", return_value=inspect_result), \
+                    contextlib.redirect_stdout(output):
+                result = m5_sec2.main(argv)
+        self.assertEqual(result, 0, output.getvalue())
+
+    def test_t0_runtime_without_mapping_or_host_root_is_rejected_from_raw_inspect_identity(self):
         with tempfile.TemporaryDirectory() as temp_home, \
                 tempfile.TemporaryDirectory() as out_dir:
             host_root = Path(temp_home) / f"thala-m5-t0-{self.run_id}" / "host"
@@ -162,8 +204,8 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
                     f"thala-m5-t0-{self.run_id}-runtime", "--out", out_dir,
                 ])
         self.assertNotEqual(result, 0, stdout.getvalue())
-        self.assertIn("baseline validation error", stdout.getvalue())
-        docker_run.assert_not_called()
+        self.assertIn("container inspection error", stdout.getvalue())
+        docker_run.assert_called_once()
 
     def test_t0_original_inspect_json_accepts_explicit_run_binds_readonly(self):
         out = io.StringIO()

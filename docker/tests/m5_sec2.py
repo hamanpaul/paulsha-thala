@@ -186,9 +186,22 @@ def _t0_run_id(volume_map):
     return target[len("thala-m5-t0-"):-len(suffix)]
 
 
-def _is_t0_runtime(container):
-    """Recognize T0 runtime names before choosing the formal-container path."""
-    return isinstance(container, str) and container.startswith("thala-m5-t0-")
+def _normalize_container_name(name):
+    """Normalize Docker's inspect Name (and a CLI /name selector) safely."""
+    if not isinstance(name, str):
+        return ""
+    return name[1:] if name.startswith("/") else name
+
+
+def _inspected_container_name(inspect_data):
+    """Return the inspected container identity, requiring Docker's Name field."""
+    if not isinstance(inspect_data, dict):
+        raise ValueError("invalid inspected container identity")
+    name = inspect_data.get("Name")
+    normalized = _normalize_container_name(name)
+    if not normalized or normalized.startswith("/") or "/" in normalized:
+        raise ValueError("invalid inspected container identity")
+    return normalized
 
 
 def _is_within(path, parent):
@@ -420,12 +433,11 @@ def main(argv=None):
         _, baseline, baseline_digest = _load_baseline()
         volume_map = _parse_volume_maps(args.volume_map)
         container = args.container
-        if _is_t0_runtime(container) and (not volume_map or not args.host_root):
-            raise ValueError("T0 runtime requires all volume mappings and a host root")
+        run_id = None
         if volume_map:
             run_id = _t0_run_id(volume_map)
             expected_container = f"thala-m5-t0-{run_id}-runtime"
-            if container != expected_container or not args.host_root:
+            if _normalize_container_name(container) != expected_container or not args.host_root:
                 raise ValueError("T0 container must match the mapped resource run")
         elif args.host_root:
             raise ValueError("T0 host root requires explicit volume mappings")
@@ -437,9 +449,27 @@ def main(argv=None):
             container = throwaway
         stage = "container inspection"
         image_id, inspect_data = _docker_inspect(container)
-        if volume_map:
+        inspected_name = _inspected_container_name(inspect_data)
+        inspected_t0 = inspected_name.startswith("thala-m5-t0-")
+        selector_name = _normalize_container_name(container) if container is not None else None
+        if inspected_t0:
+            inspected_run_id = inspected_name[len("thala-m5-t0-"):-len("-runtime")] \
+                if inspected_name.endswith("-runtime") else ""
+            if (not inspected_run_id or not all(char.isalnum() or char == "-"
+                                                for char in inspected_run_id)
+                    or inspected_run_id.startswith("-") or inspected_run_id.endswith("-")):
+                raise ValueError("invalid inspected T0 runtime identity")
+            if not volume_map or not args.host_root:
+                raise ValueError("inspected T0 runtime requires all volume mappings and a host root")
+            if inspected_run_id != run_id:
+                raise ValueError("inspected T0 runtime does not match mapped resource run")
+            if selector_name and selector_name.startswith("thala-m5-t0-") \
+                    and selector_name != inspected_name:
+                raise ValueError("T0 selector does not match inspected runtime")
             _validate_t0_raw_mounts(inspect_data, args.host_root, run_id, volume_map,
                                     {"snapshot": dict(baseline)})
+        elif volume_map:
+            raise ValueError("T0 mappings resolved to a non-T0 container")
         snapshot = normalize_snapshot(inspect_data)
         comparison_baseline = {"snapshot": dict(baseline)}
         if throwaway is not None:

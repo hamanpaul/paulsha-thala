@@ -52,3 +52,4 @@
 - 2026-11-13 WP18 編排者追補（§13.5 第 50、51 列）：核准既有 Resync candidate ref 的 CreateCandidateRef 冪等結果登記（保留 creator/retention，守護 `create_candidate_ref_result_keeps_existing_resync_creator_and_retention`、F-INJ-09、F-C7R2），以及同 schema release switch 的持久 ReleaseSwitch gate（守護 `hot_switch_closes_release_switch_gate_without_schema_migration`、F-CZ6）。兩項已存在程式變更的規格追補與理由見 docs/m5-spec.md §4.15a WP18；未放寬 ref 身分檢查或 trigger。
 - 測試：`m5_env7_unobservable_trial_usage_uses_frozen_p90_and_marks_estimate` 改為反例 `m5_env7_unobservable_trial_usage_refuses_even_with_valid_p90`：凍結包有有效 route／全域 p90 時，不可觀測的試跑臂用量仍須 REFUSED、關閉 IntakeClosed／Drain，且不寫低估觀測列（§9.6(4)(c)；r109 審查 #1）。
 - M5 WP18 B-7：egress-capture 僅濾除逐字相符的 tshark／conntrack 良性 stderr，保留其他診斷並維持完整性判定。
+- M5 WP18 B-7 複審修正：stderr filter 分塊保留非良性片段，未確認片段以 pending sidecar 閉鎖完整性，良性前綴逾 1 秒未完成也會落盤；新增錯誤未換行、前綴逾時與良性行延遲換行 regression。

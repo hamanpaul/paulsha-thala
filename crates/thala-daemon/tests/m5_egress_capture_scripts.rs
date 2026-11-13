@@ -102,6 +102,10 @@ if [[ "$*" == *'"bridge"'* ]]; then
 fi
 if [[ "${1:-}" == exec && -n "${THALA_EGRESS_STUB_INPUT:-}" ]]; then
   cat >"$THALA_EGRESS_STUB_INPUT"
+  if [[ -n "${THALA_EGRESS_STUB_EXEC_OUTPUT:-}" ]]; then
+    printf '%s\n' "$THALA_EGRESS_STUB_EXEC_OUTPUT"
+    exit "${THALA_EGRESS_STUB_EXEC_STATUS:-0}"
+  fi
   exit 103
 fi
 exit 1
@@ -141,8 +145,16 @@ if [[ "$*" == *"--version"* ]]; then
   echo "TShark (Wireshark) 4.2.0"
   exit 0
 fi
-if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR:-}" ]]; then
-  printf '%s\n' "$THALA_EGRESS_STUB_TSHARK_STDERR" >&2
+if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX:-}" ]]; then
+  printf '%s' "$THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX" >&2
+  sleep "${THALA_EGRESS_STUB_TSHARK_STDERR_DELAY:-0.2}"
+  printf '%s\n' "${THALA_EGRESS_STUB_TSHARK_STDERR_SUFFIX:-}" >&2
+elif [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR:-}" ]]; then
+  if [[ "${THALA_EGRESS_STUB_TSHARK_STDERR_NO_NEWLINE:-0}" == 1 ]]; then
+    printf '%s' "$THALA_EGRESS_STUB_TSHARK_STDERR" >&2
+  else
+    printf '%s\n' "$THALA_EGRESS_STUB_TSHARK_STDERR" >&2
+  fi
 fi
 exec python3 -c 'import signal, time
 def stop(*_): raise SystemExit(0)
@@ -637,6 +649,146 @@ fn m5_egr_capture_filters_only_exact_known_stderr_lines() {
             "{name}: completeness must persist after stop"
         );
     }
+}
+
+#[test]
+fn m5_egr_capture_unterminated_error_fails_status_and_egress_verdict_closed() {
+    let env = StubEnv::new();
+    let out = env.run_ctl_env(
+        &["m5", "egress-capture", "start"],
+        &[
+            (
+                "THALA_EGRESS_STUB_TSHARK_STDERR",
+                "capture failed without newline",
+            ),
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_NO_NEWLINE", "1"),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let dir = env.thala_host_root.join("audit/egress");
+    let state = fs::read_to_string(dir.join(".state")).unwrap();
+    let session = state
+        .lines()
+        .find_map(|line| line.strip_prefix("session="))
+        .unwrap();
+    let pending = dir.join(format!("{session}.jsonl.docker0.stderr.pending"));
+    let stderr = dir.join(format!("{session}.jsonl.docker0.stderr"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !pending.exists() && fs::metadata(&stderr).unwrap().len() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stderr fragment was not observed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let status = env.run_ctl(&["m5", "egress-capture", "status"]);
+    let status_stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(status_stdout.contains("running=false"), "{status_stdout}");
+
+    let input = env._root_dir.path().join("verdict-input.json");
+    let verdict = env.run_ctl_env(
+        &["m5", "egress-verdict", "--session", session],
+        &[
+            ("THALA_EGRESS_STUB_INPUT", input.to_str().unwrap()),
+            ("THALA_EGRESS_STUB_EXEC_OUTPUT", "REFUSED NoHostEvidence"),
+            ("THALA_EGRESS_STUB_EXEC_STATUS", "103"),
+        ],
+    );
+    assert_eq!(verdict.status.code(), Some(3), "{verdict:?}");
+    assert!(String::from_utf8_lossy(&verdict.stdout).contains("REFUSED NoHostEvidence"));
+    let payload: serde_json::Value = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
+    assert_eq!(payload["events"], serde_json::json!([]), "{payload}");
+}
+
+#[test]
+fn m5_egr_capture_unterminated_benign_prefix_expires_into_stderr() {
+    let env = StubEnv::new();
+    let prefix = "Capturing on 'docker";
+    let out = env.run_ctl_env(
+        &["m5", "egress-capture", "start"],
+        &[
+            ("THALA_EGRESS_STUB_TSHARK_STDERR", prefix),
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_NO_NEWLINE", "1"),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let dir = env.thala_host_root.join("audit/egress");
+    let state = fs::read_to_string(dir.join(".state")).unwrap();
+    let session = state
+        .lines()
+        .find_map(|line| line.strip_prefix("session="))
+        .unwrap();
+    let pending = dir.join(format!("{session}.jsonl.docker0.stderr.pending"));
+    let stderr = dir.join(format!("{session}.jsonl.docker0.stderr"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while pending.exists() || fs::metadata(&stderr).unwrap().len() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pending prefix did not expire"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(stderr).unwrap(), prefix.as_bytes());
+    let status = env.run_ctl(&["m5", "egress-capture", "status"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("running=false"),
+        "timed out unconfirmed prefix must fail completeness: {:?}",
+        status.stdout
+    );
+}
+
+#[test]
+fn m5_egr_capture_benign_line_prefix_waits_for_newline_without_failing() {
+    let env = StubEnv::new();
+    let out = env.run_ctl_env(
+        &["m5", "egress-capture", "start"],
+        &[
+            (
+                "THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX",
+                "Capturing on 'docker",
+            ),
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_SUFFIX", "0'"),
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_DELAY", "0.25"),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let dir = env.thala_host_root.join("audit/egress");
+    let state = fs::read_to_string(dir.join(".state")).unwrap();
+    let session = state
+        .lines()
+        .find_map(|line| line.strip_prefix("session="))
+        .unwrap();
+    let pending = dir.join(format!("{session}.jsonl.docker0.stderr.pending"));
+    let stderr = dir.join(format!("{session}.jsonl.docker0.stderr"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !pending.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "benign prefix was not observed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let interim = env.run_ctl(&["m5", "egress-capture", "status"]);
+    assert!(
+        String::from_utf8_lossy(&interim.stdout).contains("running=false"),
+        "unconfirmed stderr prefix must not pass completeness: {:?}",
+        interim.stdout
+    );
+    while pending.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "benign line did not complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let final_status = env.run_ctl(&["m5", "egress-capture", "status"]);
+    assert!(
+        String::from_utf8_lossy(&final_status.stdout).contains("running=true"),
+        "completed exact benign line should remain benign: {:?}",
+        final_status.stdout
+    );
+    assert_eq!(fs::read(stderr).unwrap(), b"");
 }
 
 // F-EGR8 / finding #9：即使另一條管線仍存活，少一個 PID 或任何 stderr 都不能回報 running。

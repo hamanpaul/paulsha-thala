@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- Filter only exact known benign stderr lines from host egress capture while preserving fail-closed completeness checks.
+- Stream host egress stderr filtering, fail closed on pending or timed-out fragments, and retain only exact confirmed benign lines.
 - Record the WP18 B-3 authorization for Resync candidate-ref idempotency and the same-schema ReleaseSwitch gate, with exact §13.5 scope and regression guardians.
 - Keep INJ-10 readback safe while Core has no jobs and detect its gate marker independently of later jobs.
 - Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.

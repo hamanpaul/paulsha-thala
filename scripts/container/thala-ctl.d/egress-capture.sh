@@ -87,6 +87,7 @@ thala_ctl_egress_capture_complete() {
   for source in conntrack docker0; do
     stderr="$jsonl.$source.stderr"
     [[ -f "$stderr" && -r "$stderr" && ! -s "$stderr" ]] || incomplete=1
+    [[ ! -e "$stderr.pending" ]] || incomplete=1
   done
   [[ "$incomplete" -eq 0 ]]
 }
@@ -250,22 +251,104 @@ PY
 # 只丟棄格式完全相符的已知資訊行，其餘 stderr 位元組原樣輸出。
 thala_ctl_egress_capture_filter_stderr() {
   python3 -c '
-import os, re, sys
+import os, re, select, sys, time
 
 root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
                 + b" and group " + bytes([34]) + b"root" + bytes([34])
                 + b". This could be dangerous.")
-patterns = (
-    re.compile(rb"Capturing on [\047][^\047]+[\047]"),
-    re.compile(rb"conntrack v1[.]4[.]8 [(]conntrack-tools[)]: [0-9]+ flow events have been shown[.]"),
-)
-for line in sys.stdin.buffer:
-    text = line[:-1] if line.endswith(b"\n") else line
-    if text == root_warning or any(pattern.fullmatch(text) for pattern in patterns):
-        continue
-    sys.stdout.buffer.write(line)
-    sys.stdout.buffer.flush()
-'
+capture_quote = bytes([39])
+capture_prefix = b"Capturing on " + capture_quote
+conntrack_prefix = b"conntrack v1.4.8 (conntrack-tools): "
+conntrack_suffix = b" flow events have been shown."
+timeout = 1.0
+pending_path = sys.argv[1]
+buffer = bytearray()
+pending_since = None
+
+def benign(line):
+    return (line == root_warning
+            or (line.startswith(capture_prefix) and line.endswith(capture_quote)
+                and len(line) > len(capture_prefix))
+            or (line.startswith(conntrack_prefix)
+                and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
+                                 line[len(conntrack_prefix):]) is not None))
+
+def possible_prefix(line):
+    if (root_warning.startswith(line) or capture_prefix.startswith(line)
+            or conntrack_prefix.startswith(line)):
+        return True
+    if line.startswith(capture_prefix):
+        tail = line[len(capture_prefix):]
+        return capture_quote not in tail or tail.endswith(capture_quote)
+    if line.startswith(conntrack_prefix):
+        tail = line[len(conntrack_prefix):]
+        if tail.isdigit() or tail == b"":
+            return True
+        if not tail[:1].isdigit():
+            return False
+        digits = tail[:len(tail) - len(tail.lstrip(b"0123456789"))]
+        rest = tail[len(digits):]
+        return conntrack_suffix.startswith(rest)
+    return False
+
+def mark_pending():
+    global pending_since
+    if pending_since is None:
+        fd = os.open(pending_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+        pending_since = time.monotonic()
+
+def clear_pending():
+    global pending_since
+    if pending_since is not None:
+        try:
+            os.unlink(pending_path)
+        except FileNotFoundError:
+            pass
+        pending_since = None
+
+def flush_buffer():
+    if buffer:
+        sys.stdout.buffer.write(buffer)
+        sys.stdout.buffer.flush()
+        buffer.clear()
+    clear_pending()
+
+def process_line(line):
+    if not benign(line):
+        sys.stdout.buffer.write(line + b"\n")
+        sys.stdout.buffer.flush()
+
+while True:
+    wait = None if pending_since is None else max(0, timeout - (time.monotonic() - pending_since))
+    ready, _, _ = select.select([sys.stdin.buffer], [], [], wait)
+    chunk = os.read(sys.stdin.fileno(), 4096) if ready else b""
+    if ready and not chunk:
+        if buffer:
+            if not benign(bytes(buffer)):
+                flush_buffer()
+            else:
+                buffer.clear()
+                clear_pending()
+        break
+    buffer.extend(chunk)
+    while True:
+        try:
+            end = buffer.index(10)
+        except ValueError:
+            break
+        line = bytes(buffer[:end])
+        del buffer[:end + 1]
+        process_line(line)
+        clear_pending()
+    if buffer:
+        if not possible_prefix(bytes(buffer)):
+            flush_buffer()
+        else:
+            mark_pending()
+    if pending_since is not None and time.monotonic() - pending_since >= timeout:
+        flush_buffer()
+' "$1"
 }
 
 # 父 setsid 立刻結束，所以 thala-ctl 的命令替換不會等擷取結束。
@@ -283,7 +366,7 @@ thala_ctl_egress_capture_spawn() {
     exec 2>>"$jsonl.$token.stderr"
     python3 -c '\''import os, sys; os.mkfifo(sys.argv[1])'\'' "$stderr_fifo"
     trap '\''wait; rm -f -- "$stderr_fifo"; exit 0'\'' TERM INT
-    (trap "" TERM INT; thala_ctl_egress_capture_filter_stderr <"$stderr_fifo" >>"$jsonl.$token.stderr") &
+    (trap "" TERM INT; thala_ctl_egress_capture_filter_stderr "$jsonl.$token.stderr.pending" <"$stderr_fifo" >>"$jsonl.$token.stderr") &
     filter_pid=$!
     printf "%s\n" "$$" >"$pid_file"
     "$@" </dev/null 2>"$stderr_fifo" | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl" &

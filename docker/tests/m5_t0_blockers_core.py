@@ -304,7 +304,25 @@ def snapshot_suite(root: Path, binary: str) -> dict:
     return result
 
 
-def host_preflight(adapter) -> None:
+def bind_discovered_subscriptions(raw: dict, quotas: list[dict]) -> tuple[dict, list[dict]]:
+    """Bind fake external quota values to the run's existing logical account IDs.
+
+    A second same-model subscription would make harvest refuse quota attribution.
+    No job results or quota values change; ambiguity remains an explicit failure.
+    """
+    result = json.loads(json.dumps(raw))
+    bindings = []
+    for row in result["quotas"]:
+        ids = {q["subscription"] for q in quotas if q.get("agent_model") == row["agent_model"]}
+        if len(ids) != 1:
+            raise BlockerError("J13 quota 必須綁定本 run 唯一已發現的 subscription")
+        identity = ids.pop()
+        bindings.append({"agent_model": row["agent_model"], "from": row["subscription"], "to": identity})
+        row["subscription"] = identity
+    return result, bindings
+
+
+def host_preflight(adapter, *, use_discovered_subscriptions=False) -> None:
     """R3: same fake observations/guarded transport as T0-03; product computes readiness."""
     r = adapter.runtime
     fixture = "/usr/local/libexec/thala-m5-t0-fixture"
@@ -324,6 +342,15 @@ def host_preflight(adapter) -> None:
     raw = json.loads(dex([fixture, "material", "--run-root", temporary,
                           "--config", temporary + "/daemon.json"]))
     save(r.run_root / "readiness-raw.json", raw)
+    if use_discovered_subscriptions:
+        query = """import json,sqlite3
+d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True)
+print(json.dumps([json.loads(r[0])['quota'] for r in d.execute("SELECT body_json FROM snapshots WHERE kind='quota'")]))
+"""
+        quotas = json.loads(dex(["python3", "-c", query]))
+        raw, bindings = bind_discovered_subscriptions(raw, quotas)
+        save(r.run_root / "readiness-subscription-bindings.json", bindings)
+        save(r.run_root / "readiness-bound-input.json", raw)
     mount = next(m["Source"] for m in r.inspect()["Mounts"] if m["Destination"] == "/state")
     seeded = json.loads(dex([fixture, "seed-readiness", "--db", "/state/state.db",
                              "--state-mountpoint", mount], json.dumps(raw).encode()))

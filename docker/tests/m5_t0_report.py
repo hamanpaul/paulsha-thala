@@ -199,7 +199,7 @@ def complete_positive_baseline(adapter, *, release_image: str) -> dict:
     adapter._docker("exec", "--user", "0", r.name, "mkdir", root)
     adapter._docker("exec", "--user", "0", r.name, "chown", "thala-core:thala-core", root)
     for filename in ("m5_t0_report.py", "m5_t0_blockers_core.py", "m5_t0_evidence.py", "m5_t0_upgrade.py",
-                     "m5_t0_runtime.py"):
+                     "m5_t0_runtime.py", "m5_t0_adapter.py"):
         staged = r.run_root / filename
         shutil.copyfile(HERE / filename, staged)
         adapter._docker("cp", str(staged), r.name + ":/claim/m5-t0/" + filename)
@@ -236,6 +236,7 @@ def run_snapshot_suite(adapter) -> dict:
                         "/claim/m5-t0/m5_t0_report.py", "--snapshot-suite", root, timeout=900)
     except Exception:
         execution_error = traceback.format_exc()
+        (r.run_root / "report-snapshot-execution-error.txt").write_text(execution_error)
     data = adapter._docker("exec", "--user", "thala-core", r.name,
                            "tar", "-czf", "-", "-C", root, ".", timeout=180)
     archive_path = r.run_root / "report-snapshot.tar.gz"
@@ -244,7 +245,8 @@ def run_snapshot_suite(adapter) -> dict:
     destination.mkdir()
     with tarfile.open(archive_path, "r:gz") as archive:
         archive.extractall(destination, filter="data")
-    result = read(destination / "result.json")
+    result = (read(destination / "result.json") if (destination / "result.json").is_file()
+              else {"passed": False, "error": "snapshot driver 未產生 result.json"})
     if execution_error:
         result.update(execution_error=execution_error, passed=False)
     return result

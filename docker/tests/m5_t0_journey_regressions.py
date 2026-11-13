@@ -4,6 +4,7 @@ import copy
 from dataclasses import replace
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -15,6 +16,63 @@ from m5_t0_journey import Config, Journey, JourneyError, verify_cleanup_gate, ve
 
 
 class JourneyRegressions(unittest.TestCase):
+    def test_snapshot_import_failure_preserves_original_error_without_result_json(self):
+        import io
+        import tarfile
+        import m5_t0_report as report
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode='w:gz'):
+                pass
+            runtime = SimpleNamespace(run_id='reg', name='thala-m5-t0-reg-runtime', run_root=root)
+            adapter = SimpleNamespace(runtime=runtime, _docker=Mock(side_effect=[
+                RuntimeError('No module named m5_t0_adapter'), archive.getvalue()]))
+            result = report.run_snapshot_suite(adapter)
+            self.assertFalse(result['passed'])
+            self.assertIn('No module named m5_t0_adapter', result['execution_error'])
+            self.assertIn('No module named m5_t0_adapter',
+                          (root/'report-snapshot-execution-error.txt').read_text())
+
+    def test_j13_fake_quota_uses_the_unique_discovered_subscription_for_harvest(self):
+        from m5_t0_blockers_core import bind_discovered_subscriptions, BlockerError
+        raw = {'source':'t0-fake-readiness', 'quotas':[{
+            'agent_model':{'harness':'claude','model':'haiku'},
+            'subscription':'t0-fake-claude','weekly_remaining_pct':100}]}
+        native = [{'agent_model':{'harness':'claude','model':'haiku'}, 'subscription':'claude'}]
+        result, bindings = bind_discovered_subscriptions(raw, native)
+        self.assertEqual(result['quotas'][0]['subscription'], 'claude')
+        self.assertEqual(raw['quotas'][0]['subscription'], 't0-fake-claude')
+        self.assertEqual(result['quotas'][0]['weekly_remaining_pct'], 100)
+        self.assertEqual(len(bindings), 1)
+        for rows in ([], native + [dict(native[0], subscription='ambiguous')]):
+            with self.assertRaises(BlockerError):
+                bind_discovered_subscriptions(raw, rows)
+
+    def test_positive_baseline_stages_a_complete_importable_snapshot_driver(self):
+        import m5_t0_report as report
+        with TemporaryDirectory(prefix='thala-m5-t0-import-reg-') as raw:
+            root = Path(raw)
+            modules = root / 'container-modules'
+            modules.mkdir()
+            (root / 'host/audit').mkdir(parents=True)
+            (root / 'host/audit/ops.jsonl').write_text('')
+            runtime = SimpleNamespace(run_root=root, host_root=root/'host',
+                name='thala-m5-t0-import-reg-runtime', run_id='import-reg', source_tree='a'*40)
+            def docker(*args, **kwargs):
+                if args[0] == 'cp' and args[2].endswith('.py'):
+                    shutil.copyfile(args[1], modules / Path(args[2]).name)
+                return b''
+            adapter = SimpleNamespace(runtime=runtime, _docker=docker)
+            with patch.object(report, 'run_rc_subset', return_value=root/'rc-subset'), \
+                 patch.object(report, 'finalize_evidence', return_value={'out':str(root/'final')}), \
+                 patch.object(report, 'verify_finalized'):
+                report.complete_positive_baseline(adapter, release_image='R')
+            imported = subprocess.run([sys.executable, '-I', '-c',
+                'import sys; sys.path.insert(0,sys.argv[1]); import m5_t0_report', str(modules)],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+
     def test_isolated_rehearsal_entry_reaches_shared_validation_without_docker(self):
         driver = Path(__file__).with_name('m5_trial_driver.py')
         with TemporaryDirectory() as raw:

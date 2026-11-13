@@ -115,7 +115,7 @@ class JourneyAdapter(RuntimeAdapter):
 
     def cli(self, *command, **kwargs):
         if command[:3] == ("trial", "freeze", "install"):
-            host_preflight(self)
+            host_preflight(self, use_discovered_subscriptions=True)
         return super().cli(*command, **kwargs)
 
     def host(self, *command: str, input_text=None, timeout=180, check=True, env=None):

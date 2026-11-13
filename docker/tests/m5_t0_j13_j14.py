@@ -19,6 +19,8 @@ real_docker = shutil.which('docker')
 result = {'source': 't0-fake-external-observations-not-t1-t2', 'run_id': run_id,
           'source_tree': tree, 'passed': False}
 artifact = source / 'target/m5-t0-03/acceptance.json'
+# 乾淨 checkout 沒有 target/：啟動任何資源前先建立輸出目錄，避免驗收成功卻無法交付證據。
+artifact.parent.mkdir(parents=True, exist_ok=True)
 
 def save(name, value):
     path = r.run_root / name

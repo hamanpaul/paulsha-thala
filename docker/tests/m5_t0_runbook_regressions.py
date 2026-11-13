@@ -57,5 +57,23 @@ class T0RunbookReportArgvRegressions(unittest.TestCase):
         self.assertIn("兩次都使用相同簽註、bypass audit、target ref、host egress", row)
 
 
+class T0J13J14DriverRegressions(unittest.TestCase):
+    def test_driver_creates_artifact_directory_before_any_runtime_resource(self):
+        """乾淨 checkout 沒有 target/m5-t0-03/：輸出目錄必須在 r.create() 之前建立。"""
+        import ast
+        driver = Path(__file__).resolve().parent / "m5_t0_j13_j14.py"
+        source = driver.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        mkdir_line = next(node.lineno for node in ast.walk(tree)
+                          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "mkdir"
+                          and "artifact.parent" in ast.unparse(node.func.value))
+        create_line = min(node.lineno for node in ast.walk(tree)
+                          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "create")
+        self.assertLess(mkdir_line, create_line)
+        self.assertIn("parents=True", source.splitlines()[mkdir_line - 1])
+
+
 if __name__ == "__main__":
     unittest.main()

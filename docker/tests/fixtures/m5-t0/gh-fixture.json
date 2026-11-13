@@ -1,0 +1,25 @@
+{
+  "repository": "m5-t0/fixture",
+  "cohort": [
+    {"number": 701},
+    {"number": 702},
+    {"number": 703}
+  ],
+  "control": [
+    {"number": 801}
+  ],
+  "issues": {
+    "701": {
+      "number": 701,
+      "repository_url": "https://api.github.com/repos/m5-t0/fixture",
+      "created_at": "2026-01-02T03:04:05Z",
+      "user": {"login": "m5-t0-fixture"},
+      "state": "open",
+      "title": "T0 fixture issue",
+      "body": "Fixture-only issue for offline rehearsal."
+    }
+  },
+  "commits": {
+    "m5-trial": "0123456789abcdef0123456789abcdef01234567"
+  }
+}

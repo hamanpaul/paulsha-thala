@@ -14,6 +14,7 @@ use thala_domain::agent::{
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::capability::CapabilityTierSetRecord;
+use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 use thala_domain::release::SchemaRangeRecord;
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::snapshot::SnapshotBody;
@@ -96,7 +97,7 @@ pub fn material(config: &Value, observed_unix_ms: u64) -> Result<Value, String> 
             "judgment_proxy_uid_present": true, "judgment_proxy_running": true,
             "egress_events": [
                 {"observed_unix_ms": observed_unix_ms, "remote_addr": "192.0.2.1:443"},
-                {"observed_unix_ms": observed_unix_ms, "remote_addr": "192.0.2.1:443", "sni": "api.typesafe.ai"}
+                {"observed_unix_ms": observed_unix_ms, "remote_addr": "192.0.2.1:443", "sni": JEV_ENDPOINT_HOST}
             ]
         },
         "egress_samples": [EgressSampleRecord {

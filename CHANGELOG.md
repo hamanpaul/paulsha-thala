@@ -8,6 +8,7 @@
 
 - 接通 T0-13 四個具名彩排入口與共用 rehearsal 旅程，保留逐步證據、J23 sibling B-11、J26 歷史與逐 run 清理結果；正式 1800 秒驗收由編排者執行，依 R29 不增加長時間 CI。
 
+- 修正 M5 T0 第二輪整合測試接線：假觀測引用正式 JEV host 常數、fake Docker inspect 提供容器 Name，並驗證正式 generator 重算後的凍結 digest。
 - Record the WP18 B-3 authorization for Resync candidate-ref idempotency and the same-schema ReleaseSwitch gate, with exact §13.5 scope and regression guardians.
 - Keep INJ-10 readback safe while Core has no jobs and detect its gate marker independently of later jobs.
 - Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.

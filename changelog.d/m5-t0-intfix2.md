@@ -1,0 +1,1 @@
+- 修正 M5 T0 第二輪整合測試接線：假觀測引用正式 JEV host 常數、fake Docker inspect 提供容器 Name，並驗證正式 generator 重算後的凍結 digest；不變更產品行為或放寬 lint。

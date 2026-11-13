@@ -3991,6 +3991,8 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 ### 4.15a 實作期契約追補（2026-10-23，編排者裁決；細節見各包 spec gap 紀錄）
 
+**2026-11-14，編排者（R22 J20 worktree 摘要只對持有 worktree 的 job）**：並行視窗的 worktree 摘要要求依 store 中 job／attempt 與 worktree 的實際關聯判定，不得依 stage 名稱推斷。持有 worktree 卻缺摘要、或摘要 verdict 不乾淨，仍算隔離違規；已清理的 worktree 仍保留歷史摘要要求。不持有 worktree 的 job（例如 planner）只檢查 isolation probe verdict，探針缺失或不乾淨仍不得 certified。
+
 **2026-11-13，編排者（T0-05 host exec stdin 轉送）**：`thala-ctl exec trial envelope resume --control-group-stdin` 必須以 `docker exec -i` 將 caller stdin 原樣轉送給容器 CLI；範圍限於此明確要求 stdin 的命令。`report` 與 `intervene` 的 ops stdin 仍由 host 私有 `ops.jsonl` 提供，caller stdin 不得替換該稽核鏈。
 
 既有型別 additive 欄位（不新增型別）：`EgressSampleRecord.uid: Option<u32>`（0006 `egress_samples.uid` 可空欄）、`SlotUsage.pending_ready_per_provider`／`launched_per_provider: BTreeMap<ProviderKind, u32>`、`DaemonConfig.concurrency_limits: Option<ConcurrencyLimitRecord>`、`RuntimeStatusView` 並行度欄、`HarvestRecord` quality 欄；store 派工入口加 `configured_limits: Option<&ConcurrencyLimitRecord>` 參數（§8.2 第 3 點三處同一輸入）。

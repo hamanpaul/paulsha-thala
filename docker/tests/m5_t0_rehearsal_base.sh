@@ -11,7 +11,9 @@ mkdir -p target/m5-t0-04
 scratch="$(mktemp -d "$repo_root/target/m5-t0-04/rehearsal-index.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 export GIT_INDEX_FILE="$scratch/index"
-git read-tree "$base"
+make_rehearsal_commit() {
+local parent="$1" rehearsal_tree stamp
+git read-tree "$parent"
 for name in unit.json integration.json; do
   blob="$(git hash-object -w "docker/tests/fixtures/m5-t0/gates/$name")"
   git update-index --add --cacheinfo "100644,$blob,.thala/gates/$name"
@@ -20,28 +22,44 @@ for name in gate.py m5_t0_candidate.py; do
   blob="$(git hash-object -w "docker/tests/fixtures/m5-t0/$name")"
   git update-index --add --cacheinfo "100644,$blob,$name"
 done
-tree="$(git write-tree)"
+rehearsal_tree="$(git write-tree)"
 # Fixed identity and parent-derived timestamp make the same input reproducible.
-stamp="$(( $(git show -s --format=%ct "$base") + 1 )) +0000"
-commit="$(GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
-  git -c user.name='Claude Opus 5.5' -c user.email='noreply@anthropic.com' commit-tree "$tree" -p "$base" <<'MESSAGE'
+stamp="$(( $(git show -s --format=%ct "$parent") + 1 )) +0000"
+GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
+  git -c user.name='Claude Opus 5.5' -c user.email='noreply@anthropic.com' commit-tree "$rehearsal_tree" -p "$parent" <<'MESSAGE'
 test: 建立永不合入的 T0 rehearsal gate base
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 MESSAGE
-)"
-unset GIT_INDEX_FILE
+}
+commit="$(make_rehearsal_commit "$base")"
+tree="$(git rev-parse "$commit^{tree}")"
 if git show-ref --verify --quiet "refs/heads/$branch"; then
-  [[ "$(git rev-parse "$branch")" == "$commit" ]] || {
-    echo 'rehearsal branch already exists with different inputs; refusing to replace it' >&2
-    exit 3
-  }
+  previous="$(git rev-parse "$branch")"
+  if [[ "$previous" != "$commit" ]]; then
+    # R22: advance only this script's generated one-commit overlay, never a
+    # checked-out branch or unrelated edits. The previous commit remains in
+    # its per-commit build clone; update-ref also guards concurrent changes.
+    if git worktree list --porcelain | rg -F -x "branch refs/heads/$branch" >/dev/null; then
+      echo 'rehearsal branch is checked out; refusing to change another worktree' >&2
+      exit 3
+    fi
+    [[ "$(git rev-list --parents -n 1 "$previous" | wc -w)" -eq 2 ]] &&
+      git merge-base --is-ancestor "$previous^" "$base" &&
+      [[ "$(make_rehearsal_commit "$previous^")" == "$previous" ]] || {
+        echo 'existing rehearsal branch is not the reproducible predecessor; refusing to replace it' >&2
+        exit 3
+      }
+    git update-ref "refs/heads/$branch" "$commit" "$previous"
+  fi
 else
+  unset GIT_INDEX_FILE
   git branch "$branch" "$commit"
 fi
+unset GIT_INDEX_FILE
 printf 'commit=%s\nsource_tree=%s\nbranch=%s\n' "$commit" "$tree" "$branch"
 # Clone inside this worktree; do not check out or modify a sibling worktree.
-build_dir="$repo_root/target/m5-t0-04/rehearsal-build"
+build_dir="$repo_root/target/m5-t0-04/rehearsal-build-$commit"
 if [[ ! -e "$build_dir" ]]; then
   git clone --no-hardlinks --single-branch --branch "$branch" "$repo_root" "$build_dir"
 fi

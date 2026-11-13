@@ -1,4 +1,15 @@
-# T0-04b 第六輪進度（R21）
+# T0-04b 第七輪進度（R22）
+
+- 開始：2026-11-13T17:18Z；三小時內停線。已核對本 worktree／分支與 R22 全文，初始乾淨。
+- 本輪範圍：J20 依 job／attempt 的 store worktree 關聯要求摘要；新增三個具名 Rust regression、§4.15a 裁決紀錄；重建 rehearsal base／image 並完成 120 秒 smoke。
+- 先補 regression 證明舊版誤拒無 worktree planner，再修產品。既有 M5 F-PAR6 fixture 補上真實 worktree 登記，不更動既有斷言或 M1～M4 測試。
+- 不跑 1800 秒正式驗收、不 push、不操作正式部署；前輪紀錄保留於下方。
+
+- 17:22Z：具名 R22 regression 已先紅後綠（舊版 planner 無 worktree 誤計 3 違規）；並行測試 18/18 通過，fmt check 通過，clippy 執行中。rehearsal 腳本新增只接受可重現前版的 CAS 更新，拒絕已 checkout／非生成分支，build clone 按 commit 分開保留。
+
+- 17:24Z：native fmt check、thala-store＋thala-daemon test-support clippy 全過；m5_concurrency_queue 18/18、m5_store_api 91/91、m5_chd12 14/14 通過。workload 30/30、runtime 21/21、adapter 5/5、py_compile、bash -n 及 diff check 通過。腳本在本 worktree 內的拋棄式 repo 驗證建立／冪等／新 HEAD 重建／保留舊 clone／拒絕 checkout／拒絕外來 ref。
+
+## 前輪進度（R21）
 
 - 開始：2026-11-13T16:31Z；停線上限三小時。
 - 已核對 R20／R21、前輪診斷與目前程式，工作分支正確且初始乾淨。

@@ -92,22 +92,67 @@ fn check_disposable_db(
     run_root: Option<&Path>,
     state_mountpoint: Option<&str>,
 ) -> Result<PathBuf, String> {
-    if path == Path::new("/state/state.db") {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "須提供存在且可解析的 T0 DB 路徑")?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|_| "無法讀取容器 mountinfo，拒絕 DB 存取")?;
+    check_disposable_db_with_mountinfo(path, &canonical, run_root, state_mountpoint, &mountinfo)
+}
+
+fn check_disposable_db_with_mountinfo(
+    requested_path: &Path,
+    canonical_path: &Path,
+    run_root: Option<&Path>,
+    state_mountpoint: Option<&str>,
+    mountinfo: &str,
+) -> Result<PathBuf, String> {
+    let data_mounts = container_data_mounts(mountinfo)?;
+    let in_container_mount = data_mounts
+        .iter()
+        .any(|mount| canonical_path == mount || canonical_path.starts_with(mount));
+    if in_container_mount {
+        if canonical_path != Path::new("/state/state.db") {
+            return Err("容器資料 mount 內只允許 /state/state.db".into());
+        }
         let mountpoint =
             state_mountpoint.ok_or("容器 DB 必須提供 inspect 驗證的 state Mountpoint")?;
-        if !std::fs::read_to_string("/proc/self/mountinfo")
-            .ok()
-            .is_some_and(|mountinfo| has_state_mount(&mountinfo, mountpoint))
-        {
+        if !has_state_mount(mountinfo, mountpoint) {
             return Err("容器 /state mount 與 inspect 的 Mountpoint 不一致".into());
         }
-        return Ok(path.to_path_buf());
+        return Ok(canonical_path.to_path_buf());
     }
     if state_mountpoint.is_some() {
         return Err("--state-mountpoint 僅適用於 /state/state.db".into());
     }
     let run_root = check_run_root(run_root.ok_or("host fixture 必須明確提供 --run-root")?)?;
-    check_host_io_path(path, &run_root)
+    if data_mounts.iter().any(|mount| {
+        mount == &run_root || mount.starts_with(&run_root) || run_root.starts_with(mount)
+    }) {
+        return Err("host run root 不得等於、涵蓋或位於容器資料 mount".into());
+    }
+    check_host_io_path(requested_path, &run_root)
+}
+
+fn container_data_mounts(mountinfo: &str) -> Result<Vec<PathBuf>, String> {
+    let mut mounts = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            return Err("容器 mountinfo 格式錯誤".into());
+        };
+        let mount_fields: Vec<_> = mount.split_whitespace().collect();
+        let filesystem_fields: Vec<_> = filesystem.split_whitespace().collect();
+        if mount_fields.len() < 6 || filesystem_fields.len() < 2 {
+            return Err("容器 mountinfo 格式錯誤".into());
+        }
+        let Some(mountpoint) = decode_mountinfo_path(mount_fields[4]) else {
+            return Err("容器 mountinfo 路徑格式錯誤".into());
+        };
+        if ["/state", "/git", "/claim", "/releases"].contains(&mountpoint.as_str()) {
+            mounts.push(PathBuf::from(mountpoint));
+        }
+    }
+    Ok(mounts)
 }
 
 fn check_run_root(path: &Path) -> Result<PathBuf, String> {
@@ -237,7 +282,10 @@ fn fail(code: u8, message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_mountinfo_path, has_state_mount};
+    use super::{check_disposable_db_with_mountinfo, decode_mountinfo_path, has_state_mount};
+    use std::path::Path;
+
+    const T0_MOUNTS: &str = "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw\n32 20 0:29 /var/lib/docker/volumes/thala-m5-t0-run-01-git/_data /git rw - ext4 /dev/mock rw\n33 20 0:30 /var/lib/docker/volumes/thala-m5-t0-run-01-claim/_data /claim rw - ext4 /dev/mock rw\n34 20 0:31 /var/lib/docker/volumes/thala-m5-t0-run-01-releases/_data /releases rw - ext4 /dev/mock rw";
 
     #[test]
     fn t0_state_mapping_requires_the_exact_inspected_mountpoint() {
@@ -298,5 +346,64 @@ mod tests {
             "malformed row\n31 20 0:28 /var/lib/volume /state rw - ext4 /dev/mock rw",
             "/var/lib/volume",
         ));
+    }
+
+    #[test]
+    fn t0_container_path_aliases_and_mount_roots_cannot_take_host_io_branch() {
+        let inspected = "/var/lib/docker/volumes/thala-m5-t0-run-01-state/_data";
+        for (raw_path, canonical_path, run_root) in [
+            ("/state/../state/state.db", "/state/state.db", "/state"),
+            ("/tmp/state-link.db", "/state/state.db", "/tmp"),
+            ("/git/nested/state.db", "/git/nested/state.db", "/tmp"),
+            ("/claim/db", "/claim/db", "/tmp"),
+            ("/releases/db", "/releases/db", "/tmp"),
+        ] {
+            let argv = ["seed-readiness", "--db", raw_path, "--run-root", run_root];
+            let parsed = super::parse_db_args(
+                &argv[1..]
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let error = check_disposable_db_with_mountinfo(
+                &parsed.0,
+                Path::new(canonical_path),
+                parsed.1.as_deref(),
+                parsed.2.as_deref(),
+                T0_MOUNTS,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("容器") || error.contains("mount"),
+                "argv={argv:?}, error={error}"
+            );
+        }
+
+        let argv = [
+            "seed-readiness",
+            "--db",
+            "/state/state.db",
+            "--state-mountpoint",
+            inspected,
+        ];
+        let parsed = super::parse_db_args(
+            &argv[1..]
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(
+            check_disposable_db_with_mountinfo(
+                &parsed.0,
+                Path::new("/state/state.db"),
+                parsed.1.as_deref(),
+                parsed.2.as_deref(),
+                T0_MOUNTS,
+            )
+            .unwrap(),
+            Path::new("/state/state.db")
+        );
     }
 }

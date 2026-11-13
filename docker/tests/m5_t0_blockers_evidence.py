@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """F-T0-3 i..v: product CLI refusals from independent T0 DB/Git snapshots.
 
-T0-09 owns the live baseline workflow. RC negatives require T0-12's successful
-baseline and are explicitly deferred unless --include-rc is requested. Raw SQL
-is confined to named negative j/k/v snapshots; triggers and witness stay active.
+The live entry uses T0-12's same-run formal RC/J25 baseline for all 27 cases.
+Offline legacy seeds may defer RC unless --include-rc is requested. Raw SQL is
+confined to named negative j/k/v snapshots; triggers and witness stay active.
 No positive RC result, UID verdict or egress summary is manufactured here.
 """
 from __future__ import annotations
@@ -22,8 +22,7 @@ import traceback
 
 from m5_t0_blockers_core import (
     BlockerError, FINAL_FILES, HERE, SnapshotCase, host_preflight, letters,
-    no_final_files, parse_refusal, prepare_snapshot_root, read, safe_root, save,
-    snapshot_root, sql_read, validate_seed,
+    no_final_files, parse_refusal, read, safe_root, save, sql_read, validate_seed,
 )
 
 SOURCE = "t0-10-simulated-blocker-counterexamples-not-t1-t2"
@@ -59,6 +58,19 @@ def rc_ready(baseline, *, include_rc):
     if include_rc and baseline:
         raise BlockerError("r requires T0-12 baseline with successful formal finalize")
     return include_rc
+
+
+def snapshot_root(runtime) -> str:
+    """Do not collide with T0-09's a..h snapshot in the same T0-13 run."""
+    return "/claim/m5-t0/thala-m5-t0-" + runtime.run_id + "-blockers-evidence"
+
+
+def prepare_snapshot_root(adapter) -> str:
+    root = snapshot_root(adapter.runtime)
+    adapter._docker("exec", "--user", "0", adapter.runtime.name, "mkdir", root)
+    adapter._docker("exec", "--user", "0", adapter.runtime.name, "chown",
+                    "thala-core:thala-core", root)
+    return root
 
 
 class EvidenceCase(SnapshotCase):
@@ -429,9 +441,9 @@ def run_snapshot_suite(adapter, *, include_rc=False) -> dict:
     finally:
         data = adapter._docker("exec", "--user", "thala-core", runtime.name,
                                "tar", "-czf", "-", "-C", root, ".", timeout=180)
-        archive_path = runtime.run_root / "blockers.tar.gz"
+        archive_path = runtime.run_root / "blockers-evidence.tar.gz"
         archive_path.write_bytes(data)
-        destination = runtime.run_root / "blockers"
+        destination = runtime.run_root / "blockers-evidence"
         destination.mkdir()
         with tarfile.open(archive_path, "r:gz") as archive:
             archive.extractall(destination, filter="data")
@@ -440,6 +452,54 @@ def run_snapshot_suite(adapter, *, include_rc=False) -> dict:
     if execution_error:
         result["execution_error"] = execution_error
         result["passed"] = False
+    result.update(container_snapshot_root=root, export_directory=str(destination),
+                  archive=str(archive_path))
+    return result
+
+
+def run_blockers_evidence(adapter, *, positive_baseline=None, release_image=None) -> dict:
+    """T0-13 entry for every i..v counterexample, including the four r cases.
+
+    Caller owns Runtime + adapter, J2/J13/J14, a closed workload, and R11 cleanup.
+    Freeze must bind this build and T0_RC_FIXTURES before installation. Supply
+    either release_image to run T0-12's formal RC/J25 helper, or its same-run
+    complete_positive_baseline() return value to reuse an already prepared seed.
+    The formal finalizer revalidates the seed before any negative runs; an r-only
+    refusal is never accepted here. Returns exported suite evidence and paths.
+    """
+    from m5_t0_report import complete_positive_baseline, snapshot_root as positive_root
+    from m5_t0_evidence import require_run
+
+    require_run(adapter)
+    if positive_baseline is not None and release_image is not None:
+        raise BlockerError("supply either positive_baseline or release_image")
+    if positive_baseline is None:
+        if not release_image:
+            raise BlockerError("all i..v cases require T0-12 baseline or release_image")
+        positive_baseline = complete_positive_baseline(adapter, release_image=release_image)
+    r = adapter.runtime
+    source_root = positive_root(r)
+    if positive_baseline.get("snapshot_root") != source_root:
+        raise BlockerError("positive baseline must belong to this run")
+    root = prepare_snapshot_root(adapter)
+    for filename in ("m5_t0_blockers_core.py", "m5_t0_blockers_evidence.py", "m5_t0_evidence.py"):
+        staged = r.run_root / filename
+        shutil.copyfile(HERE / filename, staged)
+        adapter._docker("cp", str(staged), r.name + ":/claim/m5-t0/" + filename)
+    script = '''import pathlib,shutil,sys
+sys.path.insert(0, '/claim/m5-t0')
+from m5_t0_blockers_core import validate_seed,no_final_files
+source,root=map(pathlib.Path,sys.argv[1:])
+validate_seed(source/'seed')
+no_final_files(source/'seed/evidence/docs/m5-exit')
+shutil.copytree(source/'seed',root/'seed',symlinks=True)
+shutil.copytree(source/'prior-final',root/'prior-final',symlinks=True)
+'''
+    adapter._docker("exec", "--user", "thala-core", r.name, "python3", "-c", script,
+                    source_root, root, timeout=180)
+    result = run_snapshot_suite(adapter, include_rc=True)
+    result["positive_baseline"] = positive_baseline
+    result["passed"] = result["passed"] and result["full_i_to_v_acceptance"]
     return result
 
 
@@ -447,7 +507,8 @@ def live_run(args) -> dict:
     from m5_t0_runtime import Runtime
     from m5_t0_adapter import RuntimeAdapter
     from m5_t0_workload import run_workload
-    from m5_t0_evidence import configure_fixture_owner, finalize_evidence
+    from m5_t0_evidence import configure_fixture_owner
+    from m5_t0_upgrade import T0_RC_FIXTURES
 
     repo = HERE.parents[1]
     progress = repo / "target/m5-t0-10/progress.md"
@@ -480,51 +541,13 @@ def live_run(args) -> dict:
         configure_fixture_owner(a)
         result["setup"] = a.install_fake_freeze(source_tree=r.source_tree,
             stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
-            parallel_window_secs=args.parallel_window_secs)
+            parallel_window_secs=args.parallel_window_secs, rc_subset_fixtures=T0_RC_FIXTURES)
         note("正式 host/CLI J13 與 J14 通過，開始短窗口 workload")
         workload = run_workload(a, run_id=r.run_id, timeout_s=600,
                                 parallel_window_secs=args.parallel_window_secs, smoke=True)
         save(r.run_root / "workload.json", workload)
-        note("workload 完成，呼叫 T0-06 finalize_evidence")
-        try:
-            result["finalize"] = finalize_evidence(a, fixture_binary="/usr/local/libexec/thala-m5-t0-fixture")
-        except Exception as error:
-            # Only the strict offline baseline oracle below can accept this refusal.
-            result["initial_finalize_error"] = str(error)
-            if "REFUSED" not in str(error) or "(r) last_build_rc_subset_not_passed" not in str(error):
-                raise
-        container_root = prepare_snapshot_root(a)
-        result["container_snapshot_root"] = container_root
-        # Copy the driver into the verified T0 container; no product executable is replaced.
-        for filename in ("m5_t0_blockers_core.py", "m5_t0_blockers_evidence.py", "m5_t0_evidence.py"):
-            staged = r.run_root / filename
-            shutil.copyfile(HERE / filename, staged)
-            a._docker("cp", str(staged), r.name + ":/claim/m5-t0/" + filename)
-        staged_claim = r.run_root / "blocker-cohort-claim.json"
-        shutil.copyfile(HERE / "fixtures/m5-t0/cohort-claim.json", staged_claim)
-        a._docker("cp", str(staged_claim),
-                  r.name + ":/claim/m5-t0/blocker-cohort-claim.json")
-        ops = r.host_root / "audit/ops.jsonl"
-        a._docker("cp", str(ops), r.name + ":/claim/m5-t0/blocker-ops.jsonl")
-        a._docker("exec", "--user", "0", r.name, "chown", "thala-core:thala-core",
-                  "/claim/m5-t0/blocker-ops.jsonl")
-        script = '''import pathlib,shutil,sqlite3,sys
-root=pathlib.Path(sys.argv[1]); seed=root/'seed'; seed.mkdir()
-with sqlite3.connect('file:/state/state.db?mode=ro',uri=True) as source, sqlite3.connect(seed/'state.db') as dest:
-    source.backup(dest)
-shutil.copytree('/git/repo',seed/'repo',symlinks=True)
-shutil.copytree('/claim/m5-t0/evidence-checkout',seed/'evidence',symlinks=True)
-for src,name in [('/etc/thala/daemon.json','daemon.json'),('/claim/m5-t0/blocker-cohort-claim.json','cohort-claim.json'),('/claim/m5-t0/blocker-ops.jsonl','ops.jsonl')]: shutil.copyfile(src,seed/name)
-shutil.copyfile(seed/'evidence/docs/m5-exit/price-table.json',seed/'original-price.json')
-# A successfully finalized baseline is preserved separately; case inputs have no final artifacts.
-for name in ('report.json','report.md','follow-up-issues.json','manifest.json'):
-    p=seed/'evidence/docs/m5-exit'/name
-    if p.exists():
-        (root/'prior-final').mkdir(exist_ok=True); shutil.move(p,root/'prior-final'/name)
-'''
-        a._docker("exec", "--user", "thala-core", r.name, "python3", "-c", script, container_root)
-        note("DB/Git snapshot 已保存；依序執行 baseline 與 i～v（r 依顯式選項） 正式 CLI")
-        result["suite"] = run_snapshot_suite(a, include_rc=args.include_rc)
+        note("workload 完成；單一入口執行正式 RC／J25 與全部 i～v 反例")
+        result["suite"] = run_blockers_evidence(a, release_image=args.release_image)
         result["passed"] = result["suite"]["passed"]
     except Exception:
         result["error"] = traceback.format_exc()
@@ -548,9 +571,10 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--snapshot-suite", type=Path)
     p.add_argument("--binary", default="thala")
-    p.add_argument("--include-rc", action="store_true", help="requires a T0-12 baseline that finalizes successfully")
+    p.add_argument("--include-rc", action="store_true", help="offline snapshot: require a successful T0-12 baseline and run r too; live always runs all cases")
     p.add_argument("--run-id")
     p.add_argument("--image", default="thala-ci-test:t0-rehearsal-10")
+    p.add_argument("--release-image", default="thala-ci-release:t0-rehearsal-10")
     p.add_argument("--source-tree")
     p.add_argument("--rehearsal-branch", default="wt/m5-core/m5-t0-rehearsal-10")
     p.add_argument("--parallel-window-secs", type=int, default=120)
@@ -565,8 +589,6 @@ def main():
     else:
         if not args.run_id or not args.source_tree or not 1 <= args.parallel_window_secs < 1800:
             p.error("live smoke requires --run-id, --source-tree and a window in 1..1799")
-        if args.include_rc:
-            p.error("RC input is owned by T0-12; use --snapshot-suite with its settled seed")
         result = live_run(args)
     return 0 if result["passed"] else 1
 

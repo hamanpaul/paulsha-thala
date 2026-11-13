@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""T0-10: exact differential refusal, source isolation and deferred RC gates."""
+"""T0-10: exact differential refusal, source isolation and same-run formal RC gates."""
 import json
 from pathlib import Path
 import sqlite3
@@ -71,6 +71,27 @@ class EvidenceBlockerRegressions(unittest.TestCase):
             with self.subTest(baseline=baseline), self.assertRaises(BlockerError):
                 evidence.rc_ready(baseline, include_rc=False)
 
+    def test_snapshot_suite_requires_formal_success_before_any_rc_negative(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest import mock
+        root = self.out / "thala-m5-t0-refused-baseline"
+        out = root / "seed/evidence/docs/m5-exit"
+        out.mkdir(parents=True)
+        (out / "freeze.json").write_text(json.dumps({"regression_window_secs": 0}))
+        baseline = SimpleNamespace(out=root / "baseline/evidence/docs/m5-exit",
+            report=lambda: {"items": [{"outcome": "merged"}] * 3},
+            finalize=lambda: subprocess.CompletedProcess([], 3, "", "REFUSED\n(r) last_build_rc_subset_not_passed\n"))
+        with mock.patch.object(evidence, "validate_seed", return_value={"seed": "digest"}), \
+             mock.patch.object(evidence, "EvidenceCase", return_value=baseline) as factory:
+            with self.assertRaisesRegex(BlockerError, "T0-12"):
+                evidence.snapshot_suite(root, sys.executable, include_rc=True)
+        self.assertEqual(factory.call_count, 1)
+        result = json.loads((root / "result.json").read_text())
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["cases"], [])
+        self.assertIn("T0-12", result["error"])
+
     def test_negative_sql_uses_foreign_keys_preserves_triggers_and_logs_inputs(self):
         root = self.out / "case"; root.mkdir()
         db = root / "state.db"
@@ -94,9 +115,17 @@ class EvidenceBlockerRegressions(unittest.TestCase):
     def test_sandbox_defaults_are_package_specific_and_no_formal_window(self):
         args = evidence.parser().parse_args([])
         self.assertEqual(args.image, "thala-ci-test:t0-rehearsal-10")
+        self.assertEqual(args.release_image, "thala-ci-release:t0-rehearsal-10")
         self.assertEqual(args.rehearsal_branch, "wt/m5-core/m5-t0-rehearsal-10")
         self.assertEqual(args.parallel_window_secs, 120)
         self.assertFalse(args.include_rc)
+
+    def test_snapshot_namespace_does_not_collide_with_core_in_same_run(self):
+        from types import SimpleNamespace
+        from m5_t0_blockers_core import snapshot_root as core_root
+        runtime = SimpleNamespace(run_id="same-run")
+        self.assertNotEqual(evidence.snapshot_root(runtime), core_root(runtime))
+        self.assertTrue(evidence.snapshot_root(runtime).endswith("-blockers-evidence"))
 
     def test_negative_sql_rejects_aliased_db_without_touching_target(self):
         root = self.out / "case"; root.mkdir()
@@ -266,6 +295,67 @@ class EvidenceBlockerRegressions(unittest.TestCase):
                 path.unlink()
 
 
+class UnifiedEntryRegressions(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import m5_t0_evidence
+        import m5_t0_report
+        self.tmp = tempfile.TemporaryDirectory(prefix="thala-m5-t0-10-entry-")
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []
+        runtime = SimpleNamespace(run_id="entry", name="thala-m5-t0-entry-runtime",
+                                  run_root=Path(self.tmp.name))
+        self.adapter = SimpleNamespace(runtime=runtime,
+            _docker=lambda *a, **k: self.calls.append((a, k)))
+        self.baseline = {"snapshot_root": m5_t0_report.snapshot_root(runtime)}
+        self.guard = mock.patch.object(m5_t0_evidence, "require_run").start()
+        self.prepare = mock.patch.object(evidence, "prepare_snapshot_root", return_value="registered-root").start()
+        self.positive = mock.patch.object(m5_t0_report, "complete_positive_baseline", return_value=self.baseline).start()
+        self.suite = mock.patch.object(evidence, "run_snapshot_suite", return_value={
+            "passed": True, "full_i_to_v_acceptance": True}).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_entry_generates_same_run_formal_baseline_and_enables_all_r_cases(self):
+        result = evidence.run_blockers_evidence(self.adapter, release_image="ci-release-id")
+        self.guard.assert_called_once_with(self.adapter)
+        self.positive.assert_called_once_with(self.adapter, release_image="ci-release-id")
+        self.suite.assert_called_once_with(self.adapter, include_rc=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["positive_baseline"], self.baseline)
+        script_call = self.calls[-1][0]
+        self.assertEqual(script_call[-2:], (self.baseline["snapshot_root"], "registered-root"))
+        self.assertIn("validate_seed(source/'seed')", script_call[-3])
+        self.assertIn("no_final_files(source/'seed/evidence/docs/m5-exit')", script_call[-3])
+
+    def test_entry_reuses_t0_12_baseline_without_rerunning_formal_rc(self):
+        result = evidence.run_blockers_evidence(self.adapter, positive_baseline=self.baseline)
+        self.positive.assert_not_called()
+        self.suite.assert_called_once_with(self.adapter, include_rc=True)
+        self.assertTrue(result["passed"])
+
+    def test_missing_conflicting_or_foreign_baselines_refused_before_staging(self):
+        for kwargs in ({}, {"positive_baseline": self.baseline, "release_image": "img"},
+                       {"positive_baseline": {"snapshot_root": "/claim/another-run"}}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(BlockerError):
+                evidence.run_blockers_evidence(self.adapter, **kwargs)
+        self.prepare.assert_not_called()
+        self.suite.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_formal_baseline_failure_never_runs_counterexamples(self):
+        self.positive.side_effect = RuntimeError("formal RC failed")
+        with self.assertRaisesRegex(RuntimeError, "formal RC failed"):
+            evidence.run_blockers_evidence(self.adapter, release_image="img")
+        self.prepare.assert_not_called()
+        self.suite.assert_not_called()
+
+    def test_partial_suite_cannot_be_reported_as_complete(self):
+        self.suite.return_value = {"passed": True, "full_i_to_v_acceptance": False}
+        result = evidence.run_blockers_evidence(self.adapter, positive_baseline=self.baseline)
+        self.assertFalse(result["passed"])
+
+
 class LiveRunFinalizationRegressions(unittest.TestCase):
     """R11：live_run 收尾只在 create() 成功後保存現場；保存失敗必須保留 volume 並判 FAIL。"""
 
@@ -298,12 +388,14 @@ class LiveRunFinalizationRegressions(unittest.TestCase):
         fake_runtime = types.SimpleNamespace(Runtime=FakeRuntime)
         fake_adapter = types.SimpleNamespace(RuntimeAdapter=FakeAdapter)
         fake_workload = types.SimpleNamespace(run_workload=lambda *a, **k: None)
+        fake_upgrade = types.SimpleNamespace(T0_RC_FIXTURES=["F-SEC2", "m5_wp18_probe_sampler_smoke"])
         fake_evidence = types.SimpleNamespace(configure_fixture_owner=lambda a: None,
                                               finalize_evidence=lambda *a, **k: None)
         args = types.SimpleNamespace(run_id="reg", image="img", source_tree=None,
                                      rehearsal_branch=None, parallel_window_secs=10)
         with mock.patch.dict(sys.modules, {"m5_t0_runtime": fake_runtime, "m5_t0_adapter": fake_adapter,
-                                           "m5_t0_workload": fake_workload, "m5_t0_evidence": fake_evidence}), \
+                                           "m5_t0_workload": fake_workload, "m5_t0_evidence": fake_evidence,
+                                           "m5_t0_upgrade": fake_upgrade}), \
              mock.patch.object(core, "HERE", tmp / "docker" / "tests" / "x.py"), \
              mock.patch.object(core, "save", lambda path, value: saved.append(Path(path))):
             result = core.live_run(args)

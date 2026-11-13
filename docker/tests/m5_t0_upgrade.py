@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from m5_t0_runtime import Runtime, IsolationError, OWNER_LABEL, RUN_LABEL
+from m5_t0_adapter import authorize_docker, docker_guard_config, docker_guard_runtime
 
 SOURCE = "t0-fake-external-observations-not-t1-t2"
 T0_RC_FIXTURES = ["F-SEC2", "m5_wp18_probe_sampler_smoke"]
@@ -383,6 +384,61 @@ class Upgrade:
             raise
 
 
+def docker_transport_main(config_path: str, args: list[str]) -> int:
+    """Use the adapter guard before dispatching or supplying fake host facts."""
+    runtime = docker_guard_runtime(read_json(Path(config_path)))
+    root = runtime.run_root
+    with (root / "host-docker-calls.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(args) + "\n")
+    # The preflight's host-wide count is a fake external observation. Accept
+    # only its exact query; it never reaches Docker or enumerates other runs.
+    if args == ["ps", "--filter", "status=running", "--format", "{{.Names}}"]:
+        print(runtime.name)
+        return 0
+    if args[:2] == ["image", "inspect"]:
+        # This read-only exception has one pinned image ID, never arbitrary
+        # targets/options. Resource creation remains outside the allowlist.
+        rest = args[2:]
+        if not (rest == [runtime.image_id] or
+                (len(rest) == 3 and rest[0] == "--format" and rest[1]
+                 and "\x00" not in rest[1] and rest[2] == runtime.image_id)):
+            raise Refused("image inspect 必須只有本 run 的 pinned image")
+    else:
+        authorize_docker(runtime, args)
+    if args[:1] == ["exec"]:
+        if "# WP18_JUDGMENT_HOST_FACTS" in " ".join(args):
+            raw = read_json(root / "raw.json")["host_observations"]
+            print(json.dumps({key: raw[key] for key in (
+                "judgment_endpoint_strict", "judgment_uid_present",
+                "judgment_proxy_uid_present", "judgment_proxy_running")}))
+            return 0
+        if "trial preflight --format json" in " ".join(args):
+            text = sys.stdin.read()
+            (root / "host-facts.json").write_text(text, encoding="utf-8")
+            return subprocess.run([runtime.docker, *args], input=text, text=True,
+                                  env=runtime.docker_env).returncode
+    return subprocess.run([runtime.docker, *args], env=runtime.docker_env).returncode
+
+
+def write_docker_transport(runtime: Runtime, bin_dir: Path) -> Path:
+    """Generate the sibling's transport with the same registry as T0-04."""
+    config_path = runtime.run_root / "transport.json"
+    config_path.write_text(json.dumps(docker_guard_config(runtime)), encoding="utf-8")
+    script = f'''#!/usr/bin/env python3
+import sys
+sys.path.insert(0, {str(HERE)!r})
+from m5_t0_upgrade import docker_transport_main
+try:
+    raise SystemExit(docker_transport_main({str(config_path)!r}, sys.argv[1:]))
+except (OSError, RuntimeError, ValueError) as error:
+    raise SystemExit("T0 owner guard: " + str(error))
+'''
+    guard = bin_dir / "docker"
+    guard.write_text(script, encoding="utf-8")
+    guard.chmod(0o700)
+    return guard
+
+
 def prepare_sibling(upgrade: Upgrade) -> dict:
     """T0-03's J13/J14 protocol, with this sibling's R17 generator input.
 
@@ -498,31 +554,7 @@ def prepare_sibling(upgrade: Upgrade) -> dict:
     bin_dir.mkdir()
     shutil.copyfile(HERE / "fixtures/m5-t0/fake_gh.py", bin_dir / "gh")
     (bin_dir / "crontab").write_text('#!/bin/sh\nprintf "%s\\n" "*/5 * * * * THALA_HOST_ROOT=$THALA_HOST_ROOT thala-ctl disk-guard"\n')
-    save("transport.json", {"docker": shutil.which(r.docker), "docker_env": r.docker_env, "name": r.name})
-    # Same explicit fake-host transport as T0-03. Ordinary exec goes to the real
-    # run container; it never emits readiness verdicts or successful job facts.
-    (bin_dir / "docker").write_text('''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
-root = pathlib.Path(os.environ['T0_ROOT'])
-info = json.loads((root/'transport.json').read_text())
-a = sys.argv[1:]
-with (root/'host-docker-calls.jsonl').open('a') as log: log.write(json.dumps(a)+'\\n')
-if a[:1] == ['exec']:
-    if info['name'] not in a: raise SystemExit('foreign container refused')
-    if '# WP18_JUDGMENT_HOST_FACTS' in ' '.join(a):
-        raw = json.loads((root/'raw.json').read_text())['host_observations']
-        print(json.dumps({k:raw[k] for k in ('judgment_endpoint_strict','judgment_uid_present','judgment_proxy_uid_present','judgment_proxy_running')}))
-        sys.exit(0)
-    if 'trial preflight --format json' in ' '.join(a):
-        text = sys.stdin.read()
-        (root/'host-facts.json').write_text(text)
-        sys.exit(subprocess.run([info['docker'],*a],input=text,text=True,env=info['docker_env']).returncode)
-elif a[:1] == ['ps']:
-    print(info['name']); sys.exit(0)
-elif a[:2] != ['image','inspect']:
-    raise SystemExit('unexpected docker operation refused')
-sys.exit(subprocess.run([info['docker'],*a],env=info['docker_env']).returncode)
-''')
+    write_docker_transport(r, bin_dir)
     for path in bin_dir.iterdir():
         path.chmod(0o755)
     host_env = dict(upgrade.env, PATH=str(bin_dir) + ":" + r.docker_env["PATH"],

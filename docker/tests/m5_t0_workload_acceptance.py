@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import hashlib
 from pathlib import Path
 import sys
 import threading
@@ -38,14 +39,28 @@ def write_progress(run_id: str, stage: str, *, started: float | None = None,
         encoding="utf-8")
 
 
+def cleanup_with_evidence_policy(runtime: Runtime, evidence_errors: list[str]) -> tuple[list[str], str]:
+    """Keep volumes when the failure snapshot is incomplete and report FAIL."""
+    if evidence_errors:
+        runtime.preserve_volumes_on_cleanup = True
+    cleanup_failures = runtime.cleanup()
+    status = "passed" if (not evidence_errors and not cleanup_failures
+                           and not runtime.preserve_volumes_on_cleanup) else "failed"
+    return cleanup_failures, status
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--temp-root", default="/tmp")
-    parser.add_argument("--image", default="thala-ci-test:406c6ad")
+    parser.add_argument("--image", default="thala-ci-test:t0-rehearsal")
     parser.add_argument("--parallel-window-secs", type=int, default=1800)
     parser.add_argument("--timeout-secs", type=int, default=900)
     args = parser.parse_args()
+    if args.parallel_window_secs <= 0:
+        parser.error("parallel window 必須為正值")
+    smoke = args.parallel_window_secs < 1800
+    result_path = RESULT.with_name("smoke.json") if smoke else RESULT
 
     started = time.monotonic()
     runtime = Runtime(args.run_id, temp_root=args.temp_root, image=args.image)
@@ -59,8 +74,23 @@ def main() -> int:
         "stages": {},
         "cleanup_failures": [],
         "status": "running",
+        "executed": True,
+        "mode": "smoke" if smoke else "formal",
+        "formal_1800s_acceptance": not smoke,
+        "driver_source_sha256": {
+            str(path.relative_to(REPO)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in [HERE / name for name in (
+                "m5_t0_workload_acceptance.py", "m5_t0_adapter.py", "m5_t0_workload.py",
+                "m5_t0_runtime.py", "m5_t0_rehearsal_base.sh",
+                "fixtures/m5-t0/harness.py", "fixtures/m5-t0/fake_jev_curl.py",
+                "fixtures/m5-t0/cohort-claim.json", "fixtures/m5-t0/coverage-claim.json")]
+        },
+        "judgment_fixture": {"source": "fixtures/m5-t0/fake_jev_curl.py",
+                             "http_status": 503, "expected_reply": "unavailable",
+                             "successful_answer_proven": False},
     }
     log_path: Path | None = None
+    failure_evidence_errors: list[str] = []
     heartbeat_stop = threading.Event()
 
     def log(message: str) -> None:
@@ -89,7 +119,8 @@ def main() -> int:
         write_progress(args.run_id, "installing fake harness and J2/freeze", started=started)
         adapter.install_harness_scenario()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        setup = adapter.install_fake_freeze(source_tree=runtime.source_tree, stamp=stamp)
+        setup = adapter.install_fake_freeze(source_tree=runtime.source_tree, stamp=stamp,
+                                            parallel_window_secs=args.parallel_window_secs)
         result["stages"]["j2_and_fake_freeze"] = {
             "status": "passed",
             "base_commit": setup["base_commit"],
@@ -107,7 +138,7 @@ def main() -> int:
         heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
         heartbeat_thread.start()
         workload = run_workload(adapter, run_id=args.run_id, timeout_s=args.timeout_secs,
-                                parallel_window_secs=args.parallel_window_secs)
+                                parallel_window_secs=args.parallel_window_secs, smoke=smoke)
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=2)
         result["stages"]["workload"] = {
@@ -128,6 +159,14 @@ def main() -> int:
                 row.get("workflow_kind") for row in workload["claims"]
                 if row.get("claim_id") == COVERAGE_ID),
             "parallel_window_secs_observed": args.parallel_window_secs,
+            "parallel_window_certification": workload["parallel_window_certification"],
+            "model_window": workload["model_window"],
+            "coverage_closure": next(row["closure_kind"] for row in workload["claims"]
+                                     if row["claim_id"] == COVERAGE_ID),
+            "pi_argon_jobs": [job for job in workload["jobs"]
+                              if job.get("agent_harness") == "pi" and job.get("agent_model") == "gemini-4-argon"],
+            "egress_resolutions": workload["egress_resolutions"],
+            "shadow": workload["shadow"],
         }
         result["status"] = "passed"
         log("workload passed: three cohort roots completed jobs/gates/merges; coverage excluded from denominator")
@@ -145,33 +184,38 @@ def main() -> int:
                        detail=f"{type(error).__name__}: {error}")
         try:
             evidence_errors = runtime._save_failure_evidence()
+            failure_evidence_errors = list(evidence_errors)
+            if failure_evidence_errors:
+                runtime.preserve_volumes_on_cleanup = True
             result["failure_evidence"] = str(runtime.run_root / "failure-evidence")
             result["failure_evidence_errors"] = evidence_errors
         except BaseException as evidence_error:
-            result["failure_evidence_errors"] = [f"{type(evidence_error).__name__}: {evidence_error}"]
+            failure_evidence_errors = [f"{type(evidence_error).__name__}: {evidence_error}"]
+            runtime.preserve_volumes_on_cleanup = True
+            result["failure_evidence_errors"] = failure_evidence_errors
     finally:
         heartbeat_stop.set()
-        failures = runtime.cleanup()
+        failures, cleanup_status = cleanup_with_evidence_policy(runtime, failure_evidence_errors)
         result["cleanup_failures"] = failures
         result["ended_at"] = utc_now()
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        if failures:
+        if failures or failure_evidence_errors or runtime.preserve_volumes_on_cleanup:
             result["status"] = "failed"
-            result["cleanup_status"] = "failed"
+            result["cleanup_status"] = cleanup_status
         else:
-            result["cleanup_status"] = "passed"
+            result["cleanup_status"] = cleanup_status
         if runtime.run_root.exists():
             run_result = runtime.run_root / "acceptance.json"
             result["run_result"] = str(run_result)
             run_result.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
                                   encoding="utf-8")
-        RESULT.parent.mkdir(parents=True, exist_ok=True)
-        RESULT.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
                           encoding="utf-8")
         write_progress(args.run_id, result["status"], started=started,
-                       detail=f"cleanup={result['cleanup_status']}; result={RESULT}")
+                       detail=f"cleanup={result['cleanup_status']}; result={result_path}")
         if log_path is not None:
-            log(f"result={RESULT}; cleanup={result['cleanup_status']}; status={result['status']}")
+            log(f"result={result_path}; cleanup={result['cleanup_status']}; status={result['status']}")
     return 0 if result["status"] == "passed" else 1
 
 

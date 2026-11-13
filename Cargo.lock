@@ -733,6 +733,7 @@ name = "thala-testkit"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rusqlite",
  "serde_json",
  "thala-domain",
  "thala-store",

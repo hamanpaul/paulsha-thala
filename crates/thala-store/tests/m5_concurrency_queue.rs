@@ -1362,6 +1362,10 @@ fn freeze() -> MeasurementFreezeRecord {
 
 /// 三張 claim 各一個 31 分鐘的 active job；`violation` 指定第一張 claim 的 job 缺什麼。
 fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWindowView {
+    only_window(&window_fixture(violation, "build", true), 100_000)
+}
+
+fn window_fixture(violation: Option<&str>, stage: &str, with_worktree: bool) -> Connection {
     let conn = open_in_memory().unwrap();
     conn.execute_batch(
         "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{}', 'd', 1);
@@ -1381,8 +1385,8 @@ fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWi
             "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
                stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
                generation, state, is_current, terminal_collected, created_seq, launched_unix)
-             VALUES (?1, 1, ?2, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'terminal', 1, 0, 3, 1000)",
-            params![job_id, claim],
+             VALUES (?1, 1, ?2, ?3, ?4, 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'terminal', 1, 0, 3, 1000)",
+            params![job_id, claim, stage, if stage == "planning" { "planner" } else { "builder" }],
         )
         .unwrap();
         conn.execute(
@@ -1394,6 +1398,23 @@ fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWi
             job: JobId::from(job_id),
             attempt: 1,
         };
+        if with_worktree {
+            let intent = thala_domain::worktree::WorktreeIntent {
+                id: thala_domain::ids::WorktreeId(format!("{}@1", job.job)),
+                job: job.clone(),
+                claim: claim.into(),
+                path: format!("/fixture/worktrees/{}", job.job),
+                branch: None,
+                temp_ref: None,
+            };
+            write::insert_worktree_intent(&conn, &intent).unwrap();
+            write::append_worktree_event(
+                &conn,
+                &intent.id,
+                &thala_domain::worktree::WorktreeEvent::Created,
+            )
+            .unwrap();
+        }
         let first = index == 0;
         for checkpoint in [
             JobCheckpointKind::BeforeAgent,
@@ -1426,6 +1447,14 @@ fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWi
             JobCheckpointKind::AgentExited,
             JobCheckpointKind::BeforeHarvest,
         ] {
+            if !with_worktree
+                || first && violation == Some("missing_digests")
+                || first
+                    && violation == Some("missing_harvest")
+                    && checkpoint == JobCheckpointKind::BeforeHarvest
+            {
+                continue;
+            }
             let tree = if first
                 && violation == Some("worktree_changed")
                 && checkpoint == JobCheckpointKind::BeforeHarvest
@@ -1448,9 +1477,51 @@ fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWi
             .unwrap();
         }
     }
-    let windows = facts::load_parallel_windows(&conn, &freeze(), 100_000).unwrap();
-    assert_eq!(windows.len(), 1, "{windows:?}");
-    windows.into_iter().next().unwrap()
+    conn
+}
+
+#[test]
+fn m5_r22_planner_without_worktree_window_can_be_certified() {
+    // Stage 不是判定來源：同樣的乾淨探針也允許沒有 worktree 的 build job。
+    for stage in ["planning", "build"] {
+        let conn = window_fixture(None, stage, false);
+        assert_eq!(facts::load_worktree_digests(&conn, None).unwrap().len(), 0);
+        let window = only_window(&conn, 100_000);
+        assert_eq!(window.isolation_violations, 0, "{stage}: {window:?}");
+        assert!(window.certified, "{stage}: {window:?}");
+        for violation in ["missing", "leak"] {
+            let dirty = window_fixture(Some(violation), stage, false);
+            let window = only_window(&dirty, 100_000);
+            assert_eq!(window.isolation_violations, 1, "{stage}: {window:?}");
+            assert!(!window.certified, "無 worktree 仍須通過探針：{window:?}");
+        }
+    }
+}
+
+#[test]
+fn m5_r22_worktree_without_digest_window_remains_invalid() {
+    // 即使 stage 是 planning，實際持有 worktree 仍須完整摘要。
+    for stage in ["planning", "build"] {
+        for violation in ["missing_digests", "missing_harvest"] {
+            let conn = window_fixture(Some(violation), stage, true);
+            let window = only_window(&conn, 100_000);
+            assert_eq!(
+                window.isolation_violations, 1,
+                "{stage}/{violation}: {window:?}"
+            );
+            assert!(!window.certified, "{stage}/{violation}: {window:?}");
+        }
+    }
+}
+
+#[test]
+fn m5_r22_worktree_dirty_digest_window_remains_invalid() {
+    for stage in ["planning", "build"] {
+        let conn = window_fixture(Some("worktree_changed"), stage, true);
+        let window = only_window(&conn, 100_000);
+        assert_eq!(window.isolation_violations, 1, "{stage}: {window:?}");
+        assert!(!window.certified, "{stage}: {window:?}");
+    }
 }
 
 #[test]

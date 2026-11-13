@@ -115,7 +115,7 @@ elif a[:1]==["stop"]:
  if item is None: missing("container")
  if c.get("fail_stop"): print("simulated stop failure",file=sys.stderr); raise SystemExit(1)
  if not c.get("stop_ignored"): item["Running"]=False
- save()
+ save(); print(target)
 elif a[:2]==["inspect","--format"] and a[2]=="{{.State.Running}}":
  target=a[-1]; item=next((v for v in state["containers"].values() if v["Id"]==target),None)
  if item is None: missing("container")
@@ -149,6 +149,42 @@ class RuntimeIsolationRegressions(unittest.TestCase):
     def set_control(self,**data): self.control.write_text(json.dumps(data))
     def calls_json(self): return [json.loads(x) for x in self.calls.read_text().splitlines()] if self.calls.exists() else []
     def reset_case(self): self.tearDown(); self.setUp()
+
+    def test_fake_judgment_transport_mount_is_scoped_readonly_and_inspected(self):
+        rt = self.runtime()
+        rt.create()
+        transport = rt.host_root / "fake-curl"
+        transport.write_text("#!/bin/sh\nexit 0\n")
+        transport.chmod(0o555)
+        rt.recreate_runtime(fake_judgment_curl=transport,
+                            extra_env=(("THALA_PI_BIN", "/claim/m5-t0/bin/pi"),))
+        record = rt.inspect()
+        curl = next(m for m in record["Mounts"] if m["Destination"] == "/usr/local/bin/curl")
+        self.assertEqual(curl["Source"], str(transport))
+        self.assertFalse(curl["RW"])
+        state = json.loads(self.state.read_text())
+        for mount in state["containers"][rt.name]["Mounts"]:
+            if mount["Destination"] == "/usr/local/bin/curl":
+                mount["RW"] = True
+        self.state.write_text(json.dumps(state))
+        with self.assertRaises(runtime_mod.IsolationError):
+            rt.inspect()
+        self.assertEqual(rt.cleanup(), [])
+
+    def test_fake_judgment_transport_rejects_external_path_before_runtime_removal(self):
+        rt = self.runtime()
+        rt.create()
+        external = self.root / "external-curl"
+        external.write_text("#!/bin/sh\nexit 0\n")
+        external.chmod(0o555)
+        with self.assertRaises(runtime_mod.IsolationError):
+            rt.recreate_runtime(fake_judgment_curl=external)
+        self.assertIn(rt.name, rt.registered_containers)
+        link = rt.host_root / "curl-link"
+        link.symlink_to(external)
+        with self.assertRaises(runtime_mod.IsolationError):
+            rt.recreate_runtime(fake_judgment_curl=link)
+        self.assertEqual(rt.cleanup(), [])
 
     def test_real_argv_and_raw_inspect_include_all_mounts_and_config(self):
         rt=self.runtime(); rt.create(); calls=self.calls_json()
@@ -406,6 +442,36 @@ class RuntimeIsolationRegressions(unittest.TestCase):
                 self.assertNotIn(name,state["deferred_containers"])
                 self.assertNotIn(("volume" if kind=="volume" else "container",name),rt.attempted_creates)
 
+    def test_recreate_runtime_uses_pending_create_and_recovers_lost_create_response(self):
+        rt=self.runtime(); rt.create(); rt.remove_container(rt.name)
+        original=rt._docker
+        lost=[False]
+        def lose_recreate_response(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[:1]==("create",) and "--name" in args and args[args.index("--name")+1]==rt.name and not lost[0]:
+                lost[0]=True
+                raise runtime_mod.subprocess.TimeoutExpired([rt.docker,*args],timeout=0.01)
+            return result
+        rt._docker=lose_recreate_response
+        with self.assertRaises(runtime_mod.subprocess.TimeoutExpired):
+            rt.recreate_runtime(extra_env=(("THALA_CONFIG","/etc/thala/daemon.json"),
+                                           ("THALA_CLAUDE_BIN","/claim/m5-t0/bin/claude")))
+        calls=self.calls_json()
+        create=[x for x in calls if x[:1]==["create"] and "--name" in x
+                and x[x.index("--name")+1]==rt.name][-1]
+        self.assertIn(f"{runtime_mod.RUN_LABEL}={rt.run_id}",create)
+        self.assertIn(f"{runtime_mod.OWNER_LABEL}={rt.owner_token}",create)
+        self.assertIn("THALA_CONFIG=/etc/thala/daemon.json",create)
+        self.assertIn("THALA_CLAUDE_BIN=/claim/m5-t0/bin/claude",create)
+        self.assertTrue(any(x[:1]==["inspect"] and x[-1]==rt.name for x in calls))
+        self.assertNotIn(("container",rt.name),rt.pending_creates)
+        self.assertNotIn(("container",rt.name),rt.unresolved_creates)
+        state=json.loads(self.state.read_text())
+        self.assertEqual(state["containers"],{})
+        self.assertEqual(state["volumes"],{})
+        self.assertTrue(any(x[:1]==["stop"] for x in calls))
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),4)
+
     def test_failure_evidence_checks_each_snapshot_and_reports_retained_volumes(self):
         rt=self.runtime(); self.set_control(health_fail=True,fail_snapshot_start="state",fail_logs=True)
         with self.assertRaises(RuntimeError) as raised:
@@ -415,6 +481,8 @@ class RuntimeIsolationRegressions(unittest.TestCase):
         calls=self.calls_json()
         attempted=[x[x.index("--name")+1] for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]
         self.assertEqual(len(attempted),4)
+        self.assertLess(next(i for i,x in enumerate(calls) if x[:1]==["stop"]),
+                        next(i for i,x in enumerate(calls) if x[:1]==["create"] and "snapshot" in x[x.index("--name")+1]))
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),0)
         for argv in [x for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]:
             helper=argv[argv.index("--name")+1]
@@ -427,6 +495,17 @@ class RuntimeIsolationRegressions(unittest.TestCase):
         state=json.loads(self.state.read_text())
         self.assertEqual(set(state["volumes"]),set(rt.volumes.values()))
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),0)
+
+    def test_runtime_stop_failure_prevents_snapshots_and_preserves_volumes(self):
+        rt=self.runtime(); self.set_control(health_fail=True,fail_stop=True)
+        with self.assertRaisesRegex(RuntimeError,"停止 runtime"):
+            rt.create()
+        calls=self.calls_json()
+        self.assertTrue(any(x[:1]==["stop"] for x in calls))
+        self.assertFalse(any(x[:1]==["create"] and "snapshot" in x[x.index("--name")+1]
+                             for x in calls if "--name" in x))
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),0)
+        self.assertTrue(rt.preserve_volumes_on_cleanup)
 
     def test_snapshot_helper_uses_run_name_labels_registration_and_individual_cleanup(self):
         rt=self.runtime(); self.set_control(health_fail=True)

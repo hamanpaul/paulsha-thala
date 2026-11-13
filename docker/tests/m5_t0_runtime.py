@@ -57,6 +57,7 @@ class Runtime:
         if expected_source_tree is not None and SOURCE_TREE.fullmatch(expected_source_tree) is None:
             raise IsolationError("預期 source tree 格式不合法")
         self.image_ref = image
+        self.fake_judgment_curl: Path | None = None
         self.image_id: str | None = None
         self.source_tree: str | None = None
         self.docker = docker
@@ -347,13 +348,15 @@ class Runtime:
         expected_volumes = {(self.volumes[kind], self.volume_mountpoints[self.volumes[kind]],
                              f"/{kind}", True) for kind in VOLUME_KINDS}
         expected_binds = {(str(self.config_dir), "/etc/thala", False)}
+        if self.fake_judgment_curl is not None:
+            expected_binds.add((str(self.fake_judgment_curl), "/usr/local/bin/curl", False))
         host_config = record.get("HostConfig", {})
         config = record.get("Config", {})
         if (labels.get("thala.flavor") != "ci-test"
                 or config.get("Image") != self.image_id
                 or record.get("Image") != self.image_id
                 or host_config.get("NetworkMode") != "none"
-                or len(actual_mounts) != len(VOLUME_KINDS) + 1
+                or len(actual_mounts) != len(expected_volumes) + len(expected_binds)
                 or volume_mounts != expected_volumes or bind_mounts != expected_binds):
             raise IsolationError("inspect runtime 的實際 image／network／mount 不符合 T0 契約：" +
                                  json.dumps({"flavor": labels.get("thala.flavor"),
@@ -381,6 +384,73 @@ class Runtime:
             if time.monotonic() >= deadline:
                 raise TimeoutError("T0 runtime 初始化健康檢查逾時")
             time.sleep(1)
+
+    def recreate_runtime(self, *, extra_env: Sequence[tuple[str, str]] = (),
+                         fake_judgment_curl: Path | None = None) -> None:
+        """Replace the owned runtime through the same pending-create safeguards."""
+        self._check_host_root(self.host_root)
+        if not self.image_id:
+            self._pin_image()
+        for name in self.volumes.values():
+            self._check_volume_name(name)
+            self._inspect_volume_owned(name, self.registered_volumes[name])
+        if fake_judgment_curl is not None:
+            curl = _resolved(fake_judgment_curl)
+            if (not curl.is_relative_to(self.host_root) or not curl.is_file()
+                    or Path(fake_judgment_curl).is_symlink() or not os.access(curl, os.X_OK)):
+                raise IsolationError("fake JEV curl 必須是本 run host root 下的 executable")
+            self.fake_judgment_curl = curl
+        allowed_env = {"THALA_CONFIG", "THALA_CLAUDE_BIN", "THALA_PI_BIN"}
+        if (any(not isinstance(pair, tuple) or len(pair) != 2 for pair in extra_env)
+                or any(key not in allowed_env or not value or "\n" in value or "\x00" in value
+                       for key, value in extra_env)):
+            raise IsolationError("runtime recreate environment 不符合 T0 allowlist")
+        if self.name in self.registered_containers:
+            self.remove_container(self.name)
+        elif ("container", self.name) in self.pending_creates or ("container", self.name) in self.unresolved_creates:
+            raise IsolationError("runtime create 尚未完成所有權回查")
+
+        argv = ["create", "--name", self.name,
+                "--label", f"{RUN_LABEL}={self.run_id}",
+                "--label", f"{OWNER_LABEL}={self.owner_token}",
+                "--label", f"thala.m5-t0.resource={self.name}",
+                "--label", "thala.flavor=ci-test", "--network", "none", "--read-only",
+                "--cap-drop=ALL", *CAPABILITIES, "--security-opt=no-new-privileges",
+                "--pids-limit", "4096", "--tmpfs", "/run/thala:rw,nosuid,nodev,mode=0755",
+                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"]
+        for kind, name in self.volumes.items():
+            argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
+        argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"))
+        if self.fake_judgment_curl is not None:
+            argv.extend(("--mount", f"type=bind,src={self.fake_judgment_curl},dst=/usr/local/bin/curl,readonly"))
+        argv.extend(arg for key, value in extra_env for arg in ("--env", f"{key}={value}"))
+        argv.append(self.image_id or "")
+        try:
+            self._begin_create("container", self.name)
+            try:
+                created = self._docker(*argv, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                self._recover_created_container(self.name)
+                raise
+            if created.returncode:
+                self._recover_created_container(self.name)
+                self._require(created, "重建 T0 runtime")
+            container_id = created.stdout.strip()
+            if not container_id:
+                self._recover_created_container(self.name)
+                container_id = self.registered_containers.get(self.name, "")
+            self._register_created_container(self.name, container_id)
+            self._require(self._docker("start", container_id, timeout=60), "啟動重建的 T0 runtime")
+            self.verify_runtime_inspect()
+            self.initialize()
+        except BaseException as error:
+            evidence_errors = self._save_failure_evidence()
+            self.preserve_volumes_on_cleanup = bool(evidence_errors)
+            cleanup_errors = self.cleanup()
+            details = [*evidence_errors, *cleanup_errors]
+            if details:
+                raise RuntimeError(f"{error}；{'；'.join(details)}") from error
+            raise
 
     def remove_container(self, name: str) -> None:
         self._check_container_name(name)
@@ -524,11 +594,11 @@ class Runtime:
                         (evidence / filename).write_text(result.stdout + result.stderr, encoding="utf-8")
                     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
                         errors.append(f"保存 {filename} 失敗：{error}")
-            if self.image_id:
-                stop_errors = self._stop_runtime_for_snapshot()
-                if stop_errors:
-                    # SQLite DB／WAL 仍可能在寫入：snapshot 不保證一致，原 volume 一律保留。
-                    errors.extend(stop_errors)
+            stop_errors = self._stop_runtime_for_snapshot() if self.image_id else []
+            if stop_errors:
+                # SQLite DB／WAL 仍可能在寫入：不做不一致的 snapshot，原 volume 一律保留並回報。
+                errors.extend(stop_errors)
+            if self.image_id and not stop_errors:
                 for name in self.registered_volumes:
                     kind = name.rsplit("-", 1)[-1]
                     errors.extend(self._snapshot_volume(name, kind, evidence))

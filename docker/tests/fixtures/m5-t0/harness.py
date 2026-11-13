@@ -21,7 +21,7 @@ ZERO_USAGE = json.dumps({
 
 
 def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
-    if harness not in {"claude", "codex"}:
+    if harness not in {"claude", "codex", "pi"}:
         raise ValueError("unsupported fake harness")
     if harness == "claude" and "persona: planner" in prompt:
         if not plan_path:
@@ -32,6 +32,15 @@ def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
         return {"paid_call": False, "model": "claude-haiku-5-5",
                 "claude_assistant_identity": True, "payload": plan,
                 "skill_usage_reported": True, "used_skills": [], "stdout": ZERO_USAGE}
+    if harness == "pi" and "persona: reviewer" in prompt:
+        return {"paid_call": False, "model": "gemini-4-argon", "payload": {"findings": []},
+                "wait_for_release_file": "/claim/m5-t0/release-final", "wait_timeout_ms": 2400000,
+                "skill_usage_reported": False, "used_skills": []}
+    if harness == "claude" and "persona: reviewer" in prompt and "T0 cohort claim" in prompt:
+        return {"paid_call": False, "model": "claude-sonnet-5-5", "payload": {"findings": []},
+                "wait_for_release_file": "/claim/m5-t0/release-final", "wait_timeout_ms": 2400000,
+                "claude_assistant_identity": True, "skill_usage_reported": True, "used_skills": [],
+                "stdout": ZERO_USAGE}
     if harness == "claude" and "persona: reviewer" in prompt:
         return {"paid_call": False, "model": "claude-sonnet-5-5", "payload": {"findings": []},
                 "claude_assistant_identity": True,
@@ -54,7 +63,8 @@ def scenario(harness: str, prompt: str, plan_path: str | None = None) -> dict:
             "paid_call": False,
             "model": "claude-haiku-5-5",
             "claude_assistant_identity": True,
-            "wait_for_release_file": "/claim/m5-t0/release",
+            "wait_for_release_file": ("/claim/m5-t0/release-final" if "T0 cohort claim 3" in prompt
+                                      else "/claim/m5-t0/release"),
             "wait_timeout_ms": 2400000,
             "write_file": "m5-t0-result.txt",
             "write_content": "T0 fake candidate\n",

@@ -563,6 +563,8 @@ exit "$status"
         default_branch = "wt/m5-core/m5-t0-rehearsal-base"
         rehearsal_branch = (self.rehearsal_branch if self.rehearsal_branch != default_branch
                             else os.environ.get("THALA_T0_REHEARSAL_BRANCH", default_branch))
+        if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal-[A-Za-z0-9._-]+", rehearsal_branch):
+            raise AdapterError("T0 rehearsal branch 不符合專用隔離命名")
         rehearsal_ref = "refs/heads/" + rehearsal_branch
         valid = git(source_repo, "check-ref-format", rehearsal_ref)
         if not rehearsal_branch or valid.returncode:

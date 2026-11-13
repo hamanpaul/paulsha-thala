@@ -9,7 +9,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from m5_t0_envelope import (EnvelopeError, _assert_gates, automatic_suspend_resume,
+from m5_t0_envelope import (EnvelopeError, _assert_gates, _gates_open, automatic_suspend_resume,
                             external_exhaustion_resume, gate_state_from_connection,
                             manual_suspend_resume)
 from m5_t0_envelope_acceptance import (cleanup_acceptance,
@@ -109,6 +109,45 @@ class FakePort:
 
     def suspension_spans(self):
         return json.loads(json.dumps(self.history))
+
+
+class DockerSqlPort:
+    """走 `_docker` 讀回分支：在本機執行實際產生的查詢程式（SQLite 回傳 0/1 整數）。"""
+
+    def __init__(self, rows: list[tuple]):
+        import tempfile
+        self._dir = tempfile.TemporaryDirectory()
+        self.db = Path(self._dir.name) / "state.db"
+        conn = sqlite3.connect(self.db)
+        conn.execute("CREATE TABLE dispatch_gates (gate_id TEXT, reason TEXT, origin TEXT, "
+                     "detail TEXT, opened_seq INTEGER, closed_seq INTEGER)")
+        conn.executemany("INSERT INTO dispatch_gates VALUES (?, ?, ?, ?, ?, ?)", rows)
+        conn.commit(); conn.close()
+        self.runtime = type("R", (), {"name": "thala-m5-t0-regression-runtime"})()
+
+    def _docker(self, *args):
+        import subprocess, sys
+        query = args[-1].replace("file:/state/state.db?mode=ro", f"file:{self.db}?mode=ro")
+        return subprocess.run([sys.executable, "-I", "-c", query], check=True,
+                              capture_output=True).stdout
+
+
+class DockerBranchGateRegressionTests(unittest.TestCase):
+    def test_docker_branch_all_open_is_open(self):
+        port = DockerSqlPort([])
+        self.assertTrue(_gates_open(port))
+        _assert_gates(port, open_=True)
+
+    def test_docker_branch_paired_trial_envelope_close_is_closed(self):
+        port = DockerSqlPort([("g1", "intake_closed", "trial_envelope", "T0 pause", 1, None),
+                              ("g2", "drain", "trial_envelope", "T0 pause", 2, None)])
+        self.assertFalse(_gates_open(port))
+        _assert_gates(port, open_=False)
+
+    def test_docker_branch_intake_without_drain_is_rejected(self):
+        port = DockerSqlPort([("g1", "intake_closed", "trial_envelope", "T0 pause", 1, None)])
+        with self.assertRaisesRegex(EnvelopeError, "同時關閉 IntakeClosed 與 Drain"):
+            _assert_gates(port, open_=False)
 
 
 class EnvelopeRegressionTests(unittest.TestCase):

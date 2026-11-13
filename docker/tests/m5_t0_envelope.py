@@ -159,40 +159,48 @@ def _spans(port: EnvelopePort) -> list[dict]:
     return json.loads(raw.decode("utf-8"))
 
 
-def _assert_gates(port: EnvelopePort, *, open_: bool) -> None:
+_GATE_FIELDS = ("intake_open", "dispatch_open",
+                "trial_envelope_intake_closed", "trial_envelope_drain_closed")
+
+
+def _as_bool(name: str, value) -> bool:
+    """SQLite 讀回是 0/1 整數；observe() 可能已是 bool。其他型別一律拒絕。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise EnvelopeError(f"閘門欄位 {name} 不是布林值：{value!r}")
+
+
+def _read_gate_state(port: EnvelopePort) -> dict:
+    """兩條讀回路徑（容器 SQLite 唯讀查詢、port.observe()）統一正規化為 bool。"""
     if hasattr(port, "_docker"):
         query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
                  f"r=d.execute({json.dumps(_GATE_STATE_SQL)}).fetchone(); "
-                 "print(json.dumps(dict(zip(('intake_open','dispatch_open',"
-                 "'trial_envelope_intake_closed','trial_envelope_drain_closed'),r))))")
-        state = json.loads(port._docker("exec", "--user", "0", port.runtime.name,
-                                        "python3", "-I", "-c", query).decode("utf-8"))
-        if state["trial_envelope_intake_closed"] != state["trial_envelope_drain_closed"]:
-            raise EnvelopeError("trial_envelope 來源必須同時關閉 IntakeClosed 與 Drain")
+                 f"print(json.dumps(dict(zip({_GATE_FIELDS!r},r))))")
+        raw = json.loads(port._docker("exec", "--user", "0", port.runtime.name,
+                                      "python3", "-I", "-c", query).decode("utf-8"))
     else:
-        state = port.observe()
-    intake, dispatch = state.get("intake_open"), state.get("dispatch_open")
-    if not open_ and (state.get("trial_envelope_intake_closed") is not True
-                      or state.get("trial_envelope_drain_closed") is not True):
+        raw = port.observe()
+    state = {name: _as_bool(name, raw.get(name)) for name in _GATE_FIELDS}
+    if state["trial_envelope_intake_closed"] != state["trial_envelope_drain_closed"]:
+        raise EnvelopeError("trial_envelope 來源必須同時關閉 IntakeClosed 與 Drain")
+    return state
+
+
+def _assert_gates(port: EnvelopePort, *, open_: bool) -> None:
+    state = _read_gate_state(port)
+    if not open_ and not (state["trial_envelope_intake_closed"]
+                          and state["trial_envelope_drain_closed"]):
         raise EnvelopeError("暫停時缺少 trial_envelope 來源的 IntakeClosed／Drain")
-    if intake is not open_ or dispatch is not open_:
-        raise EnvelopeError(f"閘門狀態不符：intake={intake} dispatch={dispatch} expected={open_}")
+    if state["intake_open"] is not open_ or state["dispatch_open"] is not open_:
+        raise EnvelopeError(f"閘門狀態不符：intake={state['intake_open']} "
+                            f"dispatch={state['dispatch_open']} expected={open_}")
 
 
 def _gates_open(port: EnvelopePort) -> bool:
-    if hasattr(port, "_docker"):
-        query = ("import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
-                 f"r=d.execute({json.dumps(_GATE_STATE_SQL)}).fetchone(); "
-                 "print(json.dumps(dict(zip(('intake_open','dispatch_open',"
-                 "'trial_envelope_intake_closed','trial_envelope_drain_closed'),r))))")
-        state = json.loads(port._docker("exec", "--user", "0", port.runtime.name,
-                                        "python3", "-I", "-c", query).decode("utf-8"))
-        if state["trial_envelope_intake_closed"] != state["trial_envelope_drain_closed"]:
-            raise EnvelopeError("trial_envelope 來源必須同時關閉 IntakeClosed 與 Drain")
-    else:
-        state = port.observe()
-    intake, dispatch = state.get("intake_open"), state.get("dispatch_open")
-    return intake is True and dispatch is True
+    state = _read_gate_state(port)
+    return state["intake_open"] and state["dispatch_open"]
 
 
 def manual_suspend_resume(port: EnvelopePort, *, expected_envelope: dict,

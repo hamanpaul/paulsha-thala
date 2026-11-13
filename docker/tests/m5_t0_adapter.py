@@ -712,10 +712,15 @@ print(json.dumps({"rows":rows}, sort_keys=True))
                      "chmod", "-R", "a+rX", "/claim/m5-t0/plans")
         return names
 
-    def install_fake_freeze(self, *, source_tree: str, stamp: str, parallel_window_secs: int = 1800) -> dict:
+    def install_fake_freeze(self, *, source_tree: str, stamp: str, parallel_window_secs: int = 1800,
+                            rc_subset_fixtures: list[str] | None = None) -> dict:
         """Build an isolated fixture repo, generate the signed fake bundle, and install J14."""
         if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp):
             raise AdapterError("preflight stamp 格式無效")
+        if rc_subset_fixtures is not None and (
+                not rc_subset_fixtures or len(set(rc_subset_fixtures)) != len(rc_subset_fixtures)
+                or any(not re.fullmatch(r"[A-Za-z0-9_-]+", item) for item in rc_subset_fixtures)):
+            raise AdapterError("RC subset fixture 集合無效")
         j2 = self.initialize_j2_environment(source_tree=source_tree)
 
         fixtures = Path(__file__).resolve().parent / "fixtures" / "m5-t0"
@@ -727,6 +732,9 @@ print(json.dumps({"rows":rows}, sort_keys=True))
         if parallel_window_secs <= 0:
             raise AdapterError("parallel window 必須為正值")
         templates["freeze"]["parallel_window_secs"] = parallel_window_secs
+        if rc_subset_fixtures is not None:
+            # R17: override generator input, before digest calculation and J14.
+            templates["freeze"]["rc_subset_fixtures"] = list(rc_subset_fixtures)
         templates["price_table"]["entries"].append({
             "agent_model": {"harness": "jev", "model": "jev-latest"},
             "input_micros_per_mtok": 1, "output_micros_per_mtok": 1,

@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from datetime import datetime, timezone
 
 SOURCE = "t0-simulated-external-evidence-not-t1-t2"
 OWNER_EMAIL = "t0-owner@example.invalid"
@@ -155,7 +156,46 @@ def exec_fixture(adapter, command: str, *, binary: str, input_value=None) -> dic
     return value
 
 
-def prepare_checkout(adapter, report: dict, *, raw: dict) -> Path:
+def classify_approval_ops(adapter) -> list[dict]:
+    """R26/R27: classify only the workload's actual approvals via the product CLI.
+
+    Unknown commands remain blockers. Never edit the private ops chain or synthesize
+    a Clean summary. Signoffs are explicitly simulated and committed by prepare_checkout.
+    """
+    require_run(adapter)
+    runtime = adapter.runtime
+    before = adapter.cli("intervene", "unclassified")
+    (runtime.run_root / "unclassified-before.txt").write_text(before)
+    ops = runtime.host_root / "audit/ops.jsonl"
+    if ops.is_symlink() or not ops.is_file():
+        raise EvidenceError("private host ops evidence is missing")
+    actions = {row["op_id"]: row for row in map(json.loads, ops.read_text().splitlines())}
+    pending = [line.split("\t")[0].strip() for line in before.splitlines() if "\tcandidates=" in line]
+    records = []
+    for op_id in pending:
+        action = actions.get(op_id, {})
+        if (action.get("command") != "exec decide"
+                or action.get("claim") not in {"m5-t0-cohort-1", "m5-t0-cohort-2",
+                                               "m5-t0-cohort-3", "m5-t0-coverage"}
+                or set(action.get("flag_names", [])) != {"--claim", "--question", "--answer"}):
+            raise EvidenceError("unclassified op is not a T0 workload approval: " + op_id)
+        signoff = "so-t0-approval-" + op_id
+        response = adapter.cli("intervene", "unclassified", "--classify", op_id,
+                               "--as", "final_approval", "--signoff", signoff,
+                               "--reason", SOURCE + "; workload final approval")
+        with (runtime.run_root / "approval-classification.jsonl").open("a") as stream:
+            stream.write(json.dumps({"op_id": op_id, "source": SOURCE, "response": response}) + "\n")
+        records.append({"signoff_id": signoff, "subject": "not_counted_classification",
+                        "subject_ref": op_id, "note": SOURCE + "; workload final approval",
+                        "signed_date": datetime.now(timezone.utc).strftime("%Y-%m-%d")})
+    after = adapter.cli("intervene", "unclassified")
+    (runtime.run_root / "unclassified-after.txt").write_text(after)
+    if "未分類的營運動作：無" not in after or "\tcandidates=" in after:
+        raise EvidenceError("formal classification left unresolved ops")
+    return records
+
+
+def prepare_checkout(adapter, report: dict, *, raw: dict, approval_signoffs=()) -> Path:
     """Create a fresh evidence branch from the frozen base, with a fixture-owner commit.
 
     Returns the host checkout. Caller must configure OWNER_EMAIL as the isolated runtime's
@@ -173,7 +213,7 @@ def prepare_checkout(adapter, report: dict, *, raw: dict) -> Path:
     base_signoffs = json.loads((bundle / "signoffs.json").read_bytes())
     files = {name: (bundle / name).read_bytes() for name in ("freeze.json", "price-table.json", "issues.json")}
     files.update(control_files(freeze, issues, report, image_id=runtime.image_id))
-    files["signoffs.json"] = json_bytes(lane_signoffs(base_signoffs, report))
+    files["signoffs.json"] = json_bytes(lane_signoffs(base_signoffs + list(approval_signoffs), report))
     files["t0-external-material.json"] = json_bytes(raw)
     files["egress/t0-simulated.jsonl"] = b"".join(json_bytes(event).replace(b"\n", b"") + b"\n"
                                                           for event in raw["host_events"])
@@ -242,6 +282,7 @@ def finalize_evidence(adapter, *, fixture_binary: str, rc_subset_dir: Path | Non
     """
     require_run(adapter)
     runtime = adapter.runtime
+    approval_signoffs = classify_approval_ops(adapter)
     raw = exec_fixture(adapter, "evidence-material", binary=fixture_binary)
     (runtime.run_root / "external-material.json").write_bytes(json_bytes(raw))
     seeded = exec_fixture(adapter, "seed-evidence", binary=fixture_binary, input_value=raw)
@@ -254,7 +295,7 @@ def finalize_evidence(adapter, *, fixture_binary: str, rc_subset_dir: Path | Non
         raise EvidenceError("cohort report has no JSON payload")
     report, _ = json.JSONDecoder().raw_decode(output[start:])
     require_shadow_converged(report)
-    checkout = prepare_checkout(adapter, report, raw=raw)
+    checkout = prepare_checkout(adapter, report, raw=raw, approval_signoffs=approval_signoffs)
     out = checkout / "docs/m5-exit"
     if rc_subset_dir is not None:
         if rc_subset_dir.is_symlink() or not rc_subset_dir.resolve().is_relative_to(runtime.run_root.resolve()):

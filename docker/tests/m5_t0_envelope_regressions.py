@@ -62,7 +62,7 @@ class RehearsalBaseScriptRegressionTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "commit", "-m", "fixture base"],
                            env=env, check=True, capture_output=True)
             branch = "wt/m5-core/m5-t0-rehearsal-regression"
-            image = "thala-ci-test:t0-regression"
+            image = "thala-ci-test:t0-rehearsal-regression"
             run = subprocess.run(["bash", "docker/tests/m5_t0_rehearsal_base.sh",
                                   "HEAD", branch, image], cwd=repo, env=env,
                                  text=True, capture_output=True, check=False)

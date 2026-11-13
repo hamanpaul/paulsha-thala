@@ -130,6 +130,32 @@
         "manual_git_fix",
         "bypass_override"
       ]
+    },
+    {
+      "command": "exec trial parallel-window",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec report",
+      "flag_names": [
+        "--cohort"
+      ],
+      "kinds": []
+    },
+    {
+      "command": "exec report",
+      "flag_names": [
+        "--finalize"
+      ],
+      "kinds": []
+    },
+    {
+      "command": "exec report",
+      "flag_names": [
+        "--evidence-draft"
+      ],
+      "kinds": []
     }
   ],
   "envelope": {

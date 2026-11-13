@@ -5,13 +5,14 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY G
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 base="${1:-HEAD}"
-branch="${2:-wt/m5-core/m5-t0-rehearsal-base}"
+# 位置參數優先（T0-11），其次環境變數（整合分支），最後才是共用預設。
+branch="${2:-${THALA_T0_REHEARSAL_BRANCH:-wt/m5-core/m5-t0-rehearsal-base}}"
 image_tag="${3:-${THALA_T0_IMAGE_TAG:-thala-ci-test:t0-rehearsal}}"
-[[ "$branch" =~ ^wt/m5-core/m5-t0-rehearsal-[A-Za-z0-9._-]+$ ]] || {
+[[ "$branch" =~ ^wt/m5-core/m5-t0-rehearsal-[a-z0-9-]+$ ]] || {
   echo 'rehearsal branch must use the dedicated T0 rehearsal namespace' >&2
   exit 2
 }
-[[ "$image_tag" =~ ^[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+$ ]] || {
+[[ "$image_tag" =~ ^thala-ci-test:t0-rehearsal(-[a-z0-9-]+)?$ ]] || {
   echo 'rehearsal image tag is invalid' >&2
   exit 2
 }

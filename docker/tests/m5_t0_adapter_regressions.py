@@ -15,6 +15,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import m5_t0_adapter as adapter_module
+import m5_t0_upgrade as upgrade_module
 from m5_t0_runtime import Runtime, OWNER_LABEL, RUN_LABEL
 
 
@@ -115,6 +116,26 @@ else:
         return subprocess.run([str(guard), *args], env=self.runtime.docker_env,
                               capture_output=True, text=True, timeout=10)
 
+    def upgrade_guard(self, args, *, input_text=None):
+        bin_dir = self.runtime.run_root / "upgrade-bin"
+        bin_dir.mkdir(exist_ok=True)
+        guard = upgrade_module.write_docker_transport(self.runtime, bin_dir)
+        env = dict(self.runtime.docker_env, T0_ROOT=str(self.runtime.run_root))
+        return subprocess.run([str(guard), *args], env=env, input=input_text,
+                              capture_output=True, text=True, timeout=10)
+
+    def test_upgrade_transport_rejects_decoy_run_name_without_dispatch(self):
+        r = self.runtime
+        for target in ("thala-runtime", f"thala-m5-t0-{r.run_id}-unregistered",
+                       "thala-m5-t0-other-runtime", "c" * 64, "b" * 12):
+            args = ["exec", "--user", "0", target, "true", r.name]
+            with self.subTest(target=target):
+                self.calls.write_text("")
+                self.assertNotEqual(self.upgrade_guard(args).returncode, 0)
+                self.assertNotIn(args, self.dispatched())
+                for call in self.dispatched():
+                    self.assertIn(call[-1], {r.name, *r.registered_volumes})
+
     def seed_args(self):
         bundle = self.runtime.run_root / "fixture.bundle"
         bundle.write_text("fixture")
@@ -162,12 +183,16 @@ else:
         r = self.runtime
         argv = [
             ["exec", "thala-runtime", "true"],
+            ["exec", "--user", "0", "thala-runtime", "true", r.name],
+            ["exec", f"thala-m5-t0-{r.run_id}-unregistered", "true", r.name],
             ["exec", "thala-m5-t0-other-runtime", "true"],
             ["exec", "c" * 64, "true"],  # unknown full container ID
             ["exec", "b" * 12, "true"],  # ambiguous short ID
             ["run", "-v", "thala-state:/x", r.image_ref, "true"],
             ["run", "--volume=thala-state:/x", r.image_ref, "true"],
             ["run", "--mount", "type=volume,src=thala-state,dst=/x", r.image_ref],
+            ["run", "--mount=type=volume,source=thala-state,target=/x", r.image_ref, r.name],
+            ["run", "--mount", "type=bind,src=/outside-run,dst=/x", r.image_ref, r.name],
             ["run", "--volumes-from", "thala-runtime", r.image_ref],
             ["run", "--volumes-from=" + "c" * 64, r.image_ref],
             ["exec", "--volumes-from", r.name, "thala-runtime", "true"],
@@ -184,14 +209,16 @@ else:
             ["kill", "-s", "KILL", r.name],
         ]
         for args in argv:
-            for mode in ("adapter", "guard"):
+            for mode in ("adapter", "guard", "upgrade"):
                 with self.subTest(args=args, mode=mode):
                     self.calls.write_text("")
                     if mode == "adapter":
                         with self.assertRaises(RuntimeError):
                             self.adapter._docker(*args)
-                    else:
+                    elif mode == "guard":
                         self.assertNotEqual(self.guard(args).returncode, 0)
+                    else:
+                        self.assertNotEqual(self.upgrade_guard(args).returncode, 0)
                     self.assertNotIn(args, self.dispatched())
                     # Even read-only inspect never probes an unregistered target.
                     for call in self.dispatched():
@@ -202,6 +229,7 @@ else:
             args = ["exec", "--user", "0", target, "true"]
             self.assertEqual(self.adapter._docker(*args), b"ok\n")
             self.assertEqual(self.guard(args).returncode, 0)
+            self.assertEqual(self.upgrade_guard(args).returncode, 0)
             self.assertIn(args, self.dispatched())
 
     def test_formal_sec2_typed_inspect_checks_owned_target_before_dispatch(self):
@@ -209,12 +237,14 @@ else:
             args = ["inspect", "--type", "container", target]
             self.assertTrue(json.loads(self.adapter._docker(*args)))
             self.assertEqual(self.guard(args).returncode, 0)
+            self.assertEqual(self.upgrade_guard(args).returncode, 0)
             self.assertIn(args, self.dispatched())
 
     def test_reload_hup_checks_the_actual_container_target(self):
         args = ["kill", "-s", "HUP", self.runtime.name]
         self.assertEqual(self.adapter._docker(*args), b"ok\n")
         self.assertEqual(self.guard(args).returncode, 0)
+        self.assertEqual(self.upgrade_guard(args).returncode, 0)
 
     def test_raw_inspect_wrong_owner_or_id_or_mount_refuses_dispatch(self):
         r = self.runtime
@@ -234,6 +264,101 @@ else:
                 with self.assertRaises(RuntimeError):
                     self.adapter._docker(*args)
                 self.assertNotEqual(self.guard(args).returncode, 0)
+                self.assertNotEqual(self.upgrade_guard(args).returncode, 0)
+                self.assertNotIn(args, self.dispatched())
+
+    def test_upgrade_checks_registered_helper_owner_run_and_full_id(self):
+        r = self.runtime
+        helper = f"thala-m5-t0-{r.run_id}-helper"
+        cid = "d" * 64
+        r.registered_containers[helper] = cid
+        original = self.container_record(helper, cid)
+        for target in (helper, cid):
+            for field, value in ((None, None), (OWNER_LABEL, "foreign"),
+                                 (RUN_LABEL, "other"), ("Id", "e" * 64)):
+                row = json.loads(json.dumps(original))
+                if field == "Id":
+                    row[field] = value
+                elif field:
+                    row["Config"]["Labels"][field] = value
+                self.raw[helper] = row
+                self.save_records()
+                self.calls.write_text("")
+                args = ["exec", "--user", "0", target, "true", r.name]
+                with self.subTest(target=target, field=field):
+                    result = self.upgrade_guard(args)
+                    self.assertEqual(result.returncode == 0, field is None)
+                    self.assertEqual(args in self.dispatched(), field is None)
+
+    def test_upgrade_volume_inspect_requires_registered_owner(self):
+        r = self.runtime
+        own_volume = r.volumes["git"]
+        for volume in (own_volume, "thala-git", f"thala-m5-t0-{r.run_id}-unregistered",
+                       "thala-m5-t0-other-git"):
+            args = ["volume", "inspect", volume]
+            with self.subTest(volume=volume):
+                self.calls.write_text("")
+                self.assertEqual(self.upgrade_guard(args).returncode == 0, volume == own_volume)
+                self.assertEqual(args in self.dispatched(), volume == own_volume)
+        for label in (OWNER_LABEL, RUN_LABEL):
+            self.raw[own_volume]["Labels"][label] = "foreign"
+            self.save_records()
+            self.calls.write_text("")
+            args = ["volume", "inspect", own_volume]
+            with self.subTest(label=label):
+                self.assertNotEqual(self.upgrade_guard(args).returncode, 0)
+                # The raw inspect is necessary to discover mismatched labels;
+                # there must be no second, authorized forwarding of the call.
+                self.assertEqual(self.dispatched().count(args), 1)
+            self.raw[own_volume]["Labels"][label] = self.labels(own_volume)[label]
+
+    def test_upgrade_preflight_exceptions_require_valid_target_before_fake_facts(self):
+        r = self.runtime
+        observations = {key: True for key in (
+            "judgment_endpoint_strict", "judgment_uid_present",
+            "judgment_proxy_uid_present", "judgment_proxy_running")}
+        (r.run_root / "raw.json").write_text(json.dumps({"host_observations": observations}))
+        marker = "# WP18_JUDGMENT_HOST_FACTS"
+        for target in (r.name, "b" * 64, "thala-runtime", "c" * 64):
+            args = ["exec", "--user", "23014", target, "python3", "-c", marker, r.name]
+            with self.subTest(target=target):
+                self.calls.write_text("")
+                result = self.upgrade_guard(args)
+                if target in (r.name, "b" * 64):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), observations)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                self.assertNotIn(args, self.dispatched())
+        payload = '{"fixture": "stdin-host-facts"}'
+        args = ["exec", "-i", "--user", "thala-core", r.name,
+                "thala", "trial", "preflight", "--format", "json"]
+        result = self.upgrade_guard(args, input_text=payload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((r.run_root / "host-facts.json").read_text(), payload)
+        self.assertIn(args, self.dispatched())
+        rejected = [*args[:4], "thala-runtime", *args[5:], r.name]
+        self.assertNotEqual(self.upgrade_guard(rejected, input_text="foreign").returncode, 0)
+        self.assertEqual((r.run_root / "host-facts.json").read_text(), payload)
+        self.assertNotIn(rejected, self.dispatched())
+
+    def test_upgrade_ps_and_image_inspect_are_limited_to_preflight_queries(self):
+        r = self.runtime
+        query = ["ps", "--filter", "status=running", "--format", "{{.Names}}"]
+        self.assertEqual(self.upgrade_guard(query).stdout.strip(), r.name)
+        self.assertNotIn(query, self.dispatched())
+        for args in (["image", "inspect", r.image_id],
+                     ["image", "inspect", "--format", "{{.Id}}", r.image_id]):
+            result = self.upgrade_guard(args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(args, self.dispatched())
+        for args in (["ps"], [*query, "--all"],
+                     ["image", "inspect", r.name],
+                     ["image", "inspect", r.image_id, "thala-runtime"],
+                     ["image", "inspect", "--format", r.image_id, "thala-runtime"]):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.upgrade_guard(args).returncode, 0)
                 self.assertNotIn(args, self.dispatched())
 
     def test_seed_extra_mount_volume_from_and_duplicate_target_are_refused(self):

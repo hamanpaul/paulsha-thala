@@ -141,9 +141,24 @@ def seed_create_argv(runtime: Runtime, args: list[str], helper: str, bundle: str
     return translated
 
 
-def guard_main(config_path: str, args: list[str]) -> int:
-    """Host CLI entry point using the same Runtime ownership and argv checks."""
-    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+def docker_guard_config(runtime: Runtime) -> dict:
+    """Snapshot the registered resources for either generated Docker guard."""
+    real_docker = shutil.which(runtime.docker)
+    if not real_docker:
+        raise AdapterError("找不到 Docker CLI")
+    config = {key: getattr(runtime, key) for key in (
+        "run_id", "owner_token", "image_id", "image_ref", "registered_containers",
+        "registered_volumes", "volume_mountpoints", "docker_env")}
+    config.update(docker=real_docker, temp_root=str(runtime.run_root.parent),
+                  user_home=str(runtime.user_home),
+                  fake_judgment_curl=str(runtime.fake_judgment_curl)
+                  if runtime.fake_judgment_curl else None,
+                  pending_creates=list(runtime.pending_creates.items()))
+    return config
+
+
+def docker_guard_runtime(config: dict) -> Runtime:
+    """Restore the shared registry and verify raw runtime ownership and mounts."""
     runtime = Runtime(config["run_id"], temp_root=config["temp_root"], docker=config["docker"],
                       env=config["docker_env"], user_home=config["user_home"], image=config["image_ref"])
     for key in ("owner_token", "image_id", "registered_containers", "registered_volumes",
@@ -153,6 +168,13 @@ def guard_main(config_path: str, args: list[str]) -> int:
     if config["fake_judgment_curl"]:
         runtime.fake_judgment_curl = Path(config["fake_judgment_curl"])
     runtime.verify_runtime_inspect()
+    return runtime
+
+
+def guard_main(config_path: str, args: list[str]) -> int:
+    """Host CLI entry point using the same Runtime ownership and argv checks."""
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    runtime = docker_guard_runtime(config)
     if args == ["volume", "inspect", "thala-git"] and config.get("seed_helper"):
         args = ["volume", "inspect", runtime.volumes["git"]]
     if args[:1] == ["run"]:
@@ -249,7 +271,11 @@ def _configure_fake_runtime(config: dict[str, Any]) -> dict[str, Any]:
 
 
 class RuntimeAdapter:
-    def __init__(self, runtime: Runtime, *, thala_ctl: str | Path):
+    def __init__(self, runtime: Runtime, *, thala_ctl: str | Path,
+                 rehearsal_branch: str = "wt/m5-core/m5-t0-rehearsal-base"):
+        if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal(?:-base)?(?:-[a-z0-9-]+)?", rehearsal_branch):
+            raise AdapterError("rehearsal branch 必須為 T0 專用分支")
+        self.rehearsal_branch = rehearsal_branch
         self.runtime = runtime
         self.thala_ctl = str(Path(thala_ctl).resolve())
         self._scenario_ready = False
@@ -293,7 +319,9 @@ class RuntimeAdapter:
     def cli(self, *args: str, input_text: str | None = None) -> str:
         if not args:
             raise AdapterError("產品命令不可為空")
-        if args[0] not in {"reload", "seed-repo", "sync-skills", "admin", "intake", "report", "status", "submit", "decide", "trial"}:
+        if args[0] == "intervene" and args[1:2] != ("unclassified",):
+            raise AdapterError("T0 evidence 僅允許 intervene unclassified")
+        if args[0] not in {"intervene", "reload", "seed-repo", "sync-skills", "admin", "intake", "report", "status", "submit", "decide", "trial"}:
             raise AdapterError("產品命令不在 T0-04 adapter allowlist")
         self._verify()
         env = dict(self.runtime.docker_env)
@@ -362,18 +390,8 @@ class RuntimeAdapter:
 
     def _guard_dir(self, *, seed_helper: str | None = None, seed_bundle: str | None = None) -> str:
         self._docker_guard.mkdir(parents=True, exist_ok=True, mode=0o700)
-        real_docker = shutil.which(self.runtime.docker)
-        if not real_docker:
-            raise AdapterError("找不到 Docker CLI")
-        config = {key: getattr(self.runtime, key) for key in (
-            "run_id", "owner_token", "image_id", "image_ref", "registered_containers",
-            "registered_volumes", "volume_mountpoints", "docker_env")}
-        config.update(docker=real_docker, temp_root=str(self.runtime.run_root.parent),
-                      user_home=str(self.runtime.user_home),
-                      fake_judgment_curl=str(self.runtime.fake_judgment_curl)
-                      if self.runtime.fake_judgment_curl else None,
-                      pending_creates=list(self.runtime.pending_creates.items()),
-                      seed_helper=seed_helper, seed_bundle=seed_bundle)
+        config = docker_guard_config(self.runtime)
+        config.update(seed_helper=seed_helper, seed_bundle=seed_bundle)
         config_path = self._docker_guard / "config.json"
         config_path.write_text(json.dumps(config, sort_keys=True) + "\n", encoding="utf-8")
         script = f'''#!/usr/bin/env python3
@@ -541,8 +559,10 @@ exit "$status"
         if (probe.returncode or not Path(probe.stdout.strip()).resolve().is_relative_to(
                 self.runtime.run_root.resolve())):
             raise AdapterError("來源 snapshot git-dir 未位於本 run")
-        rehearsal_branch = os.environ.get(
-            "THALA_T0_REHEARSAL_BRANCH", "wt/m5-core/m5-t0-rehearsal-base")
+        # 建構參數明確指定時優先（T0-09）；否則讀 THALA_T0_REHEARSAL_BRANCH，再退回共用預設（T0-08）。
+        default_branch = "wt/m5-core/m5-t0-rehearsal-base"
+        rehearsal_branch = (self.rehearsal_branch if self.rehearsal_branch != default_branch
+                            else os.environ.get("THALA_T0_REHEARSAL_BRANCH", default_branch))
         if not re.fullmatch(r"wt/m5-core/m5-t0-rehearsal-[A-Za-z0-9._-]+", rehearsal_branch):
             raise AdapterError("T0 rehearsal branch 不符合專用隔離命名")
         rehearsal_ref = "refs/heads/" + rehearsal_branch

@@ -35,6 +35,17 @@
       "cache_read_micros_per_mtok": 1,
       "cache_write_micros_per_mtok": 1,
       "per_request_micros": null
+    },
+    {
+      "agent_model": {
+        "harness": "local",
+        "model": "gate"
+      },
+      "input_micros_per_mtok": 0,
+      "output_micros_per_mtok": 0,
+      "cache_read_micros_per_mtok": 0,
+      "cache_write_micros_per_mtok": 0,
+      "per_request_micros": 0
     }
   ]
 }

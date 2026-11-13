@@ -65,20 +65,6 @@ pub fn material(db: &Path) -> Result<Value, String> {
     for row in &jobs {
         let job: JobRef =
             serde_json::from_value(row["job"].clone()).map_err(|_| "T0 job reference invalid")?;
-        let before = probes
-            .iter()
-            .rev()
-            .find(|p| p.job == job && p.checkpoint == JobCheckpointKind::BeforeAgent);
-        let after = probes
-            .iter()
-            .rev()
-            .find(|p| p.job == job && p.checkpoint == JobCheckpointKind::AgentExited);
-        if before.is_some()
-            && after.is_some()
-            && isolation_verdict(before, after, &job) != IsolationVerdict::Clean
-        {
-            return Err("T0 refuses to replace divergent isolation probes".into());
-        }
         if probes
             .iter()
             .filter(|p| p.job == job)
@@ -87,6 +73,12 @@ pub fn material(db: &Path) -> Result<Value, String> {
             return Err("T0 existing probe UID differs from the lease".into());
         }
     }
+    let generated_probes: Vec<IsolationProbeRecord> =
+        serde_json::from_value(generated["isolation_probes"].clone())
+            .map_err(|_| "T0 generated probes invalid")?;
+    let reconciled = reconcile_isolation_probes(&probes, &generated_probes)?;
+    generated["isolation_probes"] =
+        serde_json::to_value(reconciled).map_err(|_| "T0 reconciled probes invalid")?;
     generated["freeze"] = json!(freeze.freeze_digest);
     generated["jobs"] = json!(jobs);
     generated["shadow_audit"] = json!(facts::load_shadow_audit(&tx).map_err(store_error)?);
@@ -209,13 +201,7 @@ pub fn seed(db: &Path, input: &Value) -> Result<Value, String> {
     };
     let connection =
         thala_store::connection::open_checked(db, &range, true).map_err(store_error)?;
-    let existing = facts::load_isolation_probes(&connection).map_err(store_error)?;
-    for probe in missing_probes(&existing, &probes) {
-        // The store's immutable primary key is (job, attempt, checkpoint). A normal
-        // product probe may have a different attempts count from our external sample;
-        // keep that validated row instead of trying to INSERT the same key again.
-        write::record_isolation_probe(&connection, probe).map_err(store_error)?;
-    }
+    seed_isolation_probes(&connection, &probes)?;
     let existing = facts::load_egress_samples(&connection).map_err(store_error)?;
     let new_samples: Vec<_> = samples
         .into_iter()
@@ -244,6 +230,83 @@ fn missing_probes<'a>(
                 .any(|row| same_isolation_probe_key(row, probe))
         })
         .collect()
+}
+
+fn reconcile_isolation_probes(
+    existing: &[IsolationProbeRecord],
+    generated: &[IsolationProbeRecord],
+) -> Result<Vec<IsolationProbeRecord>, String> {
+    let mut jobs = std::collections::BTreeSet::new();
+    let mut reconciled = Vec::with_capacity(generated.len());
+    for probe in generated {
+        if !jobs.insert(probe.job.clone()) {
+            continue;
+        }
+        let before_key = |row: &&IsolationProbeRecord| {
+            row.job == probe.job && row.checkpoint == JobCheckpointKind::BeforeAgent
+        };
+        let after_key = |row: &&IsolationProbeRecord| {
+            row.job == probe.job && row.checkpoint == JobCheckpointKind::AgentExited
+        };
+        let generated_before = generated
+            .iter()
+            .find(before_key)
+            .ok_or("T0 generated BeforeAgent probe missing")?;
+        let generated_after = generated
+            .iter()
+            .find(after_key)
+            .ok_or("T0 generated AgentExited probe missing")?;
+        let existing_before = existing
+            .iter()
+            .find(|row| row.job == probe.job && row.checkpoint == JobCheckpointKind::BeforeAgent);
+        let existing_after = existing
+            .iter()
+            .find(|row| row.job == probe.job && row.checkpoint == JobCheckpointKind::AgentExited);
+        let mut before = existing_before
+            .cloned()
+            .unwrap_or_else(|| generated_before.clone());
+        let mut after = existing_after
+            .cloned()
+            .unwrap_or_else(|| generated_after.clone());
+        if before.uid != after.uid {
+            return Err("T0 existing probe UID differs within the job pair".into());
+        }
+        if [&before, &after].iter().any(|row| {
+            !row.leaked.is_empty() || row.residue_found != 0 || row.denied != row.attempts
+        }) {
+            return Err("T0 refuses to seed around an invalid existing isolation probe".into());
+        }
+        if existing_before.is_some() && existing_after.is_none() {
+            after.attempts = before.attempts;
+            after.denied = before.denied;
+        } else if existing_after.is_some() && existing_before.is_none() {
+            before.attempts = after.attempts;
+            before.denied = after.denied;
+        }
+        if isolation_verdict(Some(&before), Some(&after), &probe.job) != IsolationVerdict::Clean {
+            return Err("T0 refuses to seed probes that fail the product isolation verdict".into());
+        }
+        reconciled.push(before);
+        reconciled.push(after);
+    }
+    Ok(reconciled)
+}
+
+fn seed_isolation_probes(
+    connection: &thala_store::connection::Connection,
+    generated: &[IsolationProbeRecord],
+) -> Result<(), String> {
+    let existing = facts::load_isolation_probes(connection).map_err(store_error)?;
+    // Revalidate the complete prospective pairs before the first write. The missing checkpoint
+    // inherits the existing valid probe counters, then both rows pass the product verdict.
+    let reconciled = reconcile_isolation_probes(&existing, generated)?;
+    for probe in missing_probes(&existing, &reconciled) {
+        // The store's immutable primary key is (job, attempt, checkpoint). A normal
+        // product probe may have a different attempts count from our external sample;
+        // keep that validated row instead of trying to INSERT the same key again.
+        write::record_isolation_probe(connection, probe).map_err(store_error)?;
+    }
+    Ok(())
 }
 
 fn store_error(_: thala_store::connection::StoreError) -> String {
@@ -312,17 +375,109 @@ mod tests {
         let mut existing = generated[0].clone();
         existing.attempts = 3;
         existing.denied = 3;
+        let (directory, db) = test_database(&existing.job);
+        let connection = open_test_database(&db);
+        write::record_isolation_probe(&connection, &existing).unwrap();
 
-        let to_insert = missing_probes(&[existing.clone()], &generated);
+        let stored = facts::load_isolation_probes(&connection).unwrap();
+        let reconciled = reconcile_isolation_probes(&stored, &generated).unwrap();
+        assert_eq!(reconciled[0].attempts, 3);
+        assert_eq!(reconciled[1].attempts, 3);
+        assert_eq!(missing_probes(&stored, &reconciled).len(), 1);
+        assert!(same_isolation_probe_key(&reconciled[1], &generated[1]));
+        seed_isolation_probes(&connection, &generated).unwrap();
+
+        let after_first_seed = facts::load_isolation_probes(&connection).unwrap();
+        assert_eq!(after_first_seed.len(), 2);
         assert_eq!(
-            to_insert.len(),
-            1,
-            "only the missing checkpoint is inserted"
+            after_first_seed[0].attempts, 3,
+            "the product probe remains untouched"
         );
-        assert!(same_isolation_probe_key(to_insert[0], &generated[1]));
-        assert_eq!(existing.attempts, 3, "the product probe remains untouched");
+        assert_eq!(
+            after_first_seed[1].attempts, 3,
+            "the completed pair uses matching counts"
+        );
+        assert_eq!(
+            isolation_verdict(
+                Some(&after_first_seed[0]),
+                Some(&after_first_seed[1]),
+                &after_first_seed[0].job
+            ),
+            IsolationVerdict::Clean,
+            "the formal product verdict accepts the persisted pair"
+        );
 
-        let after_first_seed = vec![existing, generated[1].clone()];
-        assert!(missing_probes(&after_first_seed, &generated).is_empty());
+        seed_isolation_probes(&connection, &generated).unwrap();
+        assert_eq!(facts::load_isolation_probes(&connection).unwrap().len(), 2);
+        drop(connection);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn t0_seed_rejects_unmatchable_existing_probe_before_any_insert() {
+        let (jobs, resolutions) = inputs();
+        let generated: Vec<IsolationProbeRecord> = serde_json::from_value(
+            observations(&jobs, &resolutions, 100).unwrap()["isolation_probes"].clone(),
+        )
+        .unwrap();
+        let mut existing = generated[0].clone();
+        existing.attempts = 3;
+        existing.denied = 2;
+        let (directory, db) = test_database(&existing.job);
+        let connection = open_test_database(&db);
+        write::record_isolation_probe(&connection, &existing).unwrap();
+        assert!(seed_isolation_probes(&connection, &generated).is_err());
+        assert_eq!(
+            facts::load_isolation_probes(&connection).unwrap().len(),
+            1,
+            "invalid paired evidence is rejected before any write"
+        );
+        drop(connection);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn test_database(job: &JobRef) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "thala-m5-t0-evidence-db-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let db = directory.join("state.db");
+        std::fs::File::create(&db).unwrap();
+        drop(thala_store::connection::open_for_migration(&db, None, None).unwrap());
+        let connection = open_test_database(&db);
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                input_manifest_json, skill_list_digest, reservation_id, generation, state,
+                is_current, terminal_collected, created_seq)
+             VALUES (?1, ?2, 'fixture-claim', 'stage', 'builder', 'claude', 'haiku',
+                'bash', 'digest', 'digest', '{}', 'digest', 'reservation', 0, 'terminal', 1, 1, 1)",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        drop(connection);
+        (directory, db)
+    }
+
+    fn open_test_database(db: &Path) -> thala_store::connection::StoreConnectionReceipt {
+        let range = SchemaRangeRecord {
+            readable_min: 6,
+            readable_max: 6,
+            writable_min: 6,
+            writable_max: 6,
+            migrates_to: None,
+        };
+        thala_store::connection::open_checked(db, &range, true).unwrap()
     }
 }

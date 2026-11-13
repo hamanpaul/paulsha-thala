@@ -217,6 +217,50 @@ fn m5_t0_fixture_requires_explicit_paths_and_refuses_unscoped_database() {
 }
 
 #[test]
+fn m5_t0_fixture_accepts_mountpoint_from_original_docker_inspect_json_via_real_argv() {
+    let site = Site::new();
+    let inspected = json!([{
+        "Name": "thala-m5-t0-run-01-state",
+        "Mountpoint": "/var/lib/docker/volumes/thala-m5-t0-run-01-state/_data"
+    }]);
+    let mountpoint = inspected[0]["Mountpoint"].as_str().unwrap();
+    let out = site.fixture(
+        &[
+            "seed-readiness",
+            "--db",
+            site.db.to_str().unwrap(),
+            "--state-mountpoint",
+            mountpoint,
+        ],
+        &site.material(),
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(site.read()["discovery"].as_array().unwrap().len(), 2);
+
+    for argv in [
+        vec![
+            "seed-readiness",
+            "--db",
+            site.db.to_str().unwrap(),
+            "--mountpoint",
+            mountpoint,
+        ],
+        vec![
+            "readback",
+            "--db",
+            site.db.to_str().unwrap(),
+            "--state-mountpoint",
+        ],
+    ] {
+        assert_eq!(
+            site.fixture(&argv, &Value::Null).status.code(),
+            Some(2),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
 fn m5_t0_fixture_refuses_formal_host_roots_and_nested_t0_lookalikes() {
     let site = Site::new();
     for relative in [

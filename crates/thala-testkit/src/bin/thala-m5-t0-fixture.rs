@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use thala_testkit::m5_t0_readiness::{material, readback, seed};
 
-const USAGE: &str = "usage: thala-m5-t0-fixture material --config FILE | seed-readiness --db FILE < raw.json | readback --db FILE";
+const USAGE: &str = "usage: thala-m5-t0-fixture material --config FILE | seed-readiness --db FILE [--state-mountpoint PATH] < raw.json | readback --db FILE [--state-mountpoint PATH]";
 
 fn main() -> ExitCode {
     match run() {
@@ -31,13 +31,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<Value, (u8, String)> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 3 {
-        return Err((2, USAGE.into()));
-    }
-    let path = PathBuf::from(&args[2]);
-    match (args[0].to_str(), args[1].to_str()) {
-        (Some("material"), Some("--config")) => {
-            let path = check_existing_io_path(&path).map_err(|error| (3, error))?;
+    match args.first().and_then(|value| value.to_str()) {
+        Some("material") if args.len() == 3 && args[1] == "--config" => {
+            let path = check_existing_io_path(Path::new(&args[2])).map_err(|error| (3, error))?;
             let bytes = std::fs::read(path).map_err(|_| (4, "無法讀取測試設定".into()))?;
             let config =
                 serde_json::from_slice(&bytes).map_err(|_| (3, "測試設定格式錯誤".into()))?;
@@ -48,8 +44,10 @@ fn run() -> Result<Value, (u8, String)> {
             let now = u64::try_from(now).map_err(|_| (4, "觀測時間溢位".into()))?;
             material(&config, now).map_err(|error| (3, error))
         }
-        (Some(command @ ("seed-readiness" | "readback")), Some("--db")) => {
-            let path = check_disposable_db(&path).map_err(|error| (3, error))?;
+        Some(command @ ("seed-readiness" | "readback")) => {
+            let (path, state_mountpoint) = parse_db_args(&args[1..]).map_err(|error| (2, error))?;
+            let path = check_disposable_db(&path, state_mountpoint.as_deref())
+                .map_err(|error| (3, error))?;
             if command == "readback" {
                 return readback(&path).map_err(|error| (4, error));
             }
@@ -69,7 +67,23 @@ fn run() -> Result<Value, (u8, String)> {
     }
 }
 
-fn check_disposable_db(path: &Path) -> Result<PathBuf, String> {
+fn parse_db_args(args: &[std::ffi::OsString]) -> Result<(PathBuf, Option<String>), String> {
+    if (args.len() != 2 && args.len() != 4) || args[0] != "--db" {
+        return Err(USAGE.into());
+    }
+    let path = PathBuf::from(&args[1]);
+    let state_mountpoint = if args.len() == 4 {
+        if args[2] != "--state-mountpoint" {
+            return Err(USAGE.into());
+        }
+        Some(args[3].to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    Ok((path, state_mountpoint))
+}
+
+fn check_disposable_db(path: &Path, state_mountpoint: Option<&str>) -> Result<PathBuf, String> {
     let canonical = check_existing_io_path(path)?;
     // Host tests use run-scoped temporary roots; container callers use T0-01's inspected /state.
     let scoped = canonical.ancestors().any(|ancestor| {
@@ -79,14 +93,11 @@ fn check_disposable_db(path: &Path) -> Result<PathBuf, String> {
             .is_some_and(|name| name.starts_with("thala-m5-t0-"))
     });
     let container = canonical == Path::new("/state/state.db")
-        && std::env::var("THALA_CONTAINER")
-            .ok()
-            .and_then(|name| expected_state_volume(&name))
-            .is_some_and(|volume| {
-                std::fs::read_to_string("/proc/self/mountinfo")
-                    .ok()
-                    .is_some_and(|mountinfo| has_state_mount(&mountinfo, &volume))
-            });
+        && state_mountpoint.is_some_and(|state_mountpoint| {
+            std::fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .is_some_and(|mountinfo| has_state_mount(&mountinfo, state_mountpoint))
+        });
     if !scoped && !container {
         return Err("DB 不在本次 T0 暫存目錄或經隔離檢查的 T0 runtime /state mount".into());
     }
@@ -149,48 +160,53 @@ fn lexical_absolute(path: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-fn expected_state_volume(container: &str) -> Option<String> {
-    let run_id = container
-        .strip_prefix("thala-m5-t0-")?
-        .strip_suffix("-runtime")?;
-    if run_id.is_empty()
-        || !run_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+fn has_state_mount(mountinfo: &str, expected_mountpoint: &str) -> bool {
+    if !Path::new(expected_mountpoint).is_absolute()
+        || expected_mountpoint.ends_with('/')
+        || expected_mountpoint.contains('\0')
     {
-        return None;
+        return false;
     }
-    Some(format!("thala-m5-t0-{run_id}-state"))
-}
-
-fn has_state_mount(mountinfo: &str, expected_volume: &str) -> bool {
-    mountinfo.lines().any(|line| {
+    let mut state_rows = Vec::new();
+    for line in mountinfo.lines() {
         let Some((mount, filesystem)) = line.split_once(" - ") else {
             return false;
         };
         let mount_fields: Vec<_> = mount.split_whitespace().collect();
         let filesystem_fields: Vec<_> = filesystem.split_whitespace().collect();
-        if mount_fields.get(4) != Some(&"/state") || filesystem_fields.len() < 2 {
+        if mount_fields.len() < 6 || filesystem_fields.len() < 2 {
             return false;
         }
-        // Docker named-volume mountinfo exposes its host volume directory in either the mount
-        // root or filesystem source, depending on the storage driver. Require the exact run-owned
-        // name; a /state mount alone, including a formal or another run's volume, is insufficient.
-        [
-            mount_fields.get(3).copied(),
-            filesystem_fields.get(1).copied(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|path| named_volume_path(path, expected_volume))
-    })
+        let Some(root) = decode_mountinfo_path(mount_fields[3]) else {
+            return false;
+        };
+        if mount_fields[4] == "/state" {
+            state_rows.push(root == expected_mountpoint);
+        }
+    }
+    state_rows.len() == 1 && state_rows.pop() == Some(true)
 }
 
-fn named_volume_path(path: &str, expected_volume: &str) -> bool {
-    let components: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
-    components.windows(3).any(|window| {
-        window[0] == "volumes" && window[1] == expected_volume && window[2] == "_data"
-    })
+fn decode_mountinfo_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            let escape = bytes.get(index + 1..index + 4)?;
+            let digit = |byte: u8| (b'0'..=b'7').contains(&byte).then_some(byte - b'0');
+            let value = digit(escape[0])? * 64 + digit(escape[1])? * 8 + digit(escape[2])?;
+            if !matches!(value, 0x20 | 0x09 | 0x0a | 0x5c) {
+                return None;
+            }
+            decoded.push(value);
+            index += 4;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn fail(code: u8, message: &str) -> ExitCode {
@@ -200,31 +216,66 @@ fn fail(code: u8, message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{expected_state_volume, has_state_mount};
+    use super::{decode_mountinfo_path, has_state_mount};
 
     #[test]
-    fn t0_state_mapping_requires_the_exact_run_owned_volume_source() {
-        let expected = "thala-m5-t0-run-01-state";
+    fn t0_state_mapping_requires_the_exact_inspected_mountpoint() {
+        let expected = "/var/lib/docker/volumes/thala-m5-t0-run-01-state/_data";
         assert!(has_state_mount(
             "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw",
             expected,
         ));
         assert!(!has_state_mount(
-            "31 20 0:28 / /state rw - ext4 /var/lib/docker/volumes/thala-state/_data rw",
+            "31 20 0:28 /var/lib/docker/volumes/thala-state/_data /state rw - ext4 /dev/mock rw",
             expected,
         ));
         assert!(!has_state_mount(
-            "31 20 0:28 / /state rw - ext4 /var/lib/docker/volumes/thala-m5-t0-other-state/_data rw",
+            "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-other-state/_data /state rw - ext4 /dev/mock rw",
             expected,
         ));
         assert!(!has_state_mount(
-            "31 20 0:28 / / rw - ext4 /dev/mock rw",
+            "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data / rw - ext4 /dev/mock rw",
             expected,
         ));
-        assert_eq!(
-            expected_state_volume("thala-m5-t0-run-01-runtime").as_deref(),
-            Some(expected)
+        assert!(!has_state_mount(
+            "31 20 0:28 /var/lib/docker/volumes/thala-state/_data/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw",
+            expected,
+        ));
+        assert!(!has_state_mount(
+            "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data/extra /state rw - ext4 /dev/mock rw",
+            expected,
+        ));
+        assert!(!has_state_mount(
+            "31 20 0:28 / /state rw - ext4 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data rw",
+            expected,
+        ));
+        assert!(!has_state_mount(
+            "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw\n32 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw",
+            expected,
+        ));
+        assert!(
+            decode_mountinfo_path("/mnt/escaped\\040path").as_deref() == Some("/mnt/escaped path")
         );
-        assert_eq!(expected_state_volume("thala-m5-t0--runtime"), None);
+        assert_eq!(decode_mountinfo_path("/mnt/bad\\999path"), None);
+    }
+
+    #[test]
+    fn t0_mountpoint_argument_requires_an_absolute_unambiguous_path() {
+        for invalid in [
+            "",
+            "relative/path",
+            "/var/lib/volume/",
+            "/var/lib/volume\0x",
+        ] {
+            assert!(!has_state_mount(
+                "31 20 0:28 /var/lib/volume /state rw - ext4 /dev/mock rw",
+                invalid,
+            ));
+        }
+        assert!(!has_state_mount("malformed row /state", "/var/lib/volume",));
+        assert!(!has_state_mount(
+            "malformed row\n31 20 0:28 /var/lib/volume /state rw - ext4 /dev/mock rw",
+            "/var/lib/volume",
+        ));
     }
 }

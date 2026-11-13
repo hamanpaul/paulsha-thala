@@ -110,6 +110,16 @@ elif a[:1]==["start"]:
   print("simulated start failure",file=sys.stderr); raise SystemExit(125)
  item["Running"]=True; save()
  if "snapshot" in name and "--attach" in a: print("snapshot bytes")
+elif a[:1]==["stop"]:
+ target=a[-1]; item=next((v for v in state["containers"].values() if v["Id"]==target),None)
+ if item is None: missing("container")
+ if c.get("fail_stop"): print("simulated stop failure",file=sys.stderr); raise SystemExit(1)
+ if not c.get("stop_ignored"): item["Running"]=False
+ save()
+elif a[:2]==["inspect","--format"] and a[2]=="{{.State.Running}}":
+ target=a[-1]; item=next((v for v in state["containers"].values() if v["Id"]==target),None)
+ if item is None: missing("container")
+ print("true" if item.get("Running") else "false")
 elif a[:1]==["logs"]:
  if c.get("fail_logs"): print("simulated logs failure",file=sys.stderr); raise SystemExit(1)
  print("fake runtime log")
@@ -208,6 +218,24 @@ class RuntimeIsolationRegressions(unittest.TestCase):
             self.assertEqual((evidence/f"{kind}.tar").read_bytes(),b"snapshot bytes\n")
         self.assertEqual(rt.registered_containers,{}); self.assertEqual(rt.registered_volumes,{})
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),4)
+
+    def test_runtime_is_stopped_before_volume_snapshots(self):
+        self.set_control(health_fail=True); rt=self.runtime()
+        with self.assertRaisesRegex(TimeoutError,"逾時"): rt.create()
+        calls=self.calls_json()
+        stop_at=next(i for i,x in enumerate(calls) if x[:1]==["stop"])
+        snap_at=next(i for i,x in enumerate(calls) if x[:1]==["create"] and any("snapshot" in str(v) for v in x))
+        self.assertLess(stop_at,snap_at,calls)
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),4)
+
+    def test_snapshot_without_confirmed_stop_retains_volumes_and_reports(self):
+        for control in ({"fail_stop":True},{"stop_ignored":True}):
+            with self.subTest(control=control):
+                self.reset_case(); self.set_control(health_fail=True,**control); rt=self.runtime()
+                with self.assertRaisesRegex(RuntimeError,"一致 snapshot 失敗"): rt.create()
+                calls=self.calls_json()
+                self.assertFalse(any(x[:2]==["volume","rm"] for x in calls),calls)
+                self.assertEqual(len(rt.registered_volumes),4)
 
     def test_unowned_volume_created_after_absence_check_is_never_registered_or_snapshotted(self):
         rt=self.runtime(); self.set_control(foreign_volume_on_create=rt.volumes["state"])
@@ -378,7 +406,7 @@ class RuntimeIsolationRegressions(unittest.TestCase):
                 self.assertNotIn(name,state["deferred_containers"])
                 self.assertNotIn(("volume" if kind=="volume" else "container",name),rt.attempted_creates)
 
-    def test_failure_evidence_checks_each_snapshot_and_retains_volumes_on_any_capture_error(self):
+    def test_failure_evidence_checks_each_snapshot_and_reports_retained_volumes(self):
         rt=self.runtime(); self.set_control(health_fail=True,fail_snapshot_start="state",fail_logs=True)
         with self.assertRaises(RuntimeError) as raised:
             rt.create()
@@ -391,7 +419,13 @@ class RuntimeIsolationRegressions(unittest.TestCase):
         for argv in [x for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]:
             helper=argv[argv.index("--name")+1]
             self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+helper for x in calls))
-        self.assertEqual(rt.cleanup(),[])
+        failures=rt.cleanup()
+        self.assertEqual(set(failures), {
+            f"volume 因失敗現場保存失敗而保留：{name}"
+            for name in rt.volumes.values()
+        })
+        state=json.loads(self.state.read_text())
+        self.assertEqual(set(state["volumes"]),set(rt.volumes.values()))
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),0)
 
     def test_snapshot_helper_uses_run_name_labels_registration_and_individual_cleanup(self):

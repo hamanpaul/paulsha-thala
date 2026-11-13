@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正 M5 並行 claim 收取：採認退出觀測時有效的同 repo worktree 登記，避免 Deleted 持久化與實體清理交錯造成 BranchMutation 誤判；未登記、他 repo、晚登記與 launch 前已刪除的路徑仍拒絕。
+
 - 修正 M5 T0 第二輪整合測試接線：假觀測引用正式 JEV host 常數、fake Docker inspect 提供容器 Name，並驗證正式 generator 重算後的凍結 digest。
 - Record the WP18 B-3 authorization for Resync candidate-ref idempotency and the same-schema ReleaseSwitch gate, with exact §13.5 scope and regression guardians.
 - Keep INJ-10 readback safe while Core has no jobs and detect its gate marker independently of later jobs.

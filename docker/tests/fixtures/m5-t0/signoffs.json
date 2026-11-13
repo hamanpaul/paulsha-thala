@@ -1,0 +1,79 @@
+[
+  {
+    "signoff_id": "so-t0-fake-route",
+    "subject": "copilot_route_waiver",
+    "subject_ref": "copilot",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：容器內 copilot 沒有憑證，豁免 Full 路由",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-01",
+    "subject": "lane_open",
+    "subject_ref": "INJ-01",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-01 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-02",
+    "subject": "lane_open",
+    "subject_ref": "INJ-02",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-02 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-03",
+    "subject": "lane_open",
+    "subject_ref": "INJ-03",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-03 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-04",
+    "subject": "lane_open",
+    "subject_ref": "INJ-04",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-04 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-05",
+    "subject": "lane_open",
+    "subject_ref": "INJ-05",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-05 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-06",
+    "subject": "lane_open",
+    "subject_ref": "INJ-06",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-06 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-07",
+    "subject": "lane_open",
+    "subject_ref": "INJ-07",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-07 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-08",
+    "subject": "lane_open",
+    "subject_ref": "INJ-08",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-08 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-09",
+    "subject": "lane_open",
+    "subject_ref": "INJ-09",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-09 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  },
+  {
+    "signoff_id": "so-t0-fake-inj-10",
+    "subject": "lane_open",
+    "subject_ref": "INJ-10",
+    "note": "T0 fake 彩排素材，非 T1/T2 實證：故障注入 INJ-10 的 fault_injection lane（T1 前批次簽註，m5-owner-51）",
+    "signed_date": "2026-11-13"
+  }
+]

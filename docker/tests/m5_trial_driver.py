@@ -1432,6 +1432,51 @@ def _run_provider_corruption(args, ctl):
     return 0
 
 
+T0_FAULT_IDLE_READBACK = """import json,sqlite3,sys
+with sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True) as db:
+    print(json.dumps({
+        'active_claims':[r[0] for r in db.execute(
+            'SELECT claim_id FROM claims WHERE closure_kind IS NULL AND claim_id <> ? ORDER BY claim_id',
+            (sys.argv[2],))],
+        'uncollected_jobs':[list(r) for r in db.execute(
+            \"SELECT job_id,attempt FROM jobs WHERE claim_id <> ? AND (state <> 'terminal' OR terminal_collected <> 1) ORDER BY job_id,attempt\",
+            (sys.argv[2],))]}))
+"""
+
+
+def _injection_runtime_idle(ctl, container, claim):
+    status = _status(ctl)
+    projected = [row.get('claim') for row in status['claims']
+                 if not row.get('closed', False) and row.get('claim') != claim]
+    if not _t0_injection():
+        return not projected
+    # A shared T0 run already has closed cohort/coverage projections. Read the
+    # same runtime's durable closure and job facts; never reopen/cancel those
+    # claims or relax the precondition for an actually active claim/job.
+    run_id = os.environ['THALA_M5_T0_RUN_ID']
+    host = Path(os.environ['THALA_HOST_ROOT'])
+    if not host.is_absolute() or host.name != 'host' or host.parent.name != 'thala-m5-t0-'+run_id:
+        raise _Failure('T0 precondition evidence 目錄不屬於本 run')
+    done = subprocess.run(['docker','exec','--user','thala-core',container,'python3','-I','-c',
+                           T0_FAULT_IDLE_READBACK,'/state/state.db',claim],
+                          capture_output=True,text=True,timeout=30,check=False)
+    if done.returncode:
+        raise _Failure('T0 fault 前置的唯讀 store facts 無法讀回')
+    try:
+        facts = json.loads(done.stdout)
+        if (set(facts) != {'active_claims','uncollected_jobs'}
+                or not isinstance(facts['active_claims'],list)
+                or not isinstance(facts['uncollected_jobs'],list)):
+            raise ValueError('invalid facts')
+    except (ValueError,TypeError):
+        raise _Failure('T0 fault 前置的唯讀 store facts 格式錯誤') from None
+    (host.parent/'j22-precondition.json').write_text(json.dumps({
+        'source':'t0-readonly-product-store-not-simulated-results',
+        'status_stale':status.get('stale'),'status_active_claims':projected,
+        'store':facts},ensure_ascii=False,indent=2)+'\n')
+    return not facts['active_claims'] and not facts['uncollected_jobs']
+
+
 def _run_fake_injection(args, ctl):
     if not args.fake:
         print(f'FAILED {args.scenario} 注入只允許 --fake', file=sys.stderr)
@@ -1439,7 +1484,7 @@ def _run_fake_injection(args, ctl):
     bundle = _load_bundle(True)
     container = _ci_test_container()  # before freeze/lane/submit mutations
     claim = f'inject-{args.scenario.lower()}-{args.run_id}'
-    if any(not row.get('closed', False) and row.get('claim') != claim for row in _status(ctl)['claims']):
+    if not _injection_runtime_idle(ctl, container, claim):
         raise _Failure('注入的 drain 前置要求沒有其他 active claim')
     _ensure_freeze(ctl, bundle, True)
     lane = _open_lane(ctl, bundle, args.scenario, args.run_id)

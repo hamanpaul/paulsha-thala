@@ -842,7 +842,9 @@ class TrialDriverTests(unittest.TestCase):
     def test_fake_rehearsal_routes_to_shared_t0_journey(self):
         # S-13 no longer installs a bundle into the caller's existing runtime.
         # The shared journey owns J13..J26 and all disposable resources.
-        with patch('m5_t0.main', return_value=4) as shared:
+        # Cargo invokes this suite with -I, so sibling discovery must be explicit.
+        with patch.object(sys, 'path', [str(DRIVER.parent), *sys.path]), \
+             patch('m5_t0.main', return_value=4) as shared:
             rc, output = self.run_driver(["--mode", "rehearsal", "--fake",
                 "--release-image", "R", "--test-image", "T",
                 "--parallel-window-secs", "120", "--smoke"])

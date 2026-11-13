@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 接通 T0-13 四個具名彩排入口與共用 rehearsal 旅程，保留逐步證據、J23 sibling B-11、J26 歷史與逐 run 清理結果；正式 1800 秒驗收由編排者執行，依 R29 不增加長時間 CI。
+- 修正 T0-13 J17 的正式定稿拒絕驗證、凍結命令映射與重複現場保存；依 R30 保留並行工作樹誤判現場，產品修正由 T0-pfix 處理。
 
 - 修正 M5 T0 第二輪整合測試接線：假觀測引用正式 JEV host 常數、fake Docker inspect 提供容器 Name，並驗證正式 generator 重算後的凍結 digest。
 - Record the WP18 B-3 authorization for Resync candidate-ref idempotency and the same-schema ReleaseSwitch gate, with exact §13.5 scope and regression guardians.

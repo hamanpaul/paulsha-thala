@@ -113,6 +113,27 @@ class JourneyAdapter(RuntimeAdapter):
         self.j2_readiness = super().initialize_j2_environment(**kwargs)
         return self.j2_readiness
 
+    def _docker(self, *args, input_bytes=None, timeout=60):
+        if args[:6] == ("exec", "-i", "--user", "thala-core", self.runtime.name,
+                        "/usr/local/libexec/thala-m5-fake-freeze"):
+            templates = json.loads(input_bytes)
+            mapping = templates["freeze"]["command_map"]
+            # §6.4 / m5-owner-7 already specifies ManualRetry for envelope
+            # operations. The product's §14.3e idle rule still checks store facts.
+            # Release status is observation, like the R27 evidence commands.
+            for command, kinds in (("exec trial envelope suspend", ["manual_retry"]),
+                                   ("exec trial envelope resume", ["manual_retry"]),
+                                   ("exec release status", [])):
+                row = {"command": command, "flag_names": [], "kinds": kinds}
+                existing = [entry for entry in mapping if entry["command"] == command]
+                if existing and existing != [row]:
+                    raise JourneyError("T0 journey command map 與既有映射衝突：" + command)
+                if not existing:
+                    mapping.append(row)
+            save(self.runtime.run_root / "journey-freeze-input.json", templates)
+            input_bytes = json.dumps(templates, ensure_ascii=False, sort_keys=True).encode()
+        return super()._docker(*args, input_bytes=input_bytes, timeout=timeout)
+
     def cli(self, *command, **kwargs):
         if command[:3] == ("trial", "freeze", "install"):
             host_preflight(self, use_discovered_subscriptions=True)
@@ -217,6 +238,21 @@ class Journey:
         return {"claims": result["claims"], "parallel_window": result["parallel_window_certification"],
                 "jobs": len(result["jobs"])}
 
+    def manual_envelope(self, a, frozen):
+        from m5_t0_envelope import manual_suspend_resume
+        result = manual_suspend_resume(a, expected_envelope=frozen["envelope"],
+                                       control_samples=[], expected_freeze=frozen)
+        span = re.search(r"\bspan=([^\s]+) cause=manual", result["suspend"])
+        resumed = re.search(r"\bspan=([^\s]+) ended signoff=(.+?) intake=open", result["resume"])
+        if not span or not resumed or span[1] != resumed[1]:
+            raise JourneyError("J18 無法將 manual resume 簽註綁定到同一 span")
+        signoff = {"signoff_id": resumed[2], "subject": "manual_suspension", "subject_ref": span[1],
+                   "note": SOURCE + "; manual suspend/resume",
+                   "signed_date": datetime.now(timezone.utc).strftime("%Y-%m-%d")}
+        path = a.runtime.config_dir / "m5-exit/signoffs.json"
+        save(path, read(path) + [signoff])
+        return result
+
     def watch(self, a):
         """Bound the official infinite watch; stop its entire process group after one sample."""
         r = a.runtime
@@ -254,6 +290,8 @@ class Journey:
     def push_and_audit(self, a):
         r = a.runtime
         remote = "/claim/m5-t0/remote.git"
+        a._docker("exec", "--user", "0", r.name, "mkdir", remote)
+        a._docker("exec", "--user", "0", r.name, "chown", "thala-core:thala-core", remote)
         def git(*args):
             return a._docker("exec", "--user", "thala-core", r.name, "git", *args).decode().strip()
         git("init", "--bare", remote)
@@ -265,13 +303,14 @@ class Journey:
         fixture = read(scenario)
         fixture["commits"]["m5-trial"] = tip
         save(scenario, fixture)
-        env = dict(r.docker_env, THALA_FAKE_GH_SCENARIO="m5-t0:" + r.run_id,
+        env = dict(r.docker_env, GH_TOKEN="t0-fake-github-sentinel",
+                   THALA_FAKE_GH_SCENARIO="m5-t0:" + r.run_id,
                    M5_T0_FAKE_GH_FIXTURE=str(scenario),
                    THALA_FAKE_GH_LOG=str(r.run_root / "gh-calls.jsonl"))
         reply = subprocess.run([sys.executable, str(HERE / "fixtures/m5-t0/fake_gh.py"),
-                                "api", "repos/hamanpaul/paulsha-thala/commits/m5-trial"],
+                                "api", "repos/hamanpaul/paulsha-thala/commits/m5-trial", "--jq", ".sha"],
                                env=env, capture_output=True, text=True, timeout=30, check=True)
-        if json.loads(reply.stdout).get("sha") != tip:
+        if reply.stdout.strip() != tip:
             raise JourneyError("J21 fake gh 沒有讀到本 run remote tip")
         report = ctl_json(a.cli("report", "--cohort", "--format", "json", "--bypass-audit",
                                 "--target-ref", "m5-trial"))
@@ -322,14 +361,40 @@ class Journey:
 
     def classify_approvals(self, a):
         before = ctl_json(a.cli("report", "--cohort", "--format", "json"))
-        if not any(message.startswith("(c) ") for message in before.get("blockers", [])):
-            raise JourneyError("J17 未分類核准未觸發 blocker (c)")
         save(a.runtime.run_root / "j17-unclassified-report.json", before)
+        audit = before.get("operator_audit")
+        pending_ids = audit.get("unclassified", {}).get("op_ids", []) if isinstance(audit, dict) else []
+        if not pending_ids:
+            raise JourneyError("J17 未讀到正式稽核的未分類 op")
+        # Cohort output does not calculate the finalization lock. Exercise the
+        # actual finalizer before classification; other missing evidence remains
+        # visible here, while F-T0-3(c) proves the exact isolated blocker set.
+        out = "/claim/m5-t0/j17-refused"
+        refused = a.host("exec", "report", "--finalize", "--out", out, check=False)
+        refusal = {"returncode": refused.returncode,
+                   "stdout": refused.stdout, "stderr": refused.stderr, "out": out}
+        save(a.runtime.run_root / "j17-refusal.json", refusal)
+        lines = [line.strip() for line in (refused.stdout + "\n" + refused.stderr).splitlines()]
+        blockers = [line for line in lines if line.startswith("(c) operator_audit=Unclassified")]
+        if (refused.returncode != 3 or not any(line == "REFUSED" for line in lines)
+                or len(blockers) != 1 or any(json.dumps(op) not in blockers[0] for op in pending_ids)):
+            raise JourneyError("J17 正式 finalize 未以未分類 op 的 blocker (c) 拒絕")
+        script = "import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); print(json.dumps([n for n in " \
+                 "('report.json','report.md','follow-up-issues.json','manifest.json') if (p/n).exists()]))"
+        refusal["final_files"] = json.loads(a._docker("exec", "--user", "thala-core", a.runtime.name,
+                                                     "python3", "-c", script, out))
+        save(a.runtime.run_root / "j17-refusal.json", refusal)
+        if refusal["final_files"]:
+            raise JourneyError("J17 拒絕後仍產出定稿檔")
         signoffs = classify_approval_ops(a)
         if not signoffs:
             raise JourneyError("J17 沒有觀測到 workload 的未分類核准 op")
         path = a.runtime.config_dir / "m5-exit/signoffs.json"
         save(path, read(path) + signoffs)
+        after = ctl_json(a.cli("report", "--cohort", "--format", "json"))
+        save(a.runtime.run_root / "j17-classified-report.json", after)
+        if after.get("operator_audit") != "clean":
+            raise JourneyError("J17 正式分類後 operator audit 仍非 Clean")
         return {"classified": len(signoffs), "source": SOURCE}
 
     def main_counts(self, final):
@@ -403,7 +468,7 @@ print(json.dumps({'freezes':[list(r) for r in d.execute('SELECT freeze_digest,ac
             upgrade = Upgrade(r, main_run_id=c.run_id, exit_dir=exit_dir)
             guard = r.run_root / "upgrade-bin"
             guard.mkdir()
-            config = {"images": [images.release, images.test], "guard": str(Path(a._guard_dir()) / "docker"),
+            config = {"images": [images.release, images.test, images.prod], "guard": str(Path(a._guard_dir()) / "docker"),
                       "docker": shutil.which(r.docker), "env": r.docker_env}
             save(r.run_root / "upgrade-transport.json", config)
             (guard / "docker").write_text("""#!/usr/bin/env python3
@@ -445,12 +510,10 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
             module.TAGS = previous_tags
 
     def full_pipeline(self):
-        from m5_t0_envelope import manual_suspend_resume
         a = self.step("J13/J14 main", self.setup)
         frozen = read(a.runtime.config_dir / "m5-exit/freeze.json")
         a.cli("intake", "open")
-        self.step("J18 manual suspend/resume", lambda: manual_suspend_resume(a,
-            expected_envelope=frozen["envelope"], control_samples=[], expected_freeze=frozen))
+        self.step("J18 manual suspend/resume", lambda: self.manual_envelope(a, frozen))
         self.step("J15/J20 three cohort + coverage", lambda: self.workload(a))
         self.step("J16 bounded watch", lambda: self.watch(a))
         self.step("J17 unclassified approvals", lambda: {"stdout": a.cli("intervene", "unclassified")})
@@ -549,6 +612,15 @@ for child in root.iterdir():
                 # or our exclusive create marker grant evidence-write authority.
                 owned = bool(r.registered_containers or r.registered_volumes or r.attempted_creates)
                 try:
+                    # Upgrade.recover may have already saved a complete snapshot.
+                    # Preserve it, then save into a fresh directory: copytree cannot
+                    # overwrite its readonly fake curl on a second capture.
+                    previous = r.run_root / "failure-evidence"
+                    if owned and previous.exists():
+                        recovered = r.run_root / "failure-evidence-recovery"
+                        if recovered.exists():
+                            raise JourneyError("拒絕覆寫既存 recovery snapshot")
+                        previous.rename(recovered)
                     snapshot_errors = r._save_failure_evidence() if owned else []
                 except Exception:
                     snapshot_errors = [traceback.format_exc()]
@@ -564,13 +636,14 @@ for child in root.iterdir():
                 if owned:
                     owned_roots.append(r.run_root)
             self.result["evidence_index"] = []
-            artifacts = ("setup.json", "host-preflight.json", "cli-readiness.json", "workload.json",
+            artifacts = ("setup.json", "journey-freeze-input.json", "host-preflight.json", "cli-readiness.json", "workload.json",
                 "journey-commands.jsonl", "host-docker-calls.jsonl", "gh-calls.jsonl", "watch.stdout",
                 "docs/m5-exit/watch.jsonl", "approval-classification.jsonl", "faults", "j21-report.json",
-                "j17-unclassified-report.json",
+                "j17-unclassified-report.json", "j17-refusal.json", "j17-classified-report.json",
                 "j22-driver.json", "j24.json", "j26-history.json", "final-evidence", "report-snapshot",
                 "blockers-core", "blockers", "blockers-evidence", "upgrade-commands.jsonl", "upgrade-evidence",
-                "upgrade-rc-subset-details", "rc-evidence", "rc-subset-command.json", "failure-evidence")
+                "upgrade-rc-subset-details", "rc-evidence", "rc-subset-command.json", "failure-evidence",
+                "failure-evidence-recovery")
             for root in owned_roots:
                 files = {}
                 for name in artifacts:

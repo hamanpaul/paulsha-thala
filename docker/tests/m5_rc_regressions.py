@@ -429,7 +429,8 @@ else:
             stdout = io.StringIO()
             with patch.object(
                     m5_sec2, "_docker_inspect",
-                    return_value=("sha256:" + "a" * 64, self.baseline["snapshot"])):
+                    return_value=("sha256:" + "a" * 64,
+                                  dict(self.baseline["snapshot"], Name="/fixture-runtime"))):
                 with contextlib.redirect_stdout(stdout):
                     result = m5_sec2.main([
                         "--release", "release:tag", "--container", "fixture-runtime",

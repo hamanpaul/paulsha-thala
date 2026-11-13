@@ -72,6 +72,7 @@ class Runtime:
         self.expected_source_tree = expected_source_tree
         self.registered_containers: dict[str, str] = {}
         self.registered_volumes: dict[str, str] = {}
+        self.preserve_volumes_on_cleanup = False
         self.user_home = _resolved(user_home or os.environ.get("HOME", str(Path.home())))
         self.protected_host_roots = {
             _resolved(self.user_home / "thala-host"),
@@ -112,11 +113,12 @@ class Runtime:
         if name not in self.registered_volumes:
             raise IsolationError("拒絕操作未登記的 volume")
 
-    def _docker(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    def _docker(self, *args: str, timeout: int = 30, text: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run([self.docker, *args], env=self.docker_env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, check=False, timeout=timeout,
-                              text=True, encoding="utf-8", errors="replace")
+                              text=text, encoding="utf-8" if text else None,
+                              errors="replace" if text else None)
 
     def _require(self, result: subprocess.CompletedProcess, action: str) -> str:
         if result.returncode:
@@ -180,6 +182,25 @@ class Runtime:
             raise IsolationError(f"container 所有權驗證失敗：{name}")
         return record
 
+    def _register_created_container(self, name: str, container_id: str) -> None:
+        """Register only after the raw inspect proves this run owns the container."""
+        self._inspect_container_owned(name, container_id)
+        self.registered_containers[name] = container_id
+
+    def _recover_created_container(self, name: str) -> None:
+        """Recover a create whose client result was lost, without adopting foreign state."""
+        result = self._docker("inspect", name)
+        if result.returncode:
+            detail = result.stderr.lower()
+            if "no such" in detail or "not found" in detail:
+                return
+            raise RuntimeError(f"無法確認 create 結果：{name}：{(result.stderr or result.stdout).strip()}")
+        record = self._json_one(result.stdout, f"inspect container {name}")
+        container_id = record.get("Id")
+        if not isinstance(container_id, str) or not container_id:
+            raise IsolationError(f"無法安全確認新建容器 ID：{name}")
+        self._register_created_container(name, container_id)
+
     def create(self) -> None:
         """Create only absent resources, verify the raw runtime inspect, then initialize."""
         self._check_host_root(self.host_root)
@@ -200,9 +221,9 @@ class Runtime:
                                            "--label", f"{OWNER_LABEL}={self.owner_token}",
                                            "--label", f"thala.m5-t0.resource={name}", name),
                               f"建立 {kind} volume")
-                self.registered_volumes[name] = self.owner_token
                 self._inspect_volume_owned(name, self.owner_token)
-            argv = ["run", "-d", "--name", self.name,
+                self.registered_volumes[name] = self.owner_token
+            argv = ["create", "--name", self.name,
                     "--label", f"{RUN_LABEL}={self.run_id}",
                     "--label", f"{OWNER_LABEL}={self.owner_token}",
                     "--label", "thala.flavor=ci-test", "--network", "none", "--read-only",
@@ -213,17 +234,29 @@ class Runtime:
                 argv.extend(("--mount", f"type=volume,src={name},dst=/{kind}"))
             argv.extend(("--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly",
                          "--env", "THALA_CONFIG=/opt/thala/daemon.default.json", self.image_id or ""))
-            container_id = self._require(self._docker(*argv, timeout=60), "啟動 T0 runtime").strip()
+            try:
+                created = self._docker(*argv, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                self._recover_created_container(self.name)
+                raise
+            if created.returncode:
+                self._recover_created_container(self.name)
+                self._require(created, "建立 T0 runtime")
+            container_id = created.stdout.strip()
             if not container_id:
-                raise IsolationError("Docker 未回報新建容器 ID")
-            # Record ownership only after `run` succeeded; conflicts never enter cleanup.
-            self.registered_containers[self.name] = container_id
+                self._recover_created_container(self.name)
+                if self.name not in self.registered_containers:
+                    raise IsolationError("Docker 未回報可驗證的新建容器 ID")
+                container_id = self.registered_containers[self.name]
+            self._register_created_container(self.name, container_id)
+            self._require(self._docker("start", container_id, timeout=60), "啟動 T0 runtime")
             self.verify_runtime_inspect()
             self.initialize()
         except BaseException as error:
             evidence_error = self._save_failure_evidence()
+            self.preserve_volumes_on_cleanup = bool(evidence_error)
             failures = self.cleanup()
-            details = ([f"失敗現場保存失敗：{evidence_error}"] if evidence_error else [])
+            details = list(evidence_error or [])
             details.extend(failures)
             if details:
                 raise RuntimeError(f"{error}；{'；'.join(details)}") from error
@@ -292,9 +325,62 @@ class Runtime:
         self._require(self._docker("volume", "rm", name), "移除已登記 volume")
         self.registered_volumes.pop(name)
 
-    def _save_failure_evidence(self) -> str | None:
+    def _snapshot_volume(self, name: str, kind: str, evidence: Path) -> list[str]:
+        """Snapshot a verified volume through one named, owned helper container."""
+        errors: list[str] = []
+        helper = f"{PREFIX}{self.run_id}-snapshot-{kind}"
+        try:
+            self._check_volume_name(name)
+            self._inspect_volume_owned(name, self.registered_volumes[name])
+            self._assert_absent("container", helper)
+            args = ["create", "--name", helper,
+                    "--label", f"{RUN_LABEL}={self.run_id}",
+                    "--label", f"{OWNER_LABEL}={self.owner_token}",
+                    "--label", f"thala.m5-t0.resource={helper}",
+                    "--network", "none", "--read-only",
+                    "--mount", f"type=volume,src={name},dst=/snapshot,readonly",
+                    "--entrypoint", "tar", self.image_id or "", "-C", "/snapshot", "-cf", "-", "."]
+            try:
+                created = self._docker(*args, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                self._recover_created_container(helper)
+                raise
+            if created.returncode:
+                self._recover_created_container(helper)
+                self._require(created, f"建立 volume snapshot helper {kind}")
+            helper_id = created.stdout.strip()
+            if not helper_id:
+                self._recover_created_container(helper)
+                if helper not in self.registered_containers:
+                    raise IsolationError(f"snapshot helper 缺少可驗證 ID：{kind}")
+                helper_id = self.registered_containers[helper]
+            self._register_created_container(helper, helper_id)
+            helper_record = self._inspect_container_owned(helper, helper_id)
+            mounts = helper_record.get("Mounts", [])
+            self._inspect_volume_owned(name, self.registered_volumes[name])
+            if (len(mounts) != 1 or mounts[0].get("Type") != "volume"
+                    or mounts[0].get("Name") != name or mounts[0].get("Destination") != "/snapshot"
+                    or bool(mounts[0].get("RW"))):
+                raise IsolationError(f"snapshot helper mount 不符合預期：{kind}")
+            snapshot = self._docker("start", "--attach", helper_id, timeout=60, text=False)
+            if snapshot.returncode:
+                detail = (snapshot.stderr or snapshot.stdout).decode("utf-8", errors="replace").strip()[-1200:]
+                raise RuntimeError(f"擷取 volume snapshot {kind} 失敗（退出碼 {snapshot.returncode}）：{detail}")
+            (evidence / f"{kind}.tar").write_bytes(snapshot.stdout)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+            errors.append(f"volume snapshot {kind} 失敗：{error}")
+        finally:
+            if helper in self.registered_containers:
+                try:
+                    self.remove_container(helper)
+                except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError) as error:
+                    errors.append(f"snapshot helper 清理失敗：{kind}：{error}")
+        return errors
+
+    def _save_failure_evidence(self) -> list[str]:
         """Preserve logs, inspect, inputs and volume snapshots before exception cleanup."""
         evidence = self.run_root / "failure-evidence"
+        errors: list[str] = []
         try:
             evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self.host_root.exists():
@@ -308,37 +394,38 @@ class Runtime:
             if self.name in self.registered_containers:
                 for command, filename in ((("logs", self.registered_containers[self.name]), "runtime.log"),
                                           (("inspect", self.registered_containers[self.name]), "runtime-inspect.json")):
-                    result = self._docker(*command)
-                    (evidence / filename).write_text(result.stdout + result.stderr, encoding="utf-8")
+                    try:
+                        self._inspect_container_owned(self.name, self.registered_containers[self.name])
+                        result = self._docker(*command)
+                        if result.returncode:
+                            raise RuntimeError(f"退出碼 {result.returncode}: {(result.stderr or result.stdout).strip()}")
+                        (evidence / filename).write_text(result.stdout + result.stderr, encoding="utf-8")
+                    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+                        errors.append(f"保存 {filename} 失敗：{error}")
             if self.image_id:
                 for name in self.registered_volumes:
                     kind = name.rsplit("-", 1)[-1]
-                    result = subprocess.run(
-                        [self.docker, "run", "--rm", "--network", "none", "--read-only",
-                         "--mount", f"type=volume,src={name},dst=/snapshot,readonly",
-                         "--entrypoint", "tar", self.image_id, "-C", "/snapshot", "-cf", "-", "."],
-                        env=self.docker_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE, check=False, timeout=60)
-                    if result.returncode:
-                        raise RuntimeError(f"volume snapshot {kind} 失敗")
-                    (evidence / f"{kind}.tar").write_bytes(result.stdout)
-            return None
+                    errors.extend(self._snapshot_volume(name, kind, evidence))
         except (OSError, subprocess.SubprocessError, RuntimeError) as error:
-            return str(error)
+            errors.append(f"失敗現場保存失敗：{error}")
+        return errors
 
-    def cleanup(self) -> list[str]:
+    def cleanup(self, *, preserve_volumes: bool | None = None) -> list[str]:
         """Delete only registered resources after rechecking ID and ownership labels."""
+        if preserve_volumes is None:
+            preserve_volumes = self.preserve_volumes_on_cleanup
         errors: list[str] = []
         for name in sorted(tuple(self.registered_containers)):
             try:
                 self.remove_container(name)
             except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError):
                 errors.append(f"容器清理失敗：{name}")
-        for name in sorted(tuple(self.registered_volumes)):
-            try:
-                self.remove_volume(name)
-            except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError):
-                errors.append(f"volume 清理失敗：{name}")
+        if not preserve_volumes:
+            for name in sorted(tuple(self.registered_volumes)):
+                try:
+                    self.remove_volume(name)
+                except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError):
+                    errors.append(f"volume 清理失敗：{name}")
         return errors
 
     def temporary_environment(self) -> dict[str, str]:

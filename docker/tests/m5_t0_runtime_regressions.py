@@ -40,15 +40,18 @@ elif a[:2]==["volume","create"]:
   labels={}; i=2
   while i<len(a) and a[i]=="--label":
    k,v=a[i+1].split("=",1); labels[k]=v; i+=2
+  if c.get("foreign_volume_on_create")==n: labels["thala.m5-t0.owner"]="foreign"
   state["volumes"][n]={"labels":labels}; save(); print(n)
 elif a[:2]==["volume","rm"]: state["volumes"].pop(a[-1],None); save()
 elif a[:2]==["inspect","--format"]:
- if a[-1] not in state["containers"]: missing("container")
- print("true")
+ item=next((v for v in state["containers"].values() if v["Id"]==a[-1]),None)
+ if a[-1] not in state["containers"] and item is None: missing("container")
+ print("true" if (item or state["containers"].get(a[-1])).get("Running",False) else "false")
 elif a[:1]==["inspect"]:
  n=a[-1]
- if n not in state["containers"]: missing("container")
- r=json.loads(json.dumps(state["containers"][n]))
+ r=state["containers"].get(n) or next((v for v in state["containers"].values() if v["Id"]==n),None)
+ if r is None: missing("container")
+ r=json.loads(json.dumps(r))
  if c.get("bad_container_owner"): r["Config"]["Labels"]["thala.m5-t0.owner"]="foreign"
  if c.get("bad_container_id"): r["Id"]="foreign-id"
  if c.get("bad_container_image"): r["Image"]="sha256:"+"c"*64
@@ -64,9 +67,7 @@ elif a[:1]==["inspect"]:
   for m in r["Mounts"]:
    if m.get("Destination")=="/etc/thala": m["RW"]=True
  out([r])
-elif a[:1]==["run"] and "--entrypoint" in a: sys.stdout.buffer.write(b"snapshot")
-elif a[:1]==["run"]:
- if c.get("fail_run"): print("simulated run failure",file=sys.stderr); raise SystemExit(1)
+elif a[:1]==["create"]:
  n=a[a.index("--name")+1]
  if n in state["containers"]: print("container name already in use",file=sys.stderr); raise SystemExit(1)
  labels={}; mounts=[]; i=0
@@ -75,9 +76,22 @@ elif a[:1]==["run"]:
   if a[i]=="--mount":
    p=dict(x.split("=",1) for x in a[i+1].split(",") if "=" in x); mounts.append({"Type":p["type"],"Name":p.get("src") if p["type"]=="volume" else None,"Source":p.get("src") if p["type"]=="bind" else "/fake-volumes/"+p.get("src",""),"Destination":p["dst"],"RW":"readonly" not in a[i+1]}); i+=2; continue
   i+=1
- image=a[-1]; item={"Id":"container-id-"+n,"Name":"/"+n,"Image":image,"Config":{"Image":image,"Labels":labels},"HostConfig":{"NetworkMode":a[a.index("--network")+1]},"Mounts":mounts}
- state["containers"][n]=item; save(); print(item["Id"])
-elif a[:1]==["logs"]: print("fake runtime log")
+ image=a[a.index("--entrypoint")+2] if "--entrypoint" in a else a[-1]
+ item={"Id":"container-id-"+n,"Name":"/"+n,"Image":image,"Config":{"Image":image,"Labels":labels},"HostConfig":{"NetworkMode":a[a.index("--network")+1]},"Mounts":mounts,"Running":False}
+ state["containers"][n]=item; save()
+ if c.get("create_then_fail")==n: print("simulated create response loss",file=sys.stderr); raise SystemExit(1)
+ print(item["Id"])
+elif a[:1]==["start"]:
+ target=a[-1]; item=next((v for v in state["containers"].values() if v["Id"]==target),None)
+ if item is None: missing("container")
+ name=item["Name"].lstrip("/")
+ if c.get("fail_start")==name or ("snapshot" in name and c.get("fail_snapshot_start")==name.rsplit("-",1)[-1]):
+  print("simulated start failure",file=sys.stderr); raise SystemExit(125)
+ item["Running"]=True; save()
+ if "snapshot" in name and "--attach" in a: print("snapshot bytes")
+elif a[:1]==["logs"]:
+ if c.get("fail_logs"): print("simulated logs failure",file=sys.stderr); raise SystemExit(1)
+ print("fake runtime log")
 elif a[:1]==["exec"]:
  if c.get("health_fail"): print("health unavailable",file=sys.stderr); raise SystemExit(1)
  if "--env" not in a or "THALA_CONFIG=/opt/thala/daemon.default.json" not in a: print("missing config",file=sys.stderr); raise SystemExit(2)
@@ -107,12 +121,13 @@ class RuntimeIsolationRegressions(unittest.TestCase):
 
     def test_real_argv_and_raw_inspect_include_all_mounts_and_config(self):
         rt=self.runtime(); rt.create(); calls=self.calls_json()
-        run=next(x for x in calls if x[:1]==["run"] and "--name" in x)
+        run=next(x for x in calls if x[:1]==["create"] and "--name" in x and x[x.index("--name")+1]==rt.name)
         mounts=[run[i+1] for i,v in enumerate(run[:-1]) if v=="--mount"]
         self.assertEqual(len(mounts),5)
         self.assertIn(f"type=bind,src={rt.config_dir},dst=/etc/thala,readonly",mounts)
         self.assertIn("--env",run); self.assertIn("THALA_CONFIG=/opt/thala/daemon.default.json",run)
         self.assertEqual(run[-1],IMAGE_ID); self.assertEqual(rt.inspect()["Image"],IMAGE_ID)
+        self.assertTrue(any(x[:1]==["start"] and x[-1]=="container-id-"+rt.name for x in calls))
         health=next(x for x in calls if x[:1]==["exec"])
         self.assertIn("THALA_CONFIG=/opt/thala/daemon.default.json",health)
         self.assertEqual(rt.cleanup(),[])
@@ -169,8 +184,66 @@ class RuntimeIsolationRegressions(unittest.TestCase):
             self.assertTrue((evidence/name).exists(),name)
         for kind in runtime_mod.VOLUME_KINDS:
             self.assertTrue((evidence/f"{kind}.tar").is_file(), self.calls_json())
+            self.assertEqual((evidence/f"{kind}.tar").read_bytes(),b"snapshot bytes\n")
         self.assertEqual(rt.registered_containers,{}); self.assertEqual(rt.registered_volumes,{})
         self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),4)
+
+    def test_unowned_volume_created_after_absence_check_is_never_registered_or_snapshotted(self):
+        rt=self.runtime(); self.set_control(foreign_volume_on_create=rt.volumes["state"])
+        with self.assertRaisesRegex(RuntimeError,"所有權驗證失敗"):
+            rt.create()
+        calls=self.calls_json()
+        self.assertNotIn(rt.volumes["state"],rt.registered_volumes)
+        self.assertFalse(any(x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1] for x in calls))
+        self.assertFalse(any(x[:2]==["volume","rm"] and x[-1]==rt.volumes["state"] for x in calls))
+
+    def test_runtime_created_then_start_failure_is_owned_tracked_and_cleaned(self):
+        rt=self.runtime(); self.set_control(fail_start=rt.name)
+        with self.assertRaisesRegex(RuntimeError,"啟動 T0 runtime失敗"):
+            rt.create()
+        calls=self.calls_json()
+        self.assertTrue(any(x[:1]==["create"] and "--name" in x and x[x.index("--name")+1]==rt.name for x in calls))
+        self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+rt.name for x in calls))
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),4)
+
+    def test_runtime_create_error_after_daemon_creation_recovers_by_name_and_cleans(self):
+        rt=self.runtime(); self.set_control(create_then_fail=rt.name)
+        with self.assertRaisesRegex(RuntimeError,"建立 T0 runtime失敗"):
+            rt.create()
+        calls=self.calls_json()
+        self.assertTrue(any(x[:1]==["inspect"] and x[-1]==rt.name for x in calls))
+        self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+rt.name for x in calls))
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),4)
+
+    def test_failure_evidence_checks_each_snapshot_and_retains_volumes_on_any_capture_error(self):
+        rt=self.runtime(); self.set_control(health_fail=True,fail_snapshot_start="state",fail_logs=True)
+        with self.assertRaises(RuntimeError) as raised:
+            rt.create()
+        self.assertIn("保存 runtime.log 失敗",str(raised.exception))
+        self.assertIn("volume snapshot state 失敗",str(raised.exception))
+        calls=self.calls_json()
+        attempted=[x[x.index("--name")+1] for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]
+        self.assertEqual(len(attempted),4)
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in calls),0)
+        for argv in [x for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]:
+            helper=argv[argv.index("--name")+1]
+            self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+helper for x in calls))
+        self.assertEqual(rt.cleanup(),[])
+        self.assertEqual(sum(x[:2]==["volume","rm"] for x in self.calls_json()),0)
+
+    def test_snapshot_helper_uses_run_name_labels_registration_and_individual_cleanup(self):
+        rt=self.runtime(); self.set_control(health_fail=True)
+        with self.assertRaises(TimeoutError): rt.create()
+        calls=self.calls_json()
+        helpers=[x for x in calls if x[:1]==["create"] and "--name" in x and "snapshot" in x[x.index("--name")+1]]
+        self.assertEqual(len(helpers),4)
+        for argv in helpers:
+            name=argv[argv.index("--name")+1]
+            self.assertTrue(name.startswith(f"thala-m5-t0-{rt.run_id}-"))
+            self.assertIn(f"thala.m5-t0.run={rt.run_id}",argv)
+            self.assertIn(f"thala.m5-t0.owner={rt.owner_token}",argv)
+            self.assertIn(f"thala.m5-t0.resource={name}",argv)
+            self.assertTrue(any(x[:2]==["rm","-f"] and x[-1]=="container-id-"+name for x in calls))
 
     def test_cleanup_refuses_after_container_ownership_changes(self):
         rt=self.runtime(); rt.create(); self.set_control(bad_container_owner=True)

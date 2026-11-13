@@ -93,19 +93,37 @@ impl Site {
     }
     fn seed(&self, input: &Value) -> Output {
         self.fixture(
-            &["seed-readiness", "--db", self.db.to_str().unwrap()],
+            &[
+                "seed-readiness",
+                "--db",
+                self.db.to_str().unwrap(),
+                "--run-root",
+                self.root.to_str().unwrap(),
+            ],
             input,
         )
     }
     fn read(&self) -> Value {
         value(self.fixture(
-            &["readback", "--db", self.db.to_str().unwrap()],
+            &[
+                "readback",
+                "--db",
+                self.db.to_str().unwrap(),
+                "--run-root",
+                self.root.to_str().unwrap(),
+            ],
             &Value::Null,
         ))
     }
     fn material(&self) -> Value {
         value(self.fixture(
-            &["material", "--config", self.config.to_str().unwrap()],
+            &[
+                "material",
+                "--run-root",
+                self.root.to_str().unwrap(),
+                "--config",
+                self.config.to_str().unwrap(),
+            ],
             &Value::Null,
         ))
     }
@@ -208,7 +226,13 @@ fn m5_t0_fixture_requires_explicit_paths_and_refuses_unscoped_database() {
     let protected = std::env::temp_dir().join(format!("t0-protected-{}.db", std::process::id()));
     std::fs::write(&protected, "keep").unwrap();
     let out = site.fixture(
-        &["seed-readiness", "--db", protected.to_str().unwrap()],
+        &[
+            "seed-readiness",
+            "--db",
+            protected.to_str().unwrap(),
+            "--run-root",
+            site.root.to_str().unwrap(),
+        ],
         &site.material(),
     );
     assert_eq!(out.status.code(), Some(3));
@@ -217,40 +241,37 @@ fn m5_t0_fixture_requires_explicit_paths_and_refuses_unscoped_database() {
 }
 
 #[test]
-fn m5_t0_fixture_accepts_mountpoint_from_original_docker_inspect_json_via_real_argv() {
+fn m5_t0_fixture_requires_container_path_and_exact_mount_from_raw_inspect_json_via_real_argv() {
     let site = Site::new();
     let inspected = json!([{
         "Name": "thala-m5-t0-run-01-state",
         "Mountpoint": "/var/lib/docker/volumes/thala-m5-t0-run-01-state/_data"
     }]);
     let mountpoint = inspected[0]["Mountpoint"].as_str().unwrap();
+    // Raw inspect data becomes the production CLI argument. On the host, /state mountinfo cannot
+    // match this path, so the real CLI must reject it before opening a database.
     let out = site.fixture(
         &[
             "seed-readiness",
             "--db",
-            site.db.to_str().unwrap(),
+            "/state/state.db",
             "--state-mountpoint",
             mountpoint,
         ],
         &site.material(),
     );
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(site.read()["discovery"].as_array().unwrap().len(), 2);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(site.read()["discovery"].as_array().unwrap().len(), 0);
 
     for argv in [
         vec![
             "seed-readiness",
             "--db",
-            site.db.to_str().unwrap(),
+            "/state/state.db",
             "--mountpoint",
             mountpoint,
         ],
-        vec![
-            "readback",
-            "--db",
-            site.db.to_str().unwrap(),
-            "--state-mountpoint",
-        ],
+        vec!["readback", "--db", "/state/state.db", "--state-mountpoint"],
     ] {
         assert_eq!(
             site.fixture(&argv, &Value::Null).status.code(),
@@ -273,12 +294,51 @@ fn m5_t0_fixture_refuses_formal_host_roots_and_nested_t0_lookalikes() {
         drop(thala_store::connection::open_for_migration(&protected, None, None).unwrap());
         let before = std::fs::read(&protected).unwrap();
         let out = site.fixture(
-            &["seed-readiness", "--db", protected.to_str().unwrap()],
+            &[
+                "seed-readiness",
+                "--db",
+                protected.to_str().unwrap(),
+                "--run-root",
+                site.root.to_str().unwrap(),
+            ],
             &site.material(),
         );
         assert_eq!(out.status.code(), Some(3), "{relative}: {out:?}");
         assert_eq!(std::fs::read(&protected).unwrap(), before, "{relative}");
     }
+}
+
+#[test]
+fn m5_t0_fixture_refuses_t0_lookalike_paths_without_explicit_safe_run_root() {
+    let site = Site::new();
+    let protected = site.root.join("thala-host/thala-m5-t0-bypass/state.db");
+    std::fs::create_dir_all(protected.parent().unwrap()).unwrap();
+    drop(thala_store::connection::open_for_migration(&protected, None, None).unwrap());
+    let before = std::fs::read(&protected).unwrap();
+
+    // A legacy name-prefix exception would accept this DB. Omitting run-root now always refuses.
+    let out = site.fixture(
+        &["seed-readiness", "--db", protected.to_str().unwrap()],
+        &site.material(),
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(std::fs::read(&protected).unwrap(), before);
+
+    // A run root inside a protected root is invalid even when both paths share a T0-looking name.
+    let protected_root = site.root.join("thala-host/thala-m5-t0-bypass");
+    let nested_db = protected_root.join("state.db");
+    let out = site.fixture(
+        &[
+            "readback",
+            "--db",
+            nested_db.to_str().unwrap(),
+            "--run-root",
+            protected_root.to_str().unwrap(),
+        ],
+        &Value::Null,
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(std::fs::read(&protected).unwrap(), before);
 }
 
 #[test]
@@ -293,7 +353,13 @@ fn m5_t0_fixture_material_uses_real_argv_and_refuses_protected_config_paths() {
         std::fs::write(&protected, site.config.to_str().unwrap()).unwrap();
         let before = std::fs::read(&protected).unwrap();
         let out = site.fixture(
-            &["material", "--config", protected.to_str().unwrap()],
+            &[
+                "material",
+                "--run-root",
+                site.root.to_str().unwrap(),
+                "--config",
+                protected.to_str().unwrap(),
+            ],
             &Value::Null,
         );
         assert_eq!(out.status.code(), Some(3), "{relative}: {out:?}");
@@ -313,7 +379,13 @@ fn m5_t0_fixture_refuses_symlinks_to_protected_config_and_database() {
     let config_alias = site.root.join("config-alias.json");
     symlink(&protected_config, &config_alias).unwrap();
     let out = site.fixture(
-        &["material", "--config", config_alias.to_str().unwrap()],
+        &[
+            "material",
+            "--run-root",
+            site.root.to_str().unwrap(),
+            "--config",
+            config_alias.to_str().unwrap(),
+        ],
         &Value::Null,
     );
     assert_eq!(out.status.code(), Some(3), "{out:?}");
@@ -325,7 +397,13 @@ fn m5_t0_fixture_refuses_symlinks_to_protected_config_and_database() {
     let db_alias = site.root.join("db-alias.db");
     symlink(&protected_db, &db_alias).unwrap();
     let out = site.fixture(
-        &["seed-readiness", "--db", db_alias.to_str().unwrap()],
+        &[
+            "seed-readiness",
+            "--db",
+            db_alias.to_str().unwrap(),
+            "--run-root",
+            site.root.to_str().unwrap(),
+        ],
         &site.material(),
     );
     assert_eq!(out.status.code(), Some(3), "{out:?}");
@@ -583,7 +661,7 @@ run([ctl,'m5','preflight'],code=3)
 failed = json.loads(sorted(exit_dir.glob('preflight-*.json'))[-1].read_text())
 assert not failed['ready']
 assert any(c[:2]==['egress_sampler','fail'] for c in failed['checks'])
-run([fixture,'seed-readiness','--db',root/'state.db'],stdin=json.dumps(raw))
+run([fixture,'seed-readiness','--db',root/'state.db','--run-root',root],stdin=json.dumps(raw))
 # Also prove insufficient raw host measurements are rejected by the real CLI.
 facts = json.loads((root/'captured-host-facts.json').read_text())
 low = dict(facts,disk_available_bytes=1)
@@ -604,7 +682,7 @@ run([cli,'--config',config_path,'trial','freeze','install','--file',bind/'freeze
 # Remove only the deliberate test negative; install selects the formal host's actual latest result.
 newer.unlink()
 run([cli,'--config',config_path,'trial','freeze','install','--file',bind/'freeze.json'])
-status = run([fixture,'readback','--db',root/'state.db'])
+status = run([fixture,'readback','--db',root/'state.db','--run-root',root])
 assert len(json.loads(status.stdout)['freezes']) == 1
 calls = [json.loads(line) for line in (root/'gh-calls.jsonl').read_text().splitlines()]
 assert len(calls)>=8 and all(c['accepted'] for c in calls)

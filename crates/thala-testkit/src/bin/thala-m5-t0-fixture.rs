@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use thala_testkit::m5_t0_readiness::{material, readback, seed};
 
-const USAGE: &str = "usage: thala-m5-t0-fixture material --config FILE | seed-readiness --db FILE [--state-mountpoint PATH] < raw.json | readback --db FILE [--state-mountpoint PATH]";
+const USAGE: &str = "usage: thala-m5-t0-fixture material --run-root DIR --config FILE | seed-readiness --db FILE --run-root DIR < raw.json | readback --db FILE --run-root DIR | seed-readiness --db /state/state.db --state-mountpoint PATH < raw.json | readback --db /state/state.db --state-mountpoint PATH";
 
 fn main() -> ExitCode {
     match run() {
@@ -32,8 +32,10 @@ fn main() -> ExitCode {
 fn run() -> Result<Value, (u8, String)> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|value| value.to_str()) {
-        Some("material") if args.len() == 3 && args[1] == "--config" => {
-            let path = check_existing_io_path(Path::new(&args[2])).map_err(|error| (3, error))?;
+        Some("material") if args.len() == 5 && args[1] == "--run-root" && args[3] == "--config" => {
+            let root = check_run_root(Path::new(&args[2])).map_err(|error| (3, error))?;
+            let path =
+                check_host_io_path(Path::new(&args[4]), &root).map_err(|error| (3, error))?;
             let bytes = std::fs::read(path).map_err(|_| (4, "無法讀取測試設定".into()))?;
             let config =
                 serde_json::from_slice(&bytes).map_err(|_| (3, "測試設定格式錯誤".into()))?;
@@ -45,8 +47,9 @@ fn run() -> Result<Value, (u8, String)> {
             material(&config, now).map_err(|error| (3, error))
         }
         Some(command @ ("seed-readiness" | "readback")) => {
-            let (path, state_mountpoint) = parse_db_args(&args[1..]).map_err(|error| (2, error))?;
-            let path = check_disposable_db(&path, state_mountpoint.as_deref())
+            let (path, run_root, state_mountpoint) =
+                parse_db_args(&args[1..]).map_err(|error| (2, error))?;
+            let path = check_disposable_db(&path, run_root.as_deref(), state_mountpoint.as_deref())
                 .map_err(|error| (3, error))?;
             if command == "readback" {
                 return readback(&path).map_err(|error| (4, error));
@@ -67,75 +70,93 @@ fn run() -> Result<Value, (u8, String)> {
     }
 }
 
-fn parse_db_args(args: &[std::ffi::OsString]) -> Result<(PathBuf, Option<String>), String> {
-    if (args.len() != 2 && args.len() != 4) || args[0] != "--db" {
+fn parse_db_args(
+    args: &[std::ffi::OsString],
+) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
+    if args.len() != 4 || args[0] != "--db" {
         return Err(USAGE.into());
     }
     let path = PathBuf::from(&args[1]);
-    let state_mountpoint = if args.len() == 4 {
-        if args[2] != "--state-mountpoint" {
-            return Err(USAGE.into());
-        }
-        Some(args[3].to_string_lossy().into_owned())
+    let (run_root, state_mountpoint) = if args[2] == "--run-root" {
+        (Some(PathBuf::from(&args[3])), None)
+    } else if args[2] == "--state-mountpoint" {
+        (None, Some(args[3].to_string_lossy().into_owned()))
     } else {
-        None
+        return Err(USAGE.into());
     };
-    Ok((path, state_mountpoint))
+    Ok((path, run_root, state_mountpoint))
 }
 
-fn check_disposable_db(path: &Path, state_mountpoint: Option<&str>) -> Result<PathBuf, String> {
-    let canonical = check_existing_io_path(path)?;
-    // Host tests use run-scoped temporary roots; container callers use T0-01's inspected /state.
-    let scoped = canonical.ancestors().any(|ancestor| {
-        ancestor
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("thala-m5-t0-"))
-    });
-    let container = canonical == Path::new("/state/state.db")
-        && state_mountpoint.is_some_and(|state_mountpoint| {
-            std::fs::read_to_string("/proc/self/mountinfo")
-                .ok()
-                .is_some_and(|mountinfo| has_state_mount(&mountinfo, state_mountpoint))
-        });
-    if !scoped && !container {
-        return Err("DB 不在本次 T0 暫存目錄或經隔離檢查的 T0 runtime /state mount".into());
+fn check_disposable_db(
+    path: &Path,
+    run_root: Option<&Path>,
+    state_mountpoint: Option<&str>,
+) -> Result<PathBuf, String> {
+    if path == Path::new("/state/state.db") {
+        let mountpoint =
+            state_mountpoint.ok_or("容器 DB 必須提供 inspect 驗證的 state Mountpoint")?;
+        if !std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .is_some_and(|mountinfo| has_state_mount(&mountinfo, mountpoint))
+        {
+            return Err("容器 /state mount 與 inspect 的 Mountpoint 不一致".into());
+        }
+        return Ok(path.to_path_buf());
+    }
+    if state_mountpoint.is_some() {
+        return Err("--state-mountpoint 僅適用於 /state/state.db".into());
+    }
+    let run_root = check_run_root(run_root.ok_or("host fixture 必須明確提供 --run-root")?)?;
+    check_host_io_path(path, &run_root)
+}
+
+fn check_run_root(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "須提供存在且可解析的 T0 run root")?;
+    let requested = lexical_absolute(path)?;
+    if is_protected_path(&requested) || is_protected_path(&canonical) {
+        return Err("T0 run root 不得位於正式 host root".into());
     }
     Ok(canonical)
 }
 
-/// Resolve an existing input before any fixture read or store operation, and reject both the
-/// requested path and its symlink target when either touches a protected host root.
-fn check_existing_io_path(path: &Path) -> Result<PathBuf, String> {
+fn check_host_io_path(path: &Path, run_root: &Path) -> Result<PathBuf, String> {
     let canonical = path
         .canonicalize()
         .map_err(|_| "須提供存在且可解析的 T0 輸入路徑")?;
     let requested = lexical_absolute(path)?;
-    let mut protected = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let logical_home = lexical_absolute(&home)?;
-        let canonical_home = home.canonicalize().unwrap_or(logical_home.clone());
-        for root in [
-            logical_home.join("thala-host"),
-            logical_home.join(".thala-cred-src"),
-            canonical_home.join("thala-host"),
-            canonical_home.join(".thala-cred-src"),
-        ] {
-            protected.push(root.clone());
-            if let Ok(canonical_root) = root.canonicalize() {
-                protected.push(canonical_root);
-            }
-        }
+    let requested_root = lexical_absolute(run_root)?;
+    if !requested.starts_with(&requested_root) || !canonical.starts_with(run_root) {
+        return Err("host fixture I/O 必須位於明確指定的 T0 run root".into());
     }
-    if protected.iter().any(|root| {
-        requested == *root
-            || requested.starts_with(root)
-            || canonical == *root
-            || canonical.starts_with(root)
-    }) {
+    if is_protected_path(&requested) || is_protected_path(&canonical) {
         return Err("正式 host root 不允許 fixture 讀寫".into());
     }
     Ok(canonical)
+}
+
+fn is_protected_path(path: &Path) -> bool {
+    protected_roots()
+        .iter()
+        .any(|root| path == root || path.starts_with(root))
+}
+
+fn protected_roots() -> Vec<PathBuf> {
+    let mut protected = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let logical_home = lexical_absolute(&home).ok();
+        let canonical_home = home.canonicalize().ok();
+        for base in [logical_home, canonical_home].into_iter().flatten() {
+            for root in [base.join("thala-host"), base.join(".thala-cred-src")] {
+                protected.push(root.clone());
+                if let Ok(canonical_root) = root.canonicalize() {
+                    protected.push(canonical_root);
+                }
+            }
+        }
+    }
+    protected
 }
 
 fn lexical_absolute(path: &Path) -> Result<PathBuf, String> {

@@ -8,8 +8,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import uuid
 from typing import Any
 
 from m5_t0_runtime import OWNER_LABEL, RUN_LABEL, Runtime
@@ -20,6 +23,170 @@ CROSS_VALIDATION_IDENTITY = "d12354a2c95d8f2110b01c6a9b52804cc1bfaa64136231d7584
 
 class AdapterError(RuntimeError):
     """A workload operation failed or failed an ownership check."""
+
+
+def authorize_docker(runtime: Runtime, args: tuple[str, ...] | list[str]) -> None:
+    """Parse actual Docker argv; unknown options and ambiguous targets fail closed.
+
+    Both the in-process adapter and the generated host CLI guard use this parser.
+    Image commands and resource creation are deliberately absent: only the exact
+    seed-repo translation below may create a pre-registered pending helper.
+    """
+    def container(target: str) -> None:
+        matches = [(name, cid) for name, cid in runtime.registered_containers.items()
+                   if target in (name, cid)]
+        if len(matches) != 1:
+            raise AdapterError("Docker target 不是本 run 已登記的容器名稱或完整 ID")
+        name, cid = matches[0]
+        runtime._check_container_name(name)
+        runtime._inspect_container_owned(name, cid)
+
+    def volume(target: str) -> None:
+        runtime._check_volume_name(target)
+        runtime._inspect_volume_owned(target, runtime.registered_volumes[target])
+
+    def options(argv: list[str], values: set[str], flags: set[str]) -> list[str]:
+        index = 0
+        while index < len(argv) and argv[index].startswith("-"):
+            option, equal, value = argv[index].partition("=")
+            if option in values:
+                index += 1
+                if not equal:
+                    if index >= len(argv):
+                        raise AdapterError("Docker option 缺少值")
+                    value = argv[index]
+                    index += 1
+                if not value:
+                    raise AdapterError("Docker option 空值")
+            elif option in flags and not equal:
+                index += 1
+            else:
+                raise AdapterError("Docker option 無法解析或不在白名單：" + option)
+        return argv[index:]
+
+    argv = list(args)
+    if not argv or any(not isinstance(arg, str) or "\x00" in arg for arg in argv):
+        raise AdapterError("Docker argv 無效")
+    command, rest = argv[0], argv[1:]
+    if command == "exec":
+        rest = options(rest, {"--user", "-u", "--env", "-e", "--workdir", "-w"},
+                       {"-i", "--interactive"})
+        if len(rest) < 2:
+            raise AdapterError("Docker exec 缺少目標或命令")
+        container(rest[0])
+        return
+    if command in {"inspect", "logs"}:
+        rest = options(rest, {"--format"} if command == "inspect" else {"--since", "--tail"}, set())
+        if len(rest) != 1:
+            raise AdapterError("Docker operation 必須只有一個明確目標")
+        container(rest[0])
+        return
+    if command == "kill" and len(rest) == 3 and rest[0] in {"-s", "--signal"} and rest[1] == "HUP":
+        container(rest[2])
+        return
+    if command == "volume" and rest[:1] == ["inspect"]:
+        rest = options(rest[1:], {"--format"}, set())
+        if len(rest) != 1:
+            raise AdapterError("Docker volume inspect 必須只有一個明確目標")
+        volume(rest[0])
+        return
+    if command == "cp" and len(rest) == 2:
+        endpoints = 0
+        for index, path in enumerate(rest):
+            if ":" in path:
+                target, _, location = path.partition(":")
+                container(target)
+                if not location.startswith("/") or ".." in Path(location).parts:
+                    raise AdapterError("Docker cp 容器路徑無效")
+                endpoints += 1
+            else:
+                resolved = Path(path).resolve()
+                fixtures = Path(__file__).resolve().parent / "fixtures" / "m5-t0"
+                if not resolved.is_relative_to(runtime.run_root.resolve()) and not (
+                        index == 0 and resolved.is_relative_to(fixtures)):
+                    raise AdapterError("Docker cp host 路徑超出本 run")
+        if endpoints == 1:
+            return
+    raise AdapterError("Docker 命令目標不明或不在白名單")
+
+
+def seed_create_argv(runtime: Runtime, args: list[str], helper: str, bundle: str) -> list[str]:
+    """Translate only the exact offline seed-repo invocation, never extra mounts."""
+    if (not helper.startswith(f"thala-m5-t0-{runtime.run_id}-seed-repo-")
+            or ("container", helper) not in runtime.pending_creates):
+        raise AdapterError("seed helper 未在建立前登記 pending")
+    bundle_path = Path(bundle).resolve()
+    if not bundle_path.is_relative_to(runtime.run_root.resolve()) or not bundle_path.is_file():
+        raise AdapterError("seed bundle 超出本 run")
+    # The host CLI uses the canonical volume as a logical alias. Match its full
+    # invocation before translating, so no canonical name reaches Docker.
+    expected = ["run", "--rm", "-i", "--entrypoint", "python3", "--network", "none",
+                "--mount", "type=volume,src=thala-git,dst=/git",
+                "--mount", f"type=bind,src={runtime.config_dir},dst=/etc/thala,readonly",
+                "--mount", f"type=bind,src={bundle_path},dst=/bundle,readonly",
+                runtime.image_ref, "-", "0", "1", str(bundle_path)]
+    if args != expected:
+        raise AdapterError("seed-repo argv／mount 不符合完整白名單")
+    git_volume = runtime.volumes["git"]
+    authorize_docker(runtime, ["volume", "inspect", git_volume])
+    translated = ["create", "--name", helper, "--label", f"{RUN_LABEL}={runtime.run_id}",
+                  "--label", f"{OWNER_LABEL}={runtime.owner_token}",
+                  "--label", f"thala.m5-t0.resource={helper}", *expected[2:]]
+    translated[translated.index("type=volume,src=thala-git,dst=/git")] = (
+        f"type=volume,src={git_volume},dst=/git")
+    translated[translated.index(runtime.image_ref)] = runtime.image_id
+    return translated
+
+
+def guard_main(config_path: str, args: list[str]) -> int:
+    """Host CLI entry point using the same Runtime ownership and argv checks."""
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    runtime = Runtime(config["run_id"], temp_root=config["temp_root"], docker=config["docker"],
+                      env=config["docker_env"], user_home=config["user_home"], image=config["image_ref"])
+    for key in ("owner_token", "image_id", "registered_containers", "registered_volumes",
+                "volume_mountpoints"):
+        setattr(runtime, key, config[key])
+    runtime.pending_creates = {tuple(key): value for key, value in config["pending_creates"]}
+    if config["fake_judgment_curl"]:
+        runtime.fake_judgment_curl = Path(config["fake_judgment_curl"])
+    runtime.verify_runtime_inspect()
+    if args == ["volume", "inspect", "thala-git"] and config.get("seed_helper"):
+        args = ["volume", "inspect", runtime.volumes["git"]]
+    if args[:1] == ["run"]:
+        created_args = seed_create_argv(runtime, args, config.get("seed_helper", ""),
+                                        config.get("seed_bundle", ""))
+        helper = config["seed_helper"]
+        log = Path(config_path).with_name("seed-repo.jsonl")
+
+        def journal(value: dict) -> None:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(value, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        journal({"helper": helper, "state": "pending", "args": created_args})
+        # Retain the container until the parent imports its exact-name recovery
+        # into Runtime, saves helper logs/inspect, and removes it explicitly.
+        created = runtime._docker(*created_args, timeout=60)
+        if created.returncode:
+            sys.stderr.write(created.stderr)
+            return created.returncode
+        runtime._register_created_container(helper, created.stdout.strip())
+        record = runtime._inspect_container_owned(helper, runtime.registered_containers[helper])
+        mounts = record.get("Mounts", [])
+        expected = {("volume", runtime.volumes["git"], runtime.volume_mountpoints[runtime.volumes["git"]], "/git", True),
+                    ("bind", None, str(runtime.config_dir), "/etc/thala", False),
+                    ("bind", None, config["seed_bundle"], "/bundle", False)}
+        actual = {(m.get("Type"), m.get("Name"), m.get("Source"),
+                   m.get("Destination"), m.get("RW")) for m in mounts}
+        if (len(mounts) != 3 or actual != expected or record.get("Image") != runtime.image_id
+                or record.get("HostConfig", {}).get("NetworkMode") != "none"):
+            raise AdapterError("seed helper 原始 inspect 的 image／mount／network 不符")
+        journal({"helper": helper, "state": "created", "id": record["Id"]})
+        return subprocess.call([runtime.docker, "start", "--attach", "--interactive", helper],
+                               env=runtime.docker_env)
+    authorize_docker(runtime, args)
+    return subprocess.call([runtime.docker, *args], env=runtime.docker_env)
 
 
 def _json_output(output: str, action: str) -> dict:
@@ -100,6 +267,7 @@ class RuntimeAdapter:
 
     def _docker(self, *args: str, input_bytes: bytes | None = None, timeout: int = 60) -> bytes:
         self._verify()
+        authorize_docker(self.runtime, args)
         result = subprocess.run([self.runtime.docker, *args], env=self.runtime.docker_env,
                                 input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 check=False, timeout=timeout)
@@ -127,16 +295,43 @@ class RuntimeAdapter:
         self._verify()
         env = dict(self.runtime.docker_env)
         env.update(self.runtime.temporary_environment())
-        env["PATH"] = f"{self._guard_dir()}:{env.get('PATH', os.defpath)}"
-        (self.runtime.host_root / "audit").mkdir(parents=True, exist_ok=True, mode=0o700)
-        command = ([self.thala_ctl, *args] if args[0] in {"reload", "seed-repo", "sync-skills"}
-                   else [self.thala_ctl, "exec", *args])
+        helper = None
+        bundle = None
         if args[0] == "seed-repo":
-            env["THALA_IMAGE"] = self.runtime.image_ref
-        result = subprocess.run(command, env=env,
-                                input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding="utf-8", errors="replace", check=False,
-                                timeout=180)
+            if len(args) != 2:
+                raise AdapterError("T0 seed-repo 只接受本 run bundle")
+            bundle = str(Path(args[1]).resolve())
+            if not Path(bundle).is_relative_to(self.runtime.run_root) or not Path(bundle).is_file():
+                raise AdapterError("T0 seed bundle 超出本 run")
+            helper = f"thala-m5-t0-{self.runtime.run_id}-seed-repo-{uuid.uuid4().hex}"
+            self.runtime._assert_absent("container", helper)
+            self.runtime._begin_create("container", helper)
+        try:
+            env["PATH"] = f"{self._guard_dir(seed_helper=helper, seed_bundle=bundle)}:{env.get('PATH', os.defpath)}"
+            (self.runtime.host_root / "audit").mkdir(parents=True, exist_ok=True, mode=0o700)
+            command = ([self.thala_ctl, *args] if args[0] in {"reload", "seed-repo", "sync-skills"}
+                       else [self.thala_ctl, "exec", *args])
+            if args[0] == "seed-repo":
+                env["THALA_IMAGE"] = self.runtime.image_ref
+            # Kill the whole host CLI/guard process group on timeout, then
+            # recover the pending exact name. No child may create it later.
+            with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, encoding="utf-8", errors="replace",
+                                  start_new_session=True) as process:
+                try:
+                    stdout, stderr = process.communicate(input_text, timeout=180)
+                except BaseException:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.communicate()
+                    raise
+                result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            if helper:
+                self._recover_seed_helper(helper)
         if result.returncode:
             raise AdapterError(f"thala-ctl {command[1:]} 失敗（{result.returncode}）："
                                 f"{(result.stderr or result.stdout).strip()[-1600:]}")
@@ -162,76 +357,53 @@ class RuntimeAdapter:
                                (result.stderr or result.stdout).strip()[-1200:])
         return result.stdout
 
-    def _guard_dir(self) -> str:
+    def _guard_dir(self, *, seed_helper: str | None = None, seed_bundle: str | None = None) -> str:
         self._docker_guard.mkdir(parents=True, exist_ok=True, mode=0o700)
         real_docker = shutil.which(self.runtime.docker)
         if not real_docker:
             raise AdapterError("找不到 Docker CLI")
-        guard = self._docker_guard / "docker"
-        git_volume = self.runtime.volumes["git"]
+        config = {key: getattr(self.runtime, key) for key in (
+            "run_id", "owner_token", "image_id", "image_ref", "registered_containers",
+            "registered_volumes", "volume_mountpoints", "docker_env")}
+        config.update(docker=real_docker, temp_root=str(self.runtime.run_root.parent),
+                      user_home=str(self.runtime.user_home),
+                      fake_judgment_curl=str(self.runtime.fake_judgment_curl)
+                      if self.runtime.fake_judgment_curl else None,
+                      pending_creates=list(self.runtime.pending_creates.items()),
+                      seed_helper=seed_helper, seed_bundle=seed_bundle)
+        config_path = self._docker_guard / "config.json"
+        config_path.write_text(json.dumps(config, sort_keys=True) + "\n", encoding="utf-8")
         script = f'''#!/usr/bin/env python3
-import json, os, subprocess, sys
-real = {real_docker!r}
-name = {self.runtime.name!r}
-cid = {self.runtime.registered_containers[self.runtime.name]!r}
-run_id = {self.runtime.run_id!r}
-owner = {self.runtime.owner_token!r}
-git_volume = {git_volume!r}
-volume_owner = {self.runtime.owner_token!r}
-volume_run = {self.runtime.run_id!r}
-prefix = "thala-m5-t0-" + run_id + "-"
-seed_log = {str(self._docker_guard / "seed-repo.log")!r}
-check = subprocess.run([real, "inspect", name], text=True, capture_output=True)
-if check.returncode:
-    raise SystemExit("T0 owner guard: container inspect failed")
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+from m5_t0_adapter import guard_main
 try:
-    row = json.loads(check.stdout)[0]
-    labels = row.get("Config", {{}}).get("Labels") or {{}}
-except (ValueError, IndexError, TypeError):
-    raise SystemExit("T0 owner guard: invalid inspect")
-if row.get("Id") != cid or row.get("Name", "").lstrip("/") != name or labels.get({OWNER_LABEL!r}) != owner or labels.get({RUN_LABEL!r}) != run_id:
-    raise SystemExit("T0 owner guard: run／owner mismatch")
-args = sys.argv[1:]
-forbidden = {{"thala-runtime", "thala-state", "thala-git", "thala-claim", "thala-releases"}}
-seed_volume_alias = args == ["volume", "inspect", "thala-git"]
-if (not seed_volume_alias
-        and any(arg in forbidden or any(arg.startswith(item + ":") for item in forbidden) for arg in args)):
-    raise SystemExit("T0 owner guard: formal deployment target refused")
-if len(args) >= 3 and args[:2] == ["volume", "inspect"] and args[2] == "thala-git":
-    volume = subprocess.run([real, "volume", "inspect", git_volume], text=True, capture_output=True)
-    if volume.returncode:
-        raise SystemExit("T0 owner guard: scoped git volume inspect failed")
-    try:
-        record = json.loads(volume.stdout)[0]
-        labels = record.get("Labels") or {{}}
-    except (ValueError, IndexError, TypeError):
-        raise SystemExit("T0 owner guard: invalid scoped volume inspect")
-    if record.get("Name") != git_volume or labels.get("{OWNER_LABEL}") != volume_owner or labels.get("{RUN_LABEL}") != volume_run:
-        raise SystemExit("T0 owner guard: scoped git volume ownership mismatch")
-    raise SystemExit(subprocess.call([real, "volume", "inspect", git_volume, *args[3:]]))
-if args and args[0] == "run":
-    mounts = [i for i, arg in enumerate(args) if arg.startswith("type=volume,src=thala-git,dst=/git")]
-    if len(mounts) != 1 or "--rm" not in args:
-        raise SystemExit("T0 owner guard: only seed-repo helper is allowed")
-    args[mounts[0]] = args[mounts[0]].replace("src=thala-git", "src=" + git_volume, 1)
-    helper = prefix + "seed-repo-" + str(os.getpid())
-    args[1:1] = ["--name", helper, "--label", "{RUN_LABEL}=" + run_id,
-                 "--label", "{OWNER_LABEL}=" + owner, "--label", "thala.m5-t0.resource=" + helper]
-    result = subprocess.run([real, *args], text=True, capture_output=True)
-    with open(seed_log, "a", encoding="utf-8") as stream:
-        stream.write(json.dumps({{"helper":helper,"args":args,"returncode":result.returncode,
-                                 "stdout":result.stdout,"stderr":result.stderr}}, sort_keys=True) + "\\n")
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr)
-    raise SystemExit(result.returncode)
-targets = [arg for arg in args if arg == name or arg.startswith(name + ":")]
-if not targets:
-    raise SystemExit("T0 owner guard: Docker operation has no exact runtime target")
-raise SystemExit(subprocess.call([real, *args]))
+    raise SystemExit(guard_main({str(config_path)!r}, sys.argv[1:]))
+except (OSError, RuntimeError, ValueError) as error:
+    raise SystemExit("T0 owner guard: " + str(error))
 '''
+        guard = self._docker_guard / "docker"
         guard.write_text(script, encoding="utf-8")
         guard.chmod(0o700)
         return str(self._docker_guard)
+
+    def _recover_seed_helper(self, helper: str) -> None:
+        """Resolve even a lost create reply before Runtime snapshots/cleanup."""
+        self.runtime._recover_created_resource("container", helper)
+        if helper not in self.runtime.registered_containers:
+            return
+        container_id = self.runtime.registered_containers[helper]
+        record = self.runtime._inspect_container_owned(helper, container_id)
+        evidence = self.runtime.host_root / "seed-helper-evidence"
+        evidence.mkdir(exist_ok=True, mode=0o700)
+        (evidence / f"{helper}-inspect.json").write_text(
+            json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+        logs = self.runtime._docker("logs", container_id)
+        self.runtime._require(logs, "保存 seed helper logs")
+        (evidence / f"{helper}.log").write_text(logs.stdout + logs.stderr, encoding="utf-8")
+        # A recovered helper stays registered if saving evidence or removal
+        # fails, so Runtime's failure snapshot/cleanup still sees it.
+        self.runtime.remove_container(helper)
 
     def install_harness_scenario(self) -> None:
         """Install the fixture-controlled fake harness shim in the private claim volume."""
@@ -638,18 +810,25 @@ claims = [dict(row) for row in db.execute(
     f"LEFT JOIN measurement_lanes l ON l.lane_id=cl.lane_id WHERE c.claim_id IN ({marks})", ids)]
 jobs = [dict(row) for row in db.execute(
     f"SELECT j.claim_id,j.job_id,j.attempt,j.stage_id,j.persona,j.state,j.terminal_collected, "
-    f"j.agent_harness,j.agent_model,j.launched_unix, "
+    f"j.agent_harness,j.agent_model,j.launched_unix,j.input_manifest_json, "
     f"(SELECT uid FROM uid_leases u WHERE u.job_id=j.job_id AND u.attempt=j.attempt ORDER BY leased_seq DESC LIMIT 1) AS uid, "
     f"(SELECT terminal_unix FROM job_result_clock k WHERE k.job_id=j.job_id AND k.attempt=j.attempt) AS terminal_unix, "
     f"(SELECT r.outcome FROM job_results r WHERE r.job_id=j.job_id AND r.attempt=j.attempt "
     f"AND r.acceptance='applied' ORDER BY r.result_seq DESC LIMIT 1) AS result_outcome "
+    f", (SELECT r.terminal_exit FROM job_results r WHERE r.job_id=j.job_id AND r.attempt=j.attempt "
+    f"AND r.acceptance='applied' ORDER BY r.result_seq DESC LIMIT 1) AS terminal_exit "
     f"FROM jobs j WHERE j.claim_id IN ({marks})", ids)]
 coverage_evidence = [dict(row) for row in db.execute(
     "SELECT e.claim_id,e.producer_kind,e.verdict,e.accepted,e.criteria_json,j.persona,j.stage_id "
     "FROM evidence e JOIN jobs j ON j.job_id=e.origin_job_id AND j.attempt=e.origin_attempt "
     "WHERE e.claim_id=?", ("m5-t0-coverage",))]
 operations = [dict(row) for row in db.execute(
-    f"SELECT claim_id,kind,result_kind FROM git_operations WHERE claim_id IN ({marks})", ids)]
+    f"SELECT claim_id,kind,result_kind,ship_candidate_id FROM git_operations WHERE claim_id IN ({marks})", ids)]
+gate_evidence = [dict(row) for row in db.execute(
+    f"SELECT claim_id,producer_kind,gate_identity,verdict,accepted,criteria_json,subject_kind,subject_id,"
+    f"origin_job_id,origin_attempt FROM evidence WHERE producer_kind='gate' AND claim_id IN ({marks})", ids)]
+ships = [dict(row) for row in db.execute(
+    f"SELECT claim_id,ship_candidate_id,source_candidate_id FROM ship_candidates WHERE claim_id IN ({marks})", ids)]
 tips = [dict(row) for row in db.execute(
     "SELECT body_json FROM snapshots WHERE kind='git_target_tip'")]
 views = [dict(row) for row in db.execute(
@@ -662,6 +841,7 @@ shadow = {"inputs": db.execute("SELECT count(*) FROM judgment_shadow_inputs").fe
           "outcomes": [dict(row) for row in db.execute("SELECT outcome,count(*) AS count FROM judgment_provider_calls GROUP BY outcome")]}
 print(json.dumps({"claims":claims,"jobs":jobs,"git_operations":operations,"egress_resolutions":egress,"shadow":shadow,
                   "coverage_evidence":coverage_evidence,
+                  "gate_evidence":gate_evidence,"ship_candidates":ships,
                   "target_tip_snapshots":tips,"derived_views":views},sort_keys=True))
 '''
         observed = _json_output(self._docker("exec", "--user", "0", self.runtime.name,

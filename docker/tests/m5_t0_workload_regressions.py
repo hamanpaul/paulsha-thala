@@ -43,7 +43,7 @@ ACCEPTANCE_SPEC.loader.exec_module(acceptance)
 
 def positive_snapshot(active=False):
     ids = (*workload.COHORT_IDS, workload.COVERAGE_ID)
-    return {
+    snapshot = {
         "claims": [dict(claim_id=claim, root_claim_id=claim, closure_kind=None if active and claim != workload.COVERAGE_ID else "done",
                          lane_kind="coverage" if claim == workload.COVERAGE_ID else None,
                          workflow_kind="cross_validation" if claim == workload.COVERAGE_ID else "satisfy_until_done")
@@ -63,6 +63,26 @@ def positive_snapshot(active=False):
                            for claim in workload.COHORT_IDS],
         "cohort_report": {"claim_ids": list(workload.COHORT_IDS)},
     }
+
+    snapshot["gate_evidence"] = []
+    snapshot["ship_candidates"] = []
+    for claim in workload.COHORT_IDS:
+        candidate, ship = "candidate-" + claim, "ship-" + claim
+        snapshot["ship_candidates"].append(dict(claim_id=claim, ship_candidate_id=ship,
+                                                 source_candidate_id=candidate))
+        next(op for op in snapshot["git_operations"] if op["claim_id"] == claim)["ship_candidate_id"] = ship
+        for stage, kind, subject, criterion in (
+                ("unit-gate", "candidate", candidate, "AC-1"),
+                ("integration-gate", "ship_candidate", ship, "AC-3")):
+            job = next(j for j in snapshot["jobs"] if j["claim_id"] == claim and j["stage_id"] == stage)
+            job.update(job_id=claim + stage, attempt=1, result_outcome="completed", terminal_exit=0,
+                       input_manifest_json=json.dumps({"candidate_input": candidate,
+                           "ship_candidate_input": ship if kind == "ship_candidate" else None}))
+            snapshot["gate_evidence"].append(dict(claim_id=claim, producer_kind="gate",
+                gate_identity="identity-" + stage, verdict="pass", accepted=1,
+                criteria_json=json.dumps([criterion]), subject_kind=kind, subject_id=subject,
+                origin_job_id=job["job_id"], origin_attempt=1))
+    return snapshot
 
 
 class WorkloadRegressions(unittest.TestCase):
@@ -142,6 +162,63 @@ class WorkloadRegressions(unittest.TestCase):
                             if not (job.get("claim_id") == workload.COHORT_IDS[1]
                                     and job.get("stage_id") == "integration-gate")]
         with self.assertRaisesRegex(workload.WorkloadError, "正式 integration-gate gate job"):
+            workload.assert_workload_complete(snapshot)
+
+    def test_all_failed_gates_cannot_pass_closed_merged_snapshot(self):
+        snapshot = positive_snapshot()
+        for job in snapshot["jobs"]:
+            if job["stage_id"] in ("unit-gate", "integration-gate"):
+                job.update(result_outcome="failed", terminal_exit=1)
+        with self.assertRaisesRegex(workload.WorkloadError, "unit-gate"):
+            workload.assert_workload_complete(snapshot)
+
+    def test_each_gate_requires_success_and_exact_accepted_pass_evidence(self):
+        for claim in workload.COHORT_IDS:
+            for stage in ("unit-gate", "integration-gate"):
+                for key, value in (("result_outcome", "failed"), ("terminal_exit", 1),
+                                   ("terminal_exit", None), ("terminal_collected", 0),
+                                   ("input_manifest_json", "{}"), ("input_manifest_json", "invalid")):
+                    snapshot = positive_snapshot()
+                    job = next(j for j in snapshot["jobs"] if j["claim_id"] == claim and j["stage_id"] == stage)
+                    job[key] = value
+                    with self.subTest(claim=claim, stage=stage, key=key), self.assertRaisesRegex(workload.WorkloadError, stage):
+                        workload.assert_successful_gates(snapshot)
+                for key, value in (("accepted", 0), ("verdict", "fail"),
+                                   ("origin_job_id", "other-job"), ("origin_attempt", 2),
+                                   ("subject_id", "other-candidate"), ("subject_kind", "spec"),
+                                   ("claim_id", "other-claim"), ("producer_kind", "reviewer"),
+                                   ("gate_identity", None), ("criteria_json", "[]"),
+                                   ("criteria_json", '"AC-1 AC-3"'), ("criteria_json", "invalid")):
+                    snapshot = positive_snapshot()
+                    row = next(e for e in snapshot["gate_evidence"] if e["claim_id"] == claim
+                               and e["origin_job_id"] == claim + stage)
+                    row[key] = value
+                    with self.subTest(claim=claim, stage=stage, key=key), self.assertRaisesRegex(workload.WorkloadError, stage):
+                        workload.assert_successful_gates(snapshot)
+
+    def test_gate_pass_on_unmerged_candidate_or_ship_is_rejected(self):
+        for stage, field, kind in (("unit-gate", "candidate_input", "candidate"),
+                                    ("integration-gate", "ship_candidate_input", "ship_candidate")):
+            snapshot = positive_snapshot()
+            claim = workload.COHORT_IDS[0]
+            job = next(j for j in snapshot["jobs"] if j["claim_id"] == claim and j["stage_id"] == stage)
+            job["input_manifest_json"] = json.dumps({field: "other-subject"})
+            row = next(e for e in snapshot["gate_evidence"] if e["origin_job_id"] == job["job_id"])
+            row.update(subject_kind=kind, subject_id="other-subject")
+            with self.subTest(stage=stage), self.assertRaisesRegex(workload.WorkloadError, stage):
+                workload.assert_workload_complete(snapshot)
+
+    def test_unit_and_integration_pass_must_describe_the_same_merged_ship(self):
+        snapshot = positive_snapshot()
+        claim = workload.COHORT_IDS[0]
+        snapshot["ship_candidates"].append(dict(claim_id=claim, ship_candidate_id="other-ship",
+                                                 source_candidate_id="other-candidate"))
+        snapshot["git_operations"].append(dict(claim_id=claim, kind="merge", result_kind="succeeded",
+                                                ship_candidate_id="other-ship"))
+        job = next(j for j in snapshot["jobs"] if j["claim_id"] == claim and j["stage_id"] == "integration-gate")
+        job["input_manifest_json"] = '{"ship_candidate_input":"other-ship"}'
+        next(e for e in snapshot["gate_evidence"] if e["origin_job_id"] == job["job_id"])["subject_id"] = "other-ship"
+        with self.assertRaisesRegex(workload.WorkloadError, "integration-gate"):
             workload.assert_workload_complete(snapshot)
 
     def test_closed_root_breaks_shared_active_contract(self):

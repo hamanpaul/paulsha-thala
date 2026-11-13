@@ -235,12 +235,6 @@ def assert_workload_complete(snapshot: dict) -> None:
                and '"AC-1"' in row.get("criteria_json", "")
                for row in coverage_evidence):
         raise WorkloadError("coverage 缺少 AC-1 對應的 accepted reviewer pass evidence")
-    for claim_id in COHORT_IDS:
-        own_jobs = [job for job in jobs if job.get("claim_id") == claim_id]
-        for stage_id in ("unit-gate", "integration-gate"):
-            if not any(job.get("stage_id") == stage_id and job.get("state") == "terminal"
-                       and job.get("terminal_collected") for job in own_jobs):
-                raise WorkloadError(f"{claim_id} 缺少已收集的正式 {stage_id} gate job")
 
     if any(cohort[claim_id].get("closure_kind") != "done" for claim_id in COHORT_IDS):
         raise WorkloadError("cohort 尚未全部達到 done closure")
@@ -251,6 +245,7 @@ def assert_workload_complete(snapshot: dict) -> None:
               if row.get("kind") == "merge" and row.get("result_kind") == "succeeded"}
     if set(COHORT_IDS) - merged:
         raise WorkloadError("cohort claim 未全部經正式 merge operation")
+    assert_successful_gates(snapshot)
 
     report = snapshot.get("cohort_report")
     if not isinstance(report, dict):
@@ -260,6 +255,57 @@ def assert_workload_complete(snapshot: dict) -> None:
         raise WorkloadError("coverage claim 被錯誤納入 cohort 分母")
     if not isinstance(counted, list) or set(counted) != set(COHORT_IDS):
         raise WorkloadError("cohort report 分母必須恰為三個 cohort claim")
+
+
+def assert_successful_gates(snapshot: dict) -> None:
+    """Bind successful gate results and accepted evidence to each merged ship."""
+    jobs = _require_rows(snapshot, "jobs")
+    evidence = _require_rows(snapshot, "gate_evidence")
+    ships = _require_rows(snapshot, "ship_candidates")
+    operations = _require_rows(snapshot, "git_operations")
+    for claim_id in COHORT_IDS:
+        merged_ids = {op.get("ship_candidate_id") for op in operations
+                      if op.get("claim_id") == claim_id and op.get("kind") == "merge"
+                      and op.get("result_kind") == "succeeded" and op.get("ship_candidate_id")}
+        merged_ships = [ship for ship in ships if ship.get("claim_id") == claim_id
+                        and ship.get("ship_candidate_id") in merged_ids
+                        and ship.get("source_candidate_id")]
+        for stage_id, kind, subject_key, criterion in (
+                ("unit-gate", "candidate", "source_candidate_id", "AC-1"),
+                ("integration-gate", "ship_candidate", "ship_candidate_id", "AC-3")):
+            valid_ships = set()
+            for job in jobs:
+                if (job.get("claim_id") != claim_id or job.get("stage_id") != stage_id
+                        or job.get("state") != "terminal" or not job.get("terminal_collected")
+                        or job.get("result_outcome") != "completed" or job.get("terminal_exit") != 0
+                        or not job.get("job_id") or not isinstance(job.get("attempt"), int)):
+                    continue
+                try:
+                    manifest = json.loads(job.get("input_manifest_json", ""))
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(manifest, dict):
+                    continue
+                subject = manifest.get("candidate_input" if kind == "candidate" else "ship_candidate_input")
+                if not subject or not any(ship[subject_key] == subject for ship in merged_ships):
+                    continue
+                for row in evidence:
+                    if (row.get("claim_id") != claim_id or row.get("origin_job_id") != job["job_id"]
+                            or row.get("origin_attempt") != job["attempt"]
+                            or row.get("producer_kind") != "gate" or not row.get("gate_identity")
+                            or row.get("accepted") != 1 or row.get("verdict") != "pass"
+                            or row.get("subject_kind") != kind or row.get("subject_id") != subject):
+                        continue
+                    try:
+                        criteria = json.loads(row.get("criteria_json", ""))
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(criteria, list) and criterion in criteria:
+                        valid_ships.update(ship["ship_candidate_id"] for ship in merged_ships
+                                           if ship[subject_key] == subject)
+            if not valid_ships:
+                raise WorkloadError(f"{claim_id} 缺少成功且綁定 merge candidate 的正式 {stage_id} gate job／accepted pass evidence")
+            merged_ships = [ship for ship in merged_ships if ship["ship_candidate_id"] in valid_ships]
 
 
 def approve_ready_ship_candidates(port: WorkloadPort, snapshot: dict,

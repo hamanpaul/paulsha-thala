@@ -5830,23 +5830,23 @@ fn m5_env7_unobservable_trial_token_usage_refuses_and_closes_gates() {
     }
 }
 
-/// WP18 B-3：試跑臂不可觀測用量依凍結 route T 計價；無效 route T 回退全域 T，兩者無效仍拒絕。
+/// WP18 B-3 反例（§9.6(4)(c)）：凍結包即使有有效的 route p90 或全域 p90，
+/// 試跑臂不可觀測用量仍須拒絕並關閉 IntakeClosed／Drain，不得以 p90 估算放行，也不寫低估觀測列。
 #[test]
-fn m5_env7_unobservable_trial_usage_uses_frozen_p90_and_marks_estimate() {
-    for (route_t, global_t, expected_kilo_tokens) in
-        [(Some(2_001), Some(80), 3), (Some(0), Some(1_001), 2)]
-    {
+fn m5_env7_unobservable_trial_usage_refuses_even_with_valid_p90() {
+    for (route_t, global_t) in [(2_001_u64, Some(80)), (0, Some(1_001))] {
         let site = Site::new(true);
         let mut freeze = FreezeBundle::valid(&site).freeze;
         freeze.envelope.tokens_per_job_p90 = global_t;
         freeze.envelope.tokens_per_job_p90_by_route = Some(BTreeMap::from([(
             "pi:gemini-4-argon".into(),
-            json!(route_t.unwrap_or_default()),
+            json!(route_t),
         )]));
         freeze.freeze_digest = freeze_digest(&freeze);
         install_freeze_direct(&site, &freeze);
         let claim = submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
         let conn = site_connection(&site);
+        let before = harness_observations(&conn).unwrap();
         trial_job_with_usage_source(
             &conn,
             &claim,
@@ -5858,16 +5858,20 @@ fn m5_env7_unobservable_trial_usage_uses_frozen_p90_and_marks_estimate() {
         );
         bind_vertex_profile(&conn, "unknown", "budget-cohort-1");
 
-        let views = envelope_observe_tick(&conn, 20_100, &[], 0, &[]).expect("p90 estimate");
-        assert_eq!(views[0].trial_used_basis_points, expected_kilo_tokens);
-        let output = run_envelope(&site, &["envelope", "status"]);
-        assert!(output.status.success(), "{output:?}");
-        let stdout = envelope_stdout(&output);
+        let result = envelope_observe_tick(&conn, 20_100, &[], 0, &[]);
         assert!(
-            stdout.contains(&format!("arm=thala used={expected_kilo_tokens}")),
-            "{stdout}"
+            matches!(&result, Err(thala_store::connection::StoreError::InvalidData(message))
+                if message.starts_with("REFUSED") && message.contains("不可觀測")),
+            "route_t={route_t} 有效 p90 不得放行不可觀測用量：{result:?}"
         );
-        assert!(stdout.contains("arm=thala estimated_jobs=1"), "{stdout}");
+        assert!(intake_closed(&conn), "route_t={route_t} 必須關閉 intake");
+        let gates = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+        assert!(!thala_domain::release::launch_allowed(&gates));
+        assert_eq!(
+            harness_observations(&conn).unwrap(),
+            before,
+            "route_t={route_t} 拒絕時不得寫入低估的觀測列"
+        );
     }
 }
 

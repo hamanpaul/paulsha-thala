@@ -185,9 +185,20 @@ class Journey:
         # Register the object before create: partial creates still own cleanup.
         self.runtimes.append(r)
         r.create()
-        self.result["runs"].append({"run_id": r.run_id, "run_root": str(r.run_root),
+        record = {"run_id": r.run_id, "run_root": str(r.run_root),
                                    "source_tree": r.source_tree, "image_id": r.image_id,
-                                   "volumes": dict(r.volumes), "container": r.name})
+                                   "volumes": dict(r.volumes), "container": r.name}
+        self.result["runs"].append(record)
+        for flavor, image in (("ci-release", c.release), ("prod", c.prod)):
+            if not image:
+                continue
+            raw = r._require(r._docker("image", "inspect", image), "pin T0 companion image")
+            pinned = r._json_one(raw, "pin T0 companion image")
+            labels = pinned.get("Config", {}).get("Labels") or {}
+            if (labels.get("thala.flavor") != flavor
+                    or labels.get("org.opencontainers.image.revision") != r.source_tree):
+                raise JourneyError("R／T／P 必須為對應 flavor 且來自同一 source tree")
+            record[flavor + "_image_id"] = pinned["Id"]
         a = JourneyAdapter(r, thala_ctl=REPO / "scripts/container/thala-ctl",
                            rehearsal_branch=c.rehearsal_branch)
         a.install_harness_scenario()
@@ -268,6 +279,17 @@ class Journey:
             raise JourneyError("J21 bypass audit 不為 Clean")
         save(r.run_root / "j21-report.json", report)
         return {"remote": remote, "tip": tip, "bypass": report["bypass"]}
+
+    def throttle(self, a):
+        output = a.cli("trial", "throttle", "status")
+        rows = [dict(word.split("=", 1) for word in line.strip().split())
+                for line in output.splitlines() if line.strip().startswith("provider=")]
+        if ({row.get("provider") for row in rows} != {"anthropic", "copilot", "github", "google_vertex", "open_ai"}
+                or len(rows) != 5 or any(row.get("condition") != "open"
+                                       or row.get("consecutive_429") != "0" for row in rows)):
+            raise JourneyError("J19 正向場次的 provider throttle 狀態不完整或非 open")
+        save(a.runtime.run_root / "j19-throttle.json", {"stdout": output, "providers": rows})
+        return {"providers": rows}
 
     def fault(self, a):
         r = a.runtime
@@ -397,6 +419,11 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
             def finalize(_):
                 final = finalize_evidence(a, fixture_binary="/usr/local/libexec/thala-m5-t0-fixture",
                                           rc_subset_dir=exit_dir / "rc-subset")
+                # RC diagnostics are retained outside the formal evidence
+                # directory; its manifest must cover exactly its own files.
+                details = exit_dir / "rc-subset-details"
+                if details.exists():
+                    details.rename(r.run_root / "upgrade-rc-subset-details")
                 # Keep the callback contract's actual evidence directory. This
                 # is a byte-for-byte export, never a manufactured report.
                 shutil.copytree(Path(final["out"]), exit_dir, dirs_exist_ok=True)
@@ -418,7 +445,7 @@ sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
         self.step("J16 bounded watch", lambda: self.watch(a))
         self.step("J17 unclassified approvals", lambda: {"stdout": a.cli("intervene", "unclassified")})
         self.step("J17 classify/signoff", lambda: self.classify_approvals(a))
-        self.step("J19 throttle", lambda: {"stdout": a.cli("trial", "throttle", "status")})
+        self.step("J19 throttle", lambda: self.throttle(a))
         self.step("J21 local push/bypass", lambda: self.push_and_audit(a))
         self.step("J22 same-runtime INJ-06", lambda: self.fault(a))
         self.step("J24 drain/exit-gate/gc-readback", lambda: self.drain_gc(a))
@@ -526,7 +553,8 @@ shutil.copytree(pathlib.Path(sys.argv[2])/'seed',root/'seed',symlinks=True)
                 "docs/m5-exit/watch.jsonl", "approval-classification.jsonl", "faults", "j21-report.json",
                 "j17-unclassified-report.json",
                 "j22-driver.json", "j24.json", "j26-history.json", "final-evidence", "report-snapshot",
-                "blockers-core", "blockers", "upgrade-commands.jsonl", "upgrade-evidence", "failure-evidence")
+                "blockers-core", "blockers", "upgrade-commands.jsonl", "upgrade-evidence",
+                "upgrade-rc-subset-details", "rc-evidence", "rc-subset-command.json", "failure-evidence")
             for root in owned_roots:
                 files = {}
                 for name in artifacts:

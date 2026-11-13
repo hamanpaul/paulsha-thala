@@ -43,8 +43,11 @@ case "$sub" in
     exit 0
     ;;
   exec)
-    # Capture only the audit import's stdin. Docker requires -i to forward it.
-    if [[ -n "${DOCKER_STDIN_CAPTURE:-}" && " $* " == *" intervene "* && " $* " == *" unclassified "* ]]; then
+    # Capture only audit import or envelope resume stdin. Docker requires -i to forward it.
+    if [[ -n "${DOCKER_STDIN_CAPTURE:-}" ]] && {
+      [[ " $* " == *" intervene "* && " $* " == *" unclassified "* ]] \
+        || [[ " $* " == *" trial "* && " $* " == *" envelope "* && " $* " == *" resume "* ]];
+    }; then
       if [[ " $* " == *" -i "* ]]; then
         cat > "$DOCKER_STDIN_CAPTURE"
       else
@@ -1582,6 +1585,40 @@ fn m5_aud1_trial_envelope_nested_action_command_name() {
     assert_eq!(records.len(), 1, "變更型 envelope 動作須追加 ops 紀錄");
     assert_eq!(records[0].command, "exec trial envelope suspend");
     assert_eq!(records[0].flag_names, vec!["--control-group-stdin"]);
+}
+
+/// T0-05：僅明確要求 stdin 的 envelope resume 轉送 caller control-group 樣本。
+#[test]
+fn m5_t0_05_envelope_resume_forwards_caller_stdin() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let capture = env._dir.path().join("resume-stdin");
+    let sample = b"source=fixture\nclaude_available=true\n";
+
+    let (code, stdout, stderr) = env.run_ctl_with_env(
+        &[
+            "exec",
+            "trial",
+            "envelope",
+            "resume",
+            "--control-group-stdin",
+        ],
+        Some(sample),
+        &[("DOCKER_STDIN_CAPTURE", capture.to_str().unwrap())],
+    );
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(fs::read(&capture).unwrap(), sample);
+    let docker_log = env.docker_log();
+    assert!(
+        docker_log.contains(" -i --user ") && docker_log.contains("trial envelope resume"),
+        "resume must invoke docker exec with -i: {docker_log}"
+    );
+    assert_eq!(
+        env.read_ops_records()[0].flag_names,
+        vec!["--control-group-stdin"],
+        "the existing ops hook must record the resume flag"
+    );
 }
 
 fn frozen_command_map() -> Vec<CommandClassRecord> {

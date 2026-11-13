@@ -21,6 +21,7 @@ from m5_t0_workload import run_workload
 
 REHEARSAL_IMAGE = "thala-ci-test:t0-rehearsal-11"
 REHEARSAL_BRANCH = "wt/m5-core/m5-t0-rehearsal-11"
+SHORT_WINDOW_SECS = 120
 
 
 def _assert_gates(port: RuntimeAdapter, *, open_: bool) -> None:
@@ -39,7 +40,8 @@ print(json.dumps({"intake_open": bool(rows[0]), "dispatch_open": bool(rows[1])})
 
 
 def install_freeze_with_snapshot(adapter: RuntimeAdapter, *, source_tree: str,
-                                 stamp: str) -> tuple[dict, dict]:
+                                 stamp: str, parallel_window_secs: int = 1800
+                                 ) -> tuple[dict, dict]:
     """Capture the exact freeze input immediately before the real install argv."""
     original_cli = adapter.cli
     snapshots: list[dict] = []
@@ -52,7 +54,9 @@ def install_freeze_with_snapshot(adapter: RuntimeAdapter, *, source_tree: str,
 
     adapter.cli = capture_cli
     try:
-        installed = adapter.install_fake_freeze(source_tree=source_tree, stamp=stamp)
+        installed = adapter.install_fake_freeze(
+            source_tree=source_tree, stamp=stamp,
+            parallel_window_secs=parallel_window_secs)
     finally:
         adapter.cli = original_cli
     if len(snapshots) != 1:
@@ -209,7 +213,8 @@ def main() -> int:
         adapter.install_harness_scenario()
         freeze, frozen = install_freeze_with_snapshot(
             adapter, source_tree=runtime.source_tree,
-            stamp=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+            stamp=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+            parallel_window_secs=SHORT_WINDOW_SECS)
         # Open the intake explicitly and observe it before the workload and pause paths.
         adapter.cli("intake", "open")
         result["gates_before_pause"] = adapter._docker(
@@ -228,7 +233,8 @@ def main() -> int:
         # Submit and complete real fixture jobs after manual recovery to prove
         # the reopened intake and dispatch gates allow forward progress.
         workload = run_workload(adapter, run_id=run_id, timeout_s=900,
-                                parallel_window_secs=120, poll_interval_s=1, smoke=True)
+                                parallel_window_secs=SHORT_WINDOW_SECS,
+                                poll_interval_s=1, smoke=True)
         result["workload_after_manual_resume"] = {
             "claims": len(workload.get("claims", [])),
             "jobs": len(workload.get("jobs", [])),

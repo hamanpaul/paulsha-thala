@@ -177,6 +177,43 @@ def _parse_volume_maps(entries):
     return mapping
 
 
+def _t0_run_id(volume_map):
+    if not volume_map:
+        return None
+    first = next(iter(volume_map.items()))
+    canonical, target = first
+    suffix = "-" + canonical.removeprefix("thala-")
+    return target[len("thala-m5-t0-"):-len(suffix)]
+
+
+def _validate_t0_raw_mounts(inspect_data, host_root, run_id):
+    """Check original Docker inspect bind sources and readonly flags before normalization."""
+    if not isinstance(inspect_data, dict) or not isinstance(inspect_data.get("Mounts"), list):
+        raise ValueError("invalid raw inspect mounts")
+    root = Path(host_root).expanduser().resolve(strict=False)
+    if (not root.is_absolute() or root.name != "host"
+            or root.parent.name != f"thala-m5-t0-{run_id}"):
+        raise ValueError("T0 host root must be inside the mapped run root")
+    expected = {
+        "/skills": root / "skills",
+        "/run/thala-cred-src": root / "creds",
+        "/etc/thala": root / "config",
+    }
+    found = set()
+    for mount in inspect_data["Mounts"]:
+        if not isinstance(mount, dict) or mount.get("Destination") not in expected:
+            continue
+        destination = mount["Destination"]
+        source = Path(str(mount.get("Source", ""))).expanduser().resolve(strict=False)
+        mode = {part.strip().lower() for part in str(mount.get("Mode", "")).split(",") if part.strip()}
+        if (mount.get("Type") != "bind" or source != expected[destination]
+                or mount.get("RW") is not False or "ro" not in mode or "rw" in mode):
+            raise ValueError("T0 bind source or readonly mode mismatch")
+        found.add(destination)
+    if found != set(expected):
+        raise ValueError("T0 bind mounts are incomplete")
+
+
 def _baseline_with_volume_map(baseline, volume_map):
     expected = {"snapshot": dict(baseline["snapshot"])}
     if volume_map:
@@ -284,7 +321,7 @@ def _docker_inspect(container):
                 or not image_id.startswith("sha256:")
                 or any(char not in "0123456789abcdef" for char in image_id[7:])):
             raise ValueError
-        return image_id, normalize_snapshot(data)
+        return image_id, data
     except (ValueError, TypeError, KeyError):
         raise RuntimeError("docker inspect data invalid") from None
 
@@ -331,6 +368,8 @@ def main(argv=None):
     parser.add_argument("--container", metavar="NAME")
     parser.add_argument("--volume-map", action="append", default=[], metavar="CANONICAL=T0_VOLUME",
                         help="explicitly map each canonical volume to the inspected T0 volume")
+    parser.add_argument("--host-root", metavar="DIR",
+                        help="explicit T0 run host root used to validate bind sources")
     parser.add_argument("--out", metavar="DIR")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -348,11 +387,12 @@ def main(argv=None):
         volume_map = _parse_volume_maps(args.volume_map)
         container = args.container
         if volume_map:
-            run_id = next(iter(volume_map.values())).removeprefix("thala-m5-t0-")
-            run_id = run_id.rsplit("-", 1)[0]
+            run_id = _t0_run_id(volume_map)
             expected_container = f"thala-m5-t0-{run_id}-runtime"
-            if container != expected_container:
+            if container != expected_container or not args.host_root:
                 raise ValueError("T0 container must match the mapped resource run")
+        elif args.host_root:
+            raise ValueError("T0 host root requires explicit volume mappings")
         elif args.volume_map:
             raise ValueError("invalid T0 volume mapping")
         if container is None:
@@ -360,7 +400,10 @@ def main(argv=None):
             throwaway = _start_throwaway(args.release)
             container = throwaway
         stage = "container inspection"
-        image_id, snapshot = _docker_inspect(container)
+        image_id, inspect_data = _docker_inspect(container)
+        if volume_map:
+            _validate_t0_raw_mounts(inspect_data, args.host_root, run_id)
+        snapshot = normalize_snapshot(inspect_data)
         comparison_baseline = {"snapshot": dict(baseline)}
         if throwaway is not None:
             # The disposable image probe has no runtime data/config mounts.

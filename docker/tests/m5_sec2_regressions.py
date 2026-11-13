@@ -30,6 +30,47 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
         }
         cls.args = [f"{source}={target}" for source, target in cls.mapping.items()]
 
+    def raw_inspect(self, host_root):
+        baseline = self.baseline["snapshot"]
+        mounts = []
+        for mount in baseline["Mounts"]:
+            item = dict(mount)
+            if item["Type"] == "volume":
+                item["Name"] = self.mapping[item.pop("Source")]
+                item.update(RW=True, Mode="rw")
+            else:
+                relative = item.pop("Source").removeprefix("$THALA_HOST_ROOT/")
+                item["Source"] = str(Path(host_root) / relative)
+                item.update(RW=False, Mode="ro")
+            mounts.append(item)
+        return {
+            "Image": "sha256:" + "b" * 64,
+            "HostConfig": {key: baseline[key] for key in (
+                "Privileged", "ReadonlyRootfs", "CapDrop", "CapAdd", "SecurityOpt",
+                "PidMode", "PidsLimit", "Devices")},
+            "Config": {"User": baseline["User"]},
+            "Mounts": mounts,
+        }
+
+    def run_t0_cli_with_raw_inspect(self, raw, out_dir, host_root):
+        completed = m5_sec2.subprocess.CompletedProcess(
+            args=["docker", "inspect"], returncode=0,
+            stdout=json.dumps([raw]).encode("utf-8"), stderr=b"")
+        with patch.object(m5_sec2.subprocess, "run", return_value=completed) as docker_run:
+            result = m5_sec2.main(self.t0_argv(out_dir, host_root))
+        docker_run.assert_called_once()
+        self.assertEqual(docker_run.call_args.args[0][:4],
+                         ["docker", "inspect", "--type", "container"])
+        return result
+
+    def t0_argv(self, out_dir, host_root):
+        return [
+            "--release", "ci-test:t0", "--container",
+            f"thala-m5-t0-{self.run_id}-runtime", "--out", str(out_dir),
+            "--host-root", str(host_root),
+            *sum((["--volume-map", entry] for entry in self.args), []),
+        ]
+
     def mapped_snapshot(self):
         snapshot = json.loads(json.dumps(self.baseline["snapshot"]))
         for mount in snapshot["Mounts"]:
@@ -89,19 +130,46 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
         launch.assert_not_called()
         remove.assert_not_called()
 
-    def test_t0_cli_mapping_requires_matching_runtime_and_inspected_mounts(self):
+    def test_t0_original_inspect_json_accepts_explicit_run_binds_readonly(self):
         out = io.StringIO()
-        with tempfile.TemporaryDirectory() as out_dir, \
-                patch.object(m5_sec2, "_docker_inspect", return_value=(
-                    "sha256:" + "b" * 64, self.mapped_snapshot())) as inspect, \
-                contextlib.redirect_stdout(out):
-            result = m5_sec2.main([
-                "--release", "ci-test:t0", "--container",
-                f"thala-m5-t0-{self.run_id}-runtime", "--out", out_dir,
-                *sum((["--volume-map", entry] for entry in self.args), []),
-            ])
+        with tempfile.TemporaryDirectory() as temp_root:
+            host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+            with tempfile.TemporaryDirectory() as out_dir, \
+                    contextlib.redirect_stdout(out):
+                result = self.run_t0_cli_with_raw_inspect(
+                    self.raw_inspect(host_root), out_dir, host_root)
         self.assertEqual(result, 0, out.getvalue())
-        inspect.assert_called_once_with(f"thala-m5-t0-{self.run_id}-runtime")
+
+    def test_t0_cli_rejects_cross_run_or_formal_bind_source_from_raw_inspect(self):
+        cases = (
+            ("cross-run", lambda data, root: data["Mounts"][4].update(
+                Source=str(Path(root).parent.parent / "thala-m5-t0-other" / "host" / "skills"))),
+            ("formal-root", lambda data, root: data["Mounts"][4].update(
+                Source=str(Path(root).parent.parent / "thala-host" / "skills"))),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp_root:
+                host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+                raw = self.raw_inspect(host_root)
+                mutate(raw, host_root)
+                out = io.StringIO()
+                with tempfile.TemporaryDirectory() as out_dir, \
+                        contextlib.redirect_stdout(out):
+                    result = self.run_t0_cli_with_raw_inspect(raw, out_dir, host_root)
+                self.assertNotEqual(result, 0, out.getvalue())
+                self.assertIn("container inspection error", out.getvalue())
+
+    def test_t0_cli_rejects_writable_bind_from_raw_inspect_json(self):
+        for change in ({"RW": True, "Mode": "ro"}, {"RW": False, "Mode": "rw"}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp_root:
+                host_root = Path(temp_root) / f"thala-m5-t0-{self.run_id}" / "host"
+                raw = self.raw_inspect(host_root)
+                raw["Mounts"][4].update(change)
+                out = io.StringIO()
+                with tempfile.TemporaryDirectory() as out_dir, \
+                        contextlib.redirect_stdout(out):
+                    result = self.run_t0_cli_with_raw_inspect(raw, out_dir, host_root)
+                self.assertNotEqual(result, 0, out.getvalue())
 
 
 if __name__ == "__main__":

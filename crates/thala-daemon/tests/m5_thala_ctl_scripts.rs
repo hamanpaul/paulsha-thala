@@ -83,6 +83,14 @@ case "$sub" in
         # host 暫存目錄在 preflight 結束時由 trap 刪除；交付 HostFacts 當下複製一份供測試掃描。
         cp -R "${THALA_HOST_ROOT:?}"/m5.* "${DOCKER_WORK_SNAPSHOT}/"
       fi
+      case "${DOCKER_PREFLIGHT_RESPONSE:-}" in
+        ready)
+          printf '%s\n' '{"checks":[["load","note","loadavg=stub"]],"ready":true}'
+          exit 100 ;;
+        malformed)
+          printf '%s\n' 'not a ReadinessView'
+          exit 104 ;;
+      esac
       if grep -F -e 'ghp_' -e 'github_pat_' -e 'sk-' -e 'BEGIN FAKE' "${DOCKER_STDIN}" >/dev/null; then
         printf '%s\n' '{"checks":[["load","fail","forwarded credential"]],"ready":false}'
         printf '%s\n' 'forwarded'
@@ -605,6 +613,59 @@ fn m5_preflight_trial_branch_remedy_separates_dedicated_and_existing_branch() {
     );
     assert!(line.contains("既有分支"), "{line}");
     assert!(line.contains("BranchProtection"), "{line}");
+}
+
+#[test]
+fn m5_preflight_exit_trap_cleans_work_for_ready_refused_and_malformed() {
+    for (response, expected_code, expected_text) in [
+        ("ready", 0, "OK preflight"),
+        ("refused", 3, "REFUSED preflight"),
+        (
+            "malformed",
+            4,
+            "FAILED preflight 沒有可解析的 ReadinessView",
+        ),
+    ] {
+        // Quotes, spaces and shell metacharacters exercise the trap's path quoting.
+        let dir = tempfile::Builder::new()
+            .prefix("thala-m5-t0-' trap $; ")
+            .tempdir()
+            .unwrap();
+        let snapshot = dir.path().join("snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        let host = dir.path().join("host");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("keep"), "unrelated").unwrap();
+        let run = run_m5_with(
+            dir.path(),
+            &["m5", "preflight"],
+            &[
+                ("DOCKER_PREFLIGHT_RESPONSE", response),
+                ("DOCKER_WORK_SNAPSHOT", snapshot.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(
+            run.code, expected_code,
+            "{response}: {} {}",
+            run.stdout, run.stderr
+        );
+        assert!(run.stdout.contains(expected_text), "{}", run.stdout);
+        assert!(!run.stderr.contains("unbound"), "{}", run.stderr);
+        assert_eq!(
+            fs::read_dir(&snapshot).unwrap().count(),
+            1,
+            "work was created"
+        );
+        assert!(
+            fs::read_dir(&host).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("m5.")),
+            "{response}: leaked preflight work directory"
+        );
+        assert_eq!(fs::read_to_string(host.join("keep")).unwrap(), "unrelated");
+    }
 }
 
 #[test]

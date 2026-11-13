@@ -107,7 +107,7 @@ thala_ctl_exec_raw() {
   thala_ctl_exec_user thala-core "$@"
 }
 
-# Only envelope resume consumes caller-provided control-group samples.
+# Envelope status and resume consume caller-provided control-group samples.
 thala_ctl_caller_stdin_required() {
   local -a pos=()
   local has_control_group_stdin=0
@@ -129,7 +129,7 @@ thala_ctl_caller_stdin_required() {
   done
   [[ "${pos[0]:-}" == "trial" \
     && "${pos[1]:-}" == "envelope" \
-    && "${pos[2]:-}" == "resume" \
+    && ( "${pos[2]:-}" == "status" || "${pos[2]:-}" == "resume" ) \
     && "$has_control_group_stdin" -eq 1 ]]
 }
 

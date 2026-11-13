@@ -1,9 +1,9 @@
 {
-  "freeze_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "freeze_digest": "9c6c2e7a559535f7be3e484465819a2afb0d1775fce4865ca5e35a1e884e1d76",
   "schema_version": 1,
-  "source_repo": "fixture/m5-t0",
+  "source_repo": "hamanpaul/paulsha-thala",
   "rc_build_id": "0000000000000000000000000000000000000000000000000000000000000000",
-  "target_repo": "repo",
+  "target_repo": "hamanpaul/paulsha-thala",
   "trial_branch": "m5-trial",
   "inject_branch": "m5-inject",
   "evidence_branch": "m5-evidence",

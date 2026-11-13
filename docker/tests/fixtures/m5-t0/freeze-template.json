@@ -3,7 +3,7 @@
   "schema_version": 1,
   "source_repo": "fixture/m5-t0",
   "rc_build_id": "0000000000000000000000000000000000000000000000000000000000000000",
-  "target_repo": "repo",
+  "target_repo": "hamanpaul/paulsha-thala",
   "trial_branch": "m5-trial",
   "inject_branch": "m5-inject",
   "evidence_branch": "m5-evidence",

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -21,8 +23,10 @@ class FakeRuntime:
     run_id = "regression-01"
     name = "thala-m5-t0-regression-01-runtime"
     docker = "docker"
+    image_ref = "thala-ci-test:406c6ad"
     owner_token = "owner-token"
     registered_containers = {name: "container-id"}
+    volumes = {"git": "thala-m5-t0-regression-01-git"}
     docker_env = {"PATH": "/usr/bin"}
     run_root = Path(tempfile.gettempdir()) / "thala-m5-t0-adapter-regression"
     host_root = run_root / "host"
@@ -62,6 +66,20 @@ class AdapterRegressions(unittest.TestCase):
                 with self.assertRaises(adapter_module.AdapterError):
                     self.adapter.stage_json(path, {})
 
+    def test_skill_list_digest_hashes_name_sorted_entries_only(self):
+        entries = [
+            {"name": "z", "description": "last", "digest": "b" * 64,
+             "validation": "valid"},
+            {"name": "a", "description": "first", "digest": "a" * 64,
+             "validation": "valid"},
+        ]
+        canonical = json.dumps(sorted(entries, key=lambda entry: entry["name"]),
+                               sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(adapter_module._skill_list_digest(entries), hashlib.sha256(canonical).hexdigest())
+        self.assertNotEqual(adapter_module._skill_list_digest(entries),
+                            hashlib.sha256(json.dumps({"entries": entries}, sort_keys=True,
+                                                      separators=(",", ":")).encode()).hexdigest())
+
     def test_cli_rejects_unapproved_host_entrypoint(self):
         with self.assertRaisesRegex(adapter_module.AdapterError, "allowlist"):
             self.adapter.cli("down")
@@ -74,6 +92,12 @@ class AdapterRegressions(unittest.TestCase):
             self.assertIn(self.runtime.name, source)
             self.assertIn(self.runtime.owner_token, source)
             self.assertIn("no exact runtime target", source)
+            self.assertIn("scoped git volume ownership mismatch", source)
+            self.assertIn("replace(\"src=thala-git\", \"src=\" + git_volume, 1)", source)
+            self.assertIn("seed-repo-", source)
+            self.assertIn("formal deployment target refused", source)
+            adapter_source = (HERE / "m5_t0_adapter.py").read_text(encoding="utf-8")
+            self.assertIn("THALA_CLAUDE_BIN=/claim/m5-t0/bin/claude", adapter_source)
 
 
 if __name__ == "__main__":

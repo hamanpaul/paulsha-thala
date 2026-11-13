@@ -1,7 +1,7 @@
 {
   "claim": "m5-t0-coverage",
   "issue": null,
-  "repo": "repo",
+  "repo": "hamanpaul/paulsha-thala",
   "target_branch": "m5-trial",
   "spec": {
     "id": "spec-m5-t0-coverage",

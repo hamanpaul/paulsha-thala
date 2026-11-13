@@ -27,8 +27,9 @@ class WorkloadError(RuntimeError):
 
 
 class WorkloadPort(Protocol):
-    def stage_json(self, container_path: str, value: dict) -> None: ...
+    def stage_json(self, container_path: str, value: object) -> None: ...
     def cli(self, *args: str, input_text: str | None = None) -> str: ...
+    def record_empty_control_group(self) -> str: ...
     def observe(self) -> dict: ...
     def release_harness(self) -> None: ...
 
@@ -43,6 +44,7 @@ def claim_inputs() -> tuple[list[dict], dict]:
         item["claim"] = claim_id
         item["issue"] = str(index)
         item["spec"]["id"] = "spec-" + claim_id
+        item["spec"]["goal"] = f"T0 cohort claim {index}"
         item["budget"]["id"] = "budget-" + claim_id
         item["budget"]["owner"]["claim"] = claim_id
         # T0 must hold all three submitted roots open together. This is a
@@ -99,6 +101,64 @@ def assert_shared_active(snapshot: dict) -> None:
         raise WorkloadError("cohort 根 claim 未共同保持 active")
 
 
+def assert_parallel_builders(snapshot: dict) -> None:
+    assert_shared_active(snapshot)
+    launched = {row.get("claim_id") for row in _require_rows(snapshot, "jobs")
+                if row.get("state") == "launched" and row.get("persona") == "builder"}
+    if not set(COHORT_IDS).issubset(launched):
+        raise WorkloadError("1800 秒並行視窗內三個 cohort builder 未全部保持 launched")
+
+
+def hold_parallel_window(port: WorkloadPort, parallel_window_secs: int,
+                         poll_interval_s: float, refresh_interval_s: int = 600) -> dict:
+    """Keep builders active and refresh the formal empty control report before its 1200s TTL."""
+    if refresh_interval_s <= 0 or refresh_interval_s >= 1200:
+        raise WorkloadError("control-group refresh interval 必須小於 1200 秒")
+    started = time.monotonic()
+    next_refresh = refresh_interval_s
+    last = {}
+    while True:
+        elapsed = time.monotonic() - started
+        if elapsed >= parallel_window_secs:
+            return last
+        if elapsed >= next_refresh:
+            port.record_empty_control_group()
+            next_refresh += refresh_interval_s
+        last = port.observe()
+        assert_parallel_builders(last)
+        remaining = parallel_window_secs - (time.monotonic() - started)
+        until_refresh = next_refresh - (time.monotonic() - started)
+        time.sleep(min(poll_interval_s, max(0, remaining), max(0, until_refresh)))
+
+
+def assert_target_tip_ready(snapshot: dict) -> None:
+    if snapshot.get("target_tip_ready") is not True:
+        raise WorkloadError("Core 尚未建立 hamanpaul/paulsha-thala/m5-trial target branch snapshot")
+
+
+def assert_dispatchable(snapshot: dict) -> None:
+    blocked = []
+    for view in snapshot.get("derived_views", []):
+        if view.get("claim_id") not in COHORT_IDS:
+            continue
+        try:
+            value = json.loads(view.get("view_json", "{}"))
+        except json.JSONDecodeError:
+            continue
+        questions = value.get("questions", []) if isinstance(value, dict) else []
+        rendered = value.get("rendered", {}) if isinstance(value, dict) else {}
+        actions = rendered.get("actions", []) if isinstance(rendered, dict) else []
+        if any(question.get("resolve_blocked") == "no_eligible_agent_model"
+               or isinstance(question.get("resolve_blocked"), dict)
+               and question["resolve_blocked"].get("retry_exhausted") == "planning"
+               for question in questions if isinstance(question, dict)) or any(
+                   isinstance(action, str) and "planner plan 採納失敗" in action
+                   for action in actions):
+            blocked.append(view["claim_id"])
+    if blocked:
+        raise WorkloadError("Core planning 未能完成，builder jobs 無法啟動：" + ",".join(sorted(blocked)))
+
+
 def assert_workload_complete(snapshot: dict) -> None:
     """Check observed SQLite/report facts; no state is written by this oracle."""
     claims = _require_rows(snapshot, "claims")
@@ -118,6 +178,12 @@ def assert_workload_complete(snapshot: dict) -> None:
         own_jobs = [job for job in jobs if job.get("claim_id") == claim_id]
         if not own_jobs or not any(job.get("state") == "terminal" and job.get("terminal_collected") for job in own_jobs):
             raise WorkloadError(f"{claim_id} 缺少已收集的真實 terminal job")
+    for claim_id in COHORT_IDS:
+        own_jobs = [job for job in jobs if job.get("claim_id") == claim_id]
+        for stage_id in ("unit-gate", "integration-gate"):
+            if not any(job.get("stage_id") == stage_id and job.get("state") == "terminal"
+                       and job.get("terminal_collected") for job in own_jobs):
+                raise WorkloadError(f"{claim_id} 缺少已收集的正式 {stage_id} gate job")
 
     operations = _require_rows(snapshot, "git_operations")
     merged = {row.get("claim_id") for row in operations
@@ -135,7 +201,34 @@ def assert_workload_complete(snapshot: dict) -> None:
         raise WorkloadError("cohort report 分母必須恰為三個 cohort claim")
 
 
+def approve_ready_ship_candidates(port: WorkloadPort, snapshot: dict,
+                                  approved: set[str]) -> None:
+    """Answer only Core-rendered final approvals through the formal CLI."""
+    views = snapshot.get("derived_views", [])
+    if not isinstance(views, list):
+        return
+    for row in views:
+        if not isinstance(row, dict) or row.get("claim_id") not in COHORT_IDS:
+            continue
+        try:
+            view = json.loads(row.get("view_json", "{}"))
+        except (TypeError, json.JSONDecodeError):
+            continue
+        questions = view.get("questions", []) if isinstance(view, dict) else []
+        if not isinstance(questions, list):
+            continue
+        for index, question in enumerate(questions):
+            if isinstance(question, dict) and "final_approval" in question:
+                claim_id = row["claim_id"]
+                if claim_id not in approved:
+                    port.cli("decide", "--claim", claim_id, "--question", str(index),
+                             "--answer", "/claim/m5-t0/approve.json")
+                    approved.add(claim_id)
+                break
+
+
 def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
+                 parallel_window_secs: int = 1800,
                  poll_interval_s: float = 1.0) -> dict:
     """Submit claims through the real CLI, release the fake-harness barrier,
     and wait for externally observed jobs, gates, merges, and report facts.
@@ -156,6 +249,10 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
         port.stage_json(f"/claim/m5-t0/{item['claim']}.json", item)
     port.stage_json(f"/claim/m5-t0/{COVERAGE_ID}.json", coverage)
 
+    # A fresh formal control-group report keeps the frozen envelope observable;
+    # this fake rehearsal contributes no external usage samples.
+    port.record_empty_control_group()
+    port.stage_json("/claim/m5-t0/approve.json", "approve")
     port.cli("intake", "open")
     lane_result = port.cli("trial", "lane", "open", "--kind", "coverage",
                            "--reason", f"T0 {run_id} coverage workload",
@@ -181,16 +278,26 @@ def run_workload(port: WorkloadPort, *, run_id: str, timeout_s: int = 900,
                   if row.get("root_claim_id") == row.get("claim_id") and row.get("closure_kind") is None}
         launched = {row.get("claim_id") for row in _require_rows(last, "jobs")
                     if row.get("state") == "launched" and row.get("persona") == "builder"}
-        if set(COHORT_IDS).issubset(active) and set(COHORT_IDS).issubset(launched):
+        if set(COHORT_IDS).issubset(active) and not set(COHORT_IDS).intersection(launched):
+            if last.get("target_tip_ready") is not True:
+                assert_target_tip_ready(last)
+            assert_dispatchable(last)
+        if (set(COHORT_IDS).issubset(active) and set(COHORT_IDS).issubset(launched)
+                and last.get("target_tip_ready") is True):
             assert_shared_active(last)
             break
         time.sleep(poll_interval_s)
     else:
-        raise WorkloadError("等待三個 active cohort 與 builder jobs 同時就緒逾時")
+        raise WorkloadError("等待三個 active cohort、builder jobs 與 Core target branch snapshot 同時就緒逾時")
+
+    hold_parallel_window(port, parallel_window_secs, poll_interval_s)
 
     port.release_harness()
-    while time.monotonic() < deadline:
+    completion_deadline = time.monotonic() + timeout_s
+    approved: set[str] = set()
+    while time.monotonic() < completion_deadline:
         last = port.observe()
+        approve_ready_ship_candidates(port, last, approved)
         try:
             assert_workload_complete(last)
             return last

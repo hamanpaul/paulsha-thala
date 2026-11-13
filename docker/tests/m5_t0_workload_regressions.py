@@ -446,6 +446,9 @@ class WorkloadRegressions(unittest.TestCase):
             source_tree = subprocess.run(
                 ["git", "-C", str(repo_root), "rev-parse", "HEAD^{tree}"], env=minimal_env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout.strip()
+            source_branch = subprocess.run(
+                ["git", "-C", str(repo_root), "symbolic-ref", "--short", "HEAD"], env=minimal_env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout.strip()
             subprocess.run(["git", "init", "--bare", str(external)], env=minimal_env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
             subprocess.run(["git", "--git-dir", str(external), "fetch", str(repo_root),
@@ -456,7 +459,8 @@ class WorkloadRegressions(unittest.TestCase):
             runtime = SimpleNamespace(run_root=run_root, home=home, host_root=run_root / "host")
             adapter = adapter_module.RuntimeAdapter(runtime, thala_ctl="/unused")
             with mock.patch.dict(os.environ, {"GIT_DIR": str(external),
-                                              "GIT_WORK_TREE": str(root)}):
+                                              "GIT_WORK_TREE": str(root),
+                                              "THALA_T0_REHEARSAL_BRANCH": source_branch}):
                 bundle, _ = adapter._fixture_repo_bundle(source_tree)
             after = subprocess.run(["git", "--git-dir", str(external), "show-ref"], env=minimal_env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True).stdout

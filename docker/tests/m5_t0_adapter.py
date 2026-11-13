@@ -541,22 +541,21 @@ exit "$status"
         if (probe.returncode or not Path(probe.stdout.strip()).resolve().is_relative_to(
                 self.runtime.run_root.resolve())):
             raise AdapterError("來源 snapshot git-dir 未位於本 run")
-        fetched = git(source_repo, "fetch", "--no-tags", str(repo_root), "HEAD:refs/heads/source")
+        rehearsal_branch = os.environ.get(
+            "THALA_T0_REHEARSAL_BRANCH", "wt/m5-core/m5-t0-rehearsal-base")
+        rehearsal_ref = "refs/heads/" + rehearsal_branch
+        valid = git(source_repo, "check-ref-format", rehearsal_ref)
+        if not rehearsal_branch or valid.returncode:
+            raise AdapterError("THALA_T0_REHEARSAL_BRANCH 分支格式無效")
+        fetched = git(source_repo, "fetch", "--no-tags", str(repo_root),
+                      rehearsal_ref + ":refs/heads/rehearsal")
         if fetched.returncode:
-            raise AdapterError("無法匯入本 run 的 image source tree repo snapshot")
-        rehearsal_ref = "refs/heads/wt/m5-core/m5-t0-rehearsal-base"
-        exists = subprocess.run(["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", rehearsal_ref],
-                                env=git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        if exists.returncode == 0:
-            fetched = git(source_repo, "fetch", "--no-tags", str(repo_root),
-                          rehearsal_ref + ":refs/heads/rehearsal")
-            if fetched.returncode:
-                raise AdapterError("無法匯入指定 rehearsal base")
-        history = git(source_repo, "log", "--all", "--format=%H %T")
+            raise AdapterError(f"無法匯入指定 rehearsal 分支：{rehearsal_branch}")
+        history = git(source_repo, "log", "refs/heads/rehearsal", "--format=%H %T")
         base_commit = next((line.split()[0] for line in history.stdout.splitlines()
                             if len(line.split()) == 2 and line.split()[1] == source_tree), None)
         if history.returncode or not base_commit:
-            raise AdapterError("本 run repo snapshot 不包含 image source tree")
+            raise AdapterError("指定 rehearsal 分支歷史不包含 image source tree")
         fixture_repo = self.runtime.run_root / "fixture-repo"
         fixture_repo.mkdir(mode=0o700)
         initialized = subprocess.run(["git", "init", str(fixture_repo)], env=git_env,

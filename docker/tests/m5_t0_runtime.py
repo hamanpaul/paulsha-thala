@@ -72,6 +72,7 @@ class Runtime:
         self.expected_source_tree = expected_source_tree
         self.registered_containers: dict[str, str] = {}
         self.registered_volumes: dict[str, str] = {}
+        self.unresolved_volume_creates: dict[str, str] = {}
         self.preserve_volumes_on_cleanup = False
         self.user_home = _resolved(user_home or os.environ.get("HOME", str(Path.home())))
         self.protected_host_roots = {
@@ -172,6 +173,37 @@ class Runtime:
             raise IsolationError(f"volume 所有權驗證失敗：{name}")
         self.volume_mountpoints[name] = str(_resolved(mountpoint))
 
+    def _recover_created_volume(self, name: str) -> bool:
+        """Recover an uncertain volume create only from matching raw inspect labels."""
+        try:
+            result = self._docker("volume", "inspect", name)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.unresolved_volume_creates[name] = str(error)
+            raise RuntimeError(f"無法確認 volume create 結果：{name}：{error}") from error
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip()
+            if "no such" in detail.lower() or "not found" in detail.lower():
+                self.unresolved_volume_creates.pop(name, None)
+                return False
+            self.unresolved_volume_creates[name] = detail or "inspect 結果不明"
+            raise RuntimeError(f"無法確認 volume create 結果：{name}：{detail}")
+        try:
+            record = self._json_one(result.stdout, f"recover volume {name}")
+            labels = record.get("Labels") or {}
+            mountpoint = record.get("Mountpoint")
+            if (record.get("Name") != name or labels.get(RUN_LABEL) != self.run_id
+                    or labels.get(OWNER_LABEL) != self.owner_token
+                    or labels.get("thala.m5-t0.resource") != name
+                    or not isinstance(mountpoint, str) or not Path(mountpoint).is_absolute()):
+                raise IsolationError(f"volume 所有權驗證失敗：{name}")
+            self.volume_mountpoints[name] = str(_resolved(mountpoint))
+            self.registered_volumes[name] = self.owner_token
+            self.unresolved_volume_creates.pop(name, None)
+            return True
+        except (IsolationError, TypeError, ValueError) as error:
+            self.unresolved_volume_creates[name] = str(error)
+            raise RuntimeError(f"無法安全回收 volume create：{name}：{error}") from error
+
     def _inspect_container_owned(self, name: str, container_id: str) -> dict:
         raw = self._require(self._docker("inspect", name), f"inspect container {name}")
         record = self._json_one(raw, f"inspect container {name}")
@@ -217,11 +249,24 @@ class Runtime:
         (self.run_root / "docker-config").mkdir(mode=0o700)
         try:
             for kind, name in self.volumes.items():
-                self._require(self._docker("volume", "create", "--label", f"{RUN_LABEL}={self.run_id}",
+                try:
+                    created = self._docker("volume", "create", "--label", f"{RUN_LABEL}={self.run_id}",
                                            "--label", f"{OWNER_LABEL}={self.owner_token}",
-                                           "--label", f"thala.m5-t0.resource={name}", name),
-                              f"建立 {kind} volume")
-                self._inspect_volume_owned(name, self.owner_token)
+                                           "--label", f"thala.m5-t0.resource={name}", name)
+                except (OSError, subprocess.SubprocessError):
+                    self._recover_created_volume(name)
+                    raise
+                if created.returncode:
+                    self._recover_created_volume(name)
+                    self._require(created, f"建立 {kind} volume")
+                try:
+                    self._inspect_volume_owned(name, self.owner_token)
+                except IsolationError:
+                    self._recover_created_volume(name)
+                    raise
+                except (OSError, subprocess.SubprocessError, RuntimeError):
+                    if not self._recover_created_volume(name):
+                        raise
                 self.registered_volumes[name] = self.owner_token
             argv = ["create", "--name", self.name,
                     "--label", f"{RUN_LABEL}={self.run_id}",
@@ -426,6 +471,8 @@ class Runtime:
                     self.remove_volume(name)
                 except (IsolationError, OSError, subprocess.SubprocessError, RuntimeError):
                     errors.append(f"volume 清理失敗：{name}")
+        errors.extend(f"volume 清理未完成：{name}：所有權無法確認"
+                      for name in sorted(self.unresolved_volume_creates))
         return errors
 
     def temporary_environment(self) -> dict[str, str]:

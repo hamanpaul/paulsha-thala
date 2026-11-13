@@ -31,6 +31,17 @@ def main() -> int:
         freeze = adapter.install_fake_freeze(source_tree=runtime.source_tree,
                                              stamp=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
         frozen = json.loads((runtime.config_dir / "m5-exit/freeze.json").read_text())
+        # Open the intake explicitly and observe it before the workload and pause paths.
+        adapter.cli("intake", "open")
+        result["gates_before_pause"] = adapter._docker(
+            "exec", "--user", "0", runtime.name, "python3", "-I", "-c",
+            "import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
+            "r=[x[0] for x in d.execute('SELECT reason FROM dispatch_gates WHERE closed_seq IS NULL')]; "
+            "print(json.dumps({'intake_open':'intake_closed' not in r,'dispatch_open':not r}))"
+        ).decode("utf-8").strip()
+        gates = json.loads(result["gates_before_pause"])
+        if not gates["intake_open"] or not gates["dispatch_open"]:
+            raise RuntimeError("F-T0-4 暫停前 intake／dispatch 沒有同時開啟")
         # Submit and complete real fixture jobs through the product CLI before pausing.
         workload = run_workload(adapter, run_id=run_id, timeout_s=900,
                                 parallel_window_secs=0, poll_interval_s=1)
@@ -38,14 +49,26 @@ def main() -> int:
                               "jobs": len(workload.get("jobs", []))}
         over = simulated_over_limit_sample(frozen)
         result["paths"].append(manual_suspend_resume(
-            adapter, expected_envelope=frozen["envelope"], control_samples=over))
+            adapter, expected_envelope=frozen["envelope"], control_samples=[]))
         result["paths"].append(automatic_suspend_resume(
             adapter, expected_envelope=frozen["envelope"], over_limit_samples=over,
             restored_samples=[]))
-        if not all(path["resume_refused"] and path["recovered"] for path in result["paths"]):
-            raise RuntimeError("產品 CLI resume／恢復狀態與 T0-11 裁決不符")
-        result["freeze"] = freeze
-        result["passed"] = True
+        result["suspension_spans"] = adapter._docker(
+            "exec", "--user", "0", runtime.name, "python3", "-I", "-c",
+            "import json,sqlite3; d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True); "
+            "print(json.dumps([dict(zip(('span_id','cause','started_unix','ended_unix'),r)) "
+            "for r in d.execute('SELECT span_id,cause,started_unix,ended_unix "
+            "FROM suspension_spans ORDER BY started_unix,span_id')]))"
+        ).decode("utf-8").strip()
+        # T0-03 fixture only seeds readiness/available-quota observations. It has
+        # no store API for a fake account-exhaustion signal, so do not synthesize
+        # product state with direct SQL or claim this third path passed.
+        result["external_exhaustion"] = {
+            "passed": False,
+            "blocked_by": "T0 fixture has no supported account-exhaustion fact injection API",
+            "needed": "fixture store API to seed quota=0 or weekly_quota_exhausted, then restore it",
+        }
+        raise RuntimeError("F-T0-4 external_exhaustion 路徑缺少受支援的 fake 帳號事實注入介面")
     except Exception as error:
         result["error"] = str(error)
         result["traceback"] = traceback.format_exc()

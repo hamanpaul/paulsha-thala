@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Shared S-13 T0 journey: real product commands, explicitly fake external inputs.
+
+The caller selects images; every container/volume operation uses Runtime's exact
+run registry. This module never selects or touches a deployed runtime.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import traceback
+
+from m5_t0_adapter import RuntimeAdapter
+from m5_t0_blockers_core import host_preflight, read, save
+from m5_t0_evidence import classify_approval_ops, configure_fixture_owner, finalize_evidence, verify_finalized
+from m5_t0_report import complete_positive_baseline, run_snapshot_suite
+from m5_t0_runtime import Runtime
+from m5_t0_upgrade import Images, T0_RC_FIXTURES, Upgrade, ctl_json, pin_images
+from m5_t0_workload import COHORT_IDS, run_workload
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+SOURCE = "t0-simulated-journey-not-t1-t2"
+REHEARSAL_BRANCH = "wt/m5-core/m5-t0-rehearsal-13"
+
+
+class JourneyError(RuntimeError):
+    pass
+
+
+def verify_cleanup_gate(gate: dict) -> None:
+    fields = ("orphan_worktrees", "residual_local_branches", "residual_temporary_refs",
+              "candidate_refs_unaccounted", "active_jobs")
+    if gate.get("verdict") != "pass" or any(
+            type(gate.get("view", {}).get(key)) is not int or gate["view"][key] != 0
+            for key in fields):
+        raise JourneyError("J24 exit-gate 必須 pass，四個殘留數字與 active_jobs 皆為 0")
+
+
+def verify_fault(records: list[dict]) -> dict:
+    if len(records) != 1:
+        raise JourneyError("J22 必須恰有一個 fault 場次")
+    row = records[0]
+    if (row.get("scenario") != "selection_mismatch" or not row.get("claim") or not row.get("lane_id")
+            or row.get("precondition_met") is not True or row.get("exit_gate") != "pass"
+            or type(row.get("injected_unix")) is not int or row["injected_unix"] <= 0
+            or type(row.get("converged_unix")) is not int
+            or row["converged_unix"] < row["injected_unix"]
+            or row.get("lost_jobs") != 0 or row.get("witness_consistent") is not True
+            or row.get("operator_audit_clean") is not True):
+        raise JourneyError("J22 INJ-06 未實際注入或收斂證據不完整")
+    return row
+
+
+def verify_history(before: dict, after: dict) -> None:
+    freezes = before.get("freezes", [])
+    if (len(freezes) != 1 or freezes[0][1] != 1
+            or after.get("freezes") != [[freezes[0][0], 0, freezes[0][2]]]
+            or len(before.get("claims", [])) != 3
+            or any(row[1] != "done" for row in before["claims"])
+            or after.get("claims") != before["claims"]):
+        raise JourneyError("J26 舊凍結內容／三個 cohort 歷史未完整保留，或凍結仍 active")
+
+
+@dataclass(frozen=True)
+class Config:
+    run_id: str
+    release: str
+    test: str
+    prod: str = ""
+    source_tree: str | None = None
+    rehearsal_branch: str = REHEARSAL_BRANCH
+    parallel_window_secs: int = 1800
+    smoke: bool = False
+    upgrade_release: str = ""
+    upgrade_test: str = ""
+    upgrade_prod: str = ""
+    output: Path = REPO / "target/m5-t0-13"
+
+    def validate(self) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", self.run_id) or len(self.run_id) > 55:
+            raise JourneyError("run_id 必須為最長 55 字的英數／連字號，預留 sibling 後綴")
+        if self.run_id.startswith("08-r24-20261113T190942Z"):
+            raise JourneyError("拒絕保留中的 B-11 run namespace")
+        if self.parallel_window_secs <= 0 or (not self.smoke and self.parallel_window_secs != 1800):
+            raise JourneyError("正式窗口必須 1800 秒；短窗口須明示 --smoke")
+        if self.smoke and self.parallel_window_secs >= 1800:
+            raise JourneyError("--smoke 只接受短於 1800 秒的開發窗口")
+        for image in (self.release, self.test):
+            if not image or image.startswith("-"):
+                raise JourneyError("必須指定 R／T images")
+        if "THALA_M5_RC_SCENARIO" in os.environ:
+            raise JourneyError("正式子集拒絕繼承 THALA_M5_RC_SCENARIO（含空字串）")
+
+
+class JourneyAdapter(RuntimeAdapter):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.j2_readiness = None
+
+    def initialize_j2_environment(self, **kwargs):
+        self.j2_readiness = super().initialize_j2_environment(**kwargs)
+        return self.j2_readiness
+
+    def cli(self, *command, **kwargs):
+        if command[:3] == ("trial", "freeze", "install"):
+            host_preflight(self)
+        return super().cli(*command, **kwargs)
+
+    def host(self, *command: str, input_text=None, timeout=180, check=True, env=None):
+        self._verify()
+        environment = dict(self.runtime.docker_env, **self.runtime.temporary_environment(),
+                           PATH=self._guard_dir() + ":" + self.runtime.docker_env["PATH"])
+        if env:
+            environment.update(env)
+        result = subprocess.run([self.thala_ctl, *command], input=input_text, text=True,
+                                env=environment, cwd=self.runtime.run_root, capture_output=True,
+                                timeout=timeout)
+        with (self.runtime.run_root / "journey-commands.jsonl").open("a") as log:
+            log.write(json.dumps({"argv": list(command), "returncode": result.returncode,
+                                  "stdout": result.stdout, "stderr": result.stderr}) + "\n")
+        if check and result.returncode:
+            raise JourneyError(f"thala-ctl {command} 退出 {result.returncode}: "
+                               + result.stdout + result.stderr)
+        return result
+
+
+class Journey:
+    def __init__(self, config: Config, case: str):
+        config.validate()
+        self.config, self.case = config, case
+        self.result = {"source": SOURCE, "case": case, "run_id": config.run_id,
+                       "passed": False, "formal_1800s_acceptance": not config.smoke,
+                       "parallel_window_secs": config.parallel_window_secs,
+                       "steps": [], "runs": []}
+        self.runtimes: list[Runtime] = []
+        config.output.mkdir(parents=True, exist_ok=True)
+        self.progress = config.output / "progress.md"
+
+    def note(self, message: str) -> None:
+        line = datetime.now(timezone.utc).isoformat() + " " + message
+        print(line, flush=True)
+        with self.progress.open("a") as stream:
+            stream.write("\n- " + line + "\n")
+
+    def step(self, name: str, action):
+        self.note(self.case + " " + name)
+        row = {"step": name, "started_unix": int(time.time()), "passed": False}
+        self.result["steps"].append(row)
+        try:
+            value = action()
+            if isinstance(value, dict) and value.get("passed") is False:
+                raise JourneyError(name + " 回報 failed: " + json.dumps(value, ensure_ascii=False))
+            summary = {"run_id": value.runtime.run_id} if isinstance(value, RuntimeAdapter) else value
+            row.update(passed=True, result=summary)
+            return value
+        except BaseException:
+            row["error"] = traceback.format_exc()
+            raise
+        finally:
+            row["finished_unix"] = int(time.time())
+            self.write_result()
+
+    def write_result(self):
+        save(self.config.output / (self.config.run_id + ".json"), self.result)
+
+    def setup(self, *, sibling=False) -> JourneyAdapter:
+        c = self.config
+        r = Runtime(c.run_id + ("-j23" if sibling else ""), image=c.test,
+                    expected_source_tree=c.source_tree)
+        # Register the object before create: partial creates still own cleanup.
+        self.runtimes.append(r)
+        r.create()
+        self.result["runs"].append({"run_id": r.run_id, "run_root": str(r.run_root),
+                                   "source_tree": r.source_tree, "image_id": r.image_id})
+        a = JourneyAdapter(r, thala_ctl=REPO / "scripts/container/thala-ctl",
+                           rehearsal_branch=c.rehearsal_branch)
+        a.install_harness_scenario()
+        configure_fixture_owner(a)
+        installed = a.install_fake_freeze(source_tree=r.source_tree,
+            stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+            parallel_window_secs=c.parallel_window_secs, rc_subset_fixtures=T0_RC_FIXTURES)
+        save(r.run_root / "setup.json", installed)
+        return a
+
+    def workload(self, a):
+        result = run_workload(a, run_id=a.runtime.run_id, timeout_s=900,
+                              parallel_window_secs=self.config.parallel_window_secs,
+                              smoke=self.config.smoke)
+        save(a.runtime.run_root / "workload.json", result)
+        return {"claims": result["claims"], "parallel_window": result["parallel_window_certification"],
+                "jobs": len(result["jobs"])}
+
+    def watch(self, a):
+        """Bound the official infinite watch; stop its entire process group after one sample."""
+        r = a.runtime
+        (r.run_root / "docs/m5-exit/control-group").mkdir(exist_ok=True)
+        env = dict(r.docker_env, **r.temporary_environment(), T0_ROOT=str(r.run_root),
+                   PATH=str(r.run_root / "preflight-bin") + ":" + r.docker_env["PATH"],
+                   THALA_HOST_DISK_PATHS=str(r.run_root), THALA_TEST_FREE_BYTES=str(250 * 1024**3))
+        log = r.run_root / "watch.stdout"
+        with log.open("wb") as output:
+            process = subprocess.Popen([a.thala_ctl, "m5", "watch"], cwd=r.run_root,
+                env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                start_new_session=True)
+            try:
+                deadline = time.monotonic() + 120
+                path = r.run_root / "docs/m5-exit/watch.jsonl"
+                while not path.exists() or not path.stat().st_size:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise JourneyError("J16 watch 未產生 JSONL，見 watch.stdout")
+                    time.sleep(0.5)
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                if not rows or any(not row.get("envelope") or not row.get("runtime")
+                                   or not row.get("throttle") for row in rows):
+                    raise JourneyError("J16 watch 缺少 envelope／runtime／throttle")
+                return {"samples": len(rows), "path": str(path)}
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    raise JourneyError("J16 watch 無法有界停止")
+
+    def push_and_audit(self, a):
+        r = a.runtime
+        remote = "/claim/m5-t0/remote.git"
+        def git(*args):
+            return a._docker("exec", "--user", "thala-core", r.name, "git", *args).decode().strip()
+        git("init", "--bare", remote)
+        git("-C", "/git/repo", "push", remote, "refs/heads/m5-trial:refs/heads/m5-trial")
+        tip = git("--git-dir=" + remote, "rev-parse", "refs/heads/m5-trial")
+        if tip != git("-C", "/git/repo", "rev-parse", "refs/heads/m5-trial"):
+            raise JourneyError("J21 bare remote tip 不符")
+        scenario = r.run_root / "gh-fixture.json"
+        fixture = read(scenario)
+        fixture["commits"]["m5-trial"] = tip
+        save(scenario, fixture)
+        env = dict(r.docker_env, THALA_FAKE_GH_SCENARIO="m5-t0:" + r.run_id,
+                   M5_T0_FAKE_GH_FIXTURE=str(scenario),
+                   THALA_FAKE_GH_LOG=str(r.run_root / "gh-calls.jsonl"))
+        reply = subprocess.run([sys.executable, str(HERE / "fixtures/m5-t0/fake_gh.py"),
+                                "api", "repos/hamanpaul/paulsha-thala/commits/m5-trial"],
+                               env=env, capture_output=True, text=True, timeout=30, check=True)
+        if json.loads(reply.stdout).get("sha") != tip:
+            raise JourneyError("J21 fake gh 沒有讀到本 run remote tip")
+        report = ctl_json(a.cli("report", "--cohort", "--format", "json", "--bypass-audit",
+                                "--target-ref", "m5-trial"))
+        if not isinstance(report.get("bypass"), dict) or "clean" not in report["bypass"]:
+            raise JourneyError("J21 bypass audit 不為 Clean")
+        save(r.run_root / "j21-report.json", report)
+        return {"remote": remote, "tip": tip, "bypass": report["bypass"]}
+
+    def fault(self, a):
+        r = a.runtime
+        env = dict(r.docker_env, **r.temporary_environment(),
+                   PATH=a._guard_dir() + ":" + r.docker_env["PATH"],
+                   THALA_M5_T0_RUN_ID=r.run_id, THALA_M5_TEST_IMAGE=r.image_id)
+        command = [sys.executable, str(HERE / "m5_trial_driver.py"), "--mode", "fault",
+                   "--fake", "--scenario", "INJ-06", "--out", str(r.run_root),
+                   "--run-id", r.run_id, "--thala-ctl", a.thala_ctl]
+        result = subprocess.run(command, env=env, cwd=r.run_root, capture_output=True,
+                                text=True, timeout=600)
+        save(r.run_root / "j22-driver.json", {"argv": command, "returncode": result.returncode,
+             "stdout": result.stdout, "stderr": result.stderr})
+        if result.returncode:
+            raise JourneyError("J22 fault driver 失敗：" + result.stdout + result.stderr)
+        records = [json.loads(line) for line in (r.run_root / "faults" / (r.run_id + ".jsonl")).read_text().splitlines()]
+        row = verify_fault(records)
+        # The INJ-06 oracle keeps its history-only claim open. Close it through
+        # the product CLI after its convergence record is durable, before J24.
+        a.host("exec", "cancel", row["claim"], "--reason", "T0 INJ-06 convergence recorded")
+        pending = a.cli("intervene", "unclassified")
+        for line in pending.splitlines():
+            if "\tcandidates=" not in line:
+                continue
+            if "command=exec cancel" not in line:
+                raise JourneyError("J22 cleanup 含未知未分類 op")
+            a.cli("intervene", "unclassified", "--classify", line.split("\t")[0].strip(),
+                  "--as", "manual_retry", "--reason", "T0 INJ-06 recorded convergence cleanup")
+        return row
+
+    def classify_approvals(self, a):
+        signoffs = classify_approval_ops(a)
+        if not signoffs:
+            raise JourneyError("J17 沒有觀測到 workload 的未分類核准 op")
+        path = a.runtime.config_dir / "m5-exit/signoffs.json"
+        save(path, read(path) + signoffs)
+        return {"classified": len(signoffs), "source": SOURCE}
+
+    def drain_gc(self, a):
+        a.host("exec", "drain", "--reason", "operator", "--wait", "--timeout", "120")
+        gate = ctl_json(a.host("exec", "doctor", "--exit-gate").stdout)
+        verify_cleanup_gate(gate)
+        gc = ctl_json(a.host("exec-root", "m5", "gc-readback").stdout)
+        if gc.get("missing") != [] or set(gc.get("scenarios", {})) != {"reject", "squash_merge", "child_closed"}:
+            raise JourneyError("J24 GC readback 不完整或物件遺失")
+        save(a.runtime.run_root / "j24.json", {"gate": gate, "gc": gc})
+        return {"gate": gate, "gc": gc}
+
+    def supersede(self, a, final):
+        r = a.runtime
+        out = Path(final["finalize"]["out"])
+        verify_finalized(out)
+        hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir() if p.is_file()}
+        query = """import json,sqlite3
+d=sqlite3.connect('file:/state/state.db?mode=ro',uri=True)
+print(json.dumps({'freezes':[list(r) for r in d.execute('SELECT freeze_digest,active,content_json FROM measurement_freezes')],
+'claims':[list(r) for r in d.execute("SELECT claim_id,closure_kind FROM claims WHERE claim_id IN ('m5-t0-cohort-1','m5-t0-cohort-2','m5-t0-cohort-3') ORDER BY claim_id")]}))
+"""
+        def history():
+            return json.loads(a._docker("exec", "--user", "thala-core", r.name, "python3", "-c", query))
+        before = history()
+        response = a.cli("trial", "freeze", "supersede", "--reason", "T0 J26 after successful J25")
+        after = history()
+        verify_history(before, after)
+        if any(hashlib.sha256((out / name).read_bytes()).hexdigest() != digest for name, digest in hashes.items()):
+            raise JourneyError("J26 改動已保存的 J25 成品")
+        result = {"before": before, "after": after, "supersede": response, "final_hashes": hashes}
+        save(r.run_root / "j26-history.json", result)
+        return result
+
+    def upgrade(self):
+        import m5_t0_upgrade as module
+        c = self.config
+        tags = {"ci-release": c.upgrade_release, "ci-test": c.upgrade_test, "prod": c.upgrade_prod}
+        if not all(tags.values()):
+            raise JourneyError("J23 必須明示不同 build 的 R′／T′／P′")
+        a = self.step("J23 sibling J13/J14", lambda: self.setup(sibling=True))
+        r = a.runtime
+        # Image configuration is scoped to this sequential invocation; the
+        # Upgrade implementation and all its validators remain the shared owner.
+        previous_tags = module.TAGS
+        module.TAGS = tags
+        try:
+            images = pin_images(r, read(r.config_dir / "m5-exit/freeze.json")["rc_build_id"])
+            exit_dir = r.run_root / "upgrade-evidence/docs/m5-exit"
+            exit_dir.mkdir(parents=True)
+            upgrade = Upgrade(r, main_run_id=c.run_id, exit_dir=exit_dir)
+            guard = r.run_root / "upgrade-bin"
+            guard.mkdir()
+            config = {"images": [images.release, images.test], "guard": str(Path(a._guard_dir()) / "docker"),
+                      "docker": shutil.which(r.docker), "env": r.docker_env}
+            save(r.run_root / "upgrade-transport.json", config)
+            (guard / "docker").write_text("""#!/usr/bin/env python3
+import json,os,pathlib,subprocess,sys
+root=pathlib.Path(os.environ['T0_ROOT']); info=json.loads((root/'upgrade-transport.json').read_text()); args=sys.argv[1:]
+with (root/'upgrade-docker-calls.jsonl').open('a') as f: f.write(json.dumps(args)+'\\n')
+command=info['docker'] if args[:2]==['image','inspect'] and args[-1] in info['images'] else info['guard']
+sys.exit(subprocess.run([command,*args],env=info['env']).returncode)
+""")
+            (guard / "docker").chmod(0o700)
+            upgrade.env.update(PATH=str(guard) + ":" + r.docker_env["PATH"], T0_ROOT=str(r.run_root))
+
+            def after_promote(_):
+                self.step("J23 upgraded workload", lambda: self.workload(a))
+                snapshot = read(r.host_root / "last-observation.json")
+                jobs = [row for row in snapshot["jobs"] if row["claim_id"] == COHORT_IDS[0]
+                        and row["stage_id"] == "build" and row["state"] == "terminal"]
+                if not jobs:
+                    raise JourneyError("J23 升級後缺少真 builder job")
+                job = jobs[0]
+                return job["claim_id"], job["job_id"] + "@" + str(job["attempt"])
+
+            def finalize(_):
+                final = finalize_evidence(a, fixture_binary="/usr/local/libexec/thala-m5-t0-fixture",
+                                          rc_subset_dir=exit_dir / "rc-subset")
+                # Keep the callback contract's actual evidence directory. This
+                # is a byte-for-byte export, never a manufactured report.
+                shutil.copytree(Path(final["out"]), exit_dir, dirs_exist_ok=True)
+                verify_finalized(exit_dir)
+                return exit_dir / "report.json"
+
+            return upgrade.run(after_promote=after_promote, finalize=finalize)
+        finally:
+            module.TAGS = previous_tags
+
+    def full_pipeline(self):
+        from m5_t0_envelope import manual_suspend_resume
+        a = self.step("J13/J14 main", self.setup)
+        frozen = read(a.runtime.config_dir / "m5-exit/freeze.json")
+        a.cli("intake", "open")
+        self.step("J18 manual suspend/resume", lambda: manual_suspend_resume(a,
+            expected_envelope=frozen["envelope"], control_samples=[], expected_freeze=frozen))
+        self.step("J15/J20 three cohort + coverage", lambda: self.workload(a))
+        self.step("J16 bounded watch", lambda: self.watch(a))
+        self.step("J17 unclassified approvals", lambda: {"stdout": a.cli("intervene", "unclassified")})
+        self.step("J17 classify/signoff", lambda: self.classify_approvals(a))
+        self.step("J19 throttle", lambda: {"stdout": a.cli("trial", "throttle", "status")})
+        self.step("J21 local push/bypass", lambda: self.push_and_audit(a))
+        self.step("J22 same-runtime INJ-06", lambda: self.fault(a))
+        self.step("J24 drain/exit-gate/gc-readback", lambda: self.drain_gc(a))
+        final = self.step("J25 positive finalization", lambda: complete_positive_baseline(a, release_image=self.config.release))
+        self.step("J26 supersede/history", lambda: self.supersede(a, final))
+        self.step("J23 sibling upgrade/B-11", self.upgrade)
+
+    def deterministic(self):
+        a = self.step("J13/J14", self.setup)
+        self.step("J15/J20 workload", lambda: self.workload(a))
+        self.step("J25 positive baseline", lambda: complete_positive_baseline(a, release_image=self.config.release))
+        self.step("F-T0-2 raw bytes twice", lambda: run_snapshot_suite(a))
+
+    def blockers(self):
+        a = self.step("J13/J14", self.setup)
+        self.step("J15/J20 workload", lambda: self.workload(a))
+        self.step("J25 positive baseline", lambda: complete_positive_baseline(a, release_image=self.config.release))
+        try:
+            evidence = importlib.import_module("m5_t0_blockers_evidence")
+        except ModuleNotFoundError as error:
+            raise JourneyError("T0-10 尚未合入；F-T0-3 i～v 未完成，禁止宣告通過") from error
+        # T0-10 owns the suite protocol. Resolve the final interface once its
+        # integration commit arrives rather than treating missing work as skip.
+        raise JourneyError("T0-10 suite 尚待整合：" + str(evidence.__file__))
+
+    def envelope(self):
+        from m5_t0_envelope import manual_suspend_resume, automatic_suspend_resume, simulated_over_limit_sample
+        from m5_t0_envelope_acceptance import run_external_exhaustion_journey
+        a = self.step("J13/J14", self.setup)
+        frozen = read(a.runtime.config_dir / "m5-exit/freeze.json")
+        a.cli("intake", "open")
+        self.step("F-T0-4 manual", lambda: manual_suspend_resume(a,
+            expected_envelope=frozen["envelope"], control_samples=[], expected_freeze=frozen))
+        self.step("F-T0-4 forward workload", lambda: self.workload(a))
+        self.step("F-T0-4 external exhaustion/recovery", lambda: run_external_exhaustion_journey(
+            a, frozen, a.j2_readiness["skill_list_digest"]))
+        self.step("F-T0-4 still over limit", lambda: automatic_suspend_resume(a,
+            expected_envelope=frozen["envelope"], over_limit_samples=simulated_over_limit_sample(frozen),
+            restored_samples=[], expected_freeze=frozen))
+
+    def execute(self, action) -> dict:
+        try:
+            action(self)
+            self.result["passed"] = True
+        except BaseException:
+            self.result["error"] = traceback.format_exc()
+            self.note("FAIL " + self.result["error"])
+        finally:
+            for r in reversed(self.runtimes):
+                # create may reject an existing root: only actual owned resources
+                # or our exclusive create marker grant evidence-write authority.
+                owned = bool(r.registered_containers or r.registered_volumes or r.attempted_creates)
+                snapshot_errors = r._save_failure_evidence() if owned else []
+                if snapshot_errors:
+                    r.preserve_volumes_on_cleanup = True
+                cleanup_errors = r.cleanup()
+                row = {"run_id": r.run_id, "snapshot_errors": snapshot_errors,
+                       "cleanup_errors": cleanup_errors, "remaining_containers": r.registered_containers,
+                       "remaining_volumes": r.registered_volumes}
+                self.result.setdefault("cleanup", []).append(row)
+                if snapshot_errors or cleanup_errors or r.registered_containers or r.registered_volumes:
+                    self.result["passed"] = False
+                if owned:
+                    save(r.run_root / "journey-result.json", self.result)
+            self.result["evidence_index"] = [{"run_root": row["run_root"],
+                "result": str(Path(row["run_root"]) / "journey-result.json"),
+                "snapshots": str(Path(row["run_root"]) / "failure-evidence")}
+                for row in self.result["runs"]]
+            self.write_result()
+            self.note(self.case + " 完成 passed=" + str(self.result["passed"]))
+        return self.result

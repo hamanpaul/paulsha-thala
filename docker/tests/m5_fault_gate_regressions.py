@@ -839,21 +839,21 @@ class TrialDriverTests(unittest.TestCase):
         self.assertFalse(self.module._inj02_converged(readback, {**drain, "active_jobs": 1}))
         self.assertFalse(self.module._inj02_converged(readback, {**drain, "pending_git_operations": 1}))
 
-    def test_fake_rehearsal_installs_generated_freeze_then_observes_without_claims(self):
-        self.write_bundle(fake=True)
-        self.answers[" ".join(FREEZE_STATUS)] = [ok_text("none"), ok_text(FREEZE_LINE)]
-        self.answers[" ".join(FREEZE_INSTALL)] = ok_text(f"OK freeze={DIGEST} taxonomy=m5-taxonomy-1")
-        rc, output = self.run_driver(["--mode", "rehearsal", "--fake"])
-        self.assertEqual(rc, 0, output)
-        self.assertIn("status active_jobs=0", output)
-        self.assertIn('exit-gate "pass"', output)
-        self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS,
-                                        STATUS, DOCTOR])
-        self.assertFalse(self.claims_dir.exists())
-        self.assertFalse(self.out.exists())
+    def test_fake_rehearsal_routes_to_shared_t0_journey(self):
+        # S-13 no longer installs a bundle into the caller's existing runtime.
+        # The shared journey owns J13..J26 and all disposable resources.
+        with patch('m5_t0.main', return_value=4) as shared:
+            rc, output = self.run_driver(["--mode", "rehearsal", "--fake",
+                "--release-image", "R", "--test-image", "T",
+                "--parallel-window-secs", "120", "--smoke"])
+        self.assertEqual(rc, 4, output)  # Propagate failed journey, never observe-only PASS.
+        forwarded = shared.call_args.args[0]
+        self.assertEqual(forwarded[:6], ['--case', 'F-T0-1', '--release', 'R', '--test', 'T'])
+        self.assertIn('--smoke', forwarded)
+        self.assertEqual(self.calls(), [])
 
-    def test_fake_rehearsal_requires_generated_bundle_and_trial_fake_is_refused(self):
-        for args in (["--mode", "rehearsal", "--fake"], ["--mode", "trial", "--fake"]):
+    def test_trial_fake_is_refused(self):
+        for args in (["--mode", "trial", "--fake"],):
             with self.subTest(args=args):
                 self.write_bundle(fake=False)
                 self.log.unlink(missing_ok=True)

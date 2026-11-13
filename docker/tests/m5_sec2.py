@@ -186,6 +186,11 @@ def _t0_run_id(volume_map):
     return target[len("thala-m5-t0-"):-len(suffix)]
 
 
+def _is_t0_runtime(container):
+    """Recognize T0 runtime names before choosing the formal-container path."""
+    return isinstance(container, str) and container.startswith("thala-m5-t0-")
+
+
 def _is_within(path, parent):
     try:
         path.relative_to(parent)
@@ -415,6 +420,8 @@ def main(argv=None):
         _, baseline, baseline_digest = _load_baseline()
         volume_map = _parse_volume_maps(args.volume_map)
         container = args.container
+        if _is_t0_runtime(container) and (not volume_map or not args.host_root):
+            raise ValueError("T0 runtime requires all volume mappings and a host root")
         if volume_map:
             run_id = _t0_run_id(volume_map)
             expected_container = f"thala-m5-t0-{run_id}-runtime"

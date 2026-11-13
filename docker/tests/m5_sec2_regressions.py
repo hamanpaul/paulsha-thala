@@ -132,6 +132,39 @@ class M5Sec2T0MountRegressions(unittest.TestCase):
         launch.assert_not_called()
         remove.assert_not_called()
 
+    def test_t0_runtime_without_mapping_or_host_root_is_rejected_before_raw_inspect(self):
+        with tempfile.TemporaryDirectory() as temp_home, \
+                tempfile.TemporaryDirectory() as out_dir:
+            host_root = Path(temp_home) / f"thala-m5-t0-{self.run_id}" / "host"
+            raw = self.raw_inspect(host_root)
+            for mount in raw["Mounts"]:
+                if mount.get("Type") == "volume":
+                    canonical = next(
+                        name for name, target in self.mapping.items()
+                        if target == mount["Name"]
+                    )
+                    mount["Name"] = canonical
+                elif mount.get("Type") == "bind":
+                    suffix = {
+                        "/skills": "skills",
+                        "/run/thala-cred-src": "creds",
+                        "/etc/thala": "config",
+                    }[mount["Destination"]]
+                    mount["Source"] = str(Path(temp_home) / "thala-host" / suffix)
+            inspect_result = m5_sec2.subprocess.CompletedProcess(
+                args=["docker", "inspect"], returncode=0,
+                stdout=json.dumps([raw]).encode("utf-8"), stderr=b"")
+            stdout = io.StringIO()
+            with patch.object(m5_sec2.subprocess, "run", return_value=inspect_result) as docker_run, \
+                    contextlib.redirect_stdout(stdout):
+                result = m5_sec2.main([
+                    "--release", "ci-test:t0", "--container",
+                    f"thala-m5-t0-{self.run_id}-runtime", "--out", out_dir,
+                ])
+        self.assertNotEqual(result, 0, stdout.getvalue())
+        self.assertIn("baseline validation error", stdout.getvalue())
+        docker_run.assert_not_called()
+
     def test_t0_original_inspect_json_accepts_explicit_run_binds_readonly(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as temp_root:

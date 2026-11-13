@@ -21,6 +21,7 @@ from pathlib import Path
 a=sys.argv[1:]; calls=Path("@CALLS@"); state_path=Path("@STATE@"); control_path=Path("@CONTROL@")
 with calls.open("a") as f: f.write(json.dumps(a)+"\n")
 state=json.loads(state_path.read_text()) if state_path.exists() else {"volumes":{},"containers":{}}
+state.setdefault("deferred_volumes",{}); state.setdefault("deferred_containers",{})
 c=json.loads(control_path.read_text()) if control_path.exists() else {}
 def save(): state_path.write_text(json.dumps(state))
 def out(v): print(json.dumps(v))
@@ -29,6 +30,10 @@ if a[:2]==["image","inspect"]:
  out([{"Id":c.get("image_id","@IMAGE_ID@"),"Config":{"Labels":{"thala.flavor":c.get("image_flavor","ci-test"),"org.opencontainers.image.revision":c.get("source_tree","@SOURCE_TREE@")}}}])
 elif a[:2]==["volume","inspect"]:
  n=a[-1]; v=state["volumes"].get(n)
+ if v is None and n in state["deferred_volumes"]:
+  seen=state.setdefault("deferred_volume_inspect_seen",{}); count=seen.get(n,0); seen[n]=count+1
+  if count>=1: state["volumes"][n]=state["deferred_volumes"].pop(n); save(); v=state["volumes"][n]
+  else: save(); missing("volume")
  if v is None: missing("volume")
  if c.get("fail_first_volume_inspect")==n:
   seen=state.setdefault("volume_inspect_seen",{}); count=seen.get(n,0); seen[n]=count+1; save()
@@ -44,7 +49,9 @@ elif a[:2]==["volume","create"]:
   while i<len(a) and a[i]=="--label":
    k,v=a[i+1].split("=",1); labels[k]=v; i+=2
   if c.get("foreign_volume_on_create")==n: labels["thala.m5-t0.owner"]="foreign"
-  state["volumes"][n]={"labels":labels}; save(); print(n)
+  if c.get("delay_volume_until_second_inspect")==n: state["deferred_volumes"][n]={"labels":labels}
+  else: state["volumes"][n]={"labels":labels}
+  save(); print(n)
   if c.get("volume_create_then_fail")==n: print("simulated volume create response loss",file=sys.stderr); raise SystemExit(1)
 elif a[:2]==["volume","rm"]: state["volumes"].pop(a[-1],None); save()
 elif a[:2]==["inspect","--format"]:
@@ -54,6 +61,10 @@ elif a[:2]==["inspect","--format"]:
 elif a[:1]==["inspect"]:
  n=a[-1]
  r=state["containers"].get(n) or next((v for v in state["containers"].values() if v["Id"]==n),None)
+ if r is None and n in state["deferred_containers"]:
+  seen=state.setdefault("deferred_container_inspect_seen",{}); count=seen.get(n,0); seen[n]=count+1
+  if count>=1: state["containers"][n]=state["deferred_containers"].pop(n); save(); r=state["containers"][n]
+  else: save(); missing("container")
  if r is None: missing("container")
  if c.get("fail_first_container_inspect")==n:
   seen=state.setdefault("container_inspect_seen",{}); count=seen.get(n,0); seen[n]=count+1; save()
@@ -85,7 +96,10 @@ elif a[:1]==["create"]:
   i+=1
  image=a[a.index("--entrypoint")+2] if "--entrypoint" in a else a[-1]
  item={"Id":"container-id-"+n,"Name":"/"+n,"Image":image,"Config":{"Image":image,"Labels":labels},"HostConfig":{"NetworkMode":a[a.index("--network")+1]},"Mounts":mounts,"Running":False}
- state["containers"][n]=item; save()
+ deferred_key="delay_runtime_until_second_inspect" if n.endswith("-runtime") else "delay_helper_until_second_inspect"
+ if c.get(deferred_key)==n: state["deferred_containers"][n]=item
+ else: state["containers"][n]=item
+ save()
  if c.get("create_then_fail")==n: print("simulated create response loss",file=sys.stderr); raise SystemExit(1)
  print(item["Id"])
 elif a[:1]==["start"]:
@@ -323,6 +337,46 @@ class RuntimeIsolationRegressions(unittest.TestCase):
                         state=json.loads(self.state.read_text())
                         self.assertEqual(state["containers"],{})
                         self.assertEqual(state["volumes"],{})
+
+    def test_cleanup_rechecks_attempted_names_after_first_inspect_reports_absent(self):
+        """A daemon may create an owned resource after its first name inspect."""
+        for kind in ("volume", "runtime", "snapshot-helper"):
+            with self.subTest(kind=kind):
+                self.reset_case()
+                rt=self.runtime()
+                if kind == "volume":
+                    name=rt.volumes["state"]
+                    self.set_control(delay_volume_until_second_inspect=name)
+                    with self.assertRaisesRegex(runtime_mod.IsolationError,"volume create 後不存在"):
+                        rt.create()
+                elif kind == "runtime":
+                    name=rt.name
+                    self.set_control(delay_runtime_until_second_inspect=name)
+                    with self.assertRaisesRegex(RuntimeError,"找不到待登記的 container"):
+                        rt.create()
+                else:
+                    rt.create()
+                    name=f"thala-m5-t0-{rt.run_id}-snapshot-state"
+                    self.set_control(delay_helper_until_second_inspect=name)
+                    evidence=rt.run_root/"manual-evidence"
+                    evidence.mkdir()
+                    errors=rt._snapshot_volume(rt.volumes["state"],"state",evidence)
+                    self.assertTrue(any("volume snapshot state 失敗" in item for item in errors))
+                    self.assertEqual(rt.cleanup(),[])
+                calls=self.calls_json()
+                if kind == "volume":
+                    inspections=[x for x in calls if x[:2]==["volume","inspect"] and x[-1]==name]
+                else:
+                    inspections=[x for x in calls if x[:1]==["inspect"] and x[-1]==name]
+                self.assertGreaterEqual(len(inspections),2)
+                state=json.loads(self.state.read_text())
+                if kind == "volume":
+                    self.assertEqual((rt.run_root/"failure-evidence"/"state.tar").read_bytes(),b"snapshot bytes\n")
+                self.assertNotIn(name,state["volumes"])
+                self.assertNotIn(name,state["containers"])
+                self.assertNotIn(name,state["deferred_volumes"])
+                self.assertNotIn(name,state["deferred_containers"])
+                self.assertNotIn(("volume" if kind=="volume" else "container",name),rt.attempted_creates)
 
     def test_failure_evidence_checks_each_snapshot_and_retains_volumes_on_any_capture_error(self):
         rt=self.runtime(); self.set_control(health_fail=True,fail_snapshot_start="state",fail_logs=True)

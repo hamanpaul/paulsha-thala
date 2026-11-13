@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import time
 import traceback
 
@@ -390,6 +391,42 @@ sys.exit(subprocess.run([info['guard'],*args],env=info['env']).returncode)
         raise BlockerError("formal CLI preflight is not ready")
 
 
+def snapshot_root(runtime) -> str:
+    return "/claim/m5-t0/thala-m5-t0-" + runtime.run_id + "-blockers"
+
+
+def run_snapshot_suite(adapter) -> dict:
+    """Keep the suite on the registered claim volume; export even on CLI failure.
+
+    Docker cp does not reliably expose tmpfs contents. Read the archive from the
+    running container's mount namespace and keep it before extracting anything.
+    """
+    runtime = adapter.runtime
+    root = snapshot_root(runtime)
+    execution_error = None
+    try:
+        adapter._docker("exec", "--user", "thala-core", runtime.name, "python3",
+                        "/claim/m5-t0/m5_t0_blockers_core.py", "--snapshot-suite", root,
+                        timeout=900)
+    except Exception:
+        execution_error = traceback.format_exc()
+        (runtime.run_root / "snapshot-execution-error.txt").write_text(execution_error)
+    finally:
+        data = adapter._docker("exec", "--user", "thala-core", runtime.name,
+                               "tar", "-czf", "-", "-C", root, ".", timeout=180)
+        archive_path = runtime.run_root / "blockers.tar.gz"
+        archive_path.write_bytes(data)
+        destination = runtime.run_root / "blockers"
+        destination.mkdir()
+        with tarfile.open(archive_path, "r:gz") as archive:
+            archive.extractall(destination, filter="data")
+    result = read(destination / "result.json")
+    if execution_error:
+        result["execution_error"] = execution_error
+        result["passed"] = False
+    return result
+
+
 def live_run(args) -> dict:
     from m5_t0_runtime import Runtime
     from m5_t0_adapter import RuntimeAdapter
@@ -438,7 +475,7 @@ def live_run(args) -> dict:
             result["initial_finalize_error"] = str(error)
             if "REFUSED" not in str(error) or "(r) last_build_rc_subset_not_passed" not in str(error):
                 raise
-        container_root = "/tmp/thala-m5-t0-" + r.run_id + "-blockers"
+        container_root = snapshot_root(r)
         result["container_snapshot_root"] = container_root
         # Copy the driver into the verified T0 container; no product executable is replaced.
         for filename in ("m5_t0_blockers_core.py", "m5_t0_evidence.py"):
@@ -469,13 +506,7 @@ for name in ('report.json','report.md','follow-up-issues.json','manifest.json'):
 '''
         a._docker("exec", "--user", "thala-core", r.name, "python3", "-c", script, container_root)
         note("DB/Git snapshot 已保存；依序執行 baseline 與 a～h 正式 CLI")
-        try:
-            a._docker("exec", "--user", "thala-core", r.name, "python3",
-                      "/claim/m5-t0/m5_t0_blockers_core.py", "--snapshot-suite", container_root,
-                      timeout=900)
-        finally:
-            a._docker("cp", r.name + ":" + container_root, str(r.run_root / "blockers"))
-        result["suite"] = read(r.run_root / "blockers/result.json")
+        result["suite"] = run_snapshot_suite(a)
         result["passed"] = result["suite"]["passed"]
     except Exception:
         result["error"] = traceback.format_exc()

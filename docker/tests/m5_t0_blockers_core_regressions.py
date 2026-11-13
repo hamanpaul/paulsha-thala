@@ -6,10 +6,43 @@ import tempfile
 import unittest
 
 from m5_t0_blockers_core import (BlockerError, EXPECTED, FINAL_FILES, compare_case,
-                                 no_final_files, parse_refusal, safe_root, validate_seed)
+                                 no_final_files, parse_refusal, safe_root, validate_seed, run_snapshot_suite)
 
 
 class BlockerRegressions(unittest.TestCase):
+    def test_snapshot_suite_failure_preserves_archive_result_and_original_error(self):
+        import io
+        import json
+        import tarfile
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        result = {"passed": False, "error": "original baseline failure", "cases": []}
+        data = json.dumps(result).encode()
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            entry = tarfile.TarInfo("result.json")
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+        runtime = SimpleNamespace(run_id="archive-test", name="thala-m5-t0-archive-test-runtime",
+                                  run_root=self.out)
+        adapter = SimpleNamespace(runtime=runtime, _docker=Mock(side_effect=[
+            RuntimeError("suite execution failed"), buffer.getvalue()]))
+        actual = run_snapshot_suite(adapter)
+        self.assertEqual(actual["error"], "original baseline failure")
+        self.assertIn("suite execution failed", actual["execution_error"])
+        self.assertFalse(actual["passed"])
+        self.assertEqual(json.loads((self.out / "blockers/result.json").read_text()), result)
+        self.assertEqual((self.out / "blockers.tar.gz").read_bytes(), buffer.getvalue())
+
+    def test_snapshot_archive_failure_is_not_success(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        adapter = SimpleNamespace(runtime=SimpleNamespace(run_id="archive-test",
+            name="thala-m5-t0-archive-test-runtime", run_root=self.out),
+            _docker=Mock(side_effect=[b"", RuntimeError("archive unavailable")]))
+        with self.assertRaisesRegex(RuntimeError, "archive unavailable"):
+            run_snapshot_suite(adapter)
+
     def test_r27_freeze_maps_only_evidence_commands_and_preserves_approvals(self):
         import json
         freeze = json.loads((Path(__file__).parent / "fixtures/m5-t0/freeze-template.json").read_text())

@@ -3991,7 +3991,7 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 ### 4.15a 實作期契約追補（2026-10-23，編排者裁決；細節見各包 spec gap 紀錄）
 
-**2026-11-14，編排者（R26 Unobservable 計價）**：`item_cost` 對已有 `Unobservable` usage 的 job 仍須載入同 job／attempt 的預留上限，交由 `normalized_cost` 保守估算並計入 `estimated_jobs`。價格表明列且 token／cache／per-request 各項單價全為 0 的 AgentModel（例如 `local:gate`）即使無預留上限也計為 0，仍計入 `estimated_jobs`；未知模型與非零價但缺預留上限者仍為 `unpriced`。T0 fixture 加入本機 gate 零價列，安裝前由 fake-freeze generator 重算 digest；T1 價格草稿由 G04 另行處理。
+**2026-11-14，編排者（R26 Unobservable 計價）**：`item_cost` 對已有 `Unobservable` usage 的 job 仍須載入同 job／attempt 的預留上限，交由 `normalized_cost` 保守估算並計入 `estimated_jobs`。價格表明列且 token／cache／per-request 各項單價全為 0 的 AgentModel（例如 `local:gate`）即使無預留上限也計為 0，仍計入 `estimated_jobs`；未知模型與非零價但缺預留上限者仍為 `unpriced`。T0 fixture 加入本機 gate 零價列，安裝前由 fake-freeze generator 重算 digest；T1 價格草稿由 G04 另行處理。R28 追加授權 daemon `validate_price_table` 只接受 `harness == "local"` 的全零列；provider 列仍須至少一項非零單價，重複列與其餘形狀檢查不變。
 
 **2026-11-14，編排者（R22 J20 worktree 摘要只對持有 worktree 的 job）**：並行視窗的 worktree 摘要要求依 store 中 job／attempt 與 worktree 的實際關聯判定，不得依 stage 名稱推斷。持有 worktree 卻缺摘要、或摘要 verdict 不乾淨，仍算隔離違規；已清理的 worktree 仍保留歷史摘要要求。不持有 worktree 的 job（例如 planner）只檢查 isolation probe verdict，探針缺失或不乾淨仍不得 certified。
 

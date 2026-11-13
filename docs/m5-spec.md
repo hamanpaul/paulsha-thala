@@ -3991,6 +3991,8 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 ### 4.15a 實作期契約追補（2026-10-23，編排者裁決；細節見各包 spec gap 紀錄）
 
+**2026-11-14，編排者（R22 J20 worktree 摘要只對持有 worktree 的 job）**：並行視窗的 worktree 摘要要求依 store 中 job／attempt 與 worktree 的實際關聯判定，不得依 stage 名稱推斷。持有 worktree 卻缺摘要、或摘要 verdict 不乾淨，仍算隔離違規；已清理的 worktree 仍保留歷史摘要要求。不持有 worktree 的 job（例如 planner）只檢查 isolation probe verdict，探針缺失或不乾淨仍不得 certified。
+
 **2026-11-13，編排者（T0-03 m5 preflight EXIT trap 缺陷修正）**：R15 授權修正 `scripts/container/thala-ctl.d/m5.sh` 的 `thala_ctl_m5_preflight`，設定 EXIT trap 時以 `printf %q` 固化清理路徑，避免 ready 返回後讀取失效的區域變數 `work`。守護為 `m5_thala_ctl_scripts.rs::m5_preflight_exit_trap_cleans_work_for_ready_refused_and_malformed`：ready → OK／0、REFUSED → 3、無法解析 → 4，三路均刪除暫存目錄、不出現 unbound 錯誤，且涵蓋路徑中的空白、引號與 shell 特殊字元。不變更 preflight 判定與證據選取契約。
 
 **2026-11-13，編排者（T0-03 ci-test fixture 工具）**：授權 `docker/Dockerfile` 在 `test-builder` 編譯 thala-testkit 的 `thala-m5-t0-fixture`，僅在 `ci-test` COPY 至 `/usr/local/libexec/thala-m5-t0-fixture` 並設 0555；`prod`、`ci-release` 不得包含它。工具只提供標明 fake 來源的 J13 原始觀測與 store API 讀寫，正式 host `thala-ctl m5 preflight` 與容器 `thala trial preflight` 自行重算判定（R3）。守護為 `m5_dockerfile_lint.rs::m5_t0_fixture_is_built_in_test_builder_and_copied_only_to_ci_test`。R13：T0 freeze 的 `source_repo`／`target_repo` 與 fake gh 統一為邏輯身分 `hamanpaul/paulsha-thala`；generator 登記的 issues 與 fake gh open m5-cohort 集合一致，至少 `min_cohort_items + skip_cap`，全程離線且不更動正式來源契約。

@@ -2389,6 +2389,17 @@ pub fn load_parallel_windows(
     }
     let probes = load_isolation_probes(connection)?;
     let digests = load_worktree_digests(connection, None)?;
+    // R22：依 job／attempt 的實際登記判定，不依 stage 猜測。保留已刪除的
+    // worktree 關聯，清理不能讓歷史視窗免除摘要檢查。
+    let mut statement = connection.prepare("SELECT job_id, attempt FROM worktrees")?;
+    let worktree_jobs = statement
+        .query_map([], |row| {
+            Ok(JobRef {
+                job: JobId::from(row.get::<_, String>(0)?),
+                attempt: row.get(1)?,
+            })
+        })?
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let incidents = WindowIncidents::load(connection)?;
     let tolerance = freeze.parallel_gap_tolerance_secs;
     let mut windows = Vec::new();
@@ -2462,6 +2473,7 @@ pub fn load_parallel_windows(
                         &claims,
                         &probes,
                         &digests,
+                        &worktree_jobs,
                         &incidents,
                     ));
                 }
@@ -2478,6 +2490,7 @@ pub fn load_parallel_windows(
                     &claims,
                     &probes,
                     &digests,
+                    &worktree_jobs,
                     &incidents,
                 ));
             }
@@ -2597,6 +2610,7 @@ fn window_view(
     jobs: &BTreeMap<ClaimId, Vec<(u64, u64, JobRef)>>,
     probes: &[IsolationProbeRecord],
     digests: &[WorktreeDigestRecord],
+    worktree_jobs: &BTreeSet<JobRef>,
     incidents: &WindowIncidents,
 ) -> ParallelWindowView {
     let mut violations = 0_u32;
@@ -2635,15 +2649,17 @@ fn window_view(
             if verdict != IsolationVerdict::Clean {
                 violations = violations.saturating_add(1);
             }
-            let job_digests: Vec<WorktreeDigestRecord> = digests
-                .iter()
-                .filter(|digest| &digest.job == job)
-                .cloned()
-                .collect();
-            if !thala_domain::intervention::worktree_digest_verdict(&job_digests).is_empty()
-                || job_digests.is_empty()
-            {
-                violations = violations.saturating_add(1);
+            if worktree_jobs.contains(job) {
+                let job_digests: Vec<WorktreeDigestRecord> = digests
+                    .iter()
+                    .filter(|digest| &digest.job == job)
+                    .cloned()
+                    .collect();
+                if !thala_domain::intervention::worktree_digest_verdict(&job_digests).is_empty()
+                    || job_digests.is_empty()
+                {
+                    violations = violations.saturating_add(1);
+                }
             }
         }
     }

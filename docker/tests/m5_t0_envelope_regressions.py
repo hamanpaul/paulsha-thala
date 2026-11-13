@@ -288,9 +288,12 @@ class EnvelopeRegressionTests(unittest.TestCase):
         events = [json.loads(line) for line in exhausted["stdout"].splitlines()]
         quota = next(row for row in events if row.get("type") == "rate_limit_event")
         self.assertEqual(quota["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"], 1.0)
+        exhausted_timestamp = quota["timestamp"]
         events = [json.loads(line) for line in recovery["stdout"].splitlines()]
         quota = next(row for row in events if row.get("type") == "rate_limit_event")
         self.assertEqual(quota["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"], 0.0)
+        self.assertEqual(quota["timestamp"], exhausted_timestamp + 1)
+        self.assertIn('"t0_source":"t0-fake-account-quota-not-t1-t2"', recovery["stdout"])
 
     def test_external_exhaustion_can_resume_after_harvest_recovery_was_gated(self):
         port = FakePort()

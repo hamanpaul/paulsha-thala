@@ -22,11 +22,17 @@ ZERO_USAGE = json.dumps({
 EXTERNAL_EXHAUSTION_GOAL = "T0 external exhaustion probe"
 EXHAUSTION_RELEASE = "/claim/m5-t0/external-exhaustion-release"
 RECOVERY_RELEASE = "/claim/m5-t0/external-recovery-release"
+# Explicit ordered timestamps let harvest distinguish the fake recovery event
+# from an older concurrent observation; both remain inside the fake reset window.
+FAKE_EXHAUSTION_EVENT_UNIX = 1_800_000_000
+FAKE_RECOVERY_EVENT_UNIX = FAKE_EXHAUSTION_EVENT_UNIX + 1
 
 
 def _quota_event(*, exhausted: bool) -> str:
     """A harvested, source-marked fake account observation for the isolated T0 run."""
     event = {
+        "timestamp": (FAKE_EXHAUSTION_EVENT_UNIX if exhausted
+                      else FAKE_RECOVERY_EVENT_UNIX),
         "type": "rate_limit_event",
         "rate_limit_info": {
             # Harvest persists the quota window while the fake job still exits

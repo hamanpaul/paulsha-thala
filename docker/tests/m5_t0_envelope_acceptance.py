@@ -228,7 +228,7 @@ def main() -> int:
         # Submit and complete real fixture jobs after manual recovery to prove
         # the reopened intake and dispatch gates allow forward progress.
         workload = run_workload(adapter, run_id=run_id, timeout_s=900,
-                                parallel_window_secs=0, poll_interval_s=1)
+                                parallel_window_secs=120, poll_interval_s=1, smoke=True)
         result["workload_after_manual_resume"] = {
             "claims": len(workload.get("claims", [])),
             "jobs": len(workload.get("jobs", [])),

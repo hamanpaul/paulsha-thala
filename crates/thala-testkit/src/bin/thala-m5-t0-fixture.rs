@@ -7,9 +7,10 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use thala_testkit::m5_t0_evidence;
 use thala_testkit::m5_t0_readiness::{material, readback, seed};
 
-const USAGE: &str = "usage: thala-m5-t0-fixture material --run-root DIR --config FILE | seed-readiness --db FILE --run-root DIR < raw.json | readback --db FILE --run-root DIR | seed-readiness --db /state/state.db --state-mountpoint PATH < raw.json | readback --db /state/state.db --state-mountpoint PATH";
+const USAGE: &str = "usage: thala-m5-t0-fixture material --run-root DIR --config FILE | {seed-readiness|readback|evidence-material|seed-evidence} --db FILE --run-root DIR | {seed-readiness|readback|evidence-material|seed-evidence} --db /state/state.db --state-mountpoint PATH (seed commands read source-marked JSON from stdin)";
 
 fn main() -> ExitCode {
     match run() {
@@ -46,13 +47,16 @@ fn run() -> Result<Value, (u8, String)> {
             let now = u64::try_from(now).map_err(|_| (4, "觀測時間溢位".into()))?;
             material(&config, now).map_err(|error| (3, error))
         }
-        Some(command @ ("seed-readiness" | "readback")) => {
+        Some(command @ ("seed-readiness" | "readback" | "evidence-material" | "seed-evidence")) => {
             let (path, run_root, state_mountpoint) =
                 parse_db_args(&args[1..]).map_err(|error| (2, error))?;
             let path = check_disposable_db(&path, run_root.as_deref(), state_mountpoint.as_deref())
                 .map_err(|error| (3, error))?;
             if command == "readback" {
                 return readback(&path).map_err(|error| (4, error));
+            }
+            if command == "evidence-material" {
+                return m5_t0_evidence::material(&path).map_err(|error| (3, error));
             }
             let mut bytes = Vec::new();
             io::stdin()
@@ -64,7 +68,11 @@ fn run() -> Result<Value, (u8, String)> {
             }
             let input =
                 serde_json::from_slice(&bytes).map_err(|_| (3, "原始觀測格式錯誤".into()))?;
-            seed(&path, &input).map_err(|error| (3, error))
+            if command == "seed-evidence" {
+                m5_t0_evidence::seed(&path, &input).map_err(|error| (3, error))
+            } else {
+                seed(&path, &input).map_err(|error| (3, error))
+            }
         }
         _ => Err((2, USAGE.into())),
     }

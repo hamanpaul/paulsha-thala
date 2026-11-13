@@ -70,9 +70,31 @@ def lane_signoffs(base: list[dict], report: dict) -> list[dict]:
                   "subject_ref": lane["lane_id"], "note": SOURCE,
                   "signed_date": "2026-11-13"}
         matching = [row for row in records if row["signoff_id"] == record["signoff_id"]]
-        if matching and matching != [record]:
-            raise EvidenceError("a signoff ID is already bound to another fixture subject")
-        if not matching:
+        if len(matching) > 1:
+            raise EvidenceError("a signoff ID is duplicated in the fixture")
+        if matching and matching[0] != record:
+            existing = matching[0]
+            scenario = re.fullmatch(r"so-t0-fake-(inj-\d{2})", record["signoff_id"])
+            scenario_ref = scenario.group(1).upper() if scenario else None
+            is_fixture_scenario = (
+                scenario_ref is not None
+                and existing.get("subject") == "lane_open"
+                and existing.get("subject_ref") == scenario_ref
+                and "T0 fake 彩排素材，非 T1/T2 實證" in existing.get("note", "")
+                and f"故障注入 {scenario_ref}" in existing.get("note", "")
+                and existing.get("signed_date") == record["signed_date"]
+            )
+            already_bound = (
+                existing.get("subject") == "lane_open"
+                and existing.get("subject_ref") == record["subject_ref"]
+                and existing.get("note", "").endswith("; T0 lane binding=" + record["subject_ref"])
+            )
+            if is_fixture_scenario:
+                existing["subject_ref"] = record["subject_ref"]
+                existing["note"] += "; T0 lane binding=" + record["subject_ref"]
+            elif not already_bound:
+                raise EvidenceError("a signoff ID is already bound to another fixture subject")
+        elif not matching:
             records.append(record)
     return records
 

@@ -210,10 +210,11 @@ pub fn seed(db: &Path, input: &Value) -> Result<Value, String> {
     let connection =
         thala_store::connection::open_checked(db, &range, true).map_err(store_error)?;
     let existing = facts::load_isolation_probes(&connection).map_err(store_error)?;
-    for probe in &probes {
-        if !existing.contains(probe) {
-            write::record_isolation_probe(&connection, probe).map_err(store_error)?;
-        }
+    for probe in missing_probes(&existing, &probes) {
+        // The store's immutable primary key is (job, attempt, checkpoint). A normal
+        // product probe may have a different attempts count from our external sample;
+        // keep that validated row instead of trying to INSERT the same key again.
+        write::record_isolation_probe(&connection, probe).map_err(store_error)?;
     }
     let existing = facts::load_egress_samples(&connection).map_err(store_error)?;
     let new_samples: Vec<_> = samples
@@ -225,6 +226,24 @@ pub fn seed(db: &Path, input: &Value) -> Result<Value, String> {
         json!({"source": SOURCE, "seeded_samples": new_samples.len(),
         "witness_findings": facts::mutation_audit_findings(&connection).map_err(store_error)?}),
     )
+}
+
+fn same_isolation_probe_key(left: &IsolationProbeRecord, right: &IsolationProbeRecord) -> bool {
+    left.job == right.job && left.checkpoint == right.checkpoint
+}
+
+fn missing_probes<'a>(
+    existing: &[IsolationProbeRecord],
+    generated: &'a [IsolationProbeRecord],
+) -> Vec<&'a IsolationProbeRecord> {
+    generated
+        .iter()
+        .filter(|probe| {
+            !existing
+                .iter()
+                .any(|row| same_isolation_probe_key(row, probe))
+        })
+        .collect()
 }
 
 fn store_error(_: thala_store::connection::StoreError) -> String {
@@ -281,5 +300,29 @@ mod tests {
         assert!(observations(&[jobs[0].clone(), jobs[0].clone()], &resolutions, 100).is_err());
         assert!(observations(&jobs, &json!([]), 100).is_err());
         assert!(seed(Path::new("missing.db"), &json!({"verdict": "clean"})).is_err());
+    }
+
+    #[test]
+    fn t0_seed_reuses_existing_probe_by_primary_key_and_is_repeatable() {
+        let (jobs, resolutions) = inputs();
+        let generated: Vec<IsolationProbeRecord> = serde_json::from_value(
+            observations(&jobs, &resolutions, 100).unwrap()["isolation_probes"].clone(),
+        )
+        .unwrap();
+        let mut existing = generated[0].clone();
+        existing.attempts = 3;
+        existing.denied = 3;
+
+        let to_insert = missing_probes(&[existing.clone()], &generated);
+        assert_eq!(
+            to_insert.len(),
+            1,
+            "only the missing checkpoint is inserted"
+        );
+        assert!(same_isolation_probe_key(to_insert[0], &generated[1]));
+        assert_eq!(existing.attempts, 3, "the product probe remains untouched");
+
+        let after_first_seed = vec![existing, generated[1].clone()];
+        assert!(missing_probes(&after_first_seed, &generated).is_empty());
     }
 }

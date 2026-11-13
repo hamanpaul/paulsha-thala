@@ -56,6 +56,32 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             lane_signoffs(rows, self.report)
 
+    def test_real_t0_inj01_fixture_signoff_is_rebound_to_product_fault_lane(self):
+        fixture = Path(__file__).resolve().parent / "fixtures/m5-t0/signoffs.json"
+        original = json.loads(fixture.read_bytes())
+        scenario = next(row for row in original if row["signoff_id"] == "so-t0-fake-inj-01")
+        self.assertEqual((scenario["subject"], scenario["subject_ref"]), ("lane_open", "INJ-01"))
+
+        # This is the JSON shape emitted by the product cohort report after the formal
+        # fault driver has opened its INJ-01 lane with the scenario signoff ID.
+        raw_product_report = json.loads(json.dumps({
+            "freeze": self.freeze["freeze_digest"],
+            "items": [{"item": self.pair}],
+            "lanes": [[{"signoff": "so-t0-fake-inj-01", "lane_id": "fault-lane-9"}, []]],
+        }))
+        bound = lane_signoffs(original, raw_product_report)
+        actual = next(row for row in bound if row["signoff_id"] == "so-t0-fake-inj-01")
+        self.assertEqual(actual["subject_ref"], "fault-lane-9")
+        self.assertTrue(actual["note"].startswith(scenario["note"] + "; T0 lane binding="))
+        self.assertEqual(bound, lane_signoffs(bound, raw_product_report))
+
+        conflicting_fixture = json.loads(json.dumps(original))
+        conflicting = next(row for row in conflicting_fixture
+                           if row["signoff_id"] == "so-t0-fake-inj-01")
+        conflicting["subject_ref"] = "INJ-02"
+        with self.assertRaises(EvidenceError):
+            lane_signoffs(conflicting_fixture, raw_product_report)
+
     def test_foreign_runtime_refused_before_docker(self):
         def forbidden():
             self.fail("foreign runtime must not reach Docker")
@@ -114,15 +140,19 @@ class EvidenceTests(unittest.TestCase):
         config = self.root / "host/config"
         bundle = config / "m5-exit"
         bundle.mkdir(parents=True)
+        fixture_signoffs = json.loads((Path(__file__).resolve().parent
+                                       / "fixtures/m5-t0/signoffs.json").read_bytes())
         for name, value in {"freeze.json": self.freeze, "price-table.json": {},
-                            "issues.json": self.issues, "signoffs.json": []}.items():
+                            "issues.json": self.issues, "signoffs.json": fixture_signoffs}.items():
             (bundle / name).write_bytes(json_bytes(value))
         runtime = SimpleNamespace(name="thala-m5-t0-unit-runtime", run_id="unit", config_dir=config,
                                   run_root=self.root, image_id="sha256:fixture", source_tree="c" * 40,
                                   docker_env=env, temporary_environment=lambda: {})
         adapter = SimpleNamespace(runtime=runtime, _verify=lambda: None)
         raw = {"source": SOURCE, "freeze": self.freeze["freeze_digest"], "host_events": []}
-        checkout = prepare_checkout(adapter, self.report, raw=raw)
+        report = dict(self.report)
+        report["lanes"] = [[{"signoff": "so-t0-fake-inj-01", "lane_id": "fault-lane-9"}, []]]
+        checkout = prepare_checkout(adapter, report, raw=raw)
         head = subprocess.check_output(["git", "-C", str(checkout), "log", "-1", "--format=%ae %P"], env=env).decode().strip()
         self.assertEqual(head, OWNER_EMAIL + " " + self.freeze["base_commit"])
         branch = subprocess.check_output(["git", "-C", str(checkout), "branch", "--show-current"], env=env).decode().strip()
@@ -131,8 +161,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(any((out / name).exists() for name in FINAL_FILES))
         self.assertFalse((out / "egress/summary.json").exists())
         self.assertFalse((out / "uid-recheck.json").exists())
+        checkout_signoffs = json.loads((out / "signoffs.json").read_bytes())
+        inj01 = next(row for row in checkout_signoffs if row["signoff_id"] == "so-t0-fake-inj-01")
+        self.assertEqual(inj01["subject_ref"], "fault-lane-9")
+        self.assertIn("T0 lane binding=fault-lane-9", inj01["note"])
         with self.assertRaises(EvidenceError):
-            prepare_checkout(adapter, self.report, raw=raw)
+            prepare_checkout(adapter, report, raw=raw)
 
     def final_files(self):
         # Unit-only artifact to exercise digest verification, never claimed as product output.

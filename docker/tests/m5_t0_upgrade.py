@@ -5,9 +5,9 @@ The journey owner supplies an already created Runtime with a J13/J14-installed
 freeze. This module never imports the executable m5_t0_j13_j14.py as a library,
 never seeds successful jobs, and never writes report or RC result files.
 
-Current integration blockers are reported by --check. They must be fixed by the
-owning packages before run_upgrade can reach the formal subset. --self-test runs
-only temporary-file/mocked-process regressions; it is not container acceptance.
+--install-probe runs J13/J14, real install/promote and a deliberately failed
+post-promote step with real drain/rollback. It does not run formal B-11.
+--check reports the remaining mount prerequisites. --self-test is offline only.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ sys.path.insert(0, str(HERE))
 from m5_t0_runtime import Runtime, IsolationError, OWNER_LABEL, RUN_LABEL
 
 SOURCE = "t0-fake-external-observations-not-t1-t2"
+T0_RC_FIXTURES = ["F-SEC2", "m5_wp18_probe_sampler_smoke"]
 TAGS = {"ci-release": "thala-ci-release:t0-08", "ci-test": "thala-ci-test:t0-08",
         "prod": "thala-rc:t0-08"}
 TREE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -154,7 +156,7 @@ def formal_command(images: Images) -> list[str]:
 
 
 def integration_blockers(inspect: dict, host_root: Path) -> list[str]:
-    """Read actual ownership-package interfaces; do not silently change the frozen subset."""
+    """R17 excludes F-EGR8; F-SEC2 still requires actual readonly binds."""
     blockers = []
     mounts = {mount.get("Destination"): mount for mount in inspect.get("Mounts", [])}
     for destination, source in (("/skills", host_root / "skills"),
@@ -163,31 +165,23 @@ def integration_blockers(inspect: dict, host_root: Path) -> list[str]:
         if (mount.get("Type") != "bind" or mount.get("Source") != str(source)
                 or mount.get("RW") is not False):
             blockers.append("Runtime 缺少 F-SEC2 必需唯讀 bind：" + destination)
-    spec = importlib.util.spec_from_file_location("m5_t0_08_fault_gate", HERE / "m5_fault_gate.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    command, _ = module.rc_entry_command("F-SEC2", "release", "test", "prod")
-    if command.count("--volume-map") != 4 or "--host-root" not in command:
-        blockers.append("正式 F-SEC2 dispatcher 未提供四個 volume-map 與 host-root")
-    # egress-capture.sh explicitly requires sudo -n, including a privilege probe.
-    capture = (ROOT / "scripts/container/thala-ctl.d/egress-capture.sh").read_text()
-    if re.search(r"\bsudo\s+-n\b", capture):
-        blockers.append("F-EGR8 正式 capture 需要 sudo；T0 禁令尚無例外裁決")
-    # The F-EGR8 entry also invokes the three-image F-ISO11 acceptance helper.
-    # Its current docker run probes are unnamed; the T0 namespace change here
-    # cannot authorize those resources in another package's file.
-    image_checks = (ROOT / "crates/thala-daemon/tests/m5_dockerfile_lint.rs").read_text()
-    start = image_checks.index("fn verify_real_container_images()")
-    end = image_checks.index("\n#[test]", start)
-    if '"--name"' not in image_checks[start:end]:
-        blockers.append("F-EGR8 的 F-ISO11 image probes 尚未命名／登記 T0 資源")
     return blockers
+
+
+def sibling_templates() -> dict:
+    fixtures = HERE / "fixtures/m5-t0"
+    templates = {key: read_json(fixtures / name) for key, name in (
+        ("freeze", "freeze-template.json"), ("price_table", "price-table.json"),
+        ("signoffs", "signoffs.json"))}
+    # Override before the generator computes the digest; never edit an installed freeze.
+    templates["freeze"]["rc_subset_fixtures"] = list(T0_RC_FIXTURES)
+    return templates
 
 
 class Upgrade:
     """Compose with the journey's J13/J14 and real workload/finalizer adapters.
 
-    The caller owns Runtime.create/cleanup. On failure this adapter closes intake,
+    The caller owns Runtime.create/cleanup. On failure this adapter drains dispatch,
     rolls back if promotion was attempted, and preserves Runtime's R11 snapshots.
     The caller must still treat any cleanup error as FAIL.
     """
@@ -210,14 +204,18 @@ class Upgrade:
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
                         XDG_CONFIG_HOME=str(runtime.home / ".config"),
                         XDG_CACHE_HOME=str(runtime.home / ".cache"), TMPDIR=str(runtime.run_root),
-                        THALA_M5_EXIT_DIR=str(self.exit_dir), THALA_M5_T0_RUN_ID=runtime.run_id)
+                        THALA_M5_EXIT_DIR=str(self.exit_dir), THALA_M5_T0_RUN_ID=runtime.run_id,
+                        THALA_M5_T0_HOST_ROOT=str(runtime.host_root),
+                        THALA_M5_T0_VOLUME_MAP=json.dumps({"thala-" + kind: name
+                                                         for kind, name in runtime.volumes.items()}))
         # Do not turn an inherited scenario (even empty) into a formal run by dropping it.
         if "THALA_M5_RC_SCENARIO" in os.environ:
             raise Refused("執行前須確認 THALA_M5_RC_SCENARIO 未設定")
 
-    def command(self, argv, *, timeout=180, check=True):
-        result = subprocess.run([str(arg) for arg in argv], cwd=self.runtime.run_root,
-                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+    def command(self, argv, *, timeout=180, check=True, stdin=None, env=None, cwd=None):
+        result = subprocess.run([str(arg) for arg in argv], cwd=cwd or self.runtime.run_root,
+                                env=env or self.env, input=stdin,
+                                **({"stdin": subprocess.DEVNULL} if stdin is None else {}), capture_output=True,
                                 text=True, timeout=timeout, check=False)
         with self.log.open("a", encoding="utf-8") as log:
             log.write(json.dumps({"argv": [str(arg) for arg in argv], "returncode": result.returncode,
@@ -239,9 +237,13 @@ class Upgrade:
         deadline = time.monotonic() + timeout
         while True:
             state = self.status()
+            settled = (state.get("promotion") == "healthy" if healthy else
+                       state.get("promotion") in (None, "healthy", "rolled_back"))
             if (state.get("current") == release and state.get("schema_version") == schema
-                    and (not healthy or state.get("promotion") == "healthy")):
+                    and settled):
                 return state
+            if healthy and state.get("promotion") == "rolled_back":
+                raise Refused("新 Core 未通過健康判定，產品已自動回滾")
             if time.monotonic() >= deadline:
                 raise Refused("release 未在時限內收斂")
             time.sleep(1)
@@ -278,6 +280,53 @@ class Upgrade:
             if name in runtime.registered_containers:
                 runtime.remove_container(name)
 
+    def install(self, images: Images, before: dict) -> tuple[str, str]:
+        path, sha = self.stage_candidate(images)
+        release = sha[:16]
+        if release == before["current"]:
+            raise Refused("candidate binary 與目前 release 相同")
+        self.ctl("release", "install", "--from", path, "--expect-source-tree", images.tree)
+        installed = self.status().get("installed", [])
+        matches = [row for row in installed if row.get("release") == release and row.get("sha256") == sha]
+        if len(matches) != 1 or matches[0].get("compatibility") != "hot_switch":
+            raise Refused("J23 只接受相容且無 migration 的不同 binary")
+        return release, sha
+
+    def promote(self, release: str, sha: str, before: dict) -> dict:
+        self.ctl("release", "promote", "build-" + release, "--approve-sha256", sha)
+        return self.wait_release(release, before["schema_version"], healthy=True)
+
+    def recover(self, before: dict, *, promotion_attempted: bool, observe: Callable | None = None) -> list[str]:
+        errors = []
+        try:
+            self.ctl("drain", "--reason", "operator", "--wait", "--timeout", "30")
+        except Exception as error:
+            errors.append("停派未確認：" + str(error))
+        if promotion_attempted:
+            try:
+                # An already completed automatic rollback may refuse a second
+                # request. The read-back current/schema is authoritative.
+                self.ctl("release", "rollback", check=False)
+                self.wait_release(before["current"], before["schema_version"], healthy=False)
+            except Exception as error:
+                errors.append("回滾未確認：" + str(error))
+            # A successful release rollback reopens its drain gates. This
+            # failed sibling must remain stopped after rollback has settled.
+            try:
+                self.ctl("drain", "--reason", "operator", "--wait", "--timeout", "30")
+            except Exception as error:
+                errors.append("回滾後停派未確認：" + str(error))
+        if observe is not None:
+            try:
+                observe()
+            except Exception as error:
+                errors.append("復原讀回未確認：" + str(error))
+        capture_errors = self.runtime._save_failure_evidence()
+        if capture_errors:
+            self.runtime.preserve_volumes_on_cleanup = True
+        errors.extend(capture_errors)
+        return errors
+
     def run(self, *, after_promote: Callable, finalize: Callable) -> dict:
         """Callbacks run true workload and the true finalizer; neither may seed outcomes.
 
@@ -293,27 +342,18 @@ class Upgrade:
         previous = re.search(r"\brc_build_id=([0-9a-f]{64})\b", freeze)
         if previous is None:
             raise Refused("先以 T0-03 J13/J14 安裝 sibling freeze")
+        if not freeze.rstrip().endswith("rc_subset_fixtures=" + ",".join(T0_RC_FIXTURES)):
+            raise Refused("sibling freeze 必須在產生時採用 R17 T0 子集")
         images = pin_images(runtime, previous.group(1))
         blockers = integration_blockers(runtime.inspect(), runtime.host_root)
         if blockers:
             raise Refused("；".join(blockers))
-        # Until the prerequisite owners fix their interfaces, the guard above stops here.
-        # In particular, no sudo command or partially scoped formal subset is executed.
         self.env["THALA_M5_PROD_IMAGE"] = images.prod
         promotion_attempted = False
         try:
-            path, sha = self.stage_candidate(images)
-            release = sha[:16]
-            if release == before["current"]:
-                raise Refused("candidate binary 與目前 release 相同")
-            self.ctl("release", "install", "--from", path, "--expect-source-tree", images.tree)
-            installed = self.status().get("installed", [])
-            matches = [row for row in installed if row.get("release") == release and row.get("sha256") == sha]
-            if len(matches) != 1 or matches[0].get("compatibility") != "hot_switch":
-                raise Refused("J23 只接受相容且無 migration 的不同 binary")
+            release, sha = self.install(images, before)
             promotion_attempted = True
-            self.ctl("release", "promote", "build-" + release, "--approve-sha256", sha)
-            self.wait_release(release, before["schema_version"], healthy=True)
+            self.promote(release, sha, before)
             command = formal_command(images)
             result_path = self.exit_dir / "rc-subset" / (images.build + ".json")
             if result_path.exists() or result_path.is_symlink():
@@ -337,32 +377,272 @@ class Upgrade:
                     "previous_build": previous.group(1), "claim": claim, "job": job,
                     "report": str(report_path)}
         except BaseException as original:
-            errors = []
-            try:
-                self.ctl("intake", "close")
-            except Exception as error:
-                errors.append("停線未確認：" + str(error))
-            if promotion_attempted:
-                try:
-                    self.ctl("release", "rollback")
-                    self.wait_release(before["current"], before["schema_version"], healthy=False)
-                except Exception as error:
-                    errors.append("回滾未確認：" + str(error))
-            errors.extend(runtime._save_failure_evidence())
+            errors = self.recover(before, promotion_attempted=promotion_attempted)
             if errors:
                 raise Refused(str(original) + "；" + "；".join(errors)) from original
             raise
 
 
+def prepare_sibling(upgrade: Upgrade) -> dict:
+    """T0-03's J13/J14 protocol, with this sibling's R17 generator input.
+
+    Only external readiness observations are fake. The host preflight, container
+    preflight, freeze digest and install all use their normal product entries.
+    """
+    r = upgrade.runtime
+    command = upgrade.command
+
+    def save(name, value):
+        (r.run_root / name).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+    def dex(args, *, stdin=None, user="thala-core", check=True):
+        r.verify_runtime_inspect()
+        return command([r.docker, "exec", "-i", "--user", user,
+                        "-e", "THALA_CONTAINER=" + r.name,
+                        "-e", "THALA_CONFIG=/etc/thala/daemon.json", r.name, *args], stdin=stdin, check=check)
+
+    inspected = r.inspect()
+    save("runtime-inspect.json", inspected)
+    mountpoint = next(m["Source"] for m in inspected["Mounts"] if m.get("Destination") == "/state")
+    config = json.loads(dex(["cat", "/opt/thala/daemon.default.json"], user="0").stdout)
+    config["judgment_providers"][0]["monthly_cost_cap_micros"] = "unlimited"
+    (r.config_dir / "daemon.json").write_text(json.dumps(config))
+    (r.config_dir / "daemon.json").chmod(0o644)
+    repo = r.run_root / "repo"
+    repo.mkdir()
+    archive = r.run_root / "source.tar"
+    with archive.open("wb") as output:
+        subprocess.run(["git", "archive", r.source_tree], cwd=ROOT,
+                       env=upgrade.env, stdout=output, check=True)
+    command(["tar", "-xf", archive, "-C", repo])
+    git_env = dict(upgrade.env, GIT_AUTHOR_NAME="T0 fixture", GIT_COMMITTER_NAME="T0 fixture",
+                   GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+
+    def git(*args):
+        return command(["git", "-C", repo, *args], env=git_env).stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    git("add", ".")
+    git("commit", "-qm", "T0 sibling fixture base")
+    if git("rev-parse", "HEAD^{tree}") != r.source_tree:
+        raise Refused("fixture repo tree 與 baseline image 不符")
+    git("checkout", "-qb", "flaky")
+    git("commit", "--allow-empty", "-qm", "T0 fake flaky prerequisite")
+    git("checkout", "-q", "main")
+    git("merge", "--no-ff", "-qm", "Merge m5-flaky-carryover WP-F", "flaky")
+    tip = git("rev-parse", "HEAD")
+    for branch in ("m5-trial", "m5-inject"):
+        git("branch", branch, tip)
+    # A freshly initialized fixture has no worktrees directory. The daemon's
+    # normal root_git_layout_valid check requires this owned, non-writable Git
+    # metadata before it can choose uid_separated rather than observe mode.
+    (repo / ".git/worktrees").mkdir(mode=0o755)
+    dex(["test", "-d", "/git"], user="0")
+    command([r.docker, "cp", repo, r.name + ":/git/"])
+    dex(["chown", "-R", "thala-core:thala-core", "/git/repo"], user="0")
+    command([ROOT / "scripts/container/thala-ctl", "reload"])
+    r.initialize()
+    deadline = time.monotonic() + 60
+    while True:
+        status = dex(["cat", "/state/daemon-ready.json"], user="0", check=False)
+        ready_runtime = json.loads(status.stdout) if status.returncode == 0 else {}
+        if ready_runtime.get("isolation") == "uid_separated":
+            save("daemon-readiness.json", ready_runtime)
+            break
+        if time.monotonic() >= deadline:
+            raise Refused("fixture Git 初始化後 daemon 仍不是 uid_separated")
+        time.sleep(1)
+    templates = sibling_templates()
+    save("generator-input.json", templates)
+    bundle = json.loads(dex(["/usr/local/libexec/thala-m5-fake-freeze", "--repo-dir", "/git/repo",
+                             "--config", "/etc/thala/daemon.json", "--preflight-stamp", "20000101T000000Z"],
+                            stdin=json.dumps(templates)).stdout)
+    if bundle["freeze.json"]["rc_subset_fixtures"] != T0_RC_FIXTURES:
+        raise Refused("generator 沒有保留 R17 子集")
+    bind = r.config_dir / "m5-exit"
+    bind.mkdir()
+    upgrade.exit_dir.mkdir(parents=True)
+    for name, body in bundle.items():
+        for folder in (upgrade.exit_dir, bind):
+            (folder / name).write_text(json.dumps(body))
+    fixture_root = "/tmp/thala-m5-t0-" + r.run_id
+    dex(["mkdir", "-p", fixture_root])
+    dex(["cp", "/etc/thala/daemon.json", fixture_root + "/daemon.json"])
+    fixture = "/usr/local/libexec/thala-m5-t0-fixture"
+    raw = json.loads(dex([fixture, "material", "--run-root", fixture_root,
+                          "--config", fixture_root + "/daemon.json"]).stdout)
+    save("raw.json", raw)
+    db_args = ["--db", "/state/state.db", "--state-mountpoint", mountpoint]
+    seeded = json.loads(dex([fixture, "seed-readiness", *db_args], stdin=json.dumps(raw)).stdout)
+    if seeded["freezes"] or seeded["witness_findings"]:
+        raise Refused("readiness seed 污染 freeze／witness")
+    save("readiness-seed.json", seeded)
+    obs = raw["host_observations"]
+    for name, sentinel in (("jev/key", "t0-fake-jev-sentinel"),
+                           ("pi/vertex-key", "AIza" + "T0FakeVertexSentinelForOfflineOnly000")):
+        path = r.host_root / "creds" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(sentinel)
+        path.chmod(0o600)
+    egress = r.host_root / "audit/egress"
+    egress.mkdir(parents=True)
+    (r.host_root / "audit/disk-guard.json").write_text(json.dumps(obs["disk_guard_record"]))
+    (egress / "none.jsonl").write_text("".join(json.dumps(e) + "\n" for e in obs["egress_events"]))
+    p90 = r.home / "prj_pri/thala-model-eval/v1/p90.json"
+    p90.parent.mkdir(parents=True)
+    p90.write_text(json.dumps({k: obs[k] for k in ("jobs_per_item_p90", "tokens_per_job_p90")}))
+    gh = read_json(HERE / "fixtures/m5-t0/gh-fixture.json")
+    gh["commits"]["m5-trial"] = tip
+    save("gh-fixture.json", gh)
+    bin_dir = r.run_root / "bin"
+    bin_dir.mkdir()
+    shutil.copyfile(HERE / "fixtures/m5-t0/fake_gh.py", bin_dir / "gh")
+    (bin_dir / "crontab").write_text('#!/bin/sh\nprintf "%s\\n" "*/5 * * * * THALA_HOST_ROOT=$THALA_HOST_ROOT thala-ctl disk-guard"\n')
+    save("transport.json", {"docker": shutil.which(r.docker), "docker_env": r.docker_env, "name": r.name})
+    # Same explicit fake-host transport as T0-03. Ordinary exec goes to the real
+    # run container; it never emits readiness verdicts or successful job facts.
+    (bin_dir / "docker").write_text('''#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ['T0_ROOT'])
+info = json.loads((root/'transport.json').read_text())
+a = sys.argv[1:]
+with (root/'host-docker-calls.jsonl').open('a') as log: log.write(json.dumps(a)+'\\n')
+if a[:1] == ['exec']:
+    if info['name'] not in a: raise SystemExit('foreign container refused')
+    if '# WP18_JUDGMENT_HOST_FACTS' in ' '.join(a):
+        raw = json.loads((root/'raw.json').read_text())['host_observations']
+        print(json.dumps({k:raw[k] for k in ('judgment_endpoint_strict','judgment_uid_present','judgment_proxy_uid_present','judgment_proxy_running')}))
+        sys.exit(0)
+    if 'trial preflight --format json' in ' '.join(a):
+        text = sys.stdin.read()
+        (root/'host-facts.json').write_text(text)
+        sys.exit(subprocess.run([info['docker'],*a],input=text,text=True,env=info['docker_env']).returncode)
+elif a[:1] == ['ps']:
+    print(info['name']); sys.exit(0)
+elif a[:2] != ['image','inspect']:
+    raise SystemExit('unexpected docker operation refused')
+sys.exit(subprocess.run([info['docker'],*a],env=info['docker_env']).returncode)
+''')
+    for path in bin_dir.iterdir():
+        path.chmod(0o755)
+    host_env = dict(upgrade.env, PATH=str(bin_dir) + ":" + r.docker_env["PATH"],
+                    THALA_IMAGE=r.image_id, THALA_HOST_DISK_PATHS=str(r.run_root),
+                    THALA_TEST_FREE_BYTES=str(obs["disk_available_bytes"]), T0_ROOT=str(r.run_root),
+                    GH_TOKEN="t0-fake-github-sentinel", THALA_FAKE_GH_SCENARIO="m5-t0:" + r.run_id,
+                    THALA_FAKE_GH_LOG=str(r.run_root / "gh-calls.jsonl"),
+                    M5_T0_FAKE_GH_FIXTURE=str(r.run_root / "gh-fixture.json"))
+    command([ROOT / "scripts/container/thala-ctl", "m5", "preflight"], env=host_env)
+    latest = sorted(upgrade.exit_dir.glob("preflight-*.json"))[-1]
+    ready = read_json(latest)
+    cli = json.loads(dex(["thala", "trial", "preflight", "--format", "json"],
+                         stdin=(r.run_root / "host-facts.json").read_text()).stdout)
+    if (not ready["ready"] or not cli["ready"] or len(ready["checks"]) != 18
+            or latest.read_bytes() != (bind / latest.name).read_bytes()):
+        raise Refused("J13 host／container preflight 未通過或證據不同")
+    save("cli-readiness.json", cli)
+    upgrade.ctl("trial", "freeze", "install", "--file", "/etc/thala/m5-exit/freeze.json")
+    readback = json.loads(dex([fixture, "readback", *db_args]).stdout)
+    save("j14-readback.json", readback)
+    if (len(readback["freezes"]) != 1 or readback["witness_findings"]
+            or readback["freezes"][0][0]["freeze_digest"] != bundle["freeze.json"]["freeze_digest"]):
+        raise Refused("J14 freeze digest／witness 讀回不符")
+    return bundle["freeze.json"]
+
+
+def install_probe(args) -> int:
+    """Partial acceptance only: formal B-11 and a build cohort remain required."""
+    if "THALA_M5_RC_SCENARIO" in os.environ:
+        raise Refused("執行前須確認 THALA_M5_RC_SCENARIO 未設定")
+    runtime = Runtime(args.run_id, temp_root=args.temp_root, image=args.baseline_image)
+    result = {"source": SOURCE, "scope": "J13-J14-install-promote-failure-rollback-only",
+              "passed": False, "formal_b11_executed": False, "run_id": runtime.run_id}
+    artifact = ROOT / "target/m5-t0-08" / (args.run_id + ".json")
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    upgrade = None
+    before = None
+    promotion_attempted = False
+    recovered = False
+    created = False
+    try:
+        runtime.create()
+        created = True
+        upgrade = Upgrade(runtime, main_run_id=args.main_run_id,
+                          exit_dir=runtime.run_root / "docs/m5-exit")
+        result["run_root"] = str(runtime.run_root)
+        freeze = prepare_sibling(upgrade)
+        before = upgrade.status()
+        result["before"] = before
+        images = pin_images(runtime, freeze["rc_build_id"])
+        result["images"] = {"tree": images.tree, "release": images.release,
+                            "test": images.test, "prod": images.prod}
+        release, sha = upgrade.install(images, before)
+        result["installed"] = upgrade.status()
+        promotion_attempted = True
+        result["promoted"] = upgrade.promote(release, sha, before)
+        result["build"] = images.build
+        result["freeze_digest"] = freeze["freeze_digest"]
+        # Deliberate downstream failure, not a forged RC-subset result. Record
+        # stopped dispatch and rollback status before the R11 snapshot stops Core.
+        result["injected_failure"] = "T0 post-promote downstream step refused"
+        def observe_recovery():
+            result["drain_status"] = ctl_json(upgrade.ctl("drain", "status", "--json").stdout)
+            if not any(g["reason"] == "drain" and g.get("closed_seq") is None
+                       for g in result["drain_status"]["gates"]):
+                raise Refused("失敗後 Drain gate 未關閉派工")
+            result["rolled_back"] = upgrade.status()
+            result["freeze_after"] = upgrade.ctl("trial", "freeze", "status").stdout
+            if freeze["freeze_digest"] not in result["freeze_after"]:
+                raise Refused("回滾後 installed freeze 不同")
+            result["remaining_b11_blockers"] = integration_blockers(runtime.inspect(), runtime.host_root)
+        errors = upgrade.recover(before, promotion_attempted=True, observe=observe_recovery)
+        recovered = True
+        result["recovery_errors"] = errors
+        if errors:
+            raise Refused("；".join(errors))
+        result["passed"] = True
+    except BaseException as error:
+        result["error"] = str(error)
+        if recovered:
+            pass  # recover already captured the stopped runtime and any errors.
+        elif upgrade is not None and before is not None:
+            result["recovery_errors"] = upgrade.recover(before, promotion_attempted=promotion_attempted)
+        elif created:
+            result["failure_capture_errors"] = runtime._save_failure_evidence()
+            if result["failure_capture_errors"]:
+                runtime.preserve_volumes_on_cleanup = True
+    finally:
+        result["cleanup_errors"] = runtime.cleanup()
+        result["registered_containers_remaining"] = runtime.registered_containers
+        result["registered_volumes_remaining"] = runtime.registered_volumes
+        if result["cleanup_errors"] or runtime.registered_containers or runtime.registered_volumes:
+            result["passed"] = False
+        artifact.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["passed"] else 1
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="唯讀查核目前整合前置（不建立容器）")
-    parser.add_argument("--self-test", action="store_true")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--check", action="store_true", help="唯讀查核目前整合前置（不建立容器）")
+    modes.add_argument("--self-test", action="store_true")
+    modes.add_argument("--install-probe", action="store_true")
+    parser.add_argument("--run-id")
+    parser.add_argument("--main-run-id", default="main")
+    parser.add_argument("--temp-root", type=Path)
+    parser.add_argument("--baseline-image", default="thala-ci-test:t0-03")
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.check:
-        parser.error("使用 --check 或 --self-test；真場次由 journey owner 傳入已安裝 freeze 的 Runtime")
+    if args.install_probe:
+        if not args.run_id or args.temp_root is None:
+            parser.error("--install-probe 需要 --run-id 與 HOME 外的隔離 --temp-root")
+        if (not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", args.run_id)
+                or args.run_id == args.main_run_id):
+            parser.error("需要獨立且僅含英數與連字號的 sibling run_id")
+        if "THALA_M5_RC_SCENARIO" in os.environ:
+            parser.error("THALA_M5_RC_SCENARIO 必須完全未設定")
+        return install_probe(args)
     # Inspect the Runtime contract without running create or any Docker operation.
     missing = integration_blockers({"Mounts": []}, Path("/tmp/thala-m5-t0-08-check/host"))
     print(json.dumps({"source": SOURCE, "scope": "interface-check-only; no container inspected",
@@ -442,6 +722,60 @@ def self_test() -> int:
             self.assertEqual(command[-3:], ["--rc-subset", "--build", self.build])
             self.assertNotIn("--case", command)
 
+        def test_r17_override_is_before_generator_and_shared_template_unchanged(self):
+            path = HERE / "fixtures/m5-t0/freeze-template.json"
+            original = path.read_bytes()
+            templates = sibling_templates()
+            self.assertEqual(templates["freeze"]["rc_subset_fixtures"], T0_RC_FIXTURES)
+            self.assertNotIn("F-EGR8", templates["freeze"]["rc_subset_fixtures"])
+            self.assertEqual(path.read_bytes(), original)
+
+        def test_wrong_frozen_subset_refused_before_install(self):
+            upgrade = self.adapter()
+            upgrade.ctl.return_value.stdout = upgrade.ctl.return_value.stdout.replace(
+                ",".join(T0_RC_FIXTURES), "F-SEC2,F-EGR8")
+            with self.assertRaisesRegex(Refused, "R17"):
+                upgrade.run(after_promote=Mock(), finalize=Mock())
+            upgrade.stage_candidate.assert_not_called()
+
+        def test_automatic_rollback_cannot_pass_health_wait(self):
+            upgrade = self.adapter()
+            upgrade.status = Mock(return_value={"current": "b" * 16, "schema_version": 6,
+                                                "promotion": "rolled_back"})
+            with self.assertRaisesRegex(Refused, "自動回滾"):
+                Upgrade.wait_release(upgrade, "a" * 16, 6, healthy=True)
+            upgrade.status.assert_called_once()
+
+        def test_rollback_wait_does_not_accept_a_transient_switch(self):
+            upgrade = self.adapter()
+            state = {"current": "b" * 16, "schema_version": 6, "promotion": "switched"}
+            upgrade.status = Mock(side_effect=[state, dict(state, promotion="healthy")])
+            with patch(__name__ + ".time.sleep"):
+                settled = Upgrade.wait_release(upgrade, "b" * 16, 6, healthy=False)
+            self.assertEqual(settled["promotion"], "healthy")
+            self.assertEqual(upgrade.status.call_count, 2)
+
+        def test_recovery_drains_again_after_rollback_settles(self):
+            upgrade = self.adapter()
+            errors = upgrade.recover({"current": "b" * 16, "schema_version": 6},
+                                     promotion_attempted=True)
+            self.assertEqual(errors, [])
+            calls = [call.args for call in upgrade.ctl.call_args_list]
+            drain = ("drain", "--reason", "operator", "--wait", "--timeout", "30")
+            self.assertEqual(calls, [drain, ("release", "rollback"), drain])
+
+        def test_create_refusal_never_snapshots_a_foreign_directory(self):
+            runtime = Mock(run_id="08-foreign", registered_containers={}, registered_volumes={})
+            runtime.create.side_effect = IsolationError("existing foreign root")
+            runtime.cleanup.return_value = []
+            args = argparse.Namespace(run_id=runtime.run_id, temp_root=self.root,
+                                      baseline_image="baseline", main_run_id="main")
+            with patch(__name__ + ".Runtime", return_value=runtime), \
+                 patch(__name__ + ".ROOT", self.root), patch("builtins.print"), \
+                 patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(install_probe(args), 1)
+            runtime._save_failure_evidence.assert_not_called()
+
         def test_pin_rejects_same_build_and_mixed_trees(self):
             runtime = Runtime("08-test", temp_root=self.root, user_home=self.root / "user")
             def inspect(*args):
@@ -497,7 +831,7 @@ def self_test() -> int:
             with patch.dict(os.environ, {}, clear=True):
                 upgrade = Upgrade(runtime, main_run_id="main", exit_dir=runtime.run_root / "docs/m5-exit")
             upgrade.exit_dir.mkdir(parents=True)
-            freeze = "OK\nfreeze=fixture rc_build_id=" + "2" * 64 + " rc_subset_fixtures=F-SEC2"
+            freeze = "OK\nfreeze=fixture rc_build_id=" + "2" * 64 + " rc_subset_fixtures=" + ",".join(T0_RC_FIXTURES)
             upgrade.ctl = Mock(return_value=subprocess.CompletedProcess([], 0, freeze, ""))
             baseline = {"current": "b" * 16, "schema_version": 6}
             installed = dict(baseline, installed=[{"release": "a" * 16, "sha256": "a" * 64,
@@ -522,7 +856,7 @@ def self_test() -> int:
             self.assertEqual(upgrade.ctl.call_args_list[0].args, ("trial", "freeze", "status"))
             self.assertEqual(upgrade.ctl.call_count, 1)
 
-        def test_subset_failure_closes_intake_rolls_back_and_never_runs_workload(self):
+        def test_subset_failure_drains_rolls_back_and_never_runs_workload(self):
             upgrade = self.adapter()
             results = upgrade.exit_dir / "rc-subset"
             results.mkdir()
@@ -537,7 +871,7 @@ def self_test() -> int:
                  patch(__name__ + ".integration_blockers", return_value=[]), self.assertRaises(Refused):
                 upgrade.run(after_promote=after, finalize=finalize)
             calls = [call.args for call in upgrade.ctl.call_args_list]
-            self.assertIn(("intake", "close"), calls)
+            self.assertIn(("drain", "--reason", "operator", "--wait", "--timeout", "30"), calls)
             self.assertIn(("release", "rollback"), calls)
             self.assertEqual(upgrade.wait_release.call_args.args[:2], ("b" * 16, 6))
             after.assert_not_called()
@@ -556,23 +890,23 @@ def self_test() -> int:
                  patch(__name__ + ".integration_blockers", return_value=[]), self.assertRaises(Refused):
                 upgrade.run(after_promote=Mock(), finalize=Mock())
             calls = [call.args for call in upgrade.ctl.call_args_list]
-            self.assertIn(("intake", "close"), calls)
+            self.assertIn(("drain", "--reason", "operator", "--wait", "--timeout", "30"), calls)
             self.assertNotIn(("release", "rollback"), calls)
             upgrade.runtime._save_failure_evidence.assert_called_once()
 
-        def test_intake_failure_still_attempts_rollback(self):
+        def test_drain_failure_still_attempts_rollback(self):
             upgrade = self.adapter()
             freeze = upgrade.ctl.return_value
             def ctl(*args, **kwargs):
                 if args[:2] == ("release", "promote"):
                     raise Refused("promote failed")
-                if args[:2] == ("intake", "close"):
-                    raise Refused("intake failed")
+                if args[:1] == ("drain",):
+                    raise Refused("drain failed")
                 return freeze
             upgrade.ctl.side_effect = ctl
             with patch(__name__ + ".pin_images", return_value=Images("1" * 40, "r", "t", "p")), \
                  patch(__name__ + ".integration_blockers", return_value=[]), \
-                 self.assertRaisesRegex(Refused, "intake failed"):
+                 self.assertRaisesRegex(Refused, "drain failed"):
                 upgrade.run(after_promote=Mock(), finalize=Mock())
             self.assertIn(("release", "rollback"), [call.args for call in upgrade.ctl.call_args_list])
             upgrade.runtime._save_failure_evidence.assert_called_once()
@@ -590,6 +924,7 @@ def self_test() -> int:
                  patch(__name__ + ".integration_blockers", return_value=[]), \
                  self.assertRaisesRegex(Refused, "rollback failed.*snapshot failed"):
                 upgrade.run(after_promote=Mock(), finalize=Mock())
+            self.assertTrue(upgrade.runtime.preserve_volumes_on_cleanup)
 
         def test_prerequisites_fail_before_mutation(self):
             blockers = integration_blockers({"Mounts": []}, self.root / "host")
@@ -597,6 +932,63 @@ def self_test() -> int:
             self.assertTrue(any("/run/thala-cred-src" in value for value in blockers))
             # Actual source blockers may disappear when their owning packages land.
             # Missing mounts alone must continue to reject an incomplete runtime.
+
+        def gate(self):
+            spec = importlib.util.spec_from_file_location("t0_rc_gate", HERE / "m5_fault_gate.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        def mapping_env(self):
+            run = "08-dispatch"
+            return {"THALA_CONTAINER": f"thala-m5-t0-{run}-runtime",
+                    "THALA_M5_EXIT_DIR": str(self.root / "docs/m5-exit"),
+                    "THALA_M5_T0_HOST_ROOT": str(self.root / f"thala-m5-t0-{run}/host"),
+                    "THALA_M5_T0_VOLUME_MAP": json.dumps({
+                        "thala-" + kind: f"thala-m5-t0-{run}-{kind}"
+                        for kind in ("state", "git", "claim", "releases")})}
+
+        def test_t0_dispatch_has_explicit_maps_and_matching_record(self):
+            gate = self.gate()
+            env = self.mapping_env()
+            with patch.dict(os.environ, env, clear=True):
+                argv, entry = gate.rc_entry_command("F-SEC2", "r", "t", "p")
+                recorded = gate._rc_recorded_command("F-SEC2", "r", "t", "p")
+            self.assertEqual(entry, "m5_sec2.py")
+            self.assertEqual(argv.count("--volume-map"), 4)
+            self.assertEqual(argv[argv.index("--host-root") + 1], env["THALA_M5_T0_HOST_ROOT"])
+            self.assertEqual(recorded, ["python3", "-I", "m5_sec2.py", *argv[3:]])
+            for canonical, scoped in json.loads(env["THALA_M5_T0_VOLUME_MAP"]).items():
+                self.assertIn(canonical + "=" + scoped, argv)
+
+        def test_t0_dispatch_missing_or_foreign_mapping_never_falls_back(self):
+            gate = self.gate()
+            base = self.mapping_env()
+            cases = []
+            for key in ("THALA_M5_T0_VOLUME_MAP", "THALA_M5_T0_HOST_ROOT"):
+                env = dict(base)
+                del env[key]
+                cases.append(env)
+            for value in ("{", "[]", "{}", json.dumps({"thala-state": "thala-state"}),
+                          base["THALA_M5_T0_VOLUME_MAP"].replace("08-dispatch-state", "foreign-state")):
+                cases.append(dict(base, THALA_M5_T0_VOLUME_MAP=value))
+            cases.append(dict(base, THALA_M5_T0_HOST_ROOT="relative/host"))
+            cases.append(dict(base, THALA_M5_T0_HOST_ROOT=str(self.root / "foreign/host")))
+            cases.append(dict(base, THALA_CONTAINER="thala-m5-t0-08-dispatch-helper"))
+            for env in cases:
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(gate.rc_entry_command("F-SEC2", "r", "t"), (None, None))
+                    self.assertIsNone(gate._rc_recorded_command("F-SEC2", "r", "t", "p"))
+
+        def test_formal_dispatch_ignores_t0_overrides(self):
+            gate = self.gate()
+            env = dict(self.mapping_env(), THALA_CONTAINER="thala-runtime")
+            with patch.dict(os.environ, env, clear=True):
+                argv, _ = gate.rc_entry_command("F-SEC2", "r", "t")
+                recorded = gate._rc_recorded_command("F-SEC2", "r", "t", "p")
+            self.assertEqual(argv[3:], ["--release", "r", "--container", "thala-runtime",
+                                      "--out", str(self.root / "docs/m5-exit/rc-subset-details/sec2")])
+            self.assertEqual(recorded, ["python3", "-I", "m5_sec2.py", *argv[3:]])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Regressions)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1

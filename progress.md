@@ -1,6 +1,7 @@
 # T0-04b 第七輪進度（R22）
 
 - 開始：2026-11-13T17:18Z；三小時內停線。已核對本 worktree／分支與 R22 全文，初始乾淨。
+- 目前狀態：R22 已完成；120 秒完整 smoke PASS，J20 certified、隔離違規 0，資源已清理。
 - 本輪範圍：J20 依 job／attempt 的 store worktree 關聯要求摘要；新增三個具名 Rust regression、§4.15a 裁決紀錄；重建 rehearsal base／image 並完成 120 秒 smoke。
 - 先補 regression 證明舊版誤拒無 worktree planner，再修產品。既有 M5 F-PAR6 fixture 補上真實 worktree 登記，不更動既有斷言或 M1～M4 測試。
 - 不跑 1800 秒正式驗收、不 push、不操作正式部署；前輪紀錄保留於下方。
@@ -8,6 +9,27 @@
 - 17:22Z：具名 R22 regression 已先紅後綠（舊版 planner 無 worktree 誤計 3 違規）；並行測試 18/18 通過，fmt check 通過，clippy 執行中。rehearsal 腳本新增只接受可重現前版的 CAS 更新，拒絕已 checkout／非生成分支，build clone 按 commit 分開保留。
 
 - 17:24Z：native fmt check、thala-store＋thala-daemon test-support clippy 全過；m5_concurrency_queue 18/18、m5_store_api 91/91、m5_chd12 14/14 通過。workload 30/30、runtime 21/21、adapter 5/5、py_compile、bash -n 及 diff check 通過。腳本在本 worktree 內的拋棄式 repo 驗證建立／冪等／新 HEAD 重建／保留舊 clone／拒絕 checkout／拒絕外來 ref。
+
+- 17:24Z：產品 commit `12e0320` 已提交。新 rehearsal base `4971fe70cacec55dafcc9c3390391e9678e9d10b`（parent=`12e0320`，tree=`67874cec12c9feaeeaead3ae1e8244d7e891ca46`）只加入四個 gate 檔，永不合入；image 正在 release 編譯。build clone 留在本 worktree 的 target 下。
+
+- 17:31Z：image 的正式／test-support release binaries 與 Ubuntu snapshot 安裝完成，正在最後測試 fixture 編譯；無 build error。前輪失敗結果已另存 `target/m5-t0-04/smoke-before-r22.json`，保留比較基準。
+
+- 17:32Z：rehearsal image build exit=0，ID=`sha256:cab155721bbb9a4e7810ced16bf06886a88cf88c3af7744876fc566eec986cde`，flavor／source tree inspect 核對通過。`t04-r22-smoke-01` 已完成 Runtime inspect、J2 fixture repo／skills／J14 freeze 與 seed gates 檢查，正在 120 秒實際並行視窗。
+
+## 本輪交付結論（R22）
+
+- 產品修正 commit：`12e032014a4064bd166e69cc7ef821d97f3525d2`。`load_parallel_windows` 讀取 worktrees 的 job／attempt 集合（包含已清理歷史），`window_view` 只對該集合要求摘要；每個 launched job 的 isolation probes 仍必驗。
+- 修改六檔：`crates/thala-store/src/facts/m5.rs`、`crates/thala-store/tests/m5_concurrency_queue.rs`、`docker/tests/m5_t0_rehearsal_base.sh`、`docs/m5-spec.md`、`changelog.d/m5-t0-04.md`、`progress.md`。未修改 CHANGELOG.md、Dockerfile、runtime.py 或 M1～M4 測試期望。
+- 三個具名 regression：`m5_r22_planner_without_worktree_window_can_be_certified`、`m5_r22_worktree_without_digest_window_remains_invalid`、`m5_r22_worktree_dirty_digest_window_remains_invalid`。stage 交叉反例驗證判定不依名稱；缺任一探針、洩漏、缺全部／部分摘要、髒摘要均維持拒絕。先紅的 planner 測試輸出保留於 `target/m5-t0-04/r22-red.log`。
+- Native 驗證全過（cargo 均使用指定共用 CARGO_TARGET_DIR）：`cargo fmt --all -- --check`；`cargo clippy -p thala-store -p thala-daemon --features thala-daemon/test-support --all-targets -- -D warnings`；`cargo test -p thala-store --test m5_concurrency_queue` 18/18；`--test m5_store_api` 91/91；`--test m5_chd12` 14/14。曾誤把 m5_chd12 filter 指向 daemon，匹配 0 項，未列入驗證；實際採用 store 的 14 項。
+- Python workload 30/30、runtime 21/21、adapter 5/5 全過，7 個 workload／runtime／adapter／acceptance Python 的 isolated py_compile 通過；`bash -n`、`git diff --check`、新增行秘密／路徑掃描通過。既有 M5 fixture 的未變更字串未改動。
+- 腳本重建驗證：建立、同輸入冪等、新 HEAD 重建、保留舊 build clone、拒絕已 checkout 的 rehearsal 分支、拒絕非生成前版均通過。實際新 rehearsal base `4971fe70cacec55dafcc9c3390391e9678e9d10b` 的 parent 為 `12e0320`，只有四個 gate 相關新增檔；永不合入。image `thala-ci-test:t0-rehearsal`＝`sha256:cab155721bbb9a4e7810ced16bf06886a88cf88c3af7744876fc566eec986cde`，tree=`67874cec12c9feaeeaead3ae1e8244d7e891ca46`。
+- 短跑命令：`python3 docker/tests/m5_t0_workload_acceptance.py --run-id t04-r22-smoke-01 --parallel-window-secs 120 --timeout-secs 420`，exit=0，elapsed=203.561 秒；結果 `target/m5-t0-04/smoke.json`，host 副本 `/tmp/thala-m5-t0-t04-r22-smoke-01/acceptance.json`。前輪結果保留於 `target/m5-t0-04/smoke-before-r22.json`。
+- 實跑：四根 claim done；19 個 job terminal 且 collected；三 cohort 的 unit／integration gates 與四次正式 merge 完成；coverage 為 CrossValidation／coverage lane，兩份獨立 review 接受，closure=done，報表分母恰為三個 cohort。
+- 正式 J20 CLI 回傳 148 秒視窗，min_concurrent_claims=3、certified=true、isolation_violations=0。Haiku／pi argon／實派 Sonnet 在產品時鐘有共同 5 秒區間，UID 分別為 24102／24200／24201。pi argon attempt 2 terminal/completed。
+- 13 個 launched agent job 均有非空 localhost hosts 的正式 allowlist resolution（19 列含 6 個 machine gate）；shadow inputs=7、results=7、pending=0，結果均為 fake HTTP 503 的 http_error／unavailable 路徑，不宣稱成功 JEV answer。
+- 本場 runtime 與四個 volume 均由 Runtime 逐一清理，cleanup=passed、failures=[]；主 agent 另按 smoke 登記的五個精確名稱唯讀 inspect，全部確認不存在。9 個 driver／fixture SHA-256 與交付版本逐一相符。未碰正式部署、未 sudo／prune／push／PR／merge／部署。
+- 本包未完成項／需新增裁決：無。1800 秒正式驗收依指示未執行，交編排者獨立驗收；q／t 正式定稿、J13～J26 整合與 T1／T2 真實證據不在本包完成宣告中。
 
 ## 前輪進度（R21）
 

@@ -256,30 +256,26 @@ import os, re, select, sys, time
 root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
                 + b" and group " + bytes([34]) + b"root" + bytes([34])
                 + b". This could be dangerous.")
-capture_quote = bytes([39])
-capture_prefix = b"Capturing on " + capture_quote
+capture_line = b"Capturing on " + bytes([39]) + b"docker0" + bytes([39])
 conntrack_prefix = b"conntrack v1.4.8 (conntrack-tools): "
 conntrack_suffix = b" flow events have been shown."
+fixed_benign_lines = (root_warning, capture_line)
 timeout = 1.0
 pending_path = sys.argv[1]
 buffer = bytearray()
 pending_since = None
 
 def benign(line):
-    return (line == root_warning
-            or (line.startswith(capture_prefix) and line.endswith(capture_quote)
-                and len(line) > len(capture_prefix))
+    return (line in fixed_benign_lines
             or (line.startswith(conntrack_prefix)
                 and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
                                  line[len(conntrack_prefix):]) is not None))
 
 def possible_prefix(line):
-    if (root_warning.startswith(line) or capture_prefix.startswith(line)
-            or conntrack_prefix.startswith(line)):
+    if any(candidate.startswith(line) for candidate in fixed_benign_lines):
         return True
-    if line.startswith(capture_prefix):
-        tail = line[len(capture_prefix):]
-        return capture_quote not in tail or tail.endswith(capture_quote)
+    if conntrack_prefix.startswith(line):
+        return True
     if line.startswith(conntrack_prefix):
         tail = line[len(conntrack_prefix):]
         if tail.isdigit() or tail == b"":

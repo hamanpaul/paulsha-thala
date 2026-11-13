@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- Require exact byte-for-byte matches for benign host egress stderr lines; preserve tshark lookalikes and fail status/verdict closed.
 - Stream host egress stderr filtering, fail closed on pending or timed-out fragments, and retain only exact confirmed benign lines.
 - Record the WP18 B-3 authorization for Resync candidate-ref idempotency and the same-schema ReleaseSwitch gate, with exact §13.5 scope and regression guardians.
 - Keep INJ-10 readback safe while Core has no jobs and detect its gate marker independently of later jobs.

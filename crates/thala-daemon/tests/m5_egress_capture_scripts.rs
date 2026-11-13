@@ -145,7 +145,9 @@ if [[ "$*" == *"--version"* ]]; then
   echo "TShark (Wireshark) 4.2.0"
   exit 0
 fi
-if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX:-}" ]]; then
+if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_HEX:-}" ]]; then
+  python3 -c 'import os,sys; sys.stderr.buffer.write(bytes.fromhex(os.environ["THALA_EGRESS_STUB_TSHARK_STDERR_HEX"]) + b"\n")'
+elif [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX:-}" ]]; then
   printf '%s' "$THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX" >&2
   sleep "${THALA_EGRESS_STUB_TSHARK_STDERR_DELAY:-0.2}"
   printf '%s\n' "${THALA_EGRESS_STUB_TSHARK_STDERR_SUFFIX:-}" >&2
@@ -649,6 +651,98 @@ fn m5_egr_capture_filters_only_exact_known_stderr_lines() {
             "{name}: completeness must persist after stop"
         );
     }
+}
+
+#[test]
+fn m5_egr_capture_preserves_tshark_near_match_bytes_and_verdict_fails_closed() {
+    for (name, diagnostic) in [
+        (
+            "same-line-error",
+            b"Capturing on 'docker0' failed: 'Permission denied'".as_slice(),
+        ),
+        ("invalid-utf8", b"Capturing on 'docker0'\xff'".as_slice()),
+    ] {
+        let env = StubEnv::new();
+        let diagnostic_hex = diagnostic
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let out = env.run_ctl_env(
+            &["m5", "egress-capture", "start"],
+            &[("THALA_EGRESS_STUB_TSHARK_STDERR_HEX", &diagnostic_hex)],
+        );
+        assert!(out.status.success(), "{name}: {out:?}");
+
+        let dir = env.thala_host_root.join("audit/egress");
+        let state = fs::read_to_string(dir.join(".state")).unwrap();
+        let session = state
+            .lines()
+            .find_map(|line| line.strip_prefix("session="))
+            .unwrap();
+        let status = env.run_ctl(&["m5", "egress-capture", "status"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).contains("running=false"),
+            "{name}: stderr diagnostic must fail status: {:?}",
+            status.stdout
+        );
+
+        let input = env._root_dir.path().join("verdict-input.json");
+        let verdict = env.run_ctl_env(
+            &["m5", "egress-verdict", "--session", session],
+            &[
+                ("THALA_EGRESS_STUB_INPUT", input.to_str().unwrap()),
+                ("THALA_EGRESS_STUB_EXEC_OUTPUT", "REFUSED NoHostEvidence"),
+                ("THALA_EGRESS_STUB_EXEC_STATUS", "103"),
+            ],
+        );
+        assert_eq!(verdict.status.code(), Some(3), "{name}: {verdict:?}");
+        assert!(
+            String::from_utf8_lossy(&verdict.stdout).contains("REFUSED NoHostEvidence"),
+            "{name}: {:?}",
+            verdict.stdout
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
+        assert_eq!(
+            payload["events"],
+            serde_json::json!([]),
+            "{name}: {payload}"
+        );
+
+        let stopped = env.run_ctl(&["m5", "egress-capture", "stop"]);
+        assert!(stopped.status.success(), "{name}: {stopped:?}");
+        assert_eq!(
+            fs::read(dir.join(format!("{session}.jsonl.docker0.stderr"))).unwrap(),
+            [diagnostic, &b"\n"[..]].concat(),
+            "{name}: raw diagnostic bytes must be retained"
+        );
+        assert!(!capture_complete_after_stop(&env, session), "{name}");
+    }
+}
+
+#[test]
+fn m5_egr_capture_rejects_malformed_conntrack_stop_summary() {
+    let env = StubEnv::new();
+    let malformed = "conntrack v1.4.8 (conntrack-tools): 17 flow events have been shown. extra";
+    let out = env.run_ctl_env(
+        &["m5", "egress-capture", "start"],
+        &[("THALA_EGRESS_STUB_CONNTRACK_STOP_LINE", malformed)],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let dir = env.thala_host_root.join("audit/egress");
+    let state = fs::read_to_string(dir.join(".state")).unwrap();
+    let session = state
+        .lines()
+        .find_map(|line| line.strip_prefix("session="))
+        .unwrap();
+    let stopped = env.run_ctl(&["m5", "egress-capture", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(
+        fs::read(dir.join(format!("{session}.jsonl.conntrack.stderr"))).unwrap(),
+        format!("{malformed}\n").as_bytes(),
+        "malformed stop summary must be preserved"
+    );
+    assert!(!capture_complete_after_stop(&env, session));
 }
 
 #[test]

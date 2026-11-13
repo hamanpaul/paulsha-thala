@@ -170,7 +170,7 @@ def classify_approval_ops(adapter) -> list[dict]:
     if ops.is_symlink() or not ops.is_file():
         raise EvidenceError("private host ops evidence is missing")
     actions = {row["op_id"]: row for row in map(json.loads, ops.read_text().splitlines())}
-    pending = [line.split("\t")[0] for line in before.splitlines() if "\tcandidates=" in line]
+    pending = [line.split("\t")[0].strip() for line in before.splitlines() if "\tcandidates=" in line]
     records = []
     for op_id in pending:
         action = actions.get(op_id, {})

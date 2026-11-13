@@ -36,7 +36,8 @@ class EvidenceTests(unittest.TestCase):
                   "flag_names": ["--claim", "--question", "--answer"]}
         (host / "audit/ops.jsonl").write_text(json.dumps(action) + "\n")
         self.commands = []
-        replies = iter(["123-0\tcommand=" + command + "\tcandidates=final_approval", "classified", after])
+        replies = iter(["OK thala 命令完成\n  123-0\tcommand=" + command
+                        + "\tcandidates=final_approval\n", "classified", "OK thala 命令完成\n  " + after])
         def cli(*args):
             self.commands.append(args)
             return next(replies)

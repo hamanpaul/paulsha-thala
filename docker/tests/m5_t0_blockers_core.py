@@ -436,6 +436,8 @@ def live_run(args) -> dict:
         except Exception as error:
             # Only the strict offline baseline oracle below can accept this refusal.
             result["initial_finalize_error"] = str(error)
+            if "REFUSED" not in str(error) or "(r) last_build_rc_subset_not_passed" not in str(error):
+                raise
         container_root = "/tmp/thala-m5-t0-" + r.run_id + "-blockers"
         result["container_snapshot_root"] = container_root
         # Copy the driver into the verified T0 container; no product executable is replaced.

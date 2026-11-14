@@ -77,6 +77,8 @@ class _OutputFile:
         self.path = path
         self.directory_fd = directory_fd
         self.directory_identity = directory_identity
+        if not path.name or path.name in (".", "..") or "/" in path.name:
+            raise JourneyError("--out 輸出檔名稱必須是單一檔名")
         flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
         try:
             self.fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
@@ -90,17 +92,11 @@ class _OutputFile:
 
     def _verify(self) -> None:
         info = os.fstat(self.fd)
-        try:
-            named = os.stat(self.path.name, dir_fd=self.directory_fd, follow_symlinks=False)
-            current_directory = os.stat(self.path.parent, follow_symlinks=False)
-        except OSError as exc:
-            raise JourneyError("--out 輸出檔路徑已變更：" + self.path.name) from exc
+        directory = os.fstat(self.directory_fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or (info.st_dev, info.st_ino) != self.identity
-                or not stat.S_ISREG(named.st_mode)
-                or (named.st_dev, named.st_ino) != self.identity
-                or not stat.S_ISDIR(current_directory.st_mode)
-                or (current_directory.st_dev, current_directory.st_ino) != self.directory_identity):
+                or not stat.S_ISDIR(directory.st_mode)
+                or (directory.st_dev, directory.st_ino) != self.directory_identity):
             raise JourneyError("--out 輸出檔身分或連結數已變更：" + self.path.name)
 
     def write(self, value: str, *, append: bool) -> None:
@@ -124,14 +120,17 @@ class _OutputFile:
 def _create_output_directory(path: Path) -> tuple[int, tuple[int, int]]:
     try:
         os.mkdir(path, 0o700)
+        created = os.stat(path, follow_symlinks=False)
         directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        os.fchmod(directory_fd, 0o700)
     except OSError as exc:
         raise JourneyError("--out 必須是本次新建且事先不存在的目錄：" + str(path)) from exc
     info = os.fstat(directory_fd)
-    if not stat.S_ISDIR(info.st_mode):
+    if (not stat.S_ISDIR(info.st_mode)
+            or (info.st_dev, info.st_ino) != (created.st_dev, created.st_ino)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
         os.close(directory_fd)
-        raise JourneyError("--out 必須是本次新建且事先不存在的目錄：" + str(path))
+        raise JourneyError("--out 新目錄身分、owner 或 0700 權限不符：" + str(path))
     return directory_fd, (info.st_dev, info.st_ino)
 
 

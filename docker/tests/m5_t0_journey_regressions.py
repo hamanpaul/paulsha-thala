@@ -396,6 +396,47 @@ raise SystemExit(main(['--case','F-T0-1','--release','R','--test','T','--run-id'
             self.assertTrue(link.is_symlink())
             self.assertEqual(target.read_text(), 'protected fixture remains untouched')
 
+    def test_real_driver_argv_keeps_output_on_open_directory_fd_after_parent_swap(self):
+        driver = Path(__file__).with_name('m5_t0.py')
+        helper = r'''import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+from m5_t0_journey import Journey
+from m5_t0 import main
+output, protected = sys.argv[-2:]
+def execute(self, action):
+    moved = output + '-original-inode'
+    os.rename(output, moved)
+    os.symlink(protected, output)
+    self.note('fd anchored after parent swap')
+    self.write_result()
+    self.progress_output.close()
+    self.result_output.close()
+    os.close(self.output_directory_fd)
+    self.output_directory_fd = None
+    return {'passed': True}
+Journey.execute = execute
+raise SystemExit(main(['--case','F-T0-1','--release','R','--test','T','--run-id','13-dirfd',
+    '--smoke','--parallel-window-secs','120','--out',output]))
+'''
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            home = root / 'home'
+            protected = home / 'thala-host'
+            protected.mkdir(parents=True)
+            output = root / 'out'
+            env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(home)}
+            result = subprocess.run([sys.executable, '-I', '-c', helper, str(driver),
+                str(output), str(protected)], capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(output.is_symlink())
+            original = root / 'out-original-inode'
+            self.assertEqual(original.stat().st_uid, os.getuid())
+            self.assertEqual(original.stat().st_mode & 0o777, 0o700)
+            self.assertIn('fd anchored after parent swap', (original / 'progress.md').read_text())
+            evidence = json.loads((original / '13-dirfd.json').read_text())
+            self.assertEqual(evidence['run_id'], '13-dirfd')
+            self.assertEqual(list(protected.iterdir()), [])
+
     def test_t0_fault_changes_only_fixture_transport_and_rejects_foreign_runtime(self):
         import m5_trial_driver as driver
         original = driver.INJECTION_SUPPORT.read_text()

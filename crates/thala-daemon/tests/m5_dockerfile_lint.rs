@@ -946,3 +946,28 @@ fn m5_codex_requirements_mode_0444_directory_denies_discovery_read() {
         Ok(_) => assert_eq!(uid, 0, "mode 0444 is writable only with CAP_DAC_OVERRIDE"),
     }
 }
+
+/// T0-03 R3/R14: raw fixture tool must never enter prod, ci-release or runtime-base.
+#[test]
+fn m5_t0_fixture_is_built_in_test_builder_and_copied_only_to_ci_test() {
+    let text = fs::read_to_string(dockerfile_path()).unwrap();
+    let tool = "thala-m5-t0-fixture";
+    let mut built = false;
+    let mut copied = false;
+    for stage in text.split("\nFROM ").skip(1) {
+        let declaration = stage.lines().next().unwrap();
+        if declaration.ends_with(" AS test-builder") {
+            assert!(stage
+                .contains("-p thala-testkit --bin thala-m5-fake-freeze --bin thala-m5-t0-fixture"));
+            built = true;
+        } else if declaration.ends_with(" AS ci-test") {
+            let copy = stage.find("COPY --from=test-builder /workspace/target/test-support/release/thala-m5-t0-fixture /usr/local/libexec/thala-m5-t0-fixture").expect("ci-test fixture COPY");
+            let chmod = stage.find("chmod 0555 /opt/thala/bin/* /opt/harness/libexec/* /usr/local/libexec/thala-m5-fake-freeze /usr/local/libexec/thala-m5-t0-fixture").expect("fixture executable 0555");
+            assert!(copy < chmod);
+            copied = true;
+        } else {
+            assert!(!stage.contains(tool), "fixture leaked into {declaration}");
+        }
+    }
+    assert!(built && copied);
+}

@@ -839,21 +839,23 @@ class TrialDriverTests(unittest.TestCase):
         self.assertFalse(self.module._inj02_converged(readback, {**drain, "active_jobs": 1}))
         self.assertFalse(self.module._inj02_converged(readback, {**drain, "pending_git_operations": 1}))
 
-    def test_fake_rehearsal_installs_generated_freeze_then_observes_without_claims(self):
-        self.write_bundle(fake=True)
-        self.answers[" ".join(FREEZE_STATUS)] = [ok_text("none"), ok_text(FREEZE_LINE)]
-        self.answers[" ".join(FREEZE_INSTALL)] = ok_text(f"OK freeze={DIGEST} taxonomy=m5-taxonomy-1")
-        rc, output = self.run_driver(["--mode", "rehearsal", "--fake"])
-        self.assertEqual(rc, 0, output)
-        self.assertIn("status active_jobs=0", output)
-        self.assertIn('exit-gate "pass"', output)
-        self.assertEqual(self.calls(), [FREEZE_STATUS, FREEZE_INSTALL, FREEZE_STATUS, INTAKE_OPEN, STATUS,
-                                        STATUS, DOCTOR])
-        self.assertFalse(self.claims_dir.exists())
-        self.assertFalse(self.out.exists())
+    def test_fake_rehearsal_routes_to_shared_t0_journey(self):
+        # S-13 no longer installs a bundle into the caller's existing runtime.
+        # The shared journey owns J13..J26 and all disposable resources.
+        # Cargo invokes this suite with -I, so sibling discovery must be explicit.
+        with patch.object(sys, 'path', [str(DRIVER.parent), *sys.path]), \
+             patch('m5_t0.main', return_value=4) as shared:
+            rc, output = self.run_driver(["--mode", "rehearsal", "--fake",
+                "--release-image", "R", "--test-image", "T",
+                "--parallel-window-secs", "120", "--smoke"])
+        self.assertEqual(rc, 4, output)  # Propagate failed journey, never observe-only PASS.
+        forwarded = shared.call_args.args[0]
+        self.assertEqual(forwarded[:6], ['--case', 'F-T0-1', '--release', 'R', '--test', 'T'])
+        self.assertIn('--smoke', forwarded)
+        self.assertEqual(self.calls(), [])
 
-    def test_fake_rehearsal_requires_generated_bundle_and_trial_fake_is_refused(self):
-        for args in (["--mode", "rehearsal", "--fake"], ["--mode", "trial", "--fake"]):
+    def test_trial_fake_is_refused(self):
+        for args in (["--mode", "trial", "--fake"],):
             with self.subTest(args=args):
                 self.write_bundle(fake=False)
                 self.log.unlink(missing_ok=True)
@@ -2735,6 +2737,7 @@ class M5ShDispatchTests(unittest.TestCase):
     def test_m5_sh_unwired_cases_and_rc_subset_never_pass(self):
         cases = re.findall(r"^\s*\[(F-[A-Z0-9-]+)\]=", M5_SH.read_text(encoding="utf-8"), re.MULTILINE)
         wired = {"F-INJ-01", "F-INJ-02", "F-INJ-03", "F-INJ-04", "F-INJ-05", "F-CZ1", "F-CZ2", "F-CZ3", "F-CZ4", "F-CZ6", "F-INJ-06", "F-INJ-07", "F-INJ-08", "F-INJ-10", "F-INJ-09", "F-INJ-11", "F-C7R2", "F-C7R3", "F-C7R7", "F-AUD6", "F-AUD11", "F-INJ-12", "F-INJ-13", "F-GC2", "F-GC4", "F-RC4", "F-GHR1", "F-INT14", "F-SEC2"}
+        wired.update({"F-T0-1", "F-T0-2", "F-T0-3", "F-T0-4"})
         self.assertLessEqual(wired, set(cases))
         for case in cases:
             if case in wired:
@@ -2751,6 +2754,17 @@ class M5ShDispatchTests(unittest.TestCase):
         self.assertIn("THALA_M5_EXIT_DIR", result.stderr)
         self.assertNotIn("not_implemented", result.stdout)
         self.assertNotIn("PASS", result.stdout)
+
+    def test_t0_dispatch_reaches_journey_and_refuses_invalid_runtime_image(self):
+        for case in ("F-T0-1", "F-T0-2", "F-T0-3", "F-T0-4"):
+            with self.subTest(case=case):
+                result = self.run_m5("--case", case)
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertIn("FAIL " + case + " m5_t0_", result.stdout)
+                self.assertNotIn("not_implemented", result.stdout)
+                self.assertNotIn("PASS", result.stdout)
+                self.assertEqual(self.docker.live(), {})
+                self.assertEqual(self.docker.volumes(), [])
 
     def test_m5_sh_exit_gate_and_aud11_dispatch_to_fake_docker_host_runner(self):
         expected = {

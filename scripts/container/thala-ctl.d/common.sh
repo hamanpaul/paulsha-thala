@@ -107,6 +107,32 @@ thala_ctl_exec_raw() {
   thala_ctl_exec_user thala-core "$@"
 }
 
+# Envelope status and resume consume caller-provided control-group samples.
+thala_ctl_caller_stdin_required() {
+  local -a pos=()
+  local has_control_group_stdin=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --config)
+        shift
+        (( $# > 0 )) || return 1
+        shift
+        ;;
+      --config=*) shift ;;
+      --control-group-stdin) has_control_group_stdin=1; shift ;;
+      -*) shift ;;
+      *)
+        pos+=("$1")
+        shift
+        ;;
+    esac
+  done
+  [[ "${pos[0]:-}" == "trial" \
+    && "${pos[1]:-}" == "envelope" \
+    && ( "${pos[2]:-}" == "status" || "${pos[2]:-}" == "resume" ) \
+    && "$has_control_group_stdin" -eq 1 ]]
+}
+
 # 保留 100～105 作為命令已執行的收據；Docker 自身的退出 1 不會被誤認成 health=1。
 thala_ctl_exec_user() {
   local user="$1" status=0
@@ -130,6 +156,9 @@ thala_ctl_exec_user() {
     fi
   else
     exec {ops_fd}<&0
+    if thala_ctl_caller_stdin_required "${command_args[@]}"; then
+      exec_env+=(-i)
+    fi
   fi
   docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then

@@ -815,18 +815,25 @@ pub fn normalized_cost(
         };
         let request = price.per_request_micros.unwrap_or(0);
         let micros = if record.source == UsageSourceKind::Unobservable {
-            // 寧高估：預留上限（千 token）全部以最貴單價計。
-            let Some((_, upper)) = reserve_upper.iter().find(|(job, _)| job == &record.job) else {
-                cost.unpriced_jobs += 1;
-                continue;
-            };
-            cost.estimated_jobs += 1;
             let max_rate = price
                 .input_micros_per_mtok
                 .max(price.output_micros_per_mtok)
                 .max(price.cache_read_micros_per_mtok)
                 .max(price.cache_write_micros_per_mtok);
-            micros_for(&[(upper.0.saturating_mul(1_000), max_rate)])
+            // R26：明確的全零價格列不需要預留上限；未知模型仍在上方 fail-closed。
+            if max_rate == 0 && request == 0 {
+                cost.estimated_jobs += 1;
+                0
+            } else {
+                // 寧高估：預留上限（千 token）全部以最貴單價計。
+                let Some((_, upper)) = reserve_upper.iter().find(|(job, _)| job == &record.job)
+                else {
+                    cost.unpriced_jobs += 1;
+                    continue;
+                };
+                cost.estimated_jobs += 1;
+                micros_for(&[(upper.0.saturating_mul(1_000), max_rate)])
+            }
         } else {
             micros_for(&[
                 (record.input_tokens, price.input_micros_per_mtok),
@@ -1942,6 +1949,43 @@ pub(crate) mod tests {
         let cost = normalized_cost(&[observed, unpriced], &[], &table);
         assert_eq!(cost.unpriced_jobs, 1);
         assert_eq!(cost.micros, 3_000_000);
+    }
+
+    #[test]
+    fn m5_r26_unobservable_zero_price_is_estimated_without_reservation() {
+        let mut table = price_table();
+        let price = &mut table.entries[0];
+        price.input_micros_per_mtok = 0;
+        price.output_micros_per_mtok = 0;
+        price.cache_read_micros_per_mtok = 0;
+        price.cache_write_micros_per_mtok = 0;
+        price.per_request_micros = Some(0);
+        let hidden = usage("zero", "gemini-4-argon", UsageSourceKind::Unobservable);
+        for upper in [vec![], vec![(hidden.job.clone(), Units(100))]] {
+            assert_eq!(
+                normalized_cost(std::slice::from_ref(&hidden), &upper, &table),
+                NormalizedCostRecord {
+                    micros: 0,
+                    estimated_jobs: 1,
+                    unpriced_jobs: 0
+                }
+            );
+        }
+        // All price components must be zero, including a per-request charge.
+        table.entries[0].per_request_micros = Some(1);
+        assert_eq!(
+            normalized_cost(std::slice::from_ref(&hidden), &[], &table).unpriced_jobs,
+            1
+        );
+        table.entries.clear();
+        assert_eq!(
+            normalized_cost(&[hidden], &[], &table),
+            NormalizedCostRecord {
+                micros: 0,
+                estimated_jobs: 0,
+                unpriced_jobs: 1
+            }
+        );
     }
 
     #[test]

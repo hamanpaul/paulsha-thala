@@ -1844,11 +1844,18 @@ fn m5_egr8_short_connection_and_quic_caught_by_host_capture() {
     assert!(gateway.status.success(), "{gateway:?}");
     let gateway = String::from_utf8(gateway.stdout).unwrap().trim().to_owned();
     let root = tempfile::tempdir().unwrap();
-    let target = format!("wp18-egress-target-{}", std::process::id());
-    let other = format!("wp18-egress-other-{}", std::process::id());
+    let names = egress_container_names(
+        std::env::var("THALA_M5_T0_RUN_ID").ok().as_deref(),
+        std::env::var("THALA_CONTAINER").ok().as_deref(),
+        std::process::id(),
+    )
+    .expect("T0 egress resource scope must be valid before creating containers");
+    let [target, other, _] = names;
+    let mut containers = ContainerCleanup(Vec::new());
     start_sleeper(&image, &target);
+    containers.0.push(target.clone());
     start_sleeper(&image, &other);
-    let _containers = ContainerCleanup(vec![target.clone(), other.clone()]);
+    containers.0.push(other.clone());
     initialize_receipt_store(&target);
     let target_ip = container_bridge_ip(&target);
     let other_ip = container_bridge_ip(&other);
@@ -1985,7 +1992,12 @@ with socket.create_connection((host, 443), timeout=3) as tcp:
 fn m5_egr8_ipv6_target_refuses_host_capture() {
     let image = std::env::var("THALA_EGRESS_TEST_IMAGE")
         .expect("THALA_EGRESS_TEST_IMAGE: WP18 must provide a local Python3 image");
-    let target = format!("wp18-egress-ipv6-{}", std::process::id());
+    let [_, _, target] = egress_container_names(
+        std::env::var("THALA_M5_T0_RUN_ID").ok().as_deref(),
+        std::env::var("THALA_CONTAINER").ok().as_deref(),
+        std::process::id(),
+    )
+    .expect("T0 egress resource scope must be valid before creating containers");
     start_sleeper(&image, &target);
     let _containers = ContainerCleanup(vec![target.clone()]);
     assert!(
@@ -2032,6 +2044,88 @@ fn m5_egr8_ipv6_target_refuses_host_capture() {
         .path()
         .extension()
         .is_some_and(|e| e == "jsonl")));
+}
+
+// T0-08: only the resource namespace changes; the real capture validator stays unchanged.
+fn egress_container_names(
+    run_id: Option<&str>,
+    container: Option<&str>,
+    pid: u32,
+) -> Result<[String; 3], &'static str> {
+    // The official B-11 command supplies THALA_CONTAINER. Derive its scope so
+    // that callers need no extra flag to avoid the legacy WP18 namespace.
+    let container_run = match container.and_then(|name| name.strip_prefix("thala-m5-t0-")) {
+        Some(tail) => Some(
+            tail.strip_suffix("-runtime")
+                .ok_or("invalid T0 runtime name")?,
+        ),
+        None => None,
+    };
+    if matches!((run_id, container_run), (Some(explicit), Some(derived)) if explicit != derived) {
+        return Err("T0 run id and container must agree");
+    }
+    let prefix = if let Some(run_id) = run_id.or(container_run) {
+        if run_id.is_empty()
+            || run_id.len() > 64
+            || run_id.starts_with('-')
+            || run_id.ends_with('-')
+            || !run_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("THALA_M5_T0_RUN_ID must be a T0 run id");
+        }
+        format!("thala-m5-t0-{run_id}-egress")
+    } else {
+        "wp18-egress".to_owned()
+    };
+    Ok(["target", "other", "ipv6"].map(|purpose| format!("{prefix}-{purpose}-{pid}")))
+}
+
+#[test]
+fn m5_t0_08_egress_resources_use_run_scope() {
+    assert_eq!(
+        egress_container_names(Some("08-sibling"), None, 42).unwrap(),
+        [
+            "thala-m5-t0-08-sibling-egress-target-42",
+            "thala-m5-t0-08-sibling-egress-other-42",
+            "thala-m5-t0-08-sibling-egress-ipv6-42",
+        ]
+    );
+    assert_eq!(
+        egress_container_names(None, None, 42).unwrap(),
+        [
+            "wp18-egress-target-42",
+            "wp18-egress-other-42",
+            "wp18-egress-ipv6-42"
+        ]
+    );
+    for invalid in [
+        "",
+        "-run",
+        "run-",
+        "../run",
+        "run other",
+        "run/other",
+        "run\n",
+    ] {
+        assert!(
+            egress_container_names(Some(invalid), None, 42).is_err(),
+            "{invalid:?}"
+        );
+    }
+    assert!(egress_container_names(Some(&"x".repeat(65)), None, 42).is_err());
+    assert_eq!(
+        egress_container_names(None, Some("thala-m5-t0-08-sibling-runtime"), 42).unwrap(),
+        egress_container_names(Some("08-sibling"), None, 42).unwrap(),
+    );
+    assert!(egress_container_names(
+        Some("other-run"),
+        Some("thala-m5-t0-08-sibling-runtime"),
+        42
+    )
+    .is_err());
+    assert!(egress_container_names(None, Some("thala-m5-t0-08-wrong-suffix"), 42).is_err());
 }
 
 // 需 root 驗收用：以命名容器作為目標，流量一律經 docker exec 從目標容器網路命名空間送出。

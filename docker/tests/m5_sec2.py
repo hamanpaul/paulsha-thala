@@ -15,6 +15,8 @@ COMMON_SH = ROOT / "scripts" / "container" / "thala-ctl.d" / "common.sh"
 BASELINE_FILE = ROOT / "docker" / "tests" / "fixtures" / "m5-rc" / "sec2-baseline.json"
 FIELDS = ("Privileged", "ReadonlyRootfs", "CapDrop", "CapAdd", "SecurityOpt",
           "PidMode", "PidsLimit", "Devices", "Mounts", "User")
+CANONICAL_VOLUMES = ("thala-state", "thala-git", "thala-claim", "thala-releases")
+PROTECTED_RESOURCES = {"thala-runtime", *CANONICAL_VOLUMES}
 
 
 def _unique_sorted(values):
@@ -148,10 +150,135 @@ def _load_baseline():
     return data, normalize_snapshot(expected), hashlib.sha256(BASELINE_FILE.read_bytes()).hexdigest()
 
 
-def compare_snapshot(actual, baseline):
+def _parse_volume_maps(entries):
+    """Validate explicit canonical-to-T0 volume mappings and their run scope."""
+    if not entries:
+        return {}
+    mapping = {}
+    run_ids = set()
+    for entry in entries:
+        canonical, separator, target = entry.partition("=")
+        if not separator or canonical not in CANONICAL_VOLUMES or canonical in mapping:
+            raise ValueError("invalid volume mapping")
+        if target in PROTECTED_RESOURCES:
+            raise ValueError("protected resource mapping")
+        suffix = "-" + canonical.removeprefix("thala-")
+        prefix = "thala-m5-t0-"
+        if not target.startswith(prefix) or not target.endswith(suffix):
+            raise ValueError("T0 volume mapping must use its matching resource suffix")
+        run_id = target[len(prefix):-len(suffix)]
+        if (not run_id or not all(char.isalnum() or char == "-" for char in run_id)
+                or run_id.startswith("-") or run_id.endswith("-")):
+            raise ValueError("invalid T0 run id in volume mapping")
+        run_ids.add(run_id)
+        mapping[canonical] = target
+    if set(mapping) != set(CANONICAL_VOLUMES) or len(run_ids) != 1:
+        raise ValueError("all four volumes must map to one T0 run")
+    return mapping
+
+
+def _t0_run_id(volume_map):
+    if not volume_map:
+        return None
+    first = next(iter(volume_map.items()))
+    canonical, target = first
+    suffix = "-" + canonical.removeprefix("thala-")
+    return target[len("thala-m5-t0-"):-len(suffix)]
+
+
+def _normalize_container_name(name):
+    """Normalize Docker's inspect Name (and a CLI /name selector) safely."""
+    if not isinstance(name, str):
+        return ""
+    return name[1:] if name.startswith("/") else name
+
+
+def _inspected_container_name(inspect_data):
+    """Return the inspected container identity, requiring Docker's Name field."""
+    if not isinstance(inspect_data, dict):
+        raise ValueError("invalid inspected container identity")
+    name = inspect_data.get("Name")
+    normalized = _normalize_container_name(name)
+    if not normalized or normalized.startswith("/") or "/" in normalized:
+        raise ValueError("invalid inspected container identity")
+    return normalized
+
+
+def _is_within(path, parent):
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_t0_raw_mounts(inspect_data, host_root, run_id, volume_map, baseline):
+    """Check original Docker inspect bind and data-volume permissions before normalization."""
+    if not isinstance(inspect_data, dict) or not isinstance(inspect_data.get("Mounts"), list):
+        raise ValueError("invalid raw inspect mounts")
+    root = Path(host_root).expanduser().resolve(strict=False)
+    if (not root.is_absolute() or root.name != "host"
+            or root.parent.name != f"thala-m5-t0-{run_id}"):
+        raise ValueError("T0 host root must be inside the mapped run root")
+    home = Path.home().resolve(strict=False)
+    protected_roots = (home / "thala-host", home / ".thala-cred-src")
+    if any(_is_within(root, protected.resolve(strict=False)) for protected in protected_roots):
+        raise ValueError("T0 host root overlaps a protected host directory")
+    expected = {
+        "/skills": root / "skills",
+        "/run/thala-cred-src": root / "creds",
+        "/etc/thala": root / "config",
+    }
+    found = set()
+    expected_volumes = {
+        volume_map[mount["Source"]]: mount["Destination"]
+        for mount in baseline["snapshot"]["Mounts"]
+        if mount.get("Type") == "volume" and mount.get("Source") in volume_map
+    }
+    found_volumes = set()
+    for mount in inspect_data["Mounts"]:
+        if not isinstance(mount, dict):
+            continue
+        mode = {part.strip().lower() for part in str(mount.get("Mode", "")).split(",") if part.strip()}
+        destination = mount.get("Destination")
+        if destination in expected:
+            source = Path(str(mount.get("Source", ""))).expanduser().resolve(strict=False)
+            if (mount.get("Type") != "bind" or source != expected[destination]
+                    or any(_is_within(source, protected.resolve(strict=False))
+                           for protected in protected_roots)
+                    or mount.get("RW") is not False or "rw" in mode):
+                raise ValueError("T0 bind source or readonly mode mismatch")
+            found.add(destination)
+        elif mount.get("Type") == "volume" and mount.get("Name") in expected_volumes:
+            name = mount["Name"]
+            if (destination != expected_volumes[name] or mount.get("RW") is not True
+                    or "ro" in mode):
+                raise ValueError("T0 data volume must remain writable")
+            found_volumes.add(name)
+    if found != set(expected):
+        raise ValueError("T0 bind mounts are incomplete")
+    if found_volumes != set(expected_volumes):
+        raise ValueError("T0 data volumes are incomplete")
+
+
+def _baseline_with_volume_map(baseline, volume_map):
+    expected = {"snapshot": dict(baseline["snapshot"])}
+    if volume_map:
+        expected["snapshot"]["Mounts"] = [
+            dict(mount, Source=volume_map.get(mount.get("Source"), mount.get("Source")))
+            if mount.get("Type") == "volume" else dict(mount)
+            for mount in baseline["snapshot"]["Mounts"]
+        ]
+    return expected
+
+
+def compare_snapshot(actual, baseline, volume_map=None):
     """Return field-level differences, including security invariants."""
     snapshot = normalize_snapshot(actual)
-    expected = normalize_snapshot(baseline["snapshot"] if "snapshot" in baseline else baseline)
+    expected_source = baseline["snapshot"] if "snapshot" in baseline else baseline
+    if volume_map:
+        expected_source = _baseline_with_volume_map({"snapshot": expected_source}, volume_map)["snapshot"]
+    expected = normalize_snapshot(expected_source)
     differences = {}
     for field in FIELDS:
         if snapshot[field] != expected[field]:
@@ -180,8 +307,8 @@ def compare_snapshot(actual, baseline):
     return differences
 
 
-def snapshot_passes(actual, baseline):
-    return not compare_snapshot(actual, baseline)
+def snapshot_passes(actual, baseline, volume_map=None):
+    return not compare_snapshot(actual, baseline, volume_map)
 
 
 def pass_line():
@@ -241,7 +368,7 @@ def _docker_inspect(container):
                 or not image_id.startswith("sha256:")
                 or any(char not in "0123456789abcdef" for char in image_id[7:])):
             raise ValueError
-        return image_id, normalize_snapshot(data)
+        return image_id, data
     except (ValueError, TypeError, KeyError):
         raise RuntimeError("docker inspect data invalid") from None
 
@@ -286,6 +413,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="F-SEC2 M4 container security snapshot check")
     parser.add_argument("--release", metavar="IMAGE")
     parser.add_argument("--container", metavar="NAME")
+    parser.add_argument("--volume-map", action="append", default=[], metavar="CANONICAL=T0_VOLUME",
+                        help="explicitly map each canonical volume to the inspected T0 volume")
+    parser.add_argument("--host-root", metavar="DIR",
+                        help="explicit T0 run host root used to validate bind sources")
     parser.add_argument("--out", metavar="DIR")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -299,21 +430,53 @@ def main(argv=None):
     stage = "baseline validation"
     output = f"FAILED F-SEC2 {stage} error"
     try:
-        _, _, baseline_digest = _load_baseline()
+        _, baseline, baseline_digest = _load_baseline()
+        volume_map = _parse_volume_maps(args.volume_map)
         container = args.container
+        run_id = None
+        if volume_map:
+            run_id = _t0_run_id(volume_map)
+            expected_container = f"thala-m5-t0-{run_id}-runtime"
+            if _normalize_container_name(container) != expected_container or not args.host_root:
+                raise ValueError("T0 container must match the mapped resource run")
+        elif args.host_root:
+            raise ValueError("T0 host root requires explicit volume mappings")
+        elif args.volume_map:
+            raise ValueError("invalid T0 volume mapping")
         if container is None:
             stage = "temporary container launch"
             throwaway = _start_throwaway(args.release)
             container = throwaway
         stage = "container inspection"
-        image_id, snapshot = _docker_inspect(container)
-        _, baseline, _ = _load_baseline()
+        image_id, inspect_data = _docker_inspect(container)
+        inspected_name = _inspected_container_name(inspect_data)
+        inspected_t0 = inspected_name.startswith("thala-m5-t0-")
+        selector_name = _normalize_container_name(container) if container is not None else None
+        if inspected_t0:
+            inspected_run_id = inspected_name[len("thala-m5-t0-"):-len("-runtime")] \
+                if inspected_name.endswith("-runtime") else ""
+            if (not inspected_run_id or not all(char.isalnum() or char == "-"
+                                                for char in inspected_run_id)
+                    or inspected_run_id.startswith("-") or inspected_run_id.endswith("-")):
+                raise ValueError("invalid inspected T0 runtime identity")
+            if not volume_map or not args.host_root:
+                raise ValueError("inspected T0 runtime requires all volume mappings and a host root")
+            if inspected_run_id != run_id:
+                raise ValueError("inspected T0 runtime does not match mapped resource run")
+            if selector_name and selector_name.startswith("thala-m5-t0-") \
+                    and selector_name != inspected_name:
+                raise ValueError("T0 selector does not match inspected runtime")
+            _validate_t0_raw_mounts(inspect_data, args.host_root, run_id, volume_map,
+                                    {"snapshot": dict(baseline)})
+        elif volume_map:
+            raise ValueError("T0 mappings resolved to a non-T0 container")
+        snapshot = normalize_snapshot(inspect_data)
         comparison_baseline = {"snapshot": dict(baseline)}
         if throwaway is not None:
             # The disposable image probe has no runtime data/config mounts.
             comparison_baseline["snapshot"]["Mounts"] = []
         stage = "snapshot comparison"
-        differences = compare_snapshot(snapshot, comparison_baseline)
+        differences = compare_snapshot(snapshot, comparison_baseline, volume_map)
         document = evidence_document(image_id, baseline_digest, snapshot, differences)
         stage = "evidence write"
         out_dir = Path(args.out)

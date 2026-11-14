@@ -10,6 +10,7 @@ publish = false
 thala-domain.workspace = true
 thala-store = { workspace = true, features = ["fixtures"] }
 proptest.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 
 [lints]

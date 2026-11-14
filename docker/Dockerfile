@@ -25,6 +25,23 @@ ARG THALA_TEST_SUPPORT=0
 # replaces this stage with `--build-context thala-vendor=<dir>` when THALA_AGY_FILE is set.
 FROM scratch AS thala-vendor
 
+# R34: Cargo.lock is the authority for every target (cargo vendor has no target filter).
+# No host registry/cache is accepted as a substitute for this complete source set.
+FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS cargo-vendor
+WORKDIR /workspace
+COPY . .
+RUN set -eux; \
+    mkdir -p /opt/thala; \
+    cargo vendor --locked --versioned-dirs /opt/thala/cargo-vendor > /opt/thala/cargo-vendor-config.toml; \
+    sha256sum Cargo.lock > /opt/thala/cargo-vendor-lock.sha256; \
+    cd /opt/thala; \
+    find cargo-vendor -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > cargo-vendor-files.sha256; \
+    sha256sum cargo-vendor-files.sha256 > cargo-vendor.digest; \
+    chown -R 0:0 /opt/thala; \
+    find /opt/thala -type d -exec chmod 0755 {} +; \
+    find /opt/thala -type f -exec chmod 0644 {} +; \
+    chmod -R a-w /opt/thala
+
 FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS builder
 ARG THALA_BUILD_SOURCE_TREE
 WORKDIR /workspace
@@ -92,6 +109,8 @@ RUN set -eux; \
     if [ "$git_major" -lt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -lt "${GIT_MIN_VERSION#*.}" ]; }; then echo "git >= ${GIT_MIN_VERSION} required, got ${git_version}" >&2; exit 1; fi
 COPY --from=builder /usr/local/rustup /opt/rust/rustup
 COPY --from=builder /usr/local/cargo /opt/rust/cargo
+# Shared by prod, ci-release and ci-test; root-owned and read-only for every job UID.
+COPY --from=cargo-vendor --chown=0:0 /opt/thala/ /opt/thala/
 COPY docker/uids.env /usr/share/thala/uids.env
 COPY docker/create-accounts.py /usr/share/thala/create-accounts.py
 COPY docker/versions.env /usr/share/thala/versions.env

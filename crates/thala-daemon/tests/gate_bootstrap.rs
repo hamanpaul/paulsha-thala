@@ -176,3 +176,50 @@ fn wait_until(message: &str, mut condition: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn m5_t1_g18_real_repo_gates_bootstrap_through_core() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let mut initial = thala_testkit::builders::ClaimFactsBuilder::new("g18-bootstrap").build();
+    // Start with no gate records: the shared ready-launch fixture preloads unrelated
+    // unit@1/integration@1 definitions, which must never be overwritten by bootstrap.
+    initial.gates.clear();
+    initial.gate_sources.clear();
+    initial.plan = None;
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &initial).unwrap();
+    let claim = initial.claim.id;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut expected = Vec::new();
+    for name in ["unit", "integration"] {
+        let bytes = fs::read(root.join(format!(".thala/gates/{name}.json"))).unwrap();
+        let gate: Gate = serde_json::from_slice(&bytes).unwrap();
+        thala_daemon::gate_runner::split_cargo_test_args(&gate.how_to_execute).unwrap();
+        assert_eq!(gate.id.as_ref(), name);
+        assert_eq!(gate.required_environment, "runner=cargo-test");
+        assert_eq!(gate.ship_required, name == "integration");
+        commit_gate(&runtime.repo_dir, &format!("{name}.json"), &gate);
+        expected.push(gate);
+    }
+    let tip = git(&runtime.repo_dir, &["rev-parse", "HEAD"]);
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-g18").unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    core.wait_for_first_tick().unwrap();
+    assert!(
+        expected.iter().all(
+            |gate| thala_store::facts::load_claim_facts(&connection, &claim)
+                .unwrap()
+                .gates
+                .contains(gate)
+        ),
+        "{}",
+        core.stderr_diagnostics()
+    );
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    for gate in expected {
+        assert_eq!(facts.gate_sources[&gate.identity()].as_ref(), tip);
+    }
+}

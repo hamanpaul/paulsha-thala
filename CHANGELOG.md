@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+- T0-13 合入 R30／R31 修正後重建專用 rehearsal images，120 秒容器場次的包絡、完整旅程／B-11、確定性與 blocker 四案全通過；保留逐場證據、清理讀回及編排者專用 1800 秒命令，正式驗收尚未執行。
+- 強化 T0-13 `--out` 隔離守衛：拒絕 `$HOME/thala-host`、`$HOME/.thala-cred-src` 及指向兩者的目錄或輸出檔 symlink；輸出檔以不跟隨 symlink 的方式開啟。
+- 依 R32 讓 T0-13 每次獨占建立全新輸出目錄與輸出檔，寫入前驗證 fd／路徑 inode 及單一 hard link；既有目錄和建立後替換的 symlink／hard link 均以零寫入拒絕，重跑改用新目錄。
+- 依 R33 將 T0-13 輸出建立與寫入固定在已驗證的目錄 fd，檢查新目錄 inode、owner 與 `0700` 權限；新增父目錄替換後仍寫入原目錄 inode 的 regression，並記錄已接受的同 UID 父目錄競態。
+
 - 修正 M5 並行 claim 收取：採認退出觀測時有效的同 repo worktree 登記，避免 Deleted 持久化與實體清理交錯造成 BranchMutation 誤判；未登記、他 repo、晚登記與 launch 前已刪除的路徑仍拒絕。
 
 - 修正 M5 T0 第二輪整合測試接線：假觀測引用正式 JEV host 常數、fake Docker inspect 提供容器 Name，並驗證正式 generator 重算後的凍結 digest。

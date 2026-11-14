@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5 試跑驅動（規格 §11.3、S-13）：`--mode rehearsal|trial|fault` 同一支。
 
-產品命令經 thala-ctl 操作；INJ-01／02／03／04／05／06／07／08／09／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal／trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
+產品命令經 thala-ctl 操作；INJ-01／02／03／04／05／06／07／08／09／10 的測試素材經 ci-test 專用 docker exec 安裝與唯讀讀回。rehearsal --fake 共用 T0 完整旅程；trial 只觀測不提交 claim。fault 每個情境開一條 fault_injection lane、
 提交專用 claim（INJ-04 三張，INJ-05 另加 Claude 對照 claim，其餘一張；issue `inject/<INJ-nn>`，target＝凍結的 inject_branch；不疊加在 cohort claim 上），
 以 status 讀回等 precondition、注入、等收斂、跑 `doctor --exit-gate`，再讀
 `doctor --json` 的 witness 與 `intervene unclassified` 的 ops 稽核，並把 FaultInjectionRecord 寫成 JSONL。
@@ -756,7 +756,7 @@ def _open_lane(ctl: str, bundle: Bundle, scenario: str, run_id: str) -> str:
             'INJ-01', 'INJ-02', 'INJ-03', 'INJ-04', 'INJ-05', 'INJ-06',
             'INJ-07', 'INJ-08', 'INJ-10'):
         container = _ci_test_container(precondition_only=True)
-        if container is not None:
+        if container is not None and not _t0_injection():
             _container(container, 'seed-gate', {}, support=INJECTION_SUPPORT)
     signoffs = [row.get("signoff_id") for row in bundle.signoffs
                 if isinstance(row, dict) and row.get("subject") == "lane_open"
@@ -913,7 +913,39 @@ def _injection_plan(claim):
     plan['gate_pins'] = [p for p in plan['gate_pins'] if p['gate'] == 'unit']
     plan['acceptance_mapping'].pop('AC-3')
     plan['stages'] = [stage for stage in plan['stages'] if stage['id'] != 'integration-gate']
+    if _t0_injection():
+        # Bind the planner response to this run's actual J2 skill generation.
+        container = os.environ['THALA_CONTAINER']
+        result = subprocess.run(['docker', 'exec', '--user', '0', container, 'cat',
+                                 '/claim/m5-t0/plans/m5-t0-cohort-1.json'],
+                                capture_output=True, check=True, timeout=30)
+        current = json.loads(result.stdout)
+        plan['skill_list_digest'] = current['skill_list_digest']
+        plan['workflow'] = current['workflow']
     return plan
+
+
+def _t0_injection() -> bool:
+    run_id = os.environ.get('THALA_M5_T0_RUN_ID')
+    if run_id is None:
+        return False
+    if not RUN_ID.fullmatch(run_id) or os.environ.get('THALA_CONTAINER') != f'thala-m5-t0-{run_id}-runtime':
+        raise _Failure('T0 fault 必須指向本 run 的獨立 runtime')
+    return True
+
+
+def _injection_source(support):
+    source = support.read_text()
+    if support == INJECTION_SUPPORT and _t0_injection():
+        # Only the harness fixture's transport changes. The real mismatch,
+        # history-only acceptance and convergence oracle are unchanged.
+        old = "assert wrapper == ROOT / 'claude',"
+        restore = "    wrapper = ROOT / 'claude'\n"
+        if source.count(old) != 1 or source.count(restore) != 1:
+            raise _Failure('T0 injection fixture wrapper contract changed')
+        source = source.replace(old, "assert wrapper == Path('/claim/m5-t0/bin/claude'),")
+        source = source.replace(restore, "    wrapper = Path('/claim/m5-t0/bin/claude')\n")
+    return source
 
 
 def _ci_test_container(*, precondition_only=False):
@@ -933,7 +965,7 @@ def _ci_test_container(*, precondition_only=False):
 
 def _container(container, operation, value, *, support=INJECTION_SUPPORT):
     result = subprocess.run(['docker', 'exec', '-i', '--user', '0', container,
-                             'python3', '-I', '-c', support.read_text(), operation],
+                             'python3', '-I', '-c', _injection_source(support), operation],
                             input=json.dumps(value).encode(), capture_output=True, check=False, timeout=30)
     if result.returncode:
         # Keep container-side fixture failures actionable without echoing the
@@ -1400,6 +1432,51 @@ def _run_provider_corruption(args, ctl):
     return 0
 
 
+T0_FAULT_IDLE_READBACK = """import json,sqlite3,sys
+with sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True) as db:
+    print(json.dumps({
+        'active_claims':[r[0] for r in db.execute(
+            'SELECT claim_id FROM claims WHERE closure_kind IS NULL AND claim_id <> ? ORDER BY claim_id',
+            (sys.argv[2],))],
+        'uncollected_jobs':[list(r) for r in db.execute(
+            \"SELECT job_id,attempt FROM jobs WHERE claim_id <> ? AND (state <> 'terminal' OR terminal_collected <> 1) ORDER BY job_id,attempt\",
+            (sys.argv[2],))]}))
+"""
+
+
+def _injection_runtime_idle(ctl, container, claim):
+    status = _status(ctl)
+    projected = [row.get('claim') for row in status['claims']
+                 if not row.get('closed', False) and row.get('claim') != claim]
+    if not _t0_injection():
+        return not projected
+    # A shared T0 run already has closed cohort/coverage projections. Read the
+    # same runtime's durable closure and job facts; never reopen/cancel those
+    # claims or relax the precondition for an actually active claim/job.
+    run_id = os.environ['THALA_M5_T0_RUN_ID']
+    host = Path(os.environ['THALA_HOST_ROOT'])
+    if not host.is_absolute() or host.name != 'host' or host.parent.name != 'thala-m5-t0-'+run_id:
+        raise _Failure('T0 precondition evidence 目錄不屬於本 run')
+    done = subprocess.run(['docker','exec','--user','thala-core',container,'python3','-I','-c',
+                           T0_FAULT_IDLE_READBACK,'/state/state.db',claim],
+                          capture_output=True,text=True,timeout=30,check=False)
+    if done.returncode:
+        raise _Failure('T0 fault 前置的唯讀 store facts 無法讀回')
+    try:
+        facts = json.loads(done.stdout)
+        if (set(facts) != {'active_claims','uncollected_jobs'}
+                or not isinstance(facts['active_claims'],list)
+                or not isinstance(facts['uncollected_jobs'],list)):
+            raise ValueError('invalid facts')
+    except (ValueError,TypeError):
+        raise _Failure('T0 fault 前置的唯讀 store facts 格式錯誤') from None
+    (host.parent/'j22-precondition.json').write_text(json.dumps({
+        'source':'t0-readonly-product-store-not-simulated-results',
+        'status_stale':status.get('stale'),'status_active_claims':projected,
+        'store':facts},ensure_ascii=False,indent=2)+'\n')
+    return not facts['active_claims'] and not facts['uncollected_jobs']
+
+
 def _run_fake_injection(args, ctl):
     if not args.fake:
         print(f'FAILED {args.scenario} 注入只允許 --fake', file=sys.stderr)
@@ -1407,7 +1484,7 @@ def _run_fake_injection(args, ctl):
     bundle = _load_bundle(True)
     container = _ci_test_container()  # before freeze/lane/submit mutations
     claim = f'inject-{args.scenario.lower()}-{args.run_id}'
-    if any(not row.get('closed', False) and row.get('claim') != claim for row in _status(ctl)['claims']):
+    if not _injection_runtime_idle(ctl, container, claim):
         raise _Failure('注入的 drain 前置要求沒有其他 active claim')
     _ensure_freeze(ctl, bundle, True)
     lane = _open_lane(ctl, bundle, args.scenario, args.run_id)
@@ -2947,6 +3024,8 @@ def _run_target_refusals(helpers,run,case):
 
 
 def _run_fault(args, ctl: str) -> int:
+    if _t0_injection() and (not args.fake or args.scenario != 'INJ-06'):
+        raise _Failure('共用 T0 runtime fault adapter 只接受 --fake INJ-06')
     if args.scenario == "INJ-09":
         return _run_target_movement(args,ctl)
     if args.scenario == "INJ-05":
@@ -3019,9 +3098,19 @@ def _run_rehearsal(args, ctl: str) -> int:
     # T0 uses a disposable ci-test volume and the image-generated fake freeze.
     # Never install a fake freeze in the real trial path.
     if args.fake:
-        _ci_test_container()
-        bundle = _load_bundle(True)
-        _ensure_freeze(ctl, bundle, True)
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from m5_t0 import main as t0_main
+        command = ['--case', 'F-T0-1', '--release', args.release_image,
+                   '--test', args.test_image, '--run-id', args.run_id, '--out', str(args.out),
+                   '--parallel-window-secs', str(args.parallel_window_secs)]
+        for flag, value in (('--prod', args.prod_image), ('--source-tree', args.source_tree),
+                            ('--upgrade-release', args.upgrade_release), ('--upgrade-test', args.upgrade_test),
+                            ('--upgrade-prod', args.upgrade_prod)):
+            if value:
+                command += [flag, value]
+        if args.smoke:
+            command.append('--smoke')
+        return t0_main(command)
     return _run_observe(args, ctl)
 
 
@@ -3420,6 +3509,15 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--run-id", type=_run_id, default=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     parser.add_argument("--thala-ctl", default="thala-ctl")
+    parser.add_argument("--release-image", default="thala-ci-release:t0-rehearsal-13")
+    parser.add_argument("--test-image", default="thala-ci-test:t0-rehearsal-13")
+    parser.add_argument("--prod-image", default="")
+    parser.add_argument("--upgrade-release", default="")
+    parser.add_argument("--upgrade-test", default="")
+    parser.add_argument("--upgrade-prod", default="")
+    parser.add_argument("--source-tree")
+    parser.add_argument("--parallel-window-secs", type=int, default=1800)
+    parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
     if (args.mode == "fault") != (args.scenario is not None):
         parser.error("--scenario 只能且必須用於 --mode fault")

@@ -1,0 +1,92 @@
+[
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "7"
+    },
+    "title": "fix(ctl): restore-backup 的結論寫到 stderr，經 thala-ctl 時被通用結論蓋掉，用法錯誤還配成 REFUSED＋退出碼 2",
+    "created_date": "2026-10-26",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。docker 為本包 stub，沒有執行真正 docker。running rc=3，stdout 首行 REFUSED 安全檢查拒絕；invalid-name rc=2，首行 FAILED 命令失敗（退出碼 2），實際原因是後續縮排的 REFUSED。missing-image rc=3、restore-failure rc=4 亦只有通用首行。為配合 RC 的 ops hook，另加全新的 THALA_HOST_ROOT 與測試容器名，所有 audit 都是本包隔離資料。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-7/invalid-name THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-7/invalid-name/docker-calls.log bash scripts/container/thala-ctl restore-backup ../bad => rc=2，證據 reproduction/issue-7/invalid-name/result.json；env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-7/missing-image THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-7/missing-image/docker-calls.log STUB_RUNNING=false bash scripts/container/thala-ctl restore-backup fixture.sqlite => rc=3，證據 reproduction/issue-7/missing-image/result.json；env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-7/restore-failure THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-7/restore-failure/docker-calls.log STUB_RUNNING=false THALA_IMAGE=thala-ci-test:2fd9b46 bash scripts/container/thala-ctl restore-backup fixture.sqlite => rc=4，證據 reproduction/issue-7/restore-failure/result.json；env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-7/running THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-7/running/docker-calls.log bash scripts/container/thala-ctl restore-backup fixture.sqlite => rc=3，證據 reproduction/issue-7/running/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/7-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "8"
+    },
+    "title": "fix(ctl): disk-guard 有任一路徑量測失敗時，其他路徑已判定低水位也不開 HostDiskLow，具體錯誤還被吞掉",
+    "created_date": "2026-10-26",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 partial。與 issue 原述不同：mixed rc=3，stdout 首行 REFUSED host 磁碟低於門檻，stub 紀錄有 drain；缺路徑的具體 FAILED 被捕進 free，再觸發算術錯誤。low-only rc=3 且有 drain。high-and-missing rc=0、OK host 磁碟高於門檻，仍有算術錯誤且未 fail-closed；不可聲稱 mixed 的 no-drain 原症狀已重現。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-8/high-and-missing THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-8/high-and-missing/docker-calls.log 'THALA_HOST_DISK_PATHS=$DRAFT_DIR/reproduction/shell-scratch/existing $DRAFT_DIR/reproduction/shell-scratch/missing' THALA_HOST_DISK_CRITICAL_GIB=0 THALA_HOST_DISK_HYSTERESIS_GIB=0 bash scripts/container/thala-ctl disk-guard => rc=0，證據 reproduction/issue-8/high-and-missing/result.json；env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-8/low-only THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-8/low-only/docker-calls.log THALA_HOST_DISK_PATHS=$DRAFT_DIR/reproduction/shell-scratch/existing THALA_HOST_DISK_CRITICAL_GIB=1000000 bash scripts/container/thala-ctl disk-guard => rc=3，證據 reproduction/issue-8/low-only/result.json；env -i PATH=$DRAFT_DIR/reproduction/shell-scratch/bin:/usr/bin:/bin THALA_HOST_ROOT=$DRAFT_DIR/reproduction/shell-scratch/issue-8/mixed THALA_CONTAINER=thala-m5-t0-t1draft-stub STUB_LOG=$DRAFT_DIR/reproduction/shell-scratch/issue-8/mixed/docker-calls.log 'THALA_HOST_DISK_PATHS=$DRAFT_DIR/reproduction/shell-scratch/existing $DRAFT_DIR/reproduction/shell-scratch/missing' THALA_HOST_DISK_CRITICAL_GIB=1000000 bash scripts/container/thala-ctl disk-guard => rc=3，證據 reproduction/issue-8/mixed/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/8-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "9"
+    },
+    "title": "fix(cli): 設定檔讀不到或內容無效時只印固定訊息，不說是哪個欄位或哪裡出錯",
+    "created_date": "2026-10-26",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。missing、bad-json、invalid-field 三案 rc=4；stderr 均只有 設定檔無法讀取或內容無效，沒有 NotFound、JSON 行列或 repo_dir must not be empty 的診斷。全用隔離設定，未讀正式 DB。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：$CARGO_TARGET_DIR/debug/thala --config $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/bad.json status => rc=4，證據 reproduction/issue-9/bad-json/result.json；$CARGO_TARGET_DIR/debug/thala --config $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/invalid.json status => rc=4，證據 reproduction/issue-9/invalid-field/result.json；$CARGO_TARGET_DIR/debug/thala --config $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/missing.json status => rc=4，證據 reproduction/issue-9/missing/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/9-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "13"
+    },
+    "title": "fix(release): image-builtin promotion 的 from 取自 /releases/current symlink，還原後會記成 from = to（J8-N6）",
+    "created_date": "2026-10-26",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。正式 release::consider_fixture_image（test-support 只轉呼 production consider_image）＋in-memory store。DB 原 image adoption=A、暫存 current symlink=B，builtin=B；probe rc=0，觀察 from=B、to=B、from_equals_to=true。只代表成功執行 probe，並非 bug 修復。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：$CARGO_TARGET_DIR/debug/thala-t1-v2-repro 13 $DRAFT_DIR/reproduction/scratch/issue13-rc-lock-8veyls93 => rc=0，證據 reproduction/issue-13/rc-locked/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/13-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "14"
+    },
+    "title": "fix(store): 寫鎖等待逾時（120／600 秒）回傳可辨識的錯誤，讓呼叫端可以延後重試（D-21 第一步）",
+    "created_date": "2026-10-26",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。正式 write.rs 的 retry／busy／witness 相關函式逐字複製到 staging adapter；沒有改函式。暫存 DB 連線 A BEGIN IMMEDIATE，B 的 busy_timeout=0；stall/max=50/200ms 與200/50ms 各約50ms後仍為 StoreError::Sqlite(DatabaseBusy, extended_code=5)，與單次 BEGIN 失敗相同。probe rc=0；採 issue 指定短期限單元重現，沒有等待正式120／600秒。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：$CARGO_TARGET_DIR/debug/thala-t1-v2-repro 14 $DRAFT_DIR/reproduction/scratch/issue14-rc-lock-vgmvbmc7 => rc=0，證據 reproduction/issue-14/rc-locked/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/14-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "18"
+    },
+    "title": "test(wp14c): host 端直接擷取的 docker logs／CLI 輸出要比對容器內累積的刷新憑證值（D-36）",
+    "created_date": "2026-10-26",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。直接 import RC 的 wp14c，_HOST_VALUES 僅含合成 host-secret，合成 seen-values 含 refreshed opaque 值，host bytes 含該值；token_hit=false、leaked_after_host_scan=false，但模擬 seen 檔比對為 true。rc=0；無 Docker、AI、真憑證或任何憑證檔讀取。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：python3 $DRAFT_DIR/reproduction/issue18.py => rc=0，證據 reproduction/issue-18/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/18-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "19"
+    },
+    "title": "fix(core): repo 不符與 gate bootstrap 失敗的訊息每個 tick 都重印一次",
+    "created_date": "2026-11-09",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。隔離 config.repo_id=repo-a、正式 testkit/store 建 repo-b claim，實際呼叫 RC core_loop::run_core。five-ticks probe rc=0，observed_tick_snapshots=5，stderr 的 repo mismatch 恰5行；用 SIGTERM 結束自己 probe，Core 回 Ok。gate-bootstrap 另一分支未另行驗證。初跑以 Windows core-stop 檔請求停止在 Linux 不適用，60秒 timeout rc=124；原紀錄保留，不拿它當五tick證據。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：$CARGO_TARGET_DIR/debug/thala-t1-v2-repro 19 $DRAFT_DIR/reproduction/scratch/issue19-rc-lock-0ixh723c => rc=0，證據 reproduction/issue-19/rc-locked/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/19-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "20"
+    },
+    "title": "fix(cli): submit／decide 等命令的 --file 輸入沒有大小上限，也不拒絕非一般檔",
+    "created_date": "2026-11-09",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 reproduced。隔離有效設定：submit --file FIFO 在2秒 timeout後rc=124，沒有即時拒絕；4MiB+1空白加{} 的有效JSON大檔rc=2、訊息 SubmitRecord 格式錯誤，表示已讀至JSON/record解析而非大小守衛；目錄rc=2、輸入檔案無法讀取。使用FIFO而不跑無界/dev/zero，未開正式store。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：$CARGO_TARGET_DIR/debug/thala --config $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/valid.json submit --file $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_ => rc=2，證據 reproduction/issue-20/directory/result.json；timeout --kill-after=1 2 $CARGO_TARGET_DIR/debug/thala --config $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/valid.json submit --file $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/input.fifo => rc=124，證據 reproduction/issue-20/fifo/result.json；$CARGO_TARGET_DIR/debug/thala --config $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/valid.json submit --file $DRAFT_DIR/reproduction/scratch/cli-ji_9twt_/oversized.json => rc=2，證據 reproduction/issue-20/oversized/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/20-body.json。"
+  },
+  {
+    "issue": {
+      "repo": "hamanpaul/paulsha-thala",
+      "issue": "21"
+    },
+    "title": "test(m5): F-JPV8 Core 端 tick 數比較在 CPU 不足或高負載時偶發失敗（3×800 ms 視窗只有約 5 個 tick）",
+    "created_date": "2026-11-14",
+    "base_commit": "2fd9b46521af9a920b97ee7832672a6d39bb8dcb",
+    "reproduction": "RC 2fd9b46；狀態 not_reproduced。照 issue 原命令以 taskset -c 0 執行最多6次；每次實際 running 1 test，均1 passed／0 failed、rc=0，沒有把0 tests當通過。未額外製造負載，六次不足以證明 flaky 已修復；本次未重現，保留owner已選第9張，不擅換集合。 最終權威結果採 rc-locked/（13／14／19）；其他初跑非RC鎖版證據保留但不作RC結論。命令（皆於 detached RC worktree；cargo 使用指定 CARGO_TARGET_DIR）：taskset -c 0 cargo test -p thala-daemon --lib core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch -- --exact => rc=0，證據 reproduction/issue-21/attempt-1/result.json；taskset -c 0 cargo test -p thala-daemon --lib core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch -- --exact => rc=0，證據 reproduction/issue-21/attempt-2/result.json；taskset -c 0 cargo test -p thala-daemon --lib core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch -- --exact => rc=0，證據 reproduction/issue-21/attempt-3/result.json；taskset -c 0 cargo test -p thala-daemon --lib core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch -- --exact => rc=0，證據 reproduction/issue-21/attempt-4/result.json；taskset -c 0 cargo test -p thala-daemon --lib core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch -- --exact => rc=0，證據 reproduction/issue-21/attempt-5/result.json；taskset -c 0 cargo test -p thala-daemon --lib core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch -- --exact => rc=0，證據 reproduction/issue-21/attempt-6/result.json。stdout/stderr、時間及環境覆寫見各 result.json 同目錄；原始 issue 步驟見 inputs/issues/21-body.json。"
+  }
+]

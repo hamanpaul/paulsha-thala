@@ -1,0 +1,79 @@
+[
+  {
+    "signoff_id": "so-1",
+    "subject": "lane_open",
+    "subject_ref": "coverage-s9",
+    "note": "coverage lane：S9 research multi-producer→integrate、generate/select、pairwise、A→B 的 research 端，加上 m5-owner-47 的並行補足，合計不超過 6 張根 claim；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-2",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-01",
+    "note": "fault_injection lane：INJ-01 Core kill；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-3",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-02",
+    "note": "fault_injection lane：INJ-02 daemon kill；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-4",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-03",
+    "note": "fault_injection lane：INJ-03 full container restart；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-5",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-04",
+    "note": "fault_injection lane：INJ-04 hot upgrade；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-6",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-05",
+    "note": "fault_injection lane：INJ-05 provider／config corruption；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-7",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-06",
+    "note": "fault_injection lane：INJ-06 selection mismatch；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-8",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-07",
+    "note": "fault_injection lane：INJ-07 candidate production-state access；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-9",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-08",
+    "note": "fault_injection lane：INJ-08 build-id mismatch；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-10",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-09",
+    "note": "fault_injection lane：INJ-09 target movement；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-11",
+    "subject": "lane_open",
+    "subject_ref": "inject-INJ-10",
+    "note": "fault_injection lane：INJ-10 C9 concurrent claim；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
+    "signed_date": "2026-11-14"
+  }
+]

@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -63,6 +64,25 @@ def validate_output_path(output: Path) -> Path:
            for root in protected_paths):
         raise JourneyError("--out 不得指向正式 host／認證目錄或其子路徑")
     return canonical
+
+
+def _check_output_files(paths: tuple[Path, ...]) -> None:
+    for path in paths:
+        if path.is_symlink():
+            raise JourneyError("--out 輸出檔不得為 symlink：" + path.name)
+
+
+def _open_output_file(path: Path, *, append: bool):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    flags |= os.O_APPEND if append else os.O_TRUNC
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise JourneyError("無法安全開啟 --out 輸出檔 " + path.name + ": " + str(exc)) from exc
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise JourneyError("--out 輸出檔必須是一般檔案：" + path.name)
+    return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
 
 
 def verify_cleanup_gate(gate: dict) -> None:
@@ -200,11 +220,13 @@ class Journey:
         self.runtimes: list[Runtime] = []
         config.output.mkdir(parents=True, exist_ok=True)
         self.progress = config.output / "progress.md"
+        self.result_path = config.output / (config.run_id + ".json")
+        _check_output_files((self.progress, self.result_path))
 
     def note(self, message: str) -> None:
         line = datetime.now(timezone.utc).isoformat() + " " + message
         print(line, flush=True)
-        with self.progress.open("a") as stream:
+        with _open_output_file(self.progress, append=True) as stream:
             stream.write("\n- " + line + "\n")
 
     def step(self, name: str, action):
@@ -226,7 +248,10 @@ class Journey:
             self.write_result()
 
     def write_result(self):
-        save(self.config.output / (self.config.run_id + ".json"), self.result)
+        _check_output_files((self.result_path,))
+        with _open_output_file(self.result_path, append=False) as stream:
+            json.dump(self.result, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
 
     def setup(self, *, sibling=False) -> JourneyAdapter:
         c = self.config

@@ -294,6 +294,52 @@ class JourneyRegressions(unittest.TestCase):
                     self.assertFalse(output.exists(), f'拒絕前不應建立 {output}')
             self.assertEqual(sentinel.read_text(), 'host fixture remains untouched')
 
+    def test_real_driver_argv_refuses_output_file_symlinks_without_touching_targets(self):
+        driver = Path(__file__).with_name('m5_trial_driver.py')
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            home = root / 'home'
+            protected = home / 'thala-host'
+            protected.mkdir(parents=True)
+            env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(home)}
+            for leaf in ('progress.md', '13-out-leaf-guard.json'):
+                with self.subTest(leaf=leaf):
+                    output = root / ('out-' + leaf.replace('.', '-'))
+                    output.mkdir()
+                    target = protected / ('target-' + leaf.replace('.', '-'))
+                    target.write_text('protected fixture remains untouched')
+                    (output / leaf).symlink_to(target)
+                    result = subprocess.run([sys.executable, '-I', str(driver),
+                        '--mode', 'rehearsal', '--fake', '--release-image', 'R',
+                        '--test-image', 'T', '--run-id', '13-out-leaf-guard', '--smoke',
+                        '--parallel-window-secs', '120', '--out', str(output)],
+                        capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    self.assertIn('REFUSED --out', result.stderr)
+                    self.assertIn(leaf, result.stderr)
+                    self.assertTrue((output / leaf).is_symlink())
+                    self.assertEqual(target.read_text(), 'protected fixture remains untouched')
+                    self.assertEqual(sorted(path.name for path in output.iterdir()), [leaf])
+
+    def test_output_writers_do_not_follow_symlinks_replaced_after_preflight(self):
+        with TemporaryDirectory() as raw, patch.dict('os.environ', {}, clear=True):
+            root = Path(raw)
+            output = root / 'out'
+            output.mkdir()
+            journey = Journey(Config('13-out-race-guard', 'R', 'T', output=output), 'F-T0-1')
+            for leaf, write in (('progress.md', journey.note),
+                                ('13-out-race-guard.json', lambda: journey.write_result())):
+                with self.subTest(leaf=leaf):
+                    link = output / leaf
+                    target = root / ('target-' + leaf.replace('.', '-'))
+                    target.write_text('protected fixture remains untouched')
+                    link.symlink_to(target)
+                    with self.assertRaises(JourneyError):
+                        write('late symlink') if leaf == 'progress.md' else write()
+                    self.assertTrue(link.is_symlink())
+                    self.assertEqual(target.read_text(), 'protected fixture remains untouched')
+                    link.unlink()
+
     def test_t0_fault_changes_only_fixture_transport_and_rejects_foreign_runtime(self):
         import m5_trial_driver as driver
         original = driver.INJECTION_SUPPORT.read_text()

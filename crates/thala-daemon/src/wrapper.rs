@@ -921,6 +921,7 @@ pub(crate) fn configure_job_environment(
     config: &DaemonConfig,
     extra_environment: &[(String, String)],
 ) -> io::Result<()> {
+    configure_cargo_vendor(launch, config.deployment, Path::new(CONTAINER_CARGO_VENDOR))?;
     let environment = job_environment_values(launch, config, extra_environment)?;
     command.env_clear().envs(environment);
     if let Some((uid, gid)) = launch.uid_gid {
@@ -937,6 +938,81 @@ pub(crate) fn configure_job_environment(
         }
         #[cfg(not(unix))]
         let _ = (uid, gid, config);
+    }
+    Ok(())
+}
+
+// R34 image contract; host deployments never consult this path.
+const CONTAINER_CARGO_VENDOR: &str = "/opt/thala/cargo-vendor";
+
+fn configure_cargo_vendor(
+    launch: &LaunchRecord,
+    deployment: crate::config::DeploymentKind,
+    vendor: &Path,
+) -> io::Result<()> {
+    if deployment != crate::config::DeploymentKind::Container {
+        return Ok(());
+    }
+    if !vendor.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("container Cargo vendor 目錄不存在或不可讀：{}；拒絕啟動 job，請依 RC Cargo.lock 重建 image；不會退回連網", vendor.display()),
+        ));
+    }
+    let directory = Path::new(&launch.job_home).join(".cargo");
+    fs::create_dir_all(&launch.job_home)?;
+    match fs::create_dir(&directory) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+                if let Some((uid, gid)) = launch.uid_gid {
+                    crate::platform::unix::set_owner(&directory, uid, gid)?;
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // The wrapper may configure several commands in the same gate. Never follow a
+            // job-created symlink while the wrapper still has its own privileges.
+            if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+                return Err(invalid_data(
+                    "container Cargo home 必須為目錄，不可為 symlink",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let vendor = serde_json::to_string(&path_for_environment(vendor)?)
+        .map_err(|error| invalid_data(error.to_string()))?;
+    let content = format!(
+        "[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {vendor}\n\n[net]\noffline = true\n"
+    );
+    let path = directory.join("config.toml");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            #[cfg(unix)]
+            if let Some((uid, gid)) = launch.uid_gid {
+                crate::platform::unix::set_owner(&path, uid, gid)?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = crate::envelope_io::read_limited_nofollow(&path, 16 * 1024)?;
+            if existing != content.as_bytes() {
+                return Err(invalid_data(
+                    "container Cargo config.toml 與 image vendor 契約不符；拒絕連網",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -1785,6 +1861,84 @@ mod launch_validation_tests {
     use std::path::Path;
     use thala_domain::agent::HarnessKind;
     use thala_domain::digest::Digest;
+
+    fn g20_launch(home: &Path) -> thala_domain::job::LaunchRecord {
+        let digest = Digest::of(&"g20");
+        serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":{"job":"g20","attempt":1},"claim":"g20","stage":"builder",
+            "persona":"builder","kind":"harness","agent_model":{"harness":"codex","model":"fixture"},
+            "shell":"bash","shell_program":"bash","stage_contract_digest":digest,
+            "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
+            "skill_mount":"/skills","runtime_instance_id":"g20","nonce":"g20",
+            "isolation":"same_uid_opt_in","worktree_path":null,"job_home":home,
+            "argv":[],"env":{},"uid_gid":null,"timeout_secs":1,"launch_commit":null,
+            "worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        })).unwrap()
+    }
+
+    #[test]
+    fn m5_t1_g20_container_cargo_config_is_offline_for_builder_and_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let vendor = root.path().join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        for gate in [false, true] {
+            let mut launch = g20_launch(&root.path().join(if gate { "gate" } else { "builder" }));
+            if gate {
+                launch.kind = thala_domain::job::LaunchKind::Gate {
+                    gate: thala_domain::gate::GateIdentity(Digest::of(&"unit")),
+                    command: "cargo test --workspace --locked --lib --bins --tests".into(),
+                    required_environment: "runner=cargo-test".into(),
+                    runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+                };
+            }
+            super::configure_cargo_vendor(
+                &launch,
+                crate::config::DeploymentKind::Container,
+                &vendor,
+            )
+            .unwrap();
+            let path = Path::new(&launch.job_home).join(".cargo/config.toml");
+            let config = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(config, format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(vendor.to_str().unwrap()).unwrap()));
+            // Repeated runner command setup keeps the same config.
+            super::configure_cargo_vendor(
+                &launch,
+                crate::config::DeploymentKind::Container,
+                &vendor,
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn m5_t1_g20_host_does_not_write_cargo_config() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = g20_launch(&root.path().join("job"));
+        super::configure_cargo_vendor(
+            &launch,
+            crate::config::DeploymentKind::Local,
+            &root.path().join("missing"),
+        )
+        .unwrap();
+        assert!(!Path::new(&launch.job_home).exists());
+    }
+
+    #[test]
+    fn m5_t1_g20_missing_vendor_fails_closed_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = g20_launch(&root.path().join("job"));
+        let vendor = root.path().join("missing-vendor");
+        let error = super::configure_cargo_vendor(
+            &launch,
+            crate::config::DeploymentKind::Container,
+            &vendor,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("vendor"));
+        assert!(error.to_string().contains(vendor.to_str().unwrap()));
+        assert!(!Path::new(&launch.job_home).exists());
+    }
 
     #[test]
     fn s9_6_mechanical_skill_usage_multifile_shell_reads_satisfy_required_skills() {

@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+- 依 R34 讓 prod／ci-release／ci-test 依 RC Cargo.lock 內建全 target 的唯讀 vendor 與 SHA256 清單；container builder／gate job 使用離線 Cargo source replacement，缺 vendor 或依賴變更時 fail-closed，host 行為保持不變。
+- 新增 G18 的 unit／integration cargo-test gate，補真 Core bootstrap regression、斷網 image 實測 driver、§13.5 授權與 runbook；M1～M4 既有測試期望不變。
+
 - Require exact byte-for-byte matches for benign host egress stderr lines; preserve tshark lookalikes and fail status/verdict closed.
 - Stream host egress stderr filtering, fail closed on pending or timed-out fragments, and retain only exact confirmed benign lines.
 - T0-13 合入 R30／R31 修正後重建專用 rehearsal images，120 秒容器場次的包絡、完整旅程／B-11、確定性與 blocker 四案全通過；保留逐場證據、清理讀回及編排者專用 1800 秒命令，正式驗收尚未執行。

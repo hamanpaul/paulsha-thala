@@ -1,0 +1,14 @@
+{
+  "id": "unit",
+  "revision": 1,
+  "how_to_execute": "cargo test --workspace --locked --lib --bins --tests",
+  "required_environment": "runner=cargo-test",
+  "evidence_surfaces": [
+    "work_diff",
+    "spec"
+  ],
+  "ship_required": false,
+  "implementation_paths": [
+    ".thala/gates/unit.json"
+  ]
+}

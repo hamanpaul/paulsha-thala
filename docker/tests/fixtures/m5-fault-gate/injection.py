@@ -14,6 +14,8 @@ import time
 import sys
 
 ROOT = Path('/claim/m5-inj')
+REPO = Path('/git/repo')
+CORE_ARGS = dict(user=23003, group=23003, extra_groups=[])
 CONFIG = Path('/etc/thala/daemon.json')
 DB = '/state/state.db'
 RUNTIME = Path('/claim/runtime')
@@ -242,6 +244,37 @@ def readback(value):
                 results=results, leases=leases, evidence=evidence, logs=logs, **extra)
 
 
+def git(*args):
+    git_env = dict(os.environ, HOME='/tmp', GIT_CONFIG_NOSYSTEM='1',
+                  GIT_CONFIG_GLOBAL='/dev/null', GIT_AUTHOR_NAME='Fixture',
+                  GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                  GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+    result = subprocess.run(['/usr/bin/git', '-c', 'safe.directory=*', '-C', str(REPO),
+                            *args], env=git_env, text=True, capture_output=True,
+                            check=False, timeout=10, **CORE_ARGS)
+    if result.returncode:
+        raise RuntimeError('fixture gate commit failed: ' + result.stderr[-500:])
+    return result.stdout.strip()
+
+
+def prepare_gates():
+    # R35: frozen trial/inject refs retain the RC tree; only main advances
+    # until seed_gate installs this fixture's gate on the injection target.
+    inherited = git('ls-files', '--', ':(glob).thala/gates/*.json')
+    if inherited:
+        git('rm', '-q', '--', ':(glob).thala/gates/*.json')
+        git('commit', '-q', '-m', 'M5 remove inherited RC gates')
+    gates = REPO / '.thala/gates'
+    gates.mkdir(parents=True, exist_ok=True)
+    gate = dict(id='unit', revision=1, how_to_execute='m5_inj_candidate.py',
+                required_environment='runner=worktree-exec\npackage=m5_inj_candidate',
+                evidence_surfaces=['work_diff', 'spec'], ship_required=False,
+                implementation_paths=[])  # WP9 non-shipping unit gate; candidate supplies the entry.
+    (gates / 'unit.json').write_text(json.dumps(gate))
+    for path in (gates.parent, gates, gates / 'unit.json'):
+        os.chown(path, 23003, 23003)
+
+
 def prepare(value):
     ROOT.mkdir(mode=0o755, exist_ok=True)
     (ROOT / 'claude').write_text('#!/bin/sh\nexec /opt/harness/bin/claude "$@"\n')
@@ -254,15 +287,7 @@ def prepare(value):
     discovery_path = ROOT / 'discovery.json'
     discovery_path.write_text(json.dumps(discovery))
     discovery_path.chmod(0o644)
-    gates = Path('/git/repo/.thala/gates')
-    gates.mkdir(parents=True, exist_ok=True)
-    gate = dict(id='unit', revision=1, how_to_execute='m5_inj_candidate.py',
-                required_environment='runner=worktree-exec\npackage=m5_inj_candidate',
-                evidence_surfaces=['work_diff', 'spec'], ship_required=False,
-                implementation_paths=[])  # WP9 non-shipping unit gate; candidate supplies the entry.
-    (gates / 'unit.json').write_text(json.dumps(gate))
-    for path in (gates.parent, gates, gates / 'unit.json'):
-        os.chown(path, 23003, 23003)
+    prepare_gates()
     # A real immutable skill generation, with an empty list (same digest as WP9).
     skills = Path('/skills')
     generation = skills / 'gen-smoke'
@@ -299,17 +324,6 @@ def seed_gate(value):
     # The fake freeze requires trial and inject to share the untouched image
     # source tree. Add the gate only after freeze generation, then move the
     # injection target to the commit that supplies its pinned gate.
-    git_env = dict(os.environ, HOME='/tmp', GIT_CONFIG_NOSYSTEM='1',
-                   GIT_CONFIG_GLOBAL='/dev/null', GIT_AUTHOR_NAME='Fixture',
-                   GIT_AUTHOR_EMAIL='fixture@example.invalid',
-                   GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
-    def git(*args):
-        result = subprocess.run(['/usr/bin/git', '-c', 'safe.directory=*', '-C', str(Path('/git/repo')),
-                                 *args], env=git_env, text=True, capture_output=True,
-                                check=False, timeout=10, user=23003, group=23003, extra_groups=[])
-        if result.returncode:
-            raise RuntimeError('fixture gate commit failed: ' + result.stderr[-500:])
-        return result.stdout.strip()
     git('add', '.thala/gates/unit.json')
     git('commit', '-q', '-m', 'M5 injection unit gate')
     head = git('rev-parse', 'HEAD')

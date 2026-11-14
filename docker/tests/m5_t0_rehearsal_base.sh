@@ -24,6 +24,8 @@ export GIT_INDEX_FILE="$scratch/index"
 make_rehearsal_commit() {
 local parent="$1" rehearsal_tree stamp
 git read-tree "$parent"
+# R35: retain the reproducible one-commit overlay, replacing the whole RC gate set.
+git rm -q -f --cached --ignore-unmatch -- ':(glob).thala/gates/*.json'
 for name in unit.json integration.json; do
   blob="$(git hash-object -w "docker/tests/fixtures/m5-t0/gates/$name")"
   git update-index --add --cacheinfo "100644,$blob,.thala/gates/$name"

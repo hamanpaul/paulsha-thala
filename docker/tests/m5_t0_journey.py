@@ -6,7 +6,7 @@ run registry. This module never selects or touches a deployed runtime.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import importlib
@@ -37,6 +37,32 @@ REHEARSAL_BRANCH = "wt/m5-core/m5-t0-rehearsal-13"
 
 class JourneyError(RuntimeError):
     pass
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_output_path(output: Path) -> Path:
+    """Return canonical output path after rejecting protected HOME roots."""
+    home = Path.home()
+    protected = (home / "thala-host", home / ".thala-cred-src")
+    # Check both the lexical absolute form and its resolved form. resolve(strict=False)
+    # follows existing symlink ancestors even when the final output does not exist.
+    lexical = Path(os.path.abspath(output.expanduser()))
+    canonical = lexical.resolve(strict=False)
+    protected_paths = set()
+    for root in protected:
+        protected_paths.add(Path(os.path.abspath(root)))
+        protected_paths.add(root.resolve(strict=False))
+    if any(_is_within(candidate, root) for candidate in (lexical, canonical)
+           for root in protected_paths):
+        raise JourneyError("--out 不得指向正式 host／認證目錄或其子路徑")
+    return canonical
 
 
 def verify_cleanup_gate(gate: dict) -> None:
@@ -100,6 +126,7 @@ class Config:
         for image in (self.release, self.test):
             if not image or image.startswith("-"):
                 raise JourneyError("必須指定 R／T images")
+        validate_output_path(self.output)
         if "THALA_M5_RC_SCENARIO" in os.environ:
             raise JourneyError("正式子集拒絕繼承 THALA_M5_RC_SCENARIO（含空字串）")
 
@@ -160,7 +187,9 @@ class JourneyAdapter(RuntimeAdapter):
 class Journey:
     def __init__(self, config: Config, case: str):
         config.validate()
-        self.config, self.case = config, case
+        self.config = replace(config, output=validate_output_path(config.output))
+        self.case = case
+        config = self.config
         self.result = {"source": SOURCE, "case": case, "run_id": config.run_id,
                        "passed": False, "formal_1800s_acceptance": not config.smoke,
                        "parallel_window_secs": config.parallel_window_secs,

@@ -264,6 +264,36 @@ class JourneyRegressions(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn('--smoke', result.stderr)
 
+    def test_real_driver_argv_refuses_protected_out_paths_and_symlinks_before_any_write(self):
+        driver = Path(__file__).with_name('m5_trial_driver.py')
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            home = root / 'home'
+            host = home / 'thala-host'
+            credentials = home / '.thala-cred-src'
+            host.mkdir(parents=True)
+            credentials.mkdir()
+            sentinel = host / 'keep.txt'
+            sentinel.write_text('host fixture remains untouched')
+            alias_host = root / 'host-alias'
+            alias_credentials = root / 'credential-alias'
+            alias_host.symlink_to(host, target_is_directory=True)
+            alias_credentials.symlink_to(credentials, target_is_directory=True)
+            outputs = (host / 'direct-new', credentials / 'direct-new',
+                       alias_host / 'symlink-new', alias_credentials / 'symlink-new')
+            env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(home)}
+            for output in outputs:
+                with self.subTest(output=str(output)):
+                    result = subprocess.run([sys.executable, '-I', str(driver),
+                        '--mode', 'rehearsal', '--fake', '--release-image', 'R',
+                        '--test-image', 'T', '--run-id', '13-out-guard', '--smoke',
+                        '--parallel-window-secs', '120', '--out', str(output)],
+                        capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    self.assertIn('REFUSED --out', result.stderr)
+                    self.assertFalse(output.exists(), f'拒絕前不應建立 {output}')
+            self.assertEqual(sentinel.read_text(), 'host fixture remains untouched')
+
     def test_t0_fault_changes_only_fixture_transport_and_rejects_foreign_runtime(self):
         import m5_trial_driver as driver
         original = driver.INJECTION_SUPPORT.read_text()

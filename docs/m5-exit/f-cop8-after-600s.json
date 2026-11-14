@@ -1,0 +1,820 @@
+OK thala 命令完成
+  {
+    "claims": [
+      {
+        "claim": "f-cop8-pre-freeze-2",
+        "closed": false,
+        "rendered": {
+          "actions": [
+            "目前受阻：planner plan 採納失敗：planner job j-c403ccd2b42b2f1f@1: plan_parse_failed"
+          ],
+          "action_attempts": [
+            null
+          ]
+        },
+        "facts_seq": 71,
+        "view_stale": true,
+        "derived_unix": 1794658449,
+        "running_jobs": [],
+        "pending_launch": [],
+        "launch_refusals": [],
+        "pending_answers": 0,
+        "recent_answer_outcomes": [],
+        "cost": {
+          "claim": "f-cop8-pre-freeze-2",
+          "claim_tokens": 0,
+          "root_tokens": 0,
+          "claim_jobs_settled": 1,
+          "api_settled": 0,
+          "api_overrun": 0,
+          "unobserved_jobs": 1,
+          "cost_micros": null
+        }
+      }
+    ],
+    "runtime": {
+      "runtime_instance_id": "ri-cadadf0fe89431f8",
+      "isolation": "uid_separated",
+      "agents": [
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-haiku-5-5"
+          },
+          "subscription": "claude",
+          "decision": "available_quota_unknown",
+          "label": "額度未知",
+          "verified": false,
+          "discovery": {
+            "harness": "claude",
+            "cli_present": true,
+            "version": "2.1.300 (Claude Code)",
+            "available_models": [
+              "claude-haiku-5-5",
+              "claude-sonnet-5-5"
+            ],
+            "login": "logged_in",
+            "quota_readable": false,
+            "skill_support": "materialized_directory",
+            "signals": [
+              "cli_version",
+              "login_status"
+            ],
+            "observed_unix": 1794659082
+          },
+          "observed_unix": 1794658306
+        },
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-sonnet-5-5"
+          },
+          "subscription": "claude",
+          "decision": "available_quota_unknown",
+          "label": "額度未知",
+          "verified": false,
+          "discovery": {
+            "harness": "claude",
+            "cli_present": true,
+            "version": "2.1.300 (Claude Code)",
+            "available_models": [
+              "claude-haiku-5-5",
+              "claude-sonnet-5-5"
+            ],
+            "login": "logged_in",
+            "quota_readable": false,
+            "skill_support": "materialized_directory",
+            "signals": [
+              "cli_version",
+              "login_status"
+            ],
+            "observed_unix": 1794659082
+          },
+          "observed_unix": 1794658306
+        },
+        {
+          "agent_model": {
+            "harness": "codex",
+            "model": "gpt-6-astra"
+          },
+          "subscription": "codex",
+          "decision": "unavailable_doctor",
+          "label": "不可用",
+          "verified": false,
+          "discovery": {
+            "harness": "codex",
+            "cli_present": true,
+            "version": "codex-cli 0.162.1",
+            "available_models": [
+              "gpt-6-luna",
+              "gpt-6-astra"
+            ],
+            "login": "logged_out",
+            "quota_readable": false,
+            "skill_support": "materialized_directory",
+            "signals": [
+              "cli_version",
+              "login_status"
+            ],
+            "observed_unix": 1794659082,
+            "login_failure_valid_until_unix": 1794662682
+          },
+          "observed_unix": 1794658306
+        },
+        {
+          "agent_model": {
+            "harness": "codex",
+            "model": "gpt-6-luna"
+          },
+          "subscription": "codex",
+          "decision": "unavailable_doctor",
+          "label": "不可用",
+          "verified": false,
+          "discovery": {
+            "harness": "codex",
+            "cli_present": true,
+            "version": "codex-cli 0.162.1",
+            "available_models": [
+              "gpt-6-luna",
+              "gpt-6-astra"
+            ],
+            "login": "logged_out",
+            "quota_readable": false,
+            "skill_support": "materialized_directory",
+            "signals": [
+              "cli_version",
+              "login_status"
+            ],
+            "observed_unix": 1794659082,
+            "login_failure_valid_until_unix": 1794662682
+          },
+          "observed_unix": 1794658306
+        },
+        {
+          "agent_model": {
+            "harness": "copilot",
+            "model": "mai-code-1.1-flash"
+          },
+          "subscription": "copilot",
+          "decision": "available_quota_unknown",
+          "label": "額度未知",
+          "verified": true,
+          "discovery": {
+            "harness": "copilot",
+            "cli_present": true,
+            "version": "GitHub Copilot CLI 1.0.92.\nRun 'copilot update' to check for updates.",
+            "available_models": [
+              "mai-code-1.1-flash"
+            ],
+            "login": "logged_in",
+            "quota_readable": false,
+            "skill_support": "unknown",
+            "signals": [
+              "cli_version",
+              "real_job_result"
+            ],
+            "observed_unix": 1794659083
+          },
+          "observed_unix": 1794658307
+        },
+        {
+          "agent_model": {
+            "harness": "pi",
+            "model": "claude-haiku-5-5"
+          },
+          "subscription": "pi",
+          "decision": "available_quota_unknown",
+          "label": "額度未知",
+          "verified": false,
+          "discovery": {
+            "harness": "pi",
+            "cli_present": true,
+            "version": "1.3.0",
+            "available_models": [
+              "claude-haiku-5-5",
+              "gemini-4-argon"
+            ],
+            "login": "logged_in",
+            "quota_readable": false,
+            "skill_support": "unknown",
+            "signals": [
+              "cli_version"
+            ],
+            "observed_unix": 1794659082
+          },
+          "observed_unix": 1794658306
+        },
+        {
+          "agent_model": {
+            "harness": "pi",
+            "model": "gemini-4-argon"
+          },
+          "subscription": "pi",
+          "decision": "available_quota_unknown",
+          "label": "額度未知",
+          "verified": false,
+          "discovery": {
+            "harness": "pi",
+            "cli_present": true,
+            "version": "1.3.0",
+            "available_models": [
+              "claude-haiku-5-5",
+              "gemini-4-argon"
+            ],
+            "login": "logged_in",
+            "quota_readable": false,
+            "skill_support": "unknown",
+            "signals": [
+              "cli_version"
+            ],
+            "observed_unix": 1794659082
+          },
+          "observed_unix": 1794658306
+        }
+      ],
+      "skills": {
+        "list_digest": "a17afd4893d02a3a11d72167e05666e1469ae61c5c847218605e538ef67f6d5b",
+        "valid": [
+          [
+            "adversarial-review",
+            "18ec53c544181a2ce41909b6ff330d2c642e2fcf30d1bc024e7844f8095d3b6a"
+          ],
+          [
+            "agent-browser",
+            "62049bc83338defe90b197882a39a9cca8b5a0ab0ad503ca0a6fd0cae08ca74d"
+          ],
+          [
+            "agent-relflash",
+            "1925f170471532e4a00eb3ab21ecd88feaae526c0252c2e5c75f9e8b410bd57c"
+          ],
+          [
+            "agent-usage-stats",
+            "ca29a2ef047ad4e571ab82ee0e02013ac306c71890eb894a908136d2ef7a0058"
+          ],
+          [
+            "ambiorix-cli",
+            "c0226926a4e04121434df4f0c10204ba1a3b1fc472fe4bf2fb5484ffe714e7f4"
+          ],
+          [
+            "architecture-fact-layer",
+            "9a4258e9d966c5460753bc37cd6e7c353a6795db5d7b2bca198e9b57bad36a6a"
+          ],
+          [
+            "51c76755dfe6cab79c5d66325b987e720a49078a36548a5bd338609dfa224afe"
+          ],
+          [
+            "atlassian-confluence-guarded-write",
+            "311ee4fce65a009fc2e78e925403dd5217078b8837d2706d59755e9381333d39"
+          ],
+          [
+            "bench-webcam-capture",
+            "1251500782e69738d59716545b652e2c3a454cf3f28863dfcbedc259201353b9"
+          ],
+          [
+            "brag",
+            "7d99b10a04cc24dd7f0fe346249b9c56a7252522c83b7f7455b6b8a9a46aa6d0"
+          ],
+          [
+            "bro",
+            "1c920ae2291bae5c89a18e50ff6a45026a398ad33688e6437e57eb1c11e234d6"
+          ],
+          [
+            "broadcom-prpl-build-code",
+            "66471e08faba0355eb3cb8a5470fd67a7349f5f9ab0a8f8ae80e3ae7fad014fa"
+          ],
+          [
+            "broadcom-prpl-patch",
+            "a9afec3e4c4534e1995458240311a3c945142d27e7078a20dd175be6e996d58c"
+          ],
+          [
+            "build-code-flow",
+            "892e3852baa8a98a0af5e8e104ec76fca401ec1b97c860d993ddf1590fecb515"
+          ],
+          [
+            "build20-container-build",
+            "86a49b122bda678f26e3006faf4ea16209d20b2a33cb4f1d65f0855bde135436"
+          ],
+          [
+            "cc27xx-launchpad-flash",
+            "798b6d5e5add842b6be8400bdaf884864aebd78e35ac2f9501c7cd95b1775e46"
+          ],
+          [
+            "change-merger-v2",
+            "5629e15527945dd6ddda4744dac330aa3ea72bf787380c1c81759b21f306ee86"
+          ],
+          [
+            "codegraph-fleet",
+            "5be4a31a10cc17355757574db8b577cb2e1ba9644896f83a5d7ae97384f956b2"
+          ],
+          [
+            "codex-lesson",
+            "768e2541a14b066954f5fea0e45891ac9811bef06469e7d3998ace4424028773"
+          ],
+          [
+            "codex-project-insights",
+            "49088cbac2280dae96b5f4bbccf96067478162fe20274f58584aebb15db9d33b"
+          ],
+          [
+            "conventional-commit",
+            "6c69afaa3fd271887415d7a9ec19f3bdc1a4509e732ac1c10a0b732e689a35db"
+          ],
+          [
+            "coordinator",
+            "dd60c4f2b3d837c9c7d0d9f2ff557c61032598790fec19e9344d6939e2b109e7"
+          ],
+          [
+            "copilot-sdk",
+            "18f79ff9d5bbf5315a5299049f6317a7af3cde74296ee42a93b239d8bae73765"
+          ],
+          [
+            "doc-coauthoring",
+            "554aff8b7e1f9bcbf23dbb4a7227579d5d30a89c03c0e9cb6b0d1d9329dc6486"
+          ],
+          [
+            "docx",
+            "ae60b542f80c50a9ce530c499340740c98454d7f7e0119a41a98a342ecabab7d"
+          ],
+          [
+            "ebpf-ftrace",
+            "bbdf066c0cd3bb4329248c4638a5037041910ef1d550d161c072bfa66990d26f"
+          ],
+          [
+            "embedded-captions",
+            "1ce2785b3b9e32d8d93ab17b97b8b40e15da77c9f06b5204579ec2f69bfe7ff2"
+          ],
+          [
+            "evolve",
+            "c2511e0e13c99bdad41ba3a4c3dfea3eadfe958506608f677f00d9747c413aeb"
+          ],
+          [
+            "external-skill-registry",
+            "a0825ab58a2f34b963862fb9c3e4a8e56e04838e0f441ed333fcda4ee10f3578"
+          ],
+          [
+            "faceless-explainer",
+            "566678e42dfe1c36e028956ee54a11076550f6c2c0f35b056a2089dd1e4369a3"
+          ],
+          [
+            "feature-delivery-pipeline",
+            "1ac17f6766a03aaafebbf09ee95c0a439b3899fa738776a044efe14e28055224"
+          ],
+          [
+            "figma",
+            "d839376f948cb73a03f6529789f8f1f1a342d1e2a163435a99928899713b9967"
+          ],
+          [
+            "find-skills",
+            "e1273735622fcc08c74fb3508a04d2dd46089c803950c90ee17c11d8b0214202"
+          ],
+          [
+            "fitness-action-logo-pipeline",
+            "954195aad4847f358f4dbd5724981feba98438d8e12ee99b6447c4d44970a8cb"
+          ],
+          [
+            "general-video",
+            "c8737d2b2dad68c5b0481e895c1c217b2ddc44eee798ca35e3115f3e6408d0d9"
+          ],
+          [
+            "hippo-memory-kpi",
+            "41057c3dfc69f3782ea50964e01c0a9cc36dd6a26ec4413c13554aa32dd7af95"
+          ],
+          [
+            "hyperframes",
+            "b3145c51db54ff0b51fa1dd83f995a6af7e59be0d3b46d7d1c8a2390ff39c7ec"
+          ],
+          [
+            "hyperframes-animation",
+            "eb58705b020dd9cfdd2ec5b4a0adbe070487fe33fc5280be26eb1c2bf716d634"
+          ],
+          [
+            "hyperframes-cli",
+            "88508cd9e0caa6b5a0d027028d81f865806de530086828c583795404bc263a94"
+          ],
+          [
+            "hyperframes-core",
+            "7a9610715449144521a6c05d713df2f764b57f45798965ef5b1503c1e42fe0a6"
+          ],
+          [
+            "hyperframes-creative",
+            "95b28340848f2f1e226ba0465cea8207bbf310ae02acb179771571a9ae82ef4b"
+          ],
+          [
+            "hyperframes-keyframes",
+            "5afd0451fee772dab175ecc919bd55541c85ab086e8c5eb8e1563aaffa0975ea"
+          ],
+          [
+            "hyperframes-media",
+            "28f28544729e447ef607bd095fe9bc43354ed8a139215f689294fa446743c75f"
+          ],
+          [
+            "hyperframes-registry",
+            "b294896c6fc829e7205f79b4b8ec484366c42c4b60e41e459bc3602574ee113e"
+          ],
+          [
+            "issue-author",
+            "feab4b75e36201bc37926d1b956f4d11ec84d4fc9915167f9948b4e4ac322976"
+          ],
+          [
+            "ithome-ironman-story-writer",
+            "2a4e10d4e4ca3baff0683ec7f20ca93366a03be0af9b7ef959d3bb0d0c2adef6"
+          ],
+          [
+            "json-canvas",
+            "c56e1a58e072bd5cd42b2c38b4da65ae1129a79e7ceee3928ba60f707b2f1bc0"
+          ],
+          [
+            "liu-code-decoder",
+            "5eb59774024bb054b5a88fb69dd03d4690dfbe205c0df486e504afb741f37de1"
+          ],
+          [
+            "low-tier-plan-executor",
+            "714979adebfdd8277fccf207179a658014b0e26f2d800cd63d3d1eff3d20b53e"
+          ],
+          [
+            "mcu-coding-skill",
+            "3b680d19302c9977994cf20a0991cb9fc56dc94a16310135e7616a1511b9a385"
+          ],
+          [
+            "mcu-mem-usage",
+            "1837b3d894b451e822ab4008682080a1d1b4a8019c5c5a0824a64d3dac0b5698"
+          ],
+          [
+            "media-use",
+            "1a5403278dd3df60b1ffcf329f4ad2096b5b7eee7d22bbd715c08fdfefc1d900"
+          ],
+          [
+            "mermaid-skill",
+            "708397897f79a521d297c9cfa44a3b20b7cb5d707a544dc9ba79cd7cb7cf0b5d"
+          ],
+          [
+            "motion-graphics",
+            "db4100b90ac487499c07da87cb280f6ebdad1aabaf154d31be103611e0e8bec3"
+          ],
+          [
+            "mtk-openwrt-sdk-build",
+            "5ae9705d985289eadacab859f03ac02264433fe9c07937b3ba350f8de8c5fb8a"
+          ],
+          [
+            "music-to-video",
+            "66ccaafb2ce4526ad11dc44abf86298c605e1a148f8f8beae49babbf852faa15"
+          ],
+          [
+            "obsidian-cli",
+            "44d4de03546af75bbcdcaf1f371f0953621ecdfeb923535c80919f1460c2b4ff"
+          ],
+          [
+            "obsidian-markdown",
+            "69906548e366b2b40b6f3c74e831cd1f4ee96bd539c1b5f6f2a3683a8cb58218"
+          ],
+          [
+            "obsidian-vault-ops",
+            "8a438608fad2c1f4e383468b3d23e398556d6c89c6472b79ed42c3448f0cdaf9"
+          ],
+          [
+            "ocp-mcu-ttymcu-flash",
+            "ab55a78bc9999eb03cd915768373f71dde805399a170df830300557ef9766167"
+          ],
+          [
+            "openclaw-morning-research",
+            "803b79424a34a309ee27a90f8475858354a1f51b890d5fc1e586c16e1e3ef2ee"
+          ],
+          [
+            "openspec-workflow",
+            "aacefdc1e035895339bc0fdaecc529803bf1ede6d7e07cac0e8edd77b85fad97"
+          ],
+          [
+            "pdf",
+            "be1a851a2fb42868ebb18a3f68ffc51571fc7d44130c6ef469e950ba264fdb1b"
+          ],
+          [
+            "pptx",
+            "8c2ff7ca616c117416c569f6d7c711f83bc6b960fb95faca0164446dc19cc5a5"
+          ],
+          [
+            "pr-to-video",
+            "c77a0290e0f30eb2983c0175514ba2fb7b18cfd28c7a9c78456ec95d136c5d27"
+          ],
+          [
+            "prebackup-clean",
+            "8108dad8a279efeaaadae1f6f6e1c77c5ea9a0f476f6de66c18d3be4384c5426"
+          ],
+          [
+            "preflight-ci",
+            "81952188d2501ee91b1e9b0bad63b9c6072cce5d404a1a520b72a8ac19b2c7c0"
+          ],
+          [
+            "problemmap",
+            "d202415e6fc999bee952d85ab01c983a73330bbd63bcc060fd91841f4340c058"
+          ],
+          [
+            "product-launch-video",
+            "19fa78568471e5f342750e58b3e998fca7741c925337b76f692db38442f5809a"
+          ],
+          [
+            "prplos-core",
+            "4f5ae901e0215ab7888baeb80a8e70f223d9c8c4b12e0b70c1e5407165edc790"
+          ],
+          [
+            "pwhm-core-org",
+            "3f7dbfed4a16b2a908fc210a1c5bfa76f0cafee7e9a9a1ddcdd24d5258729e61"
+          ],
+          [
+            "pwhm-debug",
+            "e6706d83988cde2204a9b420754e3573db4d88324b09083d0841e03455537cad"
+          ],
+          [
+            "remotion-to-hyperframes",
+            "b826669f69a4dd9348c6580f9be03d16779afb6a1086ba5ca82c6db20a0be698"
+          ],
+          [
+            "schematic-reasoner",
+            "2abf84100d830012d2195a725d21866c56922f5900fffd8b1208e11b170a5baf"
+          ],
+          [
+            "serialwrap",
+            "99f42a6cc4fdb22b00e77970cc21af0fccb26b364e35ea2d80750f7d497baf03"
+          ],
+          [
+            "session-health",
+            "a53d1e43153d0b62daf544500301f9ff7299360939e54f7e26a69efbc8468e39"
+          ],
+          [
+            "skill-code-tracker",
+            "7f530f464a5ad07cc3980a5025c197c9ac61148081a70e3f873293211ef75798"
+          ],
+          [
+            "slideshow",
+            "e8cdc82538f66d3a7248c70ee3fdf28e4301a25afcabb6b031902d33fac81f23"
+          ],
+          [
+            "smux",
+            "702fbb09f8a48d359e589dc06feb634b7ff390ef0eeff038e063a87261960a1b"
+          ],
+          [
+            "smux-manager-skill",
+            "0d26e39638f33257c1013d55c4054b475ddda37751b605e3986c5e91d4dd3c03"
+          ],
+          [
+            "talking-head-recut",
+            "dec7aeb8bbca9aae083b6696f89d791659254fcde2e236b3ecbe9929ace67db4"
+          ],
+          [
+            "team-research",
+            "65015dccbe8c9747d7d1f8f3da613ab9ffe3bc34d719f24f599063f0adaf12e9"
+          ],
+          [
+            "technical-rambles",
+            "7577f621000ab9861f5a230b2ca6af8049982f9bb4e5cce7fac732adda4d7f9a"
+          ],
+          [
+            "technical-rambles-editorial",
+            "a5888432c0fcfae9183bbf7f98c3d2e05c5289c25a53b27a0fa2ad8b08d322bc"
+          ],
+          [
+            "terminology-enforcer",
+            "7eb3a6b6e90e253818100c20d787492d6eec2dbbbfe0ec6909861ac6c90a5c70"
+          ],
+          [
+            "test-playbook",
+            "cc6203c03c2337b589d78112b344ab9cf873fb722f410787a20d719ee1600116"
+          ],
+          [
+            "testpilot-brcm-fwupgrade",
+            "fbc685ebbbc137a92bc9ddd6f01113f459408f7c08ab1bac94dd7960bb2c9cf2"
+          ],
+          [
+            "testpilot-normal-test",
+            "7eb1da11c0014243a96880f5fa6a64d35d498167800b71c5aa3cdf76fe88745b"
+          ],
+          [
+            "thala-usage",
+            "d74a6ecf812285a5a84805890eb648f4555c6d84d7edebf87fb5503b70bd36ff"
+          ],
+          [
+            "trading-tracker",
+            "38d521b9bbfd229e579b11762f31657df7986bf00a1e0759d2777c6376c57876"
+          ],
+          [
+            "typesafe-ai",
+            "9ba57c04aaacb2b773cbe439de68863fff33ccc9608cce928e48972abb89d38c"
+          ],
+          [
+            "vendor-core-brcm",
+            "0316936d8bfee69bef20182364f9e74f705b7d2ebe21caf29b8255730de1662d"
+          ],
+          [
+            "video-style-director",
+            "de704399c0b638ef33488443ee1e76f7fd3af8341ed3a4f3cbddce9d8d2c562d"
+          ],
+          [
+            "website-to-video",
+            "404b6218b02dac76c5f8853457b6de6f5aa55da94f5335c91a0733a64d3db80c"
+          ],
+          [
+            "weekly-report",
+            "96dfe8dd3c51074f6ef1758bf013787b95700a4a6558a10f55a4e3eec1ef1f1e"
+          ],
+          [
+            "who-am-i",
+            "6baec971fe1b21e501a10067c4d8c18b7cd7869a216a55c076352e61b7832cd0"
+          ],
+          [
+            "wifi-llapi-fullrun",
+            "2aef7ecf85cea2a3e54299ed17d3b174c59d05508036fb051684079634c4c504"
+          ],
+          [
+            "xlsx",
+            "faf2348ebc52ef02721e52df62f3a83da4de149879d8e05cc5a70636d32fa070"
+          ]
+        ],
+        "invalid": [
+          [
+            "agent-broswer",
+            "symlink 目標不存在"
+          ],
+          [
+            "brainstorming",
+            "symlink 目標不存在"
+          ],
+          [
+            "ebpf-baseline",
+            "symlink 目標不存在"
+          ],
+          [
+            "ebpf-verify",
+            "symlink 目標不存在"
+          ],
+          [
+            "executing-plans",
+            "symlink 目標不存在"
+          ],
+          [
+            "external",
+            "缺 SKILL.md"
+          ],
+          [
+            "ftrace-capture",
+            "symlink 目標不存在"
+          ],
+          [
+            "obsidian-atomize",
+            "symlink 目標不存在"
+          ],
+          [
+            "obsidian-bases",
+            "symlink 目標不存在"
+          ],
+          [
+            "obsidian-migration",
+            "symlink 目標不存在"
+          ],
+          [
+            "obsidian-moc",
+            "symlink 目標不存在"
+          ],
+          [
+            "openclaw-nas-debugging",
+            "symlink 目標不存在"
+          ],
+          [
+            "project-usage-assess",
+            "symlink 目標不存在"
+          ],
+          [
+            "pwhm-trace-classifier",
+            "symlink 目標不存在"
+          ],
+          [
+            "resume104",
+            "symlink 指向 skill 目錄外"
+          ],
+          [
+            "sigma-qt-certification",
+            "symlink 目標不存在"
+          ],
+          [
+            "skills-security-check",
+            "名稱與目錄不一致"
+          ],
+          [
+            "test-driven-development",
+            "symlink 目標不存在"
+          ],
+          [
+            "writing-plans",
+            "symlink 目標不存在"
+          ]
+        ],
+        "scanned_unix": 1794659039
+      },
+      "tick": {
+        "last_tick_ms": 24,
+        "slowest_claim_ms": 0,
+        "open_claims": 0,
+        "live_jobs": 0,
+        "live_worktrees": 0,
+        "tick_unix": 1794659083,
+        "slow_tick_streak": 0
+      },
+      "init": null,
+      "gates": [
+        {
+          "reason": "intake_closed",
+          "opened_seq": 1,
+          "closed_seq": null,
+          "detail": "initial container initialization"
+        }
+      ],
+      "release": {
+        "current": "287b8fdaaf8f9f94",
+        "previous": null,
+        "current_sha256_prefix": "287b8fdaaf8f9f94",
+        "schema_version": 6,
+        "monitor_wire": 2,
+        "promotion": null
+      },
+      "refresh": [
+        {
+          "kind": "agent_discovery",
+          "last_ok_unix": 1794659083,
+          "last_error": null
+        },
+        {
+          "kind": "credential_poll",
+          "last_ok_unix": 1794659066,
+          "last_error": null
+        },
+        {
+          "kind": "disk_sample",
+          "last_ok_unix": 1794658918,
+          "last_error": null
+        },
+        {
+          "kind": "docker_api_probe",
+          "last_ok_unix": 1794658918,
+          "last_error": null
+        }
+      ],
+      "volumes": [
+        {
+          "volume": "state",
+          "total_bytes": 1081101176832,
+          "available_bytes": 380145283072,
+          "thala_bytes": 0
+        },
+        {
+          "volume": "git",
+          "total_bytes": 1081101176832,
+          "available_bytes": 380145283072,
+          "thala_bytes": 0
+        },
+        {
+          "volume": "claim",
+          "total_bytes": 1081101176832,
+          "available_bytes": 380145283072,
+          "thala_bytes": 51340356
+        },
+        {
+          "volume": "releases",
+          "total_bytes": 1081101176832,
+          "available_bytes": 380145283072,
+          "thala_bytes": 14036124
+        },
+        {
+          "volume": "skills",
+          "total_bytes": 1081101176832,
+          "available_bytes": 380145283072,
+          "thala_bytes": 0
+        }
+      ],
+      "api_budgets": [
+        {
+          "profile": "anthropic",
+          "budget": "api:pi:anthropic:v1",
+          "limit": 72000,
+          "reserved": 0,
+          "settled": 0,
+          "overrun": 0,
+          "remaining": 72000
+        },
+        {
+          "profile": "google-vertex",
+          "budget": "api:pi:google-vertex:v1",
+          "limit": 150134,
+          "reserved": 0,
+          "settled": 0,
+          "overrun": 0,
+          "remaining": 150134
+        }
+      ],
+      "forge": {
+        "window_start_unix": 1794657600,
+        "window_secs": 3600,
+        "limit_requests": 20,
+        "used_requests": 1,
+        "backoff_until_unix": null,
+        "consecutive_failures": 0
+      }
+    },
+    "degraded": false
+  }

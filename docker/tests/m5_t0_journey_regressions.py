@@ -72,7 +72,7 @@ class JourneyRegressions(unittest.TestCase):
                 return git(*mapped)
             adapter=SimpleNamespace(runtime=runtime,_docker=docker,
                 cli=lambda *args:json.dumps({'bypass':{'clean':{}}}))
-            journey=Journey(Config('13-reg','R','T',output=root),'F-T0-1')
+            journey=Journey(Config('13-reg','R','T',output=root/'journey-output'),'F-T0-1')
             result=journey.push_and_audit(adapter)
             self.assertEqual(result['tip'],source_tip)
             self.assertEqual(git('--git-dir='+str(root/'remote.git'),'rev-parse','m5-trial').decode().strip(),source_tip)
@@ -92,7 +92,7 @@ class JourneyRegressions(unittest.TestCase):
             runtime=SimpleNamespace(run_id='13-reg',run_root=root,registered_containers={},
                 registered_volumes={},attempted_creates={('container','owned'):'attempted'},
                 _save_failure_evidence=snapshot,cleanup=lambda:[])
-            journey=Journey(Config('13-reg','R','T',output=root), 'B-11')
+            journey=Journey(Config('13-reg','R','T',output=root/'journey-output'), 'B-11')
             journey.runtimes.append(runtime)
             result=journey.execute(lambda j:None)
             self.assertTrue(result['passed'])
@@ -147,7 +147,7 @@ class JourneyRegressions(unittest.TestCase):
                 return {'passed':True}
             upgrade.run=run
             journey=Journey(Config('13-reg','R','T',upgrade_release='RP',upgrade_test='TP',
-                                   upgrade_prod='PP',output=root), 'B-11')
+                                   upgrade_prod='PP',output=root/'journey-output'), 'B-11')
             with patch.object(journey,'step',side_effect=lambda name,action:action()), \
                  patch.object(journey,'setup',return_value=adapter), \
                  patch('m5_t0_journey.pin_images',return_value=images), \
@@ -162,7 +162,7 @@ class JourneyRegressions(unittest.TestCase):
             adapter=SimpleNamespace(runtime=SimpleNamespace(config_dir=root))
             result=dict(suspend='OK span=span-56 cause=manual intake=closed',
                         resume='OK span=span-56 ended signoff=T0 rehearsal owner signoff intake=open')
-            journey=Journey(Config('13-reg','R','T',output=root), 'F-T0-1')
+            journey=Journey(Config('13-reg','R','T',output=root/'journey-output'), 'F-T0-1')
             with patch('m5_t0_envelope.manual_suspend_resume',return_value=result):
                 journey.manual_envelope(adapter,{'envelope':{}})
             signoffs=json.loads((root/'m5-exit/signoffs.json').read_text())
@@ -189,7 +189,7 @@ class JourneyRegressions(unittest.TestCase):
                 host=Mock(return_value=SimpleNamespace(returncode=3, stdout='',
                     stderr='REFUSED thala 命令拒絕\n  REFUSED\n  (c) operator_audit=Unclassified { op_ids: ["approval"] }\n')),
                 _docker=Mock(return_value=b'[]'))
-            journey = Journey(Config('13-reg','R','T',output=root), 'F-T0-1')
+            journey = Journey(Config('13-reg','R','T',output=root/'journey-output'), 'F-T0-1')
             with patch('m5_t0_journey.classify_approval_ops', return_value=[{'signoff_id':'approval'}]):
                 result = journey.classify_approvals(adapter)
             self.assertEqual(result['classified'],1)
@@ -294,7 +294,7 @@ class JourneyRegressions(unittest.TestCase):
                     self.assertFalse(output.exists(), f'拒絕前不應建立 {output}')
             self.assertEqual(sentinel.read_text(), 'host fixture remains untouched')
 
-    def test_real_driver_argv_refuses_output_file_symlinks_without_touching_targets(self):
+    def test_real_driver_argv_refuses_existing_output_directories_and_file_links_without_writes(self):
         driver = Path(__file__).with_name('m5_trial_driver.py')
         with TemporaryDirectory() as raw:
             root = Path(raw)
@@ -302,13 +302,19 @@ class JourneyRegressions(unittest.TestCase):
             protected = home / 'thala-host'
             protected.mkdir(parents=True)
             env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(home)}
-            for leaf in ('progress.md', '13-out-leaf-guard.json'):
-                with self.subTest(leaf=leaf):
-                    output = root / ('out-' + leaf.replace('.', '-'))
+            for kind in ('empty', 'nonempty-symlink', 'nonempty-hardlink'):
+                with self.subTest(kind=kind):
+                    output = root / ('out-' + kind)
                     output.mkdir()
-                    target = protected / ('target-' + leaf.replace('.', '-'))
+                    target = protected / ('target-' + kind)
                     target.write_text('protected fixture remains untouched')
-                    (output / leaf).symlink_to(target)
+                    if kind.endswith('symlink'):
+                        (output / 'progress.md').symlink_to(target)
+                    elif kind.endswith('hardlink'):
+                        os.link(target, output / 'progress.md')
+                    before = target.read_bytes()
+                    entries = sorted((p.name, p.is_symlink(), p.read_bytes() if p.is_file() else None)
+                                     for p in output.iterdir())
                     result = subprocess.run([sys.executable, '-I', str(driver),
                         '--mode', 'rehearsal', '--fake', '--release-image', 'R',
                         '--test-image', 'T', '--run-id', '13-out-leaf-guard', '--smoke',
@@ -316,29 +322,79 @@ class JourneyRegressions(unittest.TestCase):
                         capture_output=True, text=True, env=env, timeout=10)
                     self.assertEqual(result.returncode, 3, result.stderr)
                     self.assertIn('REFUSED --out', result.stderr)
-                    self.assertIn(leaf, result.stderr)
-                    self.assertTrue((output / leaf).is_symlink())
-                    self.assertEqual(target.read_text(), 'protected fixture remains untouched')
-                    self.assertEqual(sorted(path.name for path in output.iterdir()), [leaf])
+                    self.assertIn('事先不存在', result.stderr)
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual(sorted((p.name, p.is_symlink(), p.read_bytes() if p.is_file() else None)
+                                            for p in output.iterdir()), entries)
 
-    def test_output_writers_do_not_follow_symlinks_replaced_after_preflight(self):
+    def test_real_driver_argv_checks_existing_output_directory_even_when_empty(self):
+        driver = Path(__file__).with_name('m5_trial_driver.py')
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            output = root / 'empty-output'
+            output.mkdir()
+            result = subprocess.run([sys.executable, '-I', str(driver), '--mode', 'rehearsal',
+                '--fake', '--release-image', 'R', '--test-image', 'T', '--run-id', '13-empty-out',
+                '--smoke', '--parallel-window-secs', '120', '--out', str(output)],
+                capture_output=True, text=True, env={'PATH': os.environ.get('PATH', os.defpath)}, timeout=10)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn('事先不存在', result.stderr)
+            self.assertEqual(list(output.iterdir()), [])
+
+    def test_real_driver_argv_rejects_output_replaced_after_creation_before_any_write(self):
+        driver = Path(__file__).with_name('m5_t0.py')
+        helper = r'''import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+from m5_t0_journey import Journey
+from m5_t0 import main
+target_leaf, replacement = sys.argv[2], sys.argv[3]
+def execute(self, action):
+    path = self.config.output / target_leaf
+    if replacement == 'hardlink':
+        os.link(path, sys.argv[4])
+    else:
+        path.unlink()
+        path.symlink_to(sys.argv[4])
+    if target_leaf == 'progress.md':
+        self.note('must not write')
+    else:
+        self.write_result()
+    raise AssertionError('replacement was not rejected')
+Journey.execute = execute
+raise SystemExit(main(['--case','F-T0-1','--release','R','--test','T','--run-id','13-replaced',
+    '--smoke','--parallel-window-secs','120','--out',sys.argv[5]]))
+'''
+        for leaf in ('progress.md', '13-replaced.json'):
+            for replacement in ('symlink', 'hardlink'):
+                with self.subTest(leaf=leaf, replacement=replacement), TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    output = root / 'out'
+                    target = root / 'protected-target'
+                    alias = root / 'hardlink-alias'
+                    target.write_text('untouched canary')
+                    result = subprocess.run([sys.executable, '-I', '-c', helper, str(driver), leaf,
+                        replacement, str(target if replacement == 'symlink' else alias), str(output)], capture_output=True, text=True,
+                        env={'PATH': os.environ.get('PATH', os.defpath)}, timeout=10)
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    self.assertIn('身分或連結數已變更', result.stderr)
+                    self.assertEqual(target.read_text(), 'untouched canary')
+                    self.assertTrue((output / leaf).is_symlink() if replacement == 'symlink'
+                                    else alias.stat().st_nlink == 2 and alias.read_bytes() == b'')
+
+    def test_output_writers_do_not_follow_symlinks_replaced_after_creation(self):
         with TemporaryDirectory() as raw, patch.dict('os.environ', {}, clear=True):
             root = Path(raw)
             output = root / 'out'
-            output.mkdir()
             journey = Journey(Config('13-out-race-guard', 'R', 'T', output=output), 'F-T0-1')
-            for leaf, write in (('progress.md', journey.note),
-                                ('13-out-race-guard.json', lambda: journey.write_result())):
-                with self.subTest(leaf=leaf):
-                    link = output / leaf
-                    target = root / ('target-' + leaf.replace('.', '-'))
-                    target.write_text('protected fixture remains untouched')
-                    link.symlink_to(target)
-                    with self.assertRaises(JourneyError):
-                        write('late symlink') if leaf == 'progress.md' else write()
-                    self.assertTrue(link.is_symlink())
-                    self.assertEqual(target.read_text(), 'protected fixture remains untouched')
-                    link.unlink()
+            link = output / 'progress.md'
+            target = root / 'target-progress'
+            target.write_text('protected fixture remains untouched')
+            link.unlink()
+            link.symlink_to(target)
+            with self.assertRaises(JourneyError):
+                journey.note('late symlink')
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), 'protected fixture remains untouched')
 
     def test_t0_fault_changes_only_fixture_transport_and_rejects_foreign_runtime(self):
         import m5_trial_driver as driver
@@ -372,7 +428,7 @@ class JourneyRegressions(unittest.TestCase):
 
     def test_step_failure_stops_later_work_but_saves_and_cleans_owned_runtime(self):
         with TemporaryDirectory() as raw, patch.dict('os.environ', {}, clear=True):
-            journey = Journey(Config("13-reg", "R", "T", output=Path(raw)), "F-T0-1")
+            journey = Journey(Config("13-reg", "R", "T", output=Path(raw)/"journey-output"), "F-T0-1")
             order = []
             runtime = SimpleNamespace(run_id="13-reg", run_root=Path(raw),
                 registered_containers={"owned": "id"}, registered_volumes={}, attempted_creates={},
@@ -393,7 +449,7 @@ class JourneyRegressions(unittest.TestCase):
 
     def test_cleanup_failure_cannot_be_reported_as_a_passing_case(self):
         with TemporaryDirectory() as raw, patch.dict('os.environ', {}, clear=True):
-            journey = Journey(Config("13-reg", "R", "T", output=Path(raw)), "F-T0-2")
+            journey = Journey(Config("13-reg", "R", "T", output=Path(raw)/"journey-output"), "F-T0-2")
             runtime = SimpleNamespace(run_id="13-reg", run_root=Path(raw),
                 registered_containers={}, registered_volumes={"owned-volume": "token"},
                 attempted_creates={}, _save_failure_evidence=lambda: [],

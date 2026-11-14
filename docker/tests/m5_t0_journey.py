@@ -48,14 +48,18 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def validate_output_path(output: Path) -> Path:
+def validate_output_path(output: Path, *, require_new: bool = False) -> Path:
     """Return canonical output path after rejecting protected HOME roots."""
     home = Path.home()
     protected = (home / "thala-host", home / ".thala-cred-src")
     # Check both the lexical absolute form and its resolved form. resolve(strict=False)
     # follows existing symlink ancestors even when the final output does not exist.
     lexical = Path(os.path.abspath(output.expanduser()))
+    if require_new and (lexical.exists() or lexical.is_symlink()):
+        raise JourneyError("--out 必須是本次新建且事先不存在的目錄：" + str(lexical))
     canonical = lexical.resolve(strict=False)
+    if require_new and (canonical.exists() or canonical.is_symlink()):
+        raise JourneyError("--out 必須是本次新建且事先不存在的目錄：" + str(canonical))
     protected_paths = set()
     for root in protected:
         protected_paths.add(Path(os.path.abspath(root)))
@@ -66,23 +70,69 @@ def validate_output_path(output: Path) -> Path:
     return canonical
 
 
-def _check_output_files(paths: tuple[Path, ...]) -> None:
-    for path in paths:
-        if path.is_symlink():
-            raise JourneyError("--out 輸出檔不得為 symlink：" + path.name)
+class _OutputFile:
+    """Keep an exclusive output fd and validate its identity before every write."""
+
+    def __init__(self, path: Path, directory_fd: int, directory_identity: tuple[int, int]):
+        self.path = path
+        self.directory_fd = directory_fd
+        self.directory_identity = directory_identity
+        flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+        try:
+            self.fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
+        except OSError as exc:
+            raise JourneyError("無法安全建立 --out 輸出檔 " + path.name + ": " + str(exc)) from exc
+        info = os.fstat(self.fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(self.fd)
+            raise JourneyError("--out 輸出檔必須是單一連結的一般檔案：" + path.name)
+        self.identity = (info.st_dev, info.st_ino)
+
+    def _verify(self) -> None:
+        info = os.fstat(self.fd)
+        try:
+            named = os.stat(self.path.name, dir_fd=self.directory_fd, follow_symlinks=False)
+            current_directory = os.stat(self.path.parent, follow_symlinks=False)
+        except OSError as exc:
+            raise JourneyError("--out 輸出檔路徑已變更：" + self.path.name) from exc
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != self.identity
+                or not stat.S_ISREG(named.st_mode)
+                or (named.st_dev, named.st_ino) != self.identity
+                or not stat.S_ISDIR(current_directory.st_mode)
+                or (current_directory.st_dev, current_directory.st_ino) != self.directory_identity):
+            raise JourneyError("--out 輸出檔身分或連結數已變更：" + self.path.name)
+
+    def write(self, value: str, *, append: bool) -> None:
+        self._verify()
+        if append:
+            os.lseek(self.fd, 0, os.SEEK_END)
+        else:
+            os.ftruncate(self.fd, 0)
+            os.lseek(self.fd, 0, os.SEEK_SET)
+        payload = value.encode("utf-8")
+        while payload:
+            count = os.write(self.fd, payload)
+            payload = payload[count:]
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
-def _open_output_file(path: Path, *, append: bool):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-    flags |= os.O_APPEND if append else os.O_TRUNC
+def _create_output_directory(path: Path) -> tuple[int, tuple[int, int]]:
     try:
-        descriptor = os.open(path, flags, 0o600)
+        os.mkdir(path, 0o700)
+        directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fchmod(directory_fd, 0o700)
     except OSError as exc:
-        raise JourneyError("無法安全開啟 --out 輸出檔 " + path.name + ": " + str(exc)) from exc
-    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-        os.close(descriptor)
-        raise JourneyError("--out 輸出檔必須是一般檔案：" + path.name)
-    return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
+        raise JourneyError("--out 必須是本次新建且事先不存在的目錄：" + str(path)) from exc
+    info = os.fstat(directory_fd)
+    if not stat.S_ISDIR(info.st_mode):
+        os.close(directory_fd)
+        raise JourneyError("--out 必須是本次新建且事先不存在的目錄：" + str(path))
+    return directory_fd, (info.st_dev, info.st_ino)
 
 
 def verify_cleanup_gate(gate: dict) -> None:
@@ -207,7 +257,7 @@ class JourneyAdapter(RuntimeAdapter):
 class Journey:
     def __init__(self, config: Config, case: str):
         config.validate()
-        self.config = replace(config, output=validate_output_path(config.output))
+        self.config = replace(config, output=validate_output_path(config.output, require_new=True))
         self.case = case
         config = self.config
         self.result = {"source": SOURCE, "case": case, "run_id": config.run_id,
@@ -218,16 +268,19 @@ class Journey:
             for name in ("m5_t0.py", "m5_t0_journey.py", "m5_trial_driver.py", "m5_t0_workload.py",
                          "m5_t0_report.py", "m5_t0_upgrade.py", "m5_t0_envelope.py")}
         self.runtimes: list[Runtime] = []
-        config.output.mkdir(parents=True, exist_ok=True)
+        config.output.parent.mkdir(parents=True, exist_ok=True)
+        self.output_directory_fd, output_directory_identity = _create_output_directory(config.output)
         self.progress = config.output / "progress.md"
         self.result_path = config.output / (config.run_id + ".json")
-        _check_output_files((self.progress, self.result_path))
+        self.progress_output = _OutputFile(self.progress, self.output_directory_fd,
+                                           output_directory_identity)
+        self.result_output = _OutputFile(self.result_path, self.output_directory_fd,
+                                         output_directory_identity)
 
     def note(self, message: str) -> None:
         line = datetime.now(timezone.utc).isoformat() + " " + message
         print(line, flush=True)
-        with _open_output_file(self.progress, append=True) as stream:
-            stream.write("\n- " + line + "\n")
+        self.progress_output.write("\n- " + line + "\n", append=True)
 
     def step(self, name: str, action):
         self.note(self.case + " " + name)
@@ -248,10 +301,8 @@ class Journey:
             self.write_result()
 
     def write_result(self):
-        _check_output_files((self.result_path,))
-        with _open_output_file(self.result_path, append=False) as stream:
-            json.dump(self.result, stream, ensure_ascii=False, sort_keys=True, indent=2)
-            stream.write("\n")
+        self.result_output.write(json.dumps(self.result, ensure_ascii=False, sort_keys=True,
+                                            indent=2) + "\n", append=False)
 
     def setup(self, *, sibling=False) -> JourneyAdapter:
         c = self.config
@@ -710,4 +761,8 @@ for child in root.iterdir():
                 save(root / "journey-result.json", self.result)
             self.write_result()
             self.note(self.case + " 完成 passed=" + str(self.result["passed"]))
+            self.progress_output.close()
+            self.result_output.close()
+            os.close(self.output_directory_fd)
+            self.output_directory_fd = None
         return self.result

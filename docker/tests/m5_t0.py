@@ -51,13 +51,14 @@ def main(argv=None):
     parser.add_argument("--parallel-window-secs", type=int,
                         default=int(os.environ.get("THALA_M5_T0_WINDOW_SECS", "1800")))
     parser.add_argument("--smoke", action="store_true", default=os.environ.get("THALA_M5_T0_SMOKE") == "1")
-    parser.add_argument("--out", type=Path, default=Config.__dataclass_fields__["output"].default)
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     run_id = args.run_id or ("13-" + args.case[-1] + "-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                               + "-" + uuid.uuid4().hex[:6])
     config = Config(run_id, args.release, args.test, args.prod, args.source_tree,
                     args.rehearsal_branch, args.parallel_window_secs, args.smoke,
-                    args.upgrade_release, args.upgrade_test, args.upgrade_prod, args.out)
+                    args.upgrade_release, args.upgrade_test, args.upgrade_prod,
+                    args.out or (Config.__dataclass_fields__["output"].default / run_id))
     try:
         journey = Journey(config, args.case)
         result = journey.execute(CASES[args.case])

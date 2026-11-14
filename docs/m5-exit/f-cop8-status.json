@@ -2,11 +2,11 @@ OK thala 命令完成
   {
     "claims": [
       {
-        "claim": "f-cop8-pre-freeze-2",
+        "claim": "f-cop8-pre-freeze-3",
         "closed": false,
         "rendered": {
           "actions": [
-            "目前受阻：planner plan 採納失敗：planner job j-c403ccd2b42b2f1f@1: plan_parse_failed"
+            "目前受阻：planner plan 採納失敗：planner job j-744233720d6d8e07@1: plan_parse_failed"
           ],
           "action_attempts": [
             null
@@ -14,14 +14,14 @@ OK thala 命令完成
         },
         "facts_seq": 68,
         "view_stale": false,
-        "derived_unix": 1794658422,
+        "derived_unix": 1794662920,
         "running_jobs": [],
         "pending_launch": [],
         "launch_refusals": [],
         "pending_answers": 0,
         "recent_answer_outcomes": [],
         "cost": {
-          "claim": "f-cop8-pre-freeze-2",
+          "claim": "f-cop8-pre-freeze-3",
           "claim_tokens": 0,
           "root_tokens": 0,
           "claim_jobs_settled": 1,
@@ -33,7 +33,7 @@ OK thala 命令完成
       }
     ],
     "runtime": {
-      "runtime_instance_id": "ri-cadadf0fe89431f8",
+      "runtime_instance_id": "ri-2fcc182f0c342039",
       "isolation": "uid_separated",
       "agents": [
         {
@@ -60,9 +60,9 @@ OK thala 命令完成
               "cli_version",
               "login_status"
             ],
-            "observed_unix": 1794658328
+            "observed_unix": 1794662847
           },
-          "observed_unix": 1794658306
+          "observed_unix": 1794662824
         },
         {
           "agent_model": {
@@ -88,9 +88,9 @@ OK thala 命令完成
               "cli_version",
               "login_status"
             ],
-            "observed_unix": 1794658328
+            "observed_unix": 1794662847
           },
-          "observed_unix": 1794658306
+          "observed_unix": 1794662824
         },
         {
           "agent_model": {
@@ -116,10 +116,10 @@ OK thala 命令完成
               "cli_version",
               "login_status"
             ],
-            "observed_unix": 1794658328,
-            "login_failure_valid_until_unix": 1794661928
+            "observed_unix": 1794662847,
+            "login_failure_valid_until_unix": 1794666447
           },
-          "observed_unix": 1794658306
+          "observed_unix": 1794662824
         },
         {
           "agent_model": {
@@ -145,10 +145,10 @@ OK thala 命令完成
               "cli_version",
               "login_status"
             ],
-            "observed_unix": 1794658328,
-            "login_failure_valid_until_unix": 1794661928
+            "observed_unix": 1794662847,
+            "login_failure_valid_until_unix": 1794666447
           },
-          "observed_unix": 1794658306
+          "observed_unix": 1794662824
         },
         {
           "agent_model": {
@@ -173,9 +173,9 @@ OK thala 命令完成
               "cli_version",
               "real_job_result"
             ],
-            "observed_unix": 1794658382
+            "observed_unix": 1794662905
           },
-          "observed_unix": 1794658307
+          "observed_unix": 1794662825
         },
         {
           "agent_model": {
@@ -200,9 +200,9 @@ OK thala 命令完成
             "signals": [
               "cli_version"
             ],
-            "observed_unix": 1794658328
+            "observed_unix": 1794662847
           },
-          "observed_unix": 1794658306
+          "observed_unix": 1794662824
         },
         {
           "agent_model": {
@@ -227,9 +227,9 @@ OK thala 命令完成
             "signals": [
               "cli_version"
             ],
-            "observed_unix": 1794658328
+            "observed_unix": 1794662847
           },
-          "observed_unix": 1794658306
+          "observed_unix": 1794662824
         }
       ],
       "skills": {
@@ -705,15 +705,15 @@ OK thala 命令完成
             "symlink 目標不存在"
           ]
         ],
-        "scanned_unix": 1794658378
+        "scanned_unix": 1794662896
       },
       "tick": {
-        "last_tick_ms": 18,
+        "last_tick_ms": 49,
         "slowest_claim_ms": 0,
         "open_claims": 1,
         "live_jobs": 0,
         "live_worktrees": 0,
-        "tick_unix": 1794658422,
+        "tick_unix": 1794662920,
         "slow_tick_streak": 0
       },
       "init": null,
@@ -736,17 +736,17 @@ OK thala 命令完成
       "refresh": [
         {
           "kind": "agent_discovery",
-          "last_ok_unix": 1794658329,
+          "last_ok_unix": 1794662848,
           "last_error": null
         },
         {
           "kind": "credential_poll",
-          "last_ok_unix": 1794658406,
+          "last_ok_unix": 1794662894,
           "last_error": null
         },
         {
           "kind": "disk_sample",
-          "last_ok_unix": 1794658317,
+          "last_ok_unix": 1794662835,
           "last_error": null
         }
       ],
@@ -754,31 +754,31 @@ OK thala 命令完成
         {
           "volume": "state",
           "total_bytes": 1081101176832,
-          "available_bytes": 380153880576,
+          "available_bytes": 379399733248,
           "thala_bytes": 0
         },
         {
           "volume": "git",
           "total_bytes": 1081101176832,
-          "available_bytes": 380153880576,
+          "available_bytes": 379399733248,
           "thala_bytes": 0
         },
         {
           "volume": "claim",
           "total_bytes": 1081101176832,
-          "available_bytes": 380153880576,
+          "available_bytes": 379399733248,
           "thala_bytes": 720
         },
         {
           "volume": "releases",
           "total_bytes": 1081101176832,
-          "available_bytes": 380153880576,
+          "available_bytes": 379399733248,
           "thala_bytes": 14036124
         },
         {
           "volume": "skills",
           "total_bytes": 1081101176832,
-          "available_bytes": 380153880576,
+          "available_bytes": 379399733248,
           "thala_bytes": 0
         }
       ],
@@ -803,7 +803,7 @@ OK thala 命令完成
         }
       ],
       "forge": {
-        "window_start_unix": 1794657600,
+        "window_start_unix": 1794661200,
         "window_secs": 3600,
         "limit_requests": 20,
         "used_requests": 1,

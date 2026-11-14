@@ -1,9 +1,9 @@
 {
-  "freeze_digest": "7de02ca48ead9f3aa18a15f32a6ef5b3cde3d4bfccb0f1f3fa5e5a9b15a3791f",
+  "freeze_digest": "5b6462a83a62ac60760039f18c31a1bb9d9cc2d4c101f5dc0231d66f2781ea91",
   "schema_version": 1,
   "source_repo": "hamanpaul/paulsha-thala",
   "rc_build_id": "97d9b161c77611a60f6b812cfbe6cdea3bce13487558ea845b11e9c52d9df758",
-  "target_repo": "paulsha-thala",
+  "target_repo": "hamanpaul/paulsha-thala",
   "trial_branch": "m5-trial",
   "inject_branch": "m5-inject",
   "evidence_branch": "m5-evidence",
@@ -308,6 +308,16 @@
       "flag_names": [
         "--evidence-draft"
       ],
+      "kinds": []
+    },
+    {
+      "command": "exec trial lane",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec trial reservation",
+      "flag_names": [],
       "kinds": []
     }
   ],

@@ -3,10 +3,10 @@ OK thala 命令完成
     "job": {
       "job": {
         "ref": {
-          "job": "j-c403ccd2b42b2f1f",
+          "job": "j-744233720d6d8e07",
           "attempt": 1
         },
-        "claim": "f-cop8-pre-freeze-2",
+        "claim": "f-cop8-pre-freeze-3",
         "stage": "planning",
         "persona": "planner",
         "agent_model": {
@@ -23,7 +23,7 @@ OK thala 命令完成
           "ship_candidate_input": null,
           "memory_bundle": null
         },
-        "reservation": "r-j-c403ccd2b42b2f1f@1",
+        "reservation": "r-j-744233720d6d8e07@1",
         "generation": 0,
         "state": {
           "terminal": {
@@ -31,26 +31,26 @@ OK thala 命令完成
           }
         },
         "last_runtime_envelope": {
-          "runtime_instance_id": "ri-cadadf0fe89431f8",
-          "pid": 909,
-          "process_start_time": 82898324,
-          "process_group_id": 909,
-          "nonce": "6d37f3b199c1294169651c714722b9f5"
+          "runtime_instance_id": "ri-2fcc182f0c342039",
+          "pid": 916,
+          "process_start_time": 83350243,
+          "process_group_id": 916,
+          "nonce": "84c6dcd67e41eba3e8a6e507279ebcba"
         },
         "current": true
       },
       "runtime": {
         "format_version": 1,
         "job": {
-          "job": "j-c403ccd2b42b2f1f",
+          "job": "j-744233720d6d8e07",
           "attempt": 1
         },
         "envelope": {
-          "runtime_instance_id": "ri-cadadf0fe89431f8",
-          "pid": 909,
-          "process_start_time": 82898324,
-          "process_group_id": 909,
-          "nonce": "6d37f3b199c1294169651c714722b9f5"
+          "runtime_instance_id": "ri-2fcc182f0c342039",
+          "pid": 916,
+          "process_start_time": 83350243,
+          "process_group_id": 916,
+          "nonce": "84c6dcd67e41eba3e8a6e507279ebcba"
         },
         "resolved_agent_model": {
           "harness": "copilot",
@@ -58,22 +58,22 @@ OK thala 命令完成
         },
         "process_tree": {
           "process_group": {
-            "pgid": 909
+            "pgid": 916
           }
         },
         "isolation": "uid_separated",
-        "launched_unix": 1794658333
+        "launched_unix": 1794662852
       },
       "results": [
         {
           "binding": {
             "job": {
-              "job": "j-c403ccd2b42b2f1f",
+              "job": "j-744233720d6d8e07",
               "attempt": 1
             },
             "stage_contract_digest": "eebcf67f5174f6e7278e527ab72eb9f0835cae26fab129221969e1853f59e34d",
             "input_manifest_digest": "c7e9735dc74acafd4d5daee9257b3c8e5ddfc3ba0f65d3fa25cbba1ae73ac828",
-            "runtime_instance_id": "ri-cadadf0fe89431f8",
+            "runtime_instance_id": "ri-2fcc182f0c342039",
             "resolved_agent_model": {
               "harness": "copilot",
               "model": "mai-code-1.1-flash"
@@ -82,59 +82,79 @@ OK thala 命令完成
           "outcome": {
             "completed": {
               "payload": {
-                "constraints": [
-                  "No repository files were modified.",
-                  "No git operations were performed.",
-                  "No third-party endpoints were accessed.",
-                  "All checks were limited to local filesystem inspection."
-                ],
-                "owner_next_step": "Provide the mounted RC repository path or grant access to the repository in this session, then an owner-approved validation run can begin.",
-                "persona": "planner",
-                "repo_readability": {
-                  "decision": "The RC repository is not mounted or accessible in this session; the validation plan is prepared for the owner to supply the repository or confirm the correct path before any build or patch work.",
+                "environment_check": {
                   "evidence": [
-                    "The current job workspace contains only Copilot session metadata and no project source tree.",
-                    "No repository markers were found under the current job root (for example: .git, package.json, pyproject.toml, Cargo.toml, go.mod).",
-                    "The workspace is therefore not currently readable as an RC code repository in this session."
+                    "Current working directory is /claim/job-homes/j-744233720d6d8e07@1.",
+                    "No .git directory or repository root markers were identified in the mounted job home.",
+                    "No package/build manifests (for example package.json, Cargo.toml, pyproject.toml, pom.xml, go.mod) were found in the visible workspace.",
+                    "The environment explicitly blocks broad sensitive paths and prevents a repository-wide read beyond the mounted workspace."
                   ],
-                  "repo_present": false
+                  "readability_summary": "The active workspace exists and is readable, but no project repository or repository metadata was present under the mounted working directory at the time of review. The readonly verification plan therefore documents the required checks to run once the RC repo is mounted or provided.",
+                  "repo_detected": false,
+                  "repo_root_candidates": [
+                    "/claim/job-homes/j-744233720d6d8e07@1",
+                    "/claim/job-homes/j-744233720d6d8e07@1/.copilot/session-state/51f000e6-3f51-4277-9ad2-5741cec4b13a"
+                  ],
+                  "workspace_root": "/claim/job-homes/j-744233720d6d8e07@1"
                 },
-                "stage": "planning",
-                "status": "read_only_plan",
+                "execution_guardrails": [
+                  "This plan is read-only only; no source files are changed.",
+                  "No git status, git checkout, git pull, or repository mutation commands are used.",
+                  "No external network calls are made to third-party endpoints.",
+                  "If the repository is not mounted, the planner waits for the owner to provide or mount it before proceeding to execution-stage validation."
+                ],
+                "owner_next_action": "Provide or mount the RC repository in the active workspace, then the planner can convert this no-change plan into an actionable validation checklist without altering the repo.",
+                "planner": {
+                  "model": "mai-code-1.1-flash",
+                  "persona": "planner",
+                  "stage": "planning",
+                  "status": "readonly-plan-only"
+                },
+                "scope": {
+                  "external_access": false,
+                  "git_operations_allowed": false,
+                  "modification_policy": "No repo edits, no git commands, no third-party endpoint access.",
+                  "objective": "Perform a read-only verification check of the RC repository and produce a no-change validation plan pending owner approval.",
+                  "repo_mutation_allowed": false
+                },
                 "verification_plan": [
                   {
-                    "exit_criteria": "A valid source tree is confirmed and can be listed without mutation.",
-                    "objective": "Identify the actual RC repository path and confirm it is readable in the local environment.",
-                    "phase": "Repo discovery",
-                    "read_only_actions": [
-                      "Check the mounted workspace for project manifests and source directories.",
-                      "Confirm whether the repository is available under a non-default path or a mounted volume.",
-                      "Verify file permissions and directory access without changing contents."
-                    ]
+                    "action": "Confirm the actual RC repository root is mounted and readable within the current job workspace.",
+                    "methods": [
+                      "Inspect the root directory and any explicitly provided repository path.",
+                      "Check for project manifests and version-control metadata without changing files."
+                    ],
+                    "step": 1,
+                    "success_criteria": "A single, non-hidden repository root is identified and accessible for read-only review."
                   },
                   {
-                    "exit_criteria": "The repo layout and validation commands are understood with no code edits performed.",
-                    "objective": "Assess repository sanity without modifying files.",
-                    "phase": "Static validation",
-                    "read_only_actions": [
-                      "Inventory top-level files and directories.",
-                      "Review package or build manifests for required tooling and entry points.",
-                      "Inspect configuration files, tests, and scripts for intended build and verification commands.",
-                      "Check whether the repo is cleanly readable and ready for a later, explicit owner-approved execution phase."
-                    ]
+                    "action": "Assess repository structure and top-level build/test entry points without modifying code.",
+                    "methods": [
+                      "Enumerate project directories and key files.",
+                      "Read manifest files such as package.json, Cargo.toml, pyproject.toml, pom.xml, go.mod, Makefile, or CI configuration."
+                    ],
+                    "step": 2,
+                    "success_criteria": "The repository layout and the commands needed for validation are understood without any write operations."
                   },
                   {
-                    "exit_criteria": "A non-mutating plan exists and is pending explicit owner approval.",
-                    "objective": "Only prepare a future validation run after owner approval.",
-                    "phase": "Execution staging",
-                    "read_only_actions": [
-                      "Document required verification commands and expected outputs.",
-                      "Identify dependency installation, build, and test gates.",
-                      "Record risk and scope assumptions before any runtime command is authorized."
-                    ]
+                    "action": "Prepare a validation matrix that maps each project area to the relevant read-only evidence sources.",
+                    "methods": [
+                      "List script entry points, test commands, lint targets, and build workflows from manifests or config files.",
+                      "Identify required dependency and environment assumptions without executing them in this planning phase."
+                    ],
+                    "step": 3,
+                    "success_criteria": "A clear, no-change validation strategy exists for eventual execution after owner approval."
+                  },
+                  {
+                    "action": "Document execution gates and risk areas for owner review before any build/test action.",
+                    "methods": [
+                      "Capture dependency constraints, security-sensitive areas, and expected validation commands.",
+                      "Flag any unsupported or missing repo state upfront."
+                    ],
+                    "step": 4,
+                    "success_criteria": "The owner can decide whether to proceed with a controlled validation run or to stop before any code execution."
                   }
-                ],
-                "workspace": "/claim/job-homes/j-c403ccd2b42b2f1f@1"
+                ]
               }
             }
           },
@@ -145,7 +165,7 @@ OK thala 命令完成
       ],
       "usage": {
         "job": {
-          "job": "j-c403ccd2b42b2f1f",
+          "job": "j-744233720d6d8e07",
           "attempt": 1
         },
         "agent_model": {

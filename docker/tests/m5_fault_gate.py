@@ -265,6 +265,8 @@ def seed(v):
  old=git('rev-parse','refs/heads/m5-inject')
  with index_git() as indexed:
   indexed('read-tree',old)
+  # The frozen target still has RC gates; replace that set in this private index.
+  indexed('rm','-q','-f','--cached','--ignore-unmatch','--',':(glob).thala/gates/*.json')
   files={'.thala/gates/'+name:(REPO/'.thala/gates'/name).read_text()
          for name in ('unit.json','integration.json')}
   files['m5_gate.py']='import m5_inj_candidate\nassert m5_inj_candidate.EXPECTED == \"M5 injection candidate\"\n'
@@ -970,18 +972,23 @@ def gc_material(case: str = "F-GC2") -> int:
         if FAKE_CREDENTIAL_UID in listed:
             raise _Failure("假憑證 uid 已存在於 passwd")
         _own_uid(credential, FAKE_CREDENTIAL_UID)
-        gates = REPO / ".thala" / "gates"
-        gates.mkdir(parents=True, exist_ok=True)
-        unit = gates / "unit.json"
-        unit.write_text(json.dumps(gate, ensure_ascii=False) + "\n", encoding="utf-8")
-        for path in (REPO / ".thala", gates, unit):
-            _own_uid(path, CORE)
 
         def git(*args: str) -> str:
             result = _core_run(GIT, "-c", "safe.directory=*", "-C", str(REPO), *args)
             if result.returncode:
                 raise _Failure(f"git {args[0]} 失敗：{result.stderr.strip()[-200:]}")
             return result.stdout.strip()
+
+        # R35: commit removal before declaring this fixture's unit gate.
+        if git("ls-files", "--", ":(glob).thala/gates/*.json"):
+            git("rm", "-q", "--", ":(glob).thala/gates/*.json")
+            git("commit", "-q", "-m", "M5 remove inherited RC gates")
+        gates = REPO / ".thala" / "gates"
+        gates.mkdir(parents=True, exist_ok=True)
+        unit = gates / "unit.json"
+        unit.write_text(json.dumps(gate, ensure_ascii=False) + "\n", encoding="utf-8")
+        for path in (REPO / ".thala", gates, unit):
+            _own_uid(path, CORE)
 
         if git("status", "--porcelain"):
             git("add", ".thala/gates/unit.json")

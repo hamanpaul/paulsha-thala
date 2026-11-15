@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 補清 planner 對 privileged/irreversible git 風險與正常受控收尾的判斷說明，保留高風險 Plan review 驗證。
+
 - 依 R38 為容器內 UID 分離的 Claude job 啟用 bypassPermissions，修正真 builder 無法執行 cargo、commit 或交付 payload；host／Windows 與 OS 隔離不變。
 
 - 修正真 harness job 的輸出指示：planner 取得依 claim facts 預填的 Plan JSON 與嚴格契約；builder／reviewer／selector／integrator 明列交付格式與工作目錄資源。僅改 daemon prompt，相容熱切換，無 schema 或 migration 變更（R37）。

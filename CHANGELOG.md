@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 補齊高風險 Plan 的獨立 reviewer 派工、精確 Plan subject 輸出契約、Fail 後同模型修訂與有界 retry；review Pass 才以單一交易寫採納 decision，重啟可冪等前進至 build。保留 review 守衛與 M1～M4 期望，無 schema／migration 或 protocol／wire 變更（R44）。
+
 - 修正非空 gate scope 導致 cohort report JSON 無法以既有 `CohortReportView` 解析的相容性退化；scope 保留於 inspect 與文字附錄，JSON 格式不變。
 
 - 修正真 gate 的 /claim TMPDIR 暴露的 M5 T0 fixture 與 UID root-suite mock 暫存路徑問題；保留產品資料 mount 守衛及原 M4 測試／全部斷言，新增先紅後綠 regression，並將實際 /claim mount 納入零模型完整掃描。

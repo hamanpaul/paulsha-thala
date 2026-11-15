@@ -109,18 +109,8 @@ pub(crate) fn resume_planner_adoptions(
         let Some(plan) = planner_plan_output(&facts.claim.id, job, result)? else {
             continue;
         };
-        let adopted: Option<Option<String>> = connection
-            .query_row(
-                "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
-                rusqlite::params![plan.id.as_ref(), plan.revision],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(store_error)?;
-        // Even a completed adoption must match the planner's full output and
-        // the persisted decision. A conflicting revision stays visibly blocked.
-        adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
-        changed |= !matches!(adopted, Some(Some(_)));
+        // A pending review is a normal state. Only real content conflicts fail.
+        changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
     }
     Ok(changed)
 }
@@ -593,6 +583,8 @@ fn harvest_job_with_throttle_fence(
     if let Some(plan) = planner_plan? {
         // A committed harvest is replayed by resume_planner_adoptions. Propagate
         // adoption errors; Core must persist a blocked view before deriving again.
+        let facts = thala_store::facts::load_claim_facts(connection, &facts.claim.id)
+            .map_err(store_error)?;
         adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
     }
     Ok(())
@@ -1042,22 +1034,7 @@ fn adopt_planner_plan(
     facts: &thala_domain::facts::ClaimFacts,
     plan: Plan,
     git: &thala_git::cli::GitCli,
-) -> Result<(), thala_store::connection::StoreError> {
-    let review = facts
-        .evidence
-        .iter()
-        .filter(|evidence| {
-            evidence.accepted
-                && evidence.subject
-                    == (EvidenceSubject::Plan {
-                        plan: plan.id.clone(),
-                        revision: plan.revision,
-                    })
-                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                && matches!(evidence.verdict, EvidenceVerdict::Pass)
-        })
-        .max_by_key(|evidence| facts.evidence_seq.get(&evidence.id).map_or(0, |seq| seq.0))
-        .map(|evidence| evidence.id.clone());
+) -> Result<bool, thala_store::connection::StoreError> {
     let existing_plan: Option<(String, String)> = connection
         .query_row(
             "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2",
@@ -1075,50 +1052,45 @@ fn adopt_planner_plan(
     } else {
         thala_store::write::insert_plan(connection, &plan)?;
     }
-    let plan_id = plan.id.clone();
-    let revision = plan.revision;
-    let next_seq: i64 = connection.query_row(
-        "SELECT next FROM sequence WHERE name = 'facts'",
-        [],
+    let id = DecisionId::from(format!(
+        "core-plan-{}",
+        &Digest::of(&(&plan.claim, &plan.id, plan.revision)).to_string()[..16]
+    ));
+    let adopted: Option<String> = connection.query_row(
+        "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+        rusqlite::params![plan.id.as_ref(), plan.revision],
         |row| row.get(0),
     )?;
-    let next_seq = u64::try_from(next_seq).map_err(|_| {
-        thala_store::connection::StoreError::InvalidData(
-            "facts sequence 超出 SQLite INTEGER 範圍".into(),
-        )
-    })?;
-    let decision = Decision {
-        id: DecisionId::from(format!(
-            "core-plan-{}",
-            &Digest::of(&(&plan.claim, &plan.id, plan.revision)).to_string()[..16]
-        )),
-        claim: Some(plan.claim.clone()),
-        kind: DecisionKind::PlanAdopted {
-            plan: plan_id.clone(),
-            revision,
-            plan_review: review,
-        },
-        seq: Seq(next_seq),
-    };
-    let existing_decision: Option<(Option<String>, String)> = connection
-        .query_row(
-            "SELECT claim_id, content_json FROM decisions WHERE decision_id = ?1",
-            [decision.id.as_ref()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((claim, content)) = existing_decision {
-        // insert_decision stores only the externally tagged kind in content_json;
-        // the claim belongs to the relational column, not to that JSON document.
-        let existing: DecisionKind = serde_json::from_str(&content)?;
-        if claim.as_deref() != Some(plan.claim.as_ref()) || existing != decision.kind {
-            return Err(thala_store::connection::StoreError::InvalidData(
-                "planner adoption decision id 已存在但內容不一致".into(),
-            ));
+    let review = if let Some(adopted) = &adopted {
+        let content: String = connection.query_row(
+            "SELECT content_json FROM decisions WHERE decision_id = ?1",
+            [adopted],
+            |row| row.get(0),
+        )?;
+        match serde_json::from_str::<DecisionKind>(&content)? {
+            DecisionKind::PlanAdopted {
+                plan: ref original,
+                revision,
+                plan_review,
+            } if original == &plan.id && revision == plan.revision => plan_review,
+            _ => {
+                return Err(thala_store::connection::StoreError::InvalidData(
+                    "planner adoption decision 與 plan 不一致".into(),
+                ))
+            }
         }
     } else {
-        thala_store::write::insert_decision(connection, &decision)?;
-    }
+        let review = thala_domain::next_step::plan_review::latest_review(facts, &plan)
+            .filter(|e| matches!(e.verdict, EvidenceVerdict::Pass));
+        let auth = facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization);
+        if thala_domain::plan::validate_plan_review(&plan, auth, review).is_err() {
+            return Ok(false); // Saved, awaiting a separate review; not an adoption error.
+        }
+        review.map(|e| e.id.clone())
+    };
     let on_target = |commit: &thala_domain::ids::CommitId| {
         thala_domain::ports::GitHistoryPort::contains(
             git,
@@ -1127,23 +1099,14 @@ fn adopt_planner_plan(
             commit,
         )
     };
-    let adopted_decision: Option<String> = connection
-        .query_row(
-            "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
-            rusqlite::params![plan_id.as_ref(), revision],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    match adopted_decision {
-        Some(existing) if existing == decision.id.as_ref() => Ok(()),
-        Some(_) => Err(thala_store::connection::StoreError::InvalidData(
-            "planner plan revision 已由另一個 decision 採納".into(),
-        )),
-        None => {
-            thala_store::write::adopt_plan(connection, &plan_id, revision, &decision.id, &on_target)
-        }
-    }
+    thala_store::write::adopt_plan_with_review(
+        connection,
+        &plan,
+        &id,
+        review.as_ref(),
+        &on_target,
+    )?;
+    Ok(adopted.is_none())
 }
 
 /// M4 介面（M4 測試直接呼叫）：視為真 job，維持 M4 行為。
@@ -1286,7 +1249,9 @@ fn invalidate_selection_output(
     };
     if matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         && job.persona == thala_domain::persona::Persona::Reviewer
-        && matches!(selection_evidence_source(facts, job, payload), Some(None))
+        && (matches!(selection_evidence_source(facts, job, payload), Some(None))
+            || (thala_domain::next_step::plan_review::plan_for_stage(facts, &job.stage).is_some()
+                && plan_review_evidence(facts, job, launch, result).is_none()))
     {
         result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
     }
@@ -1483,7 +1448,7 @@ fn load_cancel_intent(
     }))
 }
 
-fn settlement_entries(
+pub(crate) fn settlement_entries(
     connection: &Connection,
     job: &Job,
 ) -> io::Result<(Option<LedgerEntry>, Option<LedgerEntry>)> {
@@ -1543,6 +1508,74 @@ fn settlement_entries(
     Ok((Some(settle), Some(release)))
 }
 
+fn plan_review_evidence(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &JobResult,
+) -> Option<Evidence> {
+    use thala_domain::next_step::plan_review;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Payload {
+        subject: EvidenceSubject,
+        verdict: String,
+        reason: String,
+    }
+    let plan = plan_review::plan_for_job(facts, job)?;
+    let (_, planner) = plan_review::plan_for_stage(facts, &job.stage)?;
+    if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+        || !plan_review::independent(facts, &planner.agent_model, &job.agent_model)
+    {
+        return None;
+    }
+    let JobOutcome::Completed { payload } = &result.outcome else {
+        return None;
+    };
+    let payload: Payload = serde_json::from_value(payload.clone()).ok()?;
+    if payload.subject != plan_review::subject(&plan) || payload.reason.trim().is_empty() {
+        return None;
+    }
+    let verdict = match payload.verdict.as_str() {
+        "pass" => EvidenceVerdict::Pass,
+        "fail" => EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: payload.reason,
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        },
+        _ => return None,
+    };
+    Evidence::new(
+        Evidence {
+            id: EvidenceId::from(format!(
+                "e-{}",
+                &Digest::of(&(&job.r#ref, &payload.subject, result.terminal_exit)).to_string()
+                    [..16]
+            )),
+            claim: job.claim.clone(),
+            subject: payload.subject,
+            producer: EvidenceProducer::Reviewer {
+                round: job.r#ref.attempt,
+            },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::new(),
+            verdict,
+            origin: job.r#ref.clone(),
+            provenance: Provenance {
+                agent_model: job.agent_model.clone(),
+                persona: job.persona,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        },
+        job.persona,
+    )
+    .ok()
+}
+
 pub(crate) fn build_evidence(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
@@ -1553,6 +1586,9 @@ pub(crate) fn build_evidence(
         || job.persona == thala_domain::persona::Persona::Builder
     {
         return None;
+    }
+    if thala_domain::next_step::plan_review::plan_for_stage(facts, &job.stage).is_some() {
+        return plan_review_evidence(facts, job, launch, result);
     }
     let (subject, candidate_origin, producer, required_surfaces, verdict) = match &launch.kind {
         thala_domain::job::LaunchKind::Gate { gate, .. } => {

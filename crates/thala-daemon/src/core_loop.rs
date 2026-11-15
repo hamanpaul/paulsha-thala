@@ -37,6 +37,10 @@ use crate::config::DaemonConfig;
 use crate::envelope_io::write_json_atomic;
 use crate::harvest::harvest_ready_jobs;
 
+#[cfg(all(test, unix))]
+#[path = "core_loop/tests/plan_review.rs"]
+mod m5_plan_review_tests;
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 struct CoreRuntimeIdentity {
@@ -1198,7 +1202,8 @@ fn derive_core_step_with_gate(
         if let NextAction::ReadyJob(ready) = action {
             if let Some(job) = facts.jobs.iter().find(|job| {
                 job.current
-                    && job.persona == thala_domain::persona::Persona::Planner
+                    && (job.persona == thala_domain::persona::Persona::Planner
+                        || thala_domain::next_step::plan_review::plan_for_job(facts, job).is_some())
                     && job.stage == ready.stage
                     && matches!(
                         job.state,

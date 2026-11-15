@@ -1,0 +1,781 @@
+//! R44: persistent Core regression; every repository and state path is temporary.
+use super::*;
+use thala_domain::authorization::IndependenceRequirement;
+use thala_domain::ids::{BranchName, PlanId};
+use thala_domain::job::{InputManifest, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
+use thala_domain::persona::Persona;
+use thala_domain::plan::Plan;
+use thala_git::fixture::RepoFixture;
+use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+fn fixture(
+    high_risk: bool,
+) -> (
+    RepoFixture,
+    StoreConnectionReceipt,
+    ClaimFacts,
+    Plan,
+    DaemonConfig,
+) {
+    fixture_with(high_risk, |_| {})
+}
+
+fn fixture_with(
+    high_risk: bool,
+    change: impl FnOnce(&mut ClaimFacts),
+) -> (
+    RepoFixture,
+    StoreConnectionReceipt,
+    ClaimFacts,
+    Plan,
+    DaemonConfig,
+) {
+    let repo = RepoFixture::init(false);
+    let target = repo.commit_file("README.md", b"R44\n", "R44 fixture");
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.claim.target_branch = BranchName::from("main");
+    facts.merge_queue.current_tip = target.clone();
+    facts.authorization.require_plan_review_on_risk = true;
+    facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
+    change(&mut facts);
+    for source in facts.gate_sources.values_mut() {
+        *source = target.clone();
+    }
+    facts.budgets.push(
+        thala_domain::budget::Budget::new(
+            "r44-budget".into(),
+            thala_domain::budget::BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(1000),
+        )
+        .unwrap(),
+    );
+    let mut plan = facts.plan.take().unwrap();
+    // This fixture isolates routing; harness/skill discovery has separate gates.
+    for stage in &mut plan.stages {
+        stage.required_skill_names.clear();
+        stage.required_skill_digests.clear();
+    }
+    plan.id = PlanId::from("r44-plan");
+    plan.revision = 1;
+    plan.planning_risk.modifies_gate_infrastructure = high_risk;
+    facts.decisions.retain(|d| {
+        !matches!(
+            d.kind,
+            thala_domain::decision::DecisionKind::PlanAdopted { .. }
+        )
+    });
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|m| m.harness == "codex")
+        .unwrap()
+        .clone();
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "r44-runtime".into(),
+        pid: 42,
+        process_start_time: 1,
+        process_group_id: 42,
+        nonce: "r44-planner".into(),
+    };
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from("r44-planner"),
+            attempt: 1,
+        },
+        claim: facts.claim.id.clone(),
+        stage: "planning".into(),
+        persona: Persona::Planner,
+        agent_model: model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: Digest::of(&"r44-planner"),
+        input: InputManifest {
+            skill_list_digest: plan.skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: BTreeMap::new(),
+        },
+        reservation: "r44-planner-reservation".into(),
+        generation: 0,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope),
+        current: true,
+    };
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: "r44-runtime".into(),
+            resolved_agent_model: model,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        },
+        used_skills: vec![],
+        result_seq: Seq(facts.observed_seq.0 + 10),
+        terminal_exit: Some(0),
+    });
+    facts.jobs.push(job);
+    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let config = super::tests::m4_fixture_config(&repo, &facts);
+    (repo, connection, facts, plan, config)
+}
+
+fn counts(connection: &Connection) -> (i64, i64) {
+    connection.query_row("SELECT (SELECT count(*) FROM plans WHERE plan_id = 'r44-plan' AND adopted_decision_id IS NOT NULL), (SELECT count(*) FROM decisions WHERE decision_id LIKE 'core-plan-%')", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+}
+
+#[test]
+fn m5_r44_high_risk_dispatches_independent_review_before_build() {
+    let (mut repo, connection, facts, _, config) = fixture(true);
+    process_claim(
+        &connection,
+        &config,
+        "r44-runtime",
+        JobIsolation::UidSeparated,
+        &mut repo.cli,
+        &facts.claim.id,
+        100,
+    )
+    .unwrap();
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let reviewers: Vec<_> = loaded
+        .jobs
+        .iter()
+        .filter(|j| j.persona == Persona::Reviewer)
+        .collect();
+    assert_eq!(
+        reviewers.len(),
+        1,
+        "high-risk plan must dispatch a reviewer"
+    );
+    assert_ne!(reviewers[0].agent_model, facts.jobs[0].agent_model);
+    assert!(!loaded.jobs.iter().any(|j| j.persona == Persona::Builder));
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn m5_r44_missing_review_preserves_unadopted_plan_without_decision() {
+    let (repo, connection, facts, plan, _) = fixture(true);
+    crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id)
+        .expect("waiting for plan review is not an adoption error");
+    assert_eq!(counts(&connection), (0, 0));
+    let stored: String = connection
+        .query_row(
+            "SELECT content_json FROM plans WHERE plan_id = ?1 AND revision = 1",
+            [plan.id.as_ref()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Plan>(&stored).unwrap(), plan);
+}
+
+#[test]
+fn m5_r44_low_risk_adoption_still_dispatches_builder() {
+    let (mut repo, connection, facts, plan, config) = fixture(false);
+    process_claim(
+        &connection,
+        &config,
+        "r44-runtime",
+        JobIsolation::UidSeparated,
+        &mut repo.cli,
+        &facts.claim.id,
+        100,
+    )
+    .unwrap();
+    assert_eq!(counts(&connection), (1, 1));
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.plan, Some(plan));
+    assert!(loaded.jobs.iter().any(|j| j.persona == Persona::Builder));
+    assert!(!loaded.jobs.iter().any(|j| j.persona == Persona::Reviewer));
+}
+
+fn tick(
+    repo: &mut RepoFixture,
+    connection: &Connection,
+    facts: &ClaimFacts,
+    config: &DaemonConfig,
+) {
+    process_claim(
+        connection,
+        config,
+        "r44-runtime",
+        JobIsolation::UidSeparated,
+        &mut repo.cli,
+        &facts.claim.id,
+        100,
+    )
+    .unwrap();
+}
+
+fn reviewer(connection: &Connection, facts: &ClaimFacts) -> Job {
+    thala_store::facts::load_jobs(connection, &facts.claim.id)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.persona == Persona::Reviewer && j.current && j.state == JobState::Ready)
+        .expect("R44 reviewer job")
+}
+
+fn review_payload(plan: &Plan, verdict: &str) -> serde_json::Value {
+    serde_json::json!({"subject": {"plan": {"plan": plan.id, "revision": plan.revision}}, "verdict": verdict, "reason": "R44 review reason"})
+}
+
+fn review_result(
+    job: &Job,
+    payload: serde_json::Value,
+) -> (thala_domain::job::LaunchRecord, JobResult) {
+    use thala_domain::job::{LaunchKind, LaunchRecord};
+    let launch = LaunchRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        claim: job.claim.clone(),
+        stage: job.stage.clone(),
+        persona: job.persona,
+        kind: LaunchKind::Harness,
+        agent_model: job.agent_model.clone(),
+        shell: job.shell,
+        shell_program: "bash".into(),
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        skill_list_digest: job.input.skill_list_digest,
+        materialized_skills: vec![],
+        skill_mount: "skills".into(),
+        runtime_instance_id: "r44-runtime".into(),
+        nonce: format!("r44-review-{}-{}", job.r#ref.job, job.r#ref.attempt),
+        isolation: JobIsolation::UidSeparated,
+        worktree_path: None,
+        job_home: "home".into(),
+        argv: vec![],
+        env: BTreeMap::new(),
+        uid_gid: None,
+        timeout_secs: 60,
+        launch_commit: None,
+        worktrees_before: BTreeSet::new(),
+        seed_digests: job.input.seed_inputs.clone(),
+        checkout_baseline_digest: None,
+        build_input: None,
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: "r44-runtime".into(),
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed { payload },
+        used_skills: vec![],
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    (launch, result)
+}
+
+fn collect_review(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    plan: &Plan,
+    verdict: &str,
+) -> thala_domain::evidence::Evidence {
+    collect_review_with(connection, facts, plan, verdict, |_| {})
+}
+
+fn collect_review_with(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    plan: &Plan,
+    verdict: &str,
+    change: impl FnOnce(&mut thala_domain::evidence::Evidence),
+) -> thala_domain::evidence::Evidence {
+    let job = reviewer(connection, facts);
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "r44-runtime".into(),
+        pid: 43,
+        process_start_time: 2,
+        process_group_id: 43,
+        nonce: format!("r44-review-{}-{}", job.r#ref.job, job.r#ref.attempt),
+    };
+    thala_store::write::launch_job(connection, &job.r#ref, &envelope, 100).unwrap();
+    let loaded = thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap();
+    let job = loaded.jobs.iter().find(|j| j.r#ref == job.r#ref).unwrap();
+    let (launch, result) = review_result(job, review_payload(plan, verdict));
+    let mut evidence = crate::harvest::build_evidence(&loaded, job, &launch, &result)
+        .expect("Plan review payload must produce evidence");
+    change(&mut evidence);
+    let (settle, release) = crate::harvest::settlement_entries(connection, job).unwrap();
+    thala_store::write::harvest_job_result(
+        connection,
+        &thala_store::write::HarvestRecord {
+            job: job.r#ref.clone(),
+            result,
+            isolation: JobIsolation::UidSeparated,
+            candidate: None,
+            evidence: Some(evidence.clone()),
+            settle,
+            release,
+            quota: None,
+            quality: None,
+        },
+        101,
+    )
+    .unwrap();
+    evidence
+}
+
+#[test]
+fn m5_r44_pass_adopts_then_builds_and_restart_replay_is_exactly_once() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    let original_review = reviewer(&connection, &facts);
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(
+        reviewer(&connection, &facts).r#ref,
+        original_review.r#ref,
+        "waiting tick must keep the same durable attempt"
+    );
+    assert_eq!(counts(&connection), (0, 0));
+    drop(connection);
+    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(reviewer(&connection, &facts).r#ref, original_review.r#ref);
+    let evidence = collect_review(&connection, &facts, &plan, "pass");
+    assert_eq!(
+        evidence.subject,
+        thala_domain::evidence::EvidenceSubject::Plan {
+            plan: plan.id.clone(),
+            revision: plan.revision
+        }
+    );
+    assert!(evidence.accepted);
+    drop(connection);
+    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (1, 1));
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.plan, Some(plan));
+    assert!(loaded.jobs.iter().any(|j| j.persona == Persona::Builder));
+    assert!(loaded.decisions.iter().any(|d| matches!(&d.kind, thala_domain::decision::DecisionKind::PlanAdopted { plan_review: Some(id), .. } if id == &evidence.id)));
+    let before: (i64, i64, i64) = connection.query_row("SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM evidence), (SELECT count(*) FROM decisions)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    drop(connection);
+    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    for _ in 0..3 {
+        tick(&mut repo, &connection, &facts, &config);
+    }
+    let after = connection.query_row("SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM evidence), (SELECT count(*) FROM decisions)", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).unwrap();
+    assert_eq!(
+        after, before,
+        "restart replay cannot duplicate jobs/evidence/decisions"
+    );
+}
+
+#[test]
+fn m5_r44_review_fail_replans_same_model_and_next_revision() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    collect_review(&connection, &facts, &plan, "fail");
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (0, 0));
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let replan = loaded
+        .jobs
+        .iter()
+        .find(|j| j.persona == Persona::Planner && j.r#ref.attempt == 2)
+        .expect("Fail must return to planner");
+    assert_eq!(
+        replan.agent_model, facts.jobs[0].agent_model,
+        "semantic failure cannot change planner model"
+    );
+    let stage = thala_domain::next_step::stage_for_ready_job(&loaded, &replan.stage).unwrap();
+    let mut prompt = String::new();
+    crate::launch::r44_test_prompt(&mut prompt, &loaded, &stage);
+    assert!(prompt.contains("R44 review reason"));
+    let json = prompt
+        .split("<!-- plan-json -->\n")
+        .nth(1)
+        .unwrap()
+        .split("\n<!-- /plan-json -->")
+        .next()
+        .unwrap();
+    let revised: Plan = serde_json::from_str(json).unwrap();
+    assert_eq!(revised.id, plan.id);
+    assert_eq!(revised.revision, 2);
+    assert_eq!(
+        revised.planning_risk, plan.planning_risk,
+        "replan skeleton must preserve rejected risk flags"
+    );
+}
+
+#[test]
+fn m5_r44_wrong_subject_revision_verdict_and_unaccepted_never_adopt() {
+    use thala_domain::evidence::{EvidenceSubject, EvidenceVerdict};
+    for case in ["subject", "revision", "fail", "unaccepted"] {
+        let (mut repo, connection, facts, plan, config) = fixture(true);
+        tick(&mut repo, &connection, &facts, &config);
+        let evidence = collect_review_with(&connection, &facts, &plan, "pass", |e| match case {
+            "subject" => {
+                e.subject = EvidenceSubject::Spec(thala_domain::ids::SpecVersionRef {
+                    spec_id: facts.spec.id.clone(),
+                    version: facts.spec.version,
+                })
+            }
+            "revision" => {
+                e.subject = EvidenceSubject::Plan {
+                    plan: plan.id.clone(),
+                    revision: plan.revision + 1,
+                }
+            }
+            "fail" => e.verdict = EvidenceVerdict::Fail { findings: vec![] },
+            "unaccepted" => e.accepted = false,
+            _ => unreachable!(),
+        });
+        assert!(
+            thala_domain::plan::validate_plan_review(&plan, &facts.authorization, Some(&evidence))
+                .is_err(),
+            "{case}"
+        );
+        tick(&mut repo, &connection, &facts, &config);
+        assert_eq!(counts(&connection), (0, 0), "{case}");
+        let loaded = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+        assert!(
+            !loaded.iter().any(|j| j.persona == Persona::Builder),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn m5_r44_plan_review_prompt_and_payload_bind_exact_subject_and_revision() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    let job = reviewer(&connection, &facts);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let stage = thala_domain::next_step::stage_for_ready_job(&loaded, &job.stage).unwrap();
+    let mut prompt = String::new();
+    crate::launch::r44_test_prompt(&mut prompt, &loaded, &stage);
+    let payload: serde_json::Value = serde_json::from_str(
+        prompt
+            .split("<!-- plan-review-json -->\n")
+            .nth(1)
+            .unwrap()
+            .split("\n<!-- /plan-review-json -->")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["subject"], review_payload(&plan, "pass")["subject"]);
+    assert!(prompt.contains("只填 verdict 與 reason"));
+    assert!(prompt.contains(&serde_json::to_string_pretty(&plan).unwrap()));
+    for case in [
+        "pass",
+        "fail",
+        "subject",
+        "revision",
+        "empty_reason",
+        "unknown_verdict",
+        "extra_field",
+    ] {
+        let mut payload = review_payload(&plan, "pass");
+        match case {
+            "fail" => payload["verdict"] = "fail".into(),
+            "subject" => {
+                payload["subject"] =
+                    serde_json::json!({"plan": {"plan": "other", "revision": plan.revision}})
+            }
+            "revision" => payload["subject"]["plan"]["revision"] = (plan.revision + 1).into(),
+            "empty_reason" => payload["reason"] = "  ".into(),
+            "unknown_verdict" => payload["verdict"] = "preferred".into(),
+            "extra_field" => payload["accepted"] = true.into(),
+            _ => (),
+        }
+        let (launch, result) = review_result(&job, payload);
+        let evidence = crate::harvest::build_evidence(&loaded, &job, &launch, &result);
+        assert_eq!(
+            evidence.is_some(),
+            matches!(case, "pass" | "fail"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn m5_r44_adoption_transaction_rolls_back_decision_and_restarts() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    collect_review(&connection, &facts, &plan, "pass");
+    connection.execute_batch("CREATE TEMP TRIGGER r44_interrupt_adoption BEFORE UPDATE OF adopted_decision_id ON plans WHEN NEW.plan_id = 'r44-plan' BEGIN SELECT RAISE(ABORT, 'R44 injected adoption interruption'); END;").unwrap();
+    assert!(
+        crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).is_err()
+    );
+    assert_eq!(
+        counts(&connection),
+        (0, 0),
+        "decision and adoption must roll back together"
+    );
+    drop(connection);
+    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    assert!(
+        crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).unwrap()
+    );
+    assert!(
+        !crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).unwrap()
+    );
+    assert_eq!(counts(&connection), (1, 1));
+}
+
+#[test]
+fn m5_r44_no_independent_allowed_model_blocks_without_weakening_review() {
+    let (mut repo, connection, facts, _, config) = fixture_with(true, |facts| {
+        facts
+            .authorization
+            .allowed_agent_models
+            .retain(|m| m.harness == "codex");
+    });
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (0, 0));
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert!(!loaded.jobs.iter().any(|j| j.persona != Persona::Planner));
+    let Derivation::Continue(step) =
+        derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("open claim");
+    };
+    assert!(
+        step.actions().iter().any(|a| matches!(
+            a,
+            NextAction::Blocked {
+                reason: BlockedReason::NoEligibleAgentModel
+            }
+        )),
+        "{:?}",
+        step.actions()
+    );
+}
+
+#[test]
+fn m5_r44_high_risk_without_review_requirement_preserves_original_adoption() {
+    let (mut repo, connection, facts, _, config) = fixture_with(true, |facts| {
+        facts.authorization.require_plan_review_on_risk = false;
+    });
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (1, 1));
+    let loaded = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+    assert!(loaded.iter().any(|j| j.persona == Persona::Builder));
+    assert!(!loaded.iter().any(|j| j.persona == Persona::Reviewer));
+}
+
+#[test]
+fn m5_r44_review_fail_revision_retry_limit_has_existing_actionable_block() {
+    for reuse_revision in [false, true] {
+        let (mut repo, connection, facts, mut plan, config) = fixture(true);
+        assert_eq!(facts.authorization.retry_limit, 2);
+        for revision in 1..=2 {
+            tick(&mut repo, &connection, &facts, &config);
+            if !(reuse_revision && revision == 2) {
+                collect_review(&connection, &facts, &plan, "fail");
+            }
+            tick(&mut repo, &connection, &facts, &config);
+            assert_eq!(counts(&connection), (0, 0));
+            if revision == 1 {
+                let job = thala_store::facts::load_jobs(&connection, &facts.claim.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|j| j.persona == Persona::Planner && j.state == JobState::Ready)
+                    .unwrap();
+                if !reuse_revision {
+                    plan.revision = 2;
+                }
+                let envelope = RuntimeEnvelope {
+                    runtime_instance_id: "r44-runtime".into(),
+                    pid: 44,
+                    process_start_time: 3,
+                    process_group_id: 44,
+                    nonce: "r44-replan".into(),
+                };
+                thala_store::write::launch_job(&connection, &job.r#ref, &envelope, 100).unwrap();
+                let (_, result) = review_result(&job, serde_json::to_value(&plan).unwrap());
+                let (settle, release) =
+                    crate::harvest::settlement_entries(&connection, &job).unwrap();
+                thala_store::write::harvest_job_result(
+                    &connection,
+                    &thala_store::write::HarvestRecord {
+                        job: job.r#ref,
+                        result,
+                        isolation: JobIsolation::UidSeparated,
+                        candidate: None,
+                        evidence: None,
+                        settle,
+                        release,
+                        quota: None,
+                        quality: None,
+                    },
+                    101,
+                )
+                .unwrap();
+            }
+        }
+        let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let Derivation::Continue(step) =
+            derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim");
+        };
+        assert!(
+            step.actions().iter().any(|a| matches!(
+                a,
+                NextAction::Blocked {
+                    reason: BlockedReason::RetryExhausted(_)
+                }
+            ) || matches!(a, NextAction::AskMainAgent(_))),
+            "{:?}",
+            step.actions()
+        );
+        assert!(!loaded
+            .jobs
+            .iter()
+            .any(|j| j.persona == Persona::Planner && j.r#ref.attempt > 2));
+    }
+}
+
+#[test]
+fn m5_r44_latest_independence_is_rechecked_before_launch() {
+    use thala_domain::agent::{launch_recheck_for, SkillSupport};
+    let (mut repo, connection, facts, _, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    let mut job = reviewer(&connection, &facts);
+    let mut loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let recheck = |job: &Job, facts: &ClaimFacts| {
+        launch_recheck_for(
+            job,
+            facts,
+            true,
+            true,
+            SkillSupport::MaterializedDirectory,
+            JobIsolation::UidSeparated,
+            true,
+            true,
+            100,
+        )
+    };
+    assert!(recheck(&job, &loaded).authorization_applies);
+    job.agent_model = facts.jobs[0].agent_model.clone();
+    job.agent_model.model = "r44-other-model".into();
+    let mut latest = loaded.authorization.clone();
+    latest.allowed_agent_models.push(job.agent_model.clone());
+    latest.independence = IndependenceRequirement::DifferentAgentModel;
+    loaded.latest_authorization = Some(latest.clone());
+    assert!(recheck(&job, &loaded).authorization_applies);
+    latest.independence = IndependenceRequirement::DifferentHarness;
+    loaded.latest_authorization = Some(latest);
+    assert!(
+        !recheck(&job, &loaded).authorization_applies,
+        "latest DifferentHarness must be enforced before spawn"
+    );
+}
+
+#[test]
+fn m5_r44_running_review_is_waiting_and_does_not_dispatch_again() {
+    let (mut repo, connection, facts, _, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    let job = reviewer(&connection, &facts);
+    thala_store::write::launch_job(
+        &connection,
+        &job.r#ref,
+        &RuntimeEnvelope {
+            runtime_instance_id: "r44-runtime".into(),
+            pid: 43,
+            process_start_time: 2,
+            process_group_id: 43,
+            nonce: format!("r44-review-{}-{}", job.r#ref.job, job.r#ref.attempt),
+        },
+        100,
+    )
+    .unwrap();
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let Derivation::Continue(step) =
+        derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("open claim");
+    };
+    assert!(step.actions().iter().any(|a| matches!(a, NextAction::Waiting(thala_domain::next_step::WaitingCondition::RunningJob(r)) if r == &job.r#ref)), "{:?}", step.actions());
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(
+        thala_store::facts::load_jobs(&connection, &facts.claim.id)
+            .unwrap()
+            .len(),
+        loaded.jobs.len()
+    );
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn m5_r44_invalid_plan_does_not_leave_an_adoption_decision() {
+    let (repo, connection, facts, _, _) = fixture_with(false, |facts| {
+        facts.plan.as_mut().unwrap().gate_pins.clear();
+    });
+    assert!(
+        crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).is_err()
+    );
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn m5_r44_conflicting_plan_content_remains_an_error() {
+    let (repo, connection, facts, mut plan, _) = fixture(true);
+    plan.tasks.push(thala_domain::plan::PlanTask {
+        text: "conflicting content".into(),
+        done: false,
+    });
+    thala_store::write::insert_plan(&connection, &plan).unwrap();
+    let error = crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id)
+        .unwrap_err();
+    assert!(error.to_string().contains("內容不一致"), "{error}");
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn m5_r44_tier_enabled_plan_review_uses_planner_before_any_candidate() {
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    let (mut repo, connection, facts, _, mut config) = fixture(true);
+    let planner = &facts.jobs[0].agent_model;
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    config.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "r44-tier".into(),
+        entries: facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .map(|model| ModelCapabilityRecord {
+                agent_model: model.clone(),
+                tier: if model == planner {
+                    CapabilityTierKind::Tier1
+                } else {
+                    CapabilityTierKind::Tier3
+                },
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "r44-tier".into(),
+            })
+            .collect(),
+    });
+    crate::tier_set::record_configured_tier_set(&connection, &config, 100).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    let review = reviewer(&connection, &facts);
+    assert_ne!(&review.agent_model, planner);
+    assert_eq!(counts(&connection), (0, 0));
+    assert!(
+        thala_store::facts::load_candidates(&connection, &facts.claim.id)
+            .unwrap()
+            .is_empty()
+    );
+}

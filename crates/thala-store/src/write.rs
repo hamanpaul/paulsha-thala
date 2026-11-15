@@ -2519,70 +2519,150 @@ pub fn adopt_plan(
     on_target: &dyn Fn(&CommitId) -> bool,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let target: Option<(String, String)> = tx
+        adopt_plan_tx(tx, plan_id, revision, decision, on_target)
+    })
+}
+
+/// R44: validate before creating the immutable decision, then adopt in the same
+/// transaction. Replays compare the complete binding and never allocate another seq.
+pub fn adopt_plan_with_review(
+    connection: &rusqlite::Connection,
+    plan: &Plan,
+    decision_id: &DecisionId,
+    review: Option<&EvidenceId>,
+    on_target: &dyn Fn(&CommitId) -> bool,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let kind = DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: review.cloned(),
+        };
+        let (claim, content, adopted): (String, String, Option<String>) = tx.query_row(
+            "SELECT claim_id, content_json, adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+            params![plan.id.as_ref(), plan.revision], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if claim != plan.claim.as_ref() || serde_json::from_str::<Plan>(&content)? != *plan {
+            return Err(StoreError::InvalidData(
+                "planner plan id/revision 已存在但內容不一致".into(),
+            ));
+        }
+        let existing: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT claim_id, content_json FROM decisions WHERE decision_id = ?1",
+                [decision_id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((claim, content)) = &existing {
+            if claim.as_deref() != Some(plan.claim.as_ref())
+                || serde_json::from_str::<DecisionKind>(content)? != kind
+            {
+                return Err(StoreError::InvalidData(
+                    "planner adoption decision id 已存在但內容不一致".into(),
+                ));
+            }
+        }
+        if let Some(adopted) = adopted {
+            return if adopted == decision_id.as_ref() && existing.is_some() {
+                Ok(())
+            } else {
+                Err(StoreError::InvalidData(
+                    "planner plan revision 已由另一個 decision 採納".into(),
+                ))
+            };
+        }
+        validate_plan_for_adoption_tx(tx, plan, review, on_target)?;
+        if existing.is_none() {
+            let decision = Decision {
+                id: decision_id.clone(),
+                claim: Some(plan.claim.clone()),
+                kind,
+                seq: Seq(allocate_seq(tx)? as u64),
+            };
+            insert_decision_tx(tx, &decision)?;
+            insert_notification_tx(
+                tx,
+                decision.claim.as_ref(),
+                NotificationKind::DecisionRecorded,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+        }
+        adopt_plan_tx(tx, &plan.id, plan.revision, decision_id, on_target)
+    })
+}
+
+fn adopt_plan_tx(
+    tx: &Transaction<'_>,
+    plan_id: &thala_domain::ids::PlanId,
+    revision: u32,
+    decision: &DecisionId,
+    on_target: &dyn Fn(&CommitId) -> bool,
+) -> Result<(), StoreError> {
+    let target: Option<(String, String)> = tx
             .query_row(
                 "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2 AND adopted_decision_id IS NULL",
                 params![plan_id.as_ref(), revision],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((claim_id, target_json)) = target else {
-            return Err(StoreError::InvalidData(
-                "plan revision 不存在或已採信".into(),
-            ));
-        };
-        let plan: Plan = serde_json::from_str(&target_json)?;
-        let decision_json: String = tx
+    let Some((claim_id, target_json)) = target else {
+        return Err(StoreError::InvalidData(
+            "plan revision 不存在或已採信".into(),
+        ));
+    };
+    let plan: Plan = serde_json::from_str(&target_json)?;
+    let decision_json: String = tx
             .query_row(
                 "SELECT content_json FROM decisions WHERE decision_id = ?1 AND claim_id = ?2 AND kind = 'plan_adopted'",
                 params![decision.as_ref(), claim_id],
                 |row| row.get(0),
             )
             .map_err(|_| StoreError::InvalidData("plan adoption decision 不存在".into()))?;
-        let decision_kind: DecisionKind = serde_json::from_str(&decision_json)?;
-        let review_id = match decision_kind {
-            DecisionKind::PlanAdopted {
-                plan: decision_plan,
-                revision: decision_revision,
-                plan_review,
-            } if decision_plan == *plan_id && decision_revision == revision => plan_review,
-            _ => {
-                return Err(StoreError::InvalidData(
-                    "plan adoption decision 與 revision 不一致".into(),
-                ))
-            }
-        };
-        validate_plan_for_adoption_tx(tx, &plan, review_id.as_ref(), on_target)?;
-        let previous_json: Option<String> = tx
+    let decision_kind: DecisionKind = serde_json::from_str(&decision_json)?;
+    let review_id = match decision_kind {
+        DecisionKind::PlanAdopted {
+            plan: decision_plan,
+            revision: decision_revision,
+            plan_review,
+        } if decision_plan == *plan_id && decision_revision == revision => plan_review,
+        _ => {
+            return Err(StoreError::InvalidData(
+                "plan adoption decision 與 revision 不一致".into(),
+            ))
+        }
+    };
+    validate_plan_for_adoption_tx(tx, &plan, review_id.as_ref(), on_target)?;
+    let previous_json: Option<String> = tx
             .query_row(
                 "SELECT content_json FROM plans WHERE claim_id = ?1 AND adopted_decision_id IS NOT NULL ORDER BY revision DESC LIMIT 1",
                 [&claim_id],
                 |row| row.get(0),
             )
             .optional()?;
-        let changed = tx.execute(
+    let changed = tx.execute(
             "UPDATE plans SET adopted_decision_id = ?1 WHERE plan_id = ?2 AND revision = ?3 AND adopted_decision_id IS NULL",
             params![decision.as_ref(), plan_id.as_ref(), revision],
         )?;
-        if changed != 1 {
-            return Err(StoreError::InvalidData(
-                "plan revision 不存在或已採信".into(),
-            ));
-        }
-        if let Some(previous_json) = previous_json {
-            let previous: Plan = serde_json::from_str(&previous_json)?;
-            let target: Plan = serde_json::from_str(&target_json)?;
-            invalidate_changed_gate_jobs_tx(tx, &claim_id, &previous, &target)?;
-        }
-        insert_notification_tx(
-            tx,
-            Some(&ClaimId::from(claim_id)),
-            NotificationKind::NextStepChanged,
-            current_facts_seq(tx)?,
-            current_unix_seconds(),
-        )?;
-        Ok(())
-    })
+    if changed != 1 {
+        return Err(StoreError::InvalidData(
+            "plan revision 不存在或已採信".into(),
+        ));
+    }
+    if let Some(previous_json) = previous_json {
+        let previous: Plan = serde_json::from_str(&previous_json)?;
+        let target: Plan = serde_json::from_str(&target_json)?;
+        invalidate_changed_gate_jobs_tx(tx, &claim_id, &previous, &target)?;
+    }
+    insert_notification_tx(
+        tx,
+        Some(&ClaimId::from(claim_id)),
+        NotificationKind::NextStepChanged,
+        current_facts_seq(tx)?,
+        current_unix_seconds(),
+    )?;
+    Ok(())
 }
 
 fn validate_plan_for_adoption_tx(
@@ -3507,7 +3587,8 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             return Ok(DispatchOutcome::CapacityFull);
         };
         let provider = class.provider();
-        let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner;
+        let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner
+            && thala_domain::next_step::plan_review::plan_for_job(&facts, &record.job).is_none();
         let (_, per_subscription_limit, _) =
             m5_actual_limit(&facts, configured_limits, harness, provider);
         if !dispatch_capacity_ok_tx(

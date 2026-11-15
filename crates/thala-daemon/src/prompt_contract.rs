@@ -135,13 +135,29 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     .filter(|(op, needed)| *needed && facts.authorization.allowed_git_operations.contains(op))
     .map(|(op, _)| op)
     .collect();
+    let prior = thala_domain::next_step::plan_review::latest_output(facts)
+        .map(|(plan, _)| plan)
+        .into_iter()
+        .chain(facts.plan.clone())
+        .max_by_key(|p| p.revision);
+    let rejected_risk = prior
+        .as_ref()
+        .filter(|plan| {
+            thala_domain::next_step::plan_review::latest_review(facts, plan).is_some_and(|e| {
+                matches!(
+                    e.verdict,
+                    thala_domain::evidence::EvidenceVerdict::Fail { .. }
+                )
+            })
+        })
+        .map(|plan| plan.planning_risk.clone());
     Plan {
-        id: facts.plan.as_ref().map_or_else(
+        id: prior.as_ref().map_or_else(
             || PlanId::from(format!("plan-{}", facts.claim.id)),
             |p| p.id.clone(),
         ),
         claim: facts.claim.id.clone(),
-        revision: facts.plan.as_ref().map_or(1, |p| p.revision + 1),
+        revision: prior.as_ref().map_or(1, |p| p.revision.saturating_add(1)),
         spec_version: spec.version,
         workflow: facts.workflow.identity(),
         stages,
@@ -156,19 +172,55 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
         merge_strategy: MergeStrategy::MergeCommit,
         required_closing_operations,
         tasks: Vec::new(),
-        planning_risk: PlanningRisk {
+        planning_risk: rejected_risk.unwrap_or(PlanningRisk {
             sizing_not_green: false,
             planner_uncertainty: false,
             privileged_git_operation: false,
             modifies_gate_infrastructure: false,
             crosses_repo_or_domain: false,
-        },
+        }),
         skill_list_digest: skills,
     }
 }
 
 pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     prompt.push_str("\n## Payload contract\n輸出必須是寫入上述 payload 路徑的單一 JSON object；不要 Markdown fence 或自由格式報告。skill 使用回報鍵依前述 Skills 指示；adapter 會先移除這兩個 metadata 鍵再嚴格解析產品 payload。\n");
+    if let Some((plan, _)) = thala_domain::next_step::plan_review::plan_for_stage(facts, &stage.id)
+    {
+        prompt.push_str("\n# Plan review\n只審查以下完整 Plan 與風險，不修改任何檔案。subject 已精確綁定 Plan id／revision，不得修改；只填 verdict 與 reason。verdict 只能是 pass 或 fail，reason 必須是非空理由；不要輸出 findings、quality、accepted 或其他鍵。這不是 candidate review 或最後 approval。\n");
+        prompt.push_str(&serde_json::to_string_pretty(&plan).expect("Plan serializes"));
+        prompt.push_str("\n只讀 spec／workflow／授權：\n");
+        prompt.push_str(&serde_json::to_string_pretty(&serde_json::json!({
+            "spec": facts.latest_spec.as_ref().unwrap_or(&facts.spec), "workflow": facts.workflow,
+            "authorization": facts.latest_authorization.as_ref().unwrap_or(&facts.authorization),
+        })).expect("facts serialize"));
+        prompt.push_str("\n預填 Plan review JSON：\n<!-- plan-review-json -->\n");
+        prompt.push_str(&serde_json::to_string_pretty(&serde_json::json!({
+            "subject": thala_domain::next_step::plan_review::subject(&plan), "verdict": null, "reason": null,
+        })).expect("subject serializes"));
+        prompt.push_str("\n<!-- /plan-review-json -->\n");
+        return;
+    }
+    if stage.persona == Persona::Planner {
+        if let Some((plan, _)) = thala_domain::next_step::plan_review::latest_output(facts) {
+            if let Some(review) = thala_domain::next_step::plan_review::latest_review(facts, &plan)
+                .filter(|e| {
+                    matches!(
+                        e.verdict,
+                        thala_domain::evidence::EvidenceVerdict::Fail { .. }
+                    )
+                })
+            {
+                prompt.push_str("\n上一版 Plan review Fail；沿用同一 Plan id，修訂下一 revision，不得隱藏真實風險。審查理由與原 Plan：\n");
+                prompt.push_str(
+                    &serde_json::to_string_pretty(
+                        &serde_json::json!({"plan": plan, "review": review.verdict}),
+                    )
+                    .expect("review serializes"),
+                );
+            }
+        }
+    }
     match stage.persona {
         Persona::Planner => {
             prompt.push_str("你只負責規劃，不是 builder。planner 沒有 repo checkout 是設計如此；使用本 prompt 的 claim facts，不要搜尋 host repo、寫程式或執行測試。\n只能修改骨架的 stages、acceptance_mapping 的值、merge_strategy、required_closing_operations、tasks、planning_risk。保留 id、claim、revision、spec_version、workflow、skill_list_digest、gate_pins 及全部 AC id 鍵。Plan 及其 struct 使用 deny_unknown_fields，不得增加 summary、report、status、plan 包裝或其他欄位。\nStage 欄位：id（唯一，保留 workflow producer 同名 stage）、persona（planner／builder／reviewer）、inputs、outputs、required_skill_digests（digest 陣列）、required_skill_names（名字陣列）。inputs 可用 \"spec\"、\"current_candidate\"、\"ship_candidate\"、{\"child_output\":\"<已宣告 child name>\"}。outputs 可用 \"candidate\"（builder commit）、\"review\"（reviewer findings）、\"plan\"、{\"evidence\":{\"gate\":\"<gate id>\"}}（daemon 執行機器 gate，不能由模型假造）。保留 workflow 中每個 producer 的 stage id、persona、輸入／輸出責任。\nacceptance_mapping 值可用 {\"stage\":\"<stage id>\"}、{\"child_claim\":\"<已宣告 child name>\"}、{\"git_snapshot\":\"<AC verification 的 snapshot kind>\"}；machine_gate AC 對到該 gate evidence stage、review AC 對到 reviewer stage。所有 pin 必須解析到 store 的 gate 且 source 在 target history；不可杜撰或降版。每個 ship_required gate 都須有 machine_gate AC（ShipGateWithoutCriterion）並 pin 最新版；缺 AC 時不得捏造通過，回報需要操作者補 spec。\nmerge_strategy：merge_commit（保留 merge commit）、squash（壓成一筆）、rebase（重播）。required_closing_operations 只能選授權允許的 git 操作：form_ship_candidate、create_pull_request、merge、close_issue、archive、create_candidate_ref、recycle_candidate_ref、delete_branch、resync；這是結案必做操作，不要為小任務增加 PR／issue 等不必要效果。\ntasks 是 [{\"text\":\"具體工作\",\"done\":false}]。planning_risk 五個 boolean 必須如實評估：sizing_not_green（工作量非綠）、planner_uncertainty（規劃不確定）、privileged_git_operation（特權 git 操作）、modifies_gate_infrastructure（改 gate）、crosses_repo_or_domain（跨 repo／領域）。任一 true 且 require_plan_review_on_risk=true 時採納前需 accepted 的 Plan reviewer Pass evidence（PlanReviewMissing）；不得把風險改 false 來繞過審查。\nrequired_skill_names 只能用下列有效 skill；每個名字的 digest 必須同時列入該 stage.required_skill_digests。不可猜 digest。\n");

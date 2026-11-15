@@ -874,7 +874,19 @@ pub fn launch_recheck_for(
         && !facts.jobs.iter().any(|candidate| {
             candidate.stage == job.stage && candidate.r#ref.attempt > job.r#ref.attempt
         });
-    let authorization_applies = facts.claim.closure.is_none()
+    let plan_review_authorized = crate::next_step::plan_review::plan_for_stage(facts, &job.stage)
+        .map_or(true, |(plan, planner)| {
+            crate::next_step::plan_review::plan_for_job(facts, job).is_some()
+                && crate::next_step::plan_review::latest_output(facts)
+                    .is_some_and(|(latest, _)| latest == plan)
+                && crate::next_step::plan_review::independent(
+                    facts,
+                    &planner.agent_model,
+                    &job.agent_model,
+                )
+        });
+    let authorization_applies = plan_review_authorized
+        && facts.claim.closure.is_none()
         && (gate || latest_auth.allowed_agent_models.contains(&job.agent_model))
         && (isolation == JobIsolation::UidSeparated || latest_auth.same_uid_opt_in);
     let skill_required = !job.input.required_skill_digests.is_empty();

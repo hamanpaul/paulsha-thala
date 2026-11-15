@@ -944,7 +944,8 @@ fn launch_one_inner(
             .map_err(store_io)?;
         return Ok(LaunchStep::Continue);
     }
-    let needs_worktree = stage_needs_worktree(job, stage);
+    let needs_worktree = stage_needs_worktree(job, stage)
+        && thala_domain::next_step::plan_review::plan_for_job(initial_facts, job).is_none();
     let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
         .then_some(job.agent_model.harness.as_str());
     // pi 的 None 是 profile 缺失、重複或不合法，必須 fail-closed（§8.2 第 3 點、F-LIM2）。
@@ -2327,6 +2328,20 @@ fn conflict_resolution_review_diff(
         .map_err(|error| invalid_data(format!("resolution diff is not UTF-8: {error}")))
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn r44_test_prompt(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    prompt.push_str(&build_prompt(
+        facts,
+        stage,
+        Path::new("payload.json"),
+        Path::new("skills"),
+        &[],
+        false,
+        "R44-test",
+        None,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_prompt(
     facts: &ClaimFacts,
@@ -2413,7 +2428,9 @@ fn build_prompt(
     prompt.push_str("\nstage: ");
     prompt.push_str(stage.id.as_ref());
 
-    if stage.persona == thala_domain::persona::Persona::Reviewer {
+    if stage.persona == thala_domain::persona::Persona::Reviewer
+        && thala_domain::next_step::plan_review::plan_for_stage(facts, &stage.id).is_none()
+    {
         prompt.push_str("\n\n# Quality\n");
         prompt.push_str(&reviewer_quality_prompt(quality_prompt_revision));
         if let Some(diff) = resolution_diff {

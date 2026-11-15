@@ -47,6 +47,9 @@ use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "plan_review.rs"]
+pub mod plan_review;
+
 const LINEAGE_REUSE: bool = true;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2354,11 +2357,7 @@ fn selection_traces_for(
             }
         }
         trace.selected = selected;
-        let stage_definition = facts
-            .plan
-            .as_ref()
-            .and_then(|plan| plan.stages.iter().find(|candidate| &candidate.id == stage))
-            .cloned()
+        let stage_definition = plan_review::stage_definition(facts, stage)
             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
         let source = current_source_from_facts(facts);
         trace.tier = m5_tier_selection_trace(
@@ -2590,6 +2589,9 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .iter()
         .filter(|job| matches!(job.state, JobState::Launched(_)) && job.current)
         .filter(|job| {
+            if plan_review::plan_for_job(facts, job).is_some() {
+                return true;
+            }
             let Some(stage) = facts
                 .plan
                 .as_ref()
@@ -3341,8 +3343,11 @@ fn find_producers_with_trace(
     git: &dyn GitHistoryPort,
     judgment: &dyn JudgmentPort,
 ) -> ProducerTrace {
-    let mut trace =
-        find_producers_inner(facts, reconciled, definitions, evaluations, git, judgment);
+    let mut trace = if let Some(producers) = plan_review::producers(facts, reconciled) {
+        (producers, None, None, Vec::new(), Vec::new())
+    } else {
+        find_producers_inner(facts, reconciled, definitions, evaluations, git, judgment)
+    };
     let mut pending_kinds = facts
         .git_operations
         .iter()
@@ -4960,7 +4965,6 @@ pub(crate) fn apply_authorization(
     let mut removed = Vec::new();
     let mut judgments = Vec::new();
     let mut diagnostics = Vec::new();
-    let plan = facts.plan.as_ref();
     for producer in producers {
         match producer.clone() {
             Producer::Stage {
@@ -4993,9 +4997,7 @@ pub(crate) fn apply_authorization(
                         continue;
                     }
                 }
-                let stage_definition = plan
-                    .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
-                    .cloned()
+                let stage_definition = plan_review::stage_definition(facts, &stage)
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                 let local_gate_stage = is_gate_stage(&stage_definition);
                 let attempt = facts
@@ -5418,13 +5420,7 @@ pub(crate) fn schedule_resources(
                     | AvailabilityDecision::TemporarilyUnavailable
                     | AvailabilityDecision::UnavailableDoctor => {
                         let persona = stage_persona(facts, &stage);
-                        let stage_definition = facts
-                            .plan
-                            .as_ref()
-                            .and_then(|plan| {
-                                plan.stages.iter().find(|candidate| candidate.id == stage)
-                            })
-                            .cloned()
+                        let stage_definition = plan_review::stage_definition(facts, &stage)
                             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                         if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
                             removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
@@ -6545,7 +6541,8 @@ fn m5_tier_exclusion(
     if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
         return None;
     }
-    let Some(builder) = m5_review_builder(facts, source) else {
+    let planner = plan_review::plan_for_stage(facts, &stage.id).map(|(_, job)| &job.agent_model);
+    let Some(builder) = planner.or_else(|| m5_review_builder(facts, source)) else {
         return Some(TIER_UNKNOWN);
     };
     match crate::capability::reviewer_tier_verdict(
@@ -6641,7 +6638,9 @@ fn m5_tier_selection_trace(
     }
     let review = stage.persona == Persona::Reviewer && stage.outputs.contains(&StageOutput::Review);
     let builder = if review {
-        m5_review_builder(facts, source)
+        plan_review::plan_for_stage(facts, &stage.id)
+            .map(|(_, job)| &job.agent_model)
+            .or_else(|| m5_review_builder(facts, source))
     } else {
         None
     };
@@ -7030,6 +7029,9 @@ fn bootstrap_stage(id: StageId) -> Stage {
 ///   PlanStale）或沒有 planner stage → `bootstrap_stage`。
 /// - 其他 → None。
 pub fn stage_for_ready_job(facts: &ClaimFacts, stage_id: &StageId) -> Option<Stage> {
+    if let Some((plan, _)) = plan_review::plan_for_stage(facts, stage_id) {
+        return Some(plan_review::review_stage(&plan));
+    }
     let planning = stage_id.0 == StageId::PLANNING;
     let is_planner = |stage: &Stage| {
         stage.persona == Persona::Planner && stage.outputs.contains(&StageOutput::Plan)
@@ -7261,7 +7263,8 @@ fn input_manifest(
             }
         }),
     };
-    let seed_inputs = stage_seed_inputs(facts, stage);
+    let seed_inputs = plan_review::stage_seeds(facts, &stage.id)
+        .unwrap_or_else(|| stage_seed_inputs(facts, stage));
     let manifest = InputManifest {
         skill_list_digest: list_digest,
         required_skill_digests,
@@ -7328,6 +7331,9 @@ fn stage_seed_inputs(facts: &ClaimFacts, stage: &Stage) -> BTreeMap<String, Dige
 }
 
 fn stage_persona(facts: &ClaimFacts, stage: &StageId) -> Persona {
+    if plan_review::plan_for_stage(facts, stage).is_some() {
+        return Persona::Reviewer;
+    }
     facts
         .plan
         .as_ref()
@@ -7375,6 +7381,10 @@ fn model_independent_for_stage(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
+    if let Some((_, planner)) = plan_review::plan_for_stage(facts, &stage.id) {
+        return m5_tier_exclusion(facts, source, stage, model).is_none()
+            && plan_review::independent(facts, &planner.agent_model, model);
+    }
     // pi API fallback 與 next_available_model 直接呼叫本函式、不經 model_independent。
     if m5_tier_exclusion(facts, source, stage, model).is_some() {
         return false;

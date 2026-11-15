@@ -26,6 +26,38 @@ use thala_domain::projection::DoctorEntry;
 
 const RUNTIME_RECORD_TIMEOUT: Duration = Duration::from_secs(10);
 
+// R38: this transformation belongs to one job, not discovery or the shipped host table.
+fn job_permission_argv(
+    deployment: crate::config::DeploymentKind,
+    isolation: JobIsolation,
+    harness: HarnessKind,
+    argv: &[String],
+) -> io::Result<Vec<String>> {
+    let mut argv = argv.to_vec();
+    if deployment != crate::config::DeploymentKind::Container || harness != HarnessKind::Claude {
+        return Ok(argv);
+    }
+    if isolation != JobIsolation::UidSeparated {
+        return Err(invalid_data(
+            "container Claude permissions require UID separation",
+        ));
+    }
+    let mut found = false;
+    for index in 0..argv.len() {
+        if argv[index] == "--permission-mode" {
+            let value = argv
+                .get_mut(index + 1)
+                .ok_or_else(|| invalid_data("Claude --permission-mode requires a value"))?;
+            *value = "bypassPermissions".into();
+            found = true;
+        }
+    }
+    if !found {
+        argv.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+    }
+    Ok(argv)
+}
+
 #[path = "prompt_contract.rs"]
 mod prompt_contract;
 
@@ -1351,11 +1383,16 @@ fn launch_one_inner(
                     isolation,
                     worktree_path: worktree_path_text.clone(),
                     job_home: job_home_text.clone(),
-                    argv: expand_provider_placeholder(
-                        &table.launch_argv,
+                    argv: job_permission_argv(
+                        config.deployment,
+                        isolation,
                         table.harness,
-                        &job.agent_model.model,
-                        &config.api_profiles,
+                        &expand_provider_placeholder(
+                            &table.launch_argv,
+                            table.harness,
+                            &job.agent_model.model,
+                            &config.api_profiles,
+                        )?,
                     )?,
                     env: launch_env.clone(),
                     uid_gid: owner,
@@ -5452,5 +5489,81 @@ mod tests {
         assert!(gate_result.is_none());
         assert!(gate_env.is_empty());
         assert!(!config_root_for(&container_config, &gate_job.r#ref).exists());
+    }
+}
+
+#[cfg(test)]
+mod job_permission_tests {
+    use super::*;
+    use crate::config::DeploymentKind;
+
+    #[test]
+    fn m5_realrh_r38_permissions_are_container_job_scoped() {
+        let table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap();
+        let original = table.launch_argv.clone();
+        let container = job_permission_argv(
+            DeploymentKind::Container,
+            JobIsolation::UidSeparated,
+            HarnessKind::Claude,
+            &original,
+        )
+        .unwrap();
+        let mut expected = original.clone();
+        let mode = expected
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        expected[mode + 1] = "bypassPermissions".into();
+        assert_eq!(container, expected);
+        assert_eq!(
+            table.launch_argv, original,
+            "shared command table must remain unchanged"
+        );
+        assert_eq!(
+            job_permission_argv(
+                DeploymentKind::Local,
+                JobIsolation::SameUidOptIn,
+                HarnessKind::Claude,
+                &original,
+            )
+            .unwrap(),
+            original
+        );
+        assert!(
+            job_permission_argv(
+                DeploymentKind::Container,
+                JobIsolation::SameUidOptIn,
+                HarnessKind::Claude,
+                &original,
+            )
+            .is_err(),
+            "permission bypass must fail closed without UID separation"
+        );
+    }
+
+    #[test]
+    fn m5_realrh_r38_copilot_and_pi_keep_noninteractive_tools() {
+        for source in [
+            include_str!("../harness/copilot.json"),
+            include_str!("../harness/pi.json"),
+        ] {
+            let table: crate::agents::HarnessCommandTable = serde_json::from_str(source).unwrap();
+            let argv = job_permission_argv(
+                DeploymentKind::Container,
+                JobIsolation::UidSeparated,
+                table.harness,
+                &table.launch_argv,
+            )
+            .unwrap();
+            assert_eq!(argv, table.launch_argv);
+            if table.harness == HarnessKind::Copilot {
+                assert!(argv.iter().any(|arg| arg == "--allow-all-tools"));
+                assert!(argv.iter().any(|arg| arg == "--no-ask-user"));
+            } else {
+                assert!(argv.windows(2).any(|pair| pair == ["--mode", "json"]));
+                assert!(!argv.iter().any(|arg| arg == "--no-tools"));
+            }
+        }
     }
 }

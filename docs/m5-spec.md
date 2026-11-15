@@ -4356,6 +4356,14 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 3. builder／integrator 以 detached checkout 新 commit 交付，由既有 harvest 匯入並驗 candidate；reviewer 的 findings 嚴格格式、quality 四欄、selector／comparison 的 recommended／preferred 與 seed／pair 約束均明列。launch 另列實際工作目錄、job home、skills 及 container offline vendor 可用資源。
 4. 新增 `m5_realrh_planner_prompt_skeleton_strictly_parses_and_adopts`（JSON → Plan → 真 store adopt）、`m5_realrh_builder_and_reviewer_payload_contracts`；F-CHD12 與 M1～M4 既有測試期望維持不變。Rust gates 與真 prod harness 彩排為不同證據，逐輪結果置於 `target/m5-t1-realrh/`；尚未實跑的階段不得宣稱通過。
 
+
+#### T1 容器 job 非互動權限修正（R38，2026-11-15）
+
+1. R37 真彩排已採納 haiku Plan，但 builder 被 Claude `acceptEdits` 拒絕 cargo、git commit 與 checkout 外的 job-home payload；candidate 為零。owner R38 授權 daemon 僅於 `deployment=container` 的 Claude job 將 `--permission-mode` 改為 `bypassPermissions`，不修改出貨表、discovery、host／Windows 或共用 HOME 設定。採逐 job argv 轉換，讓既有 daemon.json 亦可在 §5.7(e) 熱切換後生效。
+2. 此模式依賴 Thala 外層隔離，不以模型權限提示作安全邊界：必須 `UidSeparated`，否則拒派；沿用 UID lease、cap-drop／no-new-privileges、job worktree／HOME 權限、credential grant／revoke 與 egress 白名單觀測。未變更任何容器權限或網路設定。真彩排另以 job UID 驗證無法讀 `/state`、無法寫其他 worktree、無法覆寫唯讀來源憑證；不讀憑證內容。
+3. Copilot 出貨 argv 已有 `--allow-all-tools --no-ask-user`；Pi 1.3.0 的 image 內 CLI help 列出預設 read／bash／edit／write 與停用工具用的 `--no-tools`，現有 JSON 非互動 argv 無該停用選項。兩者不需新增權限旗標；這項靜態／CLI 核對不代表真 Copilot 或 Pi claim 已跑通。
+4. 守護 fixture：`m5_realrh_r38_permissions_are_container_job_scoped`、`m5_realrh_r38_copilot_and_pi_keep_noninteractive_tools`，以及 `docker/tests/m5_realrh_permissions.py` 的真 job UID 隔離檢查。F-CHD12 舊期望不變；無 schema／migration 變更。完整 gates 與逐輪真模型 claim／inspect／doctor 證據位於 `target/m5-t1-realrh/`，未通過的階段仍不得宣稱放行。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
@@ -5654,6 +5662,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 54 | `docker/Dockerfile`、`docker/build.sh`、`thala-daemon/src/wrapper.rs`；新增 `.thala/gates/{unit,integration}.json` | `cargo-vendor` stage、`runtime-base` COPY；build usage；`configure_job_environment` → `configure_cargo_vendor` | RC lock 全 target vendor、root 唯讀與 SHA256 清單；container job 的離線 source replacement，缺 vendor 拒絕；host 不變；G18 正式 gate 定義，無需改 Core bootstrap 或 cargo-test parser | R34 G20／G18：空 CARGO_HOME 與 fixture registry 子集不足以編譯真 repo；不開 egress | `m5_t1_g20_container_cargo_config_is_offline_for_builder_and_gate`、`m5_t1_g20_host_does_not_write_cargo_config`、`m5_t1_g20_missing_vendor_fails_closed_before_writing`、`m5_t1_g18_real_repo_gates_bootstrap_through_core`、`docker/tests/m5_t1_g20.py`、F-CHD12（既有期望不變） | T1-G20（編排者 2026-11-14 授權） |
 
 | 55 | `thala-daemon/src/launch.rs`；新增私有 `prompt_contract.rs` | `build_prompt` 與 launch 工作目錄資源說明 | 僅組裝既有 Plan／builder／reviewer wire contract、claim facts 預填骨架與可用資源；不改 schema、migration、harvest 或 domain 驗證 | owner R37（2026-11-15），§5.7(e)／§6.5 | `m5_realrh_planner_prompt_skeleton_strictly_parses_and_adopts`、`m5_realrh_builder_and_reviewer_payload_contracts`、F-CHD12；真 harness planning→build→gate→review→收尾另留逐輪證據 | T1-realrh |
+| 56 | `thala-daemon/src/launch.rs` | job 的 harness argv 組裝；私有 `job_permission_argv` | 僅 container＋UID 分離的 Claude job 改 bypassPermissions；host／Windows、discovery、出貨表、Copilot／Pi 不變，不放寬 payload／candidate 驗證 | owner R38（2026-11-15），§5.7(e)／§6.5 | `m5_realrh_r38_permissions_are_container_job_scoped`、`m5_realrh_r38_copilot_and_pi_keep_noninteractive_tools`、真 job UID 隔離探測、F-CHD12 | T1-realrh-R38 |
 
 **明確不改**（r4 核對）：`thala-domain/src/ports.rs`（`:114` 測試鎖定三個 trait；provider 介面放 thala-daemon）、`decision.rs`（`:224` 對 `ApproveChildClaim` 的回答照舊產生 `ClaimId::from(name)`）、`workflow.rs`（`ChildClaimDeclaration` 不改；`spec_template` 格式由 `child_claim.rs` 解讀）、`plan.rs`、`judgment.rs`、`thala-store/migrations/0001～0005`、`crates/thala-daemon/Cargo.toml`（r5：`thala-judgment-proxy` 依 `src/bin/` 自動探索；金鑰歸零以 `write_volatile` 手寫，不新增 `zeroize` 依賴）；r6（N2）：`thala-domain/src/forge.rs`（`ForgeResponseKind` 不加變體，issue 的 410 映到既有 `NotFound`）、`thala-domain/src/snapshot.rs`（issue 不進 `SnapshotBody`）、`thala-store/src/facts.rs:3536 forge_etag_has_valid_snapshot`、`thala-store/src/write.rs:4906 record_forge_response`（新入口另立，不改既有函式）。r5：`budget.rs` 由「明確不改」移到第 19 列（m5-owner-23）。
 

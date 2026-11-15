@@ -1,7 +1,7 @@
 {
   "id": "integration",
-  "revision": 1,
-  "how_to_execute": "cargo test --workspace --locked --all-targets",
+  "revision": 2,
+  "how_to_execute": "cargo test --workspace --locked --all-targets --no-fail-fast",
   "required_environment": "runner=cargo-test",
   "evidence_surfaces": [
     "base",

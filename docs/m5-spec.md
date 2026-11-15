@@ -4378,6 +4378,18 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 
 8. R6 真彩排的 unit 與 Sonnet review 通過，並在 full-workspace integration 內通過 F-CHD12 14/14；integration 仍因既有 M5 egress lifecycle fixture 的 zombie PID 斷言失敗，merge／Done 未完成。另一個已授權接線缺口是既有 domain terminal 轉換刻意清空 local gate payload；daemon `harvest` 只為通過 terminal 轉換的 Completed CargoTest 結果保留 wrapper 的 `gate_scope` 診斷，不改 domain、binding、result acceptance、exit-based verdict 或 schema。`m5_realrh_r39_scope_survives_core_harvest_and_inspect_without_changing_verdict` 以真 Core 收取、store 與 CLI inspect 先紅後綠，並保留 nonzero→Fail 與不相關 payload 丟棄的原行為。程序存活期間回收 adopted zombie 的修正不屬本輪已列授權，另列待 owner R40 裁決，未套用；不能將隔離診斷當作正式 gate Pass。
 
+
+#### T1 完整容器 gate 修正（owner R40～R43，2026-11-15）
+
+本節取代前述「R40 待裁決、未套用」的歷史狀態；R39 當輪 integration 不變的描述只適用該輪。本次仍以同 schema upgrade-image（§5.7(e)）交付，不改 schema、migration、domain、payload 或既有 gate 判準；正式熱升級另由編排者操作。
+
+1. R40：僅 Linux Container CargoTest 的 test executable 捕捉迴圈，在主程式存活期間回收 wrapper 已收養且為 Z 的直接子程序。呼叫者必須為 nonce／invocation 相符的 session／process-group leader，main PID 必須是其直接子程序。永遠排除 main PID，只以 `waitpid(pid, WNOHANG)` 回收其他 zombie，不送 signal，不使用 `waitpid(-1)`；主程式狀態只由原 `Child::try_wait`／`wait` 採收。`test-support` 提供隱藏測試入口給 integration fixture，prod 不包含該入口；測試讀環境僅在 tests，遵守原 daemon lint。no-run build、WorktreeExec、harness、host／Windows 維持原行為。原退出後清理與 UID／nonce 防線保留。
+2. R40 named regression：`m5_realrh_r40_capture_reaps_orphans_and_preserves_status` 驗 orphan 在 main 活著時消失，以及 exit 0／17／signal／timeout 的採收；`m5_realrh_r40_reaping_authentication_and_main_status` 驗錯誤 nonce、非 wrapper、錯誤 parent 拒絕，已為 zombie 的 main 仍由 `Child::wait` 採收 exit 23。既有 `m5_egr_capture_lifecycle_start_stop_status_stub` 斷言完全保留，須在新 image 完整掃描與真 gate 再驗。
+3. R41：只改 `layout.rs::tests::owner()`，從 cwd metadata owner 改為既有 `platform::unix::current_uid_gid()`（euid／egid）。tempdir 歸執行測試的程序所有，不能因 checkout 屬不同 UID 而拒絕；八個原測試與全部斷言不變。F-CHD12 主 inventory 不追蹤非測試 helper，因此另以 `m5_chd12_r41_layout_owner.json` 登記 baseline／candidate 的精確 helper 文字與授權理由，新增 `m5_chd12_r41_layout_owner_helper_has_only_authorized_identity_delta` 綁定兩端 token。既有 F-CHD12 allowance／baseline／14 項測試不改，不新增寬鬆豁免。
+4. R42：`docker/Dockerfile` 的共用 runtime-base 透過既有固定 Ubuntu snapshot 安裝 rsync，並建立 `/usr/bin/node -> /opt/node/bin/node`；prod、ci-release、ci-test 全繼承。skills 與 Pi SP2 原測試不改。靜態守護 `m5_realrh_r42_shared_runtime_has_rsync_and_system_node`，新 image 另驗真執行。
+5. R43：`.thala/gates/integration.json` revision 1→2，命令追加 `--no-fail-fast`，仍全 workspace、locked、all-targets、ship_required。既有 parser 已支援，不改 parser／bootstrap 邏輯；G18 fixture 補 revision 與 split args 檢查，經真 Core bootstrap 驗證。正式 cohort gate 更新走既有 break-glass，彩排不裝凍結、不碰正式 state。
+6. 交付驗收順序：本機五個 gates＋F-CHD12 → 新 prod image 的隔離 UID／離線 vendor／safe.directory 完整 `--no-fail-fast` 掃描零失敗 → 新真 haiku／sonnet claim 至 unit、review、integration、merge、Done。每輪 status／inspect／doctor 與 30 秒磁碟取樣留在 `target/m5-t1-realrh/`。未達 Done 不宣稱真端到端完成。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
@@ -5680,6 +5692,10 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 57 | `thala-daemon/src/gate_runner.rs`；新增私有 `gate_runner/scope.rs`；`launch.rs`、`core_loop.rs`、`wrapper.rs` | Container CargoTest profile／test Git 環境；changed-crates 定義驗證、base 交付、diff／metadata 選包與持久 payload | 僅 R39／R39-a 範圍；不改 artifact／gate pin／UID 驗證、domain、DB 或 migration；host profile 不變 | owner R39(1)(3)／編排者 R39-a（2026-11-15），§5.7(e) | `m5_realrh_r39_*`、F-CHD12、真 gate UID 與真 claim 至 Done | T1-realrh-R39 |
 | 58 | `thala-daemon/src/cli_m5/report.rs`、`report/appendix.rs`；`.thala/gates/unit.json`；`tests/gate_bootstrap.rs` 的既有 M5 fixture 與新增 `tests/m5_realrh_gate_scope.rs` | report 顯示既有 gate payload 的選包；unit revision 2；M5 bootstrap／runner regression | integration.json 不變；M1～M4 測試與期望不變；不改 CohortReportView 或定稿 gate | owner R39(3)（2026-11-15） | `m5_realrh_r39_report_renders_selected_packages_and_fallback`、`m5_realrh_r39_bootstrap_rejects_unknown_or_conflicting_scope`、`m5_t1_g18_real_repo_gates_bootstrap_through_core`、F-CHD12 | T1-realrh-R39 |
 | 59 | `thala-daemon/src/harvest.rs` | terminal 經既有 domain 驗證轉為 Completed 後的 CargoTest scope 診斷保存 | 僅將可信 wrapper 的 `gate_scope` 放入既有 arbitrary JSON payload；不改 domain、DB、migration、binding／acceptance 或 nonzero→Fail；其餘 gate 與無 scope 的舊結果保持 null | owner R39(3)：選包證據須供 inspect／report 查詢（2026-11-15） | `m5_realrh_r39_scope_survives_core_harvest_and_inspect_without_changing_verdict`；F-CHD12 | T1-realrh-R39 |
+| 60 | `thala-daemon/src/gate_runner.rs`、`platform/unix.rs`；新增 `tests/m5_realrh_reaping.rs` | CargoTest test executable 的 run_capture 與 authenticated zombie reap | 僅 Linux Container 活躍測試；排除 main PID；no-run／host／Windows 不變；原退出後清理保留 | owner R40（2026-11-15），§5.7(e) | `m5_realrh_r40_*`、原 egress lifecycle、完整掃描與真 integration | T1-realrh-R40 |
+| 61 | `thala-daemon/src/layout.rs::tests::owner()`；`thala-store/tests/m5_chd12.rs` 與新增 `m5_chd12_r41_layout_owner.json` | M4 測試 helper 用 euid／egid，登記精確 token 差異 | 八項測試斷言不變；helper 不在原 inventory，新增精確差異守護；不改原 allowance 或 baseline | owner R41（2026-11-15）授權唯一 M4 helper 差異：隔離 gate UID 與 host 的 tempdir owner 等價 | `m5_chd12_r41_layout_owner_helper_has_only_authorized_identity_delta`、原 layout tests、F-CHD12 | T1-realrh-R41 |
+| 62 | `docker/Dockerfile`；`thala-daemon/tests/m5_dockerfile_lint.rs` | 共用 runtime snapshot rsync 與 system node symlink | prod／ci-release／ci-test；既有 skills／Pi SP2 測試不改；不改 schema | owner R42（2026-11-15） | `m5_realrh_r42_shared_runtime_has_rsync_and_system_node`、新 image 真 rsync／node／原測試 | T1-realrh-R42 |
+| 63 | `.thala/gates/integration.json`；`thala-daemon/tests/gate_bootstrap.rs` 既有 M5 G18 fixture | integration revision 2、追加 --no-fail-fast | 全 workspace／locked／all-targets／ship_required 保留；parser／Core 不改 | owner R43（2026-11-15） | `m5_t1_g18_real_repo_gates_bootstrap_through_core`、split args、完整掃描／真 gate | T1-realrh-R43 |
 
 
 

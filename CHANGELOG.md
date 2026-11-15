@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 依 owner R40～R43 修正 Container CargoTest 活躍期間的 adopted zombie 回收，保留主程式狀態與驗證；layout 測試 helper 改 euid／egid 並登記精確差異；三種 image 補 rsync／system node，integration revision 2 加 --no-fail-fast。無 schema／migration，既有測試斷言不變。
+
 - 補齊 gate scope 從 terminal 到 store／inspect 的 daemon 收取接線；保留既有 domain 轉換及 exit-based gate 判準，真 Core regression 證明 nonzero 仍為 Fail，無 schema／migration 變更。
 
 - 修正 changed-crates base 的交付鍵，保留 wrapper 對 THALA_* 的防線，新增完整 wrapper 啟動與 scope payload 保存的先紅後綠 regression。

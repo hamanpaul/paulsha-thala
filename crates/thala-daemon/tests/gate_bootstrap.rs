@@ -211,6 +211,13 @@ fn m5_t1_g18_real_repo_gates_bootstrap_through_core() {
         )
         .unwrap();
         assert_eq!(gate.ship_required, name == "integration");
+        assert_eq!(gate.revision, thala_domain::ids::GateRevision(2));
+        if name == "integration" {
+            let (args, test_args) =
+                thala_daemon::gate_runner::split_cargo_test_args(&gate.how_to_execute).unwrap();
+            assert!(args.iter().any(|arg| arg == "--no-fail-fast"));
+            assert!(test_args.is_empty());
+        }
         commit_gate(&runtime.repo_dir, &format!("{name}.json"), &gate);
         expected.push(gate);
     }

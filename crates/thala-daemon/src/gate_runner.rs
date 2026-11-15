@@ -968,12 +968,13 @@ fn run_cargo_test(
         test.args(&test_args).current_dir(&worktree);
         configure_command(&mut test, launch, config, required_env)?;
         container_cargo_environment(&mut test, config.deployment, true);
-        let (exit, timed_out, output, killed) = run_capture(
+        let (exit, timed_out, output, killed) = run_capture_with_adopted_reaping(
             test,
             launch,
             config.straggler_grace_secs,
             runtime_dir,
             stderr_log,
+            config.deployment == crate::config::DeploymentKind::Container,
         )?;
         stragglers_killed = stragglers_killed.saturating_add(killed);
         stdout_log.write_all(&output)?;
@@ -1274,12 +1275,32 @@ fn read_baseline(
 }
 
 fn run_capture(
-    mut command: Command,
+    command: Command,
     launch: &LaunchRecord,
     straggler_grace_secs: u64,
     runtime_dir: &Path,
     stderr_log: &mut File,
 ) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    run_capture_with_adopted_reaping(
+        command,
+        launch,
+        straggler_grace_secs,
+        runtime_dir,
+        stderr_log,
+        false,
+    )
+}
+
+fn run_capture_with_adopted_reaping(
+    mut command: Command,
+    launch: &LaunchRecord,
+    straggler_grace_secs: u64,
+    runtime_dir: &Path,
+    stderr_log: &mut File,
+    reap_during_run: bool,
+) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = reap_during_run;
     let (capture_path, capture) = create_capture_file(runtime_dir)?;
     command
         .stdout(Stdio::from(capture.try_clone()?))
@@ -1300,7 +1321,16 @@ fn run_capture(
     let (status, timed_out) = loop {
         match child.try_wait()? {
             Some(status) => break (Some(status), false),
-            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            None if Instant::now() < deadline => {
+                #[cfg(target_os = "linux")]
+                if reap_during_run {
+                    crate::platform::unix::reap_capture_adopted_children(
+                        &launch.nonce,
+                        child.id(),
+                    )?;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             None => {
                 let _ = child.kill();
                 break (child.wait().ok(), true);
@@ -1430,4 +1460,16 @@ fn same_relative_path(left: &str, right: &str) -> bool {
     {
         left == right
     }
+}
+
+// Only test-support exposes the private capture loop to isolated integration fixtures.
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[doc(hidden)]
+pub fn capture_with_adopted_reaping_for_test(
+    command: Command,
+    launch: &LaunchRecord,
+    runtime_dir: &Path,
+    stderr_log: &mut File,
+) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    run_capture_with_adopted_reaping(command, launch, 1, runtime_dir, stderr_log, true)
 }

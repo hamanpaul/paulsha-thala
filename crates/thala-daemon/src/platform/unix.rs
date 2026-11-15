@@ -761,10 +761,48 @@ fn signal_tree(
     Ok(signalled)
 }
 
+// R40: only authenticated wrappers may reap their adopted zombies.
+// The active Command child is always excluded: Child::try_wait owns its status.
+#[cfg(target_os = "linux")]
+pub(crate) fn reap_capture_adopted_children(nonce: &str, main_pid: u32) -> io::Result<()> {
+    // SAFETY: getpid has no preconditions.
+    let current = unsafe { libc::getpid() as u32 };
+    let identity = read_identity(current)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "wrapper identity is absent"))?;
+    let invocation_matches = process_is_wrapper(current, nonce)?;
+    #[cfg(feature = "test-support")]
+    let test_wrapper_matches = test_wrapper_nonce_authorized(nonce);
+    #[cfg(not(feature = "test-support"))]
+    let test_wrapper_matches = false;
+    if (!invocation_matches && !test_wrapper_matches)
+        || identity.session != current
+        || identity.pgrp != current
+        || (!process_has_nonce(current, nonce)? && !test_wrapper_matches)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "capture reap caller is not the authenticated session-leading wrapper",
+        ));
+    }
+    let child = read_proc_stat(main_pid)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "capture child is absent"))?;
+    if main_pid == current || child.parent_pid != current {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "capture main PID is not a direct child of the wrapper",
+        ));
+    }
+    reap_adopted_children_except(current, Some(main_pid))
+}
+
 fn reap_adopted_children(wrapper_pid: u32) -> io::Result<()> {
+    reap_adopted_children_except(wrapper_pid, None)
+}
+
+fn reap_adopted_children_except(wrapper_pid: u32, preserved_pid: Option<u32>) -> io::Result<()> {
     let processes = process_map()?;
     for (&pid, stat) in &processes {
-        if stat.parent_pid != wrapper_pid || !stat.zombie {
+        if stat.parent_pid != wrapper_pid || !stat.zombie || Some(pid) == preserved_pid {
             continue;
         }
         let mut status = 0;
@@ -1404,6 +1442,12 @@ pub(crate) fn kill_release_process(pid: u32) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn reap_capture_adopted_children_for_test(nonce: &str, main_pid: u32) -> io::Result<()> {
+    reap_capture_adopted_children(nonce, main_pid)
 }
 
 #[cfg(test)]

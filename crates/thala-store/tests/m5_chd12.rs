@@ -5745,3 +5745,45 @@ fn legacy_unit() {
         "expected stale allowance error, got: {stale_err}"
     );
 }
+
+#[test]
+fn m5_chd12_r41_layout_owner_helper_has_only_authorized_identity_delta() {
+    let root = manifest_repository_root();
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("m5_chd12_r41_layout_owner.json")).unwrap();
+    assert_eq!(doc["baseline"], F_CHD12_BASELINE_REVISION);
+    assert!(doc["authorization"]
+        .as_str()
+        .unwrap()
+        .contains("owner R41 2026-11-15"));
+    let path = "crates/thala-daemon/src/layout.rs";
+    assert_eq!(doc["path"], path);
+    let old = git_output(
+        &root,
+        &["show", &format!("{F_CHD12_BASELINE_REVISION}:{path}")],
+    )
+    .unwrap();
+    assert!(old.status.success());
+    let old = String::from_utf8(old.stdout).unwrap();
+    let new = std::fs::read_to_string(root.join(path)).unwrap();
+    fn helper(source: &str) -> &str {
+        let start = source.find("    fn owner()").unwrap();
+        let end = start + source[start..].find("\n    }").unwrap() + 6;
+        &source[start..end]
+    }
+    for (actual, expected) in [
+        (helper(&old), doc["before"].as_str().unwrap()),
+        (helper(&new), doc["after"].as_str().unwrap()),
+    ] {
+        assert_eq!(
+            canonical_unit_tokens(actual),
+            canonical_unit_tokens(expected)
+        );
+    }
+    assert_eq!(
+        canonical_unit_tokens(helper(&new)),
+        canonical_unit_tokens(
+            "fn owner() -> (u32,u32) { crate::platform::unix::current_uid_gid() }"
+        )
+    );
+}

@@ -95,13 +95,14 @@ RUN set -eux; \
     sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl gcc git libc-bin libc6-dev passwd pkg-config procps python3 tini util-linux xz-utils; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl gcc git libc-bin libc6-dev passwd pkg-config procps python3 rsync tini util-linux xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
     curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \
     printf '%s  %s\n' "$NODE_LINUX_X64_SHA256" /tmp/node.tar.xz | sha256sum --check --status; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node; \
     rm /tmp/node.tar.xz; \
+    ln -s /opt/node/bin/node /usr/bin/node; \
     test -x /usr/bin/tini; test -x /bin/kill; test -x /usr/bin/git; \
     git --version; tini --version; node --version; npm --version; \
     git_version="$(git --version | sed -E 's/^git version ([0-9]+\.[0-9]+).*/\1/')"; \

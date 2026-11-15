@@ -576,8 +576,7 @@ mod tests {
     use std::path::Path;
 
     fn owner() -> (u32, u32) {
-        let metadata = fs::metadata(".").unwrap();
-        (metadata.uid(), metadata.gid())
+        crate::platform::unix::current_uid_gid()
     }
 
     #[test]

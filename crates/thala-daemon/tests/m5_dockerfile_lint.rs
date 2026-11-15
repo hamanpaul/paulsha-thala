@@ -971,3 +971,25 @@ fn m5_t0_fixture_is_built_in_test_builder_and_copied_only_to_ci_test() {
     }
     assert!(built && copied);
 }
+
+#[test]
+fn m5_realrh_r42_shared_runtime_has_rsync_and_system_node() {
+    let text = fs::read_to_string(dockerfile_path()).unwrap();
+    let shared = text
+        .split(" AS runtime-base\n")
+        .nth(1)
+        .unwrap()
+        .split("FROM runtime-base AS real-harness")
+        .next()
+        .unwrap();
+    assert!(shared.contains("https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/"));
+    let install = shared
+        .lines()
+        .find(|line| line.contains("apt-get install"))
+        .unwrap();
+    assert!(install.split_whitespace().any(|word| word == "rsync"));
+    assert!(shared.contains("ln -s /opt/node/bin/node /usr/bin/node"));
+    for stage in ["prod", "ci-release", "ci-test"] {
+        assert!(text.contains(&format!("FROM runtime-base AS {stage}\n")));
+    }
+}

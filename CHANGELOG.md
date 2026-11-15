@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 新增 runbook：容器內 claude 改用長期 token（`claude setup-token`），避免 OAuth 輪替衝突與重複計入 DataSupplement（`docs/runbook/m5-claude-long-lived-token.md`）。
 - 依 R35 在 M5 fault-gate／T0 rehearsal seed 清除繼承的 RC gate，再寫入 fixture 宣告，避免 G18 integration gate 使假 planner 被拒；保留 fixture 自有 integration 語意，新增 G18 前後真 tree regression。
 
 - 依 R34 讓 prod／ci-release／ci-test 依 RC Cargo.lock 內建全 target 的唯讀 vendor 與 SHA256 清單；container builder／gate job 使用離線 Cargo source replacement，缺 vendor 或依賴變更時 fail-closed，host 行為保持不變。

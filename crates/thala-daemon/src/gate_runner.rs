@@ -691,6 +691,7 @@ fn required_environment_key_is_reserved(key: &str) -> bool {
             | "number_of_processors"
             | "os"
             | "cargo_target_dir"
+            | "cargo_gate_base_commit"
             | "pythondontwritebytecode"
             | "thala_job"
             | "thala_skills_dir"

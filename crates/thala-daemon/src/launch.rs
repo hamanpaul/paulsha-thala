@@ -1376,7 +1376,7 @@ fn launch_one_inner(
                 .ok_or_else(|| invalid_data("changed-crates requires a Git candidate base"))?;
             // Trusted claim facts, bound into the immutable launch envelope; no
             // schema change and never taken from a candidate-controlled file.
-            launch_env.insert("THALA_GATE_BASE_COMMIT".into(), base.to_string());
+            launch_env.insert("CARGO_GATE_BASE_COMMIT".into(), base.to_string());
         }
     }
 

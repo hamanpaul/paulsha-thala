@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正 changed-crates base 的交付鍵，保留 wrapper 對 THALA_* 的防線，新增完整 wrapper 啟動與 scope payload 保存的先紅後綠 regression。
+
 - 依 R39／R39-a 隔離 Container CargoTest 測試的 Git object 環境、關閉 incremental／debuginfo；unit gate 以 candidate/base diff 選擇變更 package，保守退回 workspace 並持久記錄 scope；integration 維持全 workspace，無 schema／migration 或 M1～M4 測試期望變更。
 
 - 補齊 planner 骨架的 candidate ref／ship candidate 必要操作，避免 candidate 採納後 gate 與 review 因缺 live ref 卡住。

@@ -17,7 +17,7 @@ pub(super) fn resolve(
 ) -> io::Result<serde_json::Value> {
     let base = launch
         .env
-        .get("THALA_GATE_BASE_COMMIT")
+        .get("CARGO_GATE_BASE_COMMIT")
         .ok_or_else(|| invalid_input("changed-crates is missing its candidate base"))?;
     let candidate = launch
         .launch_commit
@@ -261,9 +261,24 @@ mod tests {
         .is_err());
         assert!(validate_cargo_test_definition(
             "cargo test --tests",
-            "runner=cargo-test\nTHALA_GATE_BASE_COMMIT=forged"
+            "runner=cargo-test\nCARGO_GATE_BASE_COMMIT=forged"
         )
         .is_err());
+    }
+
+    #[test]
+    fn m5_realrh_r39_scope_base_cannot_be_overridden_case_insensitively() {
+        for key in [
+            "CARGO_GATE_BASE_COMMIT",
+            "cargo_gate_base_commit",
+            "THALA_GATE_BASE_COMMIT",
+        ] {
+            assert!(validate_cargo_test_definition(
+                "cargo test --tests",
+                &format!("runner=cargo-test\n{key}=forged")
+            )
+            .is_err());
+        }
     }
 
     #[test]

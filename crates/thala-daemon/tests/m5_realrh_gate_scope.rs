@@ -78,7 +78,7 @@ fn fixture(
     launch.worktree_path = Some(runtime.repo_dir.to_string_lossy().into_owned());
     launch.launch_commit = git.head_commit(&runtime.repo_dir).unwrap();
     launch.checkout_baseline_digest = Some(Digest::of(&baseline));
-    launch.env.insert("THALA_GATE_BASE_COMMIT".into(), base);
+    launch.env.insert("CARGO_GATE_BASE_COMMIT".into(), base);
     launch.timeout_secs = 120;
     let mut config = common::daemon_config(&runtime).unwrap();
     config.toolchain_executables.insert(
@@ -128,7 +128,34 @@ fn m5_realrh_r39_docs_only_falls_back_and_executes_failing_workspace_test() {
 #[test]
 fn m5_realrh_r39_missing_base_is_rejected_without_running_tests() {
     let (_runtime, config, mut launch, directory) = fixture("members/alpha/src/lib.rs");
-    launch.env.remove("THALA_GATE_BASE_COMMIT");
+    launch.env.remove("CARGO_GATE_BASE_COMMIT");
     assert!(common::run_gate(&launch, &config, &directory).is_err());
     assert!(!directory.join("gate-build.jsonl").exists());
+}
+
+#[test]
+fn m5_realrh_r39_scope_passes_wrapper_validation_and_persists_payload() {
+    let (runtime, config, mut launch, directory) = fixture("members/alpha/src/lib.rs");
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    launch.worktrees_before = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .worktree_list()
+        .unwrap()
+        .into_iter()
+        .map(|record| record.path)
+        .collect();
+    let path = common::write_launch(&directory, &launch).unwrap();
+    let terminal = common::run_wrapper(path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:#?}");
+    assert!(!terminal
+        .failure_markers
+        .contains(&thala_domain::agent::FailureMarker::ConfigInvalid));
+    assert_eq!(
+        terminal.payload.as_ref().unwrap()["gate_scope"]["packages"],
+        serde_json::json!(["alpha"])
+    );
+    assert!(
+        directory.join("runtime.json").is_file(),
+        "wrapper validation must publish a runtime"
+    );
 }

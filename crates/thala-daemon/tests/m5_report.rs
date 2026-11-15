@@ -567,6 +567,129 @@ fn ops_jsonl(entries: &[(&str, &str, Option<&str>)]) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+#[test]
+fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::{JobId, ReservationId, StageId};
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, Shell,
+    };
+    use thala_domain::projection::InspectView;
+
+    let fixture = Fixture::new();
+    let workflow = workflow();
+    let record = fixture.submission("report-gate-scope", "12", &workflow);
+    fixture.submit(&record, &workflow);
+    let baseline = fixture.report();
+    let skills = thala_domain::skill::SkillListSnapshot {
+        entries: Vec::new(),
+        scanned_seq: Seq(1),
+        source: None,
+    };
+    write::insert_snapshot(
+        &fixture.store,
+        &thala_domain::snapshot::Snapshot::new(
+            thala_domain::snapshot::SnapshotKind::SkillList,
+            Seq(1),
+            thala_domain::snapshot::SnapshotBody::SkillList(skills.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for (name, scope) in [
+        (
+            "selected",
+            serde_json::json!({"requested":"changed-crates","selection":"packages","packages":["scope-selected-package"],"fallback_reason":null}),
+        ),
+        (
+            "fallback",
+            serde_json::json!({"requested":"changed-crates","selection":"workspace","packages":["scope-selected-package","other"],"fallback_reason":"docs-only scope fallback"}),
+        ),
+    ] {
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from(format!("scope-{name}")),
+                attempt: 1,
+            },
+            claim: record.claim.clone(),
+            stage: StageId::from("build"),
+            persona: thala_domain::persona::Persona::Builder,
+            agent_model: AgentModel::local_gate(),
+            shell: Shell::Bash,
+            stage_contract_digest: Digest([6; 32]),
+            input: InputManifest {
+                child_inputs: Default::default(),
+                skill_list_digest: skills.list_digest(),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from(format!("scope-{name}")),
+            generation: 0,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: true,
+        };
+        write::insert_job(&fixture.store, &job).unwrap();
+        write::accept_job_result(
+            &fixture.store,
+            &job,
+            &JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: format!("scope-runtime-{name}"),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: None,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::json!({"gate_scope": scope}),
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(0),
+                terminal_exit: Some(0),
+            },
+        )
+        .unwrap();
+        let output = fixture.run_cli(
+            &[
+                "inspect",
+                "--claim",
+                record.claim.as_ref(),
+                &format!("{}@1", job.r#ref.job),
+            ],
+            false,
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let InspectView::Job { results, .. } =
+            serde_json::from_slice::<InspectView>(&output.stdout).unwrap()
+        else {
+            panic!("gate result must be inspectable");
+        };
+        assert!(results.iter().any(|result| matches!(&result.outcome, JobOutcome::Completed { payload } if payload["gate_scope"] == scope)));
+    }
+    let text = fixture.output("text", true);
+    assert!(text.contains("CargoTest 範圍"));
+    assert!(text.contains("scope-selected-package"));
+    assert!(text.contains("docs-only scope fallback"));
+    // Existing consumers reject unknown fields; scopes must not change the report schema.
+    let json = fixture.output("json", true);
+    let report: CohortReportView = serde_json::from_str(&json).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(value.get("gate_scopes").is_none());
+    assert_eq!(value, serde_json::to_value(&report).unwrap());
+    assert_eq!(report.denominator, baseline.denominator);
+}
+
 /// 報表在同一份唯讀交易、同一個 now 讀入並行視窗、預留對帳與 queue 事實。
 #[test]
 fn m5_report_loads_parallel_reservation_and_queue_facts() {

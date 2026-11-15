@@ -374,8 +374,8 @@ pub(crate) fn run(
         return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
     }
     if args.format == "json" {
-        // Keep the declared report field order; scope receipts are additive diagnostics.
-        appendix::json(&report, &side_metrics).map_err(|_| CliError::Store)
+        // Preserve the strict CohortReportView contract; scopes remain in inspect and text.
+        serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
     } else {
         let text = append_operator_audit_text(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),

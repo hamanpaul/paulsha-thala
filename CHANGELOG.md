@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正非空 gate scope 導致 cohort report JSON 無法以既有 `CohortReportView` 解析的相容性退化；scope 保留於 inspect 與文字附錄，JSON 格式不變。
+
 - 修正真 gate 的 /claim TMPDIR 暴露的 M5 T0 fixture 與 UID root-suite mock 暫存路徑問題；保留產品資料 mount 守衛及原 M4 測試／全部斷言，新增先紅後綠 regression，並將實際 /claim mount 納入零模型完整掃描。
 
 - 依 owner R40～R43 修正 Container CargoTest 活躍期間的 adopted zombie 回收，保留主程式狀態與驗證；layout 測試 helper 改 euid／egid 並登記精確差異；三種 image 補 rsync／system node，integration revision 2 加 --no-fail-fast。無 schema／migration，既有測試斷言不變。

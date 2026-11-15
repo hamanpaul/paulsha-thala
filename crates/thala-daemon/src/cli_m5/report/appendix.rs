@@ -131,23 +131,6 @@ fn gate_scopes(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Vec<serd
     rows
 }
 
-pub(super) fn json(
-    report: &CohortReportView,
-    metrics: &SideMetrics,
-) -> Result<String, serde_json::Error> {
-    #[derive(serde::Serialize)]
-    struct WithScopes<'a> {
-        #[serde(flatten)]
-        report: &'a CohortReportView,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        gate_scopes: &'a Vec<serde_json::Value>,
-    }
-    serde_json::to_string_pretty(&WithScopes {
-        report,
-        gate_scopes: &metrics.gate_scopes,
-    })
-}
-
 fn throttles(
     connection: &Connection,
     installed_unix: u64,

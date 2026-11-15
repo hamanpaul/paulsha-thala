@@ -114,6 +114,27 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
             _ => None,
         })
         .expect("launch recheck requires skill-list snapshot");
+    let needs_ship = facts
+        .authorization
+        .allowed_git_operations
+        .contains(&GitOperationKind::Merge)
+        || stages
+            .iter()
+            .any(|stage| stage.inputs.contains(&StageInput::ShipCandidate));
+    let needs_candidate_ref = needs_ship
+        || stages.iter().any(|stage| {
+            stage.outputs.contains(&StageOutput::Candidate)
+                || stage.inputs.contains(&StageInput::CurrentCandidate)
+        });
+    let required_closing_operations = [
+        (GitOperationKind::CreateCandidateRef, needs_candidate_ref),
+        (GitOperationKind::FormShipCandidate, needs_ship),
+        (GitOperationKind::Merge, true),
+    ]
+    .into_iter()
+    .filter(|(op, needed)| *needed && facts.authorization.allowed_git_operations.contains(op))
+    .map(|(op, _)| op)
+    .collect();
     Plan {
         id: facts.plan.as_ref().map_or_else(
             || PlanId::from(format!("plan-{}", facts.claim.id)),
@@ -133,10 +154,7 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
             .collect(),
         acceptance_mapping,
         merge_strategy: MergeStrategy::MergeCommit,
-        required_closing_operations: [GitOperationKind::Merge]
-            .into_iter()
-            .filter(|op| facts.authorization.allowed_git_operations.contains(op))
-            .collect(),
+        required_closing_operations,
         tasks: Vec::new(),
         planning_risk: PlanningRisk {
             sizing_not_green: false,
@@ -155,6 +173,7 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
         Persona::Planner => {
             prompt.push_str("你只負責規劃，不是 builder。planner 沒有 repo checkout 是設計如此；使用本 prompt 的 claim facts，不要搜尋 host repo、寫程式或執行測試。\n只能修改骨架的 stages、acceptance_mapping 的值、merge_strategy、required_closing_operations、tasks、planning_risk。保留 id、claim、revision、spec_version、workflow、skill_list_digest、gate_pins 及全部 AC id 鍵。Plan 及其 struct 使用 deny_unknown_fields，不得增加 summary、report、status、plan 包裝或其他欄位。\nStage 欄位：id（唯一，保留 workflow producer 同名 stage）、persona（planner／builder／reviewer）、inputs、outputs、required_skill_digests（digest 陣列）、required_skill_names（名字陣列）。inputs 可用 \"spec\"、\"current_candidate\"、\"ship_candidate\"、{\"child_output\":\"<已宣告 child name>\"}。outputs 可用 \"candidate\"（builder commit）、\"review\"（reviewer findings）、\"plan\"、{\"evidence\":{\"gate\":\"<gate id>\"}}（daemon 執行機器 gate，不能由模型假造）。保留 workflow 中每個 producer 的 stage id、persona、輸入／輸出責任。\nacceptance_mapping 值可用 {\"stage\":\"<stage id>\"}、{\"child_claim\":\"<已宣告 child name>\"}、{\"git_snapshot\":\"<AC verification 的 snapshot kind>\"}；machine_gate AC 對到該 gate evidence stage、review AC 對到 reviewer stage。所有 pin 必須解析到 store 的 gate 且 source 在 target history；不可杜撰或降版。每個 ship_required gate 都須有 machine_gate AC（ShipGateWithoutCriterion）並 pin 最新版；缺 AC 時不得捏造通過，回報需要操作者補 spec。\nmerge_strategy：merge_commit（保留 merge commit）、squash（壓成一筆）、rebase（重播）。required_closing_operations 只能選授權允許的 git 操作：form_ship_candidate、create_pull_request、merge、close_issue、archive、create_candidate_ref、recycle_candidate_ref、delete_branch、resync；這是結案必做操作，不要為小任務增加 PR／issue 等不必要效果。\ntasks 是 [{\"text\":\"具體工作\",\"done\":false}]。planning_risk 五個 boolean 必須如實評估：sizing_not_green（工作量非綠）、planner_uncertainty（規劃不確定）、privileged_git_operation（特權 git 操作）、modifies_gate_infrastructure（改 gate）、crosses_repo_or_domain（跨 repo／領域）。任一 true 且 require_plan_review_on_risk=true 時採納前需 accepted 的 Plan reviewer Pass evidence（PlanReviewMissing）；不得把風險改 false 來繞過審查。\nrequired_skill_names 只能用下列有效 skill；每個名字的 digest 必須同時列入該 stage.required_skill_digests。不可猜 digest。\n");
             prompt.push_str("風險語意依計畫 §8：privileged_git_operation 指 privileged/irreversible git 操作，需按實際效果評估。由 Core 在既有授權與 gate 約束下執行、可回復的正常 form_ship_candidate／merge／candidate ref 收尾，不因列在 required_closing_operations 就自動構成特權；planner／builder 也不負責直接執行這些收尾。若工作實際涉及越權、不可逆 git 效果或其他上述風險，仍須標 true 並要求真 Plan review，不能為求採納而隱瞞風險。\n");
+            prompt.push_str("必要 git 前置操作：有 Git candidate 供 current_candidate job 使用時，required_closing_operations 必須保留 create_candidate_ref；Core 只有在此清單宣告且已授權時才建立 live ref，否則 gate／reviewer 無法建立 checkout。merge 或 ship_candidate gate 需要 form_ship_candidate。保留骨架中與這些 inputs／outputs 對應的必要操作，不能把它們誤認為可省略的最後清理；這些操作由 Core 執行，不是模型手動建立 refs。若必要操作未在授權內，回報需要補授權，不得自行增加未授權操作或改用 target tip 代替 candidate。\n");
             if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::SkillList) {
                 if let SnapshotBody::SkillList(list) = &snapshot.body {
                     for skill in &list.entries {
@@ -246,6 +265,38 @@ mod tests {
         let error = adopt_plan_revision_and_reload(&facts, &risky)
             .expect_err("high-risk Plan still requires real accepted Plan review evidence");
         assert!(error.to_string().contains("PlanReviewMissing"), "{error}");
+    }
+
+    #[test]
+    fn m5_realrh_planner_skeleton_keeps_candidate_ref_and_ship_prerequisites() {
+        use thala_domain::git_operation::GitOperationKind;
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        let plan = super::planner_skeleton(&facts);
+        for op in [
+            GitOperationKind::CreateCandidateRef,
+            GitOperationKind::FormShipCandidate,
+            GitOperationKind::Merge,
+        ] {
+            assert!(
+                plan.required_closing_operations.contains(&op),
+                "missing {op:?}"
+            );
+        }
+        adopt_plan_revision_and_reload(&facts, &plan).expect("prerequisites remain adoptable");
+        facts
+            .authorization
+            .allowed_git_operations
+            .remove(&GitOperationKind::CreateCandidateRef);
+        assert!(
+            !super::planner_skeleton(&facts)
+                .required_closing_operations
+                .contains(&GitOperationKind::CreateCandidateRef),
+            "prompt must never grant an unauthorized operation"
+        );
     }
 
     #[test]

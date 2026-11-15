@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 補齊 planner 骨架的 candidate ref／ship candidate 必要操作，避免 candidate 採納後 gate 與 review 因缺 live ref 卡住。
+
 - 補清 planner 對 privileged/irreversible git 風險與正常受控收尾的判斷說明，保留高風險 Plan review 驗證。
 
 - 依 R38 為容器內 UID 分離的 Claude job 啟用 bypassPermissions，修正真 builder 無法執行 cargo、commit 或交付 payload；host／Windows 與 OS 隔離不變。

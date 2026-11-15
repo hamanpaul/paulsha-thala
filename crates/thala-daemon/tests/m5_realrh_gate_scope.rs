@@ -159,3 +159,64 @@ fn m5_realrh_r39_scope_passes_wrapper_validation_and_persists_payload() {
         "wrapper validation must publish a runtime"
     );
 }
+
+#[test]
+fn m5_realrh_r39_scope_survives_core_harvest_and_inspect_without_changing_verdict() {
+    use thala_domain::job::JobOutcome;
+    use thala_domain::projection::InspectView;
+    for exit in [0, 2] {
+        let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+            &format!("m5-r39-scope-harvest-{exit}"),
+            GateRunnerKind::CargoTest,
+        );
+        let scope = serde_json::json!({"requested":"changed-crates","selection":"packages","packages":["fixture"],"fallback_reason":null});
+        fixture.update_terminal(|terminal| {
+            terminal.exit_code = Some(exit);
+            terminal.payload =
+                Some(serde_json::json!({"gate_scope":scope,"unrelated":"must not be retained"}));
+        });
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        fixture.collect_with_real_core();
+        let result = fixture.result();
+        let JobOutcome::Completed { payload } = result.outcome else {
+            panic!("gate completion must be unchanged");
+        };
+        assert_eq!(payload["gate_scope"], scope);
+        assert!(payload.get("unrelated").is_none());
+        assert_eq!(result.terminal_exit, Some(exit));
+        let evidence = fixture.evidence().expect("gate evidence");
+        assert!(evidence.accepted);
+        assert_eq!(
+            matches!(
+                evidence.verdict,
+                thala_domain::evidence::EvidenceVerdict::Pass
+            ),
+            exit == 0
+        );
+        let config_path = fixture.runtime.root.path().join("m5-r39-inspect.json");
+        fs::write(&config_path, serde_json::to_vec(&fixture.config).unwrap()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala"))
+            .arg("--config")
+            .arg(config_path)
+            .args([
+                "inspect",
+                "--claim",
+                fixture.job.claim.as_ref(),
+                &format!("{}@{}", fixture.job.r#ref.job, fixture.job.r#ref.attempt),
+            ])
+            .env_clear()
+            .envs(&fixture.config.inherited_env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let view: InspectView = serde_json::from_slice(&output.stdout).unwrap();
+        let InspectView::Job { results, .. } = view else {
+            panic!("persisted job must be inspectable");
+        };
+        assert!(results.iter().any(|result| matches!(&result.outcome, JobOutcome::Completed { payload } if payload["gate_scope"] == scope)));
+    }
+}

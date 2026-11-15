@@ -351,6 +351,28 @@ fn harvest_job_with_throttle_fence(
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
     }
 
+    // M5 R39: the frozen domain conversion intentionally erases gate payloads.
+    // Retain only the wrapper's diagnostic scope after terminal validation; it
+    // never participates in acceptance, build binding, or exit-based verdicts.
+    if matches!(
+        launch.kind,
+        thala_domain::job::LaunchKind::Gate {
+            runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+            ..
+        }
+    ) {
+        if let JobOutcome::Completed { payload } = &mut result.outcome {
+            if let Some(scope) = terminal
+                .as_ref()
+                .and_then(|terminal| terminal.payload.as_ref())
+                .and_then(|payload| payload.get("gate_scope"))
+                .filter(|scope| scope.is_object())
+            {
+                *payload = serde_json::json!({"gate_scope": scope});
+            }
+        }
+    }
+
     invalidate_selection_output(&facts, job, &launch, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn

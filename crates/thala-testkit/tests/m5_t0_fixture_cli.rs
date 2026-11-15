@@ -27,7 +27,13 @@ impl Drop for Site {
 }
 impl Site {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        // Container gates place TMPDIR inside /claim. The T0 CLI deliberately
+        // refuses DBs on data mounts, even when --run-root is explicit.
+        #[cfg(target_os = "linux")]
+        let scratch = PathBuf::from("/tmp");
+        #[cfg(not(target_os = "linux"))]
+        let scratch = std::env::temp_dir();
+        let root = scratch.join(format!(
             "thala-m5-t0-fixture-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -689,3 +695,34 @@ calls = [json.loads(line) for line in (root/'gh-calls.jsonl').read_text().splitl
 assert len(calls)>=8 and all(c['accepted'] for c in calls)
 print('PASS native J13 host + CLI (18 checks), missing/low observations refused, J14 latest evidence installed; fake sources only')
 "###;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_t0_site_safe_tmpdir_outside_job_data_mount() {
+    let parent = Site::new();
+    let job_tmp = parent.root.join("job-tmp");
+    std::fs::create_dir(&job_tmp).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let output = parent
+        .command(executable.to_str().unwrap())
+        .args(["--exact", "m5_t0_site_safe_tmpdir_child", "--nocapture"])
+        .env("TMPDIR", &job_tmp)
+        .env("M5_T0_JOB_TMP", &job_tmp)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn m5_t0_site_safe_tmpdir_child() {
+    let Some(job_tmp) = std::env::var_os("M5_T0_JOB_TMP") else {
+        return;
+    };
+    let site = Site::new();
+    assert!(!site.root.starts_with(Path::new(&job_tmp)));
+    assert_eq!(site.root.parent(), Some(Path::new("/tmp")));
+    let raw = site.material();
+    let seeded = value(site.seed(&raw));
+    assert_eq!(site.read(), seeded);
+}

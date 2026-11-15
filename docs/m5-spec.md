@@ -4390,6 +4390,14 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 5. R43：`.thala/gates/integration.json` revision 1→2，命令追加 `--no-fail-fast`，仍全 workspace、locked、all-targets、ship_required。既有 parser 已支援，不改 parser／bootstrap 邏輯；G18 fixture 補 revision 與 split args 檢查，經真 Core bootstrap 驗證。正式 cohort gate 更新走既有 break-glass，彩排不裝凍結、不碰正式 state。
 6. 交付驗收順序：本機五個 gates＋F-CHD12 → 新 prod image 的隔離 UID／離線 vendor／safe.directory 完整 `--no-fail-fast` 掃描零失敗 → 新真 haiku／sonnet claim 至 unit、review、integration、merge、Done。每輪 status／inspect／doctor 與 30 秒磁碟取樣留在 `target/m5-t1-realrh/`。未達 Done 不宣稱真端到端完成。
 
+
+#### T1 真 gate 暫存目錄補修（第四輪實跑發現，2026-11-15）
+
+1. R40～R43 image 的初次等效掃描 201/201、零失敗；真 claim R8 的 Plan、candidate、unit、Sonnet review 通過，真 integration 也通過原 egress lifecycle 與 F-CHD12 15/15，但完整 201 個 executable 另揭露 4 項 M5 fixture 失敗。原掃描的 TMPDIR 在 `/tmp`，未重現真 gate 的 `/claim/candidate-test/<job>/tmp` 與真 `/claim` mount，原成功證據只適用該環境，不能視為真端到端成功。
+2. `thala-testkit/tests/m5_t0_fixture_cli.rs::Site::new` 是 M5 fixture helper；Linux 固定以 `/tmp` 建立自己的唯一拋棄式 run root，其他平台維持 OS temp。T0 CLI 對資料 mount 的 DB 拒絕守衛完全不變，不把 fixture DB 寫入 `/claim`。`m5_t0_site_safe_tmpdir_outside_job_data_mount` 用獨立子程序注入 job TMPDIR，驗 root 位於資料 mount 外且 material／seed／readback 仍通過；原測試斷言全部保留。
+3. `docker/tests/wp14_regressions.py::_run_uid_daemon_root_suite` 是 M5 才新增的 UID／cleanup mock helper（固定 M4 baseline `e5a90d9` 沒有此函式）。只讓 driver 實際配置出的 TemporaryDirectory 樹繞過假 volume path 映射，其餘 `/state`／`/git`／`/claim`／`/releases` 映射照舊。新增 `test_m5_uid_root_suite_keeps_real_scratch_when_tmpdir_overlaps_mapped_root`，以暫存目錄 alias 重現前綴相撞，不觸碰 host 的 `/claim`。45 個 Python 測試通過，原 44 個 test body 的 AST 逐一不變；`wp14.py` 產品 driver、原 M4 Rust test 與期望均不改。
+4. 依本工作包「途中新缺陷須修正並補 regression」範圍補修，無 schema／migration、M1～M4 測試期望或額外 M4 helper 差異。F-CHD12 原 allowance 不變，R41 唯一既有 helper 例外仍獨立精確綁定。新的零模型掃描須實際掛入 `/claim`，HOME／CARGO_HOME／TMPDIR 均放到該 mount；source、target、safe.directory 與固定 image／commit 仍逐一核對。完整零失敗後再開全新真 claim，R8 的 Fail／取消與磁碟樣本保留，不改寫為成功。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
@@ -5696,6 +5704,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 61 | `thala-daemon/src/layout.rs::tests::owner()`；`thala-store/tests/m5_chd12.rs` 與新增 `m5_chd12_r41_layout_owner.json` | M4 測試 helper 用 euid／egid，登記精確 token 差異 | 八項測試斷言不變；helper 不在原 inventory，新增精確差異守護；不改原 allowance 或 baseline | owner R41（2026-11-15）授權唯一 M4 helper 差異：隔離 gate UID 與 host 的 tempdir owner 等價 | `m5_chd12_r41_layout_owner_helper_has_only_authorized_identity_delta`、原 layout tests、F-CHD12 | T1-realrh-R41 |
 | 62 | `docker/Dockerfile`；`thala-daemon/tests/m5_dockerfile_lint.rs` | 共用 runtime snapshot rsync 與 system node symlink | prod／ci-release／ci-test；既有 skills／Pi SP2 測試不改；不改 schema | owner R42（2026-11-15） | `m5_realrh_r42_shared_runtime_has_rsync_and_system_node`、新 image 真 rsync／node／原測試 | T1-realrh-R42 |
 | 63 | `.thala/gates/integration.json`；`thala-daemon/tests/gate_bootstrap.rs` 既有 M5 G18 fixture | integration revision 2、追加 --no-fail-fast | 全 workspace／locked／all-targets／ship_required 保留；parser／Core 不改 | owner R43（2026-11-15） | `m5_t1_g18_real_repo_gates_bootstrap_through_core`、split args、完整掃描／真 gate | T1-realrh-R43 |
+| 64 | `thala-testkit/tests/m5_t0_fixture_cli.rs`；`docker/tests/wp14_regressions.py` | M5 T0 fixture 的安全 scratch；M5 UID root-suite mock 的真暫存樹映射 | 只改 M5 helper，原 test bodies／產品 mount guard／M4 driver 不變；無 schema／migration | 本工作包 2026-11-15「途中新缺陷修正」授權，§5.7(e) | `m5_t0_site_safe_tmpdir_outside_job_data_mount`、`test_m5_uid_root_suite_keeps_real_scratch_when_tmpdir_overlaps_mapped_root`、原 44 個 Python test body AST 相同、F-CHD12、含 /claim TMPDIR 的新掃描與真 claim | T1-realrh-TMP |
 
 
 

@@ -626,8 +626,21 @@ class EvidenceTests(unittest.TestCase):
         manifest = volumes['/state'].parent / 'artifacts.json'
         manifest.write_text(json.dumps({'uid_daemon': '/image/uid-daemon-test'}))
 
+        real_scratch = []
+        original_directory = tempfile.TemporaryDirectory
+
+        def suite_directory(*args, **kwargs):
+            directory = original_directory(*args, **kwargs)
+            real_scratch.append(Path(directory.name))
+            return directory
+
         def mapped(path):
             text = os.fspath(path)
+            # A real suite scratch directory may be beneath the gate's /claim
+            # TMPDIR. Keep only those exact allocated trees outside the mock.
+            actual = Path(text)
+            if any(actual == root or root in actual.parents for root in real_scratch):
+                return actual
             if text == '/wp14/artifacts.json':
                 return manifest
             if text in volumes:
@@ -670,12 +683,34 @@ class EvidenceTests(unittest.TestCase):
                     patch.object(driver.os, 'getuid', return_value=0), \
                     patch.object(driver.os, 'chown', fake_chown), \
                     patch.object(driver, 'run', fake_run), \
+                    patch.object(driver.tempfile, 'TemporaryDirectory', suite_directory), \
                     redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 driver.inside_suite('uid_daemon', 'root')
         finally:
             if readonly:
                 for path in volumes.values():
                     path.chmod(0o755)
+
+    def test_m5_uid_root_suite_keeps_real_scratch_when_tmpdir_overlaps_mapped_root(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {}
+            for name in ('state', 'git', 'claim', 'releases'):
+                path = base / name
+                path.mkdir()
+                volumes['/' + name] = path
+            job_tmp = base / 'job-tmp'
+            job_tmp.mkdir()
+            fake_tmp = base / 'mapped-job-tmp'
+            fake_tmp.mkdir()
+            # Model the real gate's /claim TMPDIR overlap without touching /claim.
+            volumes[str(job_tmp)] = fake_tmp
+            events = []
+            with patch.object(tempfile, 'tempdir', str(job_tmp)):
+                self._run_uid_daemon_root_suite(driver, volumes, events)
+            self.assertIn(('run', 'libtest'), events)
+            self.assertEqual(list(job_tmp.iterdir()), [])
 
     def test_uid_daemon_root_suite_prepares_blank_volumes_without_marker(self):
         driver = load_driver()

@@ -1,0 +1,261 @@
+//! R37: instructions for the existing harvest wire contracts; no new payload schema.
+
+use std::collections::{BTreeMap, BTreeSet};
+use thala_domain::{
+    facts::ClaimFacts,
+    git_operation::GitOperationKind,
+    ids::{PlanId, StageId},
+    persona::Persona,
+    plan::{AcceptanceProducer, GatePin, Plan, PlanningRisk, Stage, StageInput, StageOutput},
+    ship_candidate::MergeStrategy,
+    snapshot::{SnapshotBody, SnapshotKind},
+    spec::VerificationKind,
+    workflow::{ProducerInput, ProducerOutput},
+};
+
+fn planner_skeleton(facts: &ClaimFacts) -> Plan {
+    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
+    let mut stages: Vec<_> = facts
+        .workflow
+        .producers
+        .iter()
+        .map(|producer| Stage {
+            id: StageId::from(producer.name.clone()),
+            persona: producer.persona,
+            inputs: match &producer.input {
+                ProducerInput::Spec => vec![StageInput::Spec],
+                ProducerInput::ShipCandidate => vec![StageInput::ShipCandidate],
+                ProducerInput::TerminalOutputOf(name) => {
+                    vec![StageInput::ChildOutput(name.clone())]
+                }
+                ProducerInput::AllChildren => facts
+                    .workflow
+                    .children
+                    .iter()
+                    .map(|child| StageInput::ChildOutput(child.name.clone()))
+                    .collect(),
+                ProducerInput::CandidateOf(_) | ProducerInput::AllProducers => {
+                    vec![StageInput::CurrentCandidate]
+                }
+            },
+            outputs: vec![match producer.output {
+                ProducerOutput::Candidate => StageOutput::Candidate,
+                ProducerOutput::Review => StageOutput::Review,
+                ProducerOutput::Plan => StageOutput::Plan,
+            }],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        })
+        .collect();
+    // Facts are store-loaded gates bootstrapped from target history. Pin the latest
+    // registered revision per id, including integration's ship-required gate.
+    let mut latest = BTreeMap::new();
+    for gate in &facts.gates {
+        latest
+            .entry(gate.id.clone())
+            .and_modify(|old: &mut &thala_domain::gate::Gate| {
+                if old.revision < gate.revision {
+                    *old = gate;
+                }
+            })
+            .or_insert(gate);
+    }
+    let mut gate_stages = BTreeMap::new();
+    for (id, gate) in &latest {
+        let mut name = format!("gate-{id}");
+        while stages.iter().any(|s| s.id.as_ref() == name) {
+            name.push('-');
+        }
+        let stage = StageId::from(name);
+        gate_stages.insert(id.clone(), stage.clone());
+        stages.push(Stage {
+            id: stage,
+            persona: Persona::Reviewer,
+            inputs: vec![if gate.ship_required {
+                StageInput::ShipCandidate
+            } else {
+                StageInput::CurrentCandidate
+            }],
+            outputs: vec![StageOutput::Evidence { gate: id.clone() }],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        });
+    }
+    let review_stage = stages
+        .iter()
+        .find(|s| s.persona == Persona::Reviewer && s.outputs.contains(&StageOutput::Review))
+        .map(|s| s.id.clone());
+    let acceptance_mapping = spec
+        .acceptance_criteria
+        .iter()
+        .map(|criterion| {
+            let producer = match &criterion.verification {
+                VerificationKind::MachineGate { gate } => AcceptanceProducer::Stage(
+                    gate_stages
+                        .get(gate)
+                        .cloned()
+                        .unwrap_or_else(|| StageId::from(format!("missing-gate-{gate}"))),
+                ),
+                VerificationKind::Review { .. } => AcceptanceProducer::Stage(
+                    review_stage
+                        .clone()
+                        .unwrap_or_else(|| StageId::from("missing-review")),
+                ),
+                VerificationKind::GitSnapshot { kind } => AcceptanceProducer::GitSnapshot(*kind),
+            };
+            (criterion.id.clone(), producer)
+        })
+        .collect();
+    let skills = facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .and_then(|s| match &s.body {
+            SnapshotBody::SkillList(list) => Some(list.list_digest()),
+            _ => None,
+        })
+        .expect("launch recheck requires skill-list snapshot");
+    Plan {
+        id: facts.plan.as_ref().map_or_else(
+            || PlanId::from(format!("plan-{}", facts.claim.id)),
+            |p| p.id.clone(),
+        ),
+        claim: facts.claim.id.clone(),
+        revision: facts.plan.as_ref().map_or(1, |p| p.revision + 1),
+        spec_version: spec.version,
+        workflow: facts.workflow.identity(),
+        stages,
+        gate_pins: latest
+            .values()
+            .map(|g| GatePin {
+                gate: g.id.clone(),
+                revision: g.revision,
+            })
+            .collect(),
+        acceptance_mapping,
+        merge_strategy: MergeStrategy::MergeCommit,
+        required_closing_operations: [GitOperationKind::Merge]
+            .into_iter()
+            .filter(|op| facts.authorization.allowed_git_operations.contains(op))
+            .collect(),
+        tasks: Vec::new(),
+        planning_risk: PlanningRisk {
+            sizing_not_green: false,
+            planner_uncertainty: false,
+            privileged_git_operation: false,
+            modifies_gate_infrastructure: false,
+            crosses_repo_or_domain: false,
+        },
+        skill_list_digest: skills,
+    }
+}
+
+pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    prompt.push_str("\n## Payload contract\n輸出必須是寫入上述 payload 路徑的單一 JSON object；不要 Markdown fence 或自由格式報告。skill 使用回報鍵依前述 Skills 指示；adapter 會先移除這兩個 metadata 鍵再嚴格解析產品 payload。\n");
+    match stage.persona {
+        Persona::Planner => {
+            prompt.push_str("你只負責規劃，不是 builder。planner 沒有 repo checkout 是設計如此；使用本 prompt 的 claim facts，不要搜尋 host repo、寫程式或執行測試。\n只能修改骨架的 stages、acceptance_mapping 的值、merge_strategy、required_closing_operations、tasks、planning_risk。保留 id、claim、revision、spec_version、workflow、skill_list_digest、gate_pins 及全部 AC id 鍵。Plan 及其 struct 使用 deny_unknown_fields，不得增加 summary、report、status、plan 包裝或其他欄位。\nStage 欄位：id（唯一，保留 workflow producer 同名 stage）、persona（planner／builder／reviewer）、inputs、outputs、required_skill_digests（digest 陣列）、required_skill_names（名字陣列）。inputs 可用 \"spec\"、\"current_candidate\"、\"ship_candidate\"、{\"child_output\":\"<已宣告 child name>\"}。outputs 可用 \"candidate\"（builder commit）、\"review\"（reviewer findings）、\"plan\"、{\"evidence\":{\"gate\":\"<gate id>\"}}（daemon 執行機器 gate，不能由模型假造）。保留 workflow 中每個 producer 的 stage id、persona、輸入／輸出責任。\nacceptance_mapping 值可用 {\"stage\":\"<stage id>\"}、{\"child_claim\":\"<已宣告 child name>\"}、{\"git_snapshot\":\"<AC verification 的 snapshot kind>\"}；machine_gate AC 對到該 gate evidence stage、review AC 對到 reviewer stage。所有 pin 必須解析到 store 的 gate 且 source 在 target history；不可杜撰或降版。每個 ship_required gate 都須有 machine_gate AC（ShipGateWithoutCriterion）並 pin 最新版；缺 AC 時不得捏造通過，回報需要操作者補 spec。\nmerge_strategy：merge_commit（保留 merge commit）、squash（壓成一筆）、rebase（重播）。required_closing_operations 只能選授權允許的 git 操作：form_ship_candidate、create_pull_request、merge、close_issue、archive、create_candidate_ref、recycle_candidate_ref、delete_branch、resync；這是結案必做操作，不要為小任務增加 PR／issue 等不必要效果。\ntasks 是 [{\"text\":\"具體工作\",\"done\":false}]。planning_risk 五個 boolean 必須如實評估：sizing_not_green（工作量非綠）、planner_uncertainty（規劃不確定）、privileged_git_operation（特權 git 操作）、modifies_gate_infrastructure（改 gate）、crosses_repo_or_domain（跨 repo／領域）。任一 true 且 require_plan_review_on_risk=true 時採納前需 accepted 的 Plan reviewer Pass evidence（PlanReviewMissing）；不得把風險改 false 來繞過審查。\nrequired_skill_names 只能用下列有效 skill；每個名字的 digest 必須同時列入該 stage.required_skill_digests。不可猜 digest。\n");
+            if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::SkillList) {
+                if let SnapshotBody::SkillList(list) = &snapshot.body {
+                    for skill in &list.entries {
+                        if matches!(skill.validation, thala_domain::skill::SkillValidation::Valid) {
+                            prompt.push_str(&format!("- {} {}\n", skill.name, skill.digest));
+                        }
+                    }
+                }
+            }
+            prompt.push_str("\nclaim 的完整驗證資料（只讀；不得改 spec／workflow／授權）：\n");
+            prompt.push_str(&serde_json::to_string_pretty(&serde_json::json!({
+                "spec": facts.latest_spec.as_ref().unwrap_or(&facts.spec),
+                "workflow": facts.workflow,
+                "gates": facts.gates,
+                "allowed_git_operations": facts.authorization.allowed_git_operations,
+                "require_plan_review_on_risk": facts.authorization.require_plan_review_on_risk,
+            })).expect("facts serialize"));
+            prompt.push_str("\n預填 Plan JSON；完成規劃後將整個 object 寫入 payload 檔：\n<!-- plan-json -->\n");
+            prompt.push_str(&serde_json::to_string_pretty(&planner_skeleton(facts)).expect("Plan serializes"));
+            prompt.push_str("\n<!-- /plan-json -->\n");
+        }
+        Persona::Builder => prompt.push_str("在本 job 的獨立 detached checkout 實作並驗證 scope（integrator 也遵循此契約；子產出見 Child outputs）。使用 git add <明確檔案> 與 git commit 交付新 commit；保留 detached HEAD，不切分支、不建額外 worktree、不 push、不直接 merge target。daemon 從實際 HEAD、lineage、workspace check 與物件匯入驗收 candidate，payload 不能自行宣告 candidate id 或 accepted。僅未提交的修改或 HEAD 未變不會成為 candidate。完成後寫入 {}（如須 skill 回報則加入那兩個 metadata 鍵）；可另附 summary 字串記錄驗證結果，無需 findings 或 quality。不得捏造測試成功。\n"),
+        Persona::Reviewer => prompt.push_str("只審查輸入 candidate／ship candidate／plan，不修改 checkout 或 commit。一般 reviewer 必須輸出 {\"findings\": []}；空陣列表示 Pass，有 finding 則 Fail。每個 finding 僅有 id（用可識別、含檔案位置與問題／修正建議的字串）與 disposition。disposition 可為 \"repair\"（需修正）、\"re_review\"（需再審）、\"spec_issue\"（規格問題）或 {\"dismissed\":{\"reason\":\"非空理由\"}}；Finding 使用 deny_unknown_fields，不要 severity、title、body、line 等額外鍵。quality 選填且只記錄品質，不改 findings/verdict；四欄均為 1..=5 整數。selector／comparison 另依 Candidates 段落輸出 recommended／preferred 的真 candidate id，不用 left／right 字面值；推薦不在 seed／pair 內會 OutputInvalid。\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::build_prompt;
+    use std::path::Path;
+    use thala_domain::{persona::Persona, plan::Plan};
+    use thala_testkit::builders::{adopt_plan_revision_and_reload, ClaimFactsBuilder};
+
+    #[test]
+    fn m5_realrh_planner_prompt_skeleton_strictly_parses_and_adopts() {
+        let facts = ClaimFactsBuilder::development_m3().build();
+        let mut stage = facts.plan.as_ref().unwrap().stages[0].clone();
+        stage.persona = Persona::Planner;
+        let prompt = build_prompt(
+            &facts,
+            &stage,
+            Path::new("/tmp/payload.json"),
+            Path::new("/tmp/skills"),
+            &[],
+            false,
+            "test",
+            None,
+        );
+        let skeleton = prompt
+            .split("<!-- plan-json -->\n")
+            .nth(1)
+            .and_then(|s| s.split("\n<!-- /plan-json -->").next())
+            .expect("planner prompt must carry daemon-prefilled Plan JSON");
+        let plan: Plan = serde_json::from_str(skeleton).expect("strict Plan JSON");
+        assert_eq!(plan.claim, facts.claim.id);
+        assert_eq!(plan.workflow, facts.workflow.identity());
+        assert_eq!(plan.spec_version, facts.spec.version);
+        assert_eq!(
+            plan.skill_list_digest,
+            facts.plan.as_ref().unwrap().skill_list_digest
+        );
+        assert!(plan
+            .gate_pins
+            .iter()
+            .any(|p| p.gate.as_ref() == "integration"));
+        for ac in &facts.spec.acceptance_criteria {
+            assert!(plan.acceptance_mapping.contains_key(&ac.id));
+        }
+        let adopted = adopt_plan_revision_and_reload(&facts, &plan).expect("real store adoption");
+        assert_eq!(adopted.plan.as_ref(), Some(&plan));
+        assert!(prompt.contains("deny_unknown_fields"));
+        assert!(prompt.contains("PlanReviewMissing"));
+        assert!(prompt.contains("ShipGateWithoutCriterion"));
+    }
+
+    #[test]
+    fn m5_realrh_builder_and_reviewer_payload_contracts() {
+        let facts = ClaimFactsBuilder::development_m3().build();
+        for (persona, required) in [
+            (Persona::Builder, "git commit"),
+            (Persona::Reviewer, "\"findings\": []"),
+        ] {
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.persona == persona)
+                .unwrap();
+            let prompt = build_prompt(
+                &facts,
+                stage,
+                Path::new("/tmp/payload.json"),
+                Path::new("/tmp/skills"),
+                &[],
+                false,
+                "test",
+                None,
+            );
+            assert!(prompt.contains(required), "{persona:?} contract missing");
+            assert!(prompt.contains("JSON object"));
+        }
+    }
+}

@@ -26,6 +26,9 @@ use thala_domain::projection::DoctorEntry;
 
 const RUNTIME_RECORD_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[path = "prompt_contract.rs"]
+mod prompt_contract;
+
 /// Build the process argv from the selected command table and the executable resolved by bin
 /// main. The executable is kept in argv[0] so the wrapper can spawn it without PATH lookup.
 pub fn harness_launch_argv(
@@ -1271,6 +1274,15 @@ fn launch_one_inner(
         }) {
             prompt.push_str(&section);
         }
+        prompt.push_str("\n## Job resources\n");
+        prompt.push_str(&format!("job home: `{}`\n", job_home.display()));
+        match worktree_path.as_deref() {
+            Some(path) => prompt.push_str(&format!(
+                "工作目錄／獨立 checkout: `{path}`。依 persona 權限操作。\n"
+            )),
+            None => prompt.push_str("工作目錄是 job home；本 job 沒有 repo checkout。\n"),
+        }
+        prompt.push_str("job 可用資源限本 job home、checkout（如有）、上列 skills 及已交付的 inputs；不要讀 host HOME、憑證或 Core 的 repo／狀態。容器的 cargo 使用 image 內建 vendor，已配置 offline；不要連網下載依賴。\n");
         append_child_outputs_prompt(&mut prompt, &child_outputs);
         if config.deployment == crate::config::DeploymentKind::Container
             && stage.persona == thala_domain::persona::Persona::Builder
@@ -2345,6 +2357,7 @@ fn build_prompt(
     prompt.push_str("\n\n# Output\n請將結果寫入 `");
     prompt.push_str(&payload_path.to_string_lossy());
     prompt.push_str("`。\n");
+    prompt_contract::append(&mut prompt, facts, stage);
     m5_prompt_section_hook();
     prompt
 }

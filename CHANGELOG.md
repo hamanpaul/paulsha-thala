@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正真 harness job 的輸出指示：planner 取得依 claim facts 預填的 Plan JSON 與嚴格契約；builder／reviewer／selector／integrator 明列交付格式與工作目錄資源。僅改 daemon prompt，相容熱切換，無 schema 或 migration 變更（R37）。
+
 - 新增 runbook：容器內 claude 改用長期 token（`claude setup-token`），避免 OAuth 輪替衝突與重複計入 DataSupplement（`docs/runbook/m5-claude-long-lived-token.md`）。
 - 依 R35 在 M5 fault-gate／T0 rehearsal seed 清除繼承的 RC gate，再寫入 fixture 宣告，避免 G18 integration gate 使假 planner 被拒；保留 fixture 自有 integration 語意，新增 G18 前後真 tree regression。
 

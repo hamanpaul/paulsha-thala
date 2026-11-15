@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正 Plan review 在 independence=None 時允許 planner 自審的漏洞；一律排除原模型，再套用更嚴獨立性。無 reviewer 時提供可查詢、可經授權更新恢復的受阻原因。低風險及未要求 review 的採納恢復 d138f8d 原路徑，新原子交易只供高風險且要求 review 使用；本機 test gate 啟用 test-support 並保留完整輸出，確保 M4 planner 中斷回歸實際執行（R44 增量修正）。
+
 - 補齊高風險 Plan 的獨立 reviewer 派工、精確 Plan subject 輸出契約、Fail 後同模型修訂與有界 retry；review Pass 才以單一交易寫採納 decision，重啟可冪等前進至 build。保留 review 守衛與 M1～M4 期望，無 schema／migration 或 protocol／wire 變更（R44）。
 
 - 修正非空 gate scope 導致 cohort report JSON 無法以既有 `CohortReportView` 解析的相容性退化；scope 保留於 inspect 與文字附錄，JSON 格式不變。

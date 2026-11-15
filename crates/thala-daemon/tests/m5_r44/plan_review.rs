@@ -561,6 +561,115 @@ fn m5_r44_no_independent_allowed_model_blocks_without_weakening_review() {
 }
 
 #[test]
+fn m5_r44f_none_single_model_blocks_visibly_and_resumes_after_authorization() {
+    let (mut repo, connection, facts, _, config) = fixture_with(true, |facts| {
+        facts.authorization.independence = IndependenceRequirement::None;
+        facts
+            .authorization
+            .allowed_agent_models
+            .retain(|m| m.harness == "codex");
+    });
+    assert_eq!(facts.authorization.allowed_agent_models.len(), 1);
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (0, 0));
+    let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+    assert!(jobs.iter().all(|j| j.persona == Persona::Planner));
+    let view = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        view.rendered
+            .actions
+            .iter()
+            .any(|a| a.contains("無可用 plan reviewer")),
+        "{view:?}"
+    );
+    drop(connection);
+    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(
+        thala_store::facts::load_jobs(&connection, &facts.claim.id)
+            .unwrap()
+            .len(),
+        jobs.len()
+    );
+    let mut authorization = fixture(true).2.authorization;
+    authorization.independence = IndependenceRequirement::None;
+    authorization.version = facts.authorization.version + 1;
+    thala_store::write::insert_authorization(&connection, &facts.claim.id, &authorization).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    assert_ne!(
+        reviewer(&connection, &facts).agent_model,
+        facts.jobs[0].agent_model
+    );
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn m5_r44f_none_multiple_models_selects_non_planner() {
+    let (mut repo, connection, facts, _, config) = fixture_with(true, |facts| {
+        facts.authorization.independence = IndependenceRequirement::None;
+    });
+    assert!(facts.authorization.allowed_agent_models.len() > 1);
+    tick(&mut repo, &connection, &facts, &config);
+    assert_ne!(
+        reviewer(&connection, &facts).agent_model,
+        facts.jobs[0].agent_model
+    );
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn m5_r44f_none_rejects_self_review_at_launch_and_evidence_adoption() {
+    use thala_domain::agent::{launch_recheck_for, SkillSupport};
+    let (mut repo, connection, facts, plan, config) = fixture_with(true, |facts| {
+        facts.authorization.independence = IndependenceRequirement::None;
+    });
+    tick(&mut repo, &connection, &facts, &config);
+    let mut job = reviewer(&connection, &facts);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    job.agent_model = facts.jobs[0].agent_model.clone();
+    assert!(
+        !launch_recheck_for(
+            &job,
+            &loaded,
+            true,
+            true,
+            SkillSupport::MaterializedDirectory,
+            JobIsolation::UidSeparated,
+            true,
+            true,
+            100
+        )
+        .authorization_applies
+    );
+    collect_review_with(&connection, &facts, &plan, "pass", |e| {
+        e.provenance.agent_model = facts.jobs[0].agent_model.clone();
+    });
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(
+        counts(&connection),
+        (0, 0),
+        "self-review evidence cannot authorize adoption"
+    );
+    assert!(!thala_store::facts::load_jobs(&connection, &facts.claim.id)
+        .unwrap()
+        .iter()
+        .any(|j| j.persona == Persona::Builder));
+}
+
+#[test]
+fn m5_r44f_low_risk_invalid_plan_keeps_legacy_decision() {
+    let (repo, connection, facts, _, _) = fixture_with(false, |facts| {
+        facts.plan.as_mut().unwrap().gate_pins.clear();
+    });
+    assert!(
+        crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).is_err()
+    );
+    assert_eq!(counts(&connection), (0, 1));
+}
+
+#[test]
 fn m5_r44_high_risk_without_review_requirement_preserves_original_adoption() {
     let (mut repo, connection, facts, _, config) = fixture_with(true, |facts| {
         facts.authorization.require_plan_review_on_risk = false;
@@ -718,9 +827,11 @@ fn m5_r44_running_review_is_waiting_and_does_not_dispatch_again() {
 
 #[test]
 fn m5_r44_invalid_plan_does_not_leave_an_adoption_decision() {
-    let (repo, connection, facts, _, _) = fixture_with(false, |facts| {
+    let (mut repo, connection, facts, plan, config) = fixture_with(true, |facts| {
         facts.plan.as_mut().unwrap().gate_pins.clear();
     });
+    tick(&mut repo, &connection, &facts, &config);
+    collect_review(&connection, &facts, &plan, "pass");
     assert!(
         crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).is_err()
     );

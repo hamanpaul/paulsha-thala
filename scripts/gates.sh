@@ -4,7 +4,7 @@
 set -uo pipefail
 WT="$1"; WHICH="${2:-all}"
 cd "$WT" || exit 2
-run() { local name="$1"; shift; echo "=== GATE $name ==="; "$@" 2>&1 | tail -40; local rc=${PIPESTATUS[0]}; echo "GATE $name rc=$rc"; return $rc; }
+run() { local name="$1"; shift; echo "=== GATE $name ==="; "$@" 2>&1; local rc=$?; echo "GATE $name rc=$rc"; return $rc; }
 check_domain_deps() {
   local tree
   tree=$(cargo tree -p thala-domain -e normal --target all) || return $?
@@ -33,7 +33,8 @@ fail=0
 case "$WHICH" in
   fmt|all)     run fmt cargo fmt --all -- --check || fail=1 ;;&
   clippy|all)  run clippy cargo clippy --workspace --all-targets -- -D warnings || fail=1 ;;&
-  test|all)    run test cargo test --workspace || fail=1 ;;&
+  # WP14 and other lifecycle regressions are cfg(feature = "test-support").
+  test|all)    run test cargo test --workspace --features thala-daemon/test-support --no-fail-fast || fail=1 ;;&
   windows|all)
     run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || fail=1
     run windows-clippy cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings || fail=1

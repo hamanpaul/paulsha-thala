@@ -84,13 +84,16 @@ pub fn plan_for_job(facts: &ClaimFacts, job: &Job) -> Option<Plan> {
 }
 
 pub fn independent(facts: &ClaimFacts, planner: &AgentModel, reviewer: &AgentModel) -> bool {
+    // Plan review always excludes its planner, including independence=None.
+    if reviewer == planner {
+        return false;
+    }
     let auth = facts
         .latest_authorization
         .as_ref()
         .unwrap_or(&facts.authorization);
     match auth.independence {
-        IndependenceRequirement::None => true,
-        IndependenceRequirement::DifferentAgentModel => reviewer != planner,
+        IndependenceRequirement::None | IndependenceRequirement::DifferentAgentModel => true,
         IndependenceRequirement::DifferentHarness => reviewer.harness != planner.harness,
     }
 }

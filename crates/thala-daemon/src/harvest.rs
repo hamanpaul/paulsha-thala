@@ -1035,6 +1035,140 @@ fn adopt_planner_plan(
     plan: Plan,
     git: &thala_git::cli::GitCli,
 ) -> Result<bool, thala_store::connection::StoreError> {
+    let auth = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if !(plan.planning_risk.is_high() && auth.require_plan_review_on_risk) {
+        let adopted: Option<Option<String>> = connection
+            .query_row(
+                "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+                rusqlite::params![plan.id.as_ref(), plan.revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        adopt_planner_plan_without_review(connection, facts, plan, git)?;
+        return Ok(!matches!(adopted, Some(Some(_))));
+    }
+    adopt_reviewed_planner_plan(connection, facts, plan, git)
+}
+
+// Keep the d138f8d adoption body verbatim for every plan that does not require review.
+fn adopt_planner_plan_without_review(
+    connection: &Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    plan: Plan,
+    git: &thala_git::cli::GitCli,
+) -> Result<(), thala_store::connection::StoreError> {
+    let review = facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.accepted
+                && evidence.subject
+                    == (EvidenceSubject::Plan {
+                        plan: plan.id.clone(),
+                        revision: plan.revision,
+                    })
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(evidence.verdict, EvidenceVerdict::Pass)
+        })
+        .max_by_key(|evidence| facts.evidence_seq.get(&evidence.id).map_or(0, |seq| seq.0))
+        .map(|evidence| evidence.id.clone());
+    let existing_plan: Option<(String, String)> = connection
+        .query_row(
+            "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2",
+            rusqlite::params![plan.id.as_ref(), plan.revision],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((claim, content)) = existing_plan {
+        let existing: Plan = serde_json::from_str(&content)?;
+        if claim != plan.claim.as_ref() || existing != plan {
+            return Err(thala_store::connection::StoreError::InvalidData(
+                "planner plan id/revision 已存在但內容不一致".into(),
+            ));
+        }
+    } else {
+        thala_store::write::insert_plan(connection, &plan)?;
+    }
+    let plan_id = plan.id.clone();
+    let revision = plan.revision;
+    let next_seq: i64 = connection.query_row(
+        "SELECT next FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
+    )?;
+    let next_seq = u64::try_from(next_seq).map_err(|_| {
+        thala_store::connection::StoreError::InvalidData(
+            "facts sequence 超出 SQLite INTEGER 範圍".into(),
+        )
+    })?;
+    let decision = Decision {
+        id: DecisionId::from(format!(
+            "core-plan-{}",
+            &Digest::of(&(&plan.claim, &plan.id, plan.revision)).to_string()[..16]
+        )),
+        claim: Some(plan.claim.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan_id.clone(),
+            revision,
+            plan_review: review,
+        },
+        seq: Seq(next_seq),
+    };
+    let existing_decision: Option<(Option<String>, String)> = connection
+        .query_row(
+            "SELECT claim_id, content_json FROM decisions WHERE decision_id = ?1",
+            [decision.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((claim, content)) = existing_decision {
+        // insert_decision stores only the externally tagged kind in content_json;
+        // the claim belongs to the relational column, not to that JSON document.
+        let existing: DecisionKind = serde_json::from_str(&content)?;
+        if claim.as_deref() != Some(plan.claim.as_ref()) || existing != decision.kind {
+            return Err(thala_store::connection::StoreError::InvalidData(
+                "planner adoption decision id 已存在但內容不一致".into(),
+            ));
+        }
+    } else {
+        thala_store::write::insert_decision(connection, &decision)?;
+    }
+    let on_target = |commit: &thala_domain::ids::CommitId| {
+        thala_domain::ports::GitHistoryPort::contains(
+            git,
+            &facts.claim.repo,
+            &facts.claim.target_branch,
+            commit,
+        )
+    };
+    let adopted_decision: Option<String> = connection
+        .query_row(
+            "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+            rusqlite::params![plan_id.as_ref(), revision],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    match adopted_decision {
+        Some(existing) if existing == decision.id.as_ref() => Ok(()),
+        Some(_) => Err(thala_store::connection::StoreError::InvalidData(
+            "planner plan revision 已由另一個 decision 採納".into(),
+        )),
+        None => {
+            thala_store::write::adopt_plan(connection, &plan_id, revision, &decision.id, &on_target)
+        }
+    }
+}
+
+fn adopt_reviewed_planner_plan(
+    connection: &Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    plan: Plan,
+    git: &thala_git::cli::GitCli,
+) -> Result<bool, thala_store::connection::StoreError> {
     let existing_plan: Option<(String, String)> = connection
         .query_row(
             "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2",

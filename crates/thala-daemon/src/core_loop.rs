@@ -38,7 +38,7 @@ use crate::envelope_io::write_json_atomic;
 use crate::harvest::harvest_ready_jobs;
 
 #[cfg(all(test, unix))]
-#[path = "core_loop/tests/plan_review.rs"]
+#[path = "../tests/m5_r44/plan_review.rs"]
 mod m5_plan_review_tests;
 
 #[derive(Serialize)]
@@ -818,8 +818,33 @@ fn process_claim(
             &forge.repo_slug,
         )?;
     }
-    let view =
+    let mut view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
+    if effective_step
+        .trace
+        .removed
+        .iter()
+        .any(|(producer, reason)| {
+            matches!(reason, BlockedReason::NoEligibleAgentModel)
+                && matches!(producer, thala_domain::next_step::Producer::Stage { stage, .. }
+                if thala_domain::next_step::plan_review::plan_for_stage(&facts, stage).is_some())
+        })
+    {
+        for (action, label) in effective_step
+            .actions()
+            .iter()
+            .zip(&mut view.rendered.actions)
+        {
+            if matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::NoEligibleAgentModel
+                }
+            ) {
+                label.push_str("（無可用 plan reviewer；請更新授權模型或模型可用狀態）");
+            }
+        }
+    }
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     if let Err(error) = m5_approval_wait_record(connection, &facts.claim.id, &effective_step, now) {
         // 量測紀錄失敗不擋 Core 推進（下一 tick 重試；缺列由報表判 Unmeasurable）。

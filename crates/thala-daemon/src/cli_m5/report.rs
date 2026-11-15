@@ -374,8 +374,8 @@ pub(crate) fn run(
         return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
     }
     if args.format == "json" {
-        // Serialize the struct directly to retain CohortReportView's declared field order.
-        serde_json::to_string_pretty(&report).map_err(|_| CliError::Store)
+        // Keep the declared report field order; scope receipts are additive diagnostics.
+        appendix::json(&report, &side_metrics).map_err(|_| CliError::Store)
     } else {
         let text = append_operator_audit_text(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),

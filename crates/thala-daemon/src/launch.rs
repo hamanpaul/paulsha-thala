@@ -1334,7 +1334,7 @@ fn launch_one_inner(
     let selected_profile = table
         .filter(|table| table.harness == HarnessKind::Pi)
         .and_then(|_| api_profile_for_model(&config.api_profiles, &job.agent_model.model));
-    let launch_env = if config.deployment == crate::config::DeploymentKind::Container {
+    let mut launch_env = if config.deployment == crate::config::DeploymentKind::Container {
         container_job_environment_for_table(
             config,
             &job.r#ref,
@@ -1349,6 +1349,37 @@ fn launch_one_inner(
         environment
     };
     let kind = gate_kind.unwrap_or(LaunchKind::Harness);
+    if let LaunchKind::Gate {
+        required_environment,
+        runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+        ..
+    } = &kind
+    {
+        if required_environment
+            .lines()
+            .any(|line| line.trim() == "scope=changed-crates")
+        {
+            let base = job
+                .input
+                .candidate_input
+                .as_ref()
+                .and_then(|id| {
+                    initial_facts
+                        .candidates
+                        .iter()
+                        .find(|candidate| &candidate.id == id)
+                })
+                .and_then(|candidate| match &candidate.identity {
+                    thala_domain::candidate::CandidateIdentity::Git { base, .. } => Some(base),
+                    _ => None,
+                })
+                .ok_or_else(|| invalid_data("changed-crates requires a Git candidate base"))?;
+            // Trusted claim facts, bound into the immutable launch envelope; no
+            // schema change and never taken from a candidate-controlled file.
+            launch_env.insert("THALA_GATE_BASE_COMMIT".into(), base.to_string());
+        }
+    }
+
     let fake_harness = table.is_some_and(|table| {
         config
             .inherited_env

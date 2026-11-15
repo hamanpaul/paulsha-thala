@@ -197,7 +197,19 @@ fn m5_t1_g18_real_repo_gates_bootstrap_through_core() {
         let gate: Gate = serde_json::from_slice(&bytes).unwrap();
         thala_daemon::gate_runner::split_cargo_test_args(&gate.how_to_execute).unwrap();
         assert_eq!(gate.id.as_ref(), name);
-        assert_eq!(gate.required_environment, "runner=cargo-test");
+        assert_eq!(
+            gate.required_environment,
+            if name == "unit" {
+                "runner=cargo-test\nscope=changed-crates"
+            } else {
+                "runner=cargo-test"
+            }
+        );
+        thala_daemon::gate_runner::validate_cargo_test_definition(
+            &gate.how_to_execute,
+            &gate.required_environment,
+        )
+        .unwrap();
         assert_eq!(gate.ship_required, name == "integration");
         commit_gate(&runtime.repo_dir, &format!("{name}.json"), &gate);
         expected.push(gate);
@@ -221,5 +233,45 @@ fn m5_t1_g18_real_repo_gates_bootstrap_through_core() {
     let facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
     for gate in expected {
         assert_eq!(facts.gate_sources[&gate.identity()].as_ref(), tip);
+    }
+}
+
+#[test]
+fn m5_realrh_r39_bootstrap_rejects_unknown_or_conflicting_scope() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    for (id, environment, command) in [
+        (
+            "r39-valid",
+            "runner=cargo-test\nscope=changed-crates",
+            "cargo test --lib",
+        ),
+        (
+            "r39-unknown",
+            "runner=cargo-test\nscope=typo",
+            "cargo test --lib",
+        ),
+        (
+            "r39-conflict",
+            "runner=cargo-test\nscope=changed-crates",
+            "cargo test --workspace --lib",
+        ),
+    ] {
+        let mut gate = valid_gate(id);
+        gate.required_environment = environment.into();
+        gate.how_to_execute = command.into();
+        commit_gate(&runtime.repo_dir, &format!("{id}.json"), &gate);
+    }
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-r39-bootstrap").unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    core.wait_for_first_tick().unwrap();
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts
+        .gates
+        .iter()
+        .any(|gate| gate.id.as_ref() == "r39-valid"));
+    for id in ["r39-unknown", "r39-conflict"] {
+        assert!(facts.gates.iter().all(|gate| gate.id.as_ref() != id));
     }
 }

@@ -53,6 +53,7 @@ pub(super) struct SideMetrics {
     quota_skips: Option<u32>,
     refreshed_grants: Option<u32>,
     auth_failures: Option<u32>,
+    gate_scopes: Vec<serde_json::Value>,
     load: Result<LoadSamples, &'static str>,
 }
 
@@ -87,6 +88,7 @@ pub(super) fn populate(
             .as_deref()
             .and_then(|jobs| refreshed_grants(connection, jobs)),
         auth_failures: auth_failures(connection, &claims),
+        gate_scopes: gate_scopes(connection, &claims),
         load: match out {
             Some(out) => load_samples(&out.join(WATCH_JSONL)),
             None => Err("--cohort 不讀 watch.jsonl"),
@@ -101,6 +103,49 @@ pub(super) fn populate(
         report.suspended_secs_total = suspensions.total_secs;
     }
     metrics
+}
+
+fn gate_scopes(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for claim in claims {
+        let Ok(jobs) = facts::load_jobs(connection, claim) else {
+            continue;
+        };
+        let Ok(results) = facts::load_job_results(connection, claim) else {
+            continue;
+        };
+        for result in results {
+            if !jobs.iter().any(|job| {
+                job.r#ref == result.binding.job
+                    && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+            }) {
+                continue;
+            }
+            if let JobOutcome::Completed { payload } = result.outcome {
+                if let Some(scope) = payload.get("gate_scope") {
+                    rows.push(serde_json::json!({"claim": claim, "job": result.binding.job, "scope": scope}));
+                }
+            }
+        }
+    }
+    rows
+}
+
+pub(super) fn json(
+    report: &CohortReportView,
+    metrics: &SideMetrics,
+) -> Result<String, serde_json::Error> {
+    #[derive(serde::Serialize)]
+    struct WithScopes<'a> {
+        #[serde(flatten)]
+        report: &'a CohortReportView,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        gate_scopes: &'a Vec<serde_json::Value>,
+    }
+    serde_json::to_string_pretty(&WithScopes {
+        report,
+        gate_scopes: &metrics.gate_scopes,
+    })
 }
 
 fn throttles(
@@ -234,6 +279,9 @@ fn lines(metrics: &SideMetrics) -> Vec<String> {
         "### 量測附帶明細（只量測、不判定）".to_owned(),
         String::new(),
     ];
+    for scope in &metrics.gate_scopes {
+        lines.push(format!("- CargoTest 範圍：{scope}"));
+    }
     match &metrics.throttles {
         None => lines.push("- provider 限流：無資料（讀取失敗）".to_owned()),
         Some(throttles) => {
@@ -323,8 +371,19 @@ mod tests {
             quota_skips: None,
             refreshed_grants: Some(0),
             auth_failures: None,
+            gate_scopes: Vec::new(),
             load,
         }
+    }
+
+    #[test]
+    fn m5_realrh_r39_report_renders_selected_packages_and_fallback() {
+        let mut value = metrics(Err("not sampled"));
+        value.gate_scopes.push(serde_json::json!({"job":{"job":"gate","attempt":1},"scope":{"packages":["thala-domain"],"fallback_reason":null}}));
+        let rendered = lines(&value).join("\n");
+        assert!(rendered.contains("CargoTest 範圍"));
+        assert!(rendered.contains("thala-domain"));
+        assert!(rendered.contains("fallback_reason"));
     }
 
     #[test]

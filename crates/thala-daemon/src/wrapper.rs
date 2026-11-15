@@ -130,6 +130,12 @@ pub fn run_wrapper(
                     &mut stderr_log,
                 )?;
             build_runner = Some((artifacts, build_succeeded, artifacts_verified));
+            let scope_path = runtime_dir.join("gate-scope.json");
+            if scope_path.exists() {
+                let scope: serde_json::Value = crate::envelope_io::read_json(scope_path)?;
+                collected.payload = Some(serde_json::json!({"gate_scope": scope}));
+            }
+
             (exit, timed_out, count)
         }
         LaunchKind::Gate {

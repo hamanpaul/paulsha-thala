@@ -3058,7 +3058,11 @@ fn bootstrap_gates(
             .required_environment
             .lines()
             .any(|line| line.trim() == "runner=cargo-test")
-            && crate::gate_runner::split_cargo_test_args(&gate.how_to_execute).is_err()
+            && crate::gate_runner::validate_cargo_test_definition(
+                &gate.how_to_execute,
+                &gate.required_environment,
+            )
+            .is_err()
         {
             eprintln!("gate 命令無法由 runner 忠實執行：{path}");
             continue;

@@ -1,8 +1,8 @@
 {
   "id": "unit",
-  "revision": 1,
-  "how_to_execute": "cargo test --workspace --locked --lib --bins --tests",
-  "required_environment": "runner=cargo-test",
+  "revision": 2,
+  "how_to_execute": "cargo test --locked --lib --bins --tests",
+  "required_environment": "runner=cargo-test\nscope=changed-crates",
   "evidence_surfaces": [
     "work_diff",
     "spec"

@@ -334,6 +334,107 @@ pub fn validate_plan_against_gates(
     }
 }
 
+/// R47: repo ship gates apply only when shipping is authorized. Explicit spec gates
+/// remain mandatory even for a claim without ship permission; gate provenance is unchanged.
+pub fn applicable_plan_gates<'a>(
+    gates: &'a [Gate],
+    auth: &Authorization,
+    spec: &Spec,
+) -> Vec<&'a Gate> {
+    let ship = auth
+        .allowed_git_operations
+        .contains(&GitOperationKind::FormShipCandidate)
+        || auth
+            .allowed_git_operations
+            .contains(&GitOperationKind::Merge);
+    let ship_required = ship_required_gate_ids(gates);
+    gates
+        .iter()
+        .filter(|gate| {
+            ship || !ship_required.contains(&gate.id) || spec.acceptance_criteria.iter().any(|ac| {
+        matches!(&ac.verification, VerificationKind::MachineGate { gate: id } if id == &gate.id)
+    })
+        })
+        .collect()
+}
+
+/// Authorization comes from persisted claim facts, never from the proposed plan.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_plan_for_authorization(
+    plan: &Plan,
+    previous: Option<&Plan>,
+    gates: &[Gate],
+    sources: &BTreeMap<GateIdentity, CommitId>,
+    on_target: &dyn Fn(&CommitId) -> bool,
+    skills: &SkillListSnapshot,
+    spec: &Spec,
+    workflow: &Workflow,
+    auth: &Authorization,
+) -> Result<(), Vec<PlanValidationError>> {
+    let applicable = applicable_plan_gates(gates, auth, spec)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    validate_plan_against_gates(
+        plan,
+        previous,
+        &applicable,
+        sources,
+        on_target,
+        skills,
+        spec,
+        workflow,
+    )
+}
+
+/// Expand a declarative role's multiplicity into stable stage IDs without changing
+/// workflow identity or introducing execution state. Legacy single-stage plans remain valid.
+pub fn producer_stage_ids(workflow: &Workflow, name: &str) -> Vec<StageId> {
+    use crate::workflow::{KindParams, ProducerOutput};
+    let Some(role) = workflow.producers.iter().find(|role| role.name == name) else {
+        return Vec::new();
+    };
+    let (output, required) = match workflow.params {
+        KindParams::CrossValidation {
+            required_independent_reviews,
+            ..
+        } => (ProducerOutput::Review, required_independent_reviews),
+        KindParams::GenerateSelect { generators, .. } => (ProducerOutput::Candidate, generators),
+        _ => return vec![StageId::from(name)],
+    };
+    let roles = workflow
+        .producers
+        .iter()
+        .filter(|role| role.output == output)
+        .collect::<Vec<_>>();
+    let count = if role.output == output && roles.first().is_some_and(|first| first.name == name) {
+        usize::from(required)
+            .saturating_sub(roles.len())
+            .saturating_add(1)
+    } else {
+        1
+    };
+    let mut ids = vec![StageId::from(name)];
+    let mut index = 2;
+    while ids.len() < count {
+        let id = format!("{name}-{index}");
+        if !workflow.producers.iter().any(|role| role.name == id) {
+            ids.push(StageId::from(id));
+        }
+        index += 1;
+    }
+    ids
+}
+
+/// A cross-validation role's expanded stages produce evidence for the same criterion.
+pub fn review_stage_serves(workflow: &Workflow, mapped: &StageId, actual: &StageId) -> bool {
+    mapped == actual
+        || (matches!(
+            workflow.params,
+            crate::workflow::KindParams::CrossValidation { .. }
+        ) && producer_stage_ids(workflow, mapped.as_ref()).contains(actual))
+}
+
 pub fn validate_plan_review(
     plan: &Plan,
     auth: &Authorization,

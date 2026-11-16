@@ -38,7 +38,7 @@ use thala_domain::job::{
 };
 use thala_domain::judgment::Judgment;
 use thala_domain::plan::{
-    validate_plan, validate_plan_against_gates, validate_plan_review, Plan, PlanValidation,
+    validate_plan, validate_plan_for_authorization, validate_plan_review, Plan, PlanValidation,
 };
 use thala_domain::preparation::Preparation;
 use thala_domain::projection::{
@@ -2768,7 +2768,7 @@ fn validate_plan_for_adoption_tx(
     let skills = crate::facts::load_skill_list_by_digest(tx, &skill_digest)?.ok_or_else(|| {
         StoreError::InvalidData("plan adoption skill_list snapshot 不存在".into())
     })?;
-    validate_plan_against_gates(
+    validate_plan_for_authorization(
         plan,
         previous.as_ref(),
         &gates,
@@ -2777,6 +2777,7 @@ fn validate_plan_for_adoption_tx(
         &skills,
         &spec,
         &workflow,
+        &authorization,
     )
     .map_err(|errors| StoreError::InvalidData(format!("plan 與 gates 不符：{errors:?}")))?;
     let review = review_id

@@ -1826,7 +1826,7 @@ pub(crate) fn build_evidence(
                     matches!(criterion.verification, VerificationKind::Review { .. })
                         && matches!(
                             plan.acceptance_mapping.get(&criterion.id),
-                            Some(AcceptanceProducer::Stage(stage_id)) if stage_id == &stage.id
+                            Some(AcceptanceProducer::Stage(stage_id)) if thala_domain::plan::review_stage_serves(&facts.workflow, stage_id, &stage.id)
                         )
                 })
                 .map(|criterion| criterion.id.clone())

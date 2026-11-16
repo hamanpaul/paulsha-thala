@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正無 ship 授權 coverage 被 repo ship-required gate 阻擋的問題；planner 依 workflow 展開獨立 review 與 generator stages，接通 domain 派工與 evidence 收取。一般 ship gate／低風險採納／Done 契約保留，無 schema／migration 或 gate 定義變更（R47）。
+
 - 修正 Plan review 在 independence=None 時允許 planner 自審的漏洞；一律排除原模型，再套用更嚴獨立性。無 reviewer 時提供可查詢、可經授權更新恢復的受阻原因。低風險及未要求 review 的採納恢復 d138f8d 原路徑，新原子交易只供高風險且要求 review 使用；本機 test gate 啟用 test-support 並保留完整輸出，確保 M4 planner 中斷回歸實際執行（R44 增量修正）。
 
 - 補齊高風險 Plan 的獨立 reviewer 派工、精確 Plan subject 輸出契約、Fail 後同模型修訂與有界 retry；review Pass 才以單一交易寫採納 decision，重啟可冪等前進至 build。保留 review 守衛與 M1～M4 期望，無 schema／migration 或 protocol／wire 變更（R44）。

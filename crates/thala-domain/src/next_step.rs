@@ -32,8 +32,8 @@ use crate::judgment::{
 use crate::merge_queue::MergeQueueEvent;
 use crate::persona::Persona;
 use crate::plan::{
-    validate_plan, validate_plan_against_gates, validate_plan_review, AcceptanceProducer, GatePin,
-    Plan, PlanValidation, Stage, StageInput, StageOutput,
+    validate_plan, validate_plan_for_authorization, validate_plan_review, AcceptanceProducer,
+    GatePin, Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
 use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview};
 use crate::resource::{decide_availability, AvailabilityDecision};
@@ -2696,7 +2696,7 @@ pub(crate) fn check_definitions(
                     }
                     None => true,
                 };
-                if validate_plan_against_gates(
+                if validate_plan_for_authorization(
                     plan,
                     // §13.8 wp5-dev-06：ClaimFacts 只有現行 plan，domain 的 previous 傳 None；
                     // 相對前一版的 GatePinDowngradeUnflagged 由 store `adopt_plan` 在採信時驗。
@@ -2707,6 +2707,7 @@ pub(crate) fn check_definitions(
                     skills,
                     &facts.spec,
                     &facts.workflow,
+                    &facts.authorization,
                 )
                 .is_err()
                 {
@@ -3387,6 +3388,8 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 .producers
                 .iter()
                 .filter(|role| role.output == crate::workflow::ProducerOutput::Candidate)
+                .flat_map(|role| crate::plan::producer_stage_ids(&facts.workflow, &role.name))
+                .filter_map(|id| plan.stages.iter().find(|stage| stage.id == id))
                 .collect::<Vec<_>>();
             let complete_roles = generator_roles
                 .iter()
@@ -3398,7 +3401,7 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                         facts
                             .jobs
                             .iter()
-                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                            .any(|job| &job.r#ref == origin && job.stage == role.id)
                     })
                 })
                 .count();
@@ -3412,13 +3415,13 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                         facts
                             .jobs
                             .iter()
-                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                            .any(|job| &job.r#ref == origin && job.stage == role.id)
                     })
                 }) {
-                    let stage = plan.stages.iter().find(|stage| stage.id.0 == role.name);
+                    let stage = plan.stages.iter().find(|stage| stage.id == role.id);
                     return Some((
                         vec![Producer::Stage {
-                            stage: StageId::from(role.name.as_str()),
+                            stage: role.id.clone(),
                             input: stage
                                 .and_then(|stage| stage.inputs.first())
                                 .cloned()
@@ -4464,6 +4467,35 @@ fn find_producers_inner(
                 diagnostics,
             );
         }
+    }
+
+    // R47: a completed non-shipping root claim must not enter the merge queue.
+    // Done still requires genuine merge receipts; the main agent owns explicit rejection.
+    if facts.spawn_record.is_none()
+        && !facts
+            .authorization
+            .allowed_git_operations
+            .contains(&GitOperationKind::FormShipCandidate)
+        && !facts
+            .authorization
+            .allowed_git_operations
+            .contains(&GitOperationKind::Merge)
+        && criteria_all_satisfied(facts, evaluations)
+    {
+        producers.push(Producer::Ask(Question::ResolveBlocked(
+            BlockedReason::NoLegalPath {
+                diagnostics: vec![Diagnostic::ResourcePolicy(
+                    "驗收標準已滿足；授權不含 ship 操作，請主 agent 決定結案".into(),
+                )],
+            },
+        )));
+        return (
+            producers,
+            queue_event,
+            derived_approval,
+            judgments,
+            diagnostics,
+        );
     }
 
     if facts.merge_queue.position.is_none() {
@@ -6861,6 +6893,32 @@ fn producers_for_criterion(
                     reason: ProduceReason::Initial,
                 }];
             };
+            let stage = if matches!(facts.workflow.params, KindParams::CrossValidation { .. })
+                && stage.outputs.contains(&StageOutput::Review)
+            {
+                let (inadmissible, _) = pending_result_evidence_admissibility(facts, reconciled);
+                let reviews = reviewer_evidence_for_current_criterion(
+                    facts,
+                    reconciled,
+                    criterion,
+                    &inadmissible,
+                );
+                crate::plan::producer_stage_ids(&facts.workflow, stage.id.as_ref())
+                    .iter()
+                    .filter_map(|id| plan.stages.iter().find(|stage| &stage.id == id))
+                    .find(|stage| {
+                        !reviews.iter().any(|e| {
+                            matches!(e.verdict, EvidenceVerdict::Pass)
+                                && facts
+                                    .jobs
+                                    .iter()
+                                    .any(|job| job.r#ref == e.origin && job.stage == stage.id)
+                        })
+                    })
+                    .unwrap_or(stage)
+            } else {
+                stage
+            };
             vec![Producer::Stage {
                 stage: stage.id.clone(),
                 input: preferred_stage_input(stage),
@@ -7433,7 +7491,7 @@ fn model_independent_for_stage(
                     .plan
                     .as_ref()
                     .and_then(|plan| plan.acceptance_mapping.get(&criterion.id)),
-                Some(AcceptanceProducer::Stage(mapped_stage)) if mapped_stage == &stage.id
+                Some(AcceptanceProducer::Stage(mapped_stage)) if crate::plan::review_stage_serves(&facts.workflow, mapped_stage, &stage.id)
             )
         })
         .filter(|criterion| {

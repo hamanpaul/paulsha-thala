@@ -334,59 +334,6 @@ pub fn validate_plan_against_gates(
     }
 }
 
-/// R47: repo ship gates apply only when shipping is authorized. Explicit spec gates
-/// remain mandatory even for a claim without ship permission; gate provenance is unchanged.
-pub fn applicable_plan_gates<'a>(
-    gates: &'a [Gate],
-    auth: &Authorization,
-    spec: &Spec,
-) -> Vec<&'a Gate> {
-    let ship = auth
-        .allowed_git_operations
-        .contains(&GitOperationKind::FormShipCandidate)
-        || auth
-            .allowed_git_operations
-            .contains(&GitOperationKind::Merge);
-    let ship_required = ship_required_gate_ids(gates);
-    gates
-        .iter()
-        .filter(|gate| {
-            ship || !ship_required.contains(&gate.id) || spec.acceptance_criteria.iter().any(|ac| {
-        matches!(&ac.verification, VerificationKind::MachineGate { gate: id } if id == &gate.id)
-    })
-        })
-        .collect()
-}
-
-/// Authorization comes from persisted claim facts, never from the proposed plan.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_plan_for_authorization(
-    plan: &Plan,
-    previous: Option<&Plan>,
-    gates: &[Gate],
-    sources: &BTreeMap<GateIdentity, CommitId>,
-    on_target: &dyn Fn(&CommitId) -> bool,
-    skills: &SkillListSnapshot,
-    spec: &Spec,
-    workflow: &Workflow,
-    auth: &Authorization,
-) -> Result<(), Vec<PlanValidationError>> {
-    let applicable = applicable_plan_gates(gates, auth, spec)
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    validate_plan_against_gates(
-        plan,
-        previous,
-        &applicable,
-        sources,
-        on_target,
-        skills,
-        spec,
-        workflow,
-    )
-}
-
 /// Expand a declarative role's multiplicity into stable stage IDs without changing
 /// workflow identity or introducing execution state. Legacy single-stage plans remain valid.
 pub fn producer_stage_ids(workflow: &Workflow, name: &str) -> Vec<StageId> {

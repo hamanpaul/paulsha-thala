@@ -23,17 +23,6 @@ fn step(facts: &ClaimFacts) -> NextStep {
     }
 }
 
-fn no_ship(step: &NextStep) {
-    assert!(step.trace.queue_event.is_none());
-    assert!(!step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::GitOperation(
-            thala_domain::next_step::GitOperationIntent::FormShipCandidate { .. }
-                | thala_domain::next_step::GitOperationIntent::Merge(_)
-        )
-    )));
-}
-
 fn candidate(facts: &mut ClaimFacts, stage: &str, index: u64) -> Candidate {
     let sample = ClaimFactsBuilder::development_m3()
         .accepted_candidate(&format!("r47-{index}"), "T0")
@@ -67,6 +56,46 @@ fn candidate(facts: &mut ClaimFacts, stage: &str, index: u64) -> Candidate {
     );
     facts.jobs.push(job);
     facts.candidates.push(c.clone());
+    facts
+        .candidate_refs
+        .push(thala_domain::candidate::CandidateRefRecord {
+            claim: facts.claim.id.clone(),
+            candidate: c.id.clone(),
+            ref_name: format!("refs/thala/candidates/r50-{index}"),
+            created_by: format!("r50-ref-{index}").into(),
+            recycled_by: None,
+            retain_until_unix: None,
+        });
+    // Mirror Core's successful candidate-ref operation before checkout-dependent jobs.
+    facts
+        .git_operations
+        .push(thala_domain::git_operation::GitOperation {
+            id: format!("r50-ref-{index}").into(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(
+                format!(
+                    "candidate-{}",
+                    thala_domain::digest::Digest::of(&c.identity)
+                )
+                .into(),
+            ),
+            expected_target: None,
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            candidate: Some(c.id.clone()),
+            child_candidate: None,
+            requested_seq: Seq(index),
+            result: Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                archive: None,
+                completed_seq: Seq(index + 1),
+                resync: None,
+            }),
+        });
     c
 }
 
@@ -116,44 +145,18 @@ fn review(
     facts.evidence.push(evidence);
 }
 
-fn reject_after_evidence(facts: &mut ClaimFacts) {
-    let reason =
-        thala_domain::ids::NonEmptyString::new("coverage 驗收完成，依無 ship 授權明確結案")
-            .unwrap();
-    let decision = Decision {
-        id: "r47-close".into(),
-        claim: Some(facts.claim.id.clone()),
-        kind: DecisionKind::Reject {
-            reason: reason.clone(),
-        },
-        seq: Seq(200),
-    };
-    facts.decisions.push(decision.clone());
-    facts.claim.closure = Some(Closure::Reject {
-        reason,
-        decided_by: decision.id,
-    });
-    assert!(matches!(
-        derive_next_step(facts, &facts_git_for_test(facts), &DeterministicFallback),
-        Derivation::Close(Closure::Reject { .. })
-    ));
-    assert!(facts.ship_candidates.is_empty());
-}
-
 #[test]
-fn m5_r47_cross_domain_plan_build_two_independent_reviews_to_explicit_closure() {
+fn m5_r50_cross_domain_two_independent_reviews_ship_merge_to_done() {
     let mut facts = coverage("cross_validation");
-    facts.merge_queue.position = None;
-    facts.merge_queue.is_head = false;
+    facts.merge_queue.position = Some(0);
+    facts.merge_queue.is_head = true;
     let initial = step(&facts);
-    no_ship(&initial);
     assert!(initial
         .actions()
         .iter()
         .any(|a| matches!(a, NextAction::ReadyJob(j) if j.stage.as_ref() == "build")));
     let c = candidate(&mut facts, "build", 1);
     let first = step(&facts);
-    no_ship(&first);
     assert!(
         first
             .actions()
@@ -167,7 +170,6 @@ fn m5_r47_cross_domain_plan_build_two_independent_reviews_to_explicit_closure() 
     model.model = "r47-independent".into();
     facts.authorization.allowed_agent_models.push(model.clone());
     let second = step(&facts);
-    no_ship(&second);
     assert!(second
         .trace
         .criteria
@@ -176,35 +178,25 @@ fn m5_r47_cross_domain_plan_build_two_independent_reviews_to_explicit_closure() 
     assert!(second.actions().iter().any(|a| matches!(a, NextAction::ReadyJob(j) if j.stage.as_ref() == "review-2" && j.agent_model == model)), "{second:#?}");
     review(&mut facts, &c, "review-2", model, 2);
     let completed = step(&facts);
-    no_ship(&completed);
     assert!(
         completed
             .trace
             .criteria
             .iter()
+            .filter(|c| c.id.as_ref() == "AC-1")
             .all(|c| matches!(c.verdict, CriterionVerdict::Satisfied { .. })),
         "{completed:#?}"
     );
-    assert!(
-        completed.actions().iter().any(|a| matches!(
-            a,
-            NextAction::Blocked {
-                reason: thala_domain::next_step::BlockedReason::NoLegalPath { .. }
-            }
-        )),
-        "{completed:#?}"
-    );
-    reject_after_evidence(&mut facts);
+    ship_merge_to_done(facts, c);
 }
 
 #[test]
-fn m5_r47_generate_domain_three_generators_selection_to_explicit_closure() {
+fn m5_r50_generate_domain_three_generators_ship_selected_only_to_done() {
     let mut facts = coverage("generate_select");
-    facts.merge_queue.position = None;
-    facts.merge_queue.is_head = false;
+    facts.merge_queue.position = Some(0);
+    facts.merge_queue.is_head = true;
     for (index, stage) in ["gen", "gen-2", "gen-3"].into_iter().enumerate() {
         let next = step(&facts);
-        no_ship(&next);
         assert!(
             next.actions()
                 .iter()
@@ -214,12 +206,10 @@ fn m5_r47_generate_domain_three_generators_selection_to_explicit_closure() {
         candidate(&mut facts, stage, index as u64 + 1);
     }
     let next = step(&facts);
-    no_ship(&next);
     assert!(next.actions().iter().any(|a| matches!(a, NextAction::ReadyJob(j) if j.stage.as_ref() == "select" && j.input.seed_inputs.len() == 3)), "{next:#?}");
-    let selected = facts.candidates[0].clone();
+    let selected = facts.candidates[1].clone();
     review(&mut facts, &selected, "select", reviewer_model(), 1);
     let selection = step(&facts);
-    no_ship(&selection);
     assert!(selection.actions().iter().any(|a| matches!(a, NextAction::AskMainAgent(Question::SelectCandidate { considered, .. }) if considered.len() == 3)), "{selection:#?}");
     facts.decisions.push(Decision {
         id: "r47-selection".into(),
@@ -233,27 +223,20 @@ fn m5_r47_generate_domain_three_generators_selection_to_explicit_closure() {
         seq: Seq(150),
     });
     let completed = step(&facts);
-    no_ship(&completed);
     assert!(
         completed
             .trace
             .criteria
             .iter()
+            .filter(|c| c.id.as_ref() == "AC-1")
             .all(|c| matches!(c.verdict, CriterionVerdict::Satisfied { .. })),
         "{completed:#?}"
     );
-    reject_after_evidence(&mut facts);
+    ship_merge_to_done(facts, selected);
 }
 
 #[test]
 fn m5_r47_satisfy_domain_plan_gate_approval_merge_to_done_is_unchanged() {
-    use thala_domain::{
-        candidate::CandidateIdentity,
-        decision::FinalApproval,
-        git_operation::{ExpectedResult, GitOperation, GitOperationResult, MergeReceipt},
-        ship_candidate::{ShipCandidate, TargetTip},
-        snapshot::Snapshot,
-    };
     let mut facts = ClaimFactsBuilder::new("r47-satisfy")
         .accepted_candidate("r47-source", "T0")
         .queue_position(0, &[])
@@ -296,6 +279,17 @@ fn m5_r47_satisfy_domain_plan_gate_approval_merge_to_done_is_unchanged() {
     );
     facts.plan = Some(plan);
     let source = facts.candidates[0].clone();
+    ship_merge_to_done(facts, source);
+}
+
+fn ship_merge_to_done(mut facts: ClaimFacts, source: Candidate) {
+    use thala_domain::{
+        candidate::CandidateIdentity,
+        decision::FinalApproval,
+        git_operation::{ExpectedResult, GitOperation, GitOperationResult, MergeReceipt},
+        ship_candidate::{ShipCandidate, TargetTip},
+        snapshot::Snapshot,
+    };
     facts
         .candidate_touched_paths
         .insert(source.id.clone(), BTreeSet::from(["src/lib.rs".into()]));
@@ -318,20 +312,24 @@ fn m5_r47_satisfy_domain_plan_gate_approval_merge_to_done_is_unchanged() {
         before_ship.actions().iter().any(|a| matches!(
             a,
             NextAction::GitOperation(
-                thala_domain::next_step::GitOperationIntent::FormShipCandidate { .. }
-            )
+                thala_domain::next_step::GitOperationIntent::FormShipCandidate { source: selected, .. }
+            ) if selected == &source.id
         )),
         "{before_ship:#?}"
     );
     facts.ship_candidates.push(ship.clone());
     let integration = step(&facts);
     assert!(integration.actions().iter().any(|a| matches!(a, NextAction::ReadyJob(j) if j.input.ship_candidate_input.as_ref() == Some(&ship.id))), "{integration:#?}");
-    let mut evidence = facts
+    let sample = ClaimFactsBuilder::development_m3()
+        .accepted_candidate("gate-sample", "T0")
+        .build();
+    let mut evidence = sample
         .evidence
         .iter()
         .find(|e| matches!(e.producer, EvidenceProducer::Gate { .. }))
         .unwrap()
         .clone();
+    evidence.claim = facts.claim.id.clone();
     evidence.id = "r47-integration-pass".into();
     evidence.subject = EvidenceSubject::ShipCandidate(ship.id.clone());
     evidence.producer = EvidenceProducer::Gate {
@@ -372,7 +370,7 @@ fn m5_r47_satisfy_domain_plan_gate_approval_merge_to_done_is_unchanged() {
     assert!(
         merge.actions().iter().any(|a| matches!(
             a,
-            NextAction::GitOperation(thala_domain::next_step::GitOperationIntent::Merge(_))
+            NextAction::GitOperation(thala_domain::next_step::GitOperationIntent::Merge(binding)) if binding.source() == &source.id
         )),
         "{merge:#?}"
     );
@@ -437,7 +435,7 @@ fn m5_r47_satisfy_domain_plan_gate_approval_merge_to_done_is_unchanged() {
     );
     let done = derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback);
     assert!(
-        matches!(done, Derivation::Close(Closure::Done(_))),
+        matches!(done, Derivation::Close(Closure::Done(ref record)) if record.ship_candidate == ship.id),
         "{done:#?}"
     );
 }

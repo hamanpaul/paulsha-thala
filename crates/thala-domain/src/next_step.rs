@@ -32,8 +32,8 @@ use crate::judgment::{
 use crate::merge_queue::MergeQueueEvent;
 use crate::persona::Persona;
 use crate::plan::{
-    validate_plan, validate_plan_for_authorization, validate_plan_review, AcceptanceProducer,
-    GatePin, Plan, PlanValidation, Stage, StageInput, StageOutput,
+    validate_plan, validate_plan_against_gates, validate_plan_review, AcceptanceProducer, GatePin,
+    Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
 use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview};
 use crate::resource::{decide_availability, AvailabilityDecision};
@@ -2696,7 +2696,7 @@ pub(crate) fn check_definitions(
                     }
                     None => true,
                 };
-                if validate_plan_for_authorization(
+                if validate_plan_against_gates(
                     plan,
                     // §13.8 wp5-dev-06：ClaimFacts 只有現行 plan，domain 的 previous 傳 None；
                     // 相對前一版的 GatePinDowngradeUnflagged 由 store `adopt_plan` 在採信時驗。
@@ -2707,7 +2707,6 @@ pub(crate) fn check_definitions(
                     skills,
                     &facts.spec,
                     &facts.workflow,
-                    &facts.authorization,
                 )
                 .is_err()
                 {
@@ -4467,35 +4466,6 @@ fn find_producers_inner(
                 diagnostics,
             );
         }
-    }
-
-    // R47: a completed non-shipping root claim must not enter the merge queue.
-    // Done still requires genuine merge receipts; the main agent owns explicit rejection.
-    if facts.spawn_record.is_none()
-        && !facts
-            .authorization
-            .allowed_git_operations
-            .contains(&GitOperationKind::FormShipCandidate)
-        && !facts
-            .authorization
-            .allowed_git_operations
-            .contains(&GitOperationKind::Merge)
-        && criteria_all_satisfied(facts, evaluations)
-    {
-        producers.push(Producer::Ask(Question::ResolveBlocked(
-            BlockedReason::NoLegalPath {
-                diagnostics: vec![Diagnostic::ResourcePolicy(
-                    "驗收標準已滿足；授權不含 ship 操作，請主 agent 決定結案".into(),
-                )],
-            },
-        )));
-        return (
-            producers,
-            queue_event,
-            derived_approval,
-            judgments,
-            diagnostics,
-        );
     }
 
     if facts.merge_queue.position.is_none() {

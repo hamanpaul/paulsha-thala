@@ -13,10 +13,9 @@ fn coverage(kind: &str) -> ClaimFacts {
         _ => unreachable!(),
     })
     .unwrap();
-    facts
-        .spec
-        .acceptance_criteria
-        .retain(|ac| matches!(ac.verification, VerificationKind::Review { .. }));
+    facts.spec.acceptance_criteria.retain(|ac| {
+        ac.id.as_ref() == "AC-3" || matches!(ac.verification, VerificationKind::Review { .. })
+    });
     facts.spec.acceptance_criteria[0].id = "AC-1".into();
     facts.latest_spec = None;
     facts.claim.workflow = facts.workflow.identity();
@@ -30,9 +29,15 @@ fn coverage(kind: &str) -> ClaimFacts {
         .unwrap(),
     );
     facts.authorization.allowed_git_operations = BTreeSet::from([
+        GitOperationKind::FormShipCandidate,
+        GitOperationKind::Merge,
         GitOperationKind::CreateCandidateRef,
         GitOperationKind::DeleteBranch,
     ]);
+    // Match the managed repo: only unit and ship-required integration.
+    facts
+        .gates
+        .retain(|g| matches!(g.id.as_ref(), "unit" | "integration"));
     let gate = facts
         .gates
         .iter_mut()
@@ -48,7 +53,7 @@ fn coverage(kind: &str) -> ClaimFacts {
 }
 
 #[test]
-fn m5_r47_cross_plan_has_two_reviews_without_ship_gate_and_adopts() {
+fn m5_r50_cross_plan_has_two_reviews_and_ship_gate_and_adopts() {
     let facts = coverage("cross_validation");
     let plan = planner_skeleton(&facts);
     assert_eq!(
@@ -58,20 +63,20 @@ fn m5_r47_cross_plan_has_two_reviews_without_ship_gate_and_adopts() {
             .count(),
         2
     );
-    assert!(!plan
+    assert!(plan
         .gate_pins
         .iter()
         .any(|pin| pin.gate.as_ref() == "integration"));
-    assert!(!plan
+    assert!(plan
         .stages
         .iter()
         .any(|s| s.inputs.contains(&StageInput::ShipCandidate)));
     adopt_plan_revision_and_reload(&facts, &plan)
-        .expect("authorization-aware real SQLite adoption");
+        .expect("real SQLite adoption with ship-required integration");
 }
 
 #[test]
-fn m5_r47_generate_plan_has_three_generators_and_selector_and_adopts() {
+fn m5_r50_generate_plan_has_three_generators_and_selector_and_adopts() {
     let facts = coverage("generate_select");
     let plan = planner_skeleton(&facts);
     assert_eq!(
@@ -88,82 +93,13 @@ fn m5_r47_generate_plan_has_three_generators_and_selector_and_adopts() {
             .count(),
         1
     );
-    assert!(!plan
+    assert!(plan
         .gate_pins
         .iter()
         .any(|pin| pin.gate.as_ref() == "integration"));
     adopt_plan_revision_and_reload(&facts, &plan)
-        .expect("authorization-aware real SQLite adoption");
+        .expect("real SQLite adoption with ship-required integration");
 }
 
 #[path = "workflow.rs"]
 mod workflow;
-
-#[test]
-fn m5_r47_no_ship_does_not_pin_historical_ship_gate_revision() {
-    let mut facts = coverage("cross_validation");
-    let mut historical = facts
-        .gates
-        .iter()
-        .find(|g| g.id.as_ref() == "integration")
-        .unwrap()
-        .clone();
-    historical.revision = thala_domain::ids::GateRevision(0);
-    historical.ship_required = false;
-    facts.gates.push(historical);
-    assert!(!planner_skeleton(&facts)
-        .gate_pins
-        .iter()
-        .any(|p| p.gate.as_ref() == "integration"));
-}
-
-#[test]
-fn m5_r47_ship_authority_and_explicit_machine_criterion_keep_ship_gate_rules() {
-    let mut facts = coverage("cross_validation");
-    let no_ship_plan = planner_skeleton(&facts);
-    for operation in [GitOperationKind::Merge, GitOperationKind::FormShipCandidate] {
-        facts.authorization.allowed_git_operations.insert(operation);
-        let SnapshotBody::SkillList(skills) = &facts.snapshots[&SnapshotKind::SkillList].body
-        else {
-            unreachable!()
-        };
-        let errors = thala_domain::plan::validate_plan_for_authorization(
-            &no_ship_plan,
-            None,
-            &facts.gates,
-            &facts.gate_sources,
-            &|_| true,
-            skills,
-            &facts.spec,
-            &facts.workflow,
-            &facts.authorization,
-        )
-        .unwrap_err();
-        assert!(
-            errors.contains(&thala_domain::plan::PlanValidationError::ShipGateNotPinned(
-                "integration".into()
-            ))
-        );
-        assert!(errors.contains(
-            &thala_domain::plan::PlanValidationError::ShipGateWithoutCriterion(
-                "integration".into()
-            )
-        ));
-        facts
-            .authorization
-            .allowed_git_operations
-            .remove(&operation);
-    }
-    facts.spec.acceptance_criteria[0].verification = VerificationKind::MachineGate {
-        gate: "integration".into(),
-    };
-    let plan = planner_skeleton(&facts);
-    assert!(plan
-        .gate_pins
-        .iter()
-        .any(|p| p.gate.as_ref() == "integration"));
-    assert!(plan
-        .stages
-        .iter()
-        .any(|s| s.inputs.contains(&StageInput::ShipCandidate)));
-}

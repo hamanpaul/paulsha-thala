@@ -969,7 +969,10 @@ fn set_worktree_identity(
             }
         }
     }
-    own_private_tree(worktree, uid, core_gid)
+    // Only Git admin/object directories need group inheritance for atomic Git writes.
+    // Ordinary checkout directories must not turn a requested private 0700 output
+    // into 02700; keep their existing effective production permission contract.
+    own_private_tree_mode(worktree, uid, core_gid, 0o750)
 }
 
 // Git's explicit sharedRepository=0640 preserves group-read on files, but when it
@@ -999,6 +1002,10 @@ fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()>
 }
 
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    own_private_tree_mode(path, uid, gid, 0o2750)
+}
+
+fn own_private_tree_mode(path: &Path, uid: u32, gid: u32, directory_mode: u32) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         #[cfg(unix)]
@@ -1007,9 +1014,9 @@ pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()
     }
     best_effort_owner(path, uid, gid)?;
     if metadata.is_dir() {
-        set_mode(path, 0o2750)?;
+        set_mode(path, directory_mode)?;
         for entry in fs::read_dir(path)? {
-            own_private_tree(&entry?.path(), uid, gid)?;
+            own_private_tree_mode(&entry?.path(), uid, gid, directory_mode)?;
         }
     } else {
         #[cfg(unix)]

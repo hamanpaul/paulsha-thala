@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 將 E 的 setgid 範圍窄化為私有 Git admin／object 目錄，普通 checkout 目錄維持 0750，避免新建 0700 測試輸出繼承成 02700；保留原 0700 安全斷言與原始 cohort 範本。
+
 - 修正 hardened 容器未授予 CAP_FSETID 時，root 的 chmod 會靜默清除 Core group setgid：建立私有 Git／object 目錄時重用隔離子程序，以該 gid 設定並驗證 2750；父程序 credentials、容器 capabilities、wrapper 與 C6 不變，root regression 使用正式六項 capabilities。
 
 - T1 修正包保留 R50 workflow 展開；Plan review 由 Core 補缺漏 subject（不符仍拒收），依 R53 僅保留模型獨立性、不套 reviewer tier。gate Fail 將失敗測試與 panic 首行經 scrub 後寫入既有 findings_json（20 項／2KB），builder 修復 prompt 帶入前次 attempt 的 gate／review findings。UID worktree 預設 Git sharedRepository=0640 與 Core group setgid，預建私有 object fanout，避免 umask 077 commit 令 Core 失去 HEAD／index 與 object 讀權；保留 C6 與路徑隔離。無 schema／migration 或 gate 定義變更。

@@ -4425,6 +4425,8 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
 **E 彩排補強（2026-11-16）**：上述最初實驗使用 Docker 預設 capabilities，不能取代正式 hardened 設定驗收。正式容器只保留 CHOWN／DAC_OVERRIDE／FOWNER／KILL／SETGID／SETUID，沒有 FSETID；root 不屬 Core group 時，chmod 會靜默移除 setgid，導致原子重寫的 HEAD／index 仍落到 job gid。設定私有目錄時，重用既有 credential-isolated 子程序，以 root UID／目錄已綁定的 Core gid 執行 fchmod，並讀回確認 2750；父程序 credentials 不變，不新增 capability、不改既有量測函式或 wrapper／C6。root regression 必須在上述正式 capabilities 下執行，驗證父 credentials 不變、admin 與全部 fanout 的 setgid，以及 Core 解析非空 commit／其他 UID 與 symlink、外部 gitdir 拒絕。最初預設 capabilities 的綠燈不作最終真場資格。
 
+**E 範圍窄化（2026-11-16）**：setgid 僅供私有 Git admin／object namespace 的原子重寫繼承 Core gid，普通 checkout 目錄維持 0750。不得把普通工作目錄改為 2750，否則新建 mode 0700 的輸出繼承成 02700，破壞既有安全輸出驗證。相同 hardened root regression 同時驗普通 checkout 0750、job 新建私密輸出 0700，及 Git admin／全部 fanout 2750、Core 解析 commit；不放寬任何 0700 斷言。
+
 本次 J23 順序取代 R49／R50 的「合併後才開始建 image」：image 先從乾淨修正分支建好；bug claim 經 Thala merge 後核對 merged tree 等於 image 的 source tree，再正常 upgrade-image。若 target 新增其他內容使 tree 不同，重建相同 merged tree 的 image，不能略過比對。正式 rc_subset PASS 才恢復提交。彩排使用原 RC seed → side ref bug claim（H／S、AC-3）經 Thala merge → upgrade-image → 正式 v4c 範本（只換 ID prefix／移除 measurement_freeze）及 Copilot coverage 到 Done；Vertex 可用時加 Argon。issue 36 留後續版本。
 
 

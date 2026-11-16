@@ -120,6 +120,26 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
             0o2750
         );
     }
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o7777,
+        0o750
+    );
+    let private_output = target.join("private-output");
+    assert!(command(
+        TEST_JOB_UID,
+        TEST_JOB_GID,
+        &[
+            "python3",
+            "-I",
+            "-c",
+            "import os,sys;os.mkdir(sys.argv[1],0o700)",
+            private_output.to_str().unwrap(),
+        ]
+    ));
+    assert_eq!(
+        private_output.metadata().unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
     fn readable_seed(path: &Path) {
         let metadata = path.symlink_metadata().unwrap();
         assert!(!metadata.file_type().is_symlink());

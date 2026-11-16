@@ -7,3 +7,5 @@ T1 修正包（B～E）：Core 綁定缺漏的 Plan review subject；R53 Plan re
 E 補強：明確 0640 模式下 Git 新建 object fanout 會清掉 setgid；Container 租約建立前預建 256 fanout 與 pack／info 的 Core group setgid 目錄，root regression 用 Core 實際解析 commit object。Local ownership 維持原路徑。
 
 E 真場補強：正式容器無 CAP_FSETID，root 直接 chmod 會靜默清除異 group 目錄的 setgid。建立時以既有隔離子程序的 root UID／目標 gid 設定並讀回驗證模式；不新增 capability，不改父程序 credentials 或量測。root regression 使用與正式相同的六項 capabilities，檢查私有 admin、object fanout、非空 commit、Core 解析與拒絕邊界。
+
+E 範圍窄化：只對私有 Git admin／objects 保留 setgid；普通 checkout 目錄 0750，新增 0700 輸出仍為 0700。補相同 hardened capabilities 下先紅後綠 regression，不改 fixture／安全斷言或原始 cohort。

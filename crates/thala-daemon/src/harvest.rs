@@ -1689,6 +1689,7 @@ fn fill_gate_findings(
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
         let mut panic_message = false;
+        let mut pem_end = None;
         loop {
             bytes.clear();
             match Read::take(&mut reader, 64 * 1024).read_until(b'\n', &mut bytes) {
@@ -1711,11 +1712,12 @@ fn fill_gate_findings(
             }
             let line = String::from_utf8_lossy(&bytes);
             let line = line.trim();
+            let scrubbed = crate::feedback::scrub_stream(line, &scrub_environment, &mut pem_end);
             let is_test = line.starts_with("test ") && line.ends_with(" FAILED");
             let is_panic = line.contains("panicked at ");
             let message = panic_message && !line.is_empty();
             if is_test || is_panic || message {
-                let mut id = crate::feedback::scrub(line, &scrub_environment);
+                let mut id = scrubbed;
                 crate::feedback::truncate(&mut id, 512);
                 let finding = Finding {
                     id,
@@ -6625,6 +6627,242 @@ mod tests {
         let mut pass = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
         fill_gate_findings(Some(&mut pass), &launch, logs.path(), &BTreeMap::new());
         assert_eq!(pass.verdict, EvidenceVerdict::Pass);
+    }
+
+    fn fixpkg_repair_prompt(facts: &mut thala_domain::facts::ClaimFacts, job: &Job) -> String {
+        let mut builder = job.clone();
+        builder.r#ref = match &facts.candidates[0].lineage.origin {
+            CandidateOrigin::JobOutput(job) => job.clone(),
+            _ => panic!("fixture requires original builder candidate"),
+        };
+        builder.stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.persona == Persona::Builder)
+            .unwrap()
+            .id
+            .clone();
+        builder.persona = Persona::Builder;
+        builder.state = thala_domain::job::JobState::Terminal { collected: true };
+        facts.jobs.push(builder.clone());
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == builder.stage)
+            .unwrap();
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, facts, stage);
+        prompt
+    }
+
+    #[test]
+    fn m5_fixpkg_review_pem_entire_body_scrubbed_in_findings_and_prompt() {
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        for newline in ["\n", "\\n", "\\r\\n"] {
+            for terminated in [false, true] {
+                let body = "SYNTHETIC_PEM_BODY_SENTINEL";
+                // Looks like diagnostics to ensure multiline stream parsing cannot leak it.
+                let pem = format!("{begin}{newline}test {body} ... FAILED{newline}thread '{body}' panicked at sentinel.rs:1:1:{newline}{}",
+                    if terminated { end.as_str() } else { "" });
+                let (mut facts, job, launch, mut result) =
+                    gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+                result.terminal_exit = Some(101);
+                let logs = tempfile::tempdir().unwrap();
+                fs::write(logs.path().join("stdout.log"), format!(
+                    "test pem_failure ... FAILED\nthread 'pem_failure' panicked at fixture.rs:1:2:\n{pem}\n")).unwrap();
+                let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+                fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+                let findings = serde_json::to_string(&evidence.verdict).unwrap();
+                assert!(findings.contains("pem_failure"));
+                assert!(!findings.contains(body), "PEM body leaked into findings");
+                // Reviewer findings are structured input, bypassing gate-log scrubbing.
+                let mut review = evidence.clone();
+                review.id = "pem-review".into();
+                review.producer = EvidenceProducer::Reviewer { round: 1 };
+                review.verdict = EvidenceVerdict::Fail {
+                    findings: vec![Finding {
+                        id: pem,
+                        disposition: thala_domain::evidence::FindingDisposition::Repair,
+                    }],
+                };
+                facts.evidence.extend([evidence, review]);
+                let prompt = fixpkg_repair_prompt(&mut facts, &job);
+                assert!(prompt.contains("pem_failure"));
+                assert!(
+                    !prompt.contains(body),
+                    "PEM body leaked into builder prompt"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_credentials_scrubbed_in_findings_and_prompt() {
+        let credentials = [
+            ["sk-", &"S".repeat(48)].concat(),
+            ["ghp_", &"H".repeat(40)].concat(),
+            ["github_pat_", &"P".repeat(82)].concat(),
+            ["AIza", &"A".repeat(35)].concat(),
+            ["AQ.", &"Q".repeat(80)].concat(),
+        ];
+        for credential in credentials {
+            let (mut facts, job, launch, mut result) =
+                gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+            result.terminal_exit = Some(101);
+            let logs = tempfile::tempdir().unwrap();
+            fs::write(
+                logs.path().join("stdout.log"),
+                format!("thread 'credential_failure' panicked at fixture.rs:1:2: {credential}\n"),
+            )
+            .unwrap();
+            let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+            assert!(
+                !serde_json::to_string(&evidence.verdict)
+                    .unwrap()
+                    .contains(&credential),
+                "credential leaked into findings"
+            );
+            let mut review = evidence.clone();
+            review.id = "credential-review".into();
+            review.producer = EvidenceProducer::Reviewer { round: 1 };
+            review.verdict = EvidenceVerdict::Fail {
+                findings: vec![Finding {
+                    id: format!("review: {credential}"),
+                    disposition: thala_domain::evidence::FindingDisposition::Repair,
+                }],
+            };
+            facts.evidence.extend([evidence, review]);
+            let prompt = fixpkg_repair_prompt(&mut facts, &job);
+            assert!(
+                !prompt.contains(&credential),
+                "credential leaked into builder prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_resync_and_ship_failures_reach_latest_builder_only() {
+        use thala_domain::candidate::{Candidate, CandidateIdentity, Lineage};
+        let (mut facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], true);
+        result.terminal_exit = Some(101);
+        let original = facts.candidates[0].clone();
+        let mut acceptance = original.accepted.clone().unwrap();
+        acceptance.by_job = None;
+        acceptance.by_operation = Some("resync-operation".into());
+        let child = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: "resync-tree".into(),
+                base: "resync-base".into(),
+                work_diff: "resync-diff".into(),
+            },
+            original.spec_version,
+            Lineage {
+                parent: Some(original.id.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: original.id.clone(),
+                    new_base: "resync-base".into(),
+                },
+            },
+            Some(acceptance),
+        );
+        facts.candidates.push(child.clone());
+        facts.ship_candidates[0].source = child.id.clone();
+        let mut gate = build_evidence(&facts, &job, &launch, &result).unwrap();
+        let failure = |id: &str| EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: id.into(),
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        };
+        gate.subject = EvidenceSubject::Candidate(child.id.clone());
+        gate.verdict = failure("resync-unit-failure");
+        let mut review = gate.clone();
+        review.id = "resync-review".into();
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.verdict = failure("resync-review-failure");
+        let mut ship = gate.clone();
+        ship.id = "resync-ship".into();
+        ship.subject = EvidenceSubject::ShipCandidate(facts.ship_candidates[0].id.clone());
+        ship.verdict = failure("resync-ship-gate-failure");
+        facts.evidence.extend([gate, review, ship]);
+        let prompt = fixpkg_repair_prompt(&mut facts, &job);
+        for expected in [
+            "resync-unit-failure",
+            "resync-review-failure",
+            "resync-ship-gate-failure",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected}");
+        }
+        let source_job = facts.jobs.last().unwrap().clone();
+        for invalid in [
+            "other-claim",
+            "other-stage",
+            "new-attempt",
+            "unaccepted",
+            "wrong-parent",
+            "cycle",
+            "imported",
+            "foreign-ship",
+        ] {
+            let mut bad = facts.clone();
+            match invalid {
+                "other-claim" => bad.candidates[0].claim = "foreign-claim".into(),
+                "other-stage" => {
+                    for j in &mut bad.jobs {
+                        j.stage = "foreign-stage".into();
+                    }
+                }
+                "new-attempt" => {
+                    let mut newer = source_job.clone();
+                    newer.r#ref.attempt += 1;
+                    bad.jobs.push(newer);
+                }
+                "unaccepted" => bad.candidates[1].accepted = None,
+                "wrong-parent" => {
+                    bad.candidates[1].lineage.parent = Some("unrelated-parent".into())
+                }
+                "cycle" => {
+                    let id = bad.candidates[1].id.clone();
+                    bad.candidates[1].lineage.parent = Some(id.clone());
+                    bad.candidates[1].lineage.origin = CandidateOrigin::Resync {
+                        from: id,
+                        new_base: "resync-base".into(),
+                    };
+                }
+                "imported" => bad.candidates[1].lineage.origin = CandidateOrigin::Imported,
+                "foreign-ship" => {
+                    bad.ship_candidates[0].claim = "foreign-claim".into();
+                }
+                _ => unreachable!(),
+            }
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.id == source_job.stage)
+                .unwrap();
+            let mut prompt = String::new();
+            crate::launch::r44_test_prompt(&mut prompt, &bad, stage);
+            assert!(
+                !prompt.contains("resync-ship-gate-failure"),
+                "crossed {invalid}"
+            );
+            if invalid != "foreign-ship" {
+                assert!(!prompt.contains("resync-unit-failure"), "crossed {invalid}");
+            }
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正修復回饋的 PEM 整區塊遮蔽（實際／跳脫換行與缺尾均涵蓋）與 AQ. 憑證遮蔽；沿已採信 Resync lineage 綁定最近 builder attempt 的 gate／review／ship Fail，維持 claim／stage 邊界。新增合成資料先紅後綠 regression，無 schema／migration 或 gate 定義變更。
+
 - 將 E 的 setgid 範圍窄化為私有 Git admin／object 目錄，普通 checkout 目錄維持 0750，避免新建 0700 測試輸出繼承成 02700；保留原 0700 安全斷言與原始 cohort 範本。
 
 - 修正 hardened 容器未授予 CAP_FSETID 時，root 的 chmod 會靜默清除 Core group setgid：建立私有 Git／object 目錄時重用隔離子程序，以該 gid 設定並驗證 2750；父程序 credentials、容器 capabilities、wrapper 與 C6 不變，root regression 使用正式六項 capabilities。

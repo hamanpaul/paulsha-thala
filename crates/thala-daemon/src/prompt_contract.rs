@@ -187,11 +187,45 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     }
 }
 
+/// Follow only accepted resync edges, stopping at the nearest builder output. Do not
+/// traverse a job's input/parent: that would mix older attempts or producer stages.
+fn feedback_from_attempt(
+    candidate: &thala_domain::candidate::Candidate,
+    facts: &ClaimFacts,
+    previous: &thala_domain::job::JobRef,
+) -> bool {
+    use thala_domain::candidate::CandidateOrigin;
+    let mut cursor = candidate;
+    let mut visited = BTreeSet::new();
+    loop {
+        if cursor.claim != facts.claim.id || !visited.insert(&cursor.id) {
+            return false;
+        }
+        let Some(accepted) = cursor.accepted.as_ref() else {
+            return false;
+        };
+        match &cursor.lineage.origin {
+            CandidateOrigin::JobOutput(job) => {
+                return job == previous && accepted.by_job.as_ref() == Some(job);
+            }
+            CandidateOrigin::Resync { from, .. }
+                if cursor.lineage.parent.as_ref() == Some(from)
+                    && accepted.by_operation.is_some() =>
+            {
+                let Some(parent) = facts.candidates.iter().find(|c| &c.id == from) else {
+                    return false;
+                };
+                cursor = parent;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Bind feedback to the latest collected builder attempt and its candidates only. Older
 /// attempts and other claims/stages must never supply repair instructions for this launch.
 fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     use thala_domain::{
-        candidate::CandidateOrigin,
         evidence::{EvidenceSubject, EvidenceVerdict},
         job::JobState,
     };
@@ -226,15 +260,12 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     let candidates: BTreeSet<_> = facts
         .candidates
         .iter()
-        .filter(|c| {
-            c.claim == facts.claim.id
-                && c.lineage.origin == CandidateOrigin::JobOutput(previous.r#ref.clone())
-        })
+        .filter(|c| feedback_from_attempt(c, facts, &previous.r#ref))
         .map(|c| &c.id)
         .collect();
     let feedback: Vec<_> = facts.evidence.iter().filter(|e| e.accepted && e.claim == facts.claim.id && matches!(e.verdict, EvidenceVerdict::Fail { .. }) && match &e.subject {
         EvidenceSubject::Candidate(id) => candidates.contains(id),
-        EvidenceSubject::ShipCandidate(id) => facts.ship_candidates.iter().any(|s| &s.id == id && candidates.contains(&s.source)),
+        EvidenceSubject::ShipCandidate(id) => facts.ship_candidates.iter().any(|s| s.claim == facts.claim.id && &s.id == id && candidates.contains(&s.source)),
         _ => false,
     }).map(|e| serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":e.verdict})).collect();
     if feedback.is_empty() {

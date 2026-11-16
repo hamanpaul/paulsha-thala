@@ -346,3 +346,145 @@ fn m5_fixpkg_e_rejects_symlink_pointer_and_external_gitdir() {
         assert_eq!(fs::read(&sentinel).unwrap(), b"do not change");
     }
 }
+
+#[test]
+#[ignore = "requires root, explicitly executed in the disposable permission container"]
+fn m5_fixpkg_e_core_created_ship_objects_are_readable_by_gate_uid() {
+    assert!(thala_daemon::platform::unix::is_root());
+    let runtime = TestRuntime::new_root_mode().unwrap();
+    fn seed_shared(path: &Path) {
+        let metadata = path.symlink_metadata().unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        thala_daemon::platform::unix::set_owner(path, TEST_CORE_UID, TEST_CORE_GID).unwrap();
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(if metadata.is_dir() { 0o755 } else { 0o444 }),
+        )
+        .unwrap();
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                seed_shared(&entry.unwrap().path());
+            }
+        }
+    }
+    seed_shared(&runtime.repo_dir.join(".git/objects"));
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    git.run_with_timeout(
+        ["config", "--local", "core.sharedRepository", "0640"],
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    let common_config = runtime.repo_dir.join(".git/config");
+    thala_daemon::platform::unix::set_owner(&common_config, TEST_CORE_UID, TEST_CORE_GID).unwrap();
+    fs::set_permissions(&common_config, fs::Permissions::from_mode(0o644)).unwrap();
+    // Core writes a fresh ship commit after candidate gates; inherited private shared
+    // mode must not leave that approved shared object unreadable to a later gate UID.
+    let created = Command::new("/usr/bin/setpriv").args([
+        "--clear-groups", "--reuid", &TEST_CORE_UID.to_string(),
+        "--regid", &TEST_CORE_GID.to_string(), "--", "/bin/sh", "-c",
+        "umask 077; exec git -c safe.directory='*' -C \"$1\" commit-tree 'HEAD^{tree}' -p HEAD -m 'fixture Core ship object'",
+        "sh", runtime.repo_dir.to_str().unwrap(),
+    ]).env_clear().env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", &runtime.paths.credential_source_home).output().unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let commit = String::from_utf8(created.stdout).unwrap().trim().to_owned();
+    let object = runtime
+        .repo_dir
+        .join(".git/objects")
+        .join(&commit[..2])
+        .join(&commit[2..]);
+    assert_eq!(
+        object.metadata().unwrap().permissions().mode() & 0o777,
+        0o440,
+        "fixture must reproduce the Core-created private shared object"
+    );
+    let gate_uid = TEST_JOB_UID + 500;
+    let job = job(Some(expected_build()));
+    let target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join("1");
+    let intent = intent(&job, &target);
+    let connection = seeded_connection(&job);
+    let mut config = daemon_config(&runtime).unwrap();
+    config
+        .persona_uids
+        .insert(job.persona, (gate_uid, gate_uid));
+    config.core_uid = Some((TEST_CORE_UID, TEST_CORE_GID));
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    thala_daemon::platform::unix::set_owner(&runtime_dir, 0, TEST_CORE_GID).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    let mut diagnostics = vec![];
+    let mut doctor = vec![];
+    thala_daemon::worktree::ensure_worktree_created(
+        &config,
+        &connection,
+        &job,
+        &intent,
+        &thala_domain::ids::CommitId::from(commit.clone()),
+        thala_domain::job::JobIsolation::UidSeparated,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .unwrap();
+    assert!(
+        diagnostics.is_empty() && doctor.is_empty(),
+        "{diagnostics:?} {doctor:?}"
+    );
+    let shown = Command::new("/usr/bin/setpriv")
+        .args([
+            "--clear-groups",
+            "--reuid",
+            &gate_uid.to_string(),
+            "--regid",
+            &gate_uid.to_string(),
+            "--",
+            "git",
+            "-c",
+            "safe.directory=*",
+            "-C",
+            target.to_str().unwrap(),
+            "show",
+            "HEAD:README.md",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", &runtime.paths.credential_source_home)
+        .output()
+        .unwrap();
+    assert!(
+        shown.status.success(),
+        "gate UID cannot read shared ship HEAD: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert_eq!(
+        object.metadata().unwrap().permissions().mode() & 0o7777,
+        0o444
+    );
+    assert_eq!(
+        object
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+    assert!(!command(
+        gate_uid,
+        gate_uid,
+        &["test", "-w", object.to_str().unwrap()]
+    ));
+}

@@ -11,3 +11,5 @@ E 真場補強：正式容器無 CAP_FSETID，root 直接 chmod 會靜默清除�
 E 範圍窄化：只對私有 Git admin／objects 保留 setgid；普通 checkout 目錄 0750，新增 0700 輸出仍為 0700。補相同 hardened capabilities 下先紅後綠 regression，不改 fixture／安全斷言或原始 cohort。
 
 增量審查修正：PEM 從 BEGIN 到 END 整段遮蔽，未結束時遮蔽餘文，逐行 log 保留區塊狀態；涵蓋實際與跳脫換行，並補 AQ. 憑證。已採信 Resync lineage 的 candidate 與 ship Fail 回饋追溯最近 builder attempt，拒絕跨 claim／stage、較舊 attempt、未採信、斷鏈／循環及 imported 邊。合成資料 regression 同時檢查 findings 與完整 builder prompt。
+
+ship 彩排追補：Core 以 sharedRepository=0640 形成 ship 的新 loose object／fanout 為 0440／2750，integration UID 因 Permission denied 令 F-CHD12 失敗。Container checkout 交付前收斂 approved shared object store 至 layout 0755／0444，不修改 gate、schema／migration 或私有 lease 隔離。以實際 Core UID 寫入與另一 gate UID 讀取的 regression 先紅後綠；同場 C 的下一 builder prompt 已含四個失敗測試名。

@@ -1095,6 +1095,20 @@ fn set_uid_separated_ownership(
     }
     chown_tree(worktree, job_uid, job_gid).map_err(|error| error.to_string())?;
 
+    if config.deployment == crate::config::DeploymentKind::Container {
+        // Core may create a ship commit after the preceding candidate gate. The common
+        // object store is the approved read-only seed for every lease; reconcile new
+        // objects to layout's 0755/0444 contract before handing off this checkout.
+        set_tree_owner_mode(
+            &common_git_dir.join("objects"),
+            core_uid,
+            core_gid,
+            0o755,
+            0o444,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
     for name in ["refs", "hooks", "info", "logs"] {
         let path = common_git_dir.join(name);
         if path.exists() {

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正 Core 形成 ship 後的新 shared Git object 因私有 sharedRepository 模式而令 integration UID 讀取被拒：container checkout 交付前，將 approved shared object store 收斂為既有 layout 的目錄 0755／檔案 0444；私有 job admin／objects 保持原保護模式。新增 Core 寫入、不同 gate UID 讀取與 shared object 拒寫的 hardened root regression。
+
 - 修正修復回饋的 PEM 整區塊遮蔽（實際／跳脫換行與缺尾均涵蓋）與 AQ. 憑證遮蔽；沿已採信 Resync lineage 綁定最近 builder attempt 的 gate／review／ship Fail，維持 claim／stage 邊界。新增合成資料先紅後綠 regression，無 schema／migration 或 gate 定義變更。
 
 - 將 E 的 setgid 範圍窄化為私有 Git admin／object 目錄，普通 checkout 目錄維持 0750，避免新建 0700 測試輸出繼承成 02700；保留原 0700 安全斷言與原始 cohort 範本。

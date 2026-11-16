@@ -1502,6 +1502,10 @@ fn write_job_gitconfig(config: &DaemonConfig, home: &Path) -> io::Result<()> {
 }
 
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if mode & 0o2000 != 0 && current_uid() == Some(0) {
+        return set_group_directory_mode(path, mode);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1509,6 +1513,30 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (path, mode);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_group_directory_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let gid = directory.metadata()?.gid();
+    // Production deliberately lacks FSETID. chmod silently clears setgid if the
+    // caller is outside the directory group. Reuse the existing credential-isolated
+    // child with root UID and this validated private directory's gid, only at setup.
+    // Parent credentials, running jobs, capabilities and the C6 path stay unchanged.
+    crate::platform::unix::run_as_uid(0, gid, || {
+        directory.set_permissions(fs::Permissions::from_mode(mode))
+    })?;
+    if directory.metadata()?.mode() & 0o7777 != mode {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory setgid mode was not retained",
+        ));
+    }
     Ok(())
 }
 

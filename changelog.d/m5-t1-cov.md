@@ -5,3 +5,5 @@ cross-validation 依參數展開獨立 review stages，generate/select 展開 ge
 T1 修正包（B～E）：Core 綁定缺漏的 Plan review subject；R53 Plan review 跳過 tier、保留 independent；gate failure findings 限 20 項／2KB 並做 m5 watch 敏感值 scrub，SemanticRepair prompt 依前次 builder candidate 帶入 gate／review findings；建立 UID worktree 時設定 sharedRepository=0640 與 Core group setgid，拒絕 symlink／外部 gitdir，不碰 C6 或量測路徑。
 
 E 補強：明確 0640 模式下 Git 新建 object fanout 會清掉 setgid；Container 租約建立前預建 256 fanout 與 pack／info 的 Core group setgid 目錄，root regression 用 Core 實際解析 commit object。Local ownership 維持原路徑。
+
+E 真場補強：正式容器無 CAP_FSETID，root 直接 chmod 會靜默清除異 group 目錄的 setgid。建立時以既有隔離子程序的 root UID／目標 gid 設定並讀回驗證模式；不新增 capability，不改父程序 credentials 或量測。root regression 使用與正式相同的六項 capabilities，檢查私有 admin、object fanout、非空 commit、Core 解析與拒絕邊界。

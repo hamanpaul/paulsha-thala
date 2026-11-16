@@ -77,9 +77,49 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
     // Exercise the real container lease preparation, including its private object directory.
     connection.execute("INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq) VALUES('fixpkg','builder',?1,?1,?2,1,10)", rusqlite::params![TEST_JOB_UID,job.r#ref.job.as_ref()]).unwrap();
     config.deployment = thala_daemon::config::DeploymentKind::Container;
+    let credentials = || {
+        fs::read_to_string("/proc/thread-self/status")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                ["Uid:", "Gid:", "Groups:", "CapEff:"]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let credentials_before = credentials();
     thala_daemon::uid_lease::lease_apply(&connection, &config, &job.r#ref).unwrap();
+    assert_eq!(
+        credentials(),
+        credentials_before,
+        "parent credentials changed"
+    );
     let objects =
         Path::new(&config.paths.attempt_objects_root).join(format!("{}@1", job.r#ref.job));
+    // Production drops CAP_FSETID. A root-only test with Docker's default capabilities
+    // would miss chmod silently clearing setgid on directories owned by Core's group.
+    for directory in [admin.to_path_buf(), objects.clone(), objects.join("pack")] {
+        assert_eq!(
+            directory.metadata().unwrap().permissions().mode() & 0o7777,
+            0o2750,
+            "setgid must survive the production capability set: {}",
+            directory.display()
+        );
+    }
+    for byte in 0..=255 {
+        assert_eq!(
+            objects
+                .join(format!("{byte:02x}"))
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2750
+        );
+    }
     fn readable_seed(path: &Path) {
         let metadata = path.symlink_metadata().unwrap();
         assert!(!metadata.file_type().is_symlink());

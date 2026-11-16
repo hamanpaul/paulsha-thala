@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正 selector／comparison 的 candidate ID／BuildId seed 被誤當檔案路徑而固定判 InputMutation：僅對本 claim／現行 spec 已採信且 BuildId 相符的候選排除檔案量測；完整 input manifest 與 selection evidence 綁定不變，未知 seed 與普通檔案仍量測。新增先紅後綠 regression，無 schema／migration 或 gate 定義變更。
+
 - 修正 Core 形成 ship 後的新 shared Git object 因私有 sharedRepository 模式而令 integration UID 讀取被拒：container checkout 交付前，將 approved shared object store 收斂為既有 layout 的目錄 0755／檔案 0444；私有 job admin／objects 保持原保護模式。新增 Core 寫入、不同 gate UID 讀取與 shared object 拒寫的 hardened root regression。
 
 - 修正修復回饋的 PEM 整區塊遮蔽（實際／跳脫換行與缺尾均涵蓋）與 AQ. 憑證遮蔽；沿已採信 Resync lineage 綁定最近 builder attempt 的 gate／review／ship Fail，維持 claim／stage 邊界。新增合成資料先紅後綠 regression，無 schema／migration 或 gate 定義變更。

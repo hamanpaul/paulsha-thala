@@ -1666,8 +1666,9 @@ fn fill_gate_findings(
     let mut scrub_environment = environment.clone();
     scrub_environment.extend(launch.env.clone());
     // Both streams are trusted runtime paths, but never follow a substituted symlink.
-    // Limit each read to the final MiB; Rust's failure summary follows compilation output.
-    use std::io::{Read, Seek, SeekFrom};
+    // Scan from the start: a later successful artifact must not hide an earlier failure.
+    // Bound memory per line; an oversized line is consumed without allocating its remainder.
+    use std::io::{BufRead, BufReader, Read};
     for name in ["stdout.log", "stderr.log"] {
         let mut options = fs::OpenOptions::new();
         options.read(true);
@@ -1676,7 +1677,7 @@ fn fill_gate_findings(
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let Ok(mut file) = options.open(runtime_dir.join(name)) else {
+        let Ok(file) = options.open(runtime_dir.join(name)) else {
             continue;
         };
         let Ok(metadata) = file.metadata() else {
@@ -1685,17 +1686,30 @@ fn fill_gate_findings(
         if !metadata.is_file() {
             continue;
         }
-        let start = metadata.len().saturating_sub(1024 * 1024);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            continue;
-        }
+        let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
-        if file.take(1024 * 1024).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
         let mut panic_message = false;
-        for line in text.lines() {
+        loop {
+            bytes.clear();
+            match Read::take(&mut reader, 64 * 1024).read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if bytes.len() == 64 * 1024 && !bytes.ends_with(b"\n") {
+                // Discard only the unneeded remainder of this line. Start the next line normally.
+                while let Ok(available) = reader.fill_buf() {
+                    if available.is_empty() {
+                        break;
+                    }
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let count = newline.map_or(available.len(), |index| index + 1);
+                    reader.consume(count);
+                    if newline.is_some() {
+                        break;
+                    }
+                }
+            }
+            let line = String::from_utf8_lossy(&bytes);
             let line = line.trim();
             let is_test = line.starts_with("test ") && line.ends_with(" FAILED");
             let is_panic = line.contains("panicked at ");
@@ -6663,6 +6677,33 @@ mod tests {
             fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
             assert!(!format!("{:?}", evidence.verdict).contains("outside"));
         }
+    }
+
+    #[test]
+    fn m5_fixpkg_c_preserves_early_failure_before_large_success_output() {
+        let (facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        let output = format!("test early_failure ... FAILED\nthread 'early_failure' panicked at fixture.rs:1:2:\nearly panic message\n{}", "successful output\n".repeat(80_000));
+        fs::write(logs.path().join("stdout.log"), output).unwrap();
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("failed gate");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("test early_failure ... FAILED")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("early panic message")),
+            "{findings:?}"
+        );
     }
 }
 

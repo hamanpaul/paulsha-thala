@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- T1 修正包保留 R50 workflow 展開；Plan review 由 Core 補缺漏 subject（不符仍拒收），依 R53 僅保留模型獨立性、不套 reviewer tier。gate Fail 將失敗測試與 panic 首行經 scrub 後寫入既有 findings_json（20 項／2KB），builder 修復 prompt 帶入前次 attempt 的 gate／review findings。UID worktree 預設 Git sharedRepository=0640 與 Core group setgid，避免 umask 077 commit 令 Core 失去 HEAD／index 讀權；保留 C6 與路徑隔離。無 schema／migration 或 gate 定義變更。
+- T1 修正包保留 R50 workflow 展開；Plan review 由 Core 補缺漏 subject（不符仍拒收），依 R53 僅保留模型獨立性、不套 reviewer tier。gate Fail 將失敗測試與 panic 首行經 scrub 後寫入既有 findings_json（20 項／2KB），builder 修復 prompt 帶入前次 attempt 的 gate／review findings。UID worktree 預設 Git sharedRepository=0640 與 Core group setgid，預建私有 object fanout，避免 umask 077 commit 令 Core 失去 HEAD／index 與 object 讀權；保留 C6 與路徑隔離。無 schema／migration 或 gate 定義變更。
 
 - 依 R50，coverage 使用一般 ship／merge 授權與 integration AC；撤回 R47 的無 ship gate 適用性及結案停點。planner 依 workflow 展開獨立 review 與 generator stages，接通派工、選模與 evidence 收取；generate/select 只 ship 勝出者，保留原 gate、Done 與 satisfy_until_done 契約。無 schema／migration 或 gate 定義變更。
 

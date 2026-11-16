@@ -49,6 +49,7 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
         .persona_uids
         .insert(job.persona, (TEST_JOB_UID, TEST_JOB_GID));
     config.core_uid = Some((TEST_CORE_UID, TEST_CORE_GID));
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
     let runtime_dir = Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     fs::create_dir_all(&runtime_dir).unwrap();
@@ -73,17 +74,64 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
     );
     let pointer = fs::read_to_string(target.join(".git")).unwrap();
     let admin = Path::new(pointer.trim().strip_prefix("gitdir: ").unwrap());
-    // Shared objects are configured by deployment; this fixture isolates private metadata.
-    let objects = runtime.root.path().join("job-objects");
-    fs::create_dir(&objects).unwrap();
-    thala_daemon::platform::unix::set_owner(&objects, TEST_JOB_UID, TEST_CORE_GID).unwrap();
-    fs::set_permissions(&objects, fs::Permissions::from_mode(0o2750)).unwrap();
-    let committed = Command::new("/usr/bin/setpriv").args(["--clear-groups", "--reuid", &TEST_JOB_UID.to_string(), "--regid", &TEST_JOB_GID.to_string(), "--", "/bin/sh", "-c", "umask 077; git -c safe.directory='*' -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -m umask077"])
+    // Exercise the real container lease preparation, including its private object directory.
+    connection.execute("INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq) VALUES('fixpkg','builder',?1,?1,?2,1,10)", rusqlite::params![TEST_JOB_UID,job.r#ref.job.as_ref()]).unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    thala_daemon::uid_lease::lease_apply(&connection, &config, &job.r#ref).unwrap();
+    let objects =
+        Path::new(&config.paths.attempt_objects_root).join(format!("{}@1", job.r#ref.job));
+    fn readable_seed(path: &Path) {
+        let metadata = path.symlink_metadata().unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(if metadata.is_dir() { 0o755 } else { 0o444 }),
+        )
+        .unwrap();
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                readable_seed(&entry.unwrap().path());
+            }
+        }
+    }
+    // Shared seed objects are read-only to jobs, as in the deployment.
+    readable_seed(&runtime.repo_dir.join(".git/objects"));
+    let committed = Command::new("/usr/bin/setpriv").args(["--clear-groups", "--reuid", &TEST_JOB_UID.to_string(), "--regid", &TEST_JOB_UID.to_string(), "--", "/bin/sh", "-c", "umask 077; printf changed >> README.md; git -c safe.directory='*' add README.md; git -c safe.directory='*' -c user.name=fixture -c user.email=fixture@example.invalid commit -m umask077"])
         .current_dir(&target).env_clear().env("PATH", "/usr/bin:/bin").env("GIT_OBJECT_DIRECTORY", &objects).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", runtime.repo_dir.join(".git/objects")).output().unwrap();
     assert!(
         committed.status.success(),
         "{}",
         String::from_utf8_lossy(&committed.stderr)
+    );
+    let parsed = Command::new("/usr/bin/setpriv")
+        .args([
+            "--clear-groups",
+            "--reuid",
+            &TEST_CORE_UID.to_string(),
+            "--regid",
+            &TEST_CORE_GID.to_string(),
+            "--",
+            "git",
+            "-c",
+            "safe.directory=*",
+            "cat-file",
+            "-e",
+            "HEAD^{commit}",
+        ])
+        .current_dir(&target)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_OBJECT_DIRECTORY", &objects)
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            runtime.repo_dir.join(".git/objects"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        parsed.status.success(),
+        "Core cannot parse the committed object: {}",
+        String::from_utf8_lossy(&parsed.stderr)
     );
     for p in [admin.join("HEAD"), admin.join("index")] {
         let metadata = p.metadata().unwrap();
@@ -113,7 +161,7 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
             "--reuid",
             &TEST_JOB_UID.to_string(),
             "--regid",
-            &TEST_JOB_GID.to_string(),
+            &TEST_JOB_UID.to_string(),
             "--",
             "/bin/sh",
             "-c",
@@ -149,6 +197,22 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
         TEST_JOB_GID + 100,
         &["cat", reference.to_str().unwrap()]
     ));
+    // Even at lease preparation, an object namespace link cannot grant access outside the job.
+    let unused = (0..=255)
+        .map(|byte| objects.join(format!("{byte:02x}")))
+        .find(|path| fs::read_dir(path).unwrap().next().is_none())
+        .unwrap();
+    let outside = runtime.root.path().join("object-victim");
+    fs::create_dir(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&unused).unwrap();
+    std::os::unix::fs::symlink(&outside, &unused).unwrap();
+    assert!(thala_daemon::uid_lease::lease_apply(&connection, &config, &job.r#ref).is_err());
+    assert_eq!(outside.metadata().unwrap().uid(), 0);
+    assert_eq!(
+        outside.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }
 
 #[test]

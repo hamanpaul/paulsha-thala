@@ -365,7 +365,12 @@ fn harvest_job_with_throttle_fence(
 
     invalidate_selection_output(&facts, job, &launch, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
-    fill_gate_findings(evidence.as_mut(), &launch, &runtime_dir);
+    fill_gate_findings(
+        evidence.as_mut(),
+        &launch,
+        &runtime_dir,
+        &config.inherited_env,
+    );
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
         && matches!(
             &launch.kind,
@@ -1647,6 +1652,7 @@ fn fill_gate_findings(
     evidence: Option<&mut Evidence>,
     launch: &thala_domain::job::LaunchRecord,
     runtime_dir: &Path,
+    environment: &BTreeMap<String, String>,
 ) {
     let Some(Evidence {
         producer: EvidenceProducer::Gate { .. },
@@ -1656,6 +1662,9 @@ fn fill_gate_findings(
     else {
         return;
     };
+    // Environment is captured at the binary entrypoint; library code never reads process env.
+    let mut scrub_environment = environment.clone();
+    scrub_environment.extend(launch.env.clone());
     // Both streams are trusted runtime paths, but never follow a substituted symlink.
     // Limit each read to the final MiB; Rust's failure summary follows compilation output.
     use std::io::{Read, Seek, SeekFrom};
@@ -1692,7 +1701,7 @@ fn fill_gate_findings(
             let is_panic = line.contains("panicked at ");
             let message = panic_message && !line.is_empty();
             if is_test || is_panic || message {
-                let mut id = crate::feedback::scrub(line, &launch.env);
+                let mut id = crate::feedback::scrub(line, &scrub_environment);
                 crate::feedback::truncate(&mut id, 512);
                 let finding = Finding {
                     id,
@@ -6534,7 +6543,7 @@ mod tests {
         )
         .unwrap();
         let mut evidence = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
-        fill_gate_findings(Some(&mut evidence), &launch, logs.path());
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
         let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
             panic!("gate fails");
         };
@@ -6600,7 +6609,7 @@ mod tests {
         // A passing rerun cannot retain any failure summary.
         result.terminal_exit = Some(0);
         let mut pass = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
-        fill_gate_findings(Some(&mut pass), &launch, logs.path());
+        fill_gate_findings(Some(&mut pass), &launch, logs.path(), &BTreeMap::new());
         assert_eq!(pass.verdict, EvidenceVerdict::Pass);
     }
 
@@ -6622,7 +6631,7 @@ mod tests {
         );
         fs::write(logs.path().join("stdout.log"), raw).unwrap();
         let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
-        fill_gate_findings(Some(&mut evidence), &launch, logs.path());
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
         let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
             panic!("failed gate");
         };
@@ -6651,7 +6660,7 @@ mod tests {
             fs::remove_file(logs.path().join("stdout.log")).unwrap();
             std::os::unix::fs::symlink(outside.path(), logs.path().join("stdout.log")).unwrap();
             let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
-            fill_gate_findings(Some(&mut evidence), &launch, logs.path());
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
             assert!(!format!("{:?}", evidence.verdict).contains("outside"));
         }
     }

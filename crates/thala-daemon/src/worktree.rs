@@ -1064,31 +1064,35 @@ fn set_uid_separated_ownership(
         .map_err(|error| error.to_string())?;
     fs::set_permissions(&common_worktrees, fs::Permissions::from_mode(0o755))
         .map_err(|error| error.to_string())?;
-    // Git rewrites HEAD/index through lock files under the harness umask (Copilot uses 077).
-    // Explicit 0640 is group-read without group-write; `group` would make refs 0660.
-    // Set this in the trusted common config, before handing the private admin dir to the job.
-    GitCli::open(PathBuf::from(&config.repo_dir))
-        .map_err(|error| error.to_string())?
-        .run_with_timeout(
-            ["config", "--local", "core.sharedRepository", "0640"],
-            Duration::from_secs(10),
-        )
-        .map_err(|error| error.to_string())?;
-    // Prepare Git's per-worktree ref namespaces while still trusted. Git may create a
-    // directory without retaining inherited setgid under an explicit read-only shared mode.
-    for relative in ["refs", "refs/worktree", "refs/bisect", "refs/rewritten"] {
-        let path = admin.join(relative);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err("private Git refs directory is not a real directory".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&path).map_err(|error| error.to_string())?
+    if config.deployment == crate::config::DeploymentKind::Container {
+        // Git rewrites HEAD/index through lock files under the harness umask (Copilot uses 077).
+        // Explicit 0640 is group-read without group-write; `group` would make refs 0660.
+        // Set this in the trusted common config, before handing the private admin dir to the job.
+        GitCli::open(PathBuf::from(&config.repo_dir))
+            .map_err(|error| error.to_string())?
+            .run_with_timeout(
+                ["config", "--local", "core.sharedRepository", "0640"],
+                Duration::from_secs(10),
+            )
+            .map_err(|error| error.to_string())?;
+        // Prepare Git's per-worktree ref namespaces while still trusted. Git may create a
+        // directory without retaining inherited setgid under an explicit read-only shared mode.
+        for relative in ["refs", "refs/worktree", "refs/bisect", "refs/rewritten"] {
+            let path = admin.join(relative);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => return Err("private Git refs directory is not a real directory".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&path).map_err(|error| error.to_string())?
+                }
+                Err(error) => return Err(error.to_string()),
             }
-            Err(error) => return Err(error.to_string()),
         }
+        crate::uid_lease::own_private_tree(&admin, job_uid, core_gid)
+            .map_err(|error| error.to_string())?;
+    } else {
+        chown_tree(&admin, job_uid, job_gid).map_err(|error| error.to_string())?;
     }
-    crate::uid_lease::own_private_tree(&admin, job_uid, core_gid)
-        .map_err(|error| error.to_string())?;
     chown_tree(worktree, job_uid, job_gid).map_err(|error| error.to_string())?;
 
     for name in ["refs", "hooks", "info", "logs"] {

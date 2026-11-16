@@ -13,12 +13,8 @@ pub(crate) fn scrub(text: &str, environment: &BTreeMap<String, String>) -> Strin
         "GOOGLE_CLOUD_API_KEY",
         "VERTEX_API_KEY",
     ] {
-        for value in [environment.get(key).cloned(), std::env::var(key).ok()]
-            .into_iter()
-            .flatten()
-            .filter(|value| !value.is_empty())
-        {
-            text = text.replace(&value, "[REDACTED]");
+        if let Some(value) = environment.get(key).filter(|value| !value.is_empty()) {
+            text = text.replace(value, "[REDACTED]");
         }
     }
     for (prefix, underscore, minimum, maximum) in [

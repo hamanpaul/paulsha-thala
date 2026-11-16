@@ -65,6 +65,7 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
     best_effort_owner(&attempt_objects, uid, core_gid)?;
     set_mode(&attempt_objects, 0o2750)?;
+    prepare_object_directories(&attempt_objects, uid, core_gid)?;
     set_worktree_identity(connection, config, job, uid, core_gid)?;
     let home = Path::new(&config.paths.job_home_root).join(&key);
     if home.is_dir() {
@@ -969,6 +970,32 @@ fn set_worktree_identity(
         }
     }
     own_private_tree(worktree, uid, core_gid)
+}
+
+// Git's explicit sharedRepository=0640 preserves group-read on files, but when it
+// creates a fanout directory it strips inherited setgid. Prepare the complete bounded
+// object layout before the leased UID runs so every new object inherits Core's gid.
+// No job is live here (lease_apply checks this), and no substituted link is followed.
+fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    for name in (0..=255)
+        .map(|byte| format!("{byte:02x}"))
+        .chain(["pack".to_owned(), "info".to_owned()])
+    {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "attempt object directory is not a real directory",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(error) => return Err(error),
+        }
+        best_effort_owner(&path, uid, gid)?;
+        set_mode(&path, 0o2750)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {

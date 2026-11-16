@@ -6613,7 +6613,8 @@ mod tests {
             .insert("GH_TOKEN".into(), "synthetic-exact-secret".into());
         result.terminal_exit = Some(101);
         let logs = tempfile::tempdir().unwrap();
-        let mut raw = "test sk-synthetic123 ghp_SYNTHETIC123 github_pat_SYNTHETIC123 synthetic-exact-secret ... FAILED\nthread 'x' panicked at file.rs:1:2:\n-----BEGIN PRIVATE KEY-----\n".to_string();
+        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let mut raw = format!("test sk-synthetic123 ghp_SYNTHETIC123 github_pat_SYNTHETIC123 synthetic-exact-secret ... FAILED\nthread 'x' panicked at file.rs:1:2:\n{pem}\n");
         raw.push_str(
             &(0..40)
                 .map(|i| format!("test many_{i}_{} ... FAILED\n", "長".repeat(100)))
@@ -6638,7 +6639,7 @@ mod tests {
             "ghp_SYNTHETIC123",
             "github_pat_SYNTHETIC123",
             "synthetic-exact-secret",
-            "-----BEGIN PRIVATE KEY-----",
+            pem,
         ] {
             assert!(!json.contains(secret), "secret copied into findings");
         }

@@ -365,6 +365,7 @@ fn harvest_job_with_throttle_fence(
 
     invalidate_selection_output(&facts, job, &launch, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
+    fill_gate_findings(evidence.as_mut(), &launch, &runtime_dir);
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
         && matches!(
             &launch.kind,
@@ -1642,6 +1643,75 @@ pub(crate) fn settlement_entries(
     Ok((Some(settle), Some(release)))
 }
 
+fn fill_gate_findings(
+    evidence: Option<&mut Evidence>,
+    launch: &thala_domain::job::LaunchRecord,
+    runtime_dir: &Path,
+) {
+    let Some(Evidence {
+        producer: EvidenceProducer::Gate { .. },
+        verdict: EvidenceVerdict::Fail { findings },
+        ..
+    }) = evidence
+    else {
+        return;
+    };
+    // Both streams are trusted runtime paths, but never follow a substituted symlink.
+    // Limit each read to the final MiB; Rust's failure summary follows compilation output.
+    use std::io::{Read, Seek, SeekFrom};
+    for name in ["stdout.log", "stderr.log"] {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let Ok(mut file) = options.open(runtime_dir.join(name)) else {
+            continue;
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let start = metadata.len().saturating_sub(1024 * 1024);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.take(1024 * 1024).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut panic_message = false;
+        for line in text.lines() {
+            let line = line.trim();
+            let is_test = line.starts_with("test ") && line.ends_with(" FAILED");
+            let is_panic = line.contains("panicked at ");
+            let message = panic_message && !line.is_empty();
+            if is_test || is_panic || message {
+                let mut id = crate::feedback::scrub(line, &launch.env);
+                crate::feedback::truncate(&mut id, 512);
+                let finding = Finding {
+                    id,
+                    disposition: thala_domain::evidence::FindingDisposition::Repair,
+                };
+                if !findings.contains(&finding) && findings.len() < 20 {
+                    findings.push(finding);
+                    if serde_json::to_vec(&findings).map_or(true, |bytes| bytes.len() > 2048) {
+                        findings.pop();
+                    }
+                }
+            }
+            if !line.is_empty() {
+                panic_message = is_panic && line.ends_with(':');
+            }
+        }
+    }
+}
+
 fn plan_review_evidence(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
@@ -1652,7 +1722,8 @@ fn plan_review_evidence(
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Payload {
-        subject: EvidenceSubject,
+        #[serde(default)]
+        subject: Option<EvidenceSubject>,
         verdict: String,
         reason: String,
     }
@@ -1666,8 +1737,16 @@ fn plan_review_evidence(
     let JobOutcome::Completed { payload } = &result.outcome else {
         return None;
     };
+    // Missing is optional; explicit null or any supplied non-matching subject remains invalid.
+    let supplied_subject = payload.get("subject");
+    if supplied_subject.is_some_and(serde_json::Value::is_null) {
+        return None;
+    }
     let payload: Payload = serde_json::from_value(payload.clone()).ok()?;
-    if payload.subject != plan_review::subject(&plan) || payload.reason.trim().is_empty() {
+    let subject = payload
+        .subject
+        .unwrap_or_else(|| plan_review::subject(&plan));
+    if subject != plan_review::subject(&plan) || payload.reason.trim().is_empty() {
         return None;
     }
     let verdict = match payload.verdict.as_str() {
@@ -1684,11 +1763,10 @@ fn plan_review_evidence(
         Evidence {
             id: EvidenceId::from(format!(
                 "e-{}",
-                &Digest::of(&(&job.r#ref, &payload.subject, result.terminal_exit)).to_string()
-                    [..16]
+                &Digest::of(&(&job.r#ref, &subject, result.terminal_exit)).to_string()[..16]
             )),
             claim: job.claim.clone(),
-            subject: payload.subject,
+            subject,
             producer: EvidenceProducer::Reviewer {
                 round: job.r#ref.attempt,
             },
@@ -6436,6 +6514,145 @@ mod tests {
             BTreeSet::from([Surface::WorkDiff, Surface::Spec]),
             "candidate gate evidence 只記 gate 宣告的面"
         );
+    }
+
+    #[test]
+    fn m5_fixpkg_c_gate_failure_findings_reach_builder_prompt_and_pass_clears_them() {
+        use thala_domain::job::JobState;
+        let (mut facts, gate_job, launch, mut result) = gate_scenario(
+            "unit-gate",
+            "unit",
+            &[Surface::WorkDiff, Surface::Spec],
+            false,
+        );
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        fs::write(logs.path().join("stdout.log"), "test f_chd12_expectations ... FAILED\nthread 'f_chd12_expectations' panicked at fixture.rs:7:3:\nF-CHD12 missing allowance\nsecret detail never copied\n").unwrap();
+        fs::write(
+            logs.path().join("stderr.log"),
+            "thread 'other' panicked at fixture.rs:8:3: one-line failure\n",
+        )
+        .unwrap();
+        let mut evidence = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("gate fails");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("test f_chd12_expectations ... FAILED")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("F-CHD12 missing allowance")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.id.contains("one-line failure")),
+            "{findings:?}"
+        );
+        assert!(!format!("{findings:?}").contains("secret detail never copied"));
+        let mut builder = gate_job.clone();
+        builder.r#ref = match &facts.candidates[0].lineage.origin {
+            CandidateOrigin::JobOutput(job) => job.clone(),
+            _ => panic!("job candidate"),
+        };
+        builder.stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.persona == Persona::Builder)
+            .unwrap()
+            .id
+            .clone();
+        builder.persona = Persona::Builder;
+        builder.state = JobState::Terminal { collected: true };
+        facts.jobs.push(builder.clone());
+        facts.evidence.push(evidence.clone());
+        let mut review = evidence.clone();
+        review.id = "fixpkg-review".into();
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.verdict = EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: "review: register exact allowance".into(),
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        };
+        facts.evidence.push(review);
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == builder.stage)
+            .unwrap();
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, &facts, stage);
+        assert!(prompt.contains("f_chd12_expectations"), "{prompt}");
+        assert!(prompt.contains("review: register exact allowance"));
+        assert!(prompt.contains(builder.r#ref.job.as_ref()));
+        // A passing rerun cannot retain any failure summary.
+        result.terminal_exit = Some(0);
+        let mut pass = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut pass), &launch, logs.path());
+        assert_eq!(pass.verdict, EvidenceVerdict::Pass);
+    }
+
+    #[test]
+    fn m5_fixpkg_c_findings_are_bounded_scrubbed_and_nofollow() {
+        let (facts, job, mut launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        launch
+            .env
+            .insert("GH_TOKEN".into(), "synthetic-exact-secret".into());
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        let mut raw = "test sk-synthetic123 ghp_SYNTHETIC123 github_pat_SYNTHETIC123 synthetic-exact-secret ... FAILED\nthread 'x' panicked at file.rs:1:2:\n-----BEGIN PRIVATE KEY-----\n".to_string();
+        raw.push_str(
+            &(0..40)
+                .map(|i| format!("test many_{i}_{} ... FAILED\n", "長".repeat(100)))
+                .collect::<String>(),
+        );
+        fs::write(logs.path().join("stdout.log"), raw).unwrap();
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("failed gate");
+        };
+        let json = serde_json::to_string(findings).unwrap();
+        assert!(!findings.is_empty());
+        assert!(
+            findings.len() <= 20 && json.len() <= 2048,
+            "{} {}",
+            findings.len(),
+            json.len()
+        );
+        for secret in [
+            "sk-synthetic123",
+            "ghp_SYNTHETIC123",
+            "github_pat_SYNTHETIC123",
+            "synthetic-exact-secret",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            assert!(!json.contains(secret), "secret copied into findings");
+        }
+        assert!(json.contains("[REDACTED]"));
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::write(outside.path(), "test outside ... FAILED\n").unwrap();
+            fs::remove_file(logs.path().join("stdout.log")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), logs.path().join("stdout.log")).unwrap();
+            let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path());
+            assert!(!format!("{:?}", evidence.verdict).contains("outside"));
+        }
     }
 }
 

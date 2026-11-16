@@ -187,7 +187,71 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     }
 }
 
+/// Bind feedback to the latest collected builder attempt and its candidates only. Older
+/// attempts and other claims/stages must never supply repair instructions for this launch.
+fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    use thala_domain::{
+        candidate::CandidateOrigin,
+        evidence::{EvidenceSubject, EvidenceVerdict},
+        job::JobState,
+    };
+    if stage.persona != Persona::Builder {
+        return;
+    }
+    let Some(previous) = facts
+        .jobs
+        .iter()
+        .filter(|j| {
+            j.claim == facts.claim.id
+                && j.stage == stage.id
+                && j.persona == Persona::Builder
+                && matches!(j.state, JobState::Terminal { collected: true })
+        })
+        .max_by_key(|j| {
+            (
+                j.generation,
+                j.r#ref.attempt,
+                facts
+                    .pending_results
+                    .iter()
+                    .filter(|r| r.binding.job == j.r#ref)
+                    .map(|r| r.result_seq)
+                    .max(),
+                &j.r#ref,
+            )
+        })
+    else {
+        return;
+    };
+    let candidates: BTreeSet<_> = facts
+        .candidates
+        .iter()
+        .filter(|c| {
+            c.claim == facts.claim.id
+                && c.lineage.origin == CandidateOrigin::JobOutput(previous.r#ref.clone())
+        })
+        .map(|c| &c.id)
+        .collect();
+    let feedback: Vec<_> = facts.evidence.iter().filter(|e| e.accepted && e.claim == facts.claim.id && matches!(e.verdict, EvidenceVerdict::Fail { .. }) && match &e.subject {
+        EvidenceSubject::Candidate(id) => candidates.contains(id),
+        EvidenceSubject::ShipCandidate(id) => facts.ship_candidates.iter().any(|s| &s.id == id && candidates.contains(&s.source)),
+        _ => false,
+    }).map(|e| serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":e.verdict})).collect();
+    if feedback.is_empty() {
+        return;
+    }
+    prompt.push_str("\n# SemanticRepair\n前次 builder attempt 的 gate／review 失敗資訊；先修正這些 findings，再執行驗收。\n");
+    prompt.push_str(&format!(
+        "builder attempt: {}@{}\n",
+        previous.r#ref.job, previous.r#ref.attempt
+    ));
+    let text = serde_json::to_string_pretty(&feedback).expect("feedback serializes");
+    prompt.push_str(&crate::feedback::scrub(&text, &BTreeMap::new()));
+    prompt.push('\n');
+}
+
 pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    append_repair_feedback(prompt, facts, stage);
     prompt.push_str("\n## Payload contract\n輸出必須是寫入上述 payload 路徑的單一 JSON object；不要 Markdown fence 或自由格式報告。skill 使用回報鍵依前述 Skills 指示；adapter 會先移除這兩個 metadata 鍵再嚴格解析產品 payload。\n");
     if let Some((plan, _)) = thala_domain::next_step::plan_review::plan_for_stage(facts, &stage.id)
     {

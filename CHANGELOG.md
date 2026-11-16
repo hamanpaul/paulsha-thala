@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- T1 修正包保留 R50 workflow 展開；Plan review 由 Core 補缺漏 subject（不符仍拒收），依 R53 僅保留模型獨立性、不套 reviewer tier。gate Fail 將失敗測試與 panic 首行經 scrub 後寫入既有 findings_json（20 項／2KB），builder 修復 prompt 帶入前次 attempt 的 gate／review findings。UID worktree 預設 Git sharedRepository=0640 與 Core group setgid，避免 umask 077 commit 令 Core 失去 HEAD／index 讀權；保留 C6 與路徑隔離。無 schema／migration 或 gate 定義變更。
+
 - 依 R50，coverage 使用一般 ship／merge 授權與 integration AC；撤回 R47 的無 ship gate 適用性及結案停點。planner 依 workflow 展開獨立 review 與 generator stages，接通派工、選模與 evidence 收取；generate/select 只 ship 勝出者，保留原 gate、Done 與 satisfy_until_done 契約。無 schema／migration 或 gate 定義變更。
 
 - 修正 Plan review 在 independence=None 時允許 planner 自審的漏洞；一律排除原模型，再套用更嚴獨立性。無 reviewer 時提供可查詢、可經授權更新恢復的受阻原因。低風險及未要求 review 的採納恢復 d138f8d 原路徑，新原子交易只供高風險且要求 review 使用；本機 test gate 啟用 test-support 並保留完整輸出，確保 M4 planner 中斷回歸實際執行（R44 增量修正）。

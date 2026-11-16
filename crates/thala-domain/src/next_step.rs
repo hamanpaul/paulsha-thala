@@ -6500,6 +6500,11 @@ fn m5_tier_exclusion(
     stage: &Stage,
     model: &AgentModel,
 ) -> Option<&'static str> {
+    // R53: plan review requires an independent model, never reviewer > planner tier.
+    // independent() is still enforced by model_independent_for_stage and launch recheck.
+    if plan_review::plan_for_stage(facts, &stage.id).is_some() {
+        return None;
+    }
     let rule = facts.resources.reviewer_tier_rule;
     if rule == crate::capability::ReviewerTierRuleKind::Disabled {
         return None;
@@ -6543,8 +6548,7 @@ fn m5_tier_exclusion(
     if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
         return None;
     }
-    let planner = plan_review::plan_for_stage(facts, &stage.id).map(|(_, job)| &job.agent_model);
-    let Some(builder) = planner.or_else(|| m5_review_builder(facts, source)) else {
+    let Some(builder) = m5_review_builder(facts, source) else {
         return Some(TIER_UNKNOWN);
     };
     match crate::capability::reviewer_tier_verdict(

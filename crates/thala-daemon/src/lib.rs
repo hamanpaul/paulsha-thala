@@ -13,6 +13,7 @@ pub mod db;
 pub mod discovery;
 pub mod disk;
 pub mod envelope_io;
+mod feedback;
 pub mod gate_runner;
 pub mod gates;
 pub mod github;

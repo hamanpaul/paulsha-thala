@@ -1001,6 +1001,7 @@ fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     own_private_tree_mode(path, uid, gid, 0o2750)
 }

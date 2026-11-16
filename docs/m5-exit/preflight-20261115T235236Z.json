@@ -1,0 +1,96 @@
+{
+  "checks": [
+    [
+      "rc_build_id",
+      "note",
+      "尚未凍結 source_tree=eae333234c2a build_id=4f719075dc86"
+    ],
+    [
+      "schema_version",
+      "pass",
+      "schema_compat 需含 (6,6,6)"
+    ],
+    [
+      "credentials",
+      "pass",
+      "claude、pi、copilot、github、jev 憑證存在"
+    ],
+    [
+      "copilot_state",
+      "pass",
+      "copilot 可非互動且 F-COP8 已通過"
+    ],
+    [
+      "harness_discovery",
+      "pass",
+      "claude、pi、copilot harness discovery 皆合格；容器 codex 停派至 RC 驗收登記並凍結 FullWithCodex（m5-owner-69）"
+    ],
+    [
+      "quota_snapshot",
+      "pass",
+      "envelope 估計需求符合所有適用上限（claude:<shared> share_basis_points=9489 demand=15562 weekly_quota_basis_points limit=16000 weekly_quota_basis_points status=pass；pi:gemini-4-argon share_basis_points=455 demand=46252 kilo_tokens limit=163168 kilo_tokens status=pass；copilot:mai-code-1.1-flash share_basis_points=57 demand=1 requests limit=1500 requests status=pass；總 jobs=156）"
+    ],
+    [
+      "disk",
+      "pass",
+      "D 槽可用 165545357312 bytes（需 ≥120 GiB），disk_guard scheduled=true"
+    ],
+    [
+      "load",
+      "note",
+      "loadavg=1.97 6.21 8.11 2/4574 747017 他專案長跑容器數=0"
+    ],
+    [
+      "flaky_prerequisite",
+      "pass",
+      "flaky_prerequisite_merged 通過"
+    ],
+    [
+      "issue_supply",
+      "pass",
+      "open m5-cohort=9、issues.json=9、登記帶 m5-control=0（需 ≥6＝min_cohort_items＋skip_cap、集合一致且不含 m5-control）"
+    ],
+    [
+      "clock_skew",
+      "pass",
+      "host／容器時間差 0 秒（需 ≤2 秒）"
+    ],
+    [
+      "egress_sampler",
+      "pass",
+      "egress_samples 最近 60 秒有樣本"
+    ],
+    [
+      "trial_branch",
+      "pass",
+      "trial／inject／GitHub m5-trial tip 皆等於凍結 base_commit；trial 為本次新切分支，免 BranchProtection 簽註"
+    ],
+    [
+      "host_egress_capture",
+      "pass",
+      "host_egress conntrack 事件與 SNI 摘要最近 60 秒有輸出"
+    ],
+    [
+      "tier_coverage",
+      "pass",
+      "每個可派 builder 皆有合格 reviewer"
+    ],
+    [
+      "credential_scope",
+      "note",
+      "依 F-CRD1 缺紀錄仍開跑（CredentialScope）；copilot、Vertex 憑證形狀、GitHub token 檢查通過"
+    ],
+    [
+      "judgment_provider",
+      "note",
+      "尚無 active 凍結，最近 24 小時 answer 將於安裝後由 preflight／watch 複查"
+    ],
+    [
+      "follow_up_policy",
+      "pass",
+      "follow-up 口徑合格，唯讀 token 可讀既有 issue（issues:read）"
+    ]
+  ],
+  "ready": true,
+  "build_id": "4f719075dc869ae6cfd79b584ebd238e37b04ca00a4862bea2d1dfda5a743de3"
+}

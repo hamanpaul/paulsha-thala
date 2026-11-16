@@ -15,3 +15,5 @@ E 範圍窄化：只對私有 Git admin／objects 保留 setgid；普通 checkou
 ship 彩排追補：Core 以 sharedRepository=0640 形成 ship 的新 loose object／fanout 為 0440／2750，integration UID 因 Permission denied 令 F-CHD12 失敗。Container checkout 交付前收斂 approved shared object store 至 layout 0755／0444，不修改 gate、schema／migration 或私有 lease 隔離。以實際 Core UID 寫入與另一 gate UID 讀取的 regression 先紅後綠；同場 C 的下一 builder prompt 已含四個失敗測試名。
 
 selector 真場追補：candidate ID → BuildId（comparison 為 left／right → BuildId）是 manifest 的語意綁定，不能當成 worktree 檔案路徑量測。launch 僅將本 claim／現行 spec 已採信且 digest 相符的 seed 從 filesystem seed map 排除；manifest 完整保留，未知 seed、其他 claim／spec、未採信、錯誤 BuildId 與一般工作輸入仍維持檔案量測／拒收。無 protocol／wire、schema／migration 或 gate 定義變更。
+
+修復 builder 真場追補：CurrentCandidate 的 builder commit 寫入私有 attempt objects，普通 isolated Git 看不到 HEAD tree，令完成結果缺 BuildId 而只列 history。HEAD-tree 量測沿用已存在的 object_context／lstat 驗證與 timeout adapter，僅套 Container Builder；普通 gate、reviewer、Local 與實際 BuildId 計算／admission 不放寬。私有 commit 與 unsafe object tree 拒絕 regression 先紅後綠。

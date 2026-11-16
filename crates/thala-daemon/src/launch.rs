@@ -2328,7 +2328,7 @@ fn conflict_resolution_review_diff(
         .map_err(|error| invalid_data(format!("resolution diff is not UTF-8: {error}")))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn r44_test_prompt(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     prompt.push_str(&build_prompt(
         facts,

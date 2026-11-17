@@ -436,6 +436,9 @@ fn run_tick(
         &process_tree,
         now,
     )?;
+    // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
+    // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
+    cleanup::recycle_expired_candidate_refs(connection, git, now);
     cleanup::run(connection, config, runtime_instance_id, now)?;
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
@@ -9256,6 +9259,332 @@ mod cleanup {
             .map_err(store_error)
     }
 
+    /// 暫時性失敗：下一輪以新的 GitOperation 重試（比照 DeleteBranch 的可重試代碼）。
+    const RECYCLE_CANDIDATE_REF_RETRYABLE_CODE: &str = "recycle-candidate-ref-retryable";
+    /// candidate ref 指向建立時以外的 commit：永久失敗，只留紀錄，不再每個 tick 新增操作。
+    const RECYCLE_CANDIDATE_REF_CONTENT_MISMATCH_CODE: &str = "candidate-ref-content-mismatch";
+
+    /// owner R62（§17F.7、§11.4）：Core 對「claim 已結案、已過 `retain_until`、
+    /// `candidate_ref_recyclable` 回 Ok」的 candidate ref 自動回收；這是 Core 的清理職責，不需逐 claim 授權。
+    ///
+    /// 沿用既有 git 操作契約：先寫入 `RecycleCandidateRef` 意圖，再執行 Git，依執行後觀測到的 ref
+    /// 狀態記錄結果，成功後才以 `write::recycle_candidate_ref` 登記 `recycled_by`（該函式在交易內
+    /// 以同一個 `now` 重新判定）。中斷後重啟從三種中間狀態接續、不新增操作。單一 ref 的錯誤只記 log，
+    /// 不影響其他 ref 與 claim。每個 tick 只對「結案、未回收、已到期」的 ref 所屬 claim 與有未完成
+    /// 回收操作的 claim 載入 facts。
+    pub(super) fn recycle_expired_candidate_refs(
+        connection: &Connection,
+        git: &mut GitCli,
+        now_unix: u64,
+    ) {
+        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        match crate::gates::git_effects_open(connection) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("Core 無法讀取 git 效果閘門，暫停回收 candidate ref：{error}");
+                return;
+            }
+        }
+        let claims = match expired_candidate_ref_claims(connection, now) {
+            Ok(claims) => claims,
+            Err(error) => {
+                eprintln!("Core 無法列出到期的 candidate ref：{error}");
+                return;
+            }
+        };
+        for claim in claims {
+            if let Err(error) = recycle_claim_candidate_refs(connection, git, &claim, now) {
+                eprintln!("Core 無法回收 claim {claim} 的到期 candidate ref：{error}");
+            }
+        }
+    }
+
+    fn expired_candidate_ref_claims(
+        connection: &Connection,
+        now: i64,
+    ) -> io::Result<Vec<thala_domain::ids::ClaimId>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT r.claim_id FROM candidate_refs r JOIN claims c ON c.claim_id = r.claim_id
+                 WHERE r.recycled_by IS NULL AND c.closure_kind IS NOT NULL
+                   AND r.retain_until_unix IS NOT NULL AND r.retain_until_unix <= ?1
+                 UNION
+                 SELECT claim_id FROM git_operations
+                 WHERE kind = 'recycle_candidate_ref' AND result_kind IS NULL
+                 ORDER BY 1",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([now], |row| row.get::<_, String>(0))
+            .map_err(store_error)?;
+        rows.map(|row| row.map(thala_domain::ids::ClaimId::from))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_error)
+    }
+
+    fn recycle_claim_candidate_refs(
+        connection: &Connection,
+        git: &mut GitCli,
+        claim: &thala_domain::ids::ClaimId,
+        now: i64,
+    ) -> io::Result<()> {
+        // 與 `write::recycle_candidate_ref` 交易內的判定使用同一組輸入：store facts、claims 表的
+        // 父 claim 結案狀態與同一個 now。判定較寬會先刪掉 store 拒絕登記的 ref。
+        let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+        let parent_closed = match facts.claim.parent.as_ref() {
+            Some(parent) => Some(
+                connection
+                    .query_row(
+                        "SELECT closure_kind IS NOT NULL FROM claims WHERE claim_id = ?1",
+                        [parent.as_ref()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(store_error)?,
+            ),
+            None => None,
+        };
+        for record in facts
+            .candidate_refs
+            .iter()
+            .filter(|record| record.recycled_by.is_none())
+        {
+            if let Err(error) =
+                recycle_candidate_ref_once(connection, git, &facts, record, parent_closed, now)
+            {
+                eprintln!("Core 無法回收 candidate ref {}：{error}", record.ref_name);
+            }
+        }
+        Ok(())
+    }
+
+    fn recycle_candidate_ref_once(
+        connection: &Connection,
+        git: &mut GitCli,
+        facts: &thala_domain::facts::ClaimFacts,
+        record: &thala_domain::candidate::CandidateRefRecord,
+        parent_closed: Option<bool>,
+        now: i64,
+    ) -> io::Result<()> {
+        // 另一張 claim 的未收取 job 仍以此 candidate 為輸入時延後（與 worktree 刪除同一事實）。
+        let used_by_live_job = facts
+            .cleanup_candidate_references
+            .contains(&record.candidate);
+        let recyclable = !used_by_live_job
+            && thala_domain::candidate::candidate_ref_recyclable(record, facts, parent_closed, now)
+                .is_ok();
+        let operations = facts
+            .git_operations
+            .iter()
+            .filter(|operation| {
+                operation.kind == GitOperationKind::RecycleCandidateRef
+                    && operation.candidate.as_ref() == Some(&record.candidate)
+            })
+            .collect::<Vec<_>>();
+
+        // 中斷點一、二：意圖已提交、沒有結果（Git 可能已刪）。依觀測收斂，不新增操作；
+        // 已不可回收時只觀測、不重放刪除。
+        if let Some(pending) = operations
+            .iter()
+            .find(|operation| operation.result.is_none())
+        {
+            if !crate::gates::git_effects_open(connection)? {
+                return Ok(());
+            }
+            let result = execute_recycle_candidate_ref(
+                connection,
+                git,
+                pending,
+                &record.ref_name,
+                recyclable,
+            )?;
+            return finish_recycle_candidate_ref(
+                connection, record, pending, &result, recyclable, now,
+            );
+        }
+        if !recyclable {
+            return Ok(());
+        }
+        // 中斷點三：Git 已刪、結果已記，但 `recycled_by` 尚未登記，沿用同一個成功操作。
+        if let Some(done) = operations.iter().rev().find(|operation| {
+            matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+        }) {
+            return thala_store::write::recycle_candidate_ref(
+                connection,
+                &record.ref_name,
+                &done.id,
+                now,
+            )
+            .map_err(store_error);
+        }
+        // 永久失敗只留紀錄；可重試失敗才以新操作重試。
+        if operations.last().is_some_and(|operation| {
+            !matches!(
+                &operation.result,
+                Some(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected { code, .. },
+                    ..
+                }) if code == RECYCLE_CANDIDATE_REF_RETRYABLE_CODE
+            )
+        }) {
+            return Ok(());
+        }
+        // 同一 candidate 仍有未完成的建立 ref／Resync 操作時延後，避免回收後又被重建。
+        if facts.git_operations.iter().any(|operation| {
+            operation.result.is_none()
+                && (operation.candidate.as_ref() == Some(&record.candidate)
+                    || operation.child_candidate.as_ref() == Some(&record.candidate))
+        }) {
+            return Ok(());
+        }
+        let Some(expected) = candidate_ref_commit(facts, record) else {
+            return Err(io::Error::other(format!(
+                "無法從建立操作 {} 取得 candidate ref 的 commit",
+                record.created_by
+            )));
+        };
+        if !crate::gates::git_effects_open(connection)? {
+            return Ok(());
+        }
+        let requested_seq = next_facts_seq(connection)?;
+        let digest = Digest::of(&(
+            GitOperationKind::RecycleCandidateRef,
+            &record.claim,
+            &record.candidate,
+            requested_seq,
+        ))
+        .to_string();
+        let operation = GitOperation {
+            id: OperationId::from(format!("go-{}", &digest[..16])),
+            claim: record.claim.clone(),
+            kind: GitOperationKind::RecycleCandidateRef,
+            expected_source: Some(expected),
+            expected_target: None,
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            candidate: Some(record.candidate.clone()),
+            child_candidate: None,
+            requested_seq,
+            result: None,
+        };
+        thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
+        let result =
+            execute_recycle_candidate_ref(connection, git, &operation, &record.ref_name, true)?;
+        finish_recycle_candidate_ref(connection, record, &operation, &result, true, now)
+    }
+
+    fn finish_recycle_candidate_ref(
+        connection: &Connection,
+        record: &thala_domain::candidate::CandidateRefRecord,
+        operation: &GitOperation,
+        result: &GitOperationResult,
+        recyclable: bool,
+        now: i64,
+    ) -> io::Result<()> {
+        thala_store::write::record_git_operation_result(connection, &operation.id, result)
+            .map_err(store_error)?;
+        if recyclable && matches!(result, GitOperationResult::Succeeded { .. }) {
+            thala_store::write::recycle_candidate_ref(
+                connection,
+                &record.ref_name,
+                &operation.id,
+                now,
+            )
+            .map_err(store_error)?;
+        }
+        Ok(())
+    }
+
+    /// candidate ref 建立時指向的 commit：CreateCandidateRef 為其 source，Resync 為其 receipt。
+    fn candidate_ref_commit(
+        facts: &thala_domain::facts::ClaimFacts,
+        record: &thala_domain::candidate::CandidateRefRecord,
+    ) -> Option<thala_domain::ids::CommitId> {
+        let creator = facts
+            .git_operations
+            .iter()
+            .find(|operation| operation.id == record.created_by)?;
+        match (creator.kind, &creator.result) {
+            (GitOperationKind::CreateCandidateRef, _) => creator.expected_source.clone(),
+            (
+                GitOperationKind::Resync,
+                Some(GitOperationResult::Succeeded {
+                    resync: Some(receipt),
+                    ..
+                }),
+            ) => Some(receipt.commit.clone()),
+            _ => None,
+        }
+    }
+
+    /// 執行（`replay` 為 false 時只觀測）一個回收操作，並依執行後的 ref 狀態定終態：ref 不存在即成功
+    /// （首次執行、中斷後重放與 Git 已刪而結果未記皆同），指向建立時以外的 commit 為永久失敗，仍指向
+    /// 原 commit 為可重試失敗。
+    fn execute_recycle_candidate_ref(
+        connection: &Connection,
+        git: &mut GitCli,
+        operation: &GitOperation,
+        reference: &str,
+        replay: bool,
+    ) -> io::Result<GitOperationResult> {
+        let attempted = replay.then(|| git.execute(operation));
+        let retryable = |message: String| -> io::Result<GitOperationResult> {
+            Ok(GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected {
+                    code: RECYCLE_CANDIDATE_REF_RETRYABLE_CODE.to_owned(),
+                    message,
+                },
+                completed_seq: next_facts_seq(connection)?,
+            })
+        };
+        let current = match git.for_each_ref(reference) {
+            Ok(refs) => refs
+                .into_iter()
+                .find_map(|(name, commit)| (name == reference).then_some(commit)),
+            Err(error) => return retryable(format!("回收後無法觀測 candidate ref：{error}")),
+        };
+        match current {
+            None => Ok(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: next_facts_seq(connection)?,
+            }),
+            Some(actual) if Some(&actual) != operation.expected_source.as_ref() => {
+                Ok(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected {
+                        code: RECYCLE_CANDIDATE_REF_CONTENT_MISMATCH_CODE.to_owned(),
+                        message: format!(
+                            "{reference} 指向 {actual}，與建立時的 {:?} 不同；不刪除",
+                            operation.expected_source
+                        ),
+                    },
+                    completed_seq: next_facts_seq(connection)?,
+                })
+            }
+            Some(_) => match attempted {
+                None => retryable("candidate ref 已不符回收條件，未執行刪除".to_owned()),
+                Some(Ok(GitOperationResult::Succeeded { .. })) => {
+                    retryable("回收回報成功但 candidate ref 仍存在".to_owned())
+                }
+                Some(Ok(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected { code, message },
+                    ..
+                })) => retryable(format!("{code}: {message}")),
+                Some(Ok(GitOperationResult::Failed { failure, .. })) => {
+                    Ok(GitOperationResult::Failed {
+                        failure,
+                        completed_seq: next_facts_seq(connection)?,
+                    })
+                }
+                Some(Err(error)) => retryable(format!("GitOperationPort 結果不明：{error:?}")),
+            },
+        }
+    }
+
     fn next_facts_seq(connection: &Connection) -> io::Result<Seq> {
         super::next_facts_seq(connection)
     }
@@ -10374,3 +10703,9 @@ mod m5_wp16_workflow_tests;
 #[cfg(test)]
 #[path = "../tests/m5_wp14/core_loop_tests.rs"]
 mod m5_wp14_tests;
+
+/// M5 出關整合修正包 P2b（owner R62、C-01）：Core 到期回收 candidate ref 的 regression。本體在
+/// `tests/m5_exit_cleanup/core_loop_tests.rs`，直接驅動私有的 `cleanup::run` 與 exit-gate 檢視。
+#[cfg(test)]
+#[path = "../tests/m5_exit_cleanup/core_loop_tests.rs"]
+mod m5_exit_cleanup_tests;

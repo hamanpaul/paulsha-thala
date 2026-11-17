@@ -442,7 +442,7 @@
 - **不改既有表結構**：0006 不 ALTER、不 DROP、不重建（§4.13）；不改 `SubmitRecord`。對既有表只新增 INSERT 守衛 1 個與 AFTER INSERT／UPDATE／DELETE 稽核觸發器 72 個（24 張表 × 3；只 INSERT `mutation_audit`、不 RAISE，不改既有寫入語意，r2／r3）。
 - **推送範圍**（r2，§5.9）：主 agent 只推 `m5-trial`（Thala 的 merge commit 原樣）與 `m5-evidence`（證據）；`m5-inject` 永不推送；證據 commit 永不進 `m5-trial`；M5 期間不推 main。
 - **不放寬 M4 容器安全政策**：見檔頭；egress 驗收不給容器任何額外 capability；`danger-full-access` 只加驗、不擴大。
-- **不做**：r4 起 daemon 內建 JEV client（m5-owner-14）與 Core 自動建立子 claim（m5-owner-13）改為要做，以下仍不做——JEV 回覆的採用（auto-adopt，N3）；子 claim 巢狀（深度 >1）、子 claim 失敗後自動重建、`SatisfyUntilDone` 子 claim（L2274 的 workflow 深化屬後續 milestone）；第二個 judgment provider 實作（只留抽象與契約測試）；selection exploration（L1313，M5 不開探索）；pi 的 Azure／LiteLLM 端點（Q-B12 剩餘）；claim budget 改 token 單位（Q-C2）；weekly／5h TTL 欄位拆分（Q-C3，只量測）；candidate ref 到期掃描排程與 JEV 資料集引用查詢（Q-C5）；docker API 結構隔離（Q-C7）；不碰真實 legacy 做 C9（Q-A11 (a)）；Windows 真 harness（Q-C1）；試跑中需 migration 的 hotfix（§5.7）。
+- **不做**：r4 起 daemon 內建 JEV client（m5-owner-14）與 Core 自動建立子 claim（m5-owner-13）改為要做，以下仍不做——JEV 回覆的採用（auto-adopt，N3）；子 claim 巢狀（深度 >1）、子 claim 失敗後自動重建、`SatisfyUntilDone` 子 claim（L2274 的 workflow 深化屬後續 milestone）；第二個 judgment provider 實作（只留抽象與契約測試）；selection exploration（L1313，M5 不開探索）；pi 的 Azure／LiteLLM 端點（Q-B12 剩餘）；claim budget 改 token 單位（Q-C2）；weekly／5h TTL 欄位拆分（Q-C3，只量測）；candidate ref 的 JEV 資料集引用查詢（Q-C5；到期回收已依 owner R62 由 Core 清理段在 M5 實作，見 §11.4 第 5 點）；docker API 結構隔離（Q-C7）；不碰真實 legacy 做 C9（Q-A11 (a)）；Windows 真 harness（Q-C1）；試跑中需 migration 的 hotfix（§5.7）。
 
 ### 1.4 資源未到位時的出關矩陣
 
@@ -4301,7 +4301,7 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 15. **2026-10-29，編排者（F-WF6 停工後）：WP19 前補 M2 規格責任與三項未修缺口**。本條只在 §4.15a 記錄，不複製到 §14.6，不寫成已解決；本回寫包未修改 `docs/m2-spec.md`、程式或測試。
     - **WP19 前補 `docs/m2-spec.md`（待辦責任）**：原裁決要求 WP19 之前補 M2 規格；本包未修改、未完成 M2，責任仍待辦。
     - **未修缺口一：decision 未引用 selector evidence**。`thala-domain/src/decision.rs:189`～`:220` 的 `SelectCandidate` 回答只收 `CandidatePair`＋`Preferred{winner}` 的 evidence（`selection_evidence`），未收 selector 產生的 `Candidate`＋`Pass` evidence；故 GenerateSelect 的 selector evidence 目前不會被 `CandidateSelected` decision 引用。尚未解決。
-    - **未修缺口二：ref 回收缺 daemon 路徑**。`thala-daemon/src/core_loop.rs:2904`～`:2909` 的該 Git 操作執行路徑對 `RecycleCandidateRef` 回 `None`；`tests/m5_wp16/workflow_samples_tests.rs:923`～`:960` 只證明被引用的 candidate ref 依 `candidate_ref_required` 保留、未被回收，不能證明 daemon 的回收路徑。尚未解決。
+    - **未修缺口二：ref 回收缺 daemon 路徑**。`thala-daemon/src/core_loop.rs:2904`～`:2909` 的該 Git 操作執行路徑對 `RecycleCandidateRef` 回 `None`；`tests/m5_wp16/workflow_samples_tests.rs:923`～`:960` 只證明被引用的 candidate ref 依 `candidate_ref_required` 保留、未被回收，不能證明 daemon 的回收路徑。尚未解決。（2026-11-17 補註：已結案 claim 的到期回收另由 Core 清理段的新路徑執行，見本節「出關修正包 P2b」；本條所述的 closing 操作執行路徑仍回 `None`。）
     - **未修缺口三：授權範本 `CreateCandidateRef` 預設**。原裁決待辦：授權範本是否預設允許 `CreateCandidateRef` 尚待處理，本包不擅自選範本或更改預設。差異邊界依程式：`thala-testkit/src/builders.rs:535`～`:545` 的預設授權不含此操作；`thala-daemon/src/cli.rs:636`～`:646` 的 smoke 授權含 `CreateCandidateRef`，因此不能泛稱所有預設都缺。尚未解決。
 16. **2026-11-03、2026-11-06，編排者：F-CHD12 精確偏差、待審區與文件接線**。依審查流程規則 4，以固定 F-CHD12 基準 `e5a90d9` 核對已合併候選 `247f3c4`；WP16 工作分支 `74664095`（基底 `0698ef4`）只保留為歷史核對來源，不代表現況分支狀態。原授權節錄為 104 筆（類 a 72、類 b 32）另加待審 12 筆；目前 `m5_chd12_allowed.json` 是 `entries` 116 筆（類 a 84、類 b 32），另有 `pending_owner_review` 12 筆，兩區不重疊，故目前總登記數為 128，不能把原節錄的 104 當成現況總數。`compare_allowance_json` 將 pending 合併到精確比對集合，並要求每筆 pending locator 同時標出 `2026-11-06` 與 `pending owner review`；因此 gate 可接受精確登記的 pending 差異，但這不代表 owner 已核准放寬或已結案。檢查器固定 baseline，逐筆驗完整 before／after tokens、unit／path／candidate 對應（含 rename）、種類與 collection 條件及來源 commit 為候選歷史祖先，拒絕未列、重複、不匹配或陳舊列；任何清單外差異一律失敗。機械補新欄位或已依規格同步者，只有在精確記錄來源後才可追認；削弱既有斷言的差異留在明示 pending 區，不得泛化為豁免；找不到授權來源時回編排者裁決。WP19 逐筆在 §14.6 登記 pending 與 owner 簽核批次責任只作責任記錄，不由本條逐筆結案、移動或核准 pending。
 
@@ -4435,6 +4435,35 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 本次 J23 順序取代 R49／R50 的「合併後才開始建 image」：image 先從乾淨修正分支建好；bug claim 經 Thala merge 後核對 merged tree 等於 image 的 source tree，再正常 upgrade-image。若 target 新增其他內容使 tree 不同，重建相同 merged tree 的 image，不能略過比對。正式 rc_subset PASS 才恢復提交。彩排使用原 RC seed → side ref bug claim（H／S、AC-3）經 Thala merge → upgrade-image → 正式 v4c 範本（只換 ID prefix／移除 measurement_freeze）及 Copilot coverage 到 Done；Vertex 可用時加 Argon。issue 36 留後續版本。
 
 **issue #40：重做結果 tree 與既有 candidate 相同（實作期修訂，owner R58，2026-11-17）**：`integration_repair` 讓 builder／generator 重做，若結果 tree＋base 與該 claim 既有 candidate 相同，candidate id 由 (claim, tree, base) 決定，`candidates` 的 UNIQUE 使 harvest 每個 tick 失敗，job 永遠停在 launched 並佔用併發名額。harvest 於身分計算後、建 ref 與寫 candidate 之前比對 facts 中既有 candidate 的 (tree, base)；相同時沿用既有 candidate，不寫新列、不建新 ref，改記 `CandidateNotRetained`（與 builder 沒有新 commit 同語意），job 照常收為 terminal、釋放名額，並計一次 builder 重試，重試用完走既有 `RetryExhausted`／blocked。不新增 DecisionKind／InterventionKind／CHECK enum，無 schema／migration 變更，不改 `.thala/gates`，M1～M4 測試期望不變。regression：`m5_r58_issue40_repair_with_identical_tree_reuses_candidate_and_counts_one_retry`（先紅後綠）。
+
+**出關修正包 P2b：candidate ref 到期回收（實作期修訂，owner R62，2026-11-17）**：
+1. **缺口（出關審查 C-01）**：`RecycleCandidateRef` 唯一的產生點是 `next_step.rs::closing_intent`，但 Core 的執行路徑（`run_git_operation_with_state`、`reconcile_git_operation`）對它不動作；claim 結案後也沒有任何回收。正式環境 `retention_secs`＝3600，generate_select 沒被選上的 generator ref 在結案 1 小時後就成為「無保留理由、無回收紀錄」。正式 `doctor --exit-gate` 因此判 `candidate_refs_unaccounted=5`、Fail，gc-readback 也跟著被拒。
+2. **裁決**：owner R62 判定到期回收是 Core 的清理職責，不需逐 claim 授權。本包回寫 §11.4 第 5 點，作為 §17F.7「回收是一次 git 操作，寫入 SQLite，可查」的 M5 實作口徑。
+3. **掛點**：`core_loop.rs::run_tick` 在 harvest 之後、`cleanup::run` 之前呼叫 `cleanup::recycle_expired_candidate_refs`，沿用該 tick 的 GitCli 與 now。這是獨立的 tick 步驟，不放進 `cleanup::run`，原因有二：一是它與 worktree／分支清理無關；二是 M3 既有 helper `assert_no_loss_no_orphan` 以 `cleanup_for_test` 驅動 DeleteBranch，且在以 retention 0 結案後斷言 GC 後仍可讀回產出（放進 `cleanup::run` 會讓 `crash.rs` 的 8 個 s17f_k* 測試失敗，又必須改 M3 helper）。回收步驟逐 ref 記錄錯誤、不回傳 Err，所以 `cleanup::run` 的 `?` 不會跳過它，它也不會擋住 `cleanup::run`。ReleaseSwitch 關閉期間（`git_effects_open`＝false）不寫意圖、也不執行 Git。
+4. **選取與判定**：
+   - SQL 只挑兩類 claim：一是「claim 已結案、`recycled_by` 為空、`retain_until_unix ≤ now`」的 ref 所屬 claim，二是有未完成回收操作的 claim。
+   - 每張 claim 載入一次 store facts，以 `candidate_ref_recyclable` 判定。輸入與 `write::recycle_candidate_ref` 交易內的再判定相同：store facts、claims 表的父 claim 結案狀態、同一個 now。
+   - 以下情形延後：另一張 claim 未收取的 job 仍以該 candidate 為輸入（`ClaimFacts.cleanup_candidate_references`，與 worktree 刪除依據相同）；同一 candidate 還有未完成的建立 ref 或 Resync 操作。
+5. **操作與結果**：沿用既有 `RecycleCandidateRef` 種類、`candidate_refs.recycled_by` 欄位與 `write::recycle_candidate_ref`，不改 schema、不加 enum 值。操作的 `candidate` 指向該 candidate，`expected_source` 是建立時的 commit（CreateCandidateRef 取其 source，Resync 取其 receipt commit）；GitCli 以 `update-ref -d <ref> <commit>` 做 CAS 刪除。結果依刪除後的觀測決定：
+   - ref 不存在：`Succeeded`。
+   - ref 指向其他 commit：永久失敗（`candidate-ref-content-mismatch`），不刪除，之後也不再新增操作。
+   - ref 仍指向原 commit：可重試失敗（`recycle-candidate-ref-retryable`），下一個 tick 以新操作重試，比照 DeleteBranch。
+6. **中斷後接續**：以下三種中間狀態都不新增操作。
+   - (a) 意圖已寫、Git 未執行：重放同一個操作（CAS 刪除，重放安全）。
+   - (b) Git 已刪、結果未寫：觀測到 ref 不存在即記 `Succeeded`。
+   - (c) 結果已寫、`recycled_by` 未登記：沿用同一個成功操作登記。
+
+   未完成的操作會讓 exit-gate 因 `pending_git_operations` 無法 Pass。`process_claim` 不處理已結案 claim，所以收斂由本段負責。
+7. **每個 tick 的成本**：一次 SQL。只有仍有已到期、未回收 ref 的已結案 claim 會載入 facts；回收完成後，留下的只剩被 evidence 引用而保留的 ref。載入量與既有 DeleteBranch 段每個 tick 已載入的 claim 數同量級（正式快照兩者都是 5 張）。可重試失敗（例如殘留的 ref lock）在排除前每個 tick 新增一列操作，與 DeleteBranch 的既有行為相同，列為已知限制。
+8. **殘留本地分支（C-01 待確認項）**：不需要改產品。既有 `cleanup::run` 已對所有「worktree 已移除、分支還在」的 `thala/<claim>/*` 以 DeleteBranch 刪除，不論 claim 是否結案；分支已不存在時不寫操作。快照中 10 列 worktree 沒有刪除紀錄，與「刪除時分支已不存在」一致（未直接觀測 Git 端），正式 `doctor --exit-gate` 的 `residual_local_branches=0` 也與此相符。只報告、不刪除的情形限於兩種，本包維持現狀：分支被改指（`ExpectedTargetMismatch`，由既有 `s17f_delete_branch_permanent_ref_conflict_is_not_retried_and_reports_residual` 釘住），以及沒有 worktree 登記的前綴分支。
+9. **未涵蓋**：
+   - §17F.7 的 JEV 準確度驗證資料集引用（`CandidateRefRetainReason::ReferencedByJevDataset`），`candidate_ref_recyclable` 仍不判定，維持 Q-C5 的「M6 前」去向。
+   - `closing_intent` 帶出的 `RecycleCandidateRef` 沒有 candidate 欄位，Core 仍不執行（即 §4.15a WP16 第 15 條的缺口二）；本包不改 `next_step.rs`。
+10. **regression**（`crates/thala-daemon/tests/m5_exit_cleanup/core_loop_tests.rs`，由 `core_loop.rs` 檔尾以 `#[path]` 掛入；以 production `run_tick` 與 `exit_gate_view` 驅動，檔案型 SQLite＋真 Git repo）：
+    - 先紅後綠（紅＝`run_tick` 不呼叫回收步驟，即修正前的 tick 行為）：`m5_r62_expired_unreferenced_candidate_ref_is_recycled_and_exit_gate_passes`（到期前保留、到期後回收、被 evidence 引用者保留、exit-gate 由 Fail 轉 Pass）、`m5_r62_recycle_resumes_after_core_restart_without_duplicate_operation`（三個中斷點）、`m5_r62_one_ref_failure_does_not_block_others_and_retries_after_release`、`m5_r62_repointed_candidate_ref_fails_once_without_deleting_or_retrying`。
+    - 守護：`m5_r62_open_claim_candidate_refs_are_not_recycled`（直接呼叫回收步驟、now 遠在未來）；既有 `crash.rs` 34 項（含 s17f_k* 的 `assert_no_loss_no_orphan`）不改仍綠。
+
+    本包無 schema／migration、CHECK enum、DecisionKind／InterventionKind、`.thala/gates`、daemon-protocol／monitor-wire 變更，也未修改 M1～M4 既有測試；對應 §13.5 第 71 列。
 
 
 
@@ -5030,6 +5059,7 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 2. **「殘留暫存 ref」對應表**（C-10）：計入＝已結案 claim 的 builder 工作分支、ship candidate 工作 ref、conflict preview 暫存 ref、`refs/thala/audit/*`；不計入＝依 §17F.7 保留中的 candidate ref（L1719）與未結案 claim 的 ref。WP17 以 `worktree.rs` 各 doctor 產生點（`TemporaryRefResidual`、`ThalaRefResidual`）逐項對照寫成單元測試表（F-CZ3）。
 3. `candidate_refs_unaccounted`：結案 claim 名下、`candidate_refs` 無保留理由且無回收紀錄的 ref，必須 0（F-CZ4）。
 4. ReleaseSwitch 期間 worktree 移除／prune／ship ref 回收受 `git_effects_open` gate 約束（D-30 已查證）；INJ-04 後 exit-gate 要在 gate 關閉、reconcile 完成後判定（F-CZ6）。
+5. **candidate ref 到期回收由 Core 執行**（owner R62，2026-11-17；§17F.7 的 M5 實作口徑；實作期修訂，見 §4.15a 出關修正包 P2b）：已結案 claim 的 candidate ref 過了 `retain_until`，且 `candidate_ref_recyclable` 回 Ok（父 claim 已結案、沒有 evidence 或子 claim 引用）時，Core 每個 tick 的清理步驟（`core_loop.rs` 的 `run_tick` 在 `cleanup::run` 之前呼叫 `cleanup::recycle_expired_candidate_refs`）自動以既有 `RecycleCandidateRef` git 操作回收。流程是：先寫入意圖；以建立時的 commit 做 CAS 刪除 ref；依刪除後觀測到的狀態記錄結果；成功後由 `write::recycle_candidate_ref` 寫入 `recycled_by`。這是 Core 的清理職責，不需要 claim 授權含 `recycle_candidate_ref`（凍結 v4 範本都不含）。ReleaseSwitch 期間同樣受第 4 點約束。因此在 Core 正常運作時，第 3 點的 `candidate_refs_unaccounted` 只會在到期後、下一個 tick 前短暫出現。例外是 ref 被改指到建立時以外的 commit：這屬於永久失敗，只留操作紀錄、不刪除，仍計入 unaccounted，需要人工調查。JEV 資料集引用檢查仍未判定（Q-C5）。
 
 ### 11.5 GC 讀回（L1733；X5；D-24；Q-A18 (a)）
 
@@ -5751,6 +5781,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 68 | `crates/thala-daemon/src/{harvest,prompt_contract,feedback,wrapper,worktree,uid_lease,lib}.rs`、`crates/thala-domain/src/next_step.rs`；M5 plan review／gate feedback／permissions regression | T1 B～E：Core subject、gate failure feedback、R53 tier 例外、umask 077 的 Core group 讀權；eff3120 私有 object context 的 HEAD tree 量測與長行 PEM 遮蔽 | 不新增 wire 欄位、schema／migration 或 CHECK enum；不改 M1～M4 期望、gate 定義與 C6；量測僅追認 eff3120 的 Container Builder HEAD tree 私有 object context 路徑 | owner T1 修正包／R53；編排者 2026-11-17 依 T1 修正包追認；§4.15a T1 修正包 | `m5_fixpkg_*`、F-CHD12、指定 all gates、原 RC merge／upgrade 順序及真 harness Done | T1-fixpkg |
 | 69 | `docker/harness/copilot-wrapper.sh`；`crates/thala-daemon/tests/m5_copilot.rs`；本規格與 changelog | 非互動 job 的內建子工作 model inheritance；真 Core 收取主／子回答 regression | C5 原收取／拒收邏輯不變；M1～M4 期望、schema／migration、gate 定義不變 | owner R54（2026-11-17） | `m5_r54_wrapper_replaces_subagent_defaults_with_session_inheritance`、`m5_r54_core_rejects_unauthorized_or_unobservable_subagent_answers`、F-CHD12、指定 all gates、真 coverage-copilot 至 Done 與 E | T1-copilot-R54 |
 | 70 | `crates/thala-daemon/src/harvest.rs`；`crates/thala-daemon/tests/core_loop.rs`；本規格與 changelog | 重做結果與既有 candidate 同 (claim, tree, base) 時沿用既有 candidate，記 `CandidateNotRetained`，不寫重複列 | 不新增 DecisionKind／InterventionKind／CHECK enum；無 schema／migration 變更；不改 `.thala/gates`；M1～M4 期望不變 | owner R58（2026-11-17）、issue #40 | `m5_r58_issue40_repair_with_identical_tree_reuses_candidate_and_counts_one_retry`、F-CHD12、指定 all gates | T1-fix40-R58 |
+| 71 | `crates/thala-daemon/src/core_loop.rs`；新增 `crates/thala-daemon/tests/m5_exit_cleanup/core_loop_tests.rs`；本規格與 changelog | `run_tick`：harvest 之後、`cleanup::run` 之前新增一行呼叫；`cleanup` 子模組新增 `pub(super) recycle_expired_candidate_refs` 與私有 helper（`cleanup::run` 本體不改）；檔尾 `#[path]` 測試模組宣告 | 已結案、已過 `retain_until`、`candidate_ref_recyclable` 回 Ok 的 candidate ref，由 Core 以既有 `RecycleCandidateRef` 回收並登記 `recycled_by`：先記意圖、以建立時 commit 做 CAS 刪除、依觀測定結果，三個中斷點都冪等接續。不新增 DecisionKind／InterventionKind／CHECK enum，無 schema／migration，不改 `.thala/gates` 與 protocol／wire，M1～M4 期望不變 | owner R62（2026-11-17）、出關審查 C-01 | `m5_r62_*`（5 項）、F-CHD12、指定 all gates | M5 出關修正包 P2b |
 
 
 
@@ -5832,7 +5863,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | Q-C2 | claim budget 改 token 單位 | (a) 維持；(b) M5 改 | (a) | 不阻擋 | M7 |
 | Q-C3 | weekly／5h TTL 拆分 | (a) 只量測；(b) 修 | (a) | 不阻擋 | M5 出關 |
 | Q-C4 | store 寫入上限改延後重試 | (a) hardening 另列；(b) M5 做 | (a)（可作 cohort issue 候選） | 不阻擋 | 規格定稿 |
-| Q-C5 | candidate ref 到期掃描與 JEV 引用查詢 | (a) M5 後；(b) M5 | (a) | 不阻擋 | M6 前 |
+| Q-C5 | candidate ref 到期掃描與 JEV 引用查詢 | (a) M5 後；(b) M5 | (a)；到期回收部分由 owner R62（2026-11-17）改在 M5 實作（§11.4 第 5 點），JEV 引用查詢仍為 (a) | 不阻擋 | M6 前 |
 | Q-C6 | opaque token 偵測、憑證輪換失效 | (a) 只量測；(b) 補強 | (a) | 不阻擋 | M5 出關 |
 | Q-C7 | O-30 docker API 結構隔離 | (a) 維持偵測式；(b) 升級 | (a) | 不阻擋 | M6 前 |
 | Q-C8 | J8-N5／N6 rollback 紀錄 | (a) 評估後視情況修；(b) 不修 | (a) | 不阻擋 | M5 出關 |
@@ -6110,7 +6141,7 @@ WP8 合併後核對（實作期修訂，見 §4.15a WP8）：
 | 缺實證項 | 依 §1.4 列 M6 待補：F-RC2（D-15 的 WP14c 完整補證）、真 copilot F-COP8（若豁免）、真 Vertex F-VTX8（若缺）、Windows W-1（Q-C1）。（實作期修訂，m5-owner-69）：~~容器 codex 驗收整個列 M6~~ 已由 m5-owner-69 取代；F-CDX4、codex 並行 UID 重驗與含 codex 的 F-EGR9 已移回 M5，三項全過並登記是 M5 啟用門檻；F-RC2 不取代也不延後該門檻 | WP19 |
 | codex 驗收去向（歷史移 M6 已取代） | （實作期修訂，m5-owner-69）：原 m5-owner-5／62 的「codex 驗收移 M6、M5 恆停派」安排保留於歷史裁決列；現 F-CDX4、codex 並行 UID 重驗與含 codex 的 F-EGR9 在 M5 由 WP18 以 RC 驗收並經編排者登記，通過後才啟用、凍結 Full 才納入。M5 留下設定層停用、派工閘、逐組合 UID／host 外連證據與啟用登記供 M6 沿用；未過維持 false、回原路由並回報 owner，不能用 M6 待補名義先開派工 | §9.1～§9.3、§13.2 |
 | r2 新增的延續 | host 層 egress allowlist（nftables 對容器出口白名單，從「驗收」升為「封鎖」；r4：須涵蓋 daemon 主體的 judgment provider 端點；r5：M5 的容器內 CONNECT 代理只防程式錯誤，M6 的封鎖應讓 judgment UID 的直連在網路層不可能）；mutation audit 與觸發器集合比對沿用到 M6 的量化 release gate；owner 簽註載體沿用；r3：`mutation_audit` 壓縮若需在 M6 的 active 凍結期間執行須另定規則（0006 已把刪除條件寫進觸發器，M6 只需新增規則或新 rollup 守衛，不需 DROP TRIGGER）；沖銷旁表與 `detection_key` 沿用 | §9.3、§6.6、§5.10 |
-| 去向登記 | Q-C2（token 單位 budget → M7）、Q-C3（TTL 拆分依量測）、Q-C5（candidate ref 到期掃描 → M6 前）、Q-C7（O-30）、D-21、D-36、D-40 | §0.3 |
+| 去向登記 | Q-C2（token 單位 budget → M7）、Q-C3（TTL 拆分依量測）、Q-C5（JEV 引用查詢 → M6 前；到期回收已依 owner R62 在 M5 實作）、Q-C7（O-30）、D-21、D-36、D-40 | §0.3 |
 
 ---
 

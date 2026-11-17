@@ -3522,6 +3522,211 @@ fn m3_wp10_r6_uncommitted_builder_records_candidate_not_retained_and_retries() {
     assert!(core.wait().expect("Core shutdown").success());
 }
 
+/// m5-owner-R58 2026-11-17 issue #40. A repair builder whose result tree and base equal a candidate
+/// the claim already holds must not insert a duplicate candidate row. Harvest keeps the existing
+/// candidate, records CandidateNotRetained (one failed builder attempt), collects the job as
+/// terminal and creates no new candidate ref, so the next attempt is dispatched.
+#[test]
+fn m5_r58_issue40_repair_with_identical_tree_reuses_candidate_and_counts_one_retry() {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+    use thala_domain::candidate::{Candidate, CandidateOrigin, Lineage};
+    use thala_git::cli::GitCli;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.worktree_capacity = 16;
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = install_adopted_builder_claim(
+        &runtime,
+        &connection,
+        "claim-r58-issue40",
+        BTreeSet::new(),
+        2,
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-r58-issue40",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    set_builder_scenario(
+        &config,
+        &job,
+        serde_json::json!([
+            ["add", "builder-output.txt"],
+            ["commit", "--quiet", "-m", "builder output"]
+        ]),
+    );
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["write_file"] = serde_json::json!("builder-output.txt");
+    scenario["write_content"] = serde_json::json!("candidate output\n");
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    // An earlier candidate of the same claim with exactly the tree the repair will produce:
+    // base tree plus builder-output.txt, built with plumbing in a scratch index.
+    let git = GitCli::open(&runtime.repo_dir).unwrap();
+    let base = git
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .expect("fixture repository has an initial commit");
+    let run_git = |args: &[&str], index: &Path, stdin: Option<&str>| -> String {
+        use std::io::Write;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&runtime.repo_dir)
+            .args(args)
+            .env("GIT_INDEX_FILE", index)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("spawn git");
+        if let Some(text) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        let output = child.wait_with_output().expect("git output");
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let index_path = runtime.root.path().join("r58-scratch-index");
+    run_git(&["read-tree", base.as_ref()], &index_path, None);
+    let blob = run_git(
+        &["hash-object", "-w", "--stdin"],
+        &index_path,
+        Some("candidate output\n"),
+    );
+    run_git(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},builder-output.txt"),
+        ],
+        &index_path,
+        None,
+    );
+    let tree = run_git(&["write-tree"], &index_path, None);
+    let earlier_commit = run_git(
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            base.as_ref(),
+            "-m",
+            "earlier",
+        ],
+        &index_path,
+        None,
+    );
+    let identity = git
+        .candidate_identity_of(
+            &job.claim,
+            &thala_domain::ids::CommitId::from(earlier_commit),
+            &base,
+        )
+        .unwrap();
+    let earlier = Candidate::new(
+        job.claim.clone(),
+        identity,
+        1,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::Imported,
+        },
+        None,
+    );
+    thala_store::write::insert_candidate(&connection, &earlier).expect("seed earlier candidate");
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch repair builder");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect the repair");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &job.r#ref);
+
+    let (candidates, not_retained, reservations_open): (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM candidates WHERE claim_id = ?1),
+                    (SELECT count(*) FROM decisions WHERE kind = 'candidate_not_retained'
+                       AND not_retained_job_id = ?2 AND not_retained_attempt = ?3),
+                    (SELECT count(*) FROM jobs WHERE job_id = ?2 AND attempt = ?3
+                       AND state = 'launched')",
+            rusqlite::params![
+                job.claim.as_ref(),
+                job.r#ref.job.as_ref(),
+                job.r#ref.attempt
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        candidates, 1,
+        "the existing candidate is reused, no duplicate row"
+    );
+    assert_eq!(
+        not_retained, 1,
+        "the repair counts as one unretained attempt"
+    );
+    assert_eq!(reservations_open, 0, "the job is no longer launched");
+    assert!(
+        git.for_each_ref("refs/thala/candidates/")
+            .unwrap()
+            .is_empty(),
+        "no new candidate ref is created"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let retry_dispatched = thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .iter()
+            .any(|row| row.stage == job.stage && row.r#ref.attempt == job.r#ref.attempt + 1);
+        if retry_dispatched {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not dispatch the next attempt; {}",
+            claim_derivation_diagnostic(&connection, &job.claim)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
 /// m3-wp12b-r6-rulings (c). A terminal Failed builder can still leave a commit in its worktree.
 /// Harvest records that output as CandidateNotRetained so the worktree deletion condition (3) is
 /// satisfied without accepting or referencing the commit.

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修正 integration gate 失敗後 repair 重做出與既有 candidate 相同 (claim, tree, base) 時，harvest 因 candidates UNIQUE 每個 tick 失敗、job 永遠停在 launched 並佔用併發名額（issue #40）：改沿用既有 candidate，不寫重複列也不建新 ref，記 CandidateNotRetained（與 builder 沒有新 commit 同語意），job 正常收為 terminal、釋放名額並計一次重試，用完走既有 RetryExhausted。無 schema／migration、新 enum 或 gate 定義變更；依 owner R58 新增先紅後綠 regression。
+
 - 依 owner R54，Copilot job 的內建 task／explore／general-purpose／code-review 使用 session model inheritance，避免 task 預設 Haiku 造成 C5 拒收；wrapper 每次重建 job 專屬設定。Core 仍核對主工作及子工作每則回答，異模或缺模型仍拒收，無 schema／migration 或 gate 定義變更。
 
 - 修正 UID container 修復 builder 的新 HEAD 僅在 attempt 私有 objects 時，build-location 量測遺漏該 object context，導致 completed 結果因 BuildId 缺失只列 history。HEAD tree 使用既有 object-context 驗證與有界 isolated Git，gate／reviewer／Local 路徑不變；補私有 commit 與 symlink 拒絕 regression，無 schema／migration 或 gate 定義變更。

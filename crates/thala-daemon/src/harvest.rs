@@ -784,6 +784,27 @@ fn builder_candidate_at_harvest(
         record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
+    // m5-owner-R58（issue #40）：integration_repair 的結果與 claim 既有 candidate 的 tree＋base 相同時，
+    // candidate id 由 (claim, tree, base) 決定，重複寫入會撞 candidates 的 UNIQUE 而令 harvest 每個 tick
+    // 失敗。沿用既有 candidate，這次 attempt 與「builder 沒有新 commit」同語意：記 CandidateNotRetained、
+    // 不寫新列也不建新 ref，job 照常收為 terminal 並計一次重試。
+    if let CandidateIdentity::Git {
+        tree: new_tree,
+        base: new_base,
+        ..
+    } = &identity
+    {
+        let already_held = facts.candidates.iter().any(|existing| {
+            matches!(
+                &existing.identity,
+                CandidateIdentity::Git { tree, base, .. } if tree == new_tree && base == new_base
+            )
+        });
+        if already_held {
+            record_candidate_not_retained(connection, job, head)?;
+            return Ok((None, None));
+        }
+    }
     let touched_paths = git.touched_paths(head, base).map_err(git_io)?;
     let reference = format!("refs/heads/{branch}");
     if !ensure_builder_branch_ref(git, &reference, head)? {

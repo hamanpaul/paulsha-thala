@@ -4430,6 +4430,8 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
 本次 J23 順序取代 R49／R50 的「合併後才開始建 image」：image 先從乾淨修正分支建好；bug claim 經 Thala merge 後核對 merged tree 等於 image 的 source tree，再正常 upgrade-image。若 target 新增其他內容使 tree 不同，重建相同 merged tree 的 image，不能略過比對。正式 rc_subset PASS 才恢復提交。彩排使用原 RC seed → side ref bug claim（H／S、AC-3）經 Thala merge → upgrade-image → 正式 v4c 範本（只換 ID prefix／移除 measurement_freeze）及 Copilot coverage 到 Done；Vertex 可用時加 Argon。issue 36 留後續版本。
 
+**issue #40：重做結果 tree 與既有 candidate 相同（實作期修訂，owner R58，2026-11-17）**：`integration_repair` 讓 builder／generator 重做，若結果 tree＋base 與該 claim 既有 candidate 相同，candidate id 由 (claim, tree, base) 決定，`candidates` 的 UNIQUE 使 harvest 每個 tick 失敗，job 永遠停在 launched 並佔用併發名額。harvest 於身分計算後、建 ref 與寫 candidate 之前比對 facts 中既有 candidate 的 (tree, base)；相同時沿用既有 candidate，不寫新列、不建新 ref，改記 `CandidateNotRetained`（與 builder 沒有新 commit 同語意），job 照常收為 terminal、釋放名額，並計一次 builder 重試，重試用完走既有 `RetryExhausted`／blocked。不新增 DecisionKind／InterventionKind／CHECK enum，無 schema／migration 變更，不改 `.thala/gates`，M1～M4 測試期望不變。regression：`m5_r58_issue40_repair_with_identical_tree_reuses_candidate_and_counts_one_retry`（先紅後綠）。
+
 
 
 ### 4.16 定稿清單
@@ -5744,6 +5746,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 67 | `crates/thala-domain/src/{plan,next_step}.rs`、`crates/thala-daemon/src/{prompt_contract,harvest}.rs`、`crates/thala-store/src/write.rs`；新增 `crates/thala-daemon/tests/m5_r47/{planner,workflow}.rs` | R50：plan role multiplicity、派工／選模／收取；撤回 R47 gate 適用性與無 ship 停點，store 完全恢復原狀 | 不改 gate 定義、schema／migration、protocol／wire、M1～M4 既有測試期望或 Done 語意 | owner R47／R49／R50；計畫 §5.3；§4.15a T1 coverage R47、§5.7(a)／J23 | `m5_r50_*`、`m5_r47_satisfy_*`、F-CHD12、指定 all gates、三張 R50 coverage 真 harness 到 Done | T1-cov-R50 |
 | 68 | `crates/thala-daemon/src/{harvest,prompt_contract,feedback,worktree,uid_lease,lib}.rs`、`crates/thala-domain/src/next_step.rs`；M5 plan review／gate feedback／permissions regression | T1 B～E：Core subject、gate failure feedback、R53 tier 例外、umask 077 的 Core group 讀權 | 不新增 wire 欄位、schema／migration 或 CHECK enum；不改 M1～M4 期望、gate 定義、C6／量測 | owner T1 修正包／R53；§4.15a T1 修正包 | `m5_fixpkg_*`、F-CHD12、指定 all gates、原 RC merge／upgrade 順序及真 harness Done | T1-fixpkg |
 | 69 | `docker/harness/copilot-wrapper.sh`；`crates/thala-daemon/tests/m5_copilot.rs`；本規格與 changelog | 非互動 job 的內建子工作 model inheritance；真 Core 收取主／子回答 regression | C5 原收取／拒收邏輯不變；M1～M4 期望、schema／migration、gate 定義不變 | owner R54（2026-11-17） | `m5_r54_wrapper_replaces_subagent_defaults_with_session_inheritance`、`m5_r54_core_rejects_unauthorized_or_unobservable_subagent_answers`、F-CHD12、指定 all gates、真 coverage-copilot 至 Done 與 E | T1-copilot-R54 |
+| 70 | `crates/thala-daemon/src/harvest.rs`；`crates/thala-daemon/tests/core_loop.rs`；本規格與 changelog | 重做結果與既有 candidate 同 (claim, tree, base) 時沿用既有 candidate，記 `CandidateNotRetained`，不寫重複列 | 不新增 DecisionKind／InterventionKind／CHECK enum；無 schema／migration 變更；不改 `.thala/gates`；M1～M4 期望不變 | owner R58（2026-11-17）、issue #40 | `m5_r58_issue40_repair_with_identical_tree_reuses_candidate_and_counts_one_retry`、F-CHD12、指定 all gates | T1-fix40-R58 |
 
 
 

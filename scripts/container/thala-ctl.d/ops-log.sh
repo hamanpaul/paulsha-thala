@@ -171,11 +171,29 @@ thala_ctl_ops_receipt_capable() {
   [[ "$status" -eq 0 && "$output" == "ops-receipt/v1" ]]
 }
 
-# 狀態 0＝已簽收、3＝head 不符、6＝沒有能力 token（可延後）。其他狀態皆失敗。
+# M5 出關修正（A-02）：目標容器的 /etc/thala bind 來源必須等於目前 $THALA_HOST_ROOT/config，
+# 否則這份 ops.jsonl 不是該容器的稽核鏈，簽收會在正式 DB 留下對不到 host ops.jsonl 的列
+# （OpsReceiptMismatch，無法沖銷）。不相符或 inspect 失敗一律回非 0，由呼叫端延後（比照能力握手失敗）。
+# 只在能力握手成功之後才呼叫，所以容器不在或舊 release 的既有路徑不會多出 inspect。
+thala_ctl_ops_receipt_host_root_matches() {
+  local expected actual
+  expected="${THALA_HOST_ROOT%/}/config"
+  actual="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/etc/thala"}}{{.Source}}{{end}}{{end}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null)" || return 1
+  actual="${actual%/}"
+  [[ -n "$actual" ]] || return 1
+  [[ "$actual" == "$expected" ]] && return 0
+  [[ "$(realpath -m -- "$actual" 2>/dev/null)" == "$(realpath -m -- "$expected" 2>/dev/null)" ]]
+}
+
+# 狀態 0＝已簽收、3＝head 不符、6＝沒有能力 token 或容器掛載的 host root 不是目前的（可延後）。其他狀態皆失敗。
 # exit 3 必須帶 `thala ops receipt` 的拒絕文案才算 head 不符。
 thala_ctl_ops_receipt_status() {
   local op_id="$1" head="$2" status=0 output=""
   if ! thala_ctl_ops_receipt_capable; then
+    printf '%s\n' 6
+    return 0
+  fi
+  if ! thala_ctl_ops_receipt_host_root_matches; then
     printf '%s\n' 6
     return 0
   fi

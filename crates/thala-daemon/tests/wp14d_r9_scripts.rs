@@ -196,6 +196,11 @@ fn s17c_9_fallback_synthesizes_verdict_and_indents_stdout_and_stderr() {
             .unwrap();
         }
     }
+    fs::create_dir_all(root.path().join("bin")).unwrap();
+    executable(
+        &root.path().join("bin/docker"),
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"${DOCKER_LOG:?}\"\nexit 1\n",
+    );
     executable(
         &copied_scripts.join("thala-ctl.d/zz-r9-test.sh"),
         "thala_ctl_exec() {\n  printf 'plain stdout detail\\n'\n  printf 'plain stderr detail\\n' >&2\n  return 0\n}\n",
@@ -203,12 +208,24 @@ fn s17c_9_fallback_synthesizes_verdict_and_indents_stdout_and_stderr() {
     let output = Command::new("bash")
         .arg(copied_scripts.join("thala-ctl"))
         .args(["exec", "fixture"])
-        .env("PATH", std::env::var("PATH").unwrap())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
         .env("HOME", root.path())
         .env("THALA_HOST_ROOT", root.path())
+        // 不設 THALA_CONTAINER 會回到預設 thala-runtime，ops hook 就會 docker exec 進正式容器簽收（A-02）。
+        .env("THALA_CONTAINER", "thala-hermetic-none")
+        .env("DOCKER_LOG", root.path().join("docker.log"))
         .env_remove("THALA_HOST_ENV")
         .output()
         .unwrap();
+    let docker_log = fs::read_to_string(root.path().join("docker.log")).unwrap_or_default();
+    assert!(!docker_log.contains("thala-runtime"), "{docker_log}");
     let stdout = assert_single_first_line_verdict(&output, 0, "OK 命令完成");
     assert_eq!(
         stdout,

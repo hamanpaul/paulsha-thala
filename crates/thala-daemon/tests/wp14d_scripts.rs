@@ -182,6 +182,11 @@ fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("bin")).unwrap();
     executable(&root.path().join("bin/thala-installer"), "#!/usr/bin/env bash\necho 'OK inner installer verdict'\necho journal-details\nexit \"$INSTALLER_RC\"\n");
+    // 假 docker 置於 PATH 前端並明確指定不存在的容器名：ops hook 不得連到真 docker／正式容器（A-02）。
+    executable(
+        &root.path().join("bin/docker"),
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"${DOCKER_LOG:?}\"\nexit 1\n",
+    );
     for (args, rc, needle) in [
         (vec!["replace", "status"], 0, "status"),
         (vec!["replace", "abort"], 0, "abort"),
@@ -194,7 +199,17 @@ fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {
         let out = Command::new("bash")
             .arg(scripts().join("thala-ctl"))
             .args(args)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.path().join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
             .env("THALA_HOST_ROOT", root.path())
+            .env("THALA_CONTAINER", "thala-hermetic-none")
+            .env("DOCKER_LOG", root.path().join("docker.log"))
             .env("INSTALLER_RC", rc.to_string())
             .env_remove("THALA_HOST_ENV")
             .output()
@@ -206,6 +221,8 @@ fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {
         assert!(lines[0].contains(needle), "{text}");
         assert!(text.contains("journal-details"));
     }
+    let docker_log = fs::read_to_string(root.path().join("docker.log")).unwrap_or_default();
+    assert!(!docker_log.contains("thala-runtime"), "{docker_log}");
 }
 #[test]
 fn j1_build_failure_preserves_diagnostic_tail() {

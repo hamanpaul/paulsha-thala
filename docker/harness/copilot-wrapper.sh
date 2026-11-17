@@ -54,6 +54,14 @@ export COPILOT_GITHUB_TOKEN
 COPILOT_HOME="$home/.copilot"
 COPILOT_AUTO_UPDATE=false
 umask 077
+# R54：1.0.92 的內建 task 預設使用另一模型；頂層 --model 不會覆寫它。
+# 使用 CLI help config 的 session inheritance，涵蓋內建子工作；每次啟動重建
+# job 專屬設定，不沿用舊 model override。Core 仍核對所有回答（含子工作）。
+[ ! -L "$COPILOT_HOME" ] || config_invalid "COPILOT_HOME is a symlink"
+mkdir -p "$COPILOT_HOME"
+settings_tmp="$(mktemp "$COPILOT_HOME/.settings.XXXXXX")"
+printf '%s\n' '{"subagents":{"agents":{"task":{"model":"inherit"},"explore":{"model":"inherit"},"general-purpose":{"model":"inherit"},"code-review":{"model":"inherit"}}}}' > "$settings_tmp"
+mv -f "$settings_tmp" "$COPILOT_HOME/settings.json"
 # 每次建立空目錄，避免沿用 gh 的設定或登入狀態。
 GH_CONFIG_DIR="$(mktemp -d "$home/.gh-empty.XXXXXX")"
 export COPILOT_HOME COPILOT_AUTO_UPDATE GH_CONFIG_DIR

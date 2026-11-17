@@ -16,6 +16,8 @@
 
 - 修正 JEV judgment provider 的請求缺少 `Content-Type: application/json`：curl 的 `--data-binary` 預設送 form 編碼，JEV API 一律回 422，正式環境 shadow 判斷全部 unavailable（出關審查 C-05）。
 
+- 修正已結案 claim 的 candidate ref 沒有任何回收路徑，過了 retain_until 後被 `doctor --exit-gate` 判為 unaccounted 而卡住出關（出關審查 C-01，正式環境 `candidate_refs_unaccounted=5`）：依 owner R62，Core 每個 tick 在 worktree 清理之前新增一步，對「已結案、已到期、candidate_ref_recyclable 回 Ok」的 ref 以既有 RecycleCandidateRef 回收並登記 recycled_by，不需逐 claim 授權。流程是先記意圖、以建立時 commit 做 CAS 刪除、依觀測定結果；中斷後重啟可從三個中間狀態接續且不重複；被 evidence 引用與未結案的 ref 不回收；單一 ref 失敗不擋其他 claim，ref 被改指屬永久失敗、不刪除也不每個 tick 重試。無 schema／migration、新 enum 或 gate 定義變更；新增先紅後綠 regression。
+
 - 修正 integration gate 失敗後 repair 重做出與既有 candidate 相同 (claim, tree, base) 時，harvest 因 candidates UNIQUE 每個 tick 失敗、job 永遠停在 launched 並佔用併發名額（issue #40）：改沿用既有 candidate，不寫重複列也不建新 ref，記 CandidateNotRetained（與 builder 沒有新 commit 同語意），job 正常收為 terminal、釋放名額並計一次重試，用完走既有 RetryExhausted。無 schema／migration、新 enum 或 gate 定義變更；依 owner R58 新增先紅後綠 regression。
 
 - 依 owner R54，Copilot job 的內建 task／explore／general-purpose／code-review 使用 session model inheritance，避免 task 預設 Haiku 造成 C5 拒收；wrapper 每次重建 job 專屬設定。Core 仍核對主工作及子工作每則回答，異模或缺模型仍拒收，無 schema／migration 或 gate 定義變更。

@@ -258,3 +258,44 @@ fn m5_exit_p7_review_fail_survives_unchanged_builder_attempts() {
         }
     }
 }
+
+/// 對不到目前 spec 任何驗收標準的 Fail（例如 gate 沒有對應 AC，`criteria` 為空）：修正前也會帶入，
+/// builder 無變更之後仍要帶；同一 gate 較新的 Pass 一樣蓋過它。
+#[test]
+fn m5_exit_p7_failure_without_spec_criterion_survives_and_is_superseded_by_pass() {
+    const UNMAPPED: &str = "test p7_unmapped_gate_failure ... FAILED";
+    let (mut facts, candidate) = fixture("claim-p7-unmapped");
+    seed_fixture_seq(&mut facts);
+    let failed = push_evidence(
+        &mut facts,
+        true,
+        "p7-unmapped-fail-1",
+        1,
+        fail(UNMAPPED),
+        100,
+    );
+    let unmap = |facts: &mut ClaimFacts, id: &EvidenceId| {
+        let evidence = facts.evidence.iter_mut().find(|e| &e.id == id).unwrap();
+        evidence.criteria.clear();
+    };
+    unmap(&mut facts, &failed);
+    add_unchanged_builder_attempt(&mut facts, &candidate, 2, 200);
+    for prompt in builder_prompts(&facts) {
+        assert_repair(&prompt, &[UNMAPPED], &[]);
+    }
+    let pass = push_evidence(
+        &mut facts,
+        true,
+        "p7-unmapped-pass-2",
+        2,
+        EvidenceVerdict::Pass,
+        300,
+    );
+    unmap(&mut facts, &pass);
+    for (path, prompt) in builder_prompts(&facts) {
+        assert!(
+            !prompt.contains(UNMAPPED),
+            "{path}: superseded unmapped Fail leaked:\n{prompt}"
+        );
+    }
+}

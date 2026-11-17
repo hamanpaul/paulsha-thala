@@ -286,15 +286,21 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
         })
         .collect();
     // next_step 以單一 subject 判定一個 criterion（integration 用 ship candidate，其他用 candidate），
-    // candidate 與 ship candidate 上的 evidence 互不覆蓋，所以分開取最新。
+    // candidate 與 ship candidate 上的 evidence 互不覆蓋，所以分開取最新。對不到目前 spec 任何驗收
+    // 標準的 evidence（例如 gate 沒有對應 AC）修正前也會帶入，另成一組（criterion 為 None）取最新。
+    let spec_criteria = &facts.spec.acceptance_criteria;
     let mut failing = BTreeSet::new();
-    for criterion in &facts.spec.acceptance_criteria {
+    for criterion in spec_criteria.iter().map(Some).chain([None]) {
         for ship_subject in [false, true] {
             let scoped: Vec<_> = related
                 .iter()
                 .copied()
                 .filter(|e| {
-                    e.criteria.contains(&criterion.id)
+                    let in_group = match criterion {
+                        Some(criterion) => e.criteria.contains(&criterion.id),
+                        None => !spec_criteria.iter().any(|c| e.criteria.contains(&c.id)),
+                    };
+                    in_group
                         && matches!(e.subject, EvidenceSubject::ShipCandidate(_)) == ship_subject
                 })
                 .collect();

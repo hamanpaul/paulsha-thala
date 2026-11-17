@@ -3135,7 +3135,7 @@ fn evaluate_criteria_with_diagnostics(
             usable.push(evidence);
         }
         let use_evidence_seq = evidence_order_sequence_complete(facts, &usable);
-        let latest = latest_criterion_evidence(facts, criterion, &usable);
+        let latest = latest_criterion_evidence(facts, Some(criterion), &usable);
         let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
             (
                 WorkflowKind::CrossValidation,
@@ -3201,17 +3201,16 @@ fn evaluate_criteria_with_diagnostics(
 /// 一個 criterion 的 evidence 依 gate identity 或 reviewer identity 分組，每組只取最新一份：同一個
 /// gate／reviewer 較新的 evidence 蓋過舊的（較新的 Pass 蓋過舊的 Fail，反之亦然）。criterion 判定
 /// （`evaluate_criteria_with_diagnostics`）與 builder 修復 prompt（M5 出關 P7）共用這一套規則；
-/// 呼叫端負責先篩出適用的 evidence。
+/// 呼叫端負責先篩出適用的 evidence。`criterion` 為 `None` 時（對不到目前 spec 驗收標準的
+/// evidence），reviewer identity 依 workflow 的 independence 決定。
 pub fn latest_criterion_evidence<'a>(
     facts: &ClaimFacts,
-    criterion: &crate::spec::AcceptanceCriterion,
+    criterion: Option<&crate::spec::AcceptanceCriterion>,
     evidence: &[&'a Evidence],
 ) -> Vec<&'a Evidence> {
     latest_evidence_by_identity(facts, evidence, |evidence| match evidence.producer {
         EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
-        EvidenceProducer::Reviewer { .. } => {
-            reviewer_evidence_identity(facts, evidence, Some(criterion))
-        }
+        EvidenceProducer::Reviewer { .. } => reviewer_evidence_identity(facts, evidence, criterion),
     })
 }
 

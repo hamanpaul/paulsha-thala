@@ -88,6 +88,7 @@ exit 1
 set -euo pipefail
 cat > "${FAKE_PROMPT_LOG:?}"
 printf '%s\n' "$*" > "${FAKE_PROMPT_LOG}.argv"
+printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN:+token-env-set}" > "${FAKE_PROMPT_LOG}.env"
 printf '%s\n' '{"type":"system","subtype":"init","model":"claude-haiku-5-5"}'
 case "${FAKE_HARNESS_MODE:-pass}" in
   pass) printf 'done\n' > feature.txt ;;
@@ -375,23 +376,39 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
         assert!(!docker_log.exists(), "純判定不得呼叫 docker");
     }
 
+    /// C-04：`thala_ctl_m5 pair-run` 分派到 `thala_ctl_m5_pair_run`，不再印「尚未實作」。
     #[test]
-    fn m5_pair_run_dispatch_stays_unimplemented_until_wp4_04() {
+    fn m5_pair_run_dispatch_reaches_pair_run_main() {
         let root = tempfile::tempdir().unwrap();
-        let output = Command::new("bash")
-            .args([
-                "-c",
-                "source \"$1/m5.sh\"; thala_ctl_m5 pair-run",
-                "dispatch",
-            ])
-            .arg(scripts_dir())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", root.path())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("尚未實作"));
+        let script = r#"set -uo pipefail
+dir="$1"; shift
+. "$dir/common.sh"
+for file in "$dir"/*.sh; do
+  [[ "$(basename "$file")" == common.sh ]] || . "$file"
+done
+thala_ctl_m5 pair-run "$@""#;
+        let run = |extra: &[&str]| {
+            Command::new("bash")
+                .args(["-c", script, "dispatch"])
+                .arg(scripts_dir())
+                .args(extra)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path())
+                .output()
+                .unwrap()
+        };
+        let help = run(&["--help"]);
+        assert_eq!(help.status.code(), Some(0), "{help:?}");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(stdout.contains("OK m5 pair-run"), "{stdout}");
+        assert!(stdout.contains("--reviewer"), "{stdout}");
+        assert!(stdout.contains("--first-review-passed"), "{stdout}");
+        let bare = run(&[]);
+        assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+        let stdout = String::from_utf8_lossy(&bare.stdout);
+        assert!(!stdout.contains("尚未實作"), "{stdout}");
+        assert!(stdout.contains("--issue"), "{stdout}");
     }
 
     fn first_line(run: &Run) -> &str {
@@ -407,6 +424,10 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
         "claude",
         "--model",
         "claude-haiku-5-5",
+        "--reviewer",
+        "claude/claude-sonnet-5-5",
+        "--first-review-passed",
+        "true",
     ];
 
     /// F-BM9（腳本部分）：一次性容器以 RC image id 起、只掛 scratch、跑 base 上的同一整合 gate、
@@ -530,8 +551,8 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
         assert!(sample.integration_gate_passed);
         assert!(sample.mergeable);
         assert!(sample.scratch_merged);
-        // 缺口 11 暫行：token 不自 shell 解析，留 0 並標 Unobservable。
-        assert_eq!(sample.usage_source, UsageSourceKind::Unobservable);
+        // C-04：token 與 requests 取自 raw 的 claude result 事件（規則同定稿的 parse_claude_stream_json）。
+        assert_eq!(sample.usage_source, UsageSourceKind::HarnessEvents);
         assert_eq!(
             (
                 sample.input_tokens,
@@ -540,8 +561,13 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
                 sample.cache_write_tokens,
                 sample.requests
             ),
-            (0, 0, 0, 0, 0)
+            (11, 7, 3, 2, 1)
         );
+        assert_eq!(sample.reviewer.harness, "claude");
+        assert_eq!(sample.reviewer.model, "claude-sonnet-5-5");
+        assert!(sample.first_review_passed);
+        // fixture 的對照臂只加一個檔、一行：m5-size-1 的最小級距。
+        assert_eq!(sample.size_bucket, "lines_le50_files_le3");
         assert!(sample.started_unix <= sample.finished_unix);
         assert!(sample.started_unix > 1_600_000_000);
         // 一次性容器的 scratch（含暫置憑證）結束即刪。
@@ -568,6 +594,10 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
                 "claude-haiku-5-5",
                 "--merge-strategy",
                 "squash",
+                "--reviewer",
+                "claude/claude-sonnet-5-5",
+                "--first-review-passed",
+                "false",
             ],
             &[("FAKE_HARNESS_MODE", "tamper")],
         );
@@ -630,6 +660,51 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
                 "claude-haiku-5-5",
                 "--x",
             ][..],
+            // C-04：reviewer 與 first_review_passed 必須明確提供，缺或不合法就拒絕（不寫預設值）。
+            &[
+                "--issue",
+                "15",
+                "--harness",
+                "claude",
+                "--model",
+                "claude-haiku-5-5",
+                "--first-review-passed",
+                "true",
+            ][..],
+            &[
+                "--issue",
+                "15",
+                "--harness",
+                "claude",
+                "--model",
+                "claude-haiku-5-5",
+                "--reviewer",
+                "claude/claude-sonnet-5-5",
+            ][..],
+            &[
+                "--issue",
+                "15",
+                "--harness",
+                "claude",
+                "--model",
+                "claude-haiku-5-5",
+                "--reviewer",
+                "claude/claude-sonnet-5-5",
+                "--first-review-passed",
+                "yes",
+            ][..],
+            &[
+                "--issue",
+                "15",
+                "--harness",
+                "claude",
+                "--model",
+                "claude-haiku-5-5",
+                "--reviewer",
+                "sonnet",
+                "--first-review-passed",
+                "true",
+            ][..],
         ] {
             let run = fixture.run(args, &[]);
             assert_eq!(run.code, 2, "{args:?}: {}", run.stdout);
@@ -688,6 +763,10 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
                 "claude",
                 "--model",
                 "claude-sonnet-5-5",
+                "--reviewer",
+                "claude/claude-sonnet-5-5",
+                "--first-review-passed",
+                "true",
             ],
             &[],
         );
@@ -707,6 +786,10 @@ thala_ctl_m5_pair_run_check_envelope "$2" "$3" "$4"
                 "copilot",
                 "--model",
                 "mai-code-1.1-flash",
+                "--reviewer",
+                "claude/claude-sonnet-5-5",
+                "--first-review-passed",
+                "true",
             ],
             &[],
         );
@@ -816,5 +899,89 @@ exit 0
             .join(format!("control-group/{PAIR_NAME}.json"))
             .exists());
         fixture.assert_clean(&run);
+    }
+    /// C-04：first_review_passed 由參數明確給定，false 也照實寫入（不再固定 false）。
+    #[test]
+    fn m5_pair_run_records_explicit_first_review_false() {
+        let fixture = fixture();
+        let mut args: Vec<&str> = CLAUDE_ARGS.to_vec();
+        let at = args.iter().position(|arg| *arg == "true").unwrap();
+        args[at] = "false";
+        let run = fixture.run(&args, &[]);
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        let (sample, _) = fixture.sample(PAIR_NAME);
+        assert!(!sample.first_review_passed);
+        assert_eq!(sample.reviewer.model, "claude-sonnet-5-5");
+    }
+
+    const LONG_LIVED_TOKEN: &str = concat!("fixture-long-lived-", "token-value-0123456789");
+
+    /// C-04：claude 有長期 token（來源檔名同 sync-creds 的 `claude/long-lived-token`）時，
+    /// 不複製 `.credentials.json`；token 只以 `-e NAME`（不帶值）交給容器，不出現在 argv 或輸出。
+    #[test]
+    fn m5_pair_run_prefers_long_lived_token_over_oauth_login_file() {
+        let fixture = fixture();
+        let source = fixture.path().join("cred-src");
+        fs::create_dir_all(source.join("claude")).unwrap();
+        fs::write(source.join("claude/long-lived-token"), LONG_LIVED_TOKEN).unwrap();
+        // 登入檔不存在也能跑：不得再碰它。
+        fs::remove_file(fixture.path().join("host/creds/claude/.credentials.json")).unwrap();
+        let source_dir = source.display().to_string();
+        let run = fixture.run(
+            CLAUDE_ARGS,
+            &[("THALA_CREDENTIAL_SOURCE", source_dir.as_str())],
+        );
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        fixture.assert_clean(&run);
+        assert!(!run.stdout.contains(LONG_LIVED_TOKEN) && !run.stderr.contains(LONG_LIVED_TOKEN));
+        let runs = fixture.run_calls();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        for arg in &runs[0] {
+            assert!(!arg.contains(LONG_LIVED_TOKEN), "token 不得進 argv：{arg}");
+        }
+        assert!(
+            runs[0]
+                .windows(2)
+                .any(|pair| pair[0] == "-e" && pair[1] == "CLAUDE_CODE_OAUTH_TOKEN"),
+            "{:?}",
+            runs[0]
+        );
+        let env = fs::read_to_string(fixture.path().join("prompt.log.env")).unwrap();
+        assert_eq!(env.trim(), "token-env-set");
+    }
+
+    /// 環境變數 `CLAUDE_CODE_OAUTH_TOKEN` 同樣被優先採用；形狀不合就拒絕且不回顯內容。
+    #[test]
+    fn m5_pair_run_long_lived_token_env_and_shape_check() {
+        let first = fixture();
+        fs::remove_file(first.path().join("host/creds/claude/.credentials.json")).unwrap();
+        let run = first.run(
+            CLAUDE_ARGS,
+            &[("CLAUDE_CODE_OAUTH_TOKEN", LONG_LIVED_TOKEN)],
+        );
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(!run.stdout.contains(LONG_LIVED_TOKEN));
+        let env = fs::read_to_string(first.path().join("prompt.log.env")).unwrap();
+        assert_eq!(env.trim(), "token-env-set");
+
+        let other = fixture();
+        let bad = "bad token with spaces";
+        let run = other.run(CLAUDE_ARGS, &[("CLAUDE_CODE_OAUTH_TOKEN", bad)]);
+        assert_eq!(run.code, 3, "{}", run.stdout);
+        assert!(first_line(&run).starts_with("REFUSED"), "{}", run.stdout);
+        assert!(!run.stdout.contains(bad) && !run.stderr.contains(bad));
+        assert!(other.run_calls().is_empty());
+    }
+
+    /// 沒有長期 token 時維持舊行為（host creds 的登入檔），且不設 token 環境變數。
+    #[test]
+    fn m5_pair_run_without_long_lived_token_keeps_staged_credentials_file() {
+        let fixture = fixture();
+        let run = fixture.run(CLAUDE_ARGS, &[]);
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        let runs = fixture.run_calls();
+        assert!(!runs[0].iter().any(|arg| arg == "CLAUDE_CODE_OAUTH_TOKEN"));
+        let env = fs::read_to_string(fixture.path().join("prompt.log.env")).unwrap();
+        assert_eq!(env.trim(), "");
     }
 }

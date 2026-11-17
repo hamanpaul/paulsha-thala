@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 接上 X7 對照組 `thala-ctl m5 pair-run` 分派（原本印「尚未實作」並退出 2），並修正樣本：claude 樣本的 token 與 requests 依定稿 `parse_claude_stream_json` 的同一規則自 raw 填入（解析不到才記 `unobservable`），避免定稿誤判 `control usage mismatch`；`first_review_passed` 與 `reviewer` 改由 `--first-review-passed`、`--reviewer` 明確提供、缺漏即拒絕寫入；`size_bucket` 依 `m5-size-1` 產生；claude 憑證優先使用長期 token（環境變數或 `claude/long-lived-token`，以 `-e NAME` 交給一次性容器），不再預設複製 OAuth 登入檔。無 schema／migration、新 enum 或 gate 定義變更，不動 daemon-protocol／monitor-wire；新增先紅後綠 regression（含樣本與定稿解析一致性測試）。
+
 - 修正 integration gate 失敗後 repair 重做出與既有 candidate 相同 (claim, tree, base) 時，harvest 因 candidates UNIQUE 每個 tick 失敗、job 永遠停在 launched 並佔用併發名額（issue #40）：改沿用既有 candidate，不寫重複列也不建新 ref，記 CandidateNotRetained（與 builder 沒有新 commit 同語意），job 正常收為 terminal、釋放名額並計一次重試，用完走既有 RetryExhausted。無 schema／migration、新 enum 或 gate 定義變更；依 owner R58 新增先紅後綠 regression。
 
 - 依 owner R54，Copilot job 的內建 task／explore／general-purpose／code-review 使用 session model inheritance，避免 task 預設 Haiku 造成 C5 拒收；wrapper 每次重建 job 專屬設定。Core 仍核對主工作及子工作每則回答，異模或缺模型仍拒收，無 schema／migration 或 gate 定義變更。

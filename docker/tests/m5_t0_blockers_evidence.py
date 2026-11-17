@@ -178,7 +178,9 @@ class EvidenceCase(SnapshotCase):
                 statements.append(("INSERT INTO isolation_incidents VALUES (?,?,?,?,?,?,?,?,?)",
                     (f"t0-negative-incident-{index}", job, attempt, claim, "before_harvest", "leak", SOURCE, int(time.time()), seq)))
             self.negative_sql(statements)
+            # owner R63：(q) 只承認認證視窗內的路由重疊，視窗失效後 (q) 必然一併擋下。
             return [f"(d) witness_mismatches={len(jobs) + 1}", "(j) no_certified_parallel_window",
+                    "(q) F-ISO8 missing or inconsistent trial harness evidence",
                     "(s) UnattestedMutation"]
         if key == "k":
             opened = self.cli("trial", "lane", "open", "--kind", "coverage", "--reason", SOURCE,

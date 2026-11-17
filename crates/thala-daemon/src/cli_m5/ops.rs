@@ -525,7 +525,7 @@ pub(crate) fn ops_audit(
 
 /// 簽收一致性稽核結果（M5 出關 A-02，owner R60）：窗內判定與窗外揭露分開。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReceiptAudit {
+pub struct ReceiptAuditView {
     /// 稽核窗內對不到 ops 紀錄（或 hash 不同）的簽收。
     pub mismatches: Vec<WitnessVerdict>,
     /// `received_unix` 早於稽核窗起點的簽收筆數：不判 mismatch，但必須在報表揭露，不得靜默丟棄。
@@ -547,7 +547,7 @@ pub fn receipt_verdicts_in_window(
     actions: &[OperatorActionRecord],
     receipts: &[OpsChainReceipt],
     window_start_unix: Option<u64>,
-) -> ReceiptAudit {
+) -> ReceiptAuditView {
     let mut outside_window = 0;
     let mut mismatches = Vec::new();
     for receipt in receipts {
@@ -566,7 +566,7 @@ pub fn receipt_verdicts_in_window(
             });
         }
     }
-    ReceiptAudit {
+    ReceiptAuditView {
         mismatches,
         outside_window,
     }
@@ -576,7 +576,7 @@ pub fn receipt_verdicts_in_window(
 pub fn audit_ops_receipts_scoped(
     actions: &[OperatorActionRecord],
     connection: &Connection,
-) -> Result<ReceiptAudit, StoreError> {
+) -> Result<ReceiptAuditView, StoreError> {
     let receipts = load_ops_chain_receipts(connection)?;
     let start = load_active_measurement_freeze(connection)?.map(|(_, installed)| installed);
     Ok(receipt_verdicts_in_window(actions, &receipts, start))

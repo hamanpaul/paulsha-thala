@@ -6661,6 +6661,7 @@ mod tests {
             }],
         };
         facts.evidence.push(review);
+        fixpkg_seq_in_push_order(&mut facts);
         let stage = facts
             .plan
             .as_ref()
@@ -6681,7 +6682,20 @@ mod tests {
         assert_eq!(pass.verdict, EvidenceVerdict::Pass);
     }
 
+    /// M5 出關 P7：修復意見依同一 gate／reviewer 的最新 evidence 判定，正式 store 為每份 evidence 依寫入
+    /// 順序發 `evidence_seq`。fixture 依 push 順序補上序號，讓測試加入的 Fail 晚於 `accepted_candidate`
+    /// 預置的 Pass（缺序號時 next_step 改以 evidence id 排序，與時間無關）。
+    fn fixpkg_seq_in_push_order(facts: &mut thala_domain::facts::ClaimFacts) {
+        for (index, evidence) in facts.evidence.iter().enumerate() {
+            facts
+                .evidence_seq
+                .entry(evidence.id.clone())
+                .or_insert(Seq(index as u64 + 1));
+        }
+    }
+
     fn fixpkg_repair_prompt(facts: &mut thala_domain::facts::ClaimFacts, job: &Job) -> String {
+        fixpkg_seq_in_push_order(facts);
         let mut builder = job.clone();
         builder.r#ref = match &facts.candidates[0].lineage.origin {
             CandidateOrigin::JobOutput(job) => job.clone(),
@@ -6967,10 +6981,40 @@ mod tests {
             assert!(prompt.contains(expected), "missing {expected}");
         }
         let source_job = facts.jobs.last().unwrap().clone();
+        let builder_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == source_job.stage)
+            .unwrap();
+        // M5 出關 P7（R73）：較新的 attempt 沒有產出 candidate（CandidateNotRetained）時，修復意見仍綁在
+        // 原 candidate 上，`builder attempt:` 標出產出該 candidate 的 attempt。
+        let mut unchanged = facts.clone();
+        let mut newer = source_job.clone();
+        newer.r#ref.attempt += 1;
+        unchanged.jobs.push(newer);
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, &unchanged, builder_stage);
+        for expected in [
+            "resync-unit-failure",
+            "resync-review-failure",
+            "resync-ship-gate-failure",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "unchanged attempt hid {expected}"
+            );
+        }
+        assert!(prompt.contains(&format!(
+            "builder attempt: {}@{}\n",
+            source_job.r#ref.job, source_job.r#ref.attempt
+        )));
         for invalid in [
             "other-claim",
             "other-stage",
-            "new-attempt",
+            "newer-candidate",
             "unaccepted",
             "wrong-parent",
             "cycle",
@@ -6985,9 +7029,26 @@ mod tests {
                         j.stage = "foreign-stage".into();
                     }
                 }
-                "new-attempt" => {
+                // 較新的 attempt 產出了自己的 candidate：舊 candidate 的 findings 不再帶入。
+                "newer-candidate" => {
                     let mut newer = source_job.clone();
                     newer.r#ref.attempt += 1;
+                    let mut acceptance = original.accepted.clone().unwrap();
+                    acceptance.by_job = Some(newer.r#ref.clone());
+                    bad.candidates.push(Candidate::new(
+                        bad.claim.id.clone(),
+                        CandidateIdentity::Git {
+                            tree: "newer-tree".into(),
+                            base: "newer-base".into(),
+                            work_diff: "newer-diff".into(),
+                        },
+                        original.spec_version,
+                        Lineage {
+                            parent: None,
+                            origin: CandidateOrigin::JobOutput(newer.r#ref.clone()),
+                        },
+                        Some(acceptance),
+                    ));
                     bad.jobs.push(newer);
                 }
                 "unaccepted" => bad.candidates[1].accepted = None,

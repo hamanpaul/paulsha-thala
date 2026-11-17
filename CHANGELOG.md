@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P7（修復意見綁定；R73 彩排實測）：builder 無變更（`CandidateNotRetained`）之後，下一次 builder prompt 仍帶 candidate 上目前仍有效的 gate／review 失敗意見，不再整段消失；已被同一 gate／reviewer 較新 Pass 蓋過的舊 Fail 不帶入，與 next_step 共用同一套覆蓋規則。無 schema／migration、DecisionKind／InterventionKind／CHECK enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
+
 - T0 blocker 反例 j 的期望隨 R63 加入 (q)，與 (q) 改以認證並行視窗判定的語意一致。
 
 - 新增 `docs/m5-exit-report.md` 草稿，先收錄 T1 試跑問題回顧（七類問題、四項根因、流程改變）。

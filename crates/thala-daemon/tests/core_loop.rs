@@ -6827,3 +6827,417 @@ fn s9_6_periodic_scan_new_skill_visible_to_next_job() {
     core.request_stop().unwrap();
     assert!(core.wait().unwrap().success());
 }
+
+/// Adopts the fixture plan already written for `claim`, as [`install_adopted_builder_claim`] does.
+#[cfg(unix)]
+fn m5_exit_adopt_fixture_plan(
+    connection: &thala_store::connection::Connection,
+    plan: &thala_domain::plan::Plan,
+) {
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let adoption = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from(format!("{}-plan-adoption", plan.claim)),
+        claim: Some(plan.claim.clone()),
+        kind: thala_domain::decision::DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+    };
+    thala_store::write::insert_decision(connection, &adoption)
+        .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &adoption.id, &|_| true)
+        .expect("adopt the fixture plan for Core dispatch");
+}
+
+/// M5 出關整合修正包 P1（owner R61，issue #38），真 Core：candidate 的 unit gate evidence 是 Fail，Core 先派
+/// builder 修復；builder 判斷不需修改（沒有新 commit）→ harvest 記 CandidateNotRetained（計一次 build 重試）→
+/// Core 改派 unit gate 在同一個 candidate 上重跑，不再第三次派 builder。
+#[cfg(unix)]
+#[test]
+fn m5_exit_b01_real_core_reruns_unit_gate_after_unchanged_builder() {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+    use thala_domain::candidate::CandidateRefRecord;
+    use thala_domain::evidence::{EvidenceProducer, EvidenceVerdict, Finding, FindingDisposition};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{ClaimId, CommitId, OperationId, StageId, TreeId};
+    use thala_domain::job::{Job, JobState};
+    use thala_git::cli::GitCli;
+
+    const CLAIM: &str = "claim-exit-b01-unit";
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let git = GitCli::open(&runtime.repo_dir).unwrap();
+    let head = git
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .expect("fixture repository has an initial commit");
+
+    // The earlier builder's commit on top of the target tip, held by its live candidate ref.
+    let run_git = |args: &[&str], index: &Path, stdin: Option<&str>| -> String {
+        use std::io::Write;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&runtime.repo_dir)
+            .args(args)
+            .env("GIT_INDEX_FILE", index)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("spawn git");
+        if let Some(text) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        let output = child.wait_with_output().expect("git output");
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let index_path = runtime.root.path().join("b01-scratch-index");
+    run_git(&["read-tree", head.as_ref()], &index_path, None);
+    let blob = run_git(
+        &["hash-object", "-w", "--stdin"],
+        &index_path,
+        Some("earlier builder output\n"),
+    );
+    run_git(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},b01-candidate.txt"),
+        ],
+        &index_path,
+        None,
+    );
+    let tree = run_git(&["write-tree"], &index_path, None);
+    let commit = run_git(
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            head.as_ref(),
+            "-m",
+            "earlier builder output",
+        ],
+        &index_path,
+        None,
+    );
+    let commit = CommitId::from(commit);
+    let identity = git
+        .candidate_identity_of(&ClaimId::from(CLAIM), &commit, &head)
+        .unwrap();
+    let seeded = thala_testkit::builders::ClaimFactsBuilder::new(CLAIM)
+        .accepted_candidate_identity(identity)
+        .build();
+    let candidate = seeded.candidates[0].id.clone();
+    let ref_name = format!("refs/thala/candidates/{CLAIM}/{candidate}");
+    assert!(git.update_ref_cas(&ref_name, &commit, None).unwrap());
+    let create_ref = GitOperation {
+        id: OperationId::from("op-exit-b01-create-candidate-ref"),
+        claim: ClaimId::from(CLAIM),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from(tree.as_str()))),
+        ship_candidate: None,
+        candidate: Some(candidate.clone()),
+        child_candidate: None,
+        requested_seq: Seq(seeded.observed_seq.0 + 20),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(seeded.observed_seq.0 + 21),
+        }),
+    };
+
+    let mut plan = None;
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture_with(&runtime, CLAIM, |facts| {
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            facts.candidates = seeded.candidates.clone();
+            facts.jobs = seeded.jobs.clone();
+            facts.evidence = seeded.evidence.clone();
+            facts.candidate_touched_paths.insert(
+                candidate.clone(),
+                BTreeSet::from(["b01-candidate.txt".to_owned()]),
+            );
+            facts.git_operations.push(create_ref.clone());
+            facts.candidate_refs.push(CandidateRefRecord {
+                claim: ClaimId::from(CLAIM),
+                candidate: candidate.clone(),
+                ref_name: ref_name.clone(),
+                created_by: create_ref.id.clone(),
+                recycled_by: None,
+                retain_until_unix: None,
+            });
+            let unit = facts
+                .evidence
+                .iter_mut()
+                .find(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { .. }))
+                .expect("seeded candidate has unit gate evidence");
+            unit.verdict = EvidenceVerdict::Fail {
+                findings: vec![Finding {
+                    id: "test s12a_ref_names_disjoint_across_concurrent_claims ... FAILED".into(),
+                    disposition: FindingDisposition::Repair,
+                }],
+            };
+            plan = facts.plan.clone();
+        });
+    m5_exit_adopt_fixture_plan(&connection, plan.as_ref().expect("fixture plan"));
+    config.worktree_capacity = 16;
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-exit-b01-unit",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+
+    let ready_in_stage = |stage: &str, attempt: Option<u32>| -> Option<Job> {
+        thala_store::facts::load_jobs(&connection, &claim)
+            .unwrap()
+            .into_iter()
+            .find(|job| {
+                job.stage == StageId::from(stage)
+                    && job.current
+                    && matches!(job.state, JobState::Ready)
+                    && attempt.is_none_or(|attempt| job.r#ref.attempt == attempt)
+            })
+    };
+
+    // First failure: Core keeps the existing order and sends the candidate back to the builder.
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let repair = loop {
+        if let Some(job) = ready_in_stage("build", Some(2)) {
+            break job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not dispatch the repair builder; {}",
+            claim_derivation_diagnostic(&connection, &claim)
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+    assert_eq!(repair.input.candidate_input.as_ref(), Some(&candidate));
+    assert!(ready_in_stage("unit-gate", None).is_none());
+
+    // The builder judges the failure flaky and leaves no new commit.
+    set_builder_scenario(&config, &repair, serde_json::json!([]));
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &repair,
+    )
+    .expect("launch the repair builder");
+    assert_eq!(wrappers.len(), 1, "the repair builder launches once");
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect the repair");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &repair.r#ref);
+    let (not_retained, outcome): (i64, String) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM decisions WHERE kind = 'candidate_not_retained'
+                       AND not_retained_job_id = ?1 AND not_retained_attempt = ?2),
+                    (SELECT outcome FROM job_results WHERE job_id = ?1 AND attempt = ?2)",
+            rusqlite::params![repair.r#ref.job.as_ref(), repair.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(not_retained, 1, "the unchanged repair is not retained");
+    assert_eq!(
+        outcome, "completed",
+        "the unchanged repair itself completed"
+    );
+
+    // Core now reruns the unit gate on the same candidate instead of a third builder attempt.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let next = loop {
+        if let Some(job) =
+            ready_in_stage("unit-gate", None).or_else(|| ready_in_stage("build", Some(3)))
+        {
+            break job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core dispatched neither the gate nor the builder; {}",
+            claim_derivation_diagnostic(&connection, &claim)
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+    assert_eq!(
+        next.stage,
+        StageId::from("unit-gate"),
+        "an unchanged builder after a gate failure must rerun the gate; {}",
+        claim_derivation_diagnostic(&connection, &claim)
+    );
+    assert_eq!(next.input.candidate_input.as_ref(), Some(&candidate));
+    assert!(ready_in_stage("build", Some(3)).is_none());
+}
+
+/// M5 出關整合修正包 P1（B-11），真 Core：planner 把授權外的 closing op（archive）寫進 plan 時，收取階段就判
+/// OutputInvalid、不採納 plan，Core 走既有 SemanticRepair 再派同一模型的 planner；不會等到 merge 之後才問
+/// 沒有回答入口的 RejectOrAdjustAuthorization。
+#[cfg(unix)]
+#[test]
+fn m5_exit_b11_planner_unauthorized_closing_operation_is_output_invalid_at_harvest() {
+    use std::collections::BTreeSet;
+    use thala_domain::git_operation::GitOperationKind;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut skeleton = None;
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture_with(&runtime, "claim-exit-b11", |facts| {
+            skeleton = facts.plan.take();
+        });
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    assert!(facts.plan.is_none(), "the claim starts without a plan");
+    assert!(!facts
+        .authorization
+        .allowed_git_operations
+        .contains(&GitOperationKind::Archive));
+    let mut plan = skeleton.expect("fixture carries a plan skeleton");
+    plan.required_closing_operations = BTreeSet::from([GitOperationKind::Archive]);
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .clone();
+    // Report the model on stdout only, so the payload stays exactly the Plan.
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "payload": plan,
+            "stdout": format!(
+                "{}\n",
+                serde_json::json!({"type": "agent_model", "agent_model": model})
+            ),
+        }))
+        .expect("write planner scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-exit-b11",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let planning = wait_for_bootstrap_planning_job(&connection, &claim);
+    core.request_stop().expect("stop Core after dispatch");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &planning,
+    )
+    .expect("launch the planner");
+    assert_eq!(wrappers.len(), 1, "the planner launches once");
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect the planner");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &planning.r#ref);
+    let (outcome, failure): (String, Option<String>) = connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![planning.r#ref.job.as_ref(), planning.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (outcome.as_str(), failure.as_deref()),
+        ("failed", Some("output_invalid")),
+        "an unauthorized closing operation makes the planner output invalid; {}",
+        claim_derivation_diagnostic(&connection, &claim)
+    );
+
+    // Semantic repair: the same model plans again; the invalid plan is never adopted.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let replan = loop {
+        let replan = thala_store::facts::load_jobs(&connection, &claim)
+            .unwrap()
+            .into_iter()
+            .find(|job| {
+                job.stage == planning.stage && job.r#ref.attempt == planning.r#ref.attempt + 1
+            });
+        if let Some(job) = replan {
+            break job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not dispatch the planner again; {}",
+            claim_derivation_diagnostic(&connection, &claim)
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+    assert_eq!(replan.agent_model, planning.agent_model);
+    let adopted: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM plans WHERE claim_id = ?1 AND adopted_decision_id IS NOT NULL",
+            rusqlite::params![claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(adopted, 0, "the invalid plan is not adopted");
+}

@@ -364,6 +364,7 @@ fn harvest_job_with_throttle_fence(
     }
 
     invalidate_selection_output(&facts, job, &launch, &mut result);
+    invalidate_unauthorized_closing_operations(&facts, job, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
     fill_gate_findings(
         evidence.as_mut(),
@@ -1413,6 +1414,30 @@ fn invalidate_selection_output(
         && (matches!(selection_evidence_source(facts, job, payload), Some(None))
             || (thala_domain::next_step::plan_review::plan_for_stage(facts, &job.stage).is_some()
                 && plan_review_evidence(facts, job, launch, result).is_none()))
+    {
+        result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+    }
+}
+
+/// M5 出關 P1（B-11）：planner 把有效授權以外的 closing op 寫進 plan 時，收取階段就判 OutputInvalid，
+/// 走既有 SemanticRepair 交回同一模型的 planner。否則要等 merge 之後才出現沒有回答入口的
+/// RejectOrAdjustAuthorization。payload 解析不了的情況維持 `planner_plan_output` 的既有路徑（B-05）；
+/// 有效授權取 latest 或 current，與 `adopt_planner_plan` 相同。
+fn invalidate_unauthorized_closing_operations(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    result: &mut JobResult,
+) {
+    let Ok(Some(plan)) = planner_plan_output(&facts.claim.id, job, result) else {
+        return;
+    };
+    let authorization = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if !plan
+        .required_closing_operations
+        .is_subset(&authorization.allowed_git_operations)
     {
         result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
     }

@@ -4353,7 +4353,19 @@ fn find_producers_inner(
             match &evaluation.verdict {
                 CriterionVerdict::Failed { evidence, .. } => {
                     integration_failed = true;
-                    if let Some(stage) = builder_stage(plan) {
+                    // owner R61（issue #38）：builder 判斷不需修改之後，重跑同一個 ship 的 integration gate。
+                    let rerun = reconciled
+                        .active_ship
+                        .as_ref()
+                        .filter(|_| gate_rerun_after_unchanged_builder(facts, plan, evidence))
+                        .and_then(|_| mapped_stage(plan, &criterion.id));
+                    if let Some(stage) = rerun {
+                        producers.push(Producer::Stage {
+                            stage: stage.id.clone(),
+                            input: StageInput::ShipCandidate,
+                            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+                        });
+                    } else if let Some(stage) = builder_stage(plan) {
                         producers.push(Producer::Stage {
                             stage: stage.id.clone(),
                             input: StageInput::ShipCandidate,
@@ -6219,27 +6231,7 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
     };
     let mut dispositions = findings
         .iter()
-        .map(|finding| {
-            facts
-                .decisions
-                .iter()
-                .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-                .filter_map(|decision| match &decision.kind {
-                    DecisionKind::FindingDispositionOverride {
-                        evidence: overridden,
-                        finding: finding_id,
-                        disposition,
-                    } if overridden == &evidence.id && finding_id == &finding.id => {
-                        Some((decision.seq, disposition.clone()))
-                    }
-                    _ => None,
-                })
-                .max_by_key(|(seq, _)| *seq)
-                .map_or_else(
-                    || finding.disposition.clone(),
-                    |(_, disposition)| disposition,
-                )
-        })
+        .map(|finding| effective_finding_disposition(facts, &evidence.id, finding))
         .collect::<Vec<_>>();
     dispositions.sort_by_key(|disposition| match disposition {
         FindingDisposition::Repair => 0,
@@ -6248,6 +6240,51 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
         FindingDisposition::Dismissed { .. } => 3,
     });
     dispositions
+}
+
+/// 套用本 claim 最新的 `FindingDispositionOverride` 之後，這筆 finding 目前的 disposition。
+fn effective_finding_disposition(
+    facts: &ClaimFacts,
+    evidence: &EvidenceId,
+    finding: &crate::evidence::Finding,
+) -> FindingDisposition {
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::FindingDispositionOverride {
+                evidence: overridden,
+                finding: finding_id,
+                disposition,
+            } if overridden == evidence && finding_id == &finding.id => {
+                Some((decision.seq, disposition.clone()))
+            }
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map_or_else(
+            || finding.disposition.clone(),
+            |(_, disposition)| disposition,
+        )
+}
+
+/// M5 出關 P1（B-06，issue #41）：以 Disposition 回答 `ApproveSpecChange` 時要覆寫的 finding——
+/// 套用既有 override 之後仍為 SpecIssue 的第一筆。多筆 spec_issue 逐筆回答。
+pub(crate) fn first_spec_issue_finding(
+    facts: &ClaimFacts,
+    evidence: &EvidenceId,
+) -> Option<String> {
+    let failed = facts.evidence.iter().find(|value| &value.id == evidence)?;
+    let EvidenceVerdict::Fail { findings } = &failed.verdict else {
+        return None;
+    };
+    findings
+        .iter()
+        .find(|finding| {
+            effective_finding_disposition(facts, evidence, finding) == FindingDisposition::SpecIssue
+        })
+        .map(|finding| finding.id.clone())
 }
 
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
@@ -6852,7 +6889,10 @@ fn producers_for_criterion(
                         }];
                     }
                 }
-                if let Some(stage) = builder_stage(plan) {
+                // owner R61（issue #38）：builder 判斷不需修改之後，落到下方的 mapped gate stage 重跑。
+                if let Some(stage) = builder_stage(plan)
+                    .filter(|_| !gate_rerun_after_unchanged_builder(facts, plan, evidence))
+                {
                     return vec![Producer::Stage {
                         stage: stage.id.clone(),
                         input: StageInput::CurrentCandidate,
@@ -6936,6 +6976,66 @@ fn stage_reason_for_facts(
     } else {
         fallback
     }
+}
+
+/// owner R61（issue #38）：gate 偶發失敗後，builder 判斷不需修改時改派 gate 重跑，不再派 builder。
+/// 三項全部成立才重跑：
+/// 1. 失敗的 evidence 由 Gate 產生；
+/// 2. builder stage 最新 attempt 已結束，最新結果依 harvest 的同一判定（`harvest_acceptance`，含 job 仍為
+///    current）是 Applied 且 Completed，並有該 attempt 的 `CandidateNotRetained`（沒有新 commit，或 #40 的
+///    相同 tree）；harvest 改判 Failed 或 HistoryOnly 的拒收輸出不算；
+/// 3. 該 decision 的序號大於這份 evidence 的 `evidence_seq`；查不到 evidence 序號時 fail-closed。
+///
+/// gate 再失敗會產生較新的 evidence，條件 3 失效而回到 builder；每次無變更仍計一次 build 重試，
+/// 所以 gate 最多跑 1＋retry_limit 次。
+fn gate_rerun_after_unchanged_builder(
+    facts: &ClaimFacts,
+    plan: &Plan,
+    evidence: &EvidenceId,
+) -> bool {
+    let Some(failed) = facts.evidence.iter().find(|value| &value.id == evidence) else {
+        return false;
+    };
+    if !matches!(failed.producer, EvidenceProducer::Gate { .. }) {
+        return false;
+    }
+    let Some(evidence_seq) = facts.evidence_seq.get(evidence) else {
+        return false;
+    };
+    let Some(builder) = builder_stage(plan) else {
+        return false;
+    };
+    let Some(latest) = facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage == builder.id && job.persona == Persona::Builder)
+        .max_by_key(|job| job.r#ref.attempt)
+    else {
+        return false;
+    };
+    if !matches!(latest.state, JobState::Terminal { .. }) {
+        return false;
+    }
+    let applied_completed = facts
+        .pending_results
+        .iter()
+        .filter(|result| result.binding.job == latest.r#ref)
+        .max_by_key(|result| result.result_seq)
+        .is_some_and(|result| {
+            matches!(result.outcome, JobOutcome::Completed { .. })
+                && matches!(
+                    crate::agent::harvest_acceptance(latest, result),
+                    crate::job::ResultAcceptance::Applied
+                )
+        });
+    applied_completed
+        && facts.decisions.iter().any(|decision| {
+            decision.seq > *evidence_seq
+                && matches!(
+                    &decision.kind,
+                    DecisionKind::CandidateNotRetained { job, .. } if job == &latest.r#ref
+                )
+        })
 }
 
 fn latest_builder_output_not_retained(facts: &ClaimFacts, stage: &StageId) -> bool {

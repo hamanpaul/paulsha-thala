@@ -897,6 +897,10 @@ fn curl_argv(
         "-".to_owned(),
         "-w".to_owned(),
         "\\n%{local_ip}:%{local_port} %{http_connect} %{http_code}".to_owned(),
+        // curl 的 --data-binary 預設送 application/x-www-form-urlencoded；JEV API 只接受 JSON body，
+        // 少了這個 header 時每次都被 422 拒絕（2026-11-17 出關審查 C-05：正式環境 40 次全數 422）。
+        "-H".to_owned(),
+        "Content-Type: application/json".to_owned(),
         "--data-binary".to_owned(),
         format!("@{body_path}"),
         url.to_owned(),
@@ -1261,12 +1265,18 @@ mod tests {
                 "-",
                 "-w",
                 "\\n%{local_ip}:%{local_port} %{http_connect} %{http_code}",
+                "-H",
+                "Content-Type: application/json",
                 "--data-binary",
                 "@/tmp/body.json",
                 "https://api.typesafe.ai/v1/systemone",
             ]
         );
         assert_eq!(argv.first().map(String::as_str), Some("-q"));
+        // C-05：JSON body 必須明確宣告 Content-Type，緊接在 --data-binary 之前。
+        let data = argv.iter().position(|arg| arg == "--data-binary").unwrap();
+        assert_eq!(argv[data - 2], "-H");
+        assert_eq!(argv[data - 1], "Content-Type: application/json");
         assert_eq!(
             argv.iter().filter(|arg| arg.as_str() == "--proxy").count(),
             1

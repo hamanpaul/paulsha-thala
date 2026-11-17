@@ -5171,7 +5171,8 @@ mod finalize_fixture_tests {
         report.parallel_windows = vec![ParallelWindowView {
             repo: fixture.freeze.target_repo.clone(),
             start_unix: 100,
-            end_unix: 1_900,
+            // (q) 的重疊必須落在認證視窗內：視窗涵蓋 fixture 的實際 job 時間（now() 附近）。
+            end_unix: now() + 1_900,
             claims: report
                 .items
                 .iter()
@@ -5807,10 +5808,9 @@ mod finalize_fixture_tests {
         let valid = run(&host);
         let stderr = String::from_utf8(valid.stderr).unwrap();
         assert_eq!(valid.status.code(), Some(3)); // Other locks still refuse the synthetic report.
-        assert!(
-            !stderr.contains("(q)") && !stderr.contains("(t)"),
-            "{stderr}"
-        );
+                                                  // R63：(q) 的重疊須落在認證並行視窗內；此 fixture 的 store 沒有真並行視窗，(q) 隨 (j) 一併擋下。
+        assert!(stderr.contains("(j)") && stderr.contains("(q)"), "{stderr}");
+        assert!(!stderr.contains("(t)"), "{stderr}");
         let missing = run(&host.join("absent"));
         let stderr = String::from_utf8(missing.stderr).unwrap();
         assert!(stderr.contains("(q)") && stderr.contains("(t)"), "{stderr}");
@@ -6006,9 +6006,10 @@ mod finalize_fixture_tests {
                 report.break_glass_without_follow_up = vec!["int-1".into()]
             }),
         );
+        // R63：(q) 的重疊須落在認證並行視窗內，沒有認證視窗時 (q) 隨 (j) 一併擋下。
         refuses(
             "(j) no certified window",
-            "j",
+            "jq",
             &with(&base, |report| report.parallel_windows[0].certified = false),
         );
         let lane = MeasurementLaneRecord {
@@ -8856,7 +8857,7 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
         );
     }
 
-    /// 修 #6：每路由多 job，最新者 UID 相同、只有舊 job 重疊且 UID 互異；草稿須選舊組合並通過 finalize。
+    /// 修 #6：每路由多 job；草稿須選出每條路由都與不同 UID job 重疊的配對並通過 finalize（R63 放寬後不要求同一瞬間）。
     #[test]
     fn m5_wp18_evidence_draft_picks_concurrent_combination_among_many_jobs() {
         let fixture = Fixture::for_finalize();
@@ -8880,10 +8881,16 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
         let uid: serde_json::Value =
             serde_json::from_slice(&fs::read(draft.join("uid-recheck.json")).unwrap()).unwrap();
         let routes = uid["routes"].as_array().unwrap();
-        assert_eq!(routes.len(), 3, "只收一組同時 active 的組合");
+        assert!(routes.len() <= 4, "只收最小的重疊配對集合：{routes:?}");
+        // R63：每條路由都要和另一個不同 UID 的 job 時間重疊（不再要求同一瞬間全部路由 active）。
         assert!(
-            routes.iter().all(|route| route["before"]["uid"] != 24_300),
-            "不得選到 UID 相同的較新 job：{routes:?}"
+            routes.iter().all(|route| routes.iter().any(|other| {
+                other["job"] != route["job"]
+                    && other["before"]["uid"] != route["before"]["uid"]
+                    && other["window_ms"][0].as_u64() < route["window_ms"][1].as_u64()
+                    && route["window_ms"][0].as_u64() < other["window_ms"][1].as_u64()
+            })),
+            "每條路由須與不同 UID 的 job 重疊：{routes:?}"
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("缺口 (q)"));
         fs::copy(

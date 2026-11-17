@@ -18,6 +18,7 @@ use crate::cli_m5::ops::{read_ops_actions, OpsLoadError};
 
 /// 比對 host 提供的 ops actions 與既有簽收，排除只對應到精確 ops detection key 的已沖銷 witness。
 /// 呼叫端仍須先處理缺少或無效的 ops 輸入；空 findings 本身不代表 ops 鏈一致。
+#[cfg(test)]
 pub(crate) fn receipt_findings(
     actions: &[OperatorActionRecord],
     connection: &Connection,

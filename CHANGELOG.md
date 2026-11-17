@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P2a（報表與量測；owner R60／R63）：Unobservable job 經 `jobs.reservation_id` 取預留上限計價（A-01）；簽收一致性稽核限縮在生效凍結稽核窗並揭露窗外筆數（A-02）；`exec decide` 最終核准以 claim＋時間唯一後備對應判為不計入（A-03）；定稿鎖 (q) 放寬為認證並行視窗內逐路由與不同 UID job 重疊（C-02）。規格 §6.4、§7.2、F-ISO8、§4.15a、§13.5 同步回寫；無 schema／migration、新 enum 或 gate 定義變更。
+
 - 修正 integration gate 失敗後 repair 重做出與既有 candidate 相同 (claim, tree, base) 時，harvest 因 candidates UNIQUE 每個 tick 失敗、job 永遠停在 launched 並佔用併發名額（issue #40）：改沿用既有 candidate，不寫重複列也不建新 ref，記 CandidateNotRetained（與 builder 沒有新 commit 同語意），job 正常收為 terminal、釋放名額並計一次重試，用完走既有 RetryExhausted。無 schema／migration、新 enum 或 gate 定義變更；依 owner R58 新增先紅後綠 regression。
 
 - 依 owner R54，Copilot job 的內建 task／explore／general-purpose／code-review 使用 session model inheritance，避免 task 預設 Haiku 造成 C5 拒收；wrapper 每次重建 job 專屬設定。Core 仍核對主工作及子工作每則回答，異模或缺模型仍拒收，無 schema／migration 或 gate 定義變更。

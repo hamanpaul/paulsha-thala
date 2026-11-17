@@ -16,8 +16,8 @@ use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
 use thala_domain::job::JobRef;
 use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 use thala_domain::measurement::{
-    finalize_blockers, freeze_digest, CohortReportView, MeasurementFreezeRecord, PriceTableRecord,
-    RegisteredIssueRecord, RouteVersionKind,
+    finalize_blockers, freeze_digest, CohortReportView, MeasurementFreezeRecord,
+    ParallelWindowView, PriceTableRecord, RegisteredIssueRecord, RouteVersionKind,
 };
 use thala_domain::trial::{
     isolation_verdict, EgressVerdict, IsolationProbeRecord, IsolationVerdict,
@@ -56,12 +56,15 @@ pub fn lock_blockers(
     let mut blockers = finalize_blockers(report, freeze, now);
     blockers.extend(withdrawal_blocker(report));
     blockers.extend(external_blockers(out_dir, freeze, report));
+    let certified_ms = certified_windows_ms(&report.parallel_windows);
     // All WP8 facts used for (q)(t) share one read-only snapshot.
     match connection.unchecked_transaction() {
-        Ok(tx) => match trial_evidence_blockers(out_dir, freeze, now, &tx, host_egress) {
-            Ok(lines) => blockers.extend(lines),
-            Err(_) => blockers.extend(evidence_unavailable()),
-        },
+        Ok(tx) => {
+            match trial_evidence_blockers(out_dir, freeze, now, &tx, host_egress, &certified_ms) {
+                Ok(lines) => blockers.extend(lines),
+                Err(_) => blockers.extend(evidence_unavailable()),
+            }
+        }
         Err(_) => blockers.extend(evidence_unavailable()),
     }
     blockers.sort_by_key(|blocker| letter(blocker));
@@ -291,6 +294,7 @@ fn trial_evidence_blockers(
     now: u64,
     connection: &Connection,
     host_dir: Option<&Path>,
+    certified_ms: &[[u64; 2]],
 ) -> Result<Vec<String>, StoreError> {
     let Some((active, installed)) = facts::load_active_measurement_freeze(connection)? else {
         return Ok(evidence_unavailable());
@@ -330,7 +334,7 @@ fn trial_evidence_blockers(
                     && isolation_verdict(Some(&route.before), Some(&route.after), &route.job)
                         == IsolationVerdict::Clean
             })
-            && concurrent_routes(&uid.routes, &required)
+            && concurrent_routes(&uid.routes, &required, certified_ms)
     });
     if !isolation_ok {
         blockers.push("(q) F-ISO8 missing or inconsistent trial harness evidence".into());
@@ -462,6 +466,20 @@ fn trial_evidence_blockers(
     Ok(blockers)
 }
 
+/// 報表內認證過的並行視窗（與 (j) 同一份 `report.parallel_windows`），以毫秒表示；(q) 的重疊必須落在其中。
+pub(super) fn certified_windows_ms(windows: &[ParallelWindowView]) -> Vec<[u64; 2]> {
+    windows
+        .iter()
+        .filter(|window| window.certified)
+        .map(|window| {
+            [
+                window.start_unix.saturating_mul(1000),
+                window.end_unix.saturating_mul(1000),
+            ]
+        })
+        .collect()
+}
+
 /// finalize (q) 與 evidence-draft 共用的必要路由集合。
 pub(super) fn required_routes(
     freeze: &MeasurementFreezeRecord,
@@ -494,24 +512,46 @@ pub(super) fn route_key(model: &AgentModel) -> (String, String) {
     (model.harness.clone(), model.model.clone())
 }
 
-/// Every required route has a distinct UID active at one common instant (positive overlap).
+/// 兩個 job 的視窗以正長度重疊，且整段重疊都落在某個認證過的並行視窗內（毫秒）。
+pub(super) fn overlap_in_certified_window(
+    left: &RouteIsolationEvidence,
+    right: &RouteIsolationEvidence,
+    certified_ms: &[[u64; 2]],
+) -> bool {
+    let start = left.window_ms[0].max(right.window_ms[0]);
+    let end = left.window_ms[1].min(right.window_ms[1]);
+    start < end
+        && certified_ms
+            .iter()
+            .any(|window| window[0] <= start && end <= window[1])
+}
+
+/// 兩個 job 是不同的 job、不同 UID，且在認證並行視窗內時間重疊（F-ISO8，m5-owner R63）。
+pub(super) fn isolated_overlap(
+    left: &RouteIsolationEvidence,
+    right: &RouteIsolationEvidence,
+    certified_ms: &[[u64; 2]],
+) -> bool {
+    left.job != right.job
+        && left.before.uid != right.before.uid
+        && overlap_in_certified_window(left, right, certified_ms)
+}
+
+/// F-ISO8（R63 放寬）：每一條必要路由，至少有一個 job 在某個認證過的並行視窗內，
+/// 與另一個不同 UID 的 job 時間重疊即算數；不再要求全部路由在同一瞬間同時 active。
+/// `certified_ms` 為認證過的並行視窗（毫秒）；沒有認證視窗時任何路由都不成立。
 pub(super) fn concurrent_routes(
     routes: &[RouteIsolationEvidence],
     required: &BTreeSet<(String, String)>,
+    certified_ms: &[[u64; 2]],
 ) -> bool {
-    routes.iter().any(|candidate| {
-        let at = candidate.window_ms[0];
-        let active: Vec<_> = routes
-            .iter()
-            .filter(|r| {
-                r.window_ms[0] <= at
-                    && at < r.window_ms[1]
-                    && required.contains(&route_key(&r.agent_model))
-            })
-            .collect();
-        let keys: BTreeSet<_> = active.iter().map(|r| route_key(&r.agent_model)).collect();
-        let uids: BTreeSet<_> = active.iter().map(|r| r.before.uid).collect();
-        keys == *required && uids.len() == active.len()
+    required.iter().all(|key| {
+        routes.iter().any(|route| {
+            route_key(&route.agent_model) == *key
+                && routes
+                    .iter()
+                    .any(|other| isolated_overlap(route, other, certified_ms))
+        })
     })
 }
 
@@ -532,4 +572,99 @@ pub(super) fn regular_event_directory(dir: &Path) -> bool {
                 })
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(harness: &str, job: &str, uid: u32, window_s: [u64; 2]) -> RouteIsolationEvidence {
+        let job = JobRef {
+            job: job.into(),
+            attempt: 1,
+        };
+        let probe = |checkpoint| IsolationProbeRecord {
+            job: job.clone(),
+            checkpoint,
+            uid,
+            attempts: 4,
+            denied: 4,
+            leaked: Vec::new(),
+            residue_found: 0,
+        };
+        RouteIsolationEvidence {
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: format!("{harness}-model"),
+            },
+            job: job.clone(),
+            window_ms: [window_s[0] * 1000, window_s[1] * 1000],
+            before: probe(JobCheckpointKind::BeforeAgent),
+            after: probe(JobCheckpointKind::AgentExited),
+        }
+    }
+
+    fn required() -> BTreeSet<(String, String)> {
+        ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|harness| (harness.to_owned(), format!("{harness}-model")))
+            .collect()
+    }
+
+    /// 四條路由只在相鄰兩條之間重疊，沒有任何瞬間四條同時 active。
+    fn chained_routes() -> Vec<RouteIsolationEvidence> {
+        vec![
+            route("a", "j-a", 1, [0, 100]),
+            route("b", "j-b", 2, [50, 150]),
+            route("c", "j-c", 3, [140, 250]),
+            route("d", "j-d", 4, [240, 300]),
+        ]
+    }
+
+    /// F-ISO8（R63）：四條路由分散重疊、重疊都在認證視窗內 → 通過。
+    #[test]
+    fn m5_exit_c02_scattered_overlaps_within_certified_window_pass() {
+        assert!(concurrent_routes(
+            &chained_routes(),
+            &required(),
+            &[[0, 300_000]]
+        ));
+        // 兩個認證視窗合起來涵蓋所有重疊也算（每個重疊各自落在某個視窗內）。
+        assert!(concurrent_routes(
+            &chained_routes(),
+            &required(),
+            &[[0, 160_000], [200_000, 300_000]]
+        ));
+    }
+
+    /// 有一條路由從未和不同 UID 的 job 重疊 → 擋下（含：只和相同 UID 重疊）。
+    #[test]
+    fn m5_exit_c02_route_without_distinct_uid_overlap_is_blocked() {
+        let mut routes = chained_routes();
+        routes[3] = route("d", "j-d", 4, [260, 300]);
+        assert!(!concurrent_routes(&routes, &required(), &[[0, 300_000]]));
+        let mut same_uid = chained_routes();
+        same_uid[3] = route("d", "j-d", 3, [240, 300]);
+        assert!(!concurrent_routes(&same_uid, &required(), &[[0, 300_000]]));
+        // 缺某路由的 job 本身也擋下。
+        let missing: Vec<_> = chained_routes().into_iter().take(3).collect();
+        assert!(!concurrent_routes(&missing, &required(), &[[0, 300_000]]));
+    }
+
+    /// 重疊發生在認證視窗外（或根本沒有認證視窗）→ 擋下。
+    #[test]
+    fn m5_exit_c02_overlap_outside_certified_window_is_blocked() {
+        assert!(!concurrent_routes(
+            &chained_routes(),
+            &required(),
+            &[[0, 120_000]]
+        ));
+        // 重疊只部分落在視窗內仍不算（整段重疊須在視窗內）。
+        assert!(!concurrent_routes(
+            &chained_routes(),
+            &required(),
+            &[[0, 245_000]]
+        ));
+        assert!(!concurrent_routes(&chained_routes(), &required(), &[]));
+    }
 }

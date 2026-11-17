@@ -14,7 +14,6 @@ use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
 use thala_domain::job::JobRef;
-use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 use thala_domain::measurement::{
     finalize_blockers, freeze_digest, CohortReportView, MeasurementFreezeRecord,
     ParallelWindowView, PriceTableRecord, RegisteredIssueRecord, RouteVersionKind,
@@ -241,8 +240,8 @@ pub(crate) struct JobEgressEvidence {
     pub(super) verdict: EgressVerdict,
 }
 
-pub(super) struct TrialJob {
-    pub(super) job: JobRef,
+pub(crate) struct TrialJob {
+    pub(crate) job: JobRef,
     pub(super) agent_model: AgentModel,
     pub(super) window_ms: Option<[u64; 2]>,
 }
@@ -254,8 +253,31 @@ fn evidence_unavailable() -> Vec<String> {
     ]
 }
 
+/// (t) 的試跑外連時窗 `[installed, end]`（毫秒）：end 取試跑 job 視窗終點與凍結 repo 最後結案的較大者，
+/// 至少為 installed。finalize、evidence-draft 與正式入口 `trial egress-verdict` 共用（實作期修訂 F9）。
+pub(crate) fn trial_egress_window(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    installed: u64,
+    jobs: &[TrialJob],
+) -> Result<[u64; 2], StoreError> {
+    let last_closure: Option<u64> = connection.query_row(
+        "SELECT MAX(c.closure_unix) FROM claims c JOIN claim_clock cc USING(claim_id)
+         WHERE c.repo = ?1 AND cc.submitted_unix >= ?2",
+        rusqlite::params![freeze.target_repo, installed],
+        |row| row.get(0),
+    )?;
+    let end = jobs
+        .iter()
+        .filter_map(|job| job.window_ms.map(|window| window[1]))
+        .max()
+        .unwrap_or(installed.saturating_mul(1000))
+        .max(last_closure.unwrap_or(installed).saturating_mul(1000));
+    Ok([installed.saturating_mul(1000), end])
+}
+
 /// The scope includes cohort, lanes and children, with historical attempts retained.
-pub(super) fn trial_jobs(
+pub(crate) fn trial_jobs(
     connection: &Connection,
     freeze: &MeasurementFreezeRecord,
     installed: u64,
@@ -349,19 +371,8 @@ fn trial_evidence_blockers(
         blockers.push("(t) host egress or summary missing or invalid".into());
         return Ok(blockers);
     };
-    let last_closure: Option<u64> = connection.query_row(
-        "SELECT MAX(c.closure_unix) FROM claims c JOIN claim_clock cc USING(claim_id)
-         WHERE c.repo = ?1 AND cc.submitted_unix >= ?2",
-        rusqlite::params![freeze.target_repo, installed],
-        |row| row.get(0),
-    )?;
-    let end = jobs
-        .iter()
-        .filter_map(|job| job.window_ms.map(|w| w[1]))
-        .max()
-        .unwrap_or(installed.saturating_mul(1000))
-        .max(last_closure.unwrap_or(installed).saturating_mul(1000));
-    let window = [installed.saturating_mul(1000), end];
+    let window = trial_egress_window(connection, freeze, installed, &jobs)?;
+    let end = window[1];
     let shape_ok = summary.freeze == freeze.freeze_digest
         && summary.window_ms == window
         && end <= now.saturating_mul(1000)
@@ -375,8 +386,8 @@ fn trial_evidence_blockers(
         blockers.push("(q) F-EGR9 summary does not match trial facts or host events".into());
         blockers.push("(t) egress summary does not match trial facts or host events".into());
     }
-    let provider_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()]);
-    let daemon_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned(), "api.github.com".to_owned()]);
+    let provider_hosts = trial_sampler::egress_provider_hosts();
+    let daemon_hosts = trial_sampler::egress_daemon_hosts();
     let mut clean_routes = BTreeSet::new();
     let mut windows = Vec::new();
     for job in &jobs {

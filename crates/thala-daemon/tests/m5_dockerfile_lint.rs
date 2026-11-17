@@ -993,3 +993,88 @@ fn m5_realrh_r42_shared_runtime_has_rsync_and_system_node() {
         assert!(text.contains(&format!("FROM runtime-base AS {stage}\n")));
     }
 }
+
+/// 出關整合修正包 P6（F2）：claude CLI 會把遙測送到第三方 logging 端點（v4 實測 `http-intake.logs.us5.datadoghq.com`，
+/// 只有 claude job 的租約 UID 持有該 socket），外連驗收必判 Violation。image 內建 managed settings
+/// （Linux 的最高優先序設定檔，`env` 不論 claude 如何啟動都生效），以 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
+/// 關閉遙測、錯誤回報與自動更新檢查；job 與 discovery 呼叫的 claude 都套用。
+const CLAUDE_MANAGED_SETTINGS_COPY: &str = "COPY --chown=0:0 --chmod=0444 docker/claude/managed-settings.json /etc/claude-code/managed-settings.json";
+
+#[test]
+fn m5_p6_claude_managed_settings_disable_nonessential_traffic() {
+    let source = fs::read_to_string(
+        dockerfile_path()
+            .parent()
+            .expect("docker directory")
+            .join("claude/managed-settings.json"),
+    )
+    .expect("read docker/claude/managed-settings.json");
+    let value: serde_json::Value = serde_json::from_str(&source).expect("managed settings JSON");
+    assert_eq!(
+        value,
+        serde_json::json!({"env": {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}}),
+        "managed settings must only disable non-essential traffic"
+    );
+
+    let dockerfile = fs::read_to_string(dockerfile_path()).expect("read docker/Dockerfile");
+    // runtime-base 安裝一次，prod、ci-release、ci-test 都繼承；其他 stage 不得另外改寫。
+    let runtime_base = dockerfile
+        .split(" AS runtime-base\n")
+        .nth(1)
+        .expect("runtime-base stage")
+        .split("\nFROM ")
+        .next()
+        .expect("runtime-base body");
+    let at = runtime_base
+        .find(CLAUDE_MANAGED_SETTINGS_COPY)
+        .expect("runtime-base must COPY root-owned read-only claude managed settings");
+    for stage in dockerfile.split("\nFROM ").skip(1) {
+        let declaration = stage.lines().next().unwrap_or_default();
+        if !declaration.ends_with(" AS runtime-base") {
+            assert!(
+                !stage.contains("/etc/claude-code"),
+                "{declaration} must not touch /etc/claude-code"
+            );
+        }
+    }
+    for flavor in ["prod", "ci-release", "ci-test"] {
+        assert!(dockerfile.contains(&format!("FROM runtime-base AS {flavor}\n")));
+    }
+    // 與 /etc/codex 相同：COPY --chmod 會把新建的父目錄也標成 0444，job 與 discovery UID 無法搜尋；
+    // 目錄改回 root:root 0755、檔案 root:root 0444（所有 UID 可讀、不可寫）。
+    let commands = shell_commands(&runtime_base[at + CLAUDE_MANAGED_SETTINGS_COPY.len()..]);
+    for required in [
+        "chmod 0755 /etc/claude-code",
+        "chmod 0444 /etc/claude-code/managed-settings.json",
+    ] {
+        assert!(
+            commands.iter().any(|command| command == required),
+            "missing `{required}`"
+        );
+    }
+    assert!(
+        commands.iter().any(|command| {
+            command.split_whitespace().collect::<Vec<_>>()
+                == [
+                    "chown",
+                    "0:0",
+                    "/etc/claude-code",
+                    "/etc/claude-code/managed-settings.json",
+                ]
+        }),
+        "managed settings directory and file must stay root:root"
+    );
+    for command in &commands {
+        if command.contains("/etc/claude-code") {
+            assert!(
+                [
+                    "chmod 0755 /etc/claude-code",
+                    "chmod 0444 /etc/claude-code/managed-settings.json",
+                ]
+                .contains(&command.as_str())
+                    || command.starts_with("chown 0:0 "),
+                "unexpected command on managed settings: {command}"
+            );
+        }
+    }
+}

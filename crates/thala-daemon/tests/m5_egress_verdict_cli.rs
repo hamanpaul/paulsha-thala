@@ -421,12 +421,33 @@ fn m5_egr10_cli_daemon_dns_for_parallel_harness_is_not_job_violation() {
     }
 }
 
+/// 出關整合修正包 P6（R64）：沒有明確 owner 的事件改對照各 harness 白名單聯集，所以「另一 harness 的主機」
+/// 要由 job 自己的 UID 持有才仍是該 job 的 Violation；`own=true` 的案例補上該 job 持有 socket 的樣本。
+/// 無主的同一事件改由 `m5_p6_r64_cli_unowned_peer_harness_host_is_clean` 驗證。
+fn own_socket(f: &Fixture, event: &Value) {
+    let connection =
+        thala_store::connection::open_path(Path::new(&f.config().paths.state_db)).unwrap();
+    connection
+        .execute(
+            "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms,
+                 remote_addr, uid, local_addr)
+             VALUES ('job', 1, ?1, 'ESTABLISHED', ?2, ?3, 24100, ?4)",
+            rusqlite::params![
+                event["proto"].as_str().unwrap(),
+                event["observed_unix_ms"].as_u64().unwrap(),
+                event["remote_addr"].as_str().unwrap(),
+                event["container_addr"].as_str().unwrap(),
+            ],
+        )
+        .unwrap();
+}
+
 #[test]
 fn m5_egr4_cli_job_dns_outside_resolution_match_still_violates() {
-    for (at, host, dns) in [
-        (6001, "peer-harness.example", true),  // 與紀錄差 5001ms。
-        (4000, "evil.example", true),          // 無對應解析的白名單外查詢。
-        (4000, "peer-harness.example", false), // 只豁免 DNS，不豁免 TLS 外連。
+    for (at, host, dns, own) in [
+        (6001, "peer-harness.example", true, true), // 與紀錄差 5001ms。
+        (4000, "evil.example", true, false),        // 無對應解析的白名單外查詢。
+        (4000, "peer-harness.example", false, true), // 只豁免 DNS，不豁免 TLS 外連。
     ] {
         let f = parallel_dns_fixture(1);
         let mut input = f.request(Some("allowed.example"));
@@ -436,6 +457,9 @@ fn m5_egr4_cli_job_dns_outside_resolution_match_still_violates() {
             event["sni"] = json!(host);
             event["proto"] = json!("tcp");
             event["remote_addr"] = json!("203.0.113.10:443");
+        }
+        if own {
+            own_socket(&f, &event);
         }
         input["events"].as_array_mut().unwrap().push(event);
         let output = f.run(input.to_string().as_bytes());
@@ -449,6 +473,48 @@ fn m5_egr4_cli_job_dns_outside_resolution_match_still_violates() {
             .unwrap();
         assert_eq!(job["verdict"]["violation"]["hosts"], json!([host]));
         assert_eq!(job["egress_suspect"], true);
+    }
+}
+
+/// R64（owner 裁決 2026-11-17）：無主的 DNS／TLS 若是另一 harness 白名單內的主機，經正式 CLI 判 Clean；
+/// 聯集外的第三方仍是 Violation 且 job 標 suspect。
+#[test]
+fn m5_p6_r64_cli_unowned_peer_harness_host_is_clean() {
+    for (at, host, dns, clean) in [
+        (6001, "peer-harness.example", true, true),
+        (4000, "peer-harness.example", false, true),
+        (4000, "evil.example", true, false),
+    ] {
+        let f = parallel_dns_fixture(1);
+        let mut input = f.request(Some("allowed.example"));
+        let mut event = dns_event(at, host);
+        if !dns {
+            event["dns_qname"] = Value::Null;
+            event["sni"] = json!(host);
+            event["proto"] = json!("tcp");
+            event["remote_addr"] = json!("203.0.113.10:443");
+        }
+        input["events"].as_array_mut().unwrap().push(event);
+        let output = f.run(input.to_string().as_bytes());
+        assert_eq!(
+            output.status.code(),
+            Some(if clean { 0 } else { 3 }),
+            "{at}/{host}: {output:?}"
+        );
+        let report = f.verdict();
+        let job = report["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["job"]["job"] == "job")
+            .unwrap();
+        if clean {
+            assert_eq!(job["verdict"], "clean", "{at}/{host}");
+            assert_eq!(job["egress_suspect"], false);
+        } else {
+            assert_eq!(job["verdict"]["violation"]["hosts"], json!([host]));
+            assert_eq!(job["egress_suspect"], true);
+        }
     }
 }
 

@@ -5890,6 +5890,63 @@ mod finalize_fixture_tests {
         assert!(String::from_utf8_lossy(&output.stderr).contains("(t)"));
     }
 
+    /// 出關整合修正包 P6（F9）：有生效中的凍結時，正式入口 `trial egress-verdict` 的容器時窗與 finalize 相同
+    /// （[installed, end]）。凍結前的白名單外事件不得以執行當下的時間寫成凍結期間的容器層 Violation（否則 (t)
+    /// 永久擋住）；凍結後、job 時窗外的白名單外事件仍是容器層 Violation。
+    #[test]
+    fn m5_p6_f9_egress_verdict_cli_container_window_matches_finalize() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let _base = passing_baseline(&fixture, &evidence);
+        let mut events: Vec<thala_domain::trial::EgressHostEventRecord> =
+            std::str::from_utf8(&evidence.read("host-egress/t2.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let installed = facts::load_active_measurement_freeze(&fixture.store)
+            .unwrap()
+            .unwrap()
+            .1;
+        let mut before_install = events[0].clone();
+        before_install.observed_unix_ms = installed * 1000 - 100_000;
+        before_install.container_addr = "10.0.0.2:49000".into();
+        before_install.sni = Some("before-install.example".into());
+        let mut during_trial = events[0].clone();
+        during_trial.observed_unix_ms = installed * 1000 + 100_000;
+        during_trial.container_addr = "10.0.0.2:49001".into();
+        during_trial.sni = Some("outside-job.example".into());
+        events.push(before_install);
+        events.push(during_trial);
+        let input = serde_json::json!({"session": "t2", "events": events}).to_string();
+        let output = fixture.run_cli(&["trial", "egress-verdict"], false, Some(input.as_bytes()));
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let rows = facts::load_egress_verdicts(&fixture.store, Some("t2")).unwrap();
+        let container: Vec<_> = rows.iter().filter(|row| row.job.is_none()).collect();
+        assert_eq!(container.len(), 1, "{rows:?}");
+        assert_eq!(
+            container[0].verdict,
+            thala_domain::trial::EgressVerdict::Violation {
+                job: None,
+                remote_addrs: vec!["203.0.113.9:443".into()],
+                hosts: vec!["outside-job.example".into()],
+            },
+            "凍結前的事件不屬凍結期間的容器層判定"
+        );
+        // job 範圍：只判凍結範圍內的試跑 job，且都 Clean。
+        let jobs: Vec<_> = rows.iter().filter(|row| row.job.is_some()).collect();
+        assert!(!jobs.is_empty());
+        for row in jobs {
+            assert!(
+                row.job
+                    .as_ref()
+                    .is_some_and(|job| job.job.as_ref().starts_with("acceptance-")),
+                "{row:?}"
+            );
+            assert_eq!(row.verdict, thala_domain::trial::EgressVerdict::Clean);
+        }
+    }
+
     /// F-RPT6：基準放行；(a)～(v) 逐一製造單一違反 → 皆 REFUSED（blockers 非空），且
     /// blockers 恰為該字母、依字母排序。(p) 含於 (o)、(s) 含於 (d)（§7.2），這兩案兩字母並列（反例：任一放行）。
     #[test]

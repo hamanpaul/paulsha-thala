@@ -2905,7 +2905,6 @@ mod r26_cost_tests {
         );
     }
 
-
     #[test]
     fn m5_exit_a01_item_cost_resolves_reserve_via_job_reservation_id() {
         let conn = crate::connection::open_in_memory().unwrap();

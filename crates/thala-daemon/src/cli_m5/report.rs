@@ -171,9 +171,9 @@ pub(crate) fn run(
         ops_input.as_ref().unwrap_or(&missing_ops_input),
         &transaction,
     )?;
-    let mut receipt_witness = match ops_input.as_ref() {
-        Some(Ok(actions)) => audit::receipt_findings(actions, &transaction)?,
-        _ => Vec::new(),
+    let (mut receipt_witness, receipts_outside_window) = match ops_input.as_ref() {
+        Some(Ok(actions)) => audit::receipt_findings_scoped(actions, &transaction)?,
+        _ => (Vec::new(), 0),
     };
     let idle_ops = operator_audit.idle_ops.clone();
     // No prices means jobs remain unpriced in the store's normalized cost records.
@@ -367,6 +367,7 @@ pub(crate) fn run(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),
             &report,
             &idle_ops,
+            receipts_outside_window,
         );
         let text = appendix::append(text, &side_metrics);
         let files = output::write_evidence(out, &report, &follow_up_checks, &text)
@@ -381,6 +382,7 @@ pub(crate) fn run(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),
             &report,
             &idle_ops,
+            receipts_outside_window,
         );
         Ok(appendix::append(text, &side_metrics))
     }
@@ -390,12 +392,16 @@ fn append_operator_audit_text(
     mut markdown: String,
     report: &CohortReportView,
     idle_ops: &[crate::cli_m5::ops::IdleOp],
+    receipts_outside_window: usize,
 ) -> String {
     markdown.push_str("\n\n");
     markdown.push_str(&audit::render_ops_text(
         &report.not_counted_auto_ops,
         idle_ops,
     ));
+    markdown.push_str("\n\n");
+    markdown.push_str(&audit::render_receipt_scope_text(receipts_outside_window));
+    markdown.push('\n');
     markdown
 }
 

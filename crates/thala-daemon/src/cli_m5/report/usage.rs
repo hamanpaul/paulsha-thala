@@ -210,6 +210,183 @@ mod tests {
         raw_dir.join("owner#repo#9.direct-subagent.jsonl")
     }
 
+    /// 以 host 腳本的 `thala_ctl_m5_pair_run_record` 把 raw 事件檔轉成樣本，回傳樣本與 evidence 目錄。
+    fn record_with_script(
+        harness: &str,
+        raw: &[u8],
+        lines: u64,
+        files: u64,
+    ) -> (ControlSampleRecord, tempfile::TempDir) {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let out = temp.path().join("out");
+        let evidence = temp.path().join("evidence");
+        fs::create_dir_all(&out).expect("out dir");
+        fs::create_dir_all(&evidence).expect("evidence dir");
+        fs::write(out.join("events.jsonl"), raw).expect("events");
+        fs::write(
+            out.join("result.json"),
+            serde_json::json!({
+                "harness_version": "1.0.0", "harness_exit": 0, "changed": true,
+                "mergeable": true, "integration_gate_passed": true, "scratch_merged": true,
+                "lines_changed": lines, "files_changed": files,
+            })
+            .to_string(),
+        )
+        .expect("result");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/container/thala-ctl.d/m5-pair-run.sh");
+        let status = std::process::Command::new("bash")
+            .args([
+                "-c",
+                r#"source "$1"; shift; thala_ctl_m5_pair_run_record "$@""#,
+                "record",
+            ])
+            .arg(script)
+            .arg(&out)
+            .arg(&evidence)
+            .args([
+                "control-group/owner#repo#9.json",
+                "control-group/raw/owner#repo#9.direct-subagent.jsonl",
+                "owner/repo",
+                "9",
+                "10",
+                harness,
+                "model-x",
+                "sha256:image",
+                &"a".repeat(40),
+                "100",
+                "200",
+                "0",
+                "claude/claude-sonnet-5-5",
+                "true",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run record");
+        assert!(status.status.success(), "{status:?}");
+        let sample = serde_json::from_slice(
+            &fs::read(evidence.join("control-group/owner#repo#9.json")).expect("sample"),
+        )
+        .expect("sample json");
+        (sample, temp)
+    }
+
+    /// C-04：同一份 raw 經 host 腳本寫成樣本後，必須通過定稿的 `verify_control_raw`；
+    /// 腳本在 python 內重現 `parse_claude_stream_json` 的規則，此測試守住兩者不分歧。
+    #[test]
+    fn m5_pair_run_record_matches_finalize_usage_parsing() {
+        let result = |usage: &str, turns: &str| {
+            format!(r#"{{"type":"result","num_turns":{turns},"usage":{usage}}}"#)
+        };
+        let full = r#"{"input_tokens":19,"output_tokens":7,"cache_read_input_tokens":11,"cache_creation_input_tokens":5}"#;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("claude", format!("{}\n", result(full, "2")).into_bytes()),
+            // 多個 result：取最後一個；空白行與 CRLF 不影響。
+            (
+                "claude",
+                format!(
+                    "{}\r\n\n  \n{{\"type\":\"assistant\"}}\n{}\n",
+                    result(r#"{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":1,"cache_creation_input_tokens":1}"#, "9"),
+                    result(full, "2")
+                )
+                .into_bytes(),
+            ),
+            // 缺欄位、非整數、負數、布林、浮點：解析器回 None，樣本須為 Unobservable 並全 0。
+            ("claude", result(r#"{"input_tokens":1}"#, "1").into_bytes()),
+            ("claude", result(&full.replace("19", "1.5"), "1").into_bytes()),
+            ("claude", result(&full.replace("19", "-1"), "1").into_bytes()),
+            ("claude", result(&full.replace("19", "true"), "1").into_bytes()),
+            ("claude", result(full, "\"2\"").into_bytes()),
+            ("claude", result(&full.replace("19", "18446744073709551616"), "1").into_bytes()),
+            ("claude", result(&full.replace("19", "18446744073709551615"), "1").into_bytes()),
+            // 沒有 result 事件、含壞行：整份無法解析。
+            ("claude", b"{\"type\":\"system\"}\n".to_vec()),
+            ("claude", format!("not json\n{}\n", result(full, "2")).into_bytes()),
+            // 非 claude harness：沒有 parser，只能 Unobservable。
+            ("pi", format!("{}\n", result(full, "2")).into_bytes()),
+            ("copilot", Vec::new()),
+        ];
+        for (index, (harness, raw)) in cases.iter().enumerate() {
+            let (sample, temp) = record_with_script(harness, raw, 1, 1);
+            let raw_dir = temp.path().join("evidence/control-group/raw");
+            assert_eq!(
+                verify_control_raw(&sample, &raw_dir),
+                Ok(()),
+                "case {index} ({harness}) 樣本與定稿解析不一致"
+            );
+            let parsed = match *harness {
+                "claude" => parse_harness_usage(HarnessKind::Claude, raw),
+                _ => None,
+            };
+            match parsed {
+                Some(usage) => {
+                    assert_eq!(
+                        sample.usage_source,
+                        UsageSourceKind::HarnessEvents,
+                        "case {index}"
+                    );
+                    assert_eq!(
+                        (
+                            sample.input_tokens,
+                            sample.output_tokens,
+                            sample.cache_read_tokens,
+                            sample.cache_write_tokens,
+                            sample.requests
+                        ),
+                        (
+                            usage.input,
+                            usage.output,
+                            usage.cache_read,
+                            usage.cache_write,
+                            usage.requests
+                        ),
+                        "case {index}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        sample.usage_source,
+                        UsageSourceKind::Unobservable,
+                        "case {index}"
+                    );
+                    assert_eq!(
+                        (
+                            sample.input_tokens,
+                            sample.output_tokens,
+                            sample.cache_read_tokens,
+                            sample.cache_write_tokens,
+                            sample.requests
+                        ),
+                        (0, 0, 0, 0, 0),
+                        "case {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// C-04：size_bucket 依 m5-size-1（行數 ≤50／≤300／>300 × 檔數 ≤3／>3）；reviewer 與 first_review 照參數。
+    #[test]
+    fn m5_pair_run_record_size_bucket_follows_m5_size_1() {
+        for (lines, files, expected) in [
+            (0, 0, "lines_le50_files_le3"),
+            (50, 3, "lines_le50_files_le3"),
+            (51, 3, "lines_le300_files_le3"),
+            (300, 3, "lines_le300_files_le3"),
+            (301, 3, "lines_gt300_files_le3"),
+            (50, 4, "lines_le50_files_gt3"),
+            (300, 4, "lines_le300_files_gt3"),
+            (301, 4, "lines_gt300_files_gt3"),
+        ] {
+            let (sample, _temp) = record_with_script("pi", b"", lines, files);
+            assert_eq!(sample.size_bucket, expected, "{lines} 行 {files} 檔");
+            assert_eq!(sample.reviewer.harness, "claude");
+            assert_eq!(sample.reviewer.model, "claude-sonnet-5-5");
+            assert!(sample.first_review_passed);
+        }
+    }
+
     /// F-BM8: parse raw harness events, bind the digest, and keep unobservable usage conservative.
     #[test]
     fn x7_control_usage_from_harness_event_file_with_digest_and_upper_bound() {

@@ -1,9 +1,9 @@
 # M5 pair-run 對照臂主體（規格 §7.4 第 1～4 點；r7 m5-owner-42：對照臂做配對表中的相鄰 issue）。
 # 對照臂不經 Thala、不入 SQLite、不吃 UID 租約：一次性容器以 RC image id 起，只掛 scratch；容器內從凍結
 # base_commit clone、跑 subagent、跑 base 釘住的同一整合 gate、在 scratch clone 本機 merge。scratch clone
-# 不留 remote，對受管 repo 與 GitHub 零寫入。自動化與 m5.sh 分派待 WP4-04；不得直接接上。
+# 不留 remote，對受管 repo 與 GitHub 零寫入。m5.sh 已分派到 thala_ctl_m5_pair_run（出關整合修正包 C-04）。
 
-# F-BM6：純判定（同一包絡單位的剩餘、Thala 臂估計、對照臂估計）。接線待 WP4-04。
+# F-BM6：純判定（同一包絡單位的剩餘、Thala 臂估計、對照臂估計）。
 # Python 整數避免 shell 有號加法溢位；不讀狀態、不呼叫 docker、不啟動任一臂。
 thala_ctl_m5_pair_run_check_envelope() {
   python3 -I - "$@" <<'PY'
@@ -27,6 +27,31 @@ thala_ctl_m5_pair_run_route_ok() {
     full:copilot/mai-code-1.1-flash) ;;
     *) return 1 ;;
   esac
+}
+
+# claude 長期 token（docs/runbook/m5-claude-long-lived-token.md）：優先於複製 OAuth 登入檔。
+# 來源依序為環境變數 CLAUDE_CODE_OAUTH_TOKEN，再來是 sync-creds 同一來源目錄
+# （THALA_CREDENTIAL_SOURCE）的 claude/long-lived-token（或 .claude/long-lived-token）。
+# 只在此處讀 token 值並印到 stdout 給呼叫端放進環境變數；形狀不合退出 3（不回顯內容）。
+# 沒有任何來源時不輸出、退出 0。
+thala_ctl_m5_pair_run_long_lived_token() {
+  local token="${CLAUDE_CODE_OAUTH_TOKEN:-}" file=""
+  if [[ -z "$token" && -n "${THALA_CREDENTIAL_SOURCE:-}" ]]; then
+    local candidate
+    for candidate in "$THALA_CREDENTIAL_SOURCE/claude/long-lived-token" "$THALA_CREDENTIAL_SOURCE/.claude/long-lived-token"; do
+      if [[ -e "$candidate" || -L "$candidate" ]]; then
+        file="$candidate"
+        break
+      fi
+    done
+    if [[ -n "$file" ]]; then
+      [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 3
+      token="$(< "$file")" || return 3
+    fi
+  fi
+  [[ -n "$token" ]] || return 0
+  [[ "$token" =~ ^[A-Za-z0-9._~+/=-]{16,512}$ ]] || return 3
+  printf '%s' "$token"
 }
 
 # host 憑證來源（sync-creds 的 §3.3 路徑）與 scratch HOME 內 harness wrapper 讀取的位置。
@@ -156,9 +181,21 @@ fi
 git -C "$repo" add -A
 git -C "$repo" diff --cached --quiet || git -C "$repo" commit --quiet --no-verify -m "m5 control arm"
 work="$(git -C "$repo" rev-parse HEAD)"
-changed=false mergeable=false gate=false merged=false
+changed=false mergeable=false gate=false merged=false lines=0 files=0
 if [[ "$work" != "$base" ]]; then
   changed=true
+  # m5-size-1 的分層輸入：對照臂相對 base 的變更行數（新增＋刪除）與變更檔數；二進位檔只計檔數。
+  read -r lines files < <(git -C "$repo" diff --numstat "$base" "$work" | python3 -I -c '
+import sys
+lines = files = 0
+for row in sys.stdin:
+    parts = row.split("\t")
+    files += 1
+    for value in parts[:2]:
+        if value.isdigit():
+            lines += int(value)
+print(lines, files)
+') || exit 4
   git -C "$repo" checkout --quiet -B m5-control-target "$base"
   case "$strategy" in
     merge_commit)
@@ -185,9 +222,9 @@ if [[ "$work" != "$base" ]]; then
   fi
 fi
 
-python3 -I - "$out/result.json" "$version" "$harness_exit" "$changed" "$mergeable" "$gate" "$merged" <<'PY'
+python3 -I - "$out/result.json" "$version" "$harness_exit" "$changed" "$mergeable" "$gate" "$merged" "$lines" "$files" <<'PY'
 import json, sys
-path, version, code, changed, mergeable, gate, merged = sys.argv[1:]
+path, version, code, changed, mergeable, gate, merged, lines, files = sys.argv[1:]
 with open(path, "w", encoding="utf-8") as handle:
     json.dump({
         "harness_version": version,
@@ -196,18 +233,70 @@ with open(path, "w", encoding="utf-8") as handle:
         "mergeable": mergeable == "true",
         "integration_gate_passed": gate == "true",
         "scratch_merged": merged == "true",
+        "lines_changed": int(lines),
+        "files_changed": int(files),
     }, handle)
 PY
 SH
 }
 
 # 容器結果 → raw 事件檔（原樣）與 ControlSampleRecord 樣本；已存在退出 3，結果不完整退出 4。
-# token 欄暫記 Unobservable 與 0：解析入口待容器內 thala（缺口 11），不在 shell 重寫解析。
+# 用量：claude 的 raw 依與定稿 `report/usage.rs::parse_claude_stream_json` 相同的規則解析（最後一個
+# type=result 事件的 usage 四欄與 num_turns，全是非負整數；任一非空行不是合法 JSON 即整份不可解析），
+# 解析得到才填 token 與 requests 並標 HarnessEvents；否則（含非 claude harness）標 Unobservable、全 0，
+# 與定稿「無 parser 只接受 Unobservable」一致。兩者一致由 usage.rs 的
+# m5_pair_run_record_matches_finalize_usage_parsing 守護。
 thala_ctl_m5_pair_run_record() {
   python3 -I - "$@" <<'PY'
 import hashlib, json, os, sys
 (out, evidence, sample_rel, raw_rel, repo, pair_issue, control_issue, harness, model,
- image, base, started, finished, load_milli) = sys.argv[1:]
+ image, base, started, finished, load_milli, reviewer, first_review) = sys.argv[1:]
+
+U64_MAX = 2**64 - 1
+
+
+def _reject_constant(_name):
+    raise ValueError("non-finite number")
+
+
+def _u64(value):
+    # serde_json 的 as_u64：只有落在 u64 的非負整數（布林、浮點、字串都不是）。
+    if type(value) is int and 0 <= value <= U64_MAX:
+        return value
+    raise ValueError("not u64")
+
+
+def parse_claude_stream_json(data):
+    last = None
+    for line in data.split(b"\n"):
+        if not line.strip(b" \t\r\x0b\x0c"):
+            continue
+        try:
+            value = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
+        except ValueError:
+            return None
+        if isinstance(value, dict) and value.get("type") == "result":
+            last = value
+    if last is None:
+        return None
+    try:
+        usage = last["usage"]
+        return (
+            _u64(usage["input_tokens"]),
+            _u64(usage["output_tokens"]),
+            _u64(usage["cache_read_input_tokens"]),
+            _u64(usage["cache_creation_input_tokens"]),
+            _u64(last["num_turns"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def size_bucket(lines, files):
+    # m5-size-1：行數 ≤50／≤300／>300 × 檔數 ≤3／>3（同 shadow.rs 的 SIZE_LEVELS）。
+    row = "le50" if lines <= 50 else "le300" if lines <= 300 else "gt300"
+    return f"lines_{row}_files_{'le3' if files <= 3 else 'gt3'}"
+
 
 def regular(path):
     return os.path.isfile(path) and not os.path.islink(path)
@@ -229,29 +318,35 @@ if (
     or not isinstance(result.get("harness_version"), str)
     or type(result.get("harness_exit")) is not int
     or any(type(result.get(flag)) is not bool for flag in flags)
+    or any(type(result.get(key)) is not int or result[key] < 0 for key in ("lines_changed", "files_changed"))
 ):
     sys.exit(4)
+reviewer_harness, _, reviewer_model = reviewer.partition("/")
+if not reviewer_harness or not reviewer_model or first_review not in ("true", "false"):
+    sys.exit(4)
+usage = parse_claude_stream_json(raw) if harness == "claude" else None
+tokens = usage or (0, 0, 0, 0, 0)
 
 sample = {
     "pair": {"repo": repo, "issue": pair_issue},
     "control_issue": int(control_issue) if control_issue else None,
     "arm": "direct_subagent",
     "agent_model": {"harness": harness, "model": model},
-    "reviewer": {"harness": "", "model": ""},
-    "usage_source": "unobservable",
+    "reviewer": {"harness": reviewer_harness, "model": reviewer_model},
+    "usage_source": "harness_events" if usage else "unobservable",
     "raw_usage_digest": hashlib.sha256(raw).hexdigest(),
-    "size_bucket": "",
+    "size_bucket": size_bucket(result["lines_changed"], result["files_changed"]),
     "harness_version": result["harness_version"],
     "image_id": image,
     "base_commit": base,
     "started_unix": int(started),
     "finished_unix": int(finished),
-    "input_tokens": 0,
-    "output_tokens": 0,
-    "cache_read_tokens": 0,
-    "cache_write_tokens": 0,
-    "requests": 0,
-    "first_review_passed": False,
+    "input_tokens": tokens[0],
+    "output_tokens": tokens[1],
+    "cache_read_tokens": tokens[2],
+    "cache_write_tokens": tokens[3],
+    "requests": tokens[4],
+    "first_review_passed": first_review == "true",
     "mergeable": result["mergeable"],
     "integration_gate_passed": result["integration_gate_passed"],
     "scratch_merged": result["scratch_merged"],
@@ -261,7 +356,9 @@ sample = {
     "load_avg_start_milli": int(load_milli),
     "notes": (
         f"pair-run：harness_exit={result['harness_exit']}、changed={str(result['changed']).lower()}；"
-        "token 欄暫記 unobservable（待容器內解析入口，缺口 11）；reviewer 複驗與 size_bucket 尚未填"
+        f"用量{'取自 raw 的 claude result 事件' if usage else '無法解析，記 unobservable'}；"
+        "reviewer 與 first_review_passed 為執行時明確提供的複驗結果；"
+        f"size_bucket 依 m5-size-1 由對照臂變更（{result['lines_changed']} 行、{result['files_changed']} 檔）產生"
     ),
 }
 group = os.path.join(evidence, "control-group")
@@ -292,14 +389,14 @@ PY
 }
 
 thala_ctl_m5_pair_run() {
-  local issue="" pair_of="" harness="" model="" strategy="merge_commit"
+  local issue="" pair_of="" harness="" model="" strategy="merge_commit" reviewer="" first_review=""
   while (($# > 0)); do
     case "$1" in
       -h | --help)
-        printf 'OK m5 pair-run --issue N [--pair-of M] --harness H --model M [--merge-strategy merge_commit|squash|rebase]\n'
+        printf 'OK m5 pair-run --issue N [--pair-of M] --harness H --model M --reviewer H/M --first-review-passed true|false [--merge-strategy merge_commit|squash|rebase]\n'
         return 0
         ;;
-      --issue | --pair-of | --harness | --model | --merge-strategy)
+      --issue | --pair-of | --harness | --model | --merge-strategy | --reviewer | --first-review-passed)
         (($# >= 2)) || thala_ctl_usage "pair-run $1 需要值"
         case "$1" in
           --issue) issue="$2" ;;
@@ -307,6 +404,8 @@ thala_ctl_m5_pair_run() {
           --harness) harness="$2" ;;
           --model) model="$2" ;;
           --merge-strategy) strategy="$2" ;;
+          --reviewer) reviewer="$2" ;;
+          --first-review-passed) first_review="$2" ;;
         esac
         shift 2
         ;;
@@ -323,6 +422,12 @@ thala_ctl_m5_pair_run() {
   case "$strategy" in
     merge_commit | squash | rebase) ;;
     *) thala_ctl_usage "pair-run --merge-strategy 只接受 merge_commit、squash、rebase" ;;
+  esac
+  # 品質面不得有預設值：reviewer 與 first_review_passed 由人工或獨立 reviewer 複驗後明確提供。
+  [[ "$reviewer" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || thala_ctl_usage "pair-run 需要 --reviewer harness/model（複驗者）"
+  case "$first_review" in
+    true | false) ;;
+    *) thala_ctl_usage "pair-run 需要 --first-review-passed true|false（複驗結果）" ;;
   esac
   [[ -n "${THALA_M5_EVIDENCE_DIR:-}" ]] || thala_ctl_usage "缺少 THALA_M5_EVIDENCE_DIR（evidence 根目錄）"
   local evidence="$THALA_M5_EVIDENCE_DIR"
@@ -369,10 +474,17 @@ thala_ctl_m5_pair_run() {
   if [[ -e "$evidence/$sample_rel" || -L "$evidence/$sample_rel" || -e "$evidence/$raw_rel" || -L "$evidence/$raw_rel" ]]; then
     thala_ctl_refused "對照樣本 ${sample_rel} 已存在（不覆寫、不重跑）"
   fi
-  local cred_src="" cred_dest=""
-  read -r cred_src cred_dest < <(thala_ctl_m5_pair_run_cred "$harness")
-  [[ -f "$THALA_HOST_ROOT/creds/$cred_src" && ! -L "$THALA_HOST_ROOT/creds/$cred_src" ]] \
-    || thala_ctl_refused "缺少 ${harness} 憑證（先執行 sync-creds）"
+  # claude 優先用長期 token（不複製 OAuth 登入檔，避免 refresh 輪替讓正式容器的憑證失效）。
+  local long_lived="" token_rc=0 cred_src="" cred_dest=""
+  if [[ "$harness" == claude ]]; then
+    long_lived="$(thala_ctl_m5_pair_run_long_lived_token 2>/dev/null)" || token_rc=$?
+    ((token_rc == 0)) || thala_ctl_refused "claude 長期 token 形狀不合或來源不是一般檔"
+  fi
+  if [[ -z "$long_lived" ]]; then
+    read -r cred_src cred_dest < <(thala_ctl_m5_pair_run_cred "$harness")
+    [[ -f "$THALA_HOST_ROOT/creds/$cred_src" && ! -L "$THALA_HOST_ROOT/creds/$cred_src" ]] \
+      || thala_ctl_refused "缺少 ${harness} 憑證（先執行 sync-creds；claude 建議改用長期 token）"
+  fi
 
   # scratch：任務文字、暫置憑證與容器輸出；結束即刪。
   local work="" scratch=""
@@ -380,14 +492,17 @@ thala_ctl_m5_pair_run() {
   # shellcheck disable=SC2064
   trap "rm -rf -- $(printf '%q' "$work")" EXIT
   scratch="$work/scratch"
-  mkdir -p "$scratch/home/$(dirname "$cred_dest")" "$scratch/out"
+  mkdir -p "$scratch/home" "$scratch/out"
   gh issue view "$issue" --repo "$source_repo" --json title,body > "$work/issue.json" 2>/dev/null \
     || thala_ctl_failed "讀不到 issue #${issue}"
   thala_ctl_m5_pair_run_prompt "$issue" "$work/issue.json" "$scratch/prompt.md" 2>/dev/null \
     || thala_ctl_failed "issue #${issue} 的內容格式不符"
-  cp -- "$THALA_HOST_ROOT/creds/$cred_src" "$scratch/home/$cred_dest" 2>/dev/null \
-    || thala_ctl_failed "無法暫置 ${harness} 憑證"
-  chmod 0600 "$scratch/home/$cred_dest"
+  if [[ -z "$long_lived" ]]; then
+    mkdir -p "$scratch/home/$(dirname "$cred_dest")"
+    cp -- "$THALA_HOST_ROOT/creds/$cred_src" "$scratch/home/$cred_dest" 2>/dev/null \
+      || thala_ctl_failed "無法暫置 ${harness} 憑證"
+    chmod 0600 "$scratch/home/$cred_dest"
+  fi
 
   local load="" load_milli=""
   if [[ -r /proc/loadavg ]]; then
@@ -413,6 +528,10 @@ thala_ctl_m5_pair_run() {
   if [[ -n "${THALA_DOCKER_NETWORK:-}" ]]; then
     run_args+=(--network "$THALA_DOCKER_NETWORK")
   fi
+  # 長期 token 只以 `-e NAME`（不帶值）交給容器，值從 docker client 的環境繼承，不進 argv。
+  if [[ -n "$long_lived" ]]; then
+    run_args=("${run_args[@]:0:1}" -e CLAUDE_CODE_OAUTH_TOKEN "${run_args[@]:1}")
+  fi
   run_args+=(
     "$image" -c "$(thala_ctl_m5_pair_run_container_script)" thala-m5-pair-run
     /scratch "https://github.com/${source_repo}.git" "$base_commit" "$tree" "$harness" "$model" "$strategy"
@@ -420,7 +539,7 @@ thala_ctl_m5_pair_run() {
   )
   local started="" finished="" run_rc=0
   started="$(date +%s)"
-  docker "${run_args[@]}" > "$work/container.log" 2>&1 || run_rc=$?
+  CLAUDE_CODE_OAUTH_TOKEN="$long_lived" docker "${run_args[@]}" > "$work/container.log" 2>&1 || run_rc=$?
   finished="$(date +%s)"
   case "$run_rc" in
     0) ;;
@@ -433,7 +552,7 @@ thala_ctl_m5_pair_run() {
   rc=0
   summary="$(thala_ctl_m5_pair_run_record "$scratch/out" "$evidence" "$sample_rel" "$raw_rel" \
     "$source_repo" "$pair_issue" "$control_issue" "$harness" "$model" "$image" "$base_commit" \
-    "$started" "$finished" "$load_milli" 2>/dev/null)" || rc=$?
+    "$started" "$finished" "$load_milli" "$reviewer" "$first_review" 2>/dev/null)" || rc=$?
   case "$rc" in
     0) ;;
     3) thala_ctl_refused "對照樣本 ${sample_rel} 已存在（不覆寫）" ;;

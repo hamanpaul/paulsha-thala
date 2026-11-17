@@ -1192,8 +1192,7 @@ thala_ctl_m5() {
       thala_ctl_m5_watch
       ;;
     pair-run)
-      printf 'FAILED pair-run（尚未實作）\n'
-      exit 2
+      thala_ctl_m5_pair_run "$@"
       ;;
     egress-capture)
       thala_ctl_egress_capture "$@"

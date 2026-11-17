@@ -1005,11 +1005,13 @@ fn m5_wp18_host_loads_optional_route_token_p90_values() {
 }
 
 #[test]
-fn m5_ctl_pair_run_reports_not_implemented() {
+fn m5_ctl_pair_run_is_dispatched_to_main() {
+    // C-04：分派接到 thala_ctl_m5_pair_run；缺必要參數時由主體以用法錯誤退出 2，不再是「尚未實作」。
     let dir = tempfile::tempdir().unwrap();
     let run = run_m5(dir.path(), &["m5", "pair-run", "--issue", "1"]);
     assert_eq!(run.code, 2, "stdout={} stderr={}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("尚未實作"), "{}", run.stdout);
+    assert!(!run.stdout.contains("尚未實作"), "{}", run.stdout);
+    assert!(run.stdout.contains("--harness"), "{}", run.stdout);
     assert_clean("stdout", &run.stdout);
     assert_clean("stderr", &run.stderr);
 }

@@ -4699,7 +4699,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 | 手動換 agent／模型（`refresh --agents` 之外的指定） | `ManualAgentSwitch`（計入） |
 | `thala-ctl exec-root` 白名單以外的任何變更、`docker exec` 進容器改檔 | 至少 `BreakGlass`（§6.5） |
 | `release install/promote` 做 RC hotfix | `ManualGitFix`；若繞過 gate 另記 `BypassOverride` |
-| 最終核准、提交 | `FinalApproval`／`Submission`（不計；ops 自動分類——最終核准以 op_id 對到 `decisions.kind` 為 `final_approval`／`derived_approval` 才成立，r2） |
+| 最終核准、提交、generate_select 的 candidate 選擇 | `FinalApproval`／`Submission`（不計；ops 自動分類——最終核准以 op_id 對到 `decisions.kind` 為 `final_approval`／`derived_approval` 才成立，r2；owner R67（2026-11-17）：`candidate_selected` 比照最終核准，同樣自動不計） |
 | `exec-root m5 gc-readback`、`exec-root m5 uid-probe`（`thala-ctl` 依命令固定產生 `declared_purpose`） | 不計 |
 | r4：父授權未涵蓋該子名稱、由 Core 提問 `ApproveChildClaim` 後主 agent 的回答 | 映射不唯一（`SpecQuestionAnswer` 與計入種類並存）→ 預設計入；要歸 `SpecQuestionAnswer` 須 owner 簽註（`NotCountedClassification`）；會產生子 claim 的授權範本應帶 `child_claim_allowance`，避免提問（Q-F1） |
 | r4：Core 建立的子 claim reject 後，父 claim `Blocked(ChildClaim{ChildNotDone})` 的處置（核准 spec 變更、reject 父 claim） | 預設計入（依 §6.4 映射表候選；reject 不屬 `FinalApproval`） |
@@ -5804,6 +5804,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 74 | `scripts/container/thala-ctl.d/{m5,m5-pair-run}.sh`；`crates/thala-daemon/src/cli_m5/report/usage.rs`（僅 `#[cfg(test)]` 測試）；`crates/thala-daemon/tests/{m5_pair_run_script,m5_thala_ctl_scripts}.rs`；本規格與 changelog | `pair-run` 分派接線；樣本用量／size_bucket／reviewer／first_review_passed 修正；claude 長期 token 優先 | 不新增 DecisionKind／InterventionKind／CHECK enum；無 schema／migration 變更；不改 `.thala/gates`、daemon-protocol、monitor-wire；定稿的解析規則（`parse_claude_stream_json`）與 M1～M4 既有測試不變 | 出關整合修正包 C-04（2026-11-17） | `m5_pair_run_dispatch_reaches_pair_run_main`、`m5_ctl_pair_run_is_dispatched_to_main`、`m5_pair_run_record_matches_finalize_usage_parsing`、`m5_pair_run_record_size_bucket_follows_m5_size_1`、`m5_pair_run_prefers_long_lived_token_over_oauth_login_file`、F-CHD12 | M5-exit-P4 |
 | 75 | `crates/thala-daemon/src/judgment_provider/jev.rs` | `curl_argv`（`-H "Content-Type: application/json"` 固定置於 `--data-binary` 之前） | JEV 請求補 JSON Content-Type（出關審查 C-05：curl 的 `--data-binary` 預設 form 編碼，API 以 422 拒絕全部請求） | 只改 curl argv 與 M5 自有測試；不改外送 body 形狀，`judgment_outbound_revision` 不變；jev.rs 不在 F-CHD12 基準 | `m5_wp14_jev_argv_exact_order`、`m5_judgment_provider` | M5-exit-P5 |
 | 76 | `crates/thala-daemon/src/core_loop.rs`；新增 `crates/thala-daemon/tests/m5_exit_cleanup/core_loop_tests.rs`；本規格與 changelog | `run_tick`：harvest 之後、`cleanup::run` 之前新增一行呼叫；`cleanup` 子模組新增 `pub(super) recycle_expired_candidate_refs` 與私有 helper（`cleanup::run` 本體不改）；檔尾 `#[path]` 測試模組宣告 | 已結案、已過 `retain_until`、`candidate_ref_recyclable` 回 Ok 的 candidate ref，由 Core 以既有 `RecycleCandidateRef` 回收並登記 `recycled_by`：先記意圖、以建立時 commit 做 CAS 刪除、依觀測定結果，三個中斷點都冪等接續。不新增 DecisionKind／InterventionKind／CHECK enum，無 schema／migration，不改 `.thala/gates` 與 protocol／wire，M1～M4 期望不變 | owner R62（2026-11-17）、出關審查 C-01 | `m5_r62_*`（5 項）、F-CHD12、指定 all gates | M5 出關修正包 P2b |
+| 77 | `crates/thala-domain/src/intervention.rs` | `classify_operator_action` 的 approved 判定 | `CandidateSelected` 比照 `FinalApproval`／`DerivedApproval` 自動判為不計入 | owner R67（2026-11-17）：generate_select 的選擇是 workflow 設計內的主 agent 回答；凍結 v5 之前定案 | `m5_exit_r67_candidate_selection_answer_is_not_counted` | M5-exit-R67 |
 
 
 

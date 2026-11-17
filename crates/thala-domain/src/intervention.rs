@@ -625,9 +625,15 @@ pub fn classify_operator_action(
     if entry.kinds.is_empty() {
         return OperatorActionClassKind::NotCounted;
     }
+    // owner R67（2026-11-17）：generate_select 的 candidate 選擇與最終核准同屬 workflow 設計內的
+    // 主 agent 回答，兩者都依 command_map 的 FinalApproval 欄自動判為不計入。
     let approved = matches!(
         decision_kind,
-        Some(DecisionKind::FinalApproval(_) | DecisionKind::DerivedApproval { .. })
+        Some(
+            DecisionKind::FinalApproval(_)
+                | DecisionKind::DerivedApproval { .. }
+                | DecisionKind::CandidateSelected { .. }
+        )
     );
     if approved && entry.kinds.contains(&InterventionKind::FinalApproval) {
         return OperatorActionClassKind::NotCounted;
@@ -1375,6 +1381,33 @@ mod tests {
                 kinds: BTreeSet::new(),
             },
         ]
+    }
+
+    #[test]
+    fn m5_exit_r67_candidate_selection_answer_is_not_counted() {
+        // owner R67（2026-11-17）：generate_select 的「主 agent 選擇 candidate」是 workflow 設計內的正常
+        // 回答，比照最終核准自動判為不計入；其他 decide（例如 BlockedResolved）維持未分類。
+        let map = command_map();
+        let decide = op("r67", "exec decide", &["--claim"], true, "", "h");
+        let selected = DecisionKind::CandidateSelected {
+            selected: crate::ids::CandidateId::from("candidate-a"),
+            considered: [
+                crate::ids::CandidateId::from("candidate-a"),
+                crate::ids::CandidateId::from("candidate-b"),
+            ]
+            .into_iter()
+            .collect(),
+            selection_evidence: Default::default(),
+            spec_version: 1,
+        };
+        assert_eq!(
+            classify_operator_action(&decide, &map, Some(selected)),
+            OperatorActionClassKind::NotCounted
+        );
+        assert_eq!(
+            classify_operator_action(&decide, &map, None),
+            OperatorActionClassKind::Unclassified
+        );
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增 `docs/m5-exit-report.md` 草稿，先收錄 T1 試跑問題回顧（七類問題、四項根因、流程改變）。
+
 - M5 出關整合修正包 P1（Core 迴圈）：gate 失敗後 builder 回報無變更時改派 gate 重跑（owner R61、issue #38；首次失敗仍先回 builder，每次無變更仍計一次 build 重試）；`ApproveSpecChange` 可用 Disposition 回答並寫成既有 FindingDispositionOverride（issue #41）；planner 寫入授權外的 closing op 時在收取階段判 OutputInvalid（B-11）；Container builder prompt 限定 repack／gc 只能在最後一個 commit 之後（issue #43）。無 schema／migration、enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
 
 - M5 出關整合修正包 P2a（報表與量測；owner R60／R63）：Unobservable job 經 `jobs.reservation_id` 取預留上限計價（A-01）；簽收一致性稽核限縮在生效凍結稽核窗並揭露窗外筆數（A-02）；`exec decide` 最終核准以 claim＋時間唯一後備對應判為不計入（A-03）；定稿鎖 (q) 放寬為認證並行視窗內逐路由與不同 UID job 重疊（C-02）。規格 §6.4、§7.2、F-ISO8、§4.15a、§13.5 同步回寫；無 schema／migration、新 enum 或 gate 定義變更。

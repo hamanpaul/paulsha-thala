@@ -19,8 +19,9 @@ use thala_domain::trial::{
 use thala_store::facts;
 
 use super::finalize::{
-    concurrent_routes, refused, regular_event_directory, required_routes, route_key, trial_jobs,
-    EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
+    certified_windows_ms, isolated_overlap, refused, regular_event_directory, required_routes,
+    route_key, trial_jobs, EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob,
+    UidRecheck,
 };
 use crate::cli::CliError;
 use crate::trial_sampler;
@@ -75,47 +76,59 @@ fn latest_per_route(candidates: &[RouteIsolationEvidence]) -> Vec<RouteIsolation
     latest.into_values().cloned().collect()
 }
 
-/// 以每個候選的 `window_ms[0]` 為錨點，為每個必要路由挑當下 active 且 UID 互異的 job；
-/// 結果必須通過與 finalize 相同的 `concurrent_routes`。
-fn concurrent_combination(
+/// 為每個必要路由挑一對（該路由的 job、與其在認證並行視窗內重疊且 UID 不同的另一 job），
+/// 盡量重用已選的 job 以縮小證據集；結果以與 finalize 相同的 `concurrent_routes` 驗證。
+/// 回傳 `(收錄的 job, 找不到配對的必要路由)`；缺任一路由時收錄集合不保證通過 finalize。
+fn overlap_combination(
     candidates: &[RouteIsolationEvidence],
     required: &BTreeSet<(String, String)>,
-) -> Option<Vec<RouteIsolationEvidence>> {
-    fn pick(
-        keys: &[&(String, String)],
-        active: &[&RouteIsolationEvidence],
-        chosen: &mut Vec<RouteIsolationEvidence>,
-    ) -> bool {
-        let Some((key, rest)) = keys.split_first() else {
-            return true;
-        };
-        for route in active.iter().filter(|r| &route_key(&r.agent_model) == *key) {
-            if chosen.iter().any(|c| c.before.uid == route.before.uid) {
-                continue;
+    certified_ms: &[[u64; 2]],
+) -> (Vec<RouteIsolationEvidence>, Vec<(String, String)>) {
+    let mut ordered: Vec<&RouteIsolationEvidence> = candidates.iter().collect();
+    ordered.sort_by(|a, b| {
+        (b.window_ms[0], &b.job.job, b.job.attempt).cmp(&(
+            a.window_ms[0],
+            &a.job.job,
+            a.job.attempt,
+        ))
+    });
+    let mut chosen: Vec<RouteIsolationEvidence> = Vec::new();
+    let mut missing = Vec::new();
+    for key in required {
+        let mut best: Option<(usize, &RouteIsolationEvidence, &RouteIsolationEvidence)> = None;
+        for a in ordered.iter().filter(|r| route_key(&r.agent_model) == *key) {
+            for b in &ordered {
+                if !isolated_overlap(a, b, certified_ms) {
+                    continue;
+                }
+                let new_jobs = [a, b]
+                    .iter()
+                    .filter(|r| !chosen.iter().any(|c| c.job == r.job))
+                    .count();
+                if best.map_or(true, |(score, _, _)| new_jobs < score) {
+                    best = Some((new_jobs, a, b));
+                }
             }
-            chosen.push((*route).clone());
-            if pick(rest, active, chosen) {
-                return true;
+        }
+        match best {
+            Some((_, a, b)) => {
+                for route in [a, b] {
+                    if !chosen.iter().any(|c| c.job == route.job) {
+                        chosen.push(route.clone());
+                    }
+                }
             }
-            chosen.pop();
-        }
-        false
-    }
-    let keys: Vec<&(String, String)> = required.iter().collect();
-    let mut anchors: Vec<u64> = candidates.iter().map(|c| c.window_ms[0]).collect();
-    anchors.sort_unstable_by(|a, b| b.cmp(a));
-    anchors.dedup();
-    for at in anchors {
-        let active: Vec<&RouteIsolationEvidence> = candidates
-            .iter()
-            .filter(|r| r.window_ms[0] <= at && at < r.window_ms[1])
-            .collect();
-        let mut chosen = Vec::new();
-        if pick(&keys, &active, &mut chosen) && concurrent_routes(&chosen, required) {
-            return Some(chosen);
+            None => missing.push(key.clone()),
         }
     }
-    None
+    chosen.sort_by(|a, b| {
+        (a.window_ms[0], &a.job.job, a.job.attempt).cmp(&(
+            b.window_ms[0],
+            &b.job.job,
+            b.job.attempt,
+        ))
+    });
+    (chosen, missing)
 }
 
 fn write_new(path: &Path, value: &impl serde::Serialize) -> Result<(), CliError> {
@@ -182,17 +195,37 @@ pub(super) fn run(
         })
         .map(|(harness, model)| format!("{harness}/{model} 無可用 Clean 探針的 job"))
         .collect();
-    let routes = match concurrent_combination(&candidates, &required) {
-        Some(routes) => routes,
-        None => {
-            if gaps.is_empty() {
-                gaps.push(
-                    "必要路由找不到同一瞬間同時 active 且 UID 互異的 Clean job 組合".to_owned(),
-                );
-            }
-            // 無合格組合：退回各路由最新的 Clean job，finalize (q) 仍會擋下。
-            latest_per_route(&candidates)
+    // 與 finalize 同源：認證過的並行視窗（`load_parallel_windows`）。
+    let certified_ms =
+        certified_windows_ms(&facts::load_parallel_windows(&tx, freeze, now).map_err(store)?);
+    let (mut combination, mut unpaired) =
+        overlap_combination(&candidates, &required, &certified_ms);
+    let mut outside_window = false;
+    let mut window_note = false;
+    if !unpaired.is_empty() {
+        // 認證視窗內找不到：改以不限視窗找（僅供提示，finalize 仍會以認證視窗擋下）。
+        let (loose, loose_unpaired) = overlap_combination(&candidates, &required, &[[0, u64::MAX]]);
+        if loose_unpaired.is_empty() {
+            combination = loose;
+            unpaired = Vec::new();
+            outside_window = true;
         }
+    }
+    let routes = if unpaired.is_empty() && !outside_window {
+        combination
+    } else if unpaired.is_empty() {
+        window_note = true;
+        combination
+    } else {
+        if gaps.is_empty() {
+            for (harness, model) in &unpaired {
+                gaps.push(format!(
+                    "{harness}/{model} 找不到與不同 UID job 時間重疊的 Clean job"
+                ));
+            }
+        }
+        // 無合格配對：退回各路由最新的 Clean job，finalize (q) 仍會擋下。
+        latest_per_route(&candidates)
     };
 
     // (t)：與 finalize 相同的 job 視窗、resolution 對應與 container 視窗。
@@ -300,10 +333,83 @@ pub(super) fn run(
     for gap in &gaps {
         text.push_str(&format!("\n缺口 (q)：{gap}，未收錄"));
     }
+    if window_note {
+        text.push_str(
+            "\n注意 (q)：必要路由的重疊不在任何認證並行視窗內，finalize (q) 會擋下，需先形成並認證並行視窗",
+        );
+    }
     for job in &windowless {
         text.push_str(&format!(
             "\n缺口 (t)：job {job} 無有效視窗，判為 NoHostEvidence"
         ));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::finalize::concurrent_routes;
+    use super::*;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::job::JobRef;
+
+    fn route(harness: &str, job: &str, uid: u32, window_s: [u64; 2]) -> RouteIsolationEvidence {
+        let job = JobRef {
+            job: job.into(),
+            attempt: 1,
+        };
+        let probe = |checkpoint| IsolationProbeRecord {
+            job: job.clone(),
+            checkpoint,
+            uid,
+            attempts: 4,
+            denied: 4,
+            leaked: Vec::new(),
+            residue_found: 0,
+        };
+        RouteIsolationEvidence {
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: "m".into(),
+            },
+            job: job.clone(),
+            window_ms: [window_s[0] * 1000, window_s[1] * 1000],
+            before: probe(JobCheckpointKind::BeforeAgent),
+            after: probe(JobCheckpointKind::AgentExited),
+        }
+    }
+
+    fn required(harnesses: &[&str]) -> BTreeSet<(String, String)> {
+        harnesses
+            .iter()
+            .map(|harness| ((*harness).to_owned(), "m".to_owned()))
+            .collect()
+    }
+
+    /// R63：草稿為每條必要路由挑一個認證視窗內與不同 UID job 重疊的配對；沒有配對的路由列為缺口。
+    #[test]
+    fn m5_exit_c02_overlap_combination_pairs_each_route_and_reports_unpaired() {
+        let candidates = vec![
+            route("a", "j-a", 1, [0, 100]),
+            route("b", "j-b", 2, [50, 150]),
+            route("c", "j-c", 3, [140, 250]),
+            route("d", "j-d", 3, [240, 300]),
+        ];
+        let windows = [[0, 300_000]];
+        let (chosen, unpaired) =
+            overlap_combination(&candidates, &required(&["a", "b", "c"]), &windows);
+        assert!(unpaired.is_empty(), "{unpaired:?}");
+        assert!(concurrent_routes(
+            &chosen,
+            &required(&["a", "b", "c"]),
+            &windows
+        ));
+        // d 只和相同 UID 的 c 重疊：沒有合格配對。
+        let (_, unpaired) = overlap_combination(&candidates, &required(&["a", "d"]), &windows);
+        assert_eq!(unpaired, vec![("d".to_owned(), "m".to_owned())]);
+        // 認證視窗外：全部沒有配對。
+        let (_, unpaired) =
+            overlap_combination(&candidates, &required(&["a"]), &[[200_000, 300_000]]);
+        assert_eq!(unpaired.len(), 1);
+    }
 }

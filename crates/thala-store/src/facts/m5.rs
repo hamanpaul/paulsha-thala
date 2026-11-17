@@ -2054,8 +2054,10 @@ fn item_cost<'a>(
             }) {
                 let reserved: Option<i64> = connection
                     .query_row(
-                        "SELECT sum(amount) FROM budget_ledger WHERE job_id = ?1 AND attempt = ?2
-                           AND kind = 'reserve'",
+                        // 正式資料的 reserve 列 job_id 為 NULL；job 經 jobs.reservation_id 連到預留。
+                        "SELECT sum(l.amount) FROM jobs j
+                           JOIN budget_ledger l ON l.reservation_id = j.reservation_id
+                          WHERE j.job_id = ?1 AND j.attempt = ?2 AND l.kind = 'reserve'",
                         params![job.r#ref.job.as_ref(), job.r#ref.attempt],
                         |row| row.get(0),
                     )
@@ -2865,6 +2867,94 @@ mod r26_cost_tests {
             kind: thala_domain::budget::LedgerKind::Reserve,
             amount: Units(10),
             job: Some(job.r#ref.clone()),
+            settlement_key: None,
+            seq: Seq(0),
+        };
+        crate::write::insert_ledger_entry(&conn, &entry).unwrap();
+        let usage = UsageRecord {
+            job: job.r#ref,
+            agent_model: job.agent_model.clone(),
+            source: UsageSourceKind::Unobservable,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_micros: None,
+        };
+        crate::write::record_job_usage(&conn, &usage, Units(10), Units(0)).unwrap();
+        let table = PriceTableRecord {
+            revision: "r26".into(),
+            effective_date: "2026-11-14".into(),
+            currency: "USD".into(),
+            entries: vec![PriceRecord {
+                agent_model: job.agent_model,
+                input_micros_per_mtok: 1_000_000,
+                output_micros_per_mtok: 4_000_000,
+                cache_read_micros_per_mtok: 0,
+                cache_write_micros_per_mtok: 0,
+                per_request_micros: None,
+            }],
+        };
+        assert_eq!(
+            item_cost(&conn, std::iter::once(&facts.claim.id), &table).unwrap(),
+            NormalizedCostRecord {
+                micros: 40_000,
+                estimated_jobs: 1,
+                unpriced_jobs: 0
+            }
+        );
+    }
+
+    #[test]
+    fn m5_exit_a01_item_cost_resolves_reserve_via_job_reservation_id() {
+        let conn = crate::connection::open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::development_m3().build();
+        write_claim_facts_fixture(&conn, &facts).unwrap();
+        let budget = Budget::new(
+            BudgetId::from("r26-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap();
+        crate::write::insert_budget(&conn, &budget).unwrap();
+        let stage = &facts.plan.as_ref().unwrap().stages[0];
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from("r26-job"),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Builder,
+            agent_model: builder_model(),
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+                required_skill_digests: Default::default(),
+                seed_inputs: Default::default(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+                child_inputs: Default::default(),
+            },
+            reservation: ReservationId::from("r26-reserve"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        crate::write::insert_job(&conn, &job).unwrap();
+        let entry = thala_domain::budget::LedgerEntry {
+            id: thala_domain::ids::LedgerEntryId::from("r26-reserve-row"),
+            budget: budget.id,
+            reservation: job.reservation.clone(),
+            kind: thala_domain::budget::LedgerKind::Reserve,
+            amount: Units(10),
+            // 正式寫入路徑：reserve 列不帶 job_id，job 經 jobs.reservation_id（與 bind 列）連到預留。
+            job: None,
             settlement_key: None,
             seq: Seq(0),
         };

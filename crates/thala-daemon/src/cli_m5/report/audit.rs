@@ -18,12 +18,23 @@ use crate::cli_m5::ops::{read_ops_actions, OpsLoadError};
 
 /// 比對 host 提供的 ops actions 與既有簽收，排除只對應到精確 ops detection key 的已沖銷 witness。
 /// 呼叫端仍須先處理缺少或無效的 ops 輸入；空 findings 本身不代表 ops 鏈一致。
+#[cfg(test)]
 pub(crate) fn receipt_findings(
     actions: &[OperatorActionRecord],
     connection: &Connection,
 ) -> Result<Vec<WitnessVerdict>, CliError> {
-    let mut findings =
-        crate::cli_m5::ops::audit_ops_receipts(actions, connection).map_err(|_| CliError::Store)?;
+    receipt_findings_scoped(actions, connection).map(|(findings, _)| findings)
+}
+
+/// 同 `receipt_findings`，只稽核生效凍結稽核窗內的簽收（R60），並回傳窗外簽收筆數供報表揭露。
+pub(crate) fn receipt_findings_scoped(
+    actions: &[OperatorActionRecord],
+    connection: &Connection,
+) -> Result<(Vec<WitnessVerdict>, usize), CliError> {
+    let audit = crate::cli_m5::ops::audit_ops_receipts_scoped(actions, connection)
+        .map_err(|_| CliError::Store)?;
+    let outside_window = audit.outside_window;
+    let mut findings = audit.mismatches;
     let interventions = load_interventions(connection).map_err(|_| CliError::Store)?;
     let retracted: std::collections::BTreeSet<_> = load_intervention_retractions(connection)
         .map_err(|_| CliError::Store)?
@@ -43,7 +54,12 @@ pub(crate) fn receipt_findings(
     });
     findings.sort_by_cached_key(|finding| format!("{finding:?}"));
     findings.dedup();
-    Ok(findings)
+    Ok((findings, outside_window))
+}
+
+/// 簽收一致性稽核範圍的報表揭露行（窗外簽收不判 mismatch，但不得靜默丟棄）。
+pub(super) fn render_receipt_scope_text(outside_window: usize) -> String {
+    format!("稽核窗外的簽收筆數：{outside_window}（早於生效凍結安裝時刻，不判 mismatch）")
 }
 
 /// WP6's read-only operator audit result. The two not-counted lists have separate evidence sources:

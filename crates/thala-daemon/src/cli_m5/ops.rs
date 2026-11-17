@@ -291,6 +291,72 @@ pub(crate) fn load_decision_kinds_by_op_id(
     Ok(kinds)
 }
 
+/// A-03 後備對應的時間窗（秒）：op 時刻起算，Core 處理回答並寫 decision 的容許延遲。
+const DECISION_FALLBACK_WINDOW_SECS: u64 = 60;
+
+/// 直接對應（`decision_clock.op_id`）之外的後備對應（M5 出關 A-03）。
+///
+/// `exec decide` 只寫 answer_requests，decision 由 Core 行程寫入，`decision_clock.op_id` 為 NULL。
+/// 對沒有直接對到的 `exec decide` op，若帶 `--claim C`，找 claim C 上 `origin = main_agent_cli`、
+/// 無 op_id、`decided_unix` 落在 op 時刻之後 `DECISION_FALLBACK_WINDOW_SECS` 內的 decision；
+/// 唯一才採用。同一 decision 被多個 op 競爭、或候選不唯一時一律不採用（維持未分類，fail-closed）。
+pub(crate) fn load_decision_kinds_for_actions(
+    connection: &Connection,
+    actions: &[OperatorActionRecord],
+) -> Result<BTreeMap<String, DecisionKind>, StoreError> {
+    let mut kinds = load_decision_kinds_by_op_id(connection)?;
+    let mut statement = connection.prepare(
+        "SELECT d.decision_id FROM decisions d JOIN decision_clock k USING(decision_id)
+         WHERE d.claim_id = ?1 AND d.origin = 'main_agent_cli' AND k.op_id IS NULL
+           AND k.decided_unix >= ?2 AND k.decided_unix <= ?3
+         ORDER BY d.decision_id",
+    )?;
+    let mut matched: Vec<(String, ClaimId, String)> = Vec::new();
+    for action in actions.iter().filter(|action| {
+        action.mutating && action.command == "exec decide" && !kinds.contains_key(&action.op_id)
+    }) {
+        let Some(claim) = action.claim.as_ref() else {
+            continue;
+        };
+        let at = action.at_unix_ms / 1_000;
+        let ids = statement
+            .query_map(
+                rusqlite::params![
+                    claim,
+                    i64::try_from(at).unwrap_or(i64::MAX),
+                    i64::try_from(at.saturating_add(DECISION_FALLBACK_WINDOW_SECS))
+                        .unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        if let [decision_id] = ids.as_slice() {
+            matched.push((
+                action.op_id.clone(),
+                ClaimId::from(claim.clone()),
+                decision_id.clone(),
+            ));
+        }
+    }
+    for (op_id, claim, decision_id) in &matched {
+        if matched
+            .iter()
+            .filter(|(_, _, other)| other == decision_id)
+            .count()
+            != 1
+        {
+            continue;
+        }
+        if let Some(decision) = load_decisions(connection, claim)?
+            .into_iter()
+            .find(|decision| decision.id.as_ref() == decision_id.as_str())
+        {
+            kinds.insert(op_id.clone(), decision.kind);
+        }
+    }
+    Ok(kinds)
+}
+
 /// idle 營運動作的原因碼（r41，§14.3e 裁決 (c)）；逐筆列在 ops 稽核輸出。
 pub(crate) const IDLE_NO_ACTIVE_COHORT_CLAIM: &str = "idle_no_active_cohort_claim";
 
@@ -457,33 +523,71 @@ pub(crate) fn ops_audit(
     }
 }
 
+/// 簽收一致性稽核結果（M5 出關 A-02，owner R60）：窗內判定與窗外揭露分開。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptAudit {
+    /// 稽核窗內對不到 ops 紀錄（或 hash 不同）的簽收。
+    pub mismatches: Vec<WitnessVerdict>,
+    /// `received_unix` 早於稽核窗起點的簽收筆數：不判 mismatch，但必須在報表揭露，不得靜默丟棄。
+    pub outside_window: usize,
+}
+
 /// r2（§6.4 第 6 點）：重算 actions 的內容 hash 後比對已簽收 receipts。供 WP6 使用。
+/// 不分時間窗（無生效凍結時的語意）。
 pub fn receipt_verdicts(
     actions: &[OperatorActionRecord],
     receipts: &[OpsChainReceipt],
 ) -> Vec<WitnessVerdict> {
-    receipts
-        .iter()
-        .filter(|receipt| {
-            !actions.iter().any(|action| {
-                action.op_id == receipt.op_id
-                    && action.hash == receipt.head_hash
-                    && ops_action_hash(action).is_ok_and(|hash| hash == receipt.head_hash)
-            })
-        })
-        .map(|receipt| WitnessVerdict::OpsReceiptMismatch {
-            op_id: receipt.op_id.clone(),
-        })
-        .collect()
+    receipt_verdicts_in_window(actions, receipts, None).mismatches
 }
 
-/// 唯讀載入已簽收 receipts 並以 `receipt_verdicts` 比對 actions。
+/// 只稽核 `received_unix >= window_start_unix` 的簽收；窗前簽收只計數（§6.4 第 6 點，R60）。
+/// `window_start_unix` 為 `None` 時全部都在窗內。
+pub fn receipt_verdicts_in_window(
+    actions: &[OperatorActionRecord],
+    receipts: &[OpsChainReceipt],
+    window_start_unix: Option<u64>,
+) -> ReceiptAudit {
+    let mut outside_window = 0;
+    let mut mismatches = Vec::new();
+    for receipt in receipts {
+        if window_start_unix.is_some_and(|start| receipt.received_unix < start) {
+            outside_window += 1;
+            continue;
+        }
+        let matched = actions.iter().any(|action| {
+            action.op_id == receipt.op_id
+                && action.hash == receipt.head_hash
+                && ops_action_hash(action).is_ok_and(|hash| hash == receipt.head_hash)
+        });
+        if !matched {
+            mismatches.push(WitnessVerdict::OpsReceiptMismatch {
+                op_id: receipt.op_id.clone(),
+            });
+        }
+    }
+    ReceiptAudit {
+        mismatches,
+        outside_window,
+    }
+}
+
+/// 唯讀載入已簽收 receipts，以生效凍結的安裝時刻為窗起點（與營運稽核同一起點；無生效凍結則不分窗）。
+pub fn audit_ops_receipts_scoped(
+    actions: &[OperatorActionRecord],
+    connection: &Connection,
+) -> Result<ReceiptAudit, StoreError> {
+    let receipts = load_ops_chain_receipts(connection)?;
+    let start = load_active_measurement_freeze(connection)?.map(|(_, installed)| installed);
+    Ok(receipt_verdicts_in_window(actions, &receipts, start))
+}
+
+/// 唯讀載入已簽收 receipts 並比對 actions（只回窗內 mismatch；窗外筆數見 `audit_ops_receipts_scoped`）。
 pub fn audit_ops_receipts(
     actions: &[OperatorActionRecord],
     connection: &Connection,
 ) -> Result<Vec<WitnessVerdict>, StoreError> {
-    let receipts = load_ops_chain_receipts(connection)?;
-    Ok(receipt_verdicts(actions, &receipts))
+    Ok(audit_ops_receipts_scoped(actions, connection)?.mismatches)
 }
 
 /// 無 store 的檔案入口（不做稽核窗）：讀 ops.jsonl（唯讀）後稽核。
@@ -521,7 +625,7 @@ pub(crate) fn audit_actions_with_store(
     classified_op_ids: &BTreeSet<String>,
     command_map: &[CommandClassRecord],
 ) -> Result<OpsAudit, StoreError> {
-    let decision_kinds = load_decision_kinds_by_op_id(connection)?;
+    let decision_kinds = load_decision_kinds_for_actions(connection, actions)?;
     let window = load_audit_window(connection, actions)?;
     Ok(ops_audit(
         actions,
@@ -675,5 +779,193 @@ mod tests {
                 op_id: "1700000000000-2".to_owned(),
             }]
         );
+    }
+    // ---- M5 出關 A-02／A-03 ----
+
+    fn exit_action(
+        op_id: &str,
+        at_unix_ms: u64,
+        command: &str,
+        claim: Option<&str>,
+    ) -> OperatorActionRecord {
+        OperatorActionRecord {
+            op_id: op_id.to_owned(),
+            at_unix_ms,
+            command: command.to_owned(),
+            flag_names: Vec::new(),
+            mutating: true,
+            claim: claim.map(str::to_owned),
+            declared_purpose: None,
+            preflight_digest: None,
+            prev_hash: "0".repeat(64),
+            hash: "0".repeat(64),
+        }
+    }
+
+    /// 正式資料的形狀：Core 寫 decision（origin=main_agent_cli），`decision_clock.op_id` 為 NULL。
+    fn insert_core_decision(
+        connection: &Connection,
+        decision_id: &str,
+        claim: &str,
+        decided_unix: i64,
+        op_id: Option<&str>,
+    ) {
+        use thala_domain::decision::FinalApproval;
+        use thala_domain::ids::{CandidateId, WorkDiffId};
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .unwrap();
+        let kind = DecisionKind::FinalApproval(FinalApproval {
+            work_diff: WorkDiffId::from("diff-1"),
+            spec_version: 1,
+            source_candidate: CandidateId::from("candidate-1"),
+            ship_candidate_id: None,
+        });
+        connection
+            .execute(
+                "INSERT INTO decisions(decision_id, claim_id, kind, content_json, source_candidate_id, created_seq, origin)
+                 VALUES (?1, ?2, 'final_approval', ?3, 'candidate-1', ?4, 'main_agent_cli')",
+                rusqlite::params![
+                    decision_id,
+                    claim,
+                    serde_json::to_string(&kind).unwrap(),
+                    decided_unix
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO decision_clock(decision_id, decided_unix, op_id) VALUES (?1, ?2, ?3)",
+                rusqlite::params![decision_id, decided_unix, op_id],
+            )
+            .unwrap();
+    }
+
+    fn decide_command_map() -> Vec<CommandClassRecord> {
+        vec![CommandClassRecord {
+            command: "exec decide".to_owned(),
+            flag_names: Vec::new(),
+            kinds: BTreeSet::from([InterventionKind::FinalApproval]),
+        }]
+    }
+
+    /// A-03：最終核准的 decision 沒有 op_id 時，以 claim＋origin＋時間窗後備對應，並被判為不計入。
+    #[test]
+    fn m5_exit_a03_final_approval_without_op_id_maps_by_claim_and_time() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
+        let actions = vec![exit_action(
+            "999500-0",
+            999_500,
+            "exec decide",
+            Some("claim-a"),
+        )];
+        assert!(load_decision_kinds_by_op_id(&connection)
+            .unwrap()
+            .is_empty());
+        let kinds = load_decision_kinds_for_actions(&connection, &actions).unwrap();
+        assert!(matches!(
+            kinds.get("999500-0"),
+            Some(DecisionKind::FinalApproval(_))
+        ));
+        let audit = ops_audit(
+            &actions,
+            &BTreeSet::new(),
+            &kinds,
+            &decide_command_map(),
+            None,
+        );
+        assert!(audit.not_counted_ops.contains("999500-0"));
+    }
+
+    /// A-03：窗外、別的 claim、不唯一、已有直接 op_id、多個 op 競爭同一 decision，一律維持未分類。
+    #[test]
+    fn m5_exit_a03_ambiguous_or_unrelated_decisions_stay_unclassified() {
+        // 候選不唯一（同 claim 窗內兩筆）。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
+        insert_core_decision(&connection, "answer-2", "claim-a", 1_005, None);
+        let actions = vec![exit_action(
+            "999500-0",
+            999_500,
+            "exec decide",
+            Some("claim-a"),
+        )];
+        assert!(load_decision_kinds_for_actions(&connection, &actions)
+            .unwrap()
+            .is_empty());
+
+        // 時間窗外（早於 op、晚於窗）、別的 claim。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        insert_core_decision(&connection, "early", "claim-a", 900, None);
+        insert_core_decision(&connection, "late", "claim-a", 1_100, None);
+        insert_core_decision(&connection, "other", "claim-b", 1_000, None);
+        assert!(load_decision_kinds_for_actions(&connection, &actions)
+            .unwrap()
+            .is_empty());
+
+        // decision 已有自己的 op_id：不屬於此 op。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        insert_core_decision(&connection, "owned", "claim-a", 1_000, Some("other-op"));
+        let kinds = load_decision_kinds_for_actions(&connection, &actions).unwrap();
+        assert!(!kinds.contains_key("999500-0"));
+
+        // 兩個 op 競爭同一筆 decision：都不採用。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
+        let two = vec![
+            exit_action("999500-0", 999_500, "exec decide", Some("claim-a")),
+            exit_action("999600-0", 999_600, "exec decide", Some("claim-a")),
+        ];
+        assert!(load_decision_kinds_for_actions(&connection, &two)
+            .unwrap()
+            .is_empty());
+
+        // 沒有 --claim 的 op、非 decide 的 op：不後備對應。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
+        let others = vec![
+            exit_action("999500-0", 999_500, "exec decide", None),
+            exit_action("999600-0", 999_600, "exec cancel", Some("claim-a")),
+        ];
+        assert!(load_decision_kinds_for_actions(&connection, &others)
+            .unwrap()
+            .is_empty());
+    }
+
+    fn exit_receipt(op_id: &str, head_hash: &str, received_unix: u64) -> OpsChainReceipt {
+        OpsChainReceipt {
+            op_id: op_id.to_owned(),
+            head_hash: head_hash.to_owned(),
+            received_unix,
+            received_seq: thala_domain::ids::Seq(received_unix),
+        }
+    }
+
+    /// A-02：窗內 mismatch 仍被抓到；窗外的簽收不判 mismatch，但有計數。
+    #[test]
+    fn m5_exit_a02_receipts_outside_audit_window_are_counted_not_mismatched() {
+        let receipts = vec![
+            exit_receipt("old-1", &"a".repeat(64), 50),
+            exit_receipt("old-2", &"b".repeat(64), 99),
+            exit_receipt("in-1", &"c".repeat(64), 100),
+            exit_receipt("in-2", &"d".repeat(64), 500),
+        ];
+        let audit = receipt_verdicts_in_window(&[], &receipts, Some(100));
+        assert_eq!(audit.outside_window, 2);
+        assert_eq!(
+            audit.mismatches,
+            vec![
+                WitnessVerdict::OpsReceiptMismatch {
+                    op_id: "in-1".to_owned()
+                },
+                WitnessVerdict::OpsReceiptMismatch {
+                    op_id: "in-2".to_owned()
+                },
+            ]
+        );
+        // 無窗：全部判定（維持原行為）。
+        let all = receipt_verdicts_in_window(&[], &receipts, None);
+        assert_eq!((all.mismatches.len(), all.outside_window), (4, 0));
     }
 }

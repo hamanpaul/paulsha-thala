@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P1（Core 迴圈）：gate 失敗後 builder 回報無變更時改派 gate 重跑（owner R61、issue #38；首次失敗仍先回 builder，每次無變更仍計一次 build 重試）；`ApproveSpecChange` 可用 Disposition 回答並寫成既有 FindingDispositionOverride（issue #41）；planner 寫入授權外的 closing op 時在收取階段判 OutputInvalid（B-11）；Container builder prompt 限定 repack／gc 只能在最後一個 commit 之後（issue #43）。無 schema／migration、enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
+
 - 修正 integration gate 失敗後 repair 重做出與既有 candidate 相同 (claim, tree, base) 時，harvest 因 candidates UNIQUE 每個 tick 失敗、job 永遠停在 launched 並佔用併發名額（issue #40）：改沿用既有 candidate，不寫重複列也不建新 ref，記 CandidateNotRetained（與 builder 沒有新 commit 同語意），job 正常收為 terminal、釋放名額並計一次重試，用完走既有 RetryExhausted。無 schema／migration、新 enum 或 gate 定義變更；依 owner R58 新增先紅後綠 regression。
 
 - 依 owner R54，Copilot job 的內建 task／explore／general-purpose／code-review 使用 session model inheritance，避免 task 預設 Haiku 造成 C5 拒收；wrapper 每次重建 job 專屬設定。Core 仍核對主工作及子工作每則回答，異模或缺模型仍拒收，無 schema／migration 或 gate 定義變更。

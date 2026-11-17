@@ -240,6 +240,20 @@ pub fn decision_for_answer(
                 finding: finding.clone(),
                 disposition: disposition.clone(),
             }),
+            // M5 出關 P1（B-06，issue #41）：spec_issue 以 Disposition 回答，覆寫該 evidence 中仍為
+            // SpecIssue 的第一筆 finding；回答本身是 SpecIssue 或已無 SpecIssue 時不寫 decision。
+            (Q::ApproveSpecChange { evidence }, AnswerRecord::Disposition { disposition }) => {
+                if *disposition == FindingDisposition::SpecIssue {
+                    return Err(AnswerError::AnswerNotApplicable);
+                }
+                let finding = crate::next_step::first_spec_issue_finding(facts, evidence)
+                    .ok_or(AnswerError::AnswerNotApplicable)?;
+                Ok(DecisionKind::FindingDispositionOverride {
+                    evidence: evidence.clone(),
+                    finding,
+                    disposition: disposition.clone(),
+                })
+            }
             (
                 Q::ApproveSpecChange { .. }
                 | Q::RejectOrAdjustAuthorization(_)

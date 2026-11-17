@@ -1,0 +1,669 @@
+//! M5 出關整合修正包 P1（owner R61，issue #38）：gate 偶發失敗後，builder 判斷不需修改
+//! （沒有新 commit，或重做出相同 tree）時，Core 改派該 criterion 的 gate stage 重跑，而不是再派 builder。
+//!
+//! 「integration Fail 先回 builder」的既有語意保留：只有 builder 回報無變更之後才重跑 gate；
+//! gate 再失敗會產生較新的 evidence，回到 builder；每次無變更仍計一次 build 重試。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::candidate::{Candidate, CandidateIdentity, Surface};
+use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, FindingDisposition,
+    Provenance,
+};
+use thala_domain::facts::ClaimFacts;
+use thala_domain::ids::{
+    AcceptanceCriterionId, BudgetId, CandidateId, CommitId, DecisionId, EvidenceId, JobId,
+    NonEmptyString, ReservationId, Seq, ShipCandidateId, StageId,
+};
+use thala_domain::job::{
+    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+    RuntimeEnvelope, Shell,
+};
+use thala_domain::next_step::{
+    derive_next_step, BlockedReason, CriterionVerdict, Derivation, GitOperationIntent, NextAction,
+    NextStep, ProduceReason, Producer,
+};
+use thala_domain::persona::Persona;
+use thala_domain::plan::StageInput;
+use thala_domain::ports::{DeterministicFallback, GitHistoryPort};
+use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_testkit::builders::{
+    assert_both_paths, assert_both_paths_with_git, builder_model, facts_git_for_test,
+    reviewer_model, ClaimFactsBuilder,
+};
+use thala_testkit::git_sim::SimGit;
+
+const BUILD: &str = "build";
+const UNIT_GATE: &str = "unit-gate";
+const INTEGRATION_GATE: &str = "integration-gate";
+
+fn continue_step(derivation: Derivation) -> NextStep {
+    match derivation {
+        Derivation::Continue(step) => step,
+        Derivation::Close(closure) => panic!("claim must stay open, closed with {closure:?}"),
+    }
+}
+
+fn ready_stages(step: &NextStep) -> Vec<StageId> {
+    step.actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(job) => Some(job.stage.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn add_claim_budget(facts: &mut ClaimFacts) {
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from(format!("budget-{}", facts.claim.id)),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(50),
+        )
+        .expect("claim budget has matching owner"),
+    );
+}
+
+/// 時序測試偶發失敗的 gate finding（R59：#35 已讓 builder 看得到測試名）。
+fn flaky_gate_failure() -> EvidenceVerdict {
+    EvidenceVerdict::Fail {
+        findings: vec![Finding {
+            id: "test s12a_ref_names_disjoint_across_concurrent_claims ... FAILED".into(),
+            disposition: FindingDisposition::Repair,
+        }],
+    }
+}
+
+fn build_stage_digest(facts: &ClaimFacts) -> thala_domain::digest::Digest {
+    facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.stages.iter().find(|stage| stage.id.as_ref() == BUILD))
+        .expect("fixture plan has a builder stage")
+        .contract_digest()
+}
+
+/// 加入 builder stage 的第 `attempt` 次修復：已收取、結果 Applied＋Completed，harvest 因沒有新 commit
+/// （或重做出相同 tree，#40）記了 `CandidateNotRetained`，序號為 `decision_seq`。
+fn add_unchanged_builder_attempt(
+    facts: &mut ClaimFacts,
+    attempt: u32,
+    candidate_input: Option<CandidateId>,
+    ship_candidate_input: Option<ShipCandidateId>,
+    decision_seq: u64,
+) -> JobRef {
+    add_builder_attempt(
+        facts,
+        attempt,
+        candidate_input,
+        ship_candidate_input,
+        decision_seq,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"summary": "失敗是時序偶發，不需修改"}),
+        },
+    )
+}
+
+fn add_builder_attempt(
+    facts: &mut ClaimFacts,
+    attempt: u32,
+    candidate_input: Option<CandidateId>,
+    ship_candidate_input: Option<ShipCandidateId>,
+    decision_seq: u64,
+    outcome: JobOutcome,
+) -> JobRef {
+    let job_ref = JobRef {
+        job: JobId::from("job-build-1"),
+        attempt,
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: format!("r61-builder-runtime-{attempt}"),
+        pid: 6100 + u64::from(attempt),
+        process_start_time: 61,
+        process_group_id: 6100 + u64::from(attempt),
+        nonce: format!("r61-builder-{attempt}"),
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: StageId::from(BUILD),
+        persona: Persona::Builder,
+        agent_model: builder_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: build_stage_digest(facts),
+        input: InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input,
+            ship_candidate_input,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: BTreeMap::new(),
+        },
+        reservation: ReservationId::from(format!("reservation-r61-build-{attempt}")),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    };
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome,
+        used_skills: Vec::new(),
+        result_seq: Seq(decision_seq),
+        terminal_exit: Some(0),
+    });
+    facts.jobs.push(job);
+    facts.decisions.push(Decision {
+        id: DecisionId::from(format!("r61-not-retained-{attempt}")),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from(format!("r61-launch-commit-{attempt}")),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("builder 輸出未保留為 candidate").unwrap(),
+        },
+        seq: Seq(decision_seq),
+    });
+    job_ref
+}
+
+// ---- unit gate（非 integration criterion，producers_for_criterion 分支）----
+
+fn unit_gate_fixture(claim: &str) -> (ClaimFacts, CandidateId, EvidenceId) {
+    let mut facts = ClaimFactsBuilder::new(claim)
+        .accepted_candidate(&format!("tree-{claim}"), "T0")
+        .build();
+    add_claim_budget(&mut facts);
+    let candidate = facts.candidates[0].id.clone();
+    let unit = facts
+        .evidence
+        .iter_mut()
+        .find(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { .. }))
+        .expect("fixture has unit gate evidence");
+    unit.verdict = flaky_gate_failure();
+    let failed = unit.id.clone();
+    (facts, candidate, failed)
+}
+
+fn unit_gate_evidence(
+    facts: &ClaimFacts,
+    template: &EvidenceId,
+    id: &str,
+    attempt: u32,
+    verdict: EvidenceVerdict,
+) -> Evidence {
+    let mut evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| &evidence.id == template)
+        .expect("template unit evidence")
+        .clone();
+    evidence.id = EvidenceId::from(id);
+    evidence.origin = JobRef {
+        job: JobId::from("job-r61-unit-gate"),
+        attempt,
+    };
+    evidence.verdict = verdict;
+    evidence
+}
+
+/// pure 路徑的 evidence 序號；`assert_both_paths` 由 store 發號，無法表達「evidence 晚於 decision」。
+fn set_evidence_seq(facts: &mut ClaimFacts, seqs: &[(&EvidenceId, u64)]) {
+    for evidence in &facts.evidence {
+        facts
+            .evidence_seq
+            .entry(evidence.id.clone())
+            .or_insert(Seq(1));
+    }
+    for (id, seq) in seqs {
+        facts.evidence_seq.insert((*id).clone(), Seq(*seq));
+    }
+}
+
+#[test]
+fn m5_exit_b01_unit_gate_fail_then_unchanged_builder_reruns_unit_gate() {
+    let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit");
+
+    // 首次失敗：既有語意，先派 builder 修復目前 candidate。
+    let first = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert_eq!(
+        ready_stages(&first),
+        vec![StageId::from(BUILD)],
+        "the first unit failure still goes to the builder: {first:#?}"
+    );
+
+    // builder 判斷不需修改：沒有新 commit，harvest 記 CandidateNotRetained（晚於這份 evidence）。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    add_unchanged_builder_attempt(&mut facts, 2, Some(candidate.clone()), None, decision_seq);
+    let rerun = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(UNIT_GATE)],
+        "an unchanged builder after a gate failure must rerun that gate, not the builder: {rerun:#?}"
+    );
+    assert!(rerun.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(UNIT_GATE)
+                && job.input.candidate_input.as_ref() == Some(&candidate)
+    )));
+    assert!(
+        rerun.trace.criteria.iter().any(|evaluation| {
+            evaluation.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(&evaluation.verdict, CriterionVerdict::Failed { evidence, .. } if evidence == &failed)
+        }),
+        "the failed evidence stays in force until the rerun produces a newer one"
+    );
+    assert_eq!(
+        rerun
+            .trace
+            .reconciled
+            .retry_counts
+            .get(&StageId::from(BUILD)),
+        Some(&1),
+        "the unchanged builder attempt still counts as one build retry"
+    );
+
+    // gate 重跑通過：同一個 gate 的較新 Pass 蓋過舊 Fail，AC-1 成立，不再派 builder 或 unit gate。
+    let pass = unit_gate_evidence(
+        &facts,
+        &failed,
+        "r61-unit-rerun-pass",
+        2,
+        EvidenceVerdict::Pass,
+    );
+    facts.evidence.push(pass.clone());
+    let passed = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert!(passed.trace.criteria.iter().any(|evaluation| {
+        evaluation.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(&evaluation.verdict, CriterionVerdict::Satisfied { evidence } if evidence == &pass.id)
+    }));
+    assert!(
+        !ready_stages(&passed)
+            .iter()
+            .any(|stage| stage.as_ref() == BUILD || stage.as_ref() == UNIT_GATE),
+        "a passing rerun leaves nothing for the builder or the unit gate: {passed:#?}"
+    );
+}
+
+#[test]
+fn m5_exit_b01_gate_rerun_failing_again_returns_to_builder() {
+    let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit-refail");
+    add_unchanged_builder_attempt(&mut facts, 2, Some(candidate), None, 200);
+    let refail = unit_gate_evidence(
+        &facts,
+        &failed,
+        "r61-unit-rerun-fail",
+        2,
+        flaky_gate_failure(),
+    );
+    facts.evidence.push(refail.clone());
+    // E1 < D < E2：重跑的 Fail 晚於無變更的 decision，條件 3 不再成立。
+    set_evidence_seq(&mut facts, &[(&failed, 100), (&refail.id, 300)]);
+
+    let git = facts_git_for_test(&facts);
+    let step = continue_step(derive_next_step(&facts, &git, &DeterministicFallback));
+    assert_eq!(
+        ready_stages(&step),
+        vec![StageId::from(BUILD)],
+        "a newer gate failure goes back to the builder: {step:#?}"
+    );
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from(BUILD) && job.attempt == 3
+    )));
+}
+
+#[test]
+fn m5_exit_b01_retry_limit_allows_last_gate_rerun_then_exhausts() {
+    let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit-exhaust");
+    facts.authorization.retry_limit = 1;
+    add_unchanged_builder_attempt(&mut facts, 2, Some(candidate), None, 200);
+    set_evidence_seq(&mut facts, &[(&failed, 100)]);
+
+    // build 重試數已達上限，但最新的無變更晚於失敗：gate 最後一次重跑（1＋retry_limit 次）。
+    let git = facts_git_for_test(&facts);
+    let step = continue_step(derive_next_step(&facts, &git, &DeterministicFallback));
+    assert_eq!(
+        step.trace
+            .reconciled
+            .retry_counts
+            .get(&StageId::from(BUILD)),
+        Some(&1)
+    );
+    assert_eq!(
+        ready_stages(&step),
+        vec![StageId::from(UNIT_GATE)],
+        "the last rerun is still allowed: {step:#?}"
+    );
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::Blocked { .. })));
+
+    // 重跑仍失敗：回到 builder，build 重試已用完 → RetryExhausted。
+    let refail = unit_gate_evidence(
+        &facts,
+        &failed,
+        "r61-unit-last-fail",
+        2,
+        flaky_gate_failure(),
+    );
+    facts.evidence.push(refail.clone());
+    set_evidence_seq(&mut facts, &[(&refail.id, 300)]);
+    let git = facts_git_for_test(&facts);
+    let step = continue_step(derive_next_step(&facts, &git, &DeterministicFallback));
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::RetryExhausted(stage)
+            } if stage == &StageId::from(BUILD)
+        )),
+        "exhausted build retries still block: {step:#?}"
+    );
+    assert!(ready_stages(&step).is_empty(), "{step:#?}");
+}
+
+#[test]
+fn m5_exit_b01_rejected_output_or_reviewer_failure_keeps_builder_repair() {
+    // 被拒收的輸出（harvest 改判 Failed，同樣記 CandidateNotRetained）不是「builder 判斷不需修改」。
+    let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit-rejected");
+    add_builder_attempt(
+        &mut facts,
+        2,
+        Some(candidate.clone()),
+        None,
+        200,
+        JobOutcome::Failed(FailureClass::BranchMutation),
+    );
+    set_evidence_seq(&mut facts, &[(&failed, 100)]);
+    let git = facts_git_for_test(&facts);
+    let step = continue_step(derive_next_step(&facts, &git, &DeterministicFallback));
+    assert_eq!(ready_stages(&step), vec![StageId::from(BUILD)], "{step:#?}");
+
+    // 結果的模型與派工不符（history_only），也照舊回 builder。
+    let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit-history");
+    add_unchanged_builder_attempt(&mut facts, 2, Some(candidate.clone()), None, 200);
+    facts
+        .pending_results
+        .last_mut()
+        .unwrap()
+        .binding
+        .resolved_agent_model = AgentModel {
+        harness: "codex".into(),
+        model: "another-model".into(),
+    };
+    set_evidence_seq(&mut facts, &[(&failed, 100)]);
+    let git = facts_git_for_test(&facts);
+    let step = continue_step(derive_next_step(&facts, &git, &DeterministicFallback));
+    assert_eq!(ready_stages(&step), vec![StageId::from(BUILD)], "{step:#?}");
+
+    // 失敗的 evidence 不是 Gate 產生（reviewer Fail）：builder 無變更之後仍回 builder。
+    let mut facts = ClaimFactsBuilder::new("claim-r61-review-fail")
+        .accepted_candidate("tree-claim-r61-review-fail", "T0")
+        .build();
+    add_claim_budget(&mut facts);
+    let candidate = facts.candidates[0].id.clone();
+    let review = facts
+        .evidence
+        .iter_mut()
+        .find(|evidence| matches!(evidence.producer, EvidenceProducer::Reviewer { .. }))
+        .expect("fixture has review evidence");
+    review.verdict = EvidenceVerdict::Fail {
+        findings: vec![Finding {
+            id: "missing regression".into(),
+            disposition: FindingDisposition::Repair,
+        }],
+    };
+    let review_id = review.id.clone();
+    add_unchanged_builder_attempt(&mut facts, 2, Some(candidate), None, 200);
+    set_evidence_seq(&mut facts, &[(&review_id, 100)]);
+    let git = facts_git_for_test(&facts);
+    let step = continue_step(derive_next_step(&facts, &git, &DeterministicFallback));
+    assert_eq!(ready_stages(&step), vec![StageId::from(BUILD)], "{step:#?}");
+}
+
+// ---- integration gate（ship candidate；criteria 迴圈的 integration Fail 分支）----
+
+fn integration_fixture(claim: &str) -> (ClaimFacts, SimGit, ShipCandidate) {
+    let mut facts = ClaimFactsBuilder::new(claim)
+        .accepted_candidate(&format!("tree-{claim}"), "T0")
+        .queue_position(0, &[])
+        .build();
+    let repo = facts.claim.repo.clone();
+    let branch = facts.claim.target_branch.clone();
+    let mut git = SimGit::new();
+    let base = git.create_branch(&repo, &branch, "target-base");
+    let source_tree = match &facts.candidates[0].identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!("fixture candidate is git"),
+    };
+    let source_commit = git.commit(std::slice::from_ref(&base), source_tree.clone());
+    let work_diff = git
+        .patch_id(&source_commit)
+        .expect("simulated source has a patch id");
+    let old = facts.candidates[0].clone();
+    let replacement = Candidate::new(
+        old.claim.clone(),
+        CandidateIdentity::Git {
+            tree: source_tree,
+            base: base.clone(),
+            work_diff: work_diff.clone(),
+        },
+        old.spec_version,
+        old.lineage.clone(),
+        old.accepted.clone(),
+    );
+    let old_surfaces = old.surfaces(facts.spec.content_digest()).surfaces;
+    let new_surfaces = replacement.surfaces(facts.spec.content_digest()).surfaces;
+    for evidence in &mut facts.evidence {
+        if evidence.subject == EvidenceSubject::Candidate(old.id.clone()) {
+            evidence.subject = EvidenceSubject::Candidate(replacement.id.clone());
+            for (surface, old_digest) in &old_surfaces {
+                if evidence.required_surfaces.get(surface) == Some(old_digest) {
+                    evidence
+                        .required_surfaces
+                        .insert(*surface, new_surfaces[surface]);
+                }
+            }
+        }
+    }
+    facts.candidates[0] = replacement.clone();
+    facts.merge_queue.current_tip = base.clone();
+    facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            facts.observed_seq,
+            SnapshotBody::GitTargetTip(TargetTip {
+                repo: repo.clone(),
+                branch: branch.clone(),
+                commit: base.clone(),
+            }),
+        )
+        .expect("target-tip snapshot matches its kind"),
+    );
+    let target = TargetTip {
+        repo,
+        branch,
+        commit: base,
+    };
+    let preview = git.merge_preview(&target, &source_commit, MergeStrategy::MergeCommit);
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        replacement.id.clone(),
+        target,
+        MergeStrategy::MergeCommit,
+        preview.result_tree,
+        None,
+        Seq(facts.observed_seq.0 + 2),
+    );
+    facts.ship_candidates.push(ship.clone());
+    facts.decisions.push(Decision {
+        id: DecisionId::from("final-approval"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::FinalApproval(FinalApproval {
+            work_diff,
+            spec_version: facts.spec.version,
+            source_candidate: replacement.id.clone(),
+            ship_candidate_id: None,
+        }),
+        seq: Seq(facts.observed_seq.0 + 1),
+    });
+    add_claim_budget(&mut facts);
+    (facts, git, ship)
+}
+
+fn add_integration_evidence(
+    facts: &mut ClaimFacts,
+    ship: &ShipCandidate,
+    id: &str,
+    attempt: u32,
+    verdict: EvidenceVerdict,
+) -> EvidenceId {
+    let source = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == ship.source)
+        .expect("ship candidate has a source");
+    let surfaces = ship.surfaces(source, facts.spec.content_digest()).surfaces;
+    let gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id.as_ref() == "integration")
+        .expect("fixture has the integration gate");
+    let required_surfaces = [Surface::Base, Surface::IntegrationTree]
+        .into_iter()
+        .map(|surface| (surface, surfaces[&surface]))
+        .collect();
+    let evidence_id = EvidenceId::from(id);
+    facts.evidence.push(
+        Evidence::new(
+            Evidence {
+                id: evidence_id.clone(),
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+                producer: EvidenceProducer::Gate {
+                    identity: gate.identity(),
+                },
+                criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-3")]),
+                required_surfaces,
+                verdict,
+                // 同一個 integration gate job 的兩個 attempt：store 必須收得下同一 ship 的第二份 evidence。
+                origin: JobRef {
+                    job: JobId::from("job-r61-integration-gate"),
+                    attempt,
+                },
+                provenance: Provenance {
+                    agent_model: reviewer_model(),
+                    persona: Persona::Reviewer,
+                    workflow_kind: facts.workflow.kind,
+                    candidate_origin: None,
+                },
+                freshness: None,
+                accepted: true,
+            },
+            Persona::Reviewer,
+        )
+        .expect("reviewer-origin integration evidence is valid"),
+    );
+    evidence_id
+}
+
+#[test]
+fn m5_exit_b01_integration_fail_then_unchanged_builder_reruns_integration_gate_then_ships() {
+    let (mut facts, git, ship) = integration_fixture("claim-r61-integration");
+    let failed = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "r61-integration-fail",
+        1,
+        flaky_gate_failure(),
+    );
+
+    // 首次失敗：既有語意，先派 builder（IntegrationRepair）。
+    let first = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&first),
+        vec![StageId::from(BUILD)],
+        "{first:#?}"
+    );
+    assert!(first.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            input: StageInput::ShipCandidate,
+            reason: ProduceReason::IntegrationRepair { evidence },
+        } if stage == &StageId::from(BUILD) && evidence == &failed
+    )));
+
+    // builder 判斷不需修改（#40 的相同 tree 也走這裡）：改派同一個 ship 的 integration gate。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    add_unchanged_builder_attempt(&mut facts, 2, None, Some(ship.id.clone()), decision_seq);
+    let rerun = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(INTEGRATION_GATE)],
+        "an unchanged builder after an integration failure must rerun the integration gate: {rerun:#?}"
+    );
+    assert!(rerun.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(INTEGRATION_GATE)
+                && job.input.ship_candidate_input == Some(ship.id.clone())
+    )));
+    assert!(!rerun.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::Merge(_))
+    )));
+
+    // 重跑通過：同一個 ship 的較新 Pass 生效，可以 merge。
+    let passed = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "r61-integration-rerun-pass",
+        2,
+        EvidenceVerdict::Pass,
+    );
+    let ship_step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    let binding = ship_step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::GitOperation(GitOperationIntent::Merge(binding)) => Some(binding.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the passing rerun ships: {ship_step:#?}"));
+    assert_eq!(
+        binding.integration_evidence(),
+        std::slice::from_ref(&passed)
+    );
+}

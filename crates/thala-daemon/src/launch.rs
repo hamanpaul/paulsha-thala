@@ -26,6 +26,13 @@ use thala_domain::projection::DoctorEntry;
 
 const RUNTIME_RECORD_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Container builder prompt 的物件打包提示；`-l` 只打包本 attempt 的新物件（F-ISO13 (d)）。
+/// M5 出關 P1（B-10，issue #43）：commit 之前 repack 會讓 harvest 判 branch_mutation，必須寫明先後順序。
+const CONTAINER_BUILDER_REPACK_HINT: &str =
+    "\n打包物件的時機：所有 commit 完成之前不得執行 repack 或 gc。\
+要 repack 只能在最後一個 commit 之後執行 git repack -a -d -l（-l 只打包本 attempt 的新物件），\
+之後不得再建立新 commit。\n";
+
 // R38: this transformation belongs to one job, not discovery or the shipped host table.
 fn job_permission_argv(
     deployment: crate::config::DeploymentKind,
@@ -1320,9 +1327,7 @@ fn launch_one_inner(
         if config.deployment == crate::config::DeploymentKind::Container
             && stage.persona == thala_domain::persona::Persona::Builder
         {
-            prompt.push_str(
-                "\n打包物件時請使用 git repack -a -d -l，-l 只打包本 attempt 的新物件。\n",
-            );
+            prompt.push_str(CONTAINER_BUILDER_REPACK_HINT);
         }
         write_private_file(&prompt_path, prompt.as_bytes(), runtime_owner)?;
     }
@@ -5714,5 +5719,23 @@ mod job_permission_tests {
                 assert!(!argv.iter().any(|arg| arg == "--no-tools"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod m5_exit_repack_hint_tests {
+    /// M5 出關整合修正包 P1（B-10，issue #43）：builder 在 commit 之前 repack 會讓 harvest 判
+    /// branch_mutation。提示必須寫明 repack／gc 只能在最後一個 commit 之後，之後也不得再 commit；
+    /// `-l` 保留（F-ISO13 (d) 的合法 attempt pack）。
+    #[test]
+    fn m5_exit_b10_container_builder_repack_hint_orders_repack_after_last_commit() {
+        let hint = super::CONTAINER_BUILDER_REPACK_HINT;
+        assert!(hint.contains("git repack -a -d -l"), "{hint}");
+        assert!(
+            hint.contains("所有 commit 完成之前不得執行 repack 或 gc"),
+            "{hint}"
+        );
+        assert!(hint.contains("最後一個 commit 之後"), "{hint}");
+        assert!(hint.contains("不得再建立新 commit"), "{hint}");
     }
 }

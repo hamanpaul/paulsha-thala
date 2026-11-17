@@ -1710,21 +1710,23 @@ fn fill_gate_findings(
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
         let mut panic_message = false;
-        let mut pem_end = None;
+        let mut pem = crate::feedback::PemStream::default();
         loop {
             bytes.clear();
             match Read::take(&mut reader, 64 * 1024).read_until(b'\n', &mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
+            let mut sensitive = pem.observe(&bytes);
             if bytes.len() == 64 * 1024 && !bytes.ends_with(b"\n") {
-                // Discard only the unneeded remainder of this line. Start the next line normally.
+                // Discard text, but keep recognizing PEM markers across buffers and lines.
                 while let Ok(available) = reader.fill_buf() {
                     if available.is_empty() {
                         break;
                     }
                     let newline = available.iter().position(|byte| *byte == b'\n');
                     let count = newline.map_or(available.len(), |index| index + 1);
+                    sensitive |= pem.observe(&available[..count]);
                     reader.consume(count);
                     if newline.is_some() {
                         break;
@@ -1733,7 +1735,11 @@ fn fill_gate_findings(
             }
             let line = String::from_utf8_lossy(&bytes);
             let line = line.trim();
-            let scrubbed = crate::feedback::scrub_stream(line, &scrub_environment, &mut pem_end);
+            let scrubbed = if sensitive {
+                "[REDACTED]".to_owned()
+            } else {
+                crate::feedback::scrub(line, &scrub_environment)
+            };
             let is_test = line.starts_with("test ") && line.ends_with(" FAILED");
             let is_panic = line.contains("panicked at ");
             let message = panic_message && !line.is_empty();
@@ -6680,6 +6686,117 @@ mod tests {
         let mut prompt = String::new();
         crate::launch::r44_test_prompt(&mut prompt, facts, stage);
         prompt
+    }
+
+    fn fixpkg_long_pem_log(header_offset: usize, terminated: bool) -> String {
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let mut raw = "thread 'long_pem' panicked at ".to_owned();
+        let colon = header_offset.min(64 * 1024) - 1;
+        raw.push_str(&" ".repeat(colon - raw.len()));
+        raw.push(':');
+        raw.push_str(&" ".repeat(header_offset - raw.len()));
+        raw.push_str(&begin);
+        raw.push_str(&" ".repeat(8192));
+        raw.push_str("\ntest SYNTHETIC_PEM_BODY_SENTINEL ... FAILED\n");
+        // END crosses a later BufReader boundary inside another discarded tail.
+        if terminated {
+            let end_start = ((raw.len() + 64 * 1024) / 8192 + 1) * 8192 - 7;
+            raw.push_str(&" ".repeat(end_start - raw.len()));
+            raw.push_str(&end);
+            raw.push('\n');
+        }
+        raw.push_str("test after_pem ... FAILED\n");
+        raw
+    }
+
+    fn fixpkg_assert_long_pem_redacted(header_offset: usize, terminated: bool) {
+        let (mut facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        for stream in ["stdout.log", "stderr.log"] {
+            fs::write(
+                logs.path().join(stream),
+                fixpkg_long_pem_log(header_offset, terminated),
+            )
+            .unwrap();
+        }
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let findings = serde_json::to_string(&evidence.verdict).unwrap();
+        facts.evidence.push(evidence);
+        let prompt = fixpkg_repair_prompt(&mut facts, &job);
+        for text in [&findings, &prompt] {
+            assert!(
+                !text.contains("SYNTHETIC_PEM_BODY_SENTINEL"),
+                "PEM body leaked at header offset {header_offset}, terminated={terminated}"
+            );
+            assert_eq!(
+                text.contains("after_pem"),
+                terminated,
+                "matching END must restore diagnostics; missing END must keep redacting"
+            );
+            assert!(text.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_before_line_limit() {
+        fixpkg_assert_long_pem_redacted(64 * 1024 - 64, true);
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_after_line_limit() {
+        fixpkg_assert_long_pem_redacted(64 * 1024 + 16, true);
+        // Split every byte of BEGIN at a subsequent reader-buffer boundary.
+        for split in 1..["-----BEGIN ", "PRIVATE KEY-----"].concat().len() {
+            fixpkg_assert_long_pem_redacted(64 * 1024 + 8192 - split, true);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_across_line_limit() {
+        for split in 1..["-----BEGIN ", "PRIVATE KEY-----"].concat().len() {
+            fixpkg_assert_long_pem_redacted(64 * 1024 - split, true);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_missing_end_keeps_discarded_header_state() {
+        for offset in [64 * 1024 - 64, 64 * 1024 - 4, 64 * 1024 + 16] {
+            fixpkg_assert_long_pem_redacted(offset, false);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_tokens_truncated_in_discarded_tail() {
+        for prefix in ["sk-", "ghp_", "github_pat_", "AQ.", "AIza"] {
+            for offset in [40, 480, 64 * 1024 - 2, 64 * 1024 + 8] {
+                let (mut facts, job, launch, mut result) =
+                    gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+                result.terminal_exit = Some(101);
+                let logs = tempfile::tempdir().unwrap();
+                let mut raw = "thread 'long_token' panicked at ".to_owned();
+                raw.push_str(&" ".repeat(offset - raw.len()));
+                raw.push_str(prefix);
+                raw.push_str(&"Q".repeat(128 * 1024));
+                raw.push_str("\ntest after_token ... FAILED\n");
+                fs::write(logs.path().join("stdout.log"), raw).unwrap();
+                let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+                fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+                let findings = serde_json::to_string(&evidence.verdict).unwrap();
+                facts.evidence.push(evidence);
+                let prompt = fixpkg_repair_prompt(&mut facts, &job);
+                for text in [&findings, &prompt] {
+                    assert!(
+                        !text.contains(&format!("{prefix}QQQQ")),
+                        "usable token fragment leaked for {prefix} at {offset}"
+                    );
+                    assert!(text.contains("after_token"));
+                }
+            }
+        }
     }
 
     #[test]

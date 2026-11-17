@@ -14,9 +14,9 @@ use thala_domain::agent::HarnessKind;
 use thala_domain::ids::JobId;
 use thala_domain::ids::Seq;
 use thala_domain::job::JobRef;
-use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 use thala_domain::trial::{EgressHostEventRecord, EgressVerdict, EgressVerdictRecord};
 
+use super::report::finalize;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 use crate::{envelope_io, trial_sampler};
@@ -76,14 +76,32 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         thala_store::facts::load_judgment_proxy_events(&tx).map_err(|_| CliError::Store)?;
     let resolutions =
         thala_store::facts::load_egress_resolutions(&tx, None).map_err(|_| CliError::Store)?;
-    let provider_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()]);
-    let daemon_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned(), "api.github.com".to_owned()]);
-    let now_ms = SystemTime::now()
+    let provider_hosts = trial_sampler::egress_provider_hosts();
+    let daemon_hosts = trial_sampler::egress_daemon_hosts();
+    let now_ms: u64 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| CliError::Io)?
         .as_millis()
         .try_into()
         .map_err(|_| CliError::Io)?;
+    // 實作期修訂 F9：有生效中的凍結時，容器時窗與 job 範圍對齊 finalize 的 (t)——時窗 [installed, end]、
+    // 只判凍結範圍內的試跑 job；凍結前的事件不得以本次執行時間寫成凍結期間的容器層判定。沒有凍結時照舊。
+    let freeze_scope = match thala_store::facts::load_active_measurement_freeze(&tx)
+        .map_err(|_| CliError::Store)?
+    {
+        Some((freeze, installed)) => {
+            let trial = finalize::trial_jobs(&tx, &freeze, installed, now_ms / 1000)
+                .map_err(|_| CliError::Store)?;
+            let [start, end] = finalize::trial_egress_window(&tx, &freeze, installed, &trial)
+                .map_err(|_| CliError::Store)?;
+            let scope: BTreeSet<JobRef> = trial.into_iter().map(|job| job.job).collect();
+            Some(((start, end), scope))
+        }
+        None => None,
+    };
+    let container_window = freeze_scope
+        .as_ref()
+        .map_or((0, now_ms), |(window, _)| *window);
     let mut statement = tx
         .prepare(
             "SELECT j.job_id, j.attempt, j.claim_id, j.agent_harness, j.launched_unix,
@@ -133,6 +151,12 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             job: JobId::from(id.clone()),
             attempt,
         };
+        if freeze_scope
+            .as_ref()
+            .is_some_and(|(_, scope)| !scope.contains(&job))
+        {
+            continue;
+        }
         // 時窗可信才能判斷是否與 session 重疊；不可信者仍逐 job 評估並標缺證據。
         let trusted_window = if safe_component(&id)
             && started != 0
@@ -211,7 +235,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     }
     report.container = trial_sampler::container_egress_verdict(
         &tx,
-        (0, now_ms),
+        container_window,
         &input.events,
         &proxy_events,
         &provider_hosts,

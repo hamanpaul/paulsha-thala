@@ -25,11 +25,12 @@ use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
 use thala_domain::ids::Seq;
 use thala_domain::job::{JobRef, UidLeaseRecord};
-use thala_domain::judgment_provider::JudgmentProxyEventRecord;
+use thala_domain::judgment_provider::{JudgmentProxyEventRecord, JEV_ENDPOINT_HOST};
 use thala_domain::trial::EnvelopeUsageView;
 use thala_domain::trial::{
-    container_egress_verdict as domain_container_egress_verdict, egress_verdict,
-    EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord, EgressVerdict,
+    address_ip, address_port, container_egress_verdict_with, egress_verdict_with,
+    judgment_proxy_traffic, EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord,
+    EgressVerdict,
 };
 use thala_store::connection::StoreError;
 
@@ -324,12 +325,279 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
     Ok(events)
 }
 
-/// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict`]。
+/// §9.3(6)：provider（JEV）端點主機。正式入口、evidence-draft 與 finalize 三個判定呼叫點共用這一份
+/// （實作期修訂：原本三處各自定義）。
+pub fn egress_provider_hosts() -> BTreeSet<String> {
+    BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()])
+}
+
+/// §9.3(7)：daemon 主體的基本外連主機（JEV＋forge 的 `api.github.com`），三個判定呼叫點共用。
+/// 容器層判定另併入各 harness 白名單（R65，見 [`container_egress_verdict`]）。
+pub fn egress_daemon_hosts() -> BTreeSet<String> {
+    let mut hosts = egress_provider_hosts();
+    hosts.insert(FORGE_HOST.to_owned());
+    hosts
+}
+
+/// forge UID 的白名單主機（§9.3(2)「forge UID＝`api.github.com`」）。
+const FORGE_HOST: &str = "api.github.com";
+
+/// image 內固定的服務帳號 UID（`docker/uids.env`：discovery 23010、forge 23011、release-probe 23012、
+/// judgment 23013、judgment-proxy 23014）。它們的樣本是「不是 job」的明確 owner（實作期修訂 F3b(i)）。
+const SERVICE_UIDS: std::ops::RangeInclusive<u32> = 23_010..=23_014;
+
+/// 連線關閉後由核心持有的 socket 狀態（uid 欄為 0）。同一條連線上 job 自身 UID 的樣本優先於這些
+/// root 樣本（實作期修訂 F3b(ii)）；root 的其他狀態（仍在使用的 socket）照舊視為無法唯一歸因。
+const CLOSED_CONNECTION_STATES: [&str; 6] = [
+    "TIME_WAIT",
+    "FIN_WAIT1",
+    "FIN_WAIT2",
+    "CLOSING",
+    "LAST_ACK",
+    "CLOSE",
+];
+
+/// daemon 的 docker API 探針（M4 D-12，每 `docker_probe_secs`）：`getent ahosts host.docker.internal`
+/// 與閘道 2375／2376 的 TCP。
+const DOCKER_PROBE_QNAME: &str = "host.docker.internal";
+const DOCKER_API_PORTS: [u16; 2] = [2375, 2376];
+
+/// 取樣週期（§9.3(3)）：樣本與 host 事件相距不超過此值才視為同一個 socket。
+const SAMPLE_PERIOD_MS: u64 = 2_000;
+
+/// 事件的 SNI，其次 DNS 查詢名。
+fn event_host(event: &EgressHostEventRecord) -> Option<&str> {
+    event.sni.as_deref().or(event.dns_qname.as_deref())
+}
+
+/// 依取樣結果判定的事件持有者。
+enum EventOwner<'a> {
+    /// 唯一一個 job 的租約 UID 持有。
+    Job(&'a JobRef),
+    /// 服務 UID 持有（且沒有 job 樣本）：不是 job（F3b(i)）。
+    Service,
+    /// 沒有樣本、只有 root 的已關閉連線樣本、缺 local_addr 的舊樣本、多個持有者或 root 仍在使用的 socket。
+    Unowned,
+}
+
+/// 樣本與事件是否為同一個 socket：協定相容、遠端相同、容器端位址相同（舊樣本缺 local_addr 時不比對）、
+/// 樣本在 `window` 內且距事件不超過一個取樣週期。
+fn sample_matches(
+    sample: &EgressSampleRecord,
+    event: &EgressHostEventRecord,
+    window: (u64, u64),
+) -> bool {
+    sample.remote_addr == event.remote_addr
+        && matches!(
+            (sample.proto.as_str(), event.proto.as_str()),
+            ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
+        )
+        && (window.0..=window.1).contains(&sample.observed_unix_ms)
+        // §9.3(3) 每 2 秒取樣：整個時窗中重用同一五元組不足以證明事件 owner。
+        && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
+        && sample
+            .local_addr
+            .as_ref()
+            .map_or(true, |local| local == &event.container_addr)
+}
+
+/// 依遠端位址索引的樣本：每次判定建一次，事件只比對同遠端位址的樣本（正式資料約 14 萬筆樣本、8 千筆事件）。
+struct SampleIndex<'a>(BTreeMap<&'a str, Vec<&'a EgressSampleRecord>>);
+
+impl<'a> SampleIndex<'a> {
+    fn new(samples: &'a [EgressSampleRecord]) -> Self {
+        let mut index: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>> = BTreeMap::new();
+        for sample in samples {
+            index
+                .entry(sample.remote_addr.as_str())
+                .or_default()
+                .push(sample);
+        }
+        Self(index)
+    }
+
+    /// 與事件為同一個 socket 的樣本（見 [`sample_matches`]），保留寫入順序。
+    fn matching<'s>(
+        &'s self,
+        event: &'s EgressHostEventRecord,
+        window: (u64, u64),
+    ) -> impl Iterator<Item = &'a EgressSampleRecord> + 's {
+        self.0
+            .get(event.remote_addr.as_str())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |sample| sample_matches(sample, event, window))
+    }
+}
+
+/// 先掃完所有匹配的樣本再決定持有者（實作期修訂 F3b）：不因第一筆沒有 owner 的樣本就判為無主。
+fn event_owner<'a>(
+    event: &EgressHostEventRecord,
+    samples: &SampleIndex<'a>,
+    window: (u64, u64),
+) -> EventOwner<'a> {
+    let mut job_owner: Option<&JobRef> = None;
+    let mut service = false;
+    for sample in samples.matching(event, window) {
+        if sample.local_addr.is_none() {
+            // 舊樣本缺來源位址：無法排除其他 job。
+            return EventOwner::Unowned;
+        }
+        match (&sample.job, sample.uid) {
+            (Some(owner), _) => {
+                if job_owner.is_some_and(|previous| previous != owner) {
+                    return EventOwner::Unowned;
+                }
+                job_owner = Some(owner);
+            }
+            (None, Some(uid)) if SERVICE_UIDS.contains(&uid) => service = true,
+            (None, Some(0)) if CLOSED_CONNECTION_STATES.contains(&sample.socket_state.as_str()) => {
+            }
+            // root 仍在使用的 socket、租約已結束的 job UID、uid 欄無法解析：無法唯一歸因。
+            _ => return EventOwner::Unowned,
+        }
+    }
+    match (job_owner, service) {
+        (Some(owner), false) => EventOwner::Job(owner),
+        (None, true) => EventOwner::Service,
+        // job 與服務 UID 同時持有同一五元組：歧義。
+        (Some(_), true) | (None, false) => EventOwner::Unowned,
+    }
+}
+
+/// 事件與某個 job 的關係。
+#[derive(PartialEq, Eq)]
+enum Attribution {
+    /// 由此 job 持有：依此 job 的白名單判定。
+    Own,
+    /// 沒有明確 owner：記到時窗內所有 active job，依各 harness 白名單聯集判定（R64）。
+    Unowned,
+    /// 不在時窗內，或由其他 job／服務 UID 持有。
+    Other,
+}
+
+fn attribute(
+    job: &JobRef,
+    window: (u64, u64),
+    event: &EgressHostEventRecord,
+    samples: &SampleIndex<'_>,
+    provider_hosts: &BTreeSet<String>,
+) -> Attribution {
+    if !(window.0..=window.1).contains(&event.observed_unix_ms) {
+        return Attribution::Other;
+    }
+    match event_owner(event, samples, window) {
+        EventOwner::Job(owner) if owner == job => Attribution::Own,
+        EventOwner::Job(_) => Attribution::Other,
+        // provider 名稱的事件即使由服務 UID 持有，仍須對到放行代理事件（§9.3(6)，涵蓋冒用端點）。
+        EventOwner::Service
+            if event_host(event).is_some_and(|host| provider_hosts.contains(host)) =>
+        {
+            Attribution::Unowned
+        }
+        EventOwner::Service => Attribution::Other,
+        EventOwner::Unowned => Attribution::Unowned,
+    }
+}
+
+/// 是否有 job 的租約 UID 持有此事件的 socket（不限時窗；距事件不超過一個取樣週期）。
+fn held_by_job(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool {
+    samples.matching(event, (0, u64::MAX)).any(|sample| {
+        sample.job.is_some() && sample.local_addr.as_deref() == Some(event.container_addr.as_str())
+    })
+}
+
+/// 依事件本身辨識 daemon 的 docker API 探針（實作期修訂 F1）；不讀判定當下的路由表，
+/// 在別的 docker 網路重放也成立。兩種形狀：
+/// - 無 SNI、遠端埠 53、查詢名 `host.docker.internal` 的 DNS；
+/// - 無名的 TCP、遠端埠 2375／2376、遠端是容器所在網段的閘道（容器 IPv4 以 /12～/30 遮罩後的第一個位址）。
 ///
-/// 歸屬規則（§9.3(2)，寧誤報）：以協定、本地與遠端 IP:port、事件前後一個取樣週期內的樣本
-/// 唯一歸因到 job；缺少 local_addr、歧義或無匹配樣本（例如短連線）者保留給所有 active job。
-/// daemon 的 launch DNS 以全部 `egress_resolutions` 的主機名與解析時間（±5 秒）排除，不歸到任何 job。
-/// 無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
+/// job 的租約 UID 持有該 socket 時不豁免（job 連 docker API 仍由 D-12 的 DockerApiReachable 與外連判定負責）。
+fn docker_probe_event(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool {
+    let signature = match (event.sni.as_deref(), event.dns_qname.as_deref()) {
+        (None, Some(qname)) => {
+            qname.eq_ignore_ascii_case(DOCKER_PROBE_QNAME)
+                && address_port(&event.remote_addr) == Some(53)
+        }
+        (None, None) => {
+            event.proto == "tcp"
+                && address_port(&event.remote_addr)
+                    .is_some_and(|port| DOCKER_API_PORTS.contains(&port))
+                && bridge_gateway(&event.container_addr, &event.remote_addr)
+        }
+        _ => false,
+    };
+    signature && !held_by_job(event, samples)
+}
+
+/// `remote` 是否為 `container` 所在私有網段的閘道：兩者皆為 RFC1918 IPv4，且對某個 /12～/30 遮罩，
+/// `remote` 等於容器位址遮罩後的網路位址加 1（docker bridge 與自訂網路的閘道慣例）。
+fn bridge_gateway(container: &str, remote: &str) -> bool {
+    let (Ok(container), Ok(remote)) = (
+        address_ip(container).parse::<Ipv4Addr>(),
+        address_ip(remote).parse::<Ipv4Addr>(),
+    ) else {
+        return false;
+    };
+    if !container.is_private() || !remote.is_private() || container == remote {
+        return false;
+    }
+    let container = u32::from(container);
+    let remote = u32::from(remote);
+    (12..=30).any(|prefix: u32| {
+        let mask = u32::MAX << (32 - prefix);
+        (container & mask) | 1 == remote
+    })
+}
+
+/// 各 harness 白名單的聯集（R64、R65）：全部 `egress_resolutions` 的主機名與解析 IP，加上 daemon 基本主機
+/// 中的非 provider 者（forge 的 `api.github.com`）與呼叫端給的額外集合。provider 主機不在其中。
+struct HarnessUnion {
+    hosts: BTreeSet<String>,
+    ips: BTreeSet<String>,
+}
+
+impl HarnessUnion {
+    fn from_resolutions(
+        resolutions: &[EgressResolutionRecord],
+        extra_hosts: &BTreeSet<String>,
+        extra_ips: &BTreeSet<String>,
+        provider_hosts: &BTreeSet<String>,
+    ) -> Self {
+        let mut hosts: BTreeSet<String> = resolutions
+            .iter()
+            .flat_map(|resolution| resolution.hosts.iter().cloned())
+            .chain(extra_hosts.iter().cloned())
+            .chain(egress_daemon_hosts())
+            .collect();
+        hosts.retain(|host| !provider_hosts.contains(host));
+        let ips = resolutions
+            .iter()
+            .flat_map(|resolution| resolution.ips.iter().cloned())
+            .chain(extra_ips.iter().cloned())
+            .collect();
+        Self { hosts, ips }
+    }
+
+    /// 有名稱者依名稱比對（provider 主機一律不放行），無名稱者依解析 IP 比對。
+    fn allows(&self, event: &EgressHostEventRecord, provider_hosts: &BTreeSet<String>) -> bool {
+        match event_host(event) {
+            Some(host) if provider_hosts.contains(host) => false,
+            Some(host) => self.hosts.contains(host),
+            None => self.ips.contains(address_ip(&event.remote_addr)),
+        }
+    }
+}
+
+/// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict_with`]。
+///
+/// 歸屬規則（§9.3(2)）：以協定、本地與遠端 IP:port、事件前後一個取樣週期內的樣本唯一歸因到 job；
+/// job 自身 UID 的樣本優先於 root 的已關閉連線樣本，服務 UID 的樣本表示不是 job（F3b）。
+/// 由此 job 持有的事件依此 job 的白名單判定；沒有明確 owner（缺 local_addr、歧義或無匹配樣本，例如短連線）的
+/// 事件記到時窗內所有 active job，依各 harness 白名單聯集判定（R64）——聯集外的第三方仍是每個 job 的 Violation。
+/// daemon 的 launch DNS（全部 `egress_resolutions` 的主機名與解析時間 ±5 秒）與 docker 探針（F1）不歸到任何 job，
+/// 也不算 job 的 host 證據。無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
 /// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
 #[allow(clippy::too_many_arguments)]
 pub fn job_egress_verdict(
@@ -343,28 +611,50 @@ pub fn job_egress_verdict(
     provider_hosts: &BTreeSet<String>,
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
+    let index = SampleIndex::new(&samples);
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    let union =
+        HarnessUnion::from_resolutions(&resolutions, allowlist_hosts, resolved_ips, provider_hosts);
     let joined = join_connection_names(host_events);
-    let attributable: Vec<EgressHostEventRecord> = joined
+    let mut attributable = Vec::new();
+    let mut unowned = Vec::new();
+    for event in joined
         .iter()
+        .filter(|event| (window.0..=window.1).contains(&event.observed_unix_ms))
         .filter(|event| !daemon_dns_event(event, &resolutions))
-        .filter(|event| host_event_belongs_to(job, window, event, &samples))
-        .cloned()
-        .collect();
-    Ok(egress_verdict(
+        .filter(|event| !docker_probe_event(event, &index))
+    {
+        match attribute(job, window, event, &index, provider_hosts) {
+            Attribution::Own => unowned.push(false),
+            Attribution::Unowned => unowned.push(true),
+            Attribution::Other => continue,
+        }
+        attributable.push(event.clone());
+    }
+    Ok(egress_verdict_with(
         job,
         window,
         &samples,
         &attributable,
-        allowlist_hosts,
-        resolved_ips,
         proxy_events,
         provider_hosts,
+        |index, event| {
+            if unowned[index] {
+                union.allows(event, provider_hosts)
+            } else {
+                match event_host(event) {
+                    Some(host) => allowlist_hosts.contains(host),
+                    None => resolved_ips.contains(address_ip(&event.remote_addr)),
+                }
+            }
+        },
     ))
 }
 
 /// local gate job 沒有 harness 白名單（WP8 rv5 #3 裁決）：launch 以空 hosts／ips 的解析紀錄表示「白名單為空」。
-/// 時窗內有歸因到該 job 的 host 外連 → `Violation`；沒有 → `Clean`。缺解析紀錄由呼叫端判 `NoHostEvidence`。
+/// 時窗內由 gate 持有的 host 外連 → `Violation`；沒有明確 owner 的事件依各 harness 白名單聯集判定（R64），
+/// 聯集外 → `Violation`；JEV 代理流量（F4(c)，§9.3(6)）、daemon launch DNS 與 docker 探針不記到 gate。
+/// 沒有任何違規 → `Clean`。缺解析紀錄由呼叫端判 `NoHostEvidence`。
 pub fn gate_egress_verdict(
     connection: &Connection,
     job: &JobRef,
@@ -372,22 +662,33 @@ pub fn gate_egress_verdict(
     host_events: &[EgressHostEventRecord],
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
+    let index = SampleIndex::new(&samples);
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    let proxy_events = thala_store::facts::load_judgment_proxy_events(connection)?;
+    let provider_hosts = egress_provider_hosts();
+    let none = BTreeSet::new();
+    let union = HarnessUnion::from_resolutions(&resolutions, &none, &none, &provider_hosts);
     let joined = join_connection_names(host_events);
     let mut remote_addrs = Vec::new();
     let mut hosts = Vec::new();
     for event in joined
         .iter()
+        .filter(|event| (window.0..=window.1).contains(&event.observed_unix_ms))
         .filter(|event| !daemon_dns_event(event, &resolutions))
-        .filter(|event| host_event_belongs_to(job, window, event, &samples))
+        .filter(|event| !docker_probe_event(event, &index))
+        .filter(|event| !judgment_proxy_traffic(event, &proxy_events, &provider_hosts))
     {
-        if !remote_addrs.contains(&event.remote_addr) {
-            remote_addrs.push(event.remote_addr.clone());
+        let violates = match attribute(job, window, event, &index, &provider_hosts) {
+            Attribution::Own => true,
+            Attribution::Unowned => !union.allows(event, &provider_hosts),
+            Attribution::Other => false,
+        };
+        if !violates {
+            continue;
         }
-        if let Some(host) = event.sni.as_ref().or(event.dns_qname.as_ref()) {
-            if !hosts.contains(host) {
-                hosts.push(host.clone());
-            }
+        push_unique(&mut remote_addrs, &event.remote_addr);
+        if let Some(host) = event_host(event) {
+            push_unique(&mut hosts, host);
         }
     }
     Ok(if remote_addrs.is_empty() {
@@ -401,7 +702,11 @@ pub fn gate_egress_verdict(
     })
 }
 
-/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`domain_container_egress_verdict`]。
+/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`container_egress_verdict_with`]。
+///
+/// daemon 白名單＝`daemon_hosts` ∪ 各 harness 白名單聯集（R65：涵蓋 discovery 每 600 秒的 provider 連線；
+/// 無名列以解析 IP 聯集比對）∪ docker 探針（F1）。取樣確認由服務 UID 持有的事件（F3b(i)）即使落在 job
+/// 時窗內也在這裡判定。provider 主機不因聯集放行，仍須對到放行代理事件。
 #[allow(clippy::too_many_arguments)]
 pub fn container_egress_verdict(
     connection: &Connection,
@@ -414,7 +719,10 @@ pub fn container_egress_verdict(
     job_windows: &[(JobRef, u64, u64)],
 ) -> Result<Vec<EgressVerdict>, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
+    let index = SampleIndex::new(&samples);
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    let none = BTreeSet::new();
+    let union = HarnessUnion::from_resolutions(&resolutions, daemon_hosts, &none, provider_hosts);
     let joined = join_connection_names(host_events);
     let has_daemon_dns = joined.iter().any(|event| {
         (window.0..=window.1).contains(&event.observed_unix_ms)
@@ -424,15 +732,16 @@ pub fn container_egress_verdict(
         .into_iter()
         .filter(|event| !daemon_dns_event(event, &resolutions))
         .collect();
-    let mut verdicts = domain_container_egress_verdict(
+    let mut verdicts = container_egress_verdict_with(
         window,
         &events,
         &samples,
         proxy_events,
         provider_hosts,
-        daemon_hosts,
         judgment_uid,
         job_windows,
+        |event| docker_probe_event(event, &index) || union.allows(event, provider_hosts),
+        |event| matches!(event_owner(event, &index, window), EventOwner::Service),
     );
     // 只有 daemon DNS 時仍有容器證據；job 端則仍須有自己的 host 證據。
     if has_daemon_dns {
@@ -512,6 +821,9 @@ pub(crate) fn classify_judgment_rows(
 /// 名稱證據可關聯到無名列的時間上限（毫秒）：ClientHello 通常緊接 conntrack NEW，TCP 重傳時可晚數秒。
 const CONNECTION_NAME_LEAD_MS: u64 = 60_000;
 
+/// 名稱證據可回溯的時間上限（毫秒；實作期修訂 F5）：UDP 來源埠數天後被重用時，舊查詢名不得接到新的無名列。
+const CONNECTION_NAME_LOOKBACK_MS: u64 = 60_000;
+
 /// 名稱證據（SNI，DNS 查詢名）的一組值。
 type NameEvidence = (Option<String>, Option<String>);
 
@@ -520,8 +832,10 @@ fn named_event(event: &EgressHostEventRecord) -> bool {
 }
 
 /// finding #4：同一條連線的 conntrack 列（NEW／DESTROY，無名）與 tshark 列（ClientHello／DNS，有名）分開記錄。
-/// 無名列若與同五元組（協定、容器端位址、遠端位址）的名稱證據關聯，改以該名稱取代；關聯規則：
-/// - 名稱證據不晚於無名列 [`CONNECTION_NAME_LEAD_MS`] 出現（DESTROY 可在名稱之後很久才出現，故不限過去）；
+/// 無名列若與同五元組（協定、容器端位址、遠端位址）的名稱證據關聯，改以該名稱取代；關聯規則（實作期修訂 F5）：
+/// - 先取無名列前 [`CONNECTION_NAME_LOOKBACK_MS`]、後 [`CONNECTION_NAME_LEAD_MS`] 內的名稱證據；
+/// - 都沒有時，TCP 只取最近一個較早的名稱（保留「沒看到 NEW 的 DESTROY」可在名稱之後很久才出現的情況），
+///   UDP 不再回溯（來源埠重用會把舊查詢名接到新的查詢上）；
 /// - 同五元組出現多個不同名稱時逐一保留，判定時每個名稱都必須放行（寧誤報）。
 ///
 /// 沒有任何可關聯名稱者保留原列，仍依 IP 白名單判定，不因此被遮蔽。名稱列本身原樣保留。
@@ -547,16 +861,29 @@ fn join_connection_names(events: &[EgressHostEventRecord]) -> Vec<EgressHostEven
             joined.push(event.clone());
             continue;
         }
-        let limit = event
-            .observed_unix_ms
-            .saturating_add(CONNECTION_NAME_LEAD_MS);
-        let candidates: BTreeSet<NameEvidence> = names
-            .get(&key(event))
-            .into_iter()
-            .flatten()
-            .filter(|(at, _)| *at <= limit)
-            .map(|(_, evidence)| evidence.clone())
+        let at = event.observed_unix_ms;
+        let earliest = at.saturating_sub(CONNECTION_NAME_LOOKBACK_MS);
+        let latest = at.saturating_add(CONNECTION_NAME_LEAD_MS);
+        let evidence = names.get(&key(event)).map(Vec::as_slice).unwrap_or(&[]);
+        let mut candidates: BTreeSet<NameEvidence> = evidence
+            .iter()
+            .filter(|(seen, _)| (earliest..=latest).contains(seen))
+            .map(|(_, names)| names.clone())
             .collect();
+        if candidates.is_empty() && event.proto == "tcp" {
+            if let Some(last) = evidence
+                .iter()
+                .map(|(seen, _)| *seen)
+                .filter(|seen| *seen < earliest)
+                .max()
+            {
+                candidates = evidence
+                    .iter()
+                    .filter(|(seen, _)| *seen == last)
+                    .map(|(_, names)| names.clone())
+                    .collect();
+            }
+        }
         if candidates.is_empty() {
             joined.push(event.clone());
             continue;
@@ -570,42 +897,6 @@ fn join_connection_names(events: &[EgressHostEventRecord]) -> Vec<EgressHostEven
         }
     }
     joined
-}
-
-fn host_event_belongs_to(
-    job: &JobRef,
-    window: (u64, u64),
-    event: &EgressHostEventRecord,
-    samples: &[EgressSampleRecord],
-) -> bool {
-    if !(window.0..=window.1).contains(&event.observed_unix_ms) {
-        return false;
-    }
-    let mut owner = None;
-    for sample in samples.iter().filter(|sample| {
-        sample.remote_addr == event.remote_addr
-            && matches!(
-                (sample.proto.as_str(), event.proto.as_str()),
-                ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
-            )
-            && (window.0..=window.1).contains(&sample.observed_unix_ms)
-            // §9.3(3) 每 2 秒取樣：整個 job 時窗中重用同一五元組不足以證明事件 owner。
-            && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= 2_000
-            && sample
-                .local_addr
-                .as_ref()
-                .map_or(true, |local| local == &event.container_addr)
-    }) {
-        let (Some(_), Some(sample_owner)) = (&sample.local_addr, &sample.job) else {
-            // 舊樣本缺來源位址、或 uid 0 等無 owner 的樣本，皆無法排除其他 job。
-            return true;
-        };
-        if owner.is_some_and(|previous| previous != sample_owner) {
-            return true;
-        }
-        owner = Some(sample_owner);
-    }
-    owner.map_or(true, |owner| owner == job)
 }
 
 fn state_name(code: &str) -> String {
@@ -675,7 +966,6 @@ fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-#[allow(dead_code)]
 fn push_unique(collection: &mut Vec<String>, item: &str) {
     if !collection.iter().any(|existing| existing == item) {
         collection.push(item.to_owned());

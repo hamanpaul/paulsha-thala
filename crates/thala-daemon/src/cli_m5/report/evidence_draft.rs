@@ -7,7 +7,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
 
 use rusqlite::Connection;
 use thala_domain::digest::Digest;
@@ -20,8 +19,8 @@ use thala_store::facts;
 
 use super::finalize::{
     certified_windows_ms, isolated_overlap, refused, regular_event_directory, required_routes,
-    route_key, trial_jobs, EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob,
-    UidRecheck,
+    route_key, trial_egress_window, trial_jobs, EgressSummary, JobEgressEvidence,
+    RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
 use crate::trial_sampler;
@@ -229,23 +228,9 @@ pub(super) fn run(
     };
 
     // (t)：與 finalize 相同的 job 視窗、resolution 對應與 container 視窗。
-    let last_closure: Option<u64> = tx
-        .query_row(
-            "SELECT MAX(c.closure_unix) FROM claims c JOIN claim_clock cc USING(claim_id)
-             WHERE c.repo = ?1 AND cc.submitted_unix >= ?2",
-            rusqlite::params![freeze.target_repo, installed],
-            |row| row.get(0),
-        )
-        .map_err(|_| CliError::Store)?;
-    let end = jobs
-        .iter()
-        .filter_map(|job| job.window_ms.map(|window| window[1]))
-        .max()
-        .unwrap_or(installed.saturating_mul(1000))
-        .max(last_closure.unwrap_or(installed).saturating_mul(1000));
-    let window = [installed.saturating_mul(1000), end];
-    let provider_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned()]);
-    let daemon_hosts = BTreeSet::from([JEV_ENDPOINT_HOST.to_owned(), "api.github.com".to_owned()]);
+    let window = trial_egress_window(&tx, freeze, installed, &jobs).map_err(store)?;
+    let provider_hosts = trial_sampler::egress_provider_hosts();
+    let daemon_hosts = trial_sampler::egress_daemon_hosts();
     let mut rows = Vec::new();
     let mut windows = Vec::new();
     let mut windowless = Vec::new();

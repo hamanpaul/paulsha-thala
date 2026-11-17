@@ -23,6 +23,9 @@ mod m5_isolation_parallel;
 #[cfg(target_os = "linux")]
 mod m5_egress_provider;
 
+#[cfg(target_os = "linux")]
+mod m5_exit_egress;
+
 mod m5_iso4_rediscover;
 
 mod m5_iso7_launch;

@@ -116,6 +116,8 @@ COPY docker/uids.env /usr/share/thala/uids.env
 COPY docker/create-accounts.py /usr/share/thala/create-accounts.py
 COPY docker/versions.env /usr/share/thala/versions.env
 COPY --chown=0:0 --chmod=0444 docker/codex/requirements.toml /etc/codex/requirements.toml
+# claude CLI 的 managed settings（Linux 最高優先序）：關閉遙測等非必要外連（M5 出關 P6 F2）。
+COPY --chown=0:0 --chmod=0444 docker/claude/managed-settings.json /etc/claude-code/managed-settings.json
 COPY docker/generate-default-config.py /usr/share/thala/generate-default-config.py
 COPY docker/generate-harness-versions.py /usr/share/thala/generate-harness-versions.py
 COPY docker/generate-ci-harness-wrappers.py /usr/share/thala/generate-ci-harness-wrappers.py
@@ -201,7 +203,11 @@ RUN set -eux; \
     # root:root 0640 is unreadable; keep the file 0444 and the directory 0755.
     chown 0:0 /etc/codex /etc/codex/requirements.toml; \
     chmod 0755 /etc/codex; \
-    chmod 0444 /etc/codex/requirements.toml
+    chmod 0444 /etc/codex/requirements.toml; \
+    # Same parent-directory fix for the claude managed settings: every job/discovery UID reads it, none writes it.
+    chown 0:0 /etc/claude-code /etc/claude-code/managed-settings.json; \
+    chmod 0755 /etc/claude-code; \
+    chmod 0444 /etc/claude-code/managed-settings.json
 
 # thala health: 0 healthy, 2 degraded (Docker still healthy), 1 unhealthy.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]

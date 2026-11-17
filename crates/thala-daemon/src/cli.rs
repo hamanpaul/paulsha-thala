@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli_m5::ops::{load_ops_actions, receipt_verdicts};
+use crate::cli_m5::ops::{audit_ops_receipts_scoped, load_ops_actions};
 use crate::config::{load_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
@@ -34,8 +34,7 @@ use thala_domain::spec::{AcceptanceCriterion, JevTypedFields, Spec, Verification
 use thala_domain::workflow::{Workflow, WorkflowKind};
 use thala_store::connection::{Connection, StoreConnectionReceipt, StoreError};
 use thala_store::facts::{
-    load_intervention_follow_ups, load_intervention_retractions, load_interventions,
-    load_ops_chain_receipts, witness_check,
+    load_intervention_follow_ups, load_intervention_retractions, load_interventions, witness_check,
 };
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
@@ -1256,8 +1255,8 @@ pub fn store_doctor_entries(
         });
     }
     if let Some(actions) = ops_actions {
-        let receipts = load_ops_chain_receipts(connection)?;
-        for verdict in receipt_verdicts(actions, &receipts) {
+        // R60：與 report 同一稽核窗（生效凍結安裝時刻起）；窗外簽收不判 mismatch，無生效凍結時不分窗。
+        for verdict in audit_ops_receipts_scoped(actions, connection)?.mismatches {
             if let WitnessVerdict::OpsReceiptMismatch { op_id } = verdict {
                 entries.push(DoctorEntry {
                     kind: DoctorKind::OpsReceiptMismatch,

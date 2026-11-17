@@ -4441,7 +4441,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 **M5 出關整合修正包 P2a（報表與量測；2026-11-17，owner R60／R63）**：
 
 1. **A-01 Unobservable job 計價**：`facts/m5.rs::item_cost` 取預留上限改經 `jobs.reservation_id` 連到 `budget_ledger` 的 `reserve` 列（正式資料的 `reserve` 列 `job_id` 為 NULL，原以 `job_id` 查永遠落空，使 `unpriced_jobs` 誤計）。不改 schema；regression 以 reserve 不帶 `job_id` 的真寫入形狀驗證計入 `estimated_jobs`。
-2. **A-02 簽收一致性稽核窗（R60）**：見 §6.4 第 6 點。`receipt_verdicts_in_window`／`audit_ops_receipts_scoped` 回傳窗內 mismatch 與窗外筆數；`receipt_verdicts`、`audit_ops_receipts`（既有簽章）維持原回傳型別，前者不分窗。報表文字附錄列「稽核窗外的簽收筆數」；`--format json` 的 `CohortReportView` 契約不變。`doctor` 的簽收比對（`cli.rs`）不在本次範圍，仍全檔判定。
+2. **A-02 簽收一致性稽核窗（R60）**：見 §6.4 第 6 點。`receipt_verdicts_in_window`／`audit_ops_receipts_scoped` 回傳窗內 mismatch 與窗外筆數；`receipt_verdicts`、`audit_ops_receipts`（既有簽章）維持原回傳型別，前者不分窗。報表文字附錄列「稽核窗外的簽收筆數」；`--format json` 的 `CohortReportView` 契約不變。`doctor` 的簽收比對（`cli.rs::store_doctor_entries`）比照同一稽核窗（編排者依 R60 同口徑裁決）：窗外簽收不產生 `OpsReceiptMismatch` 項目，窗內照報，無生效凍結時不分窗；doctor 不新增窗外筆數項目（不加 `DoctorKind`）。
 3. **A-03 `exec decide` 最終核准後備對應**：Core 寫 decision 時沒有 `THALA_OP_ID`，`decision_clock.op_id` 為 NULL。`load_decision_kinds_for_actions` 在 `decision_clock.op_id` 直接對應之外，對沒有直接對到、帶 `--claim C` 的 `exec decide` op，找 claim C 上 `origin = main_agent_cli`、`decision_clock.op_id IS NULL`、`decided_unix` 落在 op 時刻（秒）起 60 秒內的 decision；結果唯一、且沒有其他 op 競爭同一 decision 才採用，否則維持未分類（fail-closed）。不改 schema、不加 DecisionKind／InterventionKind。
 4. **C-02 (q) 判定放寬（R63）**：見 §7.2 (q) 與 F-ISO8。`finalize.rs::concurrent_routes` 改為逐路由檢查「認證視窗內與不同 UID job 重疊」，認證視窗取自 `report.parallel_windows`（與 (j) 同源）；`evidence_draft.rs` 為每條必要路由挑最小的重疊配對（認證視窗內優先），找不到時列缺口，只在認證視窗外找得到時輸出「注意 (q)」提示（finalize 仍擋下）。「另一個不同 UID 的 job」不限於必要路由，同路由不同 UID 的 job 亦可。
 

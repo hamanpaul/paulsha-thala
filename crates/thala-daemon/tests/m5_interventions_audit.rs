@@ -5859,6 +5859,51 @@ fn m5_doctor_ops_receipt_mismatch_entry() {
     assert!(entry.detail.contains("1700000000000-1"), "{}", entry.detail);
 }
 
+/// R60：doctor 的簽收比對限縮在生效凍結稽核窗；窗外簽收不報，窗內照報；無生效凍結時不分窗。
+#[test]
+fn m5_exit_a02_doctor_receipt_mismatch_limited_to_audit_window() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    common::initialize_test_store(&config).expect("init store");
+    let state = thala_store::connection::open_path(common::cli::state_db(&config))
+        .expect("open isolated state read-write");
+    let chain = ops_chain(&[("1700000000000-1", "exec cancel", true, None)]);
+    let wrong = "f".repeat(64);
+    // 無生效凍結：任何簽收都在窗內。
+    thala_store::write::record_ops_chain_receipt(
+        &state,
+        "outside-op",
+        &wrong,
+        FREEZE_INSTALLED_UNIX - 10,
+    )
+    .expect("receipt");
+    let read = thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let before = store_doctor_entries(&read, Some(&chain)).expect("doctor entries");
+    assert!(
+        has_doctor_kind(&before, DoctorKind::OpsReceiptMismatch),
+        "{before:?}"
+    );
+    drop(read);
+
+    install_frozen_command_map(&config);
+    thala_store::write::record_ops_chain_receipt(
+        &state,
+        "inside-op",
+        &wrong,
+        FREEZE_INSTALLED_UNIX + 10,
+    )
+    .expect("receipt");
+    let read = thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let entries = store_doctor_entries(&read, Some(&chain)).expect("doctor entries");
+    let details: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.kind == DoctorKind::OpsReceiptMismatch)
+        .map(|entry| entry.detail.clone())
+        .collect();
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert!(details[0].contains("inside-op"), "{details:?}");
+}
+
 /// BreakGlassRecorded：break-glass 列無 follow-up → 產生（claim 無或有皆然）；
 /// owner 沖銷的 witness 自動列除外（與 violates_direct_rescue 同口徑）。
 #[test]

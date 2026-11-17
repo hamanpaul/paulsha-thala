@@ -1,6 +1,75 @@
 //! Bounded text shared by gate harvest and repair prompts. Nothing is added to the wire format.
 use std::collections::BTreeMap;
 
+/// Observe every byte, including discarded long-line tails. Retain only a bounded PEM
+/// label and marker prefix across reader buffers. A malformed/oversized header stays
+/// redacted to EOF rather than allocating an unbounded label or exposing key material.
+#[derive(Default)]
+pub(crate) struct PemStream {
+    inside: bool,
+    label: Vec<u8>,
+    header_dashes: usize,
+    invalid_header: bool,
+    end: Option<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+impl PemStream {
+    /// True when any part of this chunk touches a PEM block. The caller conservatively
+    /// redacts the entire retained line, even when BEGIN occurs only in its discarded tail.
+    pub(crate) fn observe(&mut self, bytes: &[u8]) -> bool {
+        let mut sensitive = self.inside;
+        for &byte in bytes {
+            if !self.inside {
+                if Self::marker(&mut self.pending, b"-----BEGIN ", byte) {
+                    self.inside = true;
+                    sensitive = true;
+                }
+            } else if let Some(end) = &self.end {
+                if Self::marker(&mut self.pending, end, byte) {
+                    self.inside = false;
+                    self.end = None;
+                    self.label.clear();
+                    self.header_dashes = 0;
+                }
+            } else if !self.invalid_header {
+                if byte == b'-' && !self.label.is_empty() {
+                    self.header_dashes += 1;
+                    if self.header_dashes == 5 {
+                        let mut end = b"-----END ".to_vec();
+                        end.extend_from_slice(&self.label);
+                        end.extend_from_slice(b"-----");
+                        self.end = Some(end);
+                    }
+                } else if self.header_dashes == 0
+                    && (byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' ')
+                    && self.label.len() < 128
+                {
+                    self.label.push(byte);
+                } else {
+                    self.invalid_header = true;
+                }
+            }
+        }
+        sensitive
+    }
+
+    fn marker(pending: &mut Vec<u8>, marker: &[u8], byte: u8) -> bool {
+        pending.push(byte);
+        // Keep the longest suffix which can still form a marker, including overlapping
+        // runs of '-' and markers split at any reader/retention boundary.
+        while !marker.starts_with(pending) {
+            pending.remove(0);
+        }
+        if pending.len() == marker.len() {
+            pending.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Same credential values and token/PEM patterns as thala-ctl m5 watch (plus API key patterns
 /// already used by m5 preflight). Scrub before truncation so a token cannot leak a prefix.
 pub(crate) fn scrub(text: &str, environment: &BTreeMap<String, String>) -> String {
@@ -96,4 +165,59 @@ pub(crate) fn truncate(text: &mut String, bytes: usize) {
         end -= 1;
     }
     text.truncate(end);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PemStream;
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_marker_overlap_and_matching_end() {
+        for chunk_size in 1..=32 {
+            let mut pem = PemStream::default();
+            // Extra dashes exercise overlapping marker prefixes. A different END label
+            // cannot expose the following diagnostic-looking body.
+            let input = [
+                "--------BEGIN ",
+                "PRIVATE KEY-----\n-----END OTHER KEY-----\n",
+            ]
+            .concat();
+            for chunk in input.as_bytes().chunks(chunk_size) {
+                pem.observe(chunk);
+            }
+            assert!(pem.observe(b"test SYNTHETIC_BODY ... FAILED\n"));
+            let end = ["-----END ", "PRIVATE KEY-----"].concat();
+            for chunk in end.as_bytes().chunks(chunk_size) {
+                assert!(pem.observe(chunk));
+            }
+            assert!(!pem.observe(b"\ntest visible ... FAILED\n"));
+            // A second block must not reuse the first label or marker prefix.
+            for chunk in b"-----BEGIN CERTIFICATE-----\n".chunks(chunk_size) {
+                pem.observe(chunk);
+            }
+            assert!(pem.observe(b"SYNTHETIC_CERTIFICATE_BODY\n"));
+            assert!(pem.observe(b"-----END CERTIFICATE-----\n"));
+            assert!(!pem.observe(b"visible again\n"));
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_memory_is_bounded_and_fail_closed() {
+        for label_len in [128, 129, 1024 * 1024] {
+            let mut pem = PemStream::default();
+            assert!(pem.observe(b"-----BEGIN "));
+            for _ in 0..label_len {
+                assert!(pem.observe(b"A"));
+                assert!(pem.label.len() <= 128);
+                assert!(pem.pending.len() <= 142);
+            }
+            assert!(pem.observe(b"-----\n"));
+            let end = format!("-----END {}-----\n", "A".repeat(128));
+            assert!(pem.observe(end.as_bytes()));
+            assert_eq!(pem.observe(b"test after ... FAILED\n"), label_len > 128);
+        }
+        let mut malformed = PemStream::default();
+        assert!(malformed.observe(b"-----BEGIN invalid label-----\n"));
+        assert!(malformed.observe(b"test hidden ... FAILED\n"));
+    }
 }

@@ -1,0 +1,1 @@
+- 修正 gate 超過 64 KiB 長行的丟棄區略過 PEM 辨識而洩漏後續 key body：以有界串流狀態處理跨 buffer／保留上限的 BEGIN 與 END，缺尾持續遮蔽；新增合成資料的 findings／修復 prompt regression，確認 token 截斷無可用片段。同步追認 eff3120 的 Container Builder 私有 object context HEAD tree 量測；無 schema／migration／enum 或 gate 定義變更。

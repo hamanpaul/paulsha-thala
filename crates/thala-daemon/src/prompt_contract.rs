@@ -222,8 +222,11 @@ fn feedback_from_attempt(
     }
 }
 
-/// Bind feedback to the latest collected builder attempt and its candidates only. Older
-/// attempts and other claims/stages must never supply repair instructions for this launch.
+/// Bind feedback to the latest collected builder attempt of this claim/stage that still owns a
+/// candidate, and to its candidates only. M5 出關 P7：沒有產出 candidate 的 attempt（例如
+/// `CandidateNotRetained`）不會蓋掉前一個 candidate 的修復意見；同一 criterion 內同一 gate／reviewer
+/// 較新的 evidence 蓋過舊的（與 next_step 的 criterion 判定共用 `latest_criterion_evidence`），
+/// 所以只帶目前仍有效的 Fail。Other claims/stages must never supply repair instructions.
 fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     use thala_domain::{
         evidence::{EvidenceSubject, EvidenceVerdict},
@@ -232,7 +235,7 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     if stage.persona != Persona::Builder {
         return;
     }
-    let Some(previous) = facts
+    let Some((previous, candidates)) = facts
         .jobs
         .iter()
         .filter(|j| {
@@ -241,7 +244,16 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
                 && j.persona == Persona::Builder
                 && matches!(j.state, JobState::Terminal { collected: true })
         })
-        .max_by_key(|j| {
+        .filter_map(|j| {
+            let owned: BTreeSet<_> = facts
+                .candidates
+                .iter()
+                .filter(|c| feedback_from_attempt(c, facts, &j.r#ref))
+                .map(|c| &c.id)
+                .collect();
+            (!owned.is_empty()).then_some((j, owned))
+        })
+        .max_by_key(|(j, _)| {
             (
                 j.generation,
                 j.r#ref.attempt,
@@ -257,17 +269,48 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     else {
         return;
     };
-    let candidates: BTreeSet<_> = facts
-        .candidates
+    // Pass 也要納入，否則較新的 Pass 無法蓋過舊的 Fail。
+    let related: Vec<_> = facts
+        .evidence
         .iter()
-        .filter(|c| feedback_from_attempt(c, facts, &previous.r#ref))
-        .map(|c| &c.id)
+        .filter(|e| {
+            e.accepted
+                && e.claim == facts.claim.id
+                && match &e.subject {
+                    EvidenceSubject::Candidate(id) => candidates.contains(id),
+                    EvidenceSubject::ShipCandidate(id) => facts.ship_candidates.iter().any(|s| {
+                        s.claim == facts.claim.id && &s.id == id && candidates.contains(&s.source)
+                    }),
+                    _ => false,
+                }
+        })
         .collect();
-    let feedback: Vec<_> = facts.evidence.iter().filter(|e| e.accepted && e.claim == facts.claim.id && matches!(e.verdict, EvidenceVerdict::Fail { .. }) && match &e.subject {
-        EvidenceSubject::Candidate(id) => candidates.contains(id),
-        EvidenceSubject::ShipCandidate(id) => facts.ship_candidates.iter().any(|s| s.claim == facts.claim.id && &s.id == id && candidates.contains(&s.source)),
-        _ => false,
-    }).map(|e| serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":e.verdict})).collect();
+    // next_step 以單一 subject 判定一個 criterion（integration 用 ship candidate，其他用 candidate），
+    // candidate 與 ship candidate 上的 evidence 互不覆蓋，所以分開取最新。
+    let mut failing = BTreeSet::new();
+    for criterion in &facts.spec.acceptance_criteria {
+        for ship_subject in [false, true] {
+            let scoped: Vec<_> = related
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.criteria.contains(&criterion.id)
+                        && matches!(e.subject, EvidenceSubject::ShipCandidate(_)) == ship_subject
+                })
+                .collect();
+            failing.extend(
+                thala_domain::next_step::latest_criterion_evidence(facts, criterion, &scoped)
+                    .into_iter()
+                    .filter(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
+                    .map(|e| &e.id),
+            );
+        }
+    }
+    let feedback: Vec<_> = related
+        .iter()
+        .filter(|e| failing.contains(&e.id))
+        .map(|e| serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":e.verdict}))
+        .collect();
     if feedback.is_empty() {
         return;
     }
@@ -484,3 +527,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/m5_r47/planner.rs"]
 mod m5_r47_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_exit_repairfb/prompt.rs"]
+mod m5_exit_repairfb_tests;

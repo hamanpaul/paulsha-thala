@@ -365,6 +365,12 @@ fn harvest_job_with_throttle_fence(
 
     invalidate_selection_output(&facts, job, &launch, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
+    fill_gate_findings(
+        evidence.as_mut(),
+        &launch,
+        &runtime_dir,
+        &config.inherited_env,
+    );
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
         && matches!(
             &launch.kind,
@@ -1642,6 +1648,101 @@ pub(crate) fn settlement_entries(
     Ok((Some(settle), Some(release)))
 }
 
+fn fill_gate_findings(
+    evidence: Option<&mut Evidence>,
+    launch: &thala_domain::job::LaunchRecord,
+    runtime_dir: &Path,
+    environment: &BTreeMap<String, String>,
+) {
+    let Some(Evidence {
+        producer: EvidenceProducer::Gate { .. },
+        verdict: EvidenceVerdict::Fail { findings },
+        ..
+    }) = evidence
+    else {
+        return;
+    };
+    // Environment is captured at the binary entrypoint; library code never reads process env.
+    let mut scrub_environment = environment.clone();
+    scrub_environment.extend(launch.env.clone());
+    // Both streams are trusted runtime paths, but never follow a substituted symlink.
+    // Scan from the start: a later successful artifact must not hide an earlier failure.
+    // Bound memory per line; an oversized line is consumed without allocating its remainder.
+    use std::io::{BufRead, BufReader, Read};
+    for name in ["stdout.log", "stderr.log"] {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let Ok(file) = options.open(runtime_dir.join(name)) else {
+            continue;
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let mut reader = BufReader::new(file);
+        let mut bytes = Vec::new();
+        let mut panic_message = false;
+        let mut pem = crate::feedback::PemStream::default();
+        loop {
+            bytes.clear();
+            match Read::take(&mut reader, 64 * 1024).read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let mut sensitive = pem.observe(&bytes);
+            if bytes.len() == 64 * 1024 && !bytes.ends_with(b"\n") {
+                // Discard text, but keep recognizing PEM markers across buffers and lines.
+                while let Ok(available) = reader.fill_buf() {
+                    if available.is_empty() {
+                        break;
+                    }
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let count = newline.map_or(available.len(), |index| index + 1);
+                    sensitive |= pem.observe(&available[..count]);
+                    reader.consume(count);
+                    if newline.is_some() {
+                        break;
+                    }
+                }
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            let line = line.trim();
+            let scrubbed = if sensitive {
+                "[REDACTED]".to_owned()
+            } else {
+                crate::feedback::scrub(line, &scrub_environment)
+            };
+            let is_test = line.starts_with("test ") && line.ends_with(" FAILED");
+            let is_panic = line.contains("panicked at ");
+            let message = panic_message && !line.is_empty();
+            if is_test || is_panic || message {
+                let mut id = scrubbed;
+                crate::feedback::truncate(&mut id, 512);
+                let finding = Finding {
+                    id,
+                    disposition: thala_domain::evidence::FindingDisposition::Repair,
+                };
+                if !findings.contains(&finding) && findings.len() < 20 {
+                    findings.push(finding);
+                    if serde_json::to_vec(&findings).map_or(true, |bytes| bytes.len() > 2048) {
+                        findings.pop();
+                    }
+                }
+            }
+            if !line.is_empty() {
+                panic_message = is_panic && line.ends_with(':');
+            }
+        }
+    }
+}
+
 fn plan_review_evidence(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
@@ -1652,7 +1753,8 @@ fn plan_review_evidence(
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Payload {
-        subject: EvidenceSubject,
+        #[serde(default)]
+        subject: Option<EvidenceSubject>,
         verdict: String,
         reason: String,
     }
@@ -1666,8 +1768,16 @@ fn plan_review_evidence(
     let JobOutcome::Completed { payload } = &result.outcome else {
         return None;
     };
+    // Missing is optional; explicit null or any supplied non-matching subject remains invalid.
+    let supplied_subject = payload.get("subject");
+    if supplied_subject.is_some_and(serde_json::Value::is_null) {
+        return None;
+    }
     let payload: Payload = serde_json::from_value(payload.clone()).ok()?;
-    if payload.subject != plan_review::subject(&plan) || payload.reason.trim().is_empty() {
+    let subject = payload
+        .subject
+        .unwrap_or_else(|| plan_review::subject(&plan));
+    if subject != plan_review::subject(&plan) || payload.reason.trim().is_empty() {
         return None;
     }
     let verdict = match payload.verdict.as_str() {
@@ -1684,11 +1794,10 @@ fn plan_review_evidence(
         Evidence {
             id: EvidenceId::from(format!(
                 "e-{}",
-                &Digest::of(&(&job.r#ref, &payload.subject, result.terminal_exit)).to_string()
-                    [..16]
+                &Digest::of(&(&job.r#ref, &subject, result.terminal_exit)).to_string()[..16]
             )),
             claim: job.claim.clone(),
-            subject: payload.subject,
+            subject,
             producer: EvidenceProducer::Reviewer {
                 round: job.r#ref.attempt,
             },
@@ -1826,7 +1935,7 @@ pub(crate) fn build_evidence(
                     matches!(criterion.verification, VerificationKind::Review { .. })
                         && matches!(
                             plan.acceptance_mapping.get(&criterion.id),
-                            Some(AcceptanceProducer::Stage(stage_id)) if stage_id == &stage.id
+                            Some(AcceptanceProducer::Stage(stage_id)) if thala_domain::plan::review_stage_serves(&facts.workflow, stage_id, &stage.id)
                         )
                 })
                 .map(|criterion| criterion.id.clone())
@@ -6435,6 +6544,520 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([Surface::WorkDiff, Surface::Spec]),
             "candidate gate evidence 只記 gate 宣告的面"
+        );
+    }
+
+    #[test]
+    fn m5_fixpkg_c_gate_failure_findings_reach_builder_prompt_and_pass_clears_them() {
+        use thala_domain::job::JobState;
+        let (mut facts, gate_job, launch, mut result) = gate_scenario(
+            "unit-gate",
+            "unit",
+            &[Surface::WorkDiff, Surface::Spec],
+            false,
+        );
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        fs::write(logs.path().join("stdout.log"), "test f_chd12_expectations ... FAILED\nthread 'f_chd12_expectations' panicked at fixture.rs:7:3:\nF-CHD12 missing allowance\nsecret detail never copied\n").unwrap();
+        fs::write(
+            logs.path().join("stderr.log"),
+            "thread 'other' panicked at fixture.rs:8:3: one-line failure\n",
+        )
+        .unwrap();
+        let mut evidence = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("gate fails");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("test f_chd12_expectations ... FAILED")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("F-CHD12 missing allowance")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.id.contains("one-line failure")),
+            "{findings:?}"
+        );
+        assert!(!format!("{findings:?}").contains("secret detail never copied"));
+        let mut builder = gate_job.clone();
+        builder.r#ref = match &facts.candidates[0].lineage.origin {
+            CandidateOrigin::JobOutput(job) => job.clone(),
+            _ => panic!("job candidate"),
+        };
+        builder.stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.persona == Persona::Builder)
+            .unwrap()
+            .id
+            .clone();
+        builder.persona = Persona::Builder;
+        builder.state = JobState::Terminal { collected: true };
+        facts.jobs.push(builder.clone());
+        facts.evidence.push(evidence.clone());
+        let mut review = evidence.clone();
+        review.id = "fixpkg-review".into();
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.verdict = EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: "review: register exact allowance".into(),
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        };
+        facts.evidence.push(review);
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == builder.stage)
+            .unwrap();
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, &facts, stage);
+        assert!(prompt.contains("f_chd12_expectations"), "{prompt}");
+        assert!(prompt.contains("review: register exact allowance"));
+        assert!(prompt.contains(builder.r#ref.job.as_ref()));
+        // A passing rerun cannot retain any failure summary.
+        result.terminal_exit = Some(0);
+        let mut pass = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut pass), &launch, logs.path(), &BTreeMap::new());
+        assert_eq!(pass.verdict, EvidenceVerdict::Pass);
+    }
+
+    fn fixpkg_repair_prompt(facts: &mut thala_domain::facts::ClaimFacts, job: &Job) -> String {
+        let mut builder = job.clone();
+        builder.r#ref = match &facts.candidates[0].lineage.origin {
+            CandidateOrigin::JobOutput(job) => job.clone(),
+            _ => panic!("fixture requires original builder candidate"),
+        };
+        builder.stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.persona == Persona::Builder)
+            .unwrap()
+            .id
+            .clone();
+        builder.persona = Persona::Builder;
+        builder.state = thala_domain::job::JobState::Terminal { collected: true };
+        facts.jobs.push(builder.clone());
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == builder.stage)
+            .unwrap();
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, facts, stage);
+        prompt
+    }
+
+    fn fixpkg_long_pem_log(header_offset: usize, terminated: bool) -> String {
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let mut raw = "thread 'long_pem' panicked at ".to_owned();
+        let colon = header_offset.min(64 * 1024) - 1;
+        raw.push_str(&" ".repeat(colon - raw.len()));
+        raw.push(':');
+        raw.push_str(&" ".repeat(header_offset - raw.len()));
+        raw.push_str(&begin);
+        raw.push_str(&" ".repeat(8192));
+        raw.push_str("\ntest SYNTHETIC_PEM_BODY_SENTINEL ... FAILED\n");
+        // END crosses a later BufReader boundary inside another discarded tail.
+        if terminated {
+            let end_start = ((raw.len() + 64 * 1024) / 8192 + 1) * 8192 - 7;
+            raw.push_str(&" ".repeat(end_start - raw.len()));
+            raw.push_str(&end);
+            raw.push('\n');
+        }
+        raw.push_str("test after_pem ... FAILED\n");
+        raw
+    }
+
+    fn fixpkg_assert_long_pem_redacted(header_offset: usize, terminated: bool) {
+        let (mut facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        for stream in ["stdout.log", "stderr.log"] {
+            fs::write(
+                logs.path().join(stream),
+                fixpkg_long_pem_log(header_offset, terminated),
+            )
+            .unwrap();
+        }
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let findings = serde_json::to_string(&evidence.verdict).unwrap();
+        facts.evidence.push(evidence);
+        let prompt = fixpkg_repair_prompt(&mut facts, &job);
+        for text in [&findings, &prompt] {
+            assert!(
+                !text.contains("SYNTHETIC_PEM_BODY_SENTINEL"),
+                "PEM body leaked at header offset {header_offset}, terminated={terminated}"
+            );
+            assert_eq!(
+                text.contains("after_pem"),
+                terminated,
+                "matching END must restore diagnostics; missing END must keep redacting"
+            );
+            assert!(text.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_before_line_limit() {
+        fixpkg_assert_long_pem_redacted(64 * 1024 - 64, true);
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_after_line_limit() {
+        fixpkg_assert_long_pem_redacted(64 * 1024 + 16, true);
+        // Split every byte of BEGIN at a subsequent reader-buffer boundary.
+        for split in 1..["-----BEGIN ", "PRIVATE KEY-----"].concat().len() {
+            fixpkg_assert_long_pem_redacted(64 * 1024 + 8192 - split, true);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_across_line_limit() {
+        for split in 1..["-----BEGIN ", "PRIVATE KEY-----"].concat().len() {
+            fixpkg_assert_long_pem_redacted(64 * 1024 - split, true);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_missing_end_keeps_discarded_header_state() {
+        for offset in [64 * 1024 - 64, 64 * 1024 - 4, 64 * 1024 + 16] {
+            fixpkg_assert_long_pem_redacted(offset, false);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_tokens_truncated_in_discarded_tail() {
+        for prefix in ["sk-", "ghp_", "github_pat_", "AQ.", "AIza"] {
+            for offset in [40, 480, 64 * 1024 - 2, 64 * 1024 + 8] {
+                let (mut facts, job, launch, mut result) =
+                    gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+                result.terminal_exit = Some(101);
+                let logs = tempfile::tempdir().unwrap();
+                let mut raw = "thread 'long_token' panicked at ".to_owned();
+                raw.push_str(&" ".repeat(offset - raw.len()));
+                raw.push_str(prefix);
+                raw.push_str(&"Q".repeat(128 * 1024));
+                raw.push_str("\ntest after_token ... FAILED\n");
+                fs::write(logs.path().join("stdout.log"), raw).unwrap();
+                let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+                fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+                let findings = serde_json::to_string(&evidence.verdict).unwrap();
+                facts.evidence.push(evidence);
+                let prompt = fixpkg_repair_prompt(&mut facts, &job);
+                for text in [&findings, &prompt] {
+                    assert!(
+                        !text.contains(&format!("{prefix}QQQQ")),
+                        "usable token fragment leaked for {prefix} at {offset}"
+                    );
+                    assert!(text.contains("after_token"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_pem_entire_body_scrubbed_in_findings_and_prompt() {
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        for newline in ["\n", "\\n", "\\r\\n"] {
+            for terminated in [false, true] {
+                let body = "SYNTHETIC_PEM_BODY_SENTINEL";
+                // Looks like diagnostics to ensure multiline stream parsing cannot leak it.
+                let pem = format!("{begin}{newline}test {body} ... FAILED{newline}thread '{body}' panicked at sentinel.rs:1:1:{newline}{}",
+                    if terminated { end.as_str() } else { "" });
+                let (mut facts, job, launch, mut result) =
+                    gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+                result.terminal_exit = Some(101);
+                let logs = tempfile::tempdir().unwrap();
+                fs::write(logs.path().join("stdout.log"), format!(
+                    "test pem_failure ... FAILED\nthread 'pem_failure' panicked at fixture.rs:1:2:\n{pem}\n")).unwrap();
+                let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+                fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+                let findings = serde_json::to_string(&evidence.verdict).unwrap();
+                assert!(findings.contains("pem_failure"));
+                assert!(!findings.contains(body), "PEM body leaked into findings");
+                // Reviewer findings are structured input, bypassing gate-log scrubbing.
+                let mut review = evidence.clone();
+                review.id = "pem-review".into();
+                review.producer = EvidenceProducer::Reviewer { round: 1 };
+                review.verdict = EvidenceVerdict::Fail {
+                    findings: vec![Finding {
+                        id: pem,
+                        disposition: thala_domain::evidence::FindingDisposition::Repair,
+                    }],
+                };
+                facts.evidence.extend([evidence, review]);
+                let prompt = fixpkg_repair_prompt(&mut facts, &job);
+                assert!(prompt.contains("pem_failure"));
+                assert!(
+                    !prompt.contains(body),
+                    "PEM body leaked into builder prompt"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_credentials_scrubbed_in_findings_and_prompt() {
+        let credentials = [
+            ["sk-", &"S".repeat(48)].concat(),
+            ["ghp_", &"H".repeat(40)].concat(),
+            ["github_pat_", &"P".repeat(82)].concat(),
+            ["AIza", &"A".repeat(35)].concat(),
+            ["AQ.", &"Q".repeat(80)].concat(),
+        ];
+        for credential in credentials {
+            let (mut facts, job, launch, mut result) =
+                gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+            result.terminal_exit = Some(101);
+            let logs = tempfile::tempdir().unwrap();
+            fs::write(
+                logs.path().join("stdout.log"),
+                format!("thread 'credential_failure' panicked at fixture.rs:1:2: {credential}\n"),
+            )
+            .unwrap();
+            let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+            assert!(
+                !serde_json::to_string(&evidence.verdict)
+                    .unwrap()
+                    .contains(&credential),
+                "credential leaked into findings"
+            );
+            let mut review = evidence.clone();
+            review.id = "credential-review".into();
+            review.producer = EvidenceProducer::Reviewer { round: 1 };
+            review.verdict = EvidenceVerdict::Fail {
+                findings: vec![Finding {
+                    id: format!("review: {credential}"),
+                    disposition: thala_domain::evidence::FindingDisposition::Repair,
+                }],
+            };
+            facts.evidence.extend([evidence, review]);
+            let prompt = fixpkg_repair_prompt(&mut facts, &job);
+            assert!(
+                !prompt.contains(&credential),
+                "credential leaked into builder prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_resync_and_ship_failures_reach_latest_builder_only() {
+        use thala_domain::candidate::{Candidate, CandidateIdentity, Lineage};
+        let (mut facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], true);
+        result.terminal_exit = Some(101);
+        let original = facts.candidates[0].clone();
+        let mut acceptance = original.accepted.clone().unwrap();
+        acceptance.by_job = None;
+        acceptance.by_operation = Some("resync-operation".into());
+        let child = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: "resync-tree".into(),
+                base: "resync-base".into(),
+                work_diff: "resync-diff".into(),
+            },
+            original.spec_version,
+            Lineage {
+                parent: Some(original.id.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: original.id.clone(),
+                    new_base: "resync-base".into(),
+                },
+            },
+            Some(acceptance),
+        );
+        facts.candidates.push(child.clone());
+        facts.ship_candidates[0].source = child.id.clone();
+        let mut gate = build_evidence(&facts, &job, &launch, &result).unwrap();
+        let failure = |id: &str| EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: id.into(),
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        };
+        gate.subject = EvidenceSubject::Candidate(child.id.clone());
+        gate.verdict = failure("resync-unit-failure");
+        let mut review = gate.clone();
+        review.id = "resync-review".into();
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.verdict = failure("resync-review-failure");
+        let mut ship = gate.clone();
+        ship.id = "resync-ship".into();
+        ship.subject = EvidenceSubject::ShipCandidate(facts.ship_candidates[0].id.clone());
+        ship.verdict = failure("resync-ship-gate-failure");
+        facts.evidence.extend([gate, review, ship]);
+        let prompt = fixpkg_repair_prompt(&mut facts, &job);
+        for expected in [
+            "resync-unit-failure",
+            "resync-review-failure",
+            "resync-ship-gate-failure",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected}");
+        }
+        let source_job = facts.jobs.last().unwrap().clone();
+        for invalid in [
+            "other-claim",
+            "other-stage",
+            "new-attempt",
+            "unaccepted",
+            "wrong-parent",
+            "cycle",
+            "imported",
+            "foreign-ship",
+        ] {
+            let mut bad = facts.clone();
+            match invalid {
+                "other-claim" => bad.candidates[0].claim = "foreign-claim".into(),
+                "other-stage" => {
+                    for j in &mut bad.jobs {
+                        j.stage = "foreign-stage".into();
+                    }
+                }
+                "new-attempt" => {
+                    let mut newer = source_job.clone();
+                    newer.r#ref.attempt += 1;
+                    bad.jobs.push(newer);
+                }
+                "unaccepted" => bad.candidates[1].accepted = None,
+                "wrong-parent" => {
+                    bad.candidates[1].lineage.parent = Some("unrelated-parent".into())
+                }
+                "cycle" => {
+                    let id = bad.candidates[1].id.clone();
+                    bad.candidates[1].lineage.parent = Some(id.clone());
+                    bad.candidates[1].lineage.origin = CandidateOrigin::Resync {
+                        from: id,
+                        new_base: "resync-base".into(),
+                    };
+                }
+                "imported" => bad.candidates[1].lineage.origin = CandidateOrigin::Imported,
+                "foreign-ship" => {
+                    bad.ship_candidates[0].claim = "foreign-claim".into();
+                }
+                _ => unreachable!(),
+            }
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.id == source_job.stage)
+                .unwrap();
+            let mut prompt = String::new();
+            crate::launch::r44_test_prompt(&mut prompt, &bad, stage);
+            assert!(
+                !prompt.contains("resync-ship-gate-failure"),
+                "crossed {invalid}"
+            );
+            if invalid != "foreign-ship" {
+                assert!(!prompt.contains("resync-unit-failure"), "crossed {invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_c_findings_are_bounded_scrubbed_and_nofollow() {
+        let (facts, job, mut launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        launch
+            .env
+            .insert("GH_TOKEN".into(), "synthetic-exact-secret".into());
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let mut raw = format!("test sk-synthetic123 ghp_SYNTHETIC123 github_pat_SYNTHETIC123 synthetic-exact-secret ... FAILED\nthread 'x' panicked at file.rs:1:2:\n{pem}\n");
+        raw.push_str(
+            &(0..40)
+                .map(|i| format!("test many_{i}_{} ... FAILED\n", "長".repeat(100)))
+                .collect::<String>(),
+        );
+        fs::write(logs.path().join("stdout.log"), raw).unwrap();
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("failed gate");
+        };
+        let json = serde_json::to_string(findings).unwrap();
+        assert!(!findings.is_empty());
+        assert!(
+            findings.len() <= 20 && json.len() <= 2048,
+            "{} {}",
+            findings.len(),
+            json.len()
+        );
+        for secret in [
+            "sk-synthetic123",
+            "ghp_SYNTHETIC123",
+            "github_pat_SYNTHETIC123",
+            "synthetic-exact-secret",
+            pem,
+        ] {
+            assert!(!json.contains(secret), "secret copied into findings");
+        }
+        assert!(json.contains("[REDACTED]"));
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::write(outside.path(), "test outside ... FAILED\n").unwrap();
+            fs::remove_file(logs.path().join("stdout.log")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), logs.path().join("stdout.log")).unwrap();
+            let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+            assert!(!format!("{:?}", evidence.verdict).contains("outside"));
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_c_preserves_early_failure_before_large_success_output() {
+        let (facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        let output = format!("test early_failure ... FAILED\nthread 'early_failure' panicked at fixture.rs:1:2:\nearly panic message\n{}", "successful output\n".repeat(80_000));
+        fs::write(logs.path().join("stdout.log"), output).unwrap();
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("failed gate");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("test early_failure ... FAILED")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("early panic message")),
+            "{findings:?}"
         );
     }
 }

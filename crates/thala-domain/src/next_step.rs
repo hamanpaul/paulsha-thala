@@ -3387,6 +3387,8 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 .producers
                 .iter()
                 .filter(|role| role.output == crate::workflow::ProducerOutput::Candidate)
+                .flat_map(|role| crate::plan::producer_stage_ids(&facts.workflow, &role.name))
+                .filter_map(|id| plan.stages.iter().find(|stage| stage.id == id))
                 .collect::<Vec<_>>();
             let complete_roles = generator_roles
                 .iter()
@@ -3398,7 +3400,7 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                         facts
                             .jobs
                             .iter()
-                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                            .any(|job| &job.r#ref == origin && job.stage == role.id)
                     })
                 })
                 .count();
@@ -3412,13 +3414,13 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                         facts
                             .jobs
                             .iter()
-                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                            .any(|job| &job.r#ref == origin && job.stage == role.id)
                     })
                 }) {
-                    let stage = plan.stages.iter().find(|stage| stage.id.0 == role.name);
+                    let stage = plan.stages.iter().find(|stage| stage.id == role.id);
                     return Some((
                         vec![Producer::Stage {
-                            stage: StageId::from(role.name.as_str()),
+                            stage: role.id.clone(),
                             input: stage
                                 .and_then(|stage| stage.inputs.first())
                                 .cloned()
@@ -6498,6 +6500,11 @@ fn m5_tier_exclusion(
     stage: &Stage,
     model: &AgentModel,
 ) -> Option<&'static str> {
+    // R53: plan review requires an independent model, never reviewer > planner tier.
+    // independent() is still enforced by model_independent_for_stage and launch recheck.
+    if plan_review::plan_for_stage(facts, &stage.id).is_some() {
+        return None;
+    }
     let rule = facts.resources.reviewer_tier_rule;
     if rule == crate::capability::ReviewerTierRuleKind::Disabled {
         return None;
@@ -6541,8 +6548,7 @@ fn m5_tier_exclusion(
     if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
         return None;
     }
-    let planner = plan_review::plan_for_stage(facts, &stage.id).map(|(_, job)| &job.agent_model);
-    let Some(builder) = planner.or_else(|| m5_review_builder(facts, source)) else {
+    let Some(builder) = m5_review_builder(facts, source) else {
         return Some(TIER_UNKNOWN);
     };
     match crate::capability::reviewer_tier_verdict(
@@ -6860,6 +6866,32 @@ fn producers_for_criterion(
                     input: StageInput::Spec,
                     reason: ProduceReason::Initial,
                 }];
+            };
+            let stage = if matches!(facts.workflow.params, KindParams::CrossValidation { .. })
+                && stage.outputs.contains(&StageOutput::Review)
+            {
+                let (inadmissible, _) = pending_result_evidence_admissibility(facts, reconciled);
+                let reviews = reviewer_evidence_for_current_criterion(
+                    facts,
+                    reconciled,
+                    criterion,
+                    &inadmissible,
+                );
+                crate::plan::producer_stage_ids(&facts.workflow, stage.id.as_ref())
+                    .iter()
+                    .filter_map(|id| plan.stages.iter().find(|stage| &stage.id == id))
+                    .find(|stage| {
+                        !reviews.iter().any(|e| {
+                            matches!(e.verdict, EvidenceVerdict::Pass)
+                                && facts
+                                    .jobs
+                                    .iter()
+                                    .any(|job| job.r#ref == e.origin && job.stage == stage.id)
+                        })
+                    })
+                    .unwrap_or(stage)
+            } else {
+                stage
             };
             vec![Producer::Stage {
                 stage: stage.id.clone(),
@@ -7433,7 +7465,7 @@ fn model_independent_for_stage(
                     .plan
                     .as_ref()
                     .and_then(|plan| plan.acceptance_mapping.get(&criterion.id)),
-                Some(AcceptanceProducer::Stage(mapped_stage)) if mapped_stage == &stage.id
+                Some(AcceptanceProducer::Stage(mapped_stage)) if crate::plan::review_stage_serves(&facts.workflow, mapped_stage, &stage.id)
             )
         })
         .filter(|criterion| {

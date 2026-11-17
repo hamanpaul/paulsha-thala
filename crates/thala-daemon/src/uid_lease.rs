@@ -65,6 +65,7 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
     best_effort_owner(&attempt_objects, uid, core_gid)?;
     set_mode(&attempt_objects, 0o2750)?;
+    prepare_object_directories(&attempt_objects, uid, core_gid)?;
     set_worktree_identity(connection, config, job, uid, core_gid)?;
     let home = Path::new(&config.paths.job_home_root).join(&key);
     if home.is_dir() {
@@ -968,10 +969,44 @@ fn set_worktree_identity(
             }
         }
     }
-    own_private_tree(worktree, uid, core_gid)
+    // Only Git admin/object directories need group inheritance for atomic Git writes.
+    // Ordinary checkout directories must not turn a requested private 0700 output
+    // into 02700; keep their existing effective production permission contract.
+    own_private_tree_mode(worktree, uid, core_gid, 0o750)
 }
 
+// Git's explicit sharedRepository=0640 preserves group-read on files, but when it
+// creates a fanout directory it strips inherited setgid. Prepare the complete bounded
+// object layout before the leased UID runs so every new object inherits Core's gid.
+// No job is live here (lease_apply checks this), and no substituted link is followed.
+fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    for name in (0..=255)
+        .map(|byte| format!("{byte:02x}"))
+        .chain(["pack".to_owned(), "info".to_owned()])
+    {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "attempt object directory is not a real directory",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(error) => return Err(error),
+        }
+        best_effort_owner(&path, uid, gid)?;
+        set_mode(&path, 0o2750)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    own_private_tree_mode(path, uid, gid, 0o2750)
+}
+
+fn own_private_tree_mode(path: &Path, uid: u32, gid: u32, directory_mode: u32) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         #[cfg(unix)]
@@ -980,9 +1015,9 @@ pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()
     }
     best_effort_owner(path, uid, gid)?;
     if metadata.is_dir() {
-        set_mode(path, 0o2750)?;
+        set_mode(path, directory_mode)?;
         for entry in fs::read_dir(path)? {
-            own_private_tree(&entry?.path(), uid, gid)?;
+            own_private_tree_mode(&entry?.path(), uid, gid, directory_mode)?;
         }
     } else {
         #[cfg(unix)]
@@ -1475,6 +1510,10 @@ fn write_job_gitconfig(config: &DaemonConfig, home: &Path) -> io::Result<()> {
 }
 
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if mode & 0o2000 != 0 && current_uid() == Some(0) {
+        return set_group_directory_mode(path, mode);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1482,6 +1521,30 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (path, mode);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_group_directory_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let gid = directory.metadata()?.gid();
+    // Production deliberately lacks FSETID. chmod silently clears setgid if the
+    // caller is outside the directory group. Reuse the existing credential-isolated
+    // child with root UID and this validated private directory's gid, only at setup.
+    // Parent credentials, running jobs, capabilities and the C6 path stay unchanged.
+    crate::platform::unix::run_as_uid(0, gid, || {
+        directory.set_permissions(fs::Permissions::from_mode(mode))
+    })?;
+    if directory.metadata()?.mode() & 0o7777 != mode {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory setgid mode was not retained",
+        ));
+    }
     Ok(())
 }
 

@@ -4438,6 +4438,8 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
 
 
+**出關修正：簽收前核對 host root（A-02，2026-11-17）**：ops hook 在能力握手成功後、送出 `ops receipt --op` 之前，以 `docker inspect` 讀目標容器 `/etc/thala` 的 bind 來源，必須等於目前 `$THALA_HOST_ROOT/config`（字面或 `realpath -m` 正規化後相同）。不相符、來源為空或 inspect 失敗，一律等同能力握手失敗：把 op_id 與 hash 記入該 host root 的 `ops.pending` 並讓原命令繼續，不簽收。原因：以另一個 host root 執行 `thala-ctl`（含 `thala-ctl build`、彩排與 host 端測試）而未指定 `THALA_CONTAINER` 時，預設容器名 `thala-runtime` 會讓 hook 簽進正式容器，在正式 DB 留下對不到正式 `ops.jsonl` 的簽收，且無法沖銷（`OpsReceiptMismatch`）。測試層同時要求會經 `thala-ctl` 主程式觸發 hook 的測試使用假 docker 並明確指定不存在的容器名；不新增 schema、enum 或 gate 變更。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
@@ -5751,6 +5753,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 68 | `crates/thala-daemon/src/{harvest,prompt_contract,feedback,wrapper,worktree,uid_lease,lib}.rs`、`crates/thala-domain/src/next_step.rs`；M5 plan review／gate feedback／permissions regression | T1 B～E：Core subject、gate failure feedback、R53 tier 例外、umask 077 的 Core group 讀權；eff3120 私有 object context 的 HEAD tree 量測與長行 PEM 遮蔽 | 不新增 wire 欄位、schema／migration 或 CHECK enum；不改 M1～M4 期望、gate 定義與 C6；量測僅追認 eff3120 的 Container Builder HEAD tree 私有 object context 路徑 | owner T1 修正包／R53；編排者 2026-11-17 依 T1 修正包追認；§4.15a T1 修正包 | `m5_fixpkg_*`、F-CHD12、指定 all gates、原 RC merge／upgrade 順序及真 harness Done | T1-fixpkg |
 | 69 | `docker/harness/copilot-wrapper.sh`；`crates/thala-daemon/tests/m5_copilot.rs`；本規格與 changelog | 非互動 job 的內建子工作 model inheritance；真 Core 收取主／子回答 regression | C5 原收取／拒收邏輯不變；M1～M4 期望、schema／migration、gate 定義不變 | owner R54（2026-11-17） | `m5_r54_wrapper_replaces_subagent_defaults_with_session_inheritance`、`m5_r54_core_rejects_unauthorized_or_unobservable_subagent_answers`、F-CHD12、指定 all gates、真 coverage-copilot 至 Done 與 E | T1-copilot-R54 |
 | 70 | `crates/thala-daemon/src/harvest.rs`；`crates/thala-daemon/tests/core_loop.rs`；本規格與 changelog | 重做結果與既有 candidate 同 (claim, tree, base) 時沿用既有 candidate，記 `CandidateNotRetained`，不寫重複列 | 不新增 DecisionKind／InterventionKind／CHECK enum；無 schema／migration 變更；不改 `.thala/gates`；M1～M4 期望不變 | owner R58（2026-11-17）、issue #40 | `m5_r58_issue40_repair_with_identical_tree_reuses_candidate_and_counts_one_retry`、F-CHD12、指定 all gates | T1-fix40-R58 |
+| 71 | `scripts/container/thala-ctl.d/ops-log.sh`；`crates/thala-daemon/tests/{wp14d_scripts,wp14d_r9_scripts}.rs`（M4 既有測試，只補環境與 docker stub，斷言不變）、`m5_ops_hook_scripts.rs`、`m5_iso6_isolation_cli.rs`、`m5_wp7/core_loop_tests.rs`；本規格與 changelog | ops 簽收前核對目標容器 `/etc/thala` 的 bind 來源等於目前 `$THALA_HOST_ROOT/config`，不符或 inspect 失敗改記待簽；兩支元凶測試改用 PATH 前端假 docker 並明確指定不存在的 `THALA_CONTAINER`；s12a 等 git 指令逾時由 10 秒放寬至 60 秒 | 不改 schema／migration；不新增 DecisionKind／InterventionKind／CHECK enum；不改 `.thala/gates`、daemon-protocol、monitor-wire；host script 不進 image | M5 出關整合修正包 A-02／B-02 | `a02_receipt_deferred_when_container_mounts_another_host_root_stub`、`a02_receipt_sent_when_container_mounts_current_host_root_stub`、F-CHD12 | m5-exit-hermetic |
 
 
 

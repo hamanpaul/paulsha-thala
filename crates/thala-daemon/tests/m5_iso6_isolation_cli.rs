@@ -433,7 +433,9 @@ mod ops_hook {
     const DOCKER_STUB: &str = r#"#!/usr/bin/env bash
 { printf '%q ' "$@"; printf '\n'; } >> "${DOCKER_LOG:?}"
 case "${1:-}" in
-  inspect) printf '%s\n' true ;;
+  inspect)
+    if [[ " $* " == *"Mounts"* ]]; then printf '%s\n' "${THALA_HOST_ROOT}/config"; else printf '%s\n' true; fi
+    ;;
   ps) printf '%s\n' thala-runtime ;;
   exec)
     if [[ " $* " == *" --capabilities "* ]]; then

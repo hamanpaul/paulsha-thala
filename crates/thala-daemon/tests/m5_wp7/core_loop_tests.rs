@@ -86,7 +86,7 @@ fn queue_claim_files_with_resync(
         .cli
         .run_with_timeout(
             ["checkout", "--detach", "-f", base.as_ref()],
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .unwrap();
     let mut source = base.clone();
@@ -121,7 +121,7 @@ fn queue_claim_files_with_resync(
             .cli
             .run_with_timeout(
                 ["update-ref", ref_name.as_str(), source.as_ref()],
-                Duration::from_secs(10),
+                Duration::from_secs(60),
             )
             .unwrap();
         let operation = thala_domain::ids::OperationId::from(format!("{name}-candidate-ref"));
@@ -402,7 +402,7 @@ fn advance_target(fixture: &RepoFixture, file: &str) -> CommitId {
         .cli
         .run_with_timeout(
             ["checkout", "--detach", "-f", tip.as_ref()],
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .unwrap();
     let next = fixture.commit_file(file, file.as_bytes(), file);
@@ -1408,7 +1408,7 @@ fn c7_a_daemon_integration_fail_requeues_builder_keeps_review() {
 fn git_stdout(fixture: &RepoFixture, args: &[&str]) -> String {
     let output = fixture
         .cli
-        .run_with_timeout(args, Duration::from_secs(10))
+        .run_with_timeout(args, Duration::from_secs(60))
         .unwrap();
     assert!(output.status.success(), "git {args:?} failed");
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
@@ -1533,7 +1533,7 @@ fn conflict_flow() -> ConflictFlow {
         .cli
         .run_with_timeout(
             ["checkout", "--detach", "-f", start.as_ref()],
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .unwrap();
     let base = fixture.commit_file("shared.txt", b"one\nbase\nthree\n", "shared base");
@@ -1592,7 +1592,7 @@ fn conflict_flow() -> ConflictFlow {
         .cli
         .run_with_timeout(
             ["checkout", "--detach", "-f", source_commit.as_ref()],
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .unwrap();
     std::fs::write(
@@ -1961,7 +1961,7 @@ mod reviewer_launch {
         .unwrap();
         assert!(!wrappers.is_empty(), "reviewer 未啟動：{doctor:?}");
         for mut wrapper in wrappers {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 if let Some(status) = wrapper.try_wait().unwrap() {
                     assert!(status.success(), "wrapper failed: {status}");

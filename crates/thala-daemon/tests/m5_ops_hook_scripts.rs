@@ -24,6 +24,14 @@ case "$sub" in
     if [[ "${DOCKER_INSPECT_RC:-0}" != "0" ]]; then
       exit "$DOCKER_INSPECT_RC"
     fi
+    # A-02：簽收前的 host root 核對（inspect Mounts）。預設回報掛載來源等於目前 host root。
+    if [[ " $* " == *"Mounts"* ]]; then
+      if [[ "${DOCKER_MOUNT_RC:-0}" != "0" ]]; then
+        exit "$DOCKER_MOUNT_RC"
+      fi
+      printf '%s\n' "${DOCKER_MOUNT_SRC-${THALA_HOST_ROOT}/config}"
+      exit 0
+    fi
     if [[ -n "${DOCKER_CONTAINER_RUNNING:-}" ]]; then
       printf '%s\n' "$DOCKER_CONTAINER_RUNNING"
     elif [[ -f "${DOCKER_EXEC_RC_FILE:-}.running" ]]; then
@@ -862,7 +870,12 @@ fn m5_ops1_receipt_defers_only_for_confirmed_absent_container_stub() {
         assert!(combined.contains("FAILED"), "{combined}");
         assert!(!combined.contains("未知子命令"), "{combined}");
         let log = env.docker_log();
-        assert!(!log.contains("inspect"), "{log}");
+        // inspect 只允許簽收前的 host root 核對（Mounts）；不得用來判定容器狀態而改成延後。
+        assert!(
+            !log.lines()
+                .any(|line| line.starts_with("inspect") && !line.contains("Mounts")),
+            "{log}"
+        );
         assert!(
             !log.lines()
                 .any(|line| line.split_whitespace().next() == Some("ps")),
@@ -1328,6 +1341,10 @@ sub="${{1:-}}"
 shift || true
 case "$sub" in
   inspect)
+    if [[ "$*" == *Mounts* ]]; then
+      printf '%s\n' "${{THALA_HOST_ROOT}}/config"
+      exit 0
+    fi
     if [[ -f "{gate_b}" ]]; then
       printf '%s\n' "false"
     else
@@ -2309,4 +2326,50 @@ fn m5_ops_hook_freeze_install_records_preflight_digest() {
         (OperatorAuditVerdict::Clean, BTreeSet::new()),
         "帶 preflight_digest 的列須通過 domain 匯入的鏈驗證"
     );
+}
+
+/// A-02：容器掛載的 host root 與目前 THALA_HOST_ROOT 不同（例如另一個 host root 跑 `thala-ctl build`、
+/// 彩排或測試）時，不得簽收；改記待簽並讓原命令繼續。
+#[test]
+fn a02_receipt_deferred_when_container_mounts_another_host_root_stub() {
+    for extra in [
+        ("DOCKER_MOUNT_SRC", "/somewhere/else/config"),
+        ("DOCKER_MOUNT_SRC", ""),
+        ("DOCKER_MOUNT_RC", "1"),
+    ] {
+        let env = TestEnv::new();
+        env.set_docker_exec_rc("hold 100\n");
+        let (code, stdout, stderr) = env.run_ctl_with_env(
+            &["exec", "cancel", "--claim", "c-a02", "--reason", "fixture"],
+            None,
+            &[extra],
+        );
+        assert_eq!(code, 0, "{extra:?} {stdout}{stderr}");
+        let log = env.docker_log();
+        assert!(log.contains("Mounts"), "{extra:?} {log}");
+        assert!(
+            !log.contains("ops receipt --op"),
+            "host root 不符時不得簽收：{extra:?} {log}"
+        );
+        let records = env.read_ops_records();
+        assert_eq!(records.len(), 1);
+        assert_pending_matches(&env.pending_path(), &records);
+        assert_pending_mode_0600(&env.pending_path());
+    }
+}
+
+/// A-02：掛載來源等於目前 host root 的 config 時照常簽收，不留待簽。
+#[test]
+fn a02_receipt_sent_when_container_mounts_current_host_root_stub() {
+    let env = TestEnv::new();
+    env.set_docker_exec_rc("hold 100\n");
+    let (code, stdout, stderr) = env.run_ctl(
+        &["exec", "cancel", "--claim", "c-a02", "--reason", "fixture"],
+        None,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let log = env.docker_log();
+    assert!(log.contains("Mounts"), "{log}");
+    assert!(log.contains("ops receipt --op"), "{log}");
+    assert!(!env.pending_path().exists());
 }

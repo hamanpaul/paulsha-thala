@@ -27,7 +27,7 @@ from m5_t0_blockers_core import (
 
 SOURCE = "t0-10-simulated-blocker-counterexamples-not-t1-t2"
 EXPECTED = {
-    "i": {"i"}, "i-unverified": {"i"}, "j": {"d", "j", "s"}, "k": {"d", "k", "s"},
+    "i": {"i"}, "i-unverified": {"i"}, "j": {"d", "j", "q", "s"}, "k": {"d", "k", "s"},
     "l-price": {"f", "l"}, "l-issues": {"l", "u"}, "m-missing": {"m"}, "m-unreadable": {"m"},
     "n": {"n"}, "o": {"o"}, "p": {"o", "p"},
     "q-uid": {"q"}, "q-value": {"q"}, "q-window": {"q"}, "q-attempt": {"q"},

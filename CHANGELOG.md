@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- T0 blocker 反例 j 的期望隨 R63 加入 (q)，與 (q) 改以認證並行視窗判定的語意一致。
+
 - 新增 `docs/m5-exit-report.md` 草稿，先收錄 T1 試跑問題回顧（七類問題、四項根因、流程改變）。
 
 - M5 出關整合修正包 P6（外連判定；owner R64／R65／R66）：image 內建 claude managed settings（`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`）關閉 claude CLI 遙測；docker 探針依事件特徵歸 daemon（F1）；代理自身的 DNS 依時間、未送 ClientHello 的上游連線依位址歸代理，gate 一併排除（F4）；名稱關聯加回溯上限（F5）；job 自身樣本優先於 root 已關閉連線樣本、服務 UID 事件改由容器層判定（F3b）；無主事件對照各 harness 白名單聯集（R64）；容器層 daemon 白名單併入 harness 白名單（R65）；正式入口在凍結期間的容器時窗與 job 範圍對齊 finalize（F9）；三個呼叫點共用主機集合。copilot 遙測主機（R66）由 host 設定加入。離線重放 v4：剩餘違規只來自 datadog、容器 Clean、bypass 0。無 schema／migration、enum、gate 定義或 protocol／wire 變更，M1～M4 測試不變。

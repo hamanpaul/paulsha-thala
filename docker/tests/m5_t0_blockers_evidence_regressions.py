@@ -20,7 +20,7 @@ class EvidenceBlockerRegressions(unittest.TestCase):
 
     def test_covers_each_i_to_v_and_explicit_companions(self):
         self.assertEqual({key[0] for key in evidence.EXPECTED}, set("ijklmnopqrstuv"))
-        self.assertEqual(evidence.EXPECTED["j"], {"d", "j", "s"})
+        self.assertEqual(evidence.EXPECTED["j"], {"d", "j", "q", "s"})
         self.assertEqual(evidence.EXPECTED["k"], {"d", "k", "s"})
         self.assertEqual(evidence.EXPECTED["p"], {"o", "p"})
         self.assertEqual(evidence.EXPECTED["l-price"], {"f", "l"})

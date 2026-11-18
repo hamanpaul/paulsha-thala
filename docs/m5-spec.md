@@ -4535,6 +4535,8 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
    - `m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart`（`m5_exit_cleanup/core_loop_tests.rs`）：結案、ref 到期、builder worktree 仍 Created；重啟前後 `run_tick` 與 `worktree_reconcile` 交錯執行，ref 不得先於 worktree 標記刪除被回收；最後 worktree 目錄、builder 分支與 ref 都清掉，exit-gate Pass。
    - 單元：`m5_exit_p8b_r63_only_target_repo_windows_with_trial_claims_count`（`finalize.rs`）、`m5_exit_p8b_r63_other_repo_window_leaves_routes_unpaired`（`evidence_draft.rs`）。
 
+   紅（五個 src 檔還原為修正前 8c79448、同一份測試）：skip 案得到 `(h) skips=2 > 1`；(q) 案 blockers 為空；(j) 案 blocker 字母為空集合（只還原 (j) 的修正時為 {q}）；R62 案在重啟前的第一個 tick 就回收了 ref。綠：同一批測試與受影響的既有套件全部通過；(q) 的根 claim 檢查在真 store 視窗的 `m5_report_cli_finalize_writes_manifest_from_store_facts` 下通過。
+
    對應 §13.5 第 81 列。
 
 ### 4.16 定稿清單

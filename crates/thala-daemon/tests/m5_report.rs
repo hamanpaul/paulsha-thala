@@ -9015,6 +9015,51 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
         assert!(blockers.iter().any(is_q), "{blockers:?}");
     }
 
+    /// M5 出關整合修正包 P8b（編排者裁決，與 (q) 一致）：(j) 只認凍結 target repo 的認證並行視窗。其他 repo
+    /// 有認證視窗、目標 repo 沒有 → (j) 成立（(q) 一併成立）；反例：目標 repo 的視窗已認證 → 不出 (j)。
+    #[test]
+    fn m5_exit_p8b_j_other_repo_certified_window_does_not_satisfy_j() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let letters = |report: &CohortReportView| -> BTreeSet<char> {
+            acceptance_lock(&fixture, &evidence, report)
+                .iter()
+                .map(|blocker| blocker_letter(blocker))
+                .collect()
+        };
+        assert_eq!(letters(&base), BTreeSet::new(), "目標 repo 的認證視窗");
+
+        // 唯一的認證視窗屬其他 repo。
+        let other_only = with(&base, |report| {
+            report.parallel_windows[0].repo = "other/repo".into();
+        });
+        assert_eq!(letters(&other_only), BTreeSet::from(['j', 'q']));
+        let blockers =
+            thala_domain::measurement::finalize_blockers(&other_only, &fixture.freeze, now());
+        assert!(
+            blockers.contains(&"(j) no_certified_parallel_window".to_owned()),
+            "{blockers:?}"
+        );
+
+        // 目標 repo 的視窗未認證，其他 repo 的同時段視窗已認證。
+        let target_uncertified = with(&base, |report| {
+            let mut other = report.parallel_windows[0].clone();
+            other.repo = "other/repo".into();
+            report.parallel_windows[0].certified = false;
+            report.parallel_windows.push(other);
+        });
+        assert_eq!(letters(&target_uncertified), BTreeSet::from(['j', 'q']));
+
+        // 反例：目標 repo 的認證視窗之外另有其他 repo 的視窗 → 照常通過。
+        let both = with(&base, |report| {
+            let mut other = report.parallel_windows[0].clone();
+            other.repo = "other/repo".into();
+            report.parallel_windows.push(other);
+        });
+        assert_eq!(letters(&both), BTreeSet::new());
+    }
+
     /// 修 #6：每路由多 job；草稿須選出每條路由都與不同 UID job 重疊的配對並通過 finalize（R63 放寬後不要求同一瞬間）。
     #[test]
     fn m5_wp18_evidence_draft_picks_concurrent_combination_among_many_jobs() {

@@ -4560,7 +4560,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
    - #45：擷取邊界。
    - 不必修的理由：兩者的後果都是真實 job 流量被當成合法代理流量，或落在擷取邊界外而漏判外連。R84 後模型外連本就不擋出關，漏判只是少一筆揭露，不會讓不該出關的版本出關。JEV DNS 的目的埠是 53，不是 host 保護類目標；docker API 等 host 保護判定不經這兩條路徑。
    - 日後若恢復外連隔離（M6 的 host 層 egress allowlist），再依 sol F2 的建議修法處理：已知 job／judgment UID 的歸屬優先於時間豁免，DNS 豁免需要代理 owner 的正面證據。
-10. **regression（先紅後綠；紅綠證據於驗證階段補記）**：
+10. **regression（先紅後綠）**：紅：只把 `crates/*/src` 還原到 `8c79448`、測試保留時，`m5_exit_egress` 的四項 `m5_p8a_r83_*` 失敗（形狀相符、沒有探針樣本的事件被豁免成 Clean；探針列把 job 持有的 socket 擴散到 job-2），`m5_report` 的三項 `m5_p8a_r84_*` 與定稿外連揭露段斷言失敗（模型外連擋 (q)(t)；docker API 缺 host 保護字面；正式入口沒有 `blocking`、容器歷史阻擋時退出 0），`m5_fault_gate` 的 doctor 測試失敗（`doctor --strict` 退出 3），codex RC 真 CLI 測試失敗（舊入口沒有 `blocking`，fail-closed）；codex RC 的 Python 新測試對舊驅動器失敗。src 內單元測試以變異取紅：探針改回埠 0 bind（被拒後埠被釋放，`AddrInUse` 斷言失敗——證實明確埠才握得住）、先送 SYN 後寫樣本、拿掉送出上限、拿掉 DNS 記錄後的期限重查、J13 不排除探針樣本、domain 容器層不排除探針樣本、doctor 一律 error，各自讓對應測試失敗。綠：上述測試與相關既有套件全部通過。
    - `crates/thala-daemon/tests/m5_exit_egress/mod.rs`：
      - `m5_p8a_r83_probe_shaped_traffic_without_probe_sample_is_not_exempt`：sol 的反例。同一事件有 job 樣本時判違規，移除樣本後仍不得放行；DNS 與容器層同。
      - `m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns`：本地埠、遠端、探針時窗差一項就不豁免；樣本寫入較慢、SYN 晚到但仍在探針期限內者照樣豁免。

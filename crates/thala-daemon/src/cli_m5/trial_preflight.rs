@@ -22,8 +22,8 @@ use thala_domain::measurement::{
     RouteVersionKind, SignoffSubjectKind,
 };
 use thala_domain::trial::{
-    evaluate_readiness, EgressSampleRecord, EnvelopeLimitKind, ReadinessCheckKind,
-    ReadinessOutcomeKind, ReadinessView,
+    docker_probe_sample, evaluate_readiness, EgressSampleRecord, EnvelopeLimitKind,
+    ReadinessCheckKind, ReadinessOutcomeKind, ReadinessView,
 };
 
 use super::trial::open_read;
@@ -262,10 +262,10 @@ fn readiness_with_egress(
         "schema_compat 需含 (6,6,6)".into(),
     );
     let quota = quota_readiness(host, planned);
-    let egress_sampler = if egress_samples
-        .iter()
-        .any(|sample| is_recent(Some(sample.observed_unix_ms), now_unix_ms))
-    {
+    // R83（M5 出關整合修正包 P8a）：daemon docker 探針的樣本不是 /proc/net 取樣，不能證明取樣器在運作。
+    let egress_sampler = if egress_samples.iter().any(|sample| {
+        !docker_probe_sample(sample) && is_recent(Some(sample.observed_unix_ms), now_unix_ms)
+    }) {
         (Pass, "egress_samples 最近 60 秒有樣本".into())
     } else {
         (
@@ -1651,6 +1651,47 @@ mod tests {
             judgment_calls: Some(vec![answer_call(Some("pe-1"), NOW - 1_000)]),
             judgment_proxy_events: Some(vec![proxy_event("pe-1", false, NOW - 1_000)]),
             ..StoreFacts::default()
+        }
+    }
+
+    /// M5 出關整合修正包 P8a（owner R83）：daemon docker 探針的樣本不是 /proc/net 取樣，最近 60 秒只有
+    /// 探針樣本時第 12 項（取樣器）仍不得通過。
+    #[test]
+    fn m5_p8a_r83_docker_probe_samples_do_not_prove_sampler_alive() {
+        use thala_domain::trial::{DOCKER_PROBE_DNS_STATE, DOCKER_PROBE_TCP_STATE};
+        let temp = tempfile::tempdir().unwrap();
+        let config = codex_dispatch_config(temp.path().to_str().unwrap(), false);
+        let sampler = |sample: EgressSampleRecord| {
+            let facts = StoreFacts {
+                egress_samples: vec![sample],
+                ..StoreFacts::default()
+            };
+            readiness_with_egress(&config, &HostFacts::default(), true, &facts, Some(NOW))
+                .checks
+                .into_iter()
+                .find(|(kind, _, _)| *kind == ReadinessCheckKind::EgressSampler)
+                .map(|(_, outcome, _)| outcome)
+                .expect("第 12 項")
+        };
+        let proc_row = EgressSampleRecord {
+            local_addr: Some("172.17.0.2:40000".into()),
+            job: None,
+            proto: "tcp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms: NOW - 1_000,
+            remote_addr: "203.0.113.9:443".into(),
+            uid: Some(0),
+        };
+        assert_eq!(sampler(proc_row.clone()), ReadinessOutcomeKind::Pass);
+        for state in [DOCKER_PROBE_TCP_STATE, DOCKER_PROBE_DNS_STATE] {
+            assert_eq!(
+                sampler(EgressSampleRecord {
+                    socket_state: state.into(),
+                    ..proc_row.clone()
+                }),
+                ReadinessOutcomeKind::Fail,
+                "{state}"
+            );
         }
     }
 

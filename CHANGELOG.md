@@ -8,6 +8,8 @@
 
 - M5 出關整合修正包 P8b（skip_cap 凍結範圍、R63 repo 範圍、R62 回收時機）：重新凍結後，作廢凍結的 skip 不再佔新凍結的 `skip_cap`（歷史事件照列在作廢 cohort 之下）；(j)(q) 只認凍結 target repo 的認證並行視窗，(q) 另要求視窗含試跑 job 的根 claim；candidate ref 等產出它的 worktree 持久標記刪除後才回收，不再讓 worktree 永久卡在 `OutputNotPreserved`。另記三條裁決不修的已知限制（exit-gate 看不到卡住的 worktree、R85、R86）。無 schema／migration、DecisionKind／InterventionKind／CHECK enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
 
+- M5 出關整合修正包 P8a（外連判定；owner R83／R84）：docker 探針豁免改為需要探針自己寫入、早於封包的樣本作正面證據（TCP 對本地 `IP:port`、遠端與時間，DNS 對時窗；sol 審查 F1）；模型外連只記錄、揭露，不再擋定稿鎖 (t)、`doctor --strict` 與 codex RC 驗收，只擋 docker API 等 host 保護違規、JEV 代理繞過與證據缺漏；evidence-draft、`trial egress-verdict`（退出碼不變）與定稿報表分開列揭露與阻擋。無 schema／migration 或 protocol／wire 變更（規格 §4.15a P8a、§13.5 第 80 列）。
+
 - M5 出關整合修正包 P7（修復意見綁定；R73 彩排實測）：builder 無變更（`CandidateNotRetained`）之後，下一次 builder prompt 仍帶 candidate 上目前仍有效的 gate／review 失敗意見，不再整段消失；已被同一 gate／reviewer 較新 Pass 蓋過的舊 Fail 不帶入，與 next_step 共用同一套覆蓋規則。無 schema／migration、DecisionKind／InterventionKind／CHECK enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
 
 - T0 blocker 反例 j 的期望隨 R63 加入 (q)，與 (q) 改以認證並行視窗判定的語意一致。

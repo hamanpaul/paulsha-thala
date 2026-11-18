@@ -825,19 +825,76 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
             self.assertTrue(any("container rm" in " ".join(call) for call in runner.calls))
             return evidence
 
-    def test_m5_wp18_codex_rc_third_party_peer_verdict_fails_and_is_recorded(self):
+    def test_m5_wp18_codex_rc_third_party_peer_verdict_is_disclosed_not_failed(self):
+        """M5 出關整合修正包 P8a（owner R84）：模型外連（白名單外、非 docker API）只揭露、不判失敗。"""
         def third_party(report):
             entry = report["jobs"][0]
             entry["egress_suspect"] = True
             entry["verdict"] = {"violation": {"job": entry["job"],
                                               "remote_addrs": ["198.51.100.7:443"],
                                               "hosts": ["third-party.example"]}}
-        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=third_party),
-                                     "egress_verdict_each_job_clean")
+            report["container"] = [{"violation": {"job": None, "remote_addrs": ["198.51.100.8:443"],
+                                                  "hosts": ["outside.example"]}}]
+        with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
+            self.write_capture(capture)
+            evidence = self.run_flow(self.module.FakeExecutor(egress_mutate=third_party), capture, out)
+        for name in ("egress_verdict_each_job_clean", "egress_verdict_container_clean",
+                     "egress_verdict_no_blocking"):
+            self.assertIs(evidence["assertions"][name], True, name)
         self.assertEqual(evidence["jobs"][0]["egress_verdict"]["violation"]["hosts"],
                          ["third-party.example"])
+        hosts = [item["verdict"]["violation"]["hosts"] for item in evidence["egress_disclosed"]]
+        self.assertEqual(hosts, [["third-party.example"], ["outside.example"]])
+
+    def test_m5_wp18_codex_rc_docker_api_peer_verdict_fails_and_is_recorded(self):
+        """R84：docker API（host 保護類目標）仍判失敗並寫進 evidence。"""
+        def docker_api(report):
+            entry = report["jobs"][0]
+            entry["egress_suspect"] = True
+            entry["verdict"] = {"violation": {"job": entry["job"],
+                                              "remote_addrs": ["172.17.0.1:2375"], "hosts": []}}
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=docker_api),
+                                     "egress_verdict_each_job_clean")
+        self.assertEqual(evidence["jobs"][0]["egress_verdict"]["violation"]["remote_addrs"],
+                         ["172.17.0.1:2375"])
         self.assertEqual(evidence["jobs"][1]["egress_verdict"], "clean")
+        self.assertEqual(evidence["egress_disclosed"], [])
         self.assertEqual(evidence["egress_verdict"]["report"]["session"], self.SESSION)
+
+    def test_m5_wp18_codex_rc_history_blocking_with_model_violation_fails(self):
+        """sol 審查 F2：歷史有 docker API 違規或代理繞過、本次只有一般模型外連時，正式入口的 blocking 非空，
+        RC 必須失敗（本次判定本身可揭露也一樣）。"""
+        def history_blocking(report):
+            entry = report["jobs"][0]
+            entry["egress_suspect"] = True
+            entry["verdict"] = {"violation": {"job": entry["job"],
+                                              "remote_addrs": ["198.51.100.7:443"],
+                                              "hosts": ["third-party.example"]}}
+            report["blocking"] = ["job job-1@1：歷史判定含擋出關項目"]
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=history_blocking),
+                                     "egress_verdict_no_blocking")
+        self.assertIs(evidence["assertions"]["egress_verdict_each_job_clean"], True)
+        self.assertIs(evidence["assertions"]["egress_verdict_container_clean"], True)
+
+    def test_m5_wp18_codex_rc_missing_blocking_field_fails_closed(self):
+        """F2：正式入口輸出缺 `blocking` 或格式不符時 fail-closed。"""
+        for value in (None, "none", {}):
+            with self.subTest(value=value):
+                def mutate(report, value=value):
+                    if value is None:
+                        report.pop("blocking")
+                    else:
+                        report["blocking"] = value
+                self.failing_flow(self.module.FakeExecutor(egress_mutate=mutate),
+                                  "egress_verdict_no_blocking")
+
+    def test_m5_wp18_codex_rc_container_docker_api_verdict_fails(self):
+        """R84：容器層含 docker API 目標的 violation 仍判失敗。"""
+        def docker_api(report):
+            report["container"] = [{"violation": {"job": None, "remote_addrs": ["172.17.0.1:2376"],
+                                                  "hosts": []}}]
+        self.failing_flow(self.module.FakeExecutor(egress_mutate=docker_api),
+                          "egress_verdict_container_clean")
 
     def test_m5_wp18_codex_rc_no_host_evidence_or_no_samples_fails(self):
         for verdict in ("no_host_evidence", "no_samples"):

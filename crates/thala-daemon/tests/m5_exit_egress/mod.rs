@@ -302,13 +302,53 @@ fn probe_burst(at: u64, network: &str) -> Vec<EgressHostEventRecord> {
     ]
 }
 
-// F1：docker 探針依事件本身的特徵歸 daemon，job、gate、容器三條路徑都不算外連；
-// 在另一個 docker 網路（172.18.0.0/16）重放時同樣成立，不依賴判定當下的閘道。
+/// daemon docker 探針寫入 `egress_samples` 的狀態字（P8a／owner R83；與 `thala_domain::trial` 的
+/// `DOCKER_PROBE_TCP_STATE`／`DOCKER_PROBE_DNS_STATE` 相同，這裡用字面值，讓本檔不依賴新增的 pub 項目）。
+const PROBE_TCP: &str = "docker-probe";
+const PROBE_DNS: &str = "docker-probe-dns";
+
+/// 探針一次 TCP 連線的樣本（daemon UID 0、本地位址、目標）。
+fn probe_tcp(at: u64, local: &str, remote: &str) -> EgressSampleRecord {
+    sample(None, 0, PROBE_TCP, "tcp", at, local, remote)
+}
+
+/// 探針一次 `host.docker.internal` 解析的時窗樣本（拿不到本地埠）。
+fn probe_dns(at: u64) -> EgressSampleRecord {
+    EgressSampleRecord {
+        local_addr: None,
+        ..sample(None, 0, PROBE_DNS, "udp", at, "", "host.docker.internal:53")
+    }
+}
+
+/// `probe_burst` 那一輪探針自己留下的樣本（R83 的正面證據）。
+fn probe_burst_evidence(at: u64, network: &str) -> Vec<EgressSampleRecord> {
+    let container = format!("{network}.2");
+    let gateway = format!("{network}.1");
+    vec![
+        probe_tcp(
+            at,
+            &format!("{container}:40100"),
+            &format!("{gateway}:2375"),
+        ),
+        probe_tcp(
+            at + 1,
+            &format!("{container}:40101"),
+            &format!("{gateway}:2376"),
+        ),
+        probe_dns(at),
+    ]
+}
+
+// F1：docker 探針歸 daemon，job、gate、容器三條路徑都不算外連；在另一個 docker 網路（172.18.0.0/16）重放時
+// 同樣成立，不依賴判定當下的閘道。P8a（owner R83）起豁免要有探針自己寫入的樣本作正面證據（無樣本的反例見
+// `m5_p8a_r83_probe_shaped_traffic_without_probe_sample_is_not_exempt`）。
 #[test]
 fn m5_p6_f1_docker_probe_is_daemon_traffic_in_every_path() {
     let connection = resolved_store();
     let own = own_anthropic(&connection, "job-1", 24_100, 41_000);
     for network in ["172.17.0", "172.18.0"] {
+        record(&connection, &probe_burst_evidence(120_000, network));
+        record(&connection, &probe_burst_evidence(500_000, network));
         let mut events = probe_burst(120_000, network);
         events.push(own.clone());
         assert_eq!(
@@ -958,4 +998,287 @@ fn m5_p6_r65_container_allowlist_includes_harness_allowlists() {
         container(&connection, &[provider], &[]).as_slice(),
         [EgressVerdict::JudgmentProxyBypass { .. }]
     ));
+}
+
+// ---- M5 出關整合修正包 P8a（owner R83）：docker 探針豁免需要正面證據 ----
+
+/// sol 審查 F1 的反例：job 或 gate 對閘道 2375 的短連線在兩秒取樣間隔內結束，host 有事件、沒有任何樣本。
+/// 形狀與探針相同，但沒有探針自己寫入的樣本，不得豁免：有 job 樣本時是該 job 的 Violation，移除樣本後
+/// 同一事件記到時窗內所有 active job 與 gate（R64 聯集外），job 時窗外則是容器層 Violation。DNS 同理。
+#[test]
+fn m5_p8a_r83_probe_shaped_traffic_without_probe_sample_is_not_exempt() {
+    let short = unnamed(130_000, "tcp", "172.17.0.2:40500", "172.17.0.1:2375");
+    let lookup = dns(130_002, "172.17.0.2:58500", "host.docker.internal");
+    let gateway = vec!["172.17.0.1:2375".to_owned()];
+
+    // 有 job 樣本：job-1 持有該 socket → job-1 的 Violation（P6 起即如此）。
+    let held = resolved_store();
+    let own = own_anthropic(&held, "job-1", 24_100, 41_000);
+    record(
+        &held,
+        &[sample(
+            Some("job-1"),
+            24_100,
+            "SYN_SENT",
+            "tcp",
+            130_000,
+            "172.17.0.2:40500",
+            "172.17.0.1:2375",
+        )],
+    );
+    assert_eq!(
+        violation_addrs(&claude_verdict(
+            &held,
+            "job-1",
+            &[own.clone(), short.clone()],
+            &[]
+        )),
+        gateway
+    );
+
+    // 同一事件、沒有任何樣本：仍不得放行（修正前依形狀豁免，三條路徑都判 Clean）。
+    let bare = resolved_store();
+    let own = own_anthropic(&bare, "job-1", 24_100, 41_000);
+    assert_eq!(
+        violation_addrs(&claude_verdict(
+            &bare,
+            "job-1",
+            &[own.clone(), short.clone()],
+            &[]
+        )),
+        gateway,
+        "無主的短連線記到時窗內的 job"
+    );
+    assert_eq!(
+        violation_addrs(&gate_verdict(&bare, std::slice::from_ref(&short))),
+        gateway
+    );
+    assert_eq!(
+        violation_hosts(&claude_verdict(
+            &bare,
+            "job-1",
+            &[own.clone(), lookup.clone()],
+            &[]
+        )),
+        vec!["host.docker.internal".to_owned()]
+    );
+    let mut outside = short.clone();
+    outside.observed_unix_ms = 500_000;
+    assert_eq!(
+        container(&bare, &[outside], &[]),
+        vec![EgressVerdict::Violation {
+            job: None,
+            remote_addrs: gateway.clone(),
+            hosts: Vec::new(),
+        }]
+    );
+    let mut outside_lookup = lookup;
+    outside_lookup.observed_unix_ms = 500_002;
+    assert!(matches!(
+        container(&bare, &[outside_lookup], &[]).as_slice(),
+        [EgressVerdict::Violation { job: None, .. }]
+    ));
+}
+
+/// 有對應的探針樣本才豁免：TCP 要本地位址、遠端都相同，事件落在 `[樣本時間, 樣本時間 + 1000（送出上限）+ 500]`；
+/// DNS 只看時間，落在 `[樣本時間 − 2000, 樣本時間 + 3000（探針期限）+ 2000]`。差一個條件就不豁免。
+#[test]
+fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
+    let connection = resolved_store();
+    let own = own_anthropic(&connection, "job-1", 24_100, 41_000);
+    record(
+        &connection,
+        &[
+            probe_tcp(129_998, "172.17.0.2:40600", "172.17.0.1:2375"),
+            probe_dns(129_990),
+            probe_tcp(499_998, "172.17.0.2:40610", "172.17.0.1:2376"),
+            probe_dns(499_990),
+        ],
+    );
+    let probe = vec![
+        unnamed(130_000, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+        dns(130_002, "172.17.0.2:58600", "host.docker.internal"),
+        unnamed(130_002, "udp", "172.17.0.2:58600", DNS),
+    ];
+    let mut events = probe.clone();
+    events.push(own.clone());
+    assert_eq!(
+        claude_verdict(&connection, "job-1", &events, &[]),
+        EgressVerdict::Clean
+    );
+    assert_eq!(gate_verdict(&connection, &probe), EgressVerdict::Clean);
+    // 樣本同步寫入 store 較慢時，SYN 仍在送出上限內送出：樣本後 1.5 秒（時窗尾端）的事件仍豁免。
+    let slow_write = unnamed(131_498, "tcp", "172.17.0.2:40600", "172.17.0.1:2375");
+    assert_eq!(
+        gate_verdict(&connection, std::slice::from_ref(&slow_write)),
+        EgressVerdict::Clean
+    );
+    let outside = vec![
+        unnamed(500_000, "tcp", "172.17.0.2:40610", "172.17.0.1:2376"),
+        dns(500_002, "172.17.0.2:58610", "host.docker.internal"),
+    ];
+    assert!(container(&connection, &outside, &[]).is_empty());
+
+    // 反例：本地埠不同、遠端不同、時間超出容差、DNS 超出時窗 → 不豁免。
+    for (event, expected) in [
+        (
+            unnamed(130_000, "tcp", "172.17.0.2:40601", "172.17.0.1:2375"),
+            "172.17.0.1:2375",
+        ),
+        (
+            unnamed(130_000, "tcp", "172.17.0.2:40600", "172.17.0.1:2376"),
+            "172.17.0.1:2376",
+        ),
+        (
+            unnamed(131_499, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+            "172.17.0.1:2375",
+        ),
+        (
+            unnamed(129_997, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+            "172.17.0.1:2375",
+        ),
+    ] {
+        assert_eq!(
+            violation_addrs(&gate_verdict(&connection, std::slice::from_ref(&event))),
+            vec![expected.to_owned()],
+            "{event:?}"
+        );
+    }
+    let late_lookup = dns(134_991, "172.17.0.2:58601", "host.docker.internal");
+    assert_eq!(
+        violation_hosts(&gate_verdict(&connection, &[late_lookup])),
+        vec!["host.docker.internal".to_owned()]
+    );
+    let early_lookup = dns(127_989, "172.17.0.2:58602", "host.docker.internal");
+    assert_eq!(
+        violation_hosts(&gate_verdict(&connection, &[early_lookup])),
+        vec!["host.docker.internal".to_owned()]
+    );
+    // job 自己的 UID 持有該 socket 時，即使有探針樣本也不豁免。
+    record(
+        &connection,
+        &[sample(
+            Some("job-1"),
+            24_100,
+            "SYN_SENT",
+            "tcp",
+            130_000,
+            "172.17.0.2:40600",
+            "172.17.0.1:2375",
+        )],
+    );
+    assert_eq!(
+        violation_addrs(&claude_verdict(&connection, "job-1", &events, &[])),
+        vec!["172.17.0.1:2375".to_owned()]
+    );
+}
+
+/// 探針樣本不是 `/proc/net` 取樣：不讓 job 持有的 socket 變成無主（擴散到其他 job），也不算任何 job 的樣本
+/// （job 時窗內只有探針樣本仍是 NoSamples）。
+#[test]
+fn m5_p8a_r83_probe_samples_never_attribute_or_flip_no_samples() {
+    let connection = resolved_store();
+    let own_one = own_anthropic(&connection, "job-1", 24_100, 41_000);
+    let own_two = own_anthropic(&connection, "job-2", 24_101, 42_000);
+    // job-1 持有連到閘道 2375 的 socket；同一五元組另有一筆探針樣本（臨時埠被重用的情形）。
+    let leak = unnamed(130_000, "tcp", "172.17.0.2:40700", "172.17.0.1:2375");
+    record(
+        &connection,
+        &[
+            sample(
+                Some("job-1"),
+                24_100,
+                "SYN_SENT",
+                "tcp",
+                130_000,
+                "172.17.0.2:40700",
+                "172.17.0.1:2375",
+            ),
+            probe_tcp(130_000, "172.17.0.2:40700", "172.17.0.1:2375"),
+        ],
+    );
+    let events = vec![own_one, own_two, leak];
+    assert_eq!(
+        violation_addrs(&claude_verdict(&connection, "job-1", &events, &[])),
+        vec!["172.17.0.1:2375".to_owned()],
+        "job-1 持有的 socket 仍是 job-1 的 Violation"
+    );
+    assert_eq!(
+        claude_verdict(&connection, "job-2", &events, &[]),
+        EgressVerdict::Clean,
+        "探針樣本不得把 job-1 的 socket 變成無主而記到 job-2"
+    );
+
+    // job-1 時窗內只有探針樣本：job 判定仍需自己的樣本（NoSamples，不得當 Clean）。
+    let probe_only = resolved_store();
+    record(
+        &probe_only,
+        &[
+            probe_tcp(150_000, "172.17.0.2:40800", "172.17.0.1:2375"),
+            probe_dns(150_000),
+        ],
+    );
+    let anthropic = tls(150_000, "172.17.0.2:41000", "160.79.104.10:443", ANTHROPIC);
+    assert_eq!(
+        claude_verdict(&probe_only, "job-1", &[anthropic], &[]),
+        EgressVerdict::NoSamples
+    );
+}
+
+/// sol 審查 F1（P8a 第二輪）：探針連線結束後，job 在時窗外重用同一個來源 `IP:port` 連同一個 2375，且短連線沒被
+/// 取樣到。舊探針樣本不得豁免它：TCP 時窗只涵蓋 `[樣本時間, 樣本時間 + 1500]`，不往前延伸；job、gate、容器層
+/// 三條路徑都回到無主歸屬判定。時窗內則由探針 socket 握住該埠（`container.rs` 的 loopback 測試）。
+#[test]
+fn m5_p8a_r83_same_five_tuple_outside_probe_window_is_not_exempt() {
+    let connection = resolved_store();
+    let own = own_anthropic(&connection, "job-1", 24_100, 41_000);
+    record(
+        &connection,
+        &[
+            probe_tcp(130_000, "172.17.0.2:40900", "172.17.0.1:2375"),
+            probe_tcp(499_000, "172.17.0.2:40910", "172.17.0.1:2375"),
+        ],
+    );
+    let gateway = vec!["172.17.0.1:2375".to_owned()];
+    // 探針本身（時窗內）豁免。
+    let probe = unnamed(130_010, "tcp", "172.17.0.2:40900", "172.17.0.1:2375");
+    assert_eq!(
+        claude_verdict(&connection, "job-1", &[own.clone(), probe.clone()], &[]),
+        EgressVerdict::Clean
+    );
+    assert_eq!(
+        gate_verdict(&connection, std::slice::from_ref(&probe)),
+        EgressVerdict::Clean
+    );
+    // 同五元組、時窗之後與之前：job 與 gate 都不豁免。
+    for at in [131_501, 129_999] {
+        let reuse = unnamed(at, "tcp", "172.17.0.2:40900", "172.17.0.1:2375");
+        assert_eq!(
+            violation_addrs(&claude_verdict(
+                &connection,
+                "job-1",
+                &[own.clone(), reuse.clone()],
+                &[]
+            )),
+            gateway,
+            "{at}"
+        );
+        assert_eq!(
+            violation_addrs(&gate_verdict(&connection, std::slice::from_ref(&reuse))),
+            gateway,
+            "{at}"
+        );
+    }
+    // 容器層（job 時窗外）：探針本身豁免，時窗之後的同五元組是容器層 Violation。
+    let outside_probe = unnamed(499_100, "tcp", "172.17.0.2:40910", "172.17.0.1:2375");
+    assert!(container(&connection, &[outside_probe], &[]).is_empty());
+    let outside_reuse = unnamed(500_501, "tcp", "172.17.0.2:40910", "172.17.0.1:2375");
+    assert_eq!(
+        container(&connection, &[outside_reuse], &[]),
+        vec![EgressVerdict::Violation {
+            job: None,
+            remote_addrs: gateway.clone(),
+            hosts: Vec::new(),
+        }]
+    );
 }

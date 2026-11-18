@@ -52,6 +52,34 @@
 - **測試隔離**：host 上的 gates 在沒有 docker 權限的身分下執行；元凶測試改用假 docker；ops hook 簽收前先核對容器掛載的 host root。
 - **v5 安裝時輪替外連擷取 session**：避免舊 session 的容器違規被蓋上 v5 的時間戳。
 
+## v5 凍結前的裁決與已知限制（2026-11-18，草稿）
+
+### 這一輪找到的問題與處置
+| 來源 | 問題 | 處置 |
+|---|---|---|
+| R73 彩排 | builder 回報無變更後，下一次 prompt 的修復意見消失 | P7 修正；R74 實跑時，builder@3 的 prompt 仍帶 @1 的意見 |
+| R73 彩排 | #33 的 AC 要求以 run_tick 驅動 Reject 結案，但 Reject 結案都在 store 交易內完成 | 範本改寫；R74 一輪 Done |
+| AC 可行性稽核兩輪 | #8、#20、#21 有做不到或空洞的 AC，另有措辭問題 | owner R79～R82 裁決後改寫範本，R74／R75 實跑驗證 |
+| R74 彩排 | gate 重跑被 builder 修復取代後，留下 state=ready、is_current=0 的 job | 產品正常狀態；只修了彩排 driver |
+| JEV 實測 | Content-Type 修正後從未實跑 | 以產品程式打真 JEV：四種 point 都回 200 並解析成功 |
+| sol 對抗審查 | docker 探針豁免沒有正面證據（F1） | owner R83 修正（P8a） |
+| sol 對抗審查 | JEV DNS 豁免只看查詢名與時窗（F2）；擷取邊界的無名 DNS（#45） | owner R84：模型外連不擋出關，只記錄、揭露，這兩項不必修 |
+| sol 對抗審查 | skip_cap 混入作廢凍結的 skip；(q)(j) 借用其他 repo 的認證視窗；ref 早於 worktree 清理被回收 | P8b 修正 |
+
+### 口徑變更
+- **R84（owner）**：thala 用 docker 只是為了易於部署，沒有要隔離模型外連。
+  - job 或模型的外連一律只記錄、揭露，不是定稿鎖 (t) 的拒絕條件。
+  - 以下仍然擋：docker API 目標（2375／2376）、JudgmentProxyBypass（JEV 金鑰保護），以及證據缺漏或不一致。
+
+### 已知限制（不修，定稿時揭露）
+- **R85**：無法觀測 usage、按 token 計價的 job，以 claim 預留的 JobUnits×1000 估算成本，會低估。正式環境 59 個 job 中有 1 個 claude job 屬於此類；copilot 按次計價，不受影響。
+- **R86（#47）**：同一回答重送會產生兩筆 op、一筆 decision，兩筆都無法自動分類。以編排者程序規避：不得直接重送 decide。
+- **#46**：builder 判斷 findings 與 spec 衝突時，沒有結構化的回報管道，只能回報無變更並耗用重試次數。靠凍結前的 AC 可行性稽核預防。
+- **exit-gate 看不到卡在 OutputNotPreserved 的 worktree**：P8b 之後，到期未回收的 ref 會計入 `candidate_refs_unaccounted`，算間接揭露。
+- **#21（R78）**：JPV8 時序測試的偶發失敗，owner 懷疑來自同一容器多 job 多工。R74 中 reviewer 與 unit gate 並行時量到 34/7 的極端值，支持這個假設；列為觀察項。
+- **既有**：#31（ApproveGateChange 需要 migration）、#36（ResolveBlocked）、#39（R56 系統限制沒有產品入口）、B-04、B-05。
+- `--finalize` 不檢查 X2 的平均介入與零介入率門檻，X2 要以報表另行判定。
+
 ### 對出關判定的影響（待定稿時填入）
 
 - 作廢的 v3.1、v4 cohort 依 §5.8 保留並揭露，不得挑選。

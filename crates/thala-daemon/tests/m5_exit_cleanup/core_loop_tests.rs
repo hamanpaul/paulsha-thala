@@ -681,7 +681,10 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
     // 停機前：舊 runtime 的 job 尚未確認退出，worktree 清理延後；Core 的 tick 不得先回收 ref。
     tick(&site, &old_runtime);
     reconcile(&site);
-    assert!(worktree(&site).is_created(), "舊 runtime 期間 worktree 保留");
+    assert!(
+        worktree(&site).is_created(),
+        "舊 runtime 期間 worktree 保留"
+    );
     assert_kept(&site, &claim.free, "worktree 未標記刪除前");
     assert!(recycle_operations(&site, &claim).is_empty());
 
@@ -696,7 +699,11 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
     .runtime_instance_id;
     assert_ne!(new_runtime, old_runtime);
     tick(&site, &new_runtime);
-    assert_kept(&site, &claim.free, "重啟後第一個 tick（worktree 仍 Created）");
+    assert_kept(
+        &site,
+        &claim.free,
+        "重啟後第一個 tick（worktree 仍 Created）",
+    );
     assert!(recycle_operations(&site, &claim).is_empty());
 
     // daemon 的 worktree 清理：舊 job 已不可能存活、產出 ref 仍在 → 標記刪除並移除目錄。

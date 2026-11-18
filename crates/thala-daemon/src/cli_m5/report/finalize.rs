@@ -566,9 +566,10 @@ impl CertifiedWindows {
         right: &RouteIsolationEvidence,
         [start, end]: [u64; 2],
     ) -> bool {
-        let (Some(left_root), Some(right_root)) =
-            (self.job_roots.get(&left.job), self.job_roots.get(&right.job))
-        else {
+        let (Some(left_root), Some(right_root)) = (
+            self.job_roots.get(&left.job),
+            self.job_roots.get(&right.job),
+        ) else {
             return false;
         };
         self.windows.iter().any(|window| {
@@ -704,7 +705,12 @@ mod tests {
     }
 
     /// 一個並行視窗（時段以毫秒給、須為整秒）。
-    fn window(repo: &str, claims: &[&str], window_ms: [u64; 2], certified: bool) -> ParallelWindowView {
+    fn window(
+        repo: &str,
+        claims: &[&str],
+        window_ms: [u64; 2],
+        certified: bool,
+    ) -> ParallelWindowView {
         ParallelWindowView {
             repo: repo.into(),
             start_unix: window_ms[0] / 1000,
@@ -779,13 +785,25 @@ mod tests {
     fn m5_exit_c02_route_without_distinct_uid_overlap_is_blocked() {
         let mut routes = chained_routes();
         routes[3] = route("d", "j-d", 4, [260, 300]);
-        assert!(!concurrent_routes(&routes, &required(), &certified(&[[0, 300_000]])));
+        assert!(!concurrent_routes(
+            &routes,
+            &required(),
+            &certified(&[[0, 300_000]])
+        ));
         let mut same_uid = chained_routes();
         same_uid[3] = route("d", "j-d", 3, [240, 300]);
-        assert!(!concurrent_routes(&same_uid, &required(), &certified(&[[0, 300_000]])));
+        assert!(!concurrent_routes(
+            &same_uid,
+            &required(),
+            &certified(&[[0, 300_000]])
+        ));
         // 缺某路由的 job 本身也擋下。
         let missing: Vec<_> = chained_routes().into_iter().take(3).collect();
-        assert!(!concurrent_routes(&missing, &required(), &certified(&[[0, 300_000]])));
+        assert!(!concurrent_routes(
+            &missing,
+            &required(),
+            &certified(&[[0, 300_000]])
+        ));
     }
 
     /// 重疊發生在認證視窗外（或根本沒有認證視窗）→ 擋下。
@@ -802,7 +820,11 @@ mod tests {
             &required(),
             &certified(&[[0, 245_000]])
         ));
-        assert!(!concurrent_routes(&chained_routes(), &required(), &certified(&[])));
+        assert!(!concurrent_routes(
+            &chained_routes(),
+            &required(),
+            &certified(&[])
+        ));
     }
 
     /// M5 出關整合修正包 P8b（R63）：認證視窗限凍結 target repo，且重疊的兩個 job 的根 claim 須屬於該視窗。
@@ -810,7 +832,8 @@ mod tests {
     fn m5_exit_p8b_r63_only_target_repo_windows_with_trial_claims_count() {
         let routes = chained_routes();
         let all = [0, 300_000];
-        let target = |claims: &[&str], certified: bool| window("owner/repo", claims, all, certified);
+        let target =
+            |claims: &[&str], certified: bool| window("owner/repo", claims, all, certified);
         let check = |windows: &[ParallelWindowView], roots: BTreeMap<JobRef, ClaimId>| {
             concurrent_routes(
                 &routes,
@@ -820,7 +843,10 @@ mod tests {
         };
         assert!(check(&[target(&["root"], true)], job_roots()), "基準：通過");
         // 只有其他 repo 的認證視窗（sol 審查 F1）。
-        assert!(!check(&[window("other/repo", &["root"], all, true)], job_roots()));
+        assert!(!check(
+            &[window("other/repo", &["root"], all, true)],
+            job_roots()
+        ));
         // 目標 repo 視窗未認證、其他 repo 同時段視窗已認證。
         assert!(!check(
             &[
@@ -839,9 +865,12 @@ mod tests {
         });
         assert!(!check(&[target(&["root"], true)], partial));
         // evidence-draft 的不限時段提示仍只認目標 repo 的試跑 job。
-        let loose =
-            CertifiedWindows::new("owner/repo", &[window("other/repo", &["root"], all, true)], job_roots())
-                .without_time_limit();
+        let loose = CertifiedWindows::new(
+            "owner/repo",
+            &[window("other/repo", &["root"], all, true)],
+            job_roots(),
+        )
+        .without_time_limit();
         assert!(concurrent_routes(&routes, &required(), &loose));
     }
 }

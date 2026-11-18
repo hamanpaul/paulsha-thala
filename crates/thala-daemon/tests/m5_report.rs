@@ -6201,6 +6201,76 @@ mod finalize_fixture_tests {
         assert!(has(&blockers, 't') && has(&blockers, 'q'), "{blockers:?}");
     }
 
+    /// sol 審查 F3（P8a 第二輪）：同一凍結期間的容器層歷史判定（job 為 None），正式入口 `trial egress-verdict`
+    /// 與定稿鎖 (t) 給出相同答案。docker API 違規的歷史：本次輸入全 Clean，正式入口仍列入 `blocking` 並退出 3，
+    /// 定稿擋 (t)。一般模型外連的歷史：兩邊都只揭露（`blocking` 空、退出 0、定稿不擋）。
+    #[test]
+    fn m5_p8a_r84_container_history_is_consistent_between_cli_and_finalize() {
+        let container_history = |fixture: &Fixture, remote: &str| {
+            write::record_egress_verdicts(
+                &fixture.store,
+                &[thala_domain::trial::EgressVerdictRecord {
+                    session: "t2-earlier".into(),
+                    job: None,
+                    egress_suspect: true,
+                    verdict: thala_domain::trial::EgressVerdict::Violation {
+                        job: None,
+                        remote_addrs: vec![remote.into()],
+                        hosts: Vec::new(),
+                    },
+                    recorded_unix: now(),
+                    recorded_seq: Seq(0),
+                }],
+            )
+            .unwrap();
+        };
+        let run_cli = |fixture: &Fixture, evidence: &Evidence| {
+            let input =
+                serde_json::json!({"session": "t2", "events": host_events(evidence)}).to_string();
+            let output =
+                fixture.run_cli(&["trial", "egress-verdict"], false, Some(input.as_bytes()));
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|_| panic!("stdout 必須是判定 JSON：{output:?}"));
+            (output.status.code(), report)
+        };
+
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        container_history(&fixture, "172.17.0.1:2375");
+        let (code, report) = run_cli(&fixture, &evidence);
+        assert_eq!(report["container"], serde_json::json!(["clean"]), "{report}");
+        assert!(
+            report["blocking"]
+                .to_string()
+                .contains("容器層：歷史判定含擋出關項目"),
+            "{report}"
+        );
+        assert_eq!(code, Some(3), "blocking 非空即退出 3：{report}");
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(t) F-EGR13")
+                && blocker.contains("172.17.0.1:2375")),
+            "{blockers:?}"
+        );
+
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        container_history(&fixture, "198.51.100.8:443");
+        let (code, report) = run_cli(&fixture, &evidence);
+        assert_eq!(report["blocking"], serde_json::json!([]), "{report}");
+        assert!(
+            report["disclosed"]
+                .to_string()
+                .contains("容器層：歷史判定有揭露的模型外連"),
+            "{report}"
+        );
+        assert_eq!(code, Some(0), "{report}");
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(blockers.is_empty(), "{blockers:?}");
+    }
+
     /// F-RPT6：基準放行；(a)～(v) 逐一製造單一違反 → 皆 REFUSED（blockers 非空），且
     /// blockers 恰為該字母、依字母排序。(p) 含於 (o)、(s) 含於 (d)（§7.2），這兩案兩字母並列（反例：任一放行）。
     #[test]

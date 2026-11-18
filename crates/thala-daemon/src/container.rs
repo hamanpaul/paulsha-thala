@@ -30,8 +30,41 @@ static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
 /// docker API 探針一輪的期限（毫秒）。外連判定以它界定探針 DNS 時窗的長度（R83）。
 pub(crate) const DOCKER_PROBE_DEADLINE_MS: u64 = 3_000;
 
+/// R83（sol 審查 F1）：探針 TCP 樣本時間（寫樣本之前取）到送出 SYN 的上限（毫秒）。樣本寫入較慢、超過這個
+/// 上限時不送 SYN、本輪回錯；外連判定的 TCP 時窗因此只需涵蓋 `[樣本時間, 樣本時間 + 上限 + 容差]`。
+pub(crate) const DOCKER_PROBE_SEND_LIMIT_MS: u64 = 1_000;
+
+/// R83（sol 審查 F1）：探針 socket 在樣本時間之後仍握住本地埠的時間（毫秒），涵蓋外連判定的 TCP 時窗
+/// （送出上限＋判定容差）再加一秒餘裕；期滿後由 [`probe_tick`] 或下一輪探測關閉。
+#[cfg(target_os = "linux")]
+const DOCKER_PROBE_HOLD_MS: u64 = DOCKER_PROBE_SEND_LIMIT_MS + 2_000;
+
 /// R83：preflight 探針留下、尚未寫入 store 的樣本（[`probe_tick`] 取出寫入）。
 static PROBE_EVIDENCE: Mutex<Vec<EgressSampleRecord>> = Mutex::new(Vec::new());
+
+/// R83（sol 審查 F1）：連線已結束、仍握住本地埠的探針 socket 與其到期時間；到期前同一個來源 `IP:port`
+/// 無法被其他 socket 使用，判定時窗內的同五元組事件因此只可能是探針本身。
+#[cfg(target_os = "linux")]
+static HELD_PROBE_SOCKETS: Mutex<Vec<(Instant, probe_socket::HeldProbe)>> = Mutex::new(Vec::new());
+
+/// 留住探針 socket 到 `until`。
+#[cfg(target_os = "linux")]
+fn hold_probe_socket(held: probe_socket::HeldProbe, until: Instant) {
+    HELD_PROBE_SOCKETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((until, held));
+}
+
+/// 關閉已到期的探針 socket（釋放本地埠）；回傳仍握著的數量。
+#[cfg(target_os = "linux")]
+fn release_expired_probe_sockets(now: Instant) -> usize {
+    let mut held = HELD_PROBE_SOCKETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    held.retain(|(until, _)| *until > now);
+    held.len()
+}
 
 #[cfg(any(target_os = "linux", test))]
 const CAPABILITY_CHOWN: u64 = 1 << 0;
@@ -253,6 +286,10 @@ pub fn probe_tick(connection: &Connection) -> io::Result<()> {
     if let Err(error) = flush_probe_evidence(connection, &PROBE_EVIDENCE) {
         eprintln!("{error}");
     }
+    #[cfg(target_os = "linux")]
+    {
+        release_expired_probe_sockets(Instant::now());
+    }
     Ok(())
 }
 
@@ -403,6 +440,13 @@ fn resolve_host_docker_internal(
     }
     // R83：啟動 getent 之前先記下時窗起點；getent 在本輪期限內結束或被終止（見 DOCKER_PROBE_DEADLINE_MS）。
     record(&docker_probe_dns_sample(daemon_uid(), unix_now_ms()))?;
+    // sol 審查 F4：寫樣本可能耗時；用完本輪期限就不啟動 getent（查詢會落在樣本時窗之外），本輪視為失敗。
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Docker API probe exceeded its deadline after recording DNS evidence",
+        ));
+    }
     let mut child = Command::new("/usr/bin/getent")
         .args(["ahosts", "host.docker.internal"])
         .stdout(Stdio::piped())
@@ -481,6 +525,9 @@ fn tcp_targets_reachable_on(
         )
     };
     let uid = daemon_uid();
+    let send_limit = Duration::from_millis(DOCKER_PROBE_SEND_LIMIT_MS);
+    let hold = Duration::from_millis(DOCKER_PROBE_HOLD_MS);
+    release_expired_probe_sockets(Instant::now());
     for target in targets {
         for port in ports {
             if deadline.saturating_duration_since(Instant::now()).is_zero() {
@@ -490,18 +537,22 @@ fn tcp_targets_reachable_on(
             let Some(prepared) = probe_socket::PreparedProbe::bind_for(remote) else {
                 continue;
             };
+            let sampled_at = Instant::now();
             record(&docker_probe_tcp_sample(
                 prepared.local(),
                 remote,
                 uid,
                 unix_now_ms(),
             ))?;
-            // 寫樣本可能耗時：重新計算剩餘期限，用完就不送 SYN。
+            // 寫樣本可能耗時：超過送出上限或用完本輪期限就不送 SYN（sol 審查 F1、F4）。
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() || sampled_at.elapsed() > send_limit {
                 return Err(timed_out());
             }
-            if prepared.connect(remote, remaining.min(CONNECT_TIMEOUT)) {
+            let (connected, held) = prepared.connect(remote, remaining.min(CONNECT_TIMEOUT));
+            // 連線結束後仍握住本地埠到時窗結束，同一個來源 IP:port 在時窗內不會被其他 socket 重用。
+            hold_probe_socket(held, sampled_at + hold);
+            if connected {
                 return Ok(true);
             }
         }
@@ -1041,6 +1092,87 @@ mod tests {
         assert!(refused.is_err());
         thread::sleep(Duration::from_millis(50));
         assert!(no_connection_yet(&listener), "樣本寫不進去就不得送出 SYN");
+    }
+
+    /// sol 審查 F1：探針連線結束（被拒）後 socket 仍握住本地埠；握住期間其他 socket 無法 bind 同一個
+    /// `IP:port`（探針 socket 不設 `SO_REUSEADDR`／`SO_REUSEPORT`），到期由清單關閉後才釋放。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released() {
+        let closed = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let prepared = probe_socket::PreparedProbe::bind_for(closed).expect("loopback 路由");
+        let local = prepared.local();
+        let (connected, held) = prepared.connect(closed, Duration::from_millis(250));
+        assert!(!connected, "已關閉的埠不得判為連上");
+        assert_eq!(
+            TcpListener::bind(local).err().map(|error| error.kind()),
+            Some(io::ErrorKind::AddrInUse),
+            "連線被拒之後，握住期間同一個本地埠不得被重用"
+        );
+        // 到期時間留足餘裕：並行的測試也會呼叫釋放，不得在斷言之前就關掉它。
+        let until = Instant::now() + Duration::from_secs(5);
+        hold_probe_socket(held, until);
+        release_expired_probe_sockets(Instant::now());
+        assert!(
+            TcpListener::bind(local).is_err(),
+            "未到期的探針 socket 仍握住本地埠"
+        );
+        release_expired_probe_sockets(until + Duration::from_millis(1));
+        assert!(
+            TcpListener::bind(local).is_ok(),
+            "到期關閉之後本地埠才釋放"
+        );
+    }
+
+    /// sol 審查 F1：TCP 樣本寫入超過送出上限（1000 ms）時不送 SYN、本輪回錯；判定端的 TCP 時窗因此不必涵蓋
+    /// 更晚的連線。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn m5_p8a_r83_tcp_probe_not_sent_after_send_limit() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let open = listener.local_addr().unwrap();
+        let result = tcp_targets_reachable_on(
+            &[open.ip()],
+            &[open.port()],
+            Instant::now() + Duration::from_secs(3),
+            &mut |_: &EgressSampleRecord| -> io::Result<()> {
+                thread::sleep(Duration::from_millis(DOCKER_PROBE_SEND_LIMIT_MS + 100));
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "超過送出上限不得送出 SYN"
+        );
+    }
+
+    /// sol 審查 F4：DNS 樣本寫入用掉本輪期限時不啟動 getent，本輪回 TimedOut（與 TCP 路徑相同）。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn m5_p8a_r83_dns_probe_not_started_after_slow_evidence_write() {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let mut recorded = 0;
+        let error = resolve_host_docker_internal(
+            deadline,
+            &mut |_: &EgressSampleRecord| -> io::Result<()> {
+                recorded += 1;
+                thread::sleep(Duration::from_millis(40));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(recorded, 1);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            error.to_string().contains("after recording DNS evidence"),
+            "{error}"
+        );
     }
 
     /// R83：定期探針的記錄器把每筆樣本同步寫進 store 檔（探針執行緒自己的連線）；store 打不開時回錯。

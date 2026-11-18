@@ -838,7 +838,8 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
             self.write_capture(capture)
             evidence = self.run_flow(self.module.FakeExecutor(egress_mutate=third_party), capture, out)
-        for name in ("egress_verdict_each_job_clean", "egress_verdict_container_clean"):
+        for name in ("egress_verdict_each_job_clean", "egress_verdict_container_clean",
+                     "egress_verdict_no_blocking"):
             self.assertIs(evidence["assertions"][name], True, name)
         self.assertEqual(evidence["jobs"][0]["egress_verdict"]["violation"]["hosts"],
                          ["third-party.example"])
@@ -859,6 +860,33 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         self.assertEqual(evidence["jobs"][1]["egress_verdict"], "clean")
         self.assertEqual(evidence["egress_disclosed"], [])
         self.assertEqual(evidence["egress_verdict"]["report"]["session"], self.SESSION)
+
+    def test_m5_wp18_codex_rc_history_blocking_with_model_violation_fails(self):
+        """sol 審查 F2：歷史有 docker API 違規或代理繞過、本次只有一般模型外連時，正式入口的 blocking 非空，
+        RC 必須失敗（本次判定本身可揭露也一樣）。"""
+        def history_blocking(report):
+            entry = report["jobs"][0]
+            entry["egress_suspect"] = True
+            entry["verdict"] = {"violation": {"job": entry["job"],
+                                              "remote_addrs": ["198.51.100.7:443"],
+                                              "hosts": ["third-party.example"]}}
+            report["blocking"] = ["job job-1@1：歷史判定含擋出關項目"]
+        evidence = self.failing_flow(self.module.FakeExecutor(egress_mutate=history_blocking),
+                                     "egress_verdict_no_blocking")
+        self.assertIs(evidence["assertions"]["egress_verdict_each_job_clean"], True)
+        self.assertIs(evidence["assertions"]["egress_verdict_container_clean"], True)
+
+    def test_m5_wp18_codex_rc_missing_blocking_field_fails_closed(self):
+        """F2：正式入口輸出缺 `blocking` 或格式不符時 fail-closed。"""
+        for value in (None, "none", {}):
+            with self.subTest(value=value):
+                def mutate(report, value=value):
+                    if value is None:
+                        report.pop("blocking")
+                    else:
+                        report["blocking"] = value
+                self.failing_flow(self.module.FakeExecutor(egress_mutate=mutate),
+                                  "egress_verdict_no_blocking")
 
     def test_m5_wp18_codex_rc_container_docker_api_verdict_fails(self):
         """R84：容器層含 docker API 目標的 violation 仍判失敗。"""

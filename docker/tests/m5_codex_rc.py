@@ -474,7 +474,8 @@ def evaluate_egress_verdict(record, job_refs):
 
     實作期修訂（owner R84）：模型外連（不含 docker API 目標的 `violation`）只揭露、不判失敗；
     `egress_suspect` 為真時本次判定必須是可揭露的 `violation`（單一 session 的報告沒有歷史可解釋 suspect）。
-    斷言名稱沿用 `*_clean`，意思是「沒有擋出關的判定」。
+    斷言名稱沿用 `*_clean`，意思是「沒有擋出關的判定」。正式入口的 `blocking`（含歷史黏著的 docker API
+    違規、代理繞過與容器層歷史）必須是空清單，缺欄或格式不符 fail-closed（sol 審查 F2）。
     """
     report = record.get("report")
     entries = report.get("jobs") if isinstance(report, dict) else None
@@ -501,6 +502,7 @@ def evaluate_egress_verdict(record, job_refs):
         "egress_verdict_each_job_clean": bool(jobs_clean),
         "egress_verdict_container_clean": bool(valid and container
                                                and all(egress_acceptable(item) for item in container)),
+        "egress_verdict_no_blocking": bool(valid and report.get("blocking") == []),
     }
     return assertions, per_job
 
@@ -841,7 +843,7 @@ class FakeExecutor:
         report = {"session": request["session"],
                   "jobs": [{"job": {"job": f"job-{index}", "attempt": 1},
                             "egress_suspect": False, "verdict": "clean"} for index in (1, 2, 3)],
-                  "container": ["clean"]}
+                  "container": ["clean"], "disclosed": [], "blocking": []}
         if self.egress_mutate is not None:
             self.egress_mutate(report)
         return json.dumps(report, indent=2)
@@ -1012,7 +1014,7 @@ def self_test_egress_mutations():
             "report": {"session": "self-test-session",
                        "jobs": [{"job": {"job": job, "attempt": attempt}, "egress_suspect": False,
                                  "verdict": "clean"} for job, attempt in refs],
-                       "container": ["clean"]}}
+                       "container": ["clean"], "disclosed": [], "blocking": []}}
     assertions, per_job = evaluate_egress_verdict(base, refs)
     if not all(assertions.values()) or set(per_job.values()) != {"clean"}:
         raise DriverFailure("self-test egress baseline contract failed")
@@ -1051,6 +1053,11 @@ def self_test_egress_mutations():
         (lambda record: record["report"].update(container=[{"judgment_proxy_bypass": {
             "local_addrs": ["172.17.0.9:40100"], "hosts": ["api.typesafe.ai"]}}]),
          "egress_verdict_container_clean"),
+        # sol 審查 F2：歷史有阻擋（docker API／代理繞過）、本次只有一般模型外連時，正式入口的 blocking 非空。
+        (lambda record: (third_party_peer(record["report"]), record["report"].update(
+            blocking=["job job-1@1：歷史判定含擋出關項目"])), "egress_verdict_no_blocking"),
+        (lambda record: record["report"].pop("blocking"), "egress_verdict_no_blocking"),
+        (lambda record: record["report"].update(blocking="none"), "egress_verdict_no_blocking"),
         (lambda record: record.update(capture_complete=False), "egress_capture_complete"),
         (lambda record: record.update(events_bound_to_rc_container=False),
          "egress_session_bound_to_rc_container"),

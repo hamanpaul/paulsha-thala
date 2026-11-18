@@ -365,20 +365,34 @@ const DOCKER_PROBE_QNAME: &str = "host.docker.internal";
 /// 取樣週期（§9.3(3)）：樣本與 host 事件相距不超過此值才視為同一個 socket。
 const SAMPLE_PERIOD_MS: u64 = 2_000;
 
-/// R83（M5 出關整合修正包 P8a）：探針樣本時窗前後的容差（毫秒），取一個取樣週期（與 `sample_matches` 相同），
-/// 涵蓋 host 擷取的時間戳延遲與兩端時鐘的差。
-const DOCKER_PROBE_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
+/// R83（M5 出關整合修正包 P8a）：探針 DNS 時窗前後的容差（毫秒），取一個取樣週期（與 `sample_matches` 相同）。
+const DOCKER_PROBE_DNS_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
 
-/// R83：事件時間是否落在探針樣本的時窗 `[樣本時間 − 容差, 樣本時間 + 探針期限 + 容差]`。樣本時間是探針在
-/// 同步寫入 store 之前取的毫秒時鐘；之後的 SYN 與 `getent` 都在該輪探針期限內送出（寫入用掉期限就不送），
-/// 所以封包一定落在探針期限之內。TCP 另要本地 `IP:port` 與遠端完全相同，時間界限只防臨時埠被重用；DNS 拿不到
-/// 本地埠，只能對時窗。
-fn within_probe_window(sampled_ms: u64, event_ms: u64) -> bool {
-    event_ms >= sampled_ms.saturating_sub(DOCKER_PROBE_SLACK_MS)
+/// R83（sol 審查 F1）：探針 TCP 時窗尾端的容差（毫秒），與代理事件對 host 事件的容差相同（§9.3(6)，500 ms），
+/// 涵蓋 conntrack 事件被 host 擷取讀到的延遲。
+const DOCKER_PROBE_TCP_SLACK_MS: u64 = 500;
+
+/// R83：DNS 事件是否落在探針樣本的時窗 `[樣本時間 − 容差, 樣本時間 + 探針期限 + 容差]`。樣本時間是探針在
+/// 同步寫入 store 之前取的毫秒時鐘；之後的 `getent` 在該輪探針期限內啟動與結束（寫入用掉期限就不啟動）。
+/// DNS 拿不到本地埠，只能對時窗；它的目的埠是 53，不是 host 保護類目標，豁免與否只影響揭露。
+fn within_probe_dns_window(sampled_ms: u64, event_ms: u64) -> bool {
+    event_ms >= sampled_ms.saturating_sub(DOCKER_PROBE_DNS_SLACK_MS)
         && event_ms
             <= sampled_ms
                 .saturating_add(crate::container::DOCKER_PROBE_DEADLINE_MS)
-                .saturating_add(DOCKER_PROBE_SLACK_MS)
+                .saturating_add(DOCKER_PROBE_DNS_SLACK_MS)
+}
+
+/// R83（sol 審查 F1）：TCP 事件是否落在探針樣本的時窗 `[樣本時間, 樣本時間 + 送出上限 + 容差]`。樣本時間取在
+/// bind 之後、寫樣本之前；SYN 在樣本時間之後、送出上限之內送出（超過就不送），conntrack NEW 在 SYN 時記錄，
+/// host 與容器共用同一個核心時鐘，所以不往前涵蓋。探針 socket 在時窗內一直握住該本地埠
+/// （`container::DOCKER_PROBE_HOLD_MS`），時窗內同一個來源 `IP:port` 只可能是探針本身。
+fn within_probe_tcp_window(sampled_ms: u64, event_ms: u64) -> bool {
+    event_ms >= sampled_ms
+        && event_ms
+            <= sampled_ms
+                .saturating_add(crate::container::DOCKER_PROBE_SEND_LIMIT_MS)
+                .saturating_add(DOCKER_PROBE_TCP_SLACK_MS)
 }
 
 /// 事件的 SNI，其次 DNS 查詢名。
@@ -552,7 +566,7 @@ impl<'a> DockerProbeEvidence<'a> {
     }
 
     /// 有探針 TCP 樣本與事件為同一條連線：本地位址等於事件的容器端位址、遠端相同、協定相容，
-    /// 事件落在樣本的探針時窗內（[`within_probe_window`]）。
+    /// 事件落在樣本的探針 TCP 時窗內（[`within_probe_tcp_window`]）。
     fn tcp_matches(&self, event: &EgressHostEventRecord) -> bool {
         self.tcp
             .get(event.container_addr.as_str())
@@ -561,15 +575,15 @@ impl<'a> DockerProbeEvidence<'a> {
             .any(|sample| {
                 sample.remote_addr == event.remote_addr
                     && matches!(sample.proto.as_str(), "tcp" | "tcp6")
-                    && within_probe_window(sample.observed_unix_ms, event.observed_unix_ms)
+                    && within_probe_tcp_window(sample.observed_unix_ms, event.observed_unix_ms)
             })
     }
 
-    /// 事件時間落在某次探針 DNS 解析的探針時窗內（[`within_probe_window`]）。
+    /// 事件時間落在某次探針 DNS 解析的時窗內（[`within_probe_dns_window`]）。
     fn dns_window(&self, event: &EgressHostEventRecord) -> bool {
         self.dns
             .iter()
-            .any(|started| within_probe_window(*started, event.observed_unix_ms))
+            .any(|started| within_probe_dns_window(*started, event.observed_unix_ms))
     }
 }
 

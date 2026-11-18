@@ -1044,6 +1044,7 @@ fn m5_wp18_codex_rc_egress_verdict_real_cli_third_party_disclosed_docker_api_fai
         "egress_session_bound_to_rc_container",
         "egress_verdict_each_job_clean",
         "egress_verdict_container_clean",
+        "egress_verdict_no_blocking",
     ] {
         assert_eq!(clean["assertions"][name], true, "{name}: {clean}");
     }
@@ -1091,6 +1092,10 @@ fn m5_wp18_codex_rc_egress_verdict_real_cli_third_party_disclosed_docker_api_fai
         serde_json::json!([]),
         "{third_party}"
     );
+    assert_eq!(
+        third_party["assertions"]["egress_verdict_no_blocking"], true,
+        "{third_party}"
+    );
 
     let docker_api = run_codex_rc_egress_scenario(&[
         ("job-1", "api.openai.com", "203.0.113.10:443", 40001),
@@ -1105,6 +1110,10 @@ fn m5_wp18_codex_rc_egress_verdict_real_cli_third_party_disclosed_docker_api_fai
         docker_api["per_job"]["job-3"]["violation"]["remote_addrs"],
         serde_json::json!(["172.18.0.1:2375"]),
         "{docker_api}"
+    );
+    assert_eq!(
+        docker_api["assertions"]["egress_verdict_no_blocking"], false,
+        "正式入口的 blocking 列出 docker API 目標：{docker_api}"
     );
 
     let missing = run_codex_rc_egress_scenario(&[

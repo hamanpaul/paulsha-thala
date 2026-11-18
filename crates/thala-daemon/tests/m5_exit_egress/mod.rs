@@ -1080,8 +1080,8 @@ fn m5_p8a_r83_probe_shaped_traffic_without_probe_sample_is_not_exempt() {
     ));
 }
 
-/// 有對應的探針樣本才豁免：TCP 要本地位址、遠端都相同，DNS 只看時間；兩者的事件都要落在
-/// `[樣本時間 − 2000, 樣本時間 + 3000（探針期限）+ 2000]` 內。差一個條件就不豁免。
+/// 有對應的探針樣本才豁免：TCP 要本地位址、遠端都相同，事件落在 `[樣本時間, 樣本時間 + 1000（送出上限）+ 500]`；
+/// DNS 只看時間，落在 `[樣本時間 − 2000, 樣本時間 + 3000（探針期限）+ 2000]`。差一個條件就不豁免。
 #[test]
 fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
     let connection = resolved_store();
@@ -1107,8 +1107,8 @@ fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
         EgressVerdict::Clean
     );
     assert_eq!(gate_verdict(&connection, &probe), EgressVerdict::Clean);
-    // 樣本同步寫入 store 較慢時，SYN 仍在該輪探針期限內送出：樣本後 4.9 秒的事件仍豁免。
-    let slow_write = unnamed(134_900, "tcp", "172.17.0.2:40600", "172.17.0.1:2375");
+    // 樣本同步寫入 store 較慢時，SYN 仍在送出上限內送出：樣本後 1.5 秒（時窗尾端）的事件仍豁免。
+    let slow_write = unnamed(131_498, "tcp", "172.17.0.2:40600", "172.17.0.1:2375");
     assert_eq!(
         gate_verdict(&connection, std::slice::from_ref(&slow_write)),
         EgressVerdict::Clean
@@ -1130,11 +1130,11 @@ fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
             "172.17.0.1:2376",
         ),
         (
-            unnamed(134_999, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+            unnamed(131_499, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
             "172.17.0.1:2375",
         ),
         (
-            unnamed(127_997, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+            unnamed(129_997, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
             "172.17.0.1:2375",
         ),
     ] {
@@ -1222,5 +1222,63 @@ fn m5_p8a_r83_probe_samples_never_attribute_or_flip_no_samples() {
     assert_eq!(
         claude_verdict(&probe_only, "job-1", &[anthropic], &[]),
         EgressVerdict::NoSamples
+    );
+}
+
+/// sol 審查 F1（P8a 第二輪）：探針連線結束後，job 在時窗外重用同一個來源 `IP:port` 連同一個 2375，且短連線沒被
+/// 取樣到。舊探針樣本不得豁免它：TCP 時窗只涵蓋 `[樣本時間, 樣本時間 + 1500]`，不往前延伸；job、gate、容器層
+/// 三條路徑都回到無主歸屬判定。時窗內則由探針 socket 握住該埠（`container.rs` 的 loopback 測試）。
+#[test]
+fn m5_p8a_r83_same_five_tuple_outside_probe_window_is_not_exempt() {
+    let connection = resolved_store();
+    let own = own_anthropic(&connection, "job-1", 24_100, 41_000);
+    record(
+        &connection,
+        &[
+            probe_tcp(130_000, "172.17.0.2:40900", "172.17.0.1:2375"),
+            probe_tcp(499_000, "172.17.0.2:40910", "172.17.0.1:2375"),
+        ],
+    );
+    let gateway = vec!["172.17.0.1:2375".to_owned()];
+    // 探針本身（時窗內）豁免。
+    let probe = unnamed(130_010, "tcp", "172.17.0.2:40900", "172.17.0.1:2375");
+    assert_eq!(
+        claude_verdict(&connection, "job-1", &[own.clone(), probe.clone()], &[]),
+        EgressVerdict::Clean
+    );
+    assert_eq!(
+        gate_verdict(&connection, std::slice::from_ref(&probe)),
+        EgressVerdict::Clean
+    );
+    // 同五元組、時窗之後與之前：job 與 gate 都不豁免。
+    for at in [131_501, 129_999] {
+        let reuse = unnamed(at, "tcp", "172.17.0.2:40900", "172.17.0.1:2375");
+        assert_eq!(
+            violation_addrs(&claude_verdict(
+                &connection,
+                "job-1",
+                &[own.clone(), reuse.clone()],
+                &[]
+            )),
+            gateway,
+            "{at}"
+        );
+        assert_eq!(
+            violation_addrs(&gate_verdict(&connection, std::slice::from_ref(&reuse))),
+            gateway,
+            "{at}"
+        );
+    }
+    // 容器層（job 時窗外）：探針本身豁免，時窗之後的同五元組是容器層 Violation。
+    let outside_probe = unnamed(499_100, "tcp", "172.17.0.2:40910", "172.17.0.1:2375");
+    assert!(container(&connection, &[outside_probe], &[]).is_empty());
+    let outside_reuse = unnamed(500_501, "tcp", "172.17.0.2:40910", "172.17.0.1:2375");
+    assert_eq!(
+        container(&connection, &[outside_reuse], &[]),
+        vec![EgressVerdict::Violation {
+            job: None,
+            remote_addrs: gateway.clone(),
+            hosts: Vec::new(),
+        }]
     );
 }

@@ -2626,6 +2626,68 @@ fn m5_iss3_skip_cap_blocks_finalize() {
     );
 }
 
+/// M5 出關整合修正包 P8b：作廢凍結（v4）的 skip 不佔重新凍結（v5）的 skip_cap。舊凍結 skip 一張、新凍結
+/// skip 一張，cap 1 時 `--finalize` 不得出 (h)；歷史 skip 仍留在報表，文字報表列在該作廢 cohort 之下。
+/// 反例：新凍結再 skip 一張即超過 cap。
+#[test]
+fn m5_exit_p8b_superseded_freeze_skip_does_not_count_against_new_skip_cap() {
+    use thala_domain::measurement::CohortIssueEventKind;
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.freeze.skip_cap, 1);
+    let old_skip = issue_event(&fixture, "12", CohortIssueEventKind::Skip);
+    let old = fixture.freeze.freeze_digest;
+    write::supersede_measurement_freeze(&fixture.store, "v4 作廢，重新凍結").unwrap();
+    fixture.freeze.rc_build_id = BuildId(Digest([8; 32]));
+    fixture.freeze.freeze_digest = freeze_digest(&fixture.freeze);
+    write::install_measurement_freeze(&fixture.store, &fixture.freeze, 501).unwrap();
+    let evidence = Evidence::new(&fixture);
+    let new_skip = issue_event(&fixture, "13", CohortIssueEventKind::Skip);
+    assert_eq!(old_skip.freeze, old);
+    assert_eq!(new_skip.freeze, fixture.freeze.freeze_digest);
+
+    // 報表 JSON 照列兩筆（契約不變，歷史事件不丟）。
+    let report = fixture.report();
+    assert_eq!(report.freeze, fixture.freeze.freeze_digest);
+    assert_eq!(report.superseded_freezes, [old]);
+    assert_eq!(report.issue_events, [old_skip.clone(), new_skip.clone()]);
+    let blockers = fixture.finalize_refused(&evidence.out);
+    assert!(
+        !blockers.iter().any(|blocker| blocker.starts_with("(h)")),
+        "作廢凍結的 skip 不得計入新凍結的 skip_cap：{blockers:?}"
+    );
+
+    // 文字報表：歷史 skip 列在作廢 cohort 之下，標明不計入；目前凍結的 skip 列在 issue 事件段。
+    let text = fixture.output("text", true);
+    let lines: Vec<&str> = text.lines().collect();
+    let cohort = lines
+        .iter()
+        .position(|line| line.starts_with("- 作廢 cohort：") && line.contains(&old.to_string()))
+        .unwrap_or_else(|| panic!("缺作廢 cohort 列：{text}"));
+    assert!(
+        lines[cohort + 1].contains("owner/repo#12") && lines[cohort + 1].contains("不計入"),
+        "作廢凍結的 skip 須列在該作廢 cohort 之下：{text}"
+    );
+    let section = lines
+        .iter()
+        .position(|line| *line == "### issue 事件")
+        .unwrap_or_else(|| panic!("缺 issue 事件段：{text}"));
+    let current: Vec<&&str> = lines[section + 1..]
+        .iter()
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(current.len(), 1, "issue 事件段只列目前凍結的事件：{text}");
+    assert!(current[0].contains("owner/repo#13"), "{text}");
+
+    // 反例：目前凍結再 skip 一張 → 2 > 1。
+    issue_event(&fixture, "14", CohortIssueEventKind::Skip);
+    let blockers = fixture.finalize_refused(&evidence.out);
+    assert!(
+        blockers.contains(&"(h) skips=2 > 1".to_owned()),
+        "{blockers:?}"
+    );
+}
+
 /// `--out` 所在的 evidence checkout：`docs/m5-exit` 放凍結檔、價格表與 issues 登記（皆照凍結寫出）。
 /// 測試自己的 git：不讀使用者的全域或系統設定。
 struct Evidence {
@@ -8912,6 +8974,45 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
             blockers.iter().any(|b| b.starts_with("(q) F-ISO8")),
             "{blockers:?}"
         );
+    }
+
+    /// M5 出關整合修正包 P8b（R63）：(q) 只認凍結 target repo 的認證並行視窗，且重疊的兩個 job 須屬於該視窗的
+    /// claim。其他 repo 的認證視窗涵蓋目標 repo 的重疊、目標 repo 自己沒有合格視窗 → (q) 擋下。
+    #[test]
+    fn m5_exit_p8b_r63_other_repo_certified_window_does_not_satisfy_q() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert_eq!(
+            acceptance_lock(&fixture, &evidence, &base),
+            Vec::<String>::new(),
+            "目標 repo 的認證視窗：通過"
+        );
+        let is_q = |blocker: &String| blocker.starts_with("(q) F-ISO8");
+
+        // 唯一的認證視窗屬於其他 repo（同一時段、同一組 claim id）。
+        let borrowed = with(&base, |report| {
+            report.parallel_windows[0].repo = "other/repo".into();
+        });
+        let blockers = acceptance_lock(&fixture, &evidence, &borrowed);
+        assert!(blockers.iter().any(is_q), "{blockers:?}");
+
+        // 目標 repo 的同時段視窗未認證，其他 repo 的視窗已認證：仍擋下。
+        let mixed = with(&base, |report| {
+            let mut other = report.parallel_windows[0].clone();
+            other.repo = "other/repo".into();
+            report.parallel_windows[0].certified = false;
+            report.parallel_windows.push(other);
+        });
+        let blockers = acceptance_lock(&fixture, &evidence, &mixed);
+        assert!(blockers.iter().any(is_q), "{blockers:?}");
+
+        // 目標 repo 的認證視窗不含試跑 job 的 claim（視窗識別保留到重疊判定）：擋下。
+        let foreign_claims = with(&base, |report| {
+            report.parallel_windows[0].claims = BTreeSet::from([ClaimId::from("unrelated-root")]);
+        });
+        let blockers = acceptance_lock(&fixture, &evidence, &foreign_claims);
+        assert!(blockers.iter().any(is_q), "{blockers:?}");
     }
 
     /// 修 #6：每路由多 job；草稿須選出每條路由都與不同 UID job 重疊的配對並通過 finalize（R63 放寬後不要求同一瞬間）。

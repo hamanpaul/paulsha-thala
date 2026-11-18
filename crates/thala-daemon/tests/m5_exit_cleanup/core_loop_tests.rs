@@ -103,6 +103,17 @@ fn site() -> Site {
 /// 寫入一張有兩個 Git candidate ref 的 claim，並在 Git 建立這兩個 ref；`closed_at` 有值時以該時刻
 /// 結案（`cancel_claim`，與正式環境撤回相同的入口），`retain_until`＝結案＋`RETENTION_SECS`。
 fn add_claim(site: &Site, name: &str, closed_at: Option<i64>) -> ClaimRefs {
+    add_claim_with(site, name, closed_at, |_, _| {})
+}
+
+/// 同 `add_claim`；`edit` 在寫入 store 之前調整 facts，第二個參數是 `free` 的 candidate id
+/// （P8b：補上產出它的 builder job 的 runtime envelope 與 worktree 登記）。
+fn add_claim_with(
+    site: &Site,
+    name: &str,
+    closed_at: Option<i64>,
+    edit: impl FnOnce(&mut thala_domain::facts::ClaimFacts, &CandidateId),
+) -> ClaimRefs {
     let claim = ClaimId::from(name);
     let base = site
         .repo
@@ -235,6 +246,7 @@ fn add_claim(site: &Site, name: &str, closed_at: Option<i64>) -> ClaimRefs {
             commit: commit.clone(),
         });
     }
+    edit(&mut facts, &free);
     write_claim_facts_fixture(&site.connection, &facts).unwrap();
     if let Some(closed_at) = closed_at {
         thala_store::write::cancel_claim(
@@ -565,4 +577,156 @@ fn m5_r62_repointed_candidate_ref_fails_once_without_deleting_or_retrying() {
         "被改指的 ref 不刪除"
     );
     assert_eq!(registration(&site, &claim.free), None);
+}
+
+/// M5 出關整合修正包 P8b（R62）：claim 已結案、ref 已到期，但產出 `free` 的 builder worktree 仍是
+/// Created（舊 runtime instance 的 job 尚未確認退出，worktree 清理延後）。Core 重啟後 tick 與 daemon 的
+/// worktree 清理交錯執行：Core 必須等 worktree 持久標記刪除後才回收 ref，否則 worktree 清理永遠得到
+/// `OutputNotPreserved`，worktree 與 builder 分支永久殘留，且 exit-gate 看不到。最後 worktree、builder
+/// 分支與 ref 都要正常清掉，exit-gate Pass。
+#[test]
+fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
+    use thala_domain::job::{RuntimeEnvelope, RuntimeInstanceSource};
+    use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+
+    let now = wall_now();
+    let site = site();
+    let old_runtime = thala_store::write::record_runtime_instance(
+        &site.connection,
+        RuntimeInstanceSource::Injected,
+        "r62-p8b-before-restart",
+        unix(now - 3 * RETENTION_SECS),
+    )
+    .unwrap()
+    .runtime_instance_id;
+    let root = Path::new(&site.config.paths.worktree_root);
+    std::fs::create_dir_all(root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let mut builder = None;
+    let claim = add_claim_with(
+        &site,
+        "r62-wt",
+        Some(now - 2 * RETENTION_SECS),
+        |facts, free| {
+            let job = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == free)
+                .and_then(|candidate| candidate.accepted.as_ref())
+                .and_then(|accepted| accepted.by_job.clone())
+                .expect("free candidate 由 builder job 產出");
+            let record = facts
+                .jobs
+                .iter_mut()
+                .find(|record| record.r#ref == job)
+                .expect("builder job");
+            assert_eq!(record.persona, thala_domain::persona::Persona::Builder);
+            record.last_runtime_envelope = Some(RuntimeEnvelope {
+                runtime_instance_id: old_runtime.clone(),
+                pid: 4242,
+                process_start_time: 1,
+                process_group_id: 4242,
+                nonce: "r62-p8b".into(),
+            });
+            let path = root
+                .join(facts.claim.id.as_ref())
+                .join(job.job.as_ref())
+                .join(job.attempt.to_string());
+            let branch = format!("thala/{}/build/{}", facts.claim.id, job.attempt);
+            facts.worktrees.push(WorktreeRecord {
+                intent: WorktreeIntent {
+                    id: thala_domain::ids::WorktreeId(format!("{}@{}", job.job, job.attempt)),
+                    job: job.clone(),
+                    claim: facts.claim.id.clone(),
+                    path: path.to_string_lossy().into_owned(),
+                    branch: Some(thala_domain::ids::BranchName::from(branch.clone())),
+                    temp_ref: None,
+                },
+                events: vec![
+                    (Seq(1), WorktreeEvent::Intended),
+                    (Seq(2), WorktreeEvent::Created),
+                ],
+            });
+            builder = Some((path, branch));
+        },
+    );
+    let (path, branch) = builder.unwrap();
+    site.repo
+        .cli
+        .run_with_timeout(
+            [
+                "worktree",
+                "add",
+                "-b",
+                branch.as_str(),
+                path.to_str().unwrap(),
+                claim.free.commit.as_ref(),
+            ],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    let branch_ref = format!("refs/heads/{branch}");
+    let worktree = |site: &Site| {
+        thala_store::facts::load_claim_facts(&site.connection, &claim.claim)
+            .unwrap()
+            .worktrees
+            .into_iter()
+            .next()
+            .expect("builder worktree 登記")
+    };
+    let reconcile = |site: &Site| {
+        crate::worktree::worktree_reconcile(&site.config, &site.connection, unix(wall_now()))
+    };
+
+    // 停機前：舊 runtime 的 job 尚未確認退出，worktree 清理延後；Core 的 tick 不得先回收 ref。
+    tick(&site, &old_runtime);
+    reconcile(&site);
+    assert!(worktree(&site).is_created(), "舊 runtime 期間 worktree 保留");
+    assert_kept(&site, &claim.free, "worktree 未標記刪除前");
+    assert!(recycle_operations(&site, &claim).is_empty());
+
+    // 停機超過保留期後重啟：新的 runtime instance。Core 的 tick 先跑，仍不得回收。
+    let new_runtime = thala_store::write::record_runtime_instance(
+        &site.connection,
+        RuntimeInstanceSource::Injected,
+        "r62-p8b-after-restart",
+        unix(now),
+    )
+    .unwrap()
+    .runtime_instance_id;
+    assert_ne!(new_runtime, old_runtime);
+    tick(&site, &new_runtime);
+    assert_kept(&site, &claim.free, "重啟後第一個 tick（worktree 仍 Created）");
+    assert!(recycle_operations(&site, &claim).is_empty());
+
+    // daemon 的 worktree 清理：舊 job 已不可能存活、產出 ref 仍在 → 標記刪除並移除目錄。
+    reconcile(&site);
+    let record = worktree(&site);
+    assert!(
+        record.is_deleted(),
+        "worktree 必須能標記刪除（未得到 OutputNotPreserved）：{record:?}"
+    );
+    assert!(!path.exists(), "worktree 目錄已移除");
+
+    // 下一個 tick：worktree 已持久標記刪除 → 回收 ref；builder 分支由既有 DeleteBranch 刪除。
+    tick(&site, &new_runtime);
+    let operations = recycle_operations(&site, &claim);
+    assert_eq!(operations.len(), 1, "{operations:?}");
+    assert_recycled_by(&site, &claim.free, &operations[0]);
+    assert_kept(&site, &claim.kept, "被 evidence 引用");
+    assert_eq!(
+        site.repo.cli.resolve_ref(&branch_ref).unwrap(),
+        None,
+        "builder 分支已刪除"
+    );
+    let (view, verdict) = exit_gate(&site);
+    assert_eq!(verdict, ExitGateVerdict::Pass, "{view:?}");
+    assert_eq!(view.candidate_refs_unaccounted, 0);
+    assert_eq!(view.residual_local_branches, 0);
+    assert_eq!(view.orphan_worktrees, 0);
+
+    // 之後的 tick 與清理不再新增操作。
+    tick(&site, &new_runtime);
+    reconcile(&site);
+    assert_eq!(recycle_operations(&site, &claim), operations);
 }

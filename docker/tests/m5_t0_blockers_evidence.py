@@ -292,15 +292,17 @@ class EvidenceCase(SnapshotCase):
             at = summary["window_ms"][0]
             if any(row["window_ms"][0] <= at <= row["window_ms"][1] for row in summary["jobs"]):
                 raise BlockerError("container-only negative event needs a pre-job trial boundary")
+            # M5 出關整合修正包 P8a（owner R84）：模型外連只揭露、不擋 (t)；容器層的反例改用仍阻擋的
+            # host 保護類目標（docker API 埠 2376、沒有 daemon 探針樣本）。
             event = {"observed_unix_ms": at, "container_addr": "192.0.2.2:59999",
-                     "remote_addr": "198.51.100.99:443", "proto": "tcp", "sni": "t0-forbidden.invalid",
+                     "remote_addr": "198.51.100.99:2376", "proto": "tcp", "sni": None,
                      "dns_qname": None, "session": SOURCE}
             (self.out / "egress/t0-negative.jsonl").write_text(json.dumps(event) + "\n")
             self.draft()
             verdicts = read(self.out / "egress/summary.json")["container"]
             if not any(isinstance(v, dict) and "violation" in v for v in verdicts):
                 raise BlockerError(f"raw negative event did not produce Violation: {verdicts}")
-            return ["(t) F-EGR13 container egress evidence is not Clean or does not match"]
+            return ["(t) F-EGR13 容器層 host 保護違規（docker API）：198.51.100.99:2376"]
         if key.startswith("u-"):
             group = self.out / "control-group"
             if key == "u-samples":

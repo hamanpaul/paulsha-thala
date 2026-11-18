@@ -480,14 +480,15 @@ fn trial_evidence_blockers(
                 protected.join(", ")
             ));
         } else {
+            // 訊息沿用 R84 之前的字面（T0 blocker 證據腳本逐字比對）；證據缺漏、摘要不符等都走這裡。
             blockers.push(format!(
-                "(t) job {}@{} egress evidence is missing, blocking or does not match",
+                "(t) job {}@{} egress evidence is not Clean or does not match",
                 job.job.job, job.job.attempt
             ));
         }
     }
     if !required.is_subset(&evidenced_routes) {
-        blockers.push("(q) F-EGR9 missing trial harness egress evidence".into());
+        blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
     }
     let mut container = trial_sampler::container_egress_verdict(
         connection,
@@ -517,8 +518,7 @@ fn trial_evidence_blockers(
     {
         if protected.is_empty() {
             blockers.push(
-                "(t) F-EGR13 container egress evidence is missing, blocking or does not match"
-                    .into(),
+                "(t) F-EGR13 container egress evidence is not Clean or does not match".into(),
             );
         } else {
             blockers.push(format!(

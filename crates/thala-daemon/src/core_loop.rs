@@ -10743,3 +10743,10 @@ mod m5_wp14_tests;
 #[cfg(test)]
 #[path = "../tests/m5_exit_cleanup/core_loop_tests.rs"]
 mod m5_exit_cleanup_tests;
+
+/// M5 出關整合修正包 P9（R75 #08）：integration Fail 之後，builder 的 process tree 已結束、harvest
+/// 尚未收取時，Core tick 不得先派下一個 builder attempt。本體在 `tests/m5_exit_p9/core_loop_tests.rs`，
+/// 直接驅動私有的 `process_claim`。
+#[cfg(test)]
+#[path = "../tests/m5_exit_p9/core_loop_tests.rs"]
+mod m5_exit_p9_tests;

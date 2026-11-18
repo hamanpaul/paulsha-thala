@@ -4376,12 +4376,20 @@ fn find_producers_inner(
                             reason: stage_reason_for_facts(facts, reconciled, &stage.id),
                         });
                     } else if let Some(stage) = builder_stage(plan) {
+                        // M5 出關 P9（R75 #08）：上一個 builder attempt 仍在跑（含 process tree 已結束、
+                        // harvest 尚未收取）時等它收取，與 `producers_for_criterion` 的 builder 一致；
+                        // 收取後才能判斷是否無變更而重跑 gate，不再先派下一個 builder attempt。
+                        let reason = if stage_running_current(facts, reconciled, &stage.id) {
+                            ProduceReason::AlreadyRunning
+                        } else {
+                            ProduceReason::IntegrationRepair {
+                                evidence: evidence.clone(),
+                            }
+                        };
                         producers.push(Producer::Stage {
                             stage: stage.id.clone(),
                             input: StageInput::ShipCandidate,
-                            reason: ProduceReason::IntegrationRepair {
-                                evidence: evidence.clone(),
-                            },
+                            reason,
                         });
                     }
                 }
@@ -6952,17 +6960,23 @@ fn producers_for_criterion(
     }
 }
 
+/// 該 stage 是否有 current、仍 Launched 且輸入仍有效的 job（`reconciled.running_current`）。
+/// process tree 已結束但 harvest 尚未收取的 job 仍在其中。
+fn stage_running_current(facts: &ClaimFacts, reconciled: &Reconciled, stage: &StageId) -> bool {
+    reconciled.running_current.iter().any(|reference| {
+        facts
+            .jobs
+            .iter()
+            .any(|job| job.r#ref == *reference && job.stage == *stage)
+    })
+}
+
 fn stage_reason_for_facts(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     stage: &StageId,
 ) -> ProduceReason {
-    if reconciled.running_current.iter().any(|reference| {
-        facts
-            .jobs
-            .iter()
-            .any(|job| job.r#ref == *reference && job.stage == *stage)
-    }) {
+    if stage_running_current(facts, reconciled, stage) {
         return ProduceReason::AlreadyRunning;
     }
     let fallback = match latest_stage_failure(facts, stage) {

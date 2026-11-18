@@ -25,7 +25,7 @@ use thala_domain::job::{
 };
 use thala_domain::next_step::{
     derive_next_step, BlockedReason, CriterionVerdict, Derivation, GitOperationIntent, NextAction,
-    NextStep, ProduceReason, Producer,
+    NextStep, ProduceReason, Producer, Question, WaitingCondition,
 };
 use thala_domain::persona::Persona;
 use thala_domain::plan::StageInput;
@@ -34,7 +34,7 @@ use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
     assert_both_paths, assert_both_paths_with_git, builder_model, facts_git_for_test,
-    reviewer_model, ClaimFactsBuilder,
+    normalize_placeholder_gate_sources, reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -666,4 +666,307 @@ fn m5_exit_b01_integration_fail_then_unchanged_builder_reruns_integration_gate_t
         binding.integration_evidence(),
         std::slice::from_ref(&passed)
     );
+}
+
+// ---- P9：integration Fail 之後，上一個 builder attempt 尚未收取（R75 #08）----
+//
+// R75 彩排（image thala-rc:cab6042）#08 的實際序列：integration gate@1 的 Fail evidence 序號 364；
+// build@3 的 process tree 在 391 結束，Core 在 393 就派了 build@4，build@3 的 harvest（401～414，
+// CandidateNotRetained 413）晚於派工。之後 build@4／@5 同樣在 process tree 結束後、harvest 之前被派出
+// （431→433、471→473），最新的 builder attempt 永遠還在跑，R61 的 gate 重跑條件一次都沒成立，最後
+// build 重試上限 4 耗盡。根因是 integration Fail 分支的 builder producer 固定帶 `IntegrationRepair`，
+// 沒有像 `producers_for_criterion` 一樣在 builder 仍在跑時給 `AlreadyRunning`；store 的
+// `StageOccupied` 只擋到 process tree 結束為止。
+
+const P9_SHIP_BUILDER_JOB: &str = "job-build-1";
+
+/// #08 的形狀：ship candidate 已建立、沒有 FinalApproval（R75 的 #08 尚未核准），並發上限與 R75 授權
+/// 相同（global 4、每個 subscription 3），仍在跑的 builder 不會讓派工落到 `AgentCapacity`。
+fn p9_integration_fixture(claim: &str) -> (ClaimFacts, SimGit, ShipCandidate) {
+    let (mut facts, git, ship) = integration_fixture(claim);
+    facts
+        .decisions
+        .retain(|decision| !matches!(decision.kind, DecisionKind::FinalApproval(_)));
+    facts.authorization.max_concurrent_jobs_global = 4;
+    facts.authorization.max_concurrent_jobs_per_subscription = 3;
+    (facts, git, ship)
+}
+
+/// pure 路徑（可自訂 evidence 序號）；gate source 佔位 tip 比照 `assert_both_paths_with_git` 正規化。
+fn p9_derive(facts: &ClaimFacts, git: &SimGit) -> NextStep {
+    let facts = normalize_placeholder_gate_sources(facts, Some(git));
+    continue_step(derive_next_step(&facts, git, &DeterministicFallback))
+}
+
+/// builder stage 的第 `attempt` 次修復已派出且仍 Launched（尚未收取，也還沒有結果與 decision）。
+fn add_running_builder_attempt(
+    facts: &mut ClaimFacts,
+    attempt: u32,
+    ship: &ShipCandidate,
+) -> JobRef {
+    let job_ref = JobRef {
+        job: JobId::from(P9_SHIP_BUILDER_JOB),
+        attempt,
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: format!("p9-builder-runtime-{attempt}"),
+        pid: 9100 + u64::from(attempt),
+        process_start_time: 91,
+        process_group_id: 9100 + u64::from(attempt),
+        nonce: format!("p9-builder-{attempt}"),
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: StageId::from(BUILD),
+        persona: Persona::Builder,
+        agent_model: builder_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: build_stage_digest(facts),
+        input: InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: Some(ship.id.clone()),
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: BTreeMap::new(),
+        },
+        reservation: ReservationId::from(format!("reservation-p9-build-{attempt}")),
+        generation: 1,
+        state: JobState::Launched(envelope.clone()),
+        last_runtime_envelope: Some(envelope),
+        current: true,
+    });
+    job_ref
+}
+
+/// harvest 收取仍在跑的 builder attempt：Applied＋Completed，沒有新 commit，記 `CandidateNotRetained`。
+fn harvest_unchanged_builder(facts: &mut ClaimFacts, job_ref: &JobRef, decision_seq: u64) {
+    let job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| &job.r#ref == job_ref)
+        .expect("the running builder attempt exists");
+    job.state = JobState::Terminal { collected: true };
+    let job = job.clone();
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: job
+                .last_runtime_envelope
+                .as_ref()
+                .unwrap()
+                .runtime_instance_id
+                .clone(),
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"summary": "integration 失敗是時序偶發，不需修改"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(decision_seq + 1),
+        terminal_exit: Some(0),
+    });
+    facts.decisions.push(Decision {
+        id: DecisionId::from(format!("p9-not-retained-{}", job_ref.attempt)),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from(format!("p9-launch-commit-{}", job_ref.attempt)),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("builder 輸出未保留為 candidate").unwrap(),
+        },
+        seq: Seq(decision_seq),
+    });
+}
+
+fn waits_on(step: &NextStep, job: &JobRef) -> bool {
+    step.actions().iter().any(|action| {
+        matches!(action, NextAction::Waiting(WaitingCondition::RunningJob(running)) if running == job)
+    })
+}
+
+#[test]
+fn m5_exit_p9_integration_fail_waits_for_unharvested_builder_then_reruns_gate() {
+    let (mut facts, git, ship) = p9_integration_fixture("claim-p9-integration");
+    let failed = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p9-integration-fail",
+        1,
+        flaky_gate_failure(),
+    );
+
+    // build@2（IntegrationRepair）已派出，process tree 已結束但 harvest 尚未收取（R75：391～401）。
+    // 修正前這個 tick 會派 build@3（R75：393 派出 build@4）；修正後等 build@2 收取。
+    let running = add_running_builder_attempt(&mut facts, 2, &ship);
+    let waiting = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert!(
+        ready_stages(&waiting).is_empty(),
+        "an unharvested builder must not get a successor attempt: {waiting:#?}"
+    );
+    assert!(
+        waits_on(&waiting, &running),
+        "Core waits for the running builder: {waiting:#?}"
+    );
+
+    // harvest 收取 build@2：無變更（CandidateNotRetained 晚於 integration Fail）→ 重跑同一個 ship 的 integration gate。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    harvest_unchanged_builder(&mut facts, &running, decision_seq);
+    let rerun = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(INTEGRATION_GATE)],
+        "{rerun:#?}"
+    );
+    assert!(rerun.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(INTEGRATION_GATE)
+                && job.input.ship_candidate_input == Some(ship.id.clone())
+    )));
+    assert!(rerun.trace.criteria.iter().any(|evaluation| {
+        evaluation.id == AcceptanceCriterionId::from("AC-3")
+            && matches!(&evaluation.verdict, CriterionVerdict::Failed { evidence, .. } if evidence == &failed)
+    }));
+
+    // 重跑通過（id 刻意排在 Fail 之前，順序只能由 evidence 序號決定）：AC-3 成立，沒有 FinalApproval → 問 FinalApproval。
+    let passed = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p9-a-integration-rerun-pass",
+        2,
+        EvidenceVerdict::Pass,
+    );
+    let approval = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert!(approval.trace.criteria.iter().any(|evaluation| {
+        evaluation.id == AcceptanceCriterionId::from("AC-3")
+            && matches!(&evaluation.verdict, CriterionVerdict::Satisfied { evidence } if evidence == &passed)
+    }));
+    assert!(
+        approval.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::FinalApproval(id)) if id == &ship.id
+        )),
+        "a passing integration rerun reaches FinalApproval: {approval:#?}"
+    );
+    assert!(ready_stages(&approval).is_empty(), "{approval:#?}");
+}
+
+#[test]
+fn m5_exit_p9_r75_hot_upgrade_mid_flight_waits_for_running_builder_then_reruns_gate() {
+    // 熱升級時 #08 的形狀：build@2 已收取且無變更，但 build@3 已在修正前被派出、仍在跑（R75：414 的 build@4）。
+    let (mut facts, git, ship) = p9_integration_fixture("claim-p9-mid-flight");
+    add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p9-mid-integration-fail",
+        1,
+        flaky_gate_failure(),
+    );
+    let earlier = add_running_builder_attempt(&mut facts, 2, &ship);
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    harvest_unchanged_builder(&mut facts, &earlier, decision_seq);
+    let running = add_running_builder_attempt(&mut facts, 3, &ship);
+
+    let step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert!(ready_stages(&step).is_empty(), "{step:#?}");
+    assert!(waits_on(&step, &running), "{step:#?}");
+
+    harvest_unchanged_builder(&mut facts, &running, decision_seq + 10);
+    let rerun = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(INTEGRATION_GATE)],
+        "{rerun:#?}"
+    );
+}
+
+#[test]
+fn m5_exit_p9_running_builder_at_retry_limit_waits_then_allows_last_integration_rerun() {
+    // R75 #08 的最後一段（494）：build 重試數已達上限，而修正前多派的 builder 仍在跑時，Core 直接判
+    // RetryExhausted。修正後先等它收取；無變更時 integration gate 還有一次重跑，重跑再 Fail 才耗盡。
+    let (mut facts, git, ship) = p9_integration_fixture("claim-p9-retry-limit");
+    facts.authorization.retry_limit = 1;
+    let failed = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p9-limit-integration-fail",
+        1,
+        flaky_gate_failure(),
+    );
+    let earlier = add_running_builder_attempt(&mut facts, 2, &ship);
+    harvest_unchanged_builder(&mut facts, &earlier, 200);
+    let running = add_running_builder_attempt(&mut facts, 3, &ship);
+    set_evidence_seq(&mut facts, &[(&failed, 100)]);
+
+    let step = p9_derive(&facts, &git);
+    assert_eq!(
+        step.trace
+            .reconciled
+            .retry_counts
+            .get(&StageId::from(BUILD)),
+        Some(&1),
+        "{step:#?}"
+    );
+    assert!(waits_on(&step, &running), "{step:#?}");
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, NextAction::Blocked { .. })),
+        "a running builder is waited for, not reported as exhausted: {step:#?}"
+    );
+
+    harvest_unchanged_builder(&mut facts, &running, 210);
+    let rerun = p9_derive(&facts, &git);
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(INTEGRATION_GATE)],
+        "{rerun:#?}"
+    );
+
+    let refail = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p9-limit-integration-refail",
+        2,
+        flaky_gate_failure(),
+    );
+    set_evidence_seq(&mut facts, &[(&refail, 300)]);
+    let exhausted = p9_derive(&facts, &git);
+    assert!(
+        exhausted.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::RetryExhausted(stage)
+            } if stage == &StageId::from(BUILD)
+        )),
+        "{exhausted:#?}"
+    );
+    assert!(ready_stages(&exhausted).is_empty(), "{exhausted:#?}");
 }

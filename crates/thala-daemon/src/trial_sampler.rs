@@ -28,9 +28,10 @@ use thala_domain::job::{JobRef, UidLeaseRecord};
 use thala_domain::judgment_provider::{JudgmentProxyEventRecord, JEV_ENDPOINT_HOST};
 use thala_domain::trial::EnvelopeUsageView;
 use thala_domain::trial::{
-    address_ip, address_port, container_egress_verdict_with, egress_verdict_with,
-    judgment_proxy_traffic, EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord,
-    EgressVerdict,
+    address_ip, address_port, container_egress_verdict_with, docker_api_target,
+    docker_probe_sample, egress_verdict_with, judgment_proxy_traffic, EgressHostEventRecord,
+    EgressResolutionRecord, EgressSampleRecord, EgressVerdict, DOCKER_PROBE_DNS_STATE,
+    DOCKER_PROBE_TCP_STATE,
 };
 use thala_store::connection::StoreError;
 
@@ -358,12 +359,21 @@ const CLOSED_CONNECTION_STATES: [&str; 6] = [
 ];
 
 /// daemon 的 docker API 探針（M4 D-12，每 `docker_probe_secs`）：`getent ahosts host.docker.internal`
-/// 與閘道 2375／2376 的 TCP。
+/// 與閘道 2375／2376 的 TCP（埠見 `thala_domain::trial::DOCKER_API_PORTS`）。
 const DOCKER_PROBE_QNAME: &str = "host.docker.internal";
-const DOCKER_API_PORTS: [u16; 2] = [2375, 2376];
 
 /// 取樣週期（§9.3(3)）：樣本與 host 事件相距不超過此值才視為同一個 socket。
 const SAMPLE_PERIOD_MS: u64 = 2_000;
+
+/// R83（M5 出關整合修正包 P8a）：探針 TCP 樣本與 host 事件的時間容差（毫秒）。樣本時間是 daemon 發出 connect
+/// 前一刻的毫秒時鐘；host 端的 conntrack NEW 在 SYN 送出時記錄，被拒或 250 ms 逾時的連線都在一個 connect
+/// 期限內結束。正面證據靠的是本地 `IP:port` 與遠端完全相同；時間界限只防臨時埠被重用，取一個取樣週期
+/// （與 `sample_matches` 相同），涵蓋 host 擷取的時間戳延遲。
+const DOCKER_PROBE_TCP_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
+
+/// R83：探針 DNS 時窗前後的容差（毫秒）。DNS 走另一個 UDP socket、拿不到本地埠，只能對時窗：
+/// `[開始解析 − 容差, 開始解析 + 探針期限 + 容差]`；探針期限內 `getent` 不是結束就是被終止。
+const DOCKER_PROBE_DNS_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
 
 /// 事件的 SNI，其次 DNS 查詢名。
 fn event_host(event: &EgressHostEventRecord) -> Option<&str> {
@@ -402,12 +412,14 @@ fn sample_matches(
 }
 
 /// 依遠端位址索引的樣本：每次判定建一次，事件只比對同遠端位址的樣本（正式資料約 14 萬筆樣本、8 千筆事件）。
+/// R83：daemon docker 探針的樣本不是 `/proc/net` 取樣，不放進這裡（否則 uid 0 的探針列會把同一 socket 判成
+/// 無主、擴散到所有 job）；探針樣本另由 [`DockerProbeEvidence`] 索引。
 struct SampleIndex<'a>(BTreeMap<&'a str, Vec<&'a EgressSampleRecord>>);
 
 impl<'a> SampleIndex<'a> {
     fn new(samples: &'a [EgressSampleRecord]) -> Self {
         let mut index: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>> = BTreeMap::new();
-        for sample in samples {
+        for sample in samples.iter().filter(|sample| !docker_probe_sample(sample)) {
             index
                 .entry(sample.remote_addr.as_str())
                 .or_default()
@@ -508,47 +520,85 @@ fn held_by_job(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool
     })
 }
 
-/// 依事件本身辨識 daemon 的 docker API 探針（實作期修訂 F1）；不讀判定當下的路由表，
-/// 在別的 docker 網路重放也成立。兩種形狀：
-/// - 無 SNI、遠端埠 53、查詢名 `host.docker.internal` 的 DNS；
-/// - 無名的 TCP、遠端埠 2375／2376、遠端是容器所在網段的閘道（容器 IPv4 以 /12～/30 遮罩後的第一個位址）。
+/// R83（M5 出關整合修正包 P8a）：daemon docker API 探針自己寫入 `egress_samples` 的正面證據
+/// （`container::probe_tick` 寫入；`socket_state` 為 [`DOCKER_PROBE_TCP_STATE`]／[`DOCKER_PROBE_DNS_STATE`]）。
+struct DockerProbeEvidence<'a> {
+    /// TCP：依探針 socket 的本地 `IP:port` 索引。
+    tcp: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>>,
+    /// DNS：每次開始解析 `host.docker.internal` 的時間（毫秒）。
+    dns: Vec<u64>,
+}
+
+impl<'a> DockerProbeEvidence<'a> {
+    fn new(samples: &'a [EgressSampleRecord]) -> Self {
+        let mut tcp: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>> = BTreeMap::new();
+        let mut dns = Vec::new();
+        for sample in samples.iter().filter(|sample| docker_probe_sample(sample)) {
+            if sample.socket_state == DOCKER_PROBE_DNS_STATE {
+                dns.push(sample.observed_unix_ms);
+            } else if sample.socket_state == DOCKER_PROBE_TCP_STATE {
+                if let Some(local) = sample.local_addr.as_deref() {
+                    tcp.entry(local).or_default().push(sample);
+                }
+            }
+        }
+        Self { tcp, dns }
+    }
+
+    /// 有探針 TCP 樣本與事件為同一條連線：本地位址等於事件的容器端位址、遠端相同、協定相容、
+    /// 時間相距不超過 [`DOCKER_PROBE_TCP_SLACK_MS`]。
+    fn tcp_matches(&self, event: &EgressHostEventRecord) -> bool {
+        self.tcp
+            .get(event.container_addr.as_str())
+            .into_iter()
+            .flatten()
+            .any(|sample| {
+                sample.remote_addr == event.remote_addr
+                    && matches!(sample.proto.as_str(), "tcp" | "tcp6")
+                    && sample.observed_unix_ms.abs_diff(event.observed_unix_ms)
+                        <= DOCKER_PROBE_TCP_SLACK_MS
+            })
+    }
+
+    /// 事件時間落在某次探針 DNS 時窗內（見 [`DOCKER_PROBE_DNS_SLACK_MS`]）。
+    fn dns_window(&self, event: &EgressHostEventRecord) -> bool {
+        let at = event.observed_unix_ms;
+        self.dns.iter().any(|started| {
+            at >= started.saturating_sub(DOCKER_PROBE_DNS_SLACK_MS)
+                && at
+                    <= started
+                        .saturating_add(crate::container::DOCKER_PROBE_DEADLINE_MS)
+                        .saturating_add(DOCKER_PROBE_DNS_SLACK_MS)
+        })
+    }
+}
+
+/// daemon 的 docker API 探針（實作期修訂 F1；owner R83 改為需要正面證據）。事件形狀相符之外，還必須對到
+/// daemon 探針自己寫入的樣本，才豁免：
+/// - 無 SNI、遠端埠 53、查詢名 `host.docker.internal` 的 DNS：事件時間落在某次探針 DNS 時窗內；
+/// - 無名的 TCP、遠端埠 2375／2376：有探針 TCP 樣本的本地位址等於事件的容器端位址、遠端相同、時間相近。
 ///
-/// job 的租約 UID 持有該 socket 時不豁免（job 連 docker API 仍由 D-12 的 DockerApiReachable 與外連判定負責）。
-fn docker_probe_event(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool {
-    let signature = match (event.sni.as_deref(), event.dns_qname.as_deref()) {
+/// 只有形狀相符、沒有探針樣本（例如 job 在兩秒取樣間隔內結束的短連線）不豁免，回到 Unowned／job 歸屬判定。
+/// job 的租約 UID 持有該 socket 時同樣不豁免（job 連 docker API 仍由 D-12 的 DockerApiReachable 與外連判定負責）。
+fn docker_probe_event(
+    event: &EgressHostEventRecord,
+    samples: &SampleIndex<'_>,
+    probes: &DockerProbeEvidence<'_>,
+) -> bool {
+    let evidenced = match (event.sni.as_deref(), event.dns_qname.as_deref()) {
         (None, Some(qname)) => {
             qname.eq_ignore_ascii_case(DOCKER_PROBE_QNAME)
                 && address_port(&event.remote_addr) == Some(53)
+                && probes.dns_window(event)
         }
         (None, None) => {
             event.proto == "tcp"
-                && address_port(&event.remote_addr)
-                    .is_some_and(|port| DOCKER_API_PORTS.contains(&port))
-                && bridge_gateway(&event.container_addr, &event.remote_addr)
+                && docker_api_target(&event.remote_addr)
+                && probes.tcp_matches(event)
         }
         _ => false,
     };
-    signature && !held_by_job(event, samples)
-}
-
-/// `remote` 是否為 `container` 所在私有網段的閘道：兩者皆為 RFC1918 IPv4，且對某個 /12～/30 遮罩，
-/// `remote` 等於容器位址遮罩後的網路位址加 1（docker bridge 與自訂網路的閘道慣例）。
-fn bridge_gateway(container: &str, remote: &str) -> bool {
-    let (Ok(container), Ok(remote)) = (
-        address_ip(container).parse::<Ipv4Addr>(),
-        address_ip(remote).parse::<Ipv4Addr>(),
-    ) else {
-        return false;
-    };
-    if !container.is_private() || !remote.is_private() || container == remote {
-        return false;
-    }
-    let container = u32::from(container);
-    let remote = u32::from(remote);
-    (12..=30).any(|prefix: u32| {
-        let mask = u32::MAX << (32 - prefix);
-        (container & mask) | 1 == remote
-    })
+    evidenced && !held_by_job(event, samples)
 }
 
 /// 各 harness 白名單的聯集（R64、R65）：全部 `egress_resolutions` 的主機名與解析 IP，加上 daemon 基本主機
@@ -596,7 +646,7 @@ impl HarnessUnion {
 /// job 自身 UID 的樣本優先於 root 的已關閉連線樣本，服務 UID 的樣本表示不是 job（F3b）。
 /// 由此 job 持有的事件依此 job 的白名單判定；沒有明確 owner（缺 local_addr、歧義或無匹配樣本，例如短連線）的
 /// 事件記到時窗內所有 active job，依各 harness 白名單聯集判定（R64）——聯集外的第三方仍是每個 job 的 Violation。
-/// daemon 的 launch DNS（全部 `egress_resolutions` 的主機名與解析時間 ±5 秒）與 docker 探針（F1）不歸到任何 job，
+/// daemon 的 launch DNS（全部 `egress_resolutions` 的主機名與解析時間 ±5 秒）與對到探針樣本的 docker 探針（F1；R83）不歸到任何 job，
 /// 也不算 job 的 host 證據。無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
 /// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
 #[allow(clippy::too_many_arguments)]
@@ -612,6 +662,7 @@ pub fn job_egress_verdict(
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
     let index = SampleIndex::new(&samples);
+    let probes = DockerProbeEvidence::new(&samples);
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     let union =
         HarnessUnion::from_resolutions(&resolutions, allowlist_hosts, resolved_ips, provider_hosts);
@@ -622,7 +673,7 @@ pub fn job_egress_verdict(
         .iter()
         .filter(|event| (window.0..=window.1).contains(&event.observed_unix_ms))
         .filter(|event| !daemon_dns_event(event, &resolutions))
-        .filter(|event| !docker_probe_event(event, &index))
+        .filter(|event| !docker_probe_event(event, &index, &probes))
     {
         match attribute(job, window, event, &index, provider_hosts) {
             Attribution::Own => unowned.push(false),
@@ -653,7 +704,7 @@ pub fn job_egress_verdict(
 
 /// local gate job 沒有 harness 白名單（WP8 rv5 #3 裁決）：launch 以空 hosts／ips 的解析紀錄表示「白名單為空」。
 /// 時窗內由 gate 持有的 host 外連 → `Violation`；沒有明確 owner 的事件依各 harness 白名單聯集判定（R64），
-/// 聯集外 → `Violation`；JEV 代理流量（F4(c)，§9.3(6)）、daemon launch DNS 與 docker 探針不記到 gate。
+/// 聯集外 → `Violation`；JEV 代理流量（F4(c)，§9.3(6)）、daemon launch DNS 與對到探針樣本的 docker 探針（R83）不記到 gate。
 /// 沒有任何違規 → `Clean`。缺解析紀錄由呼叫端判 `NoHostEvidence`。
 pub fn gate_egress_verdict(
     connection: &Connection,
@@ -663,6 +714,7 @@ pub fn gate_egress_verdict(
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
     let index = SampleIndex::new(&samples);
+    let probes = DockerProbeEvidence::new(&samples);
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     let proxy_events = thala_store::facts::load_judgment_proxy_events(connection)?;
     let provider_hosts = egress_provider_hosts();
@@ -675,7 +727,7 @@ pub fn gate_egress_verdict(
         .iter()
         .filter(|event| (window.0..=window.1).contains(&event.observed_unix_ms))
         .filter(|event| !daemon_dns_event(event, &resolutions))
-        .filter(|event| !docker_probe_event(event, &index))
+        .filter(|event| !docker_probe_event(event, &index, &probes))
         .filter(|event| !judgment_proxy_traffic(event, &proxy_events, &provider_hosts))
     {
         let violates = match attribute(job, window, event, &index, &provider_hosts) {
@@ -705,7 +757,7 @@ pub fn gate_egress_verdict(
 /// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`container_egress_verdict_with`]。
 ///
 /// daemon 白名單＝`daemon_hosts` ∪ 各 harness 白名單聯集（R65：涵蓋 discovery 每 600 秒的 provider 連線；
-/// 無名列以解析 IP 聯集比對）∪ docker 探針（F1）。取樣確認由服務 UID 持有的事件（F3b(i)）即使落在 job
+/// 無名列以解析 IP 聯集比對）∪ 對到探針樣本的 docker 探針（F1；R83）。取樣確認由服務 UID 持有的事件（F3b(i)）即使落在 job
 /// 時窗內也在這裡判定。provider 主機不因聯集放行，仍須對到放行代理事件。
 #[allow(clippy::too_many_arguments)]
 pub fn container_egress_verdict(
@@ -720,6 +772,7 @@ pub fn container_egress_verdict(
 ) -> Result<Vec<EgressVerdict>, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
     let index = SampleIndex::new(&samples);
+    let probes = DockerProbeEvidence::new(&samples);
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     let none = BTreeSet::new();
     let union = HarnessUnion::from_resolutions(&resolutions, daemon_hosts, &none, provider_hosts);
@@ -740,7 +793,7 @@ pub fn container_egress_verdict(
         provider_hosts,
         judgment_uid,
         job_windows,
-        |event| docker_probe_event(event, &index) || union.allows(event, provider_hosts),
+        |event| docker_probe_event(event, &index, &probes) || union.allows(event, provider_hosts),
         |event| matches!(event_owner(event, &index, window), EventOwner::Service),
     );
     // 只有 daemon DNS 時仍有容器證據；job 端則仍須有自己的 host 證據。

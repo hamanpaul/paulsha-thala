@@ -5947,6 +5947,260 @@ mod finalize_fixture_tests {
         }
     }
 
+    /// 讀回 fixture 的 host 事件。
+    fn host_events(evidence: &Evidence) -> Vec<thala_domain::trial::EgressHostEventRecord> {
+        std::str::from_utf8(&evidence.read("host-egress/t2.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn write_host_events(evidence: &Evidence, events: &[thala_domain::trial::EgressHostEventRecord]) {
+        evidence.write_bytes(
+            "host-egress/t2.jsonl",
+            events
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap() + "\n")
+                .collect::<String>()
+                .as_bytes(),
+        );
+    }
+
+    /// 以正式 `report --evidence-draft`（與 finalize 同源）重算摘要，換掉手寫的 `egress/summary.json`；
+    /// 回傳草稿的 stdout 與摘要。
+    fn redraft_summary(
+        fixture: &Fixture,
+        evidence: &Evidence,
+        name: &str,
+    ) -> (String, serde_json::Value) {
+        let draft = evidence.home.join(name);
+        let output = draft_run(fixture, &draft, &evidence.out.join("host-egress"));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::copy(
+            draft.join("egress/summary.json"),
+            evidence.out.join("egress/summary.json"),
+        )
+        .unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            evidence_json(evidence, "egress/summary.json"),
+        )
+    }
+
+    fn summary_row<'a>(summary: &'a serde_json::Value, job: &str) -> &'a serde_json::Value {
+        summary["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["job"]["job"] == job)
+            .unwrap()
+    }
+
+    /// M5 出關整合修正包 P8a（owner R84）：模型外連（job 與容器層、不含 docker API 目標的 Violation）不擋定稿鎖
+    /// (t)，也不讓 (q) 的路由外連證據失效；evidence-draft、正式入口 `trial egress-verdict` 與定稿都把它列為揭露。
+    /// 正式入口先寫入的歷史判定（job suspect、容器層 Violation）同樣只揭露。摘要與重算不符仍擋（證據完整性）。
+    #[test]
+    fn m5_p8a_r84_model_egress_is_disclosed_not_blocking_finalize() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let installed = facts::load_active_measurement_freeze(&fixture.store)
+            .unwrap()
+            .unwrap()
+            .1;
+        let mut events = host_events(&evidence);
+        // job：acceptance-0 自己持有的 socket 帶第三方 SNI → 依該 job 白名單判 Violation。
+        events[0].sni = Some("third-party.example".into());
+        // 容器層：凍結後、所有 job 時窗外、無人持有的白名單外連線。
+        let mut outside = events[1].clone();
+        outside.observed_unix_ms = installed * 1000 + 100_000;
+        outside.container_addr = "10.0.0.2:49001".into();
+        outside.sni = Some("outside-job.example".into());
+        events.push(outside);
+        write_host_events(&evidence, &events);
+        let (draft_stdout, summary) = redraft_summary(&fixture, &evidence, "draft-r84-model");
+        assert_eq!(
+            summary_row(&summary, "acceptance-0")["verdict"]["violation"]["hosts"],
+            serde_json::json!(["third-party.example"])
+        );
+        assert_eq!(
+            summary["container"][0]["violation"]["hosts"],
+            serde_json::json!(["outside-job.example"])
+        );
+
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(blockers.is_empty(), "R84：模型外連不擋定稿 {blockers:?}");
+
+        assert!(
+            draft_stdout.contains("揭露 (t)：job acceptance-0@1：外連")
+                && draft_stdout.contains("third-party.example"),
+            "{draft_stdout}"
+        );
+        assert!(
+            draft_stdout.contains("揭露 (t)：容器層：外連")
+                && draft_stdout.contains("outside-job.example"),
+            "{draft_stdout}"
+        );
+        assert!(!draft_stdout.contains("阻擋 (t)"), "{draft_stdout}");
+
+        // 正式入口：退出碼不變（非 Clean 仍是 3），輸出分開列 disclosed／blocking，並寫入歷史判定。
+        let input = serde_json::json!({"session": "t2", "events": events}).to_string();
+        let output = fixture.run_cli(&["trial", "egress-verdict"], false, Some(input.as_bytes()));
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["blocking"], serde_json::json!([]), "{report}");
+        let disclosed = report["disclosed"].to_string();
+        assert!(
+            disclosed.contains("third-party.example") && disclosed.contains("outside-job.example"),
+            "{report}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("只有揭露的模型外連"),
+            "{output:?}"
+        );
+        let rows = facts::load_egress_verdicts(&fixture.store, Some("t2")).unwrap();
+        assert!(
+            rows.iter().any(|row| row.egress_suspect
+                && matches!(row.verdict, thala_domain::trial::EgressVerdict::Violation { .. })),
+            "{rows:?}"
+        );
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(blockers.is_empty(), "歷史中的模型外連只揭露 {blockers:?}");
+
+        // 證據完整性：摘要宣稱 Clean、重算是 Violation → 仍擋 (t)，該路由也不算 (q) 證據。
+        let mut forged = summary.clone();
+        for row in forged["jobs"].as_array_mut().unwrap() {
+            if row["job"]["job"] == "acceptance-0" {
+                row["verdict"] = serde_json::json!("clean");
+            }
+        }
+        evidence.write("egress/summary.json", &forged);
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 't') && has(&blockers, 'q'), "{blockers:?}");
+    }
+
+    /// R84：docker API（遠端 2375／2376）屬 host 保護，job 持有、容器層無主或只在歷史判定中出現，都仍擋 (t)；
+    /// 證據缺漏（NoSamples）也仍擋。
+    #[test]
+    fn m5_p8a_r84_docker_api_egress_still_blocks_finalize() {
+        // job 自己持有連到 docker API 的 socket，摘要與重算相符。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let mut events = host_events(&evidence);
+        let mut docker = events[0].clone();
+        docker.container_addr = "10.0.0.2:41500".into();
+        docker.remote_addr = "10.0.0.1:2375".into();
+        docker.sni = None;
+        events.push(docker.clone());
+        write_host_events(&evidence, &events);
+        write::record_egress_samples(
+            &fixture.store,
+            &[thala_domain::trial::EgressSampleRecord {
+                job: Some(JobRef {
+                    job: JobId::from("acceptance-0"),
+                    attempt: 1,
+                }),
+                proto: "tcp".into(),
+                socket_state: "SYN_SENT".into(),
+                observed_unix_ms: docker.observed_unix_ms,
+                remote_addr: docker.remote_addr.clone(),
+                uid: Some(24_100),
+                local_addr: Some(docker.container_addr.clone()),
+            }],
+        )
+        .unwrap();
+        let (draft_stdout, _) = redraft_summary(&fixture, &evidence, "draft-r84-docker-job");
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(
+            blockers.iter().any(|blocker| blocker
+                .starts_with("(t) job acceptance-0@1 host 保護違規（docker API）")
+                && blocker.contains("10.0.0.1:2375")),
+            "{blockers:?}"
+        );
+        assert!(
+            draft_stdout.contains("阻擋 (t)：job acceptance-0@1：host 保護違規（docker API）"),
+            "{draft_stdout}"
+        );
+
+        // 容器層：job 時窗外、沒有探針樣本的閘道 2375。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let installed = facts::load_active_measurement_freeze(&fixture.store)
+            .unwrap()
+            .unwrap()
+            .1;
+        let mut events = host_events(&evidence);
+        let mut gateway = events[0].clone();
+        gateway.observed_unix_ms = installed * 1000 + 100_000;
+        gateway.container_addr = "10.0.0.2:49002".into();
+        gateway.remote_addr = "10.0.0.1:2376".into();
+        gateway.sni = None;
+        events.push(gateway);
+        write_host_events(&evidence, &events);
+        redraft_summary(&fixture, &evidence, "draft-r84-docker-container");
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(
+            blockers.iter().any(|blocker| blocker.starts_with("(t) F-EGR13")
+                && blocker.contains("host 保護違規")
+                && blocker.contains("10.0.0.1:2376")),
+            "{blockers:?}"
+        );
+
+        // 歷史：重算已是 Clean，但正式入口曾記下 docker API 的 Violation → 黏著，仍擋。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert!(acceptance_lock(&fixture, &evidence, &base).is_empty());
+        let job = JobRef {
+            job: JobId::from("acceptance-1"),
+            attempt: 1,
+        };
+        write::record_egress_verdicts(
+            &fixture.store,
+            &[thala_domain::trial::EgressVerdictRecord {
+                session: "t2".into(),
+                job: Some(job.clone()),
+                egress_suspect: true,
+                verdict: thala_domain::trial::EgressVerdict::Violation {
+                    job: Some(job),
+                    remote_addrs: vec!["172.17.0.1:2375".into()],
+                    hosts: Vec::new(),
+                },
+                recorded_unix: now(),
+                recorded_seq: Seq(0),
+            }],
+        )
+        .unwrap();
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(
+            blockers.iter().any(|blocker| blocker
+                .starts_with("(t) job acceptance-1@1 host 保護違規（docker API）")),
+            "{blockers:?}"
+        );
+
+        // 證據缺漏仍擋。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = baseline_with(
+            &fixture,
+            &evidence,
+            AcceptanceFaults {
+                no_samples: true,
+                ..Default::default()
+            },
+        );
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 't') && has(&blockers, 'q'), "{blockers:?}");
+    }
+
     /// F-RPT6：基準放行；(a)～(v) 逐一製造單一違反 → 皆 REFUSED（blockers 非空），且
     /// blockers 恰為該字母、依字母排序。(p) 含於 (o)、(s) 含於 (d)（§7.2），這兩案兩字母並列（反例：任一放行）。
     #[test]
@@ -7950,6 +8204,11 @@ mod finalize_fixture_tests {
         assert!(
             md_text.contains("X3 bypass audit：Clean"),
             "report.md 應含 Clean bypass 稽核：{md_text}"
+        );
+        // P8a（owner R84）：定稿報表一律帶外連揭露段；本 fixture 全為 Clean，揭露為「無」。
+        assert!(
+            md_text.contains("外連揭露（owner R84：模型外連只記錄、揭露，不擋定稿；host 保護違規仍由定稿鎖 (t) 阻擋）：無"),
+            "report.md 應含外連揭露段：{md_text}"
         );
 
         let fu_file = f.evidence.out.join("follow-up-issues.json");

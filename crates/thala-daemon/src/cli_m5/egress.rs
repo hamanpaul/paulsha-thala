@@ -40,6 +40,10 @@ struct SessionVerdict {
     session: String,
     jobs: Vec<JobVerdict>,
     container: Vec<EgressVerdict>,
+    /// M5 出關整合修正包 P8a（owner R84）：只記錄、揭露的模型外連（不擋出關）。
+    disclosed: Vec<String>,
+    /// R84：仍擋出關的項目（docker API 等 host 保護違規、JEV 代理繞過、證據缺漏、無法分類的歷史 suspect）。
+    blocking: Vec<String>,
 }
 
 pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
@@ -135,6 +139,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         session: input.session,
         jobs: Vec::new(),
         container: Vec::new(),
+        disclosed: Vec::new(),
+        blocking: Vec::new(),
     };
     let mut windows = Vec::new();
     let session_window = input
@@ -290,7 +296,10 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .map_err(|_| CliError::Store)?;
         thala_store::write::record_egress_verdicts(&writer, &fresh).map_err(|_| CliError::Store)?;
     }
+    classify_findings(&mut report, &history);
     let output = serde_json::to_string_pretty(&report).map_err(|_| CliError::Io)?;
+    // 退出碼不變（實作期修訂，owner R84）：任何非 Clean（含只需揭露者）仍退出 3，thala-ctl、彩排與既有測試
+    // 依此判讀；揭露與阻擋改由輸出的 `disclosed`／`blocking` 與錯誤訊息區分，是否擋出關以定稿鎖 (t) 為準。
     if report
         .jobs
         .iter()
@@ -298,9 +307,50 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         || report.container.iter().any(|v| *v != EgressVerdict::Clean)
     {
         println!("{output}");
-        return Err(CliError::Rejected("外連判定非 Clean；已記錄結果"));
+        return Err(CliError::Rejected(if report.blocking.is_empty() {
+            "外連判定非 Clean：只有揭露的模型外連（owner R84：不擋出關）；已記錄結果"
+        } else {
+            "外連判定非 Clean：含擋出關項目（host 保護違規、代理繞過或證據缺漏，見 blocking）；已記錄結果"
+        }));
     }
     Ok(output)
+}
+
+/// R84：把本次判定與各 job 的歷史 suspect 分成揭露（`disclosed`）與擋出關（`blocking`）兩類；
+/// 規則與定稿鎖 (t) 相同（`finalize::egress_blocks`、`finalize::history_blocks`）。
+fn classify_findings(report: &mut SessionVerdict, history: &[EgressVerdictRecord]) {
+    let mut disclosed = Vec::new();
+    let mut blocking = Vec::new();
+    let mut push = |line: String, blocks: bool| {
+        let list = if blocks { &mut blocking } else { &mut disclosed };
+        if !list.contains(&line) {
+            list.push(line);
+        }
+    };
+    for job in &report.jobs {
+        let subject = format!("job {}@{}", job.job.job, job.job.attempt);
+        if let Some(line) = finalize::egress_finding_line(&subject, &job.verdict) {
+            push(line, finalize::egress_blocks(&job.verdict));
+        }
+        if job.egress_suspect {
+            let records: Vec<&EgressVerdictRecord> = history
+                .iter()
+                .filter(|record| record.job.as_ref() == Some(&job.job))
+                .collect();
+            if finalize::history_blocks(&records) {
+                push(format!("{subject}：歷史判定含擋出關項目"), true);
+            } else if job.verdict == EgressVerdict::Clean && !records.is_empty() {
+                push(format!("{subject}：歷史判定有揭露的模型外連"), false);
+            }
+        }
+    }
+    for verdict in &report.container {
+        if let Some(line) = finalize::egress_finding_line("容器層", verdict) {
+            push(line, finalize::egress_blocks(verdict));
+        }
+    }
+    report.disclosed = disclosed;
+    report.blocking = blocking;
 }
 
 fn record(

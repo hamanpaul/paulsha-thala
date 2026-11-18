@@ -18,9 +18,9 @@ use thala_domain::trial::{
 use thala_store::facts;
 
 use super::finalize::{
-    certified_windows_ms, isolated_overlap, refused, regular_event_directory, required_routes,
-    route_key, trial_egress_window, trial_jobs, EgressSummary, JobEgressEvidence,
-    RouteIsolationEvidence, TrialJob, UidRecheck,
+    certified_windows_ms, egress_blocks, egress_finding_line, isolated_overlap, refused,
+    regular_event_directory, required_routes, route_key, trial_egress_window, trial_jobs,
+    EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
 use crate::trial_sampler;
@@ -327,6 +327,32 @@ pub(super) fn run(
         text.push_str(&format!(
             "\n缺口 (t)：job {job} 無有效視窗，判為 NoHostEvidence"
         ));
+    }
+    // R84（M5 出關整合修正包 P8a）：揭露的外連與仍擋定稿的項目分開列（歷史判定由 finalize 另行核對）。
+    let findings = summary
+        .jobs
+        .iter()
+        .map(|row| {
+            (
+                format!("job {}@{}", row.job.job, row.job.attempt),
+                &row.verdict,
+            )
+        })
+        .chain(
+            summary
+                .container
+                .iter()
+                .map(|verdict| ("容器層".to_owned(), verdict)),
+        );
+    for (subject, verdict) in findings {
+        let Some(line) = egress_finding_line(&subject, verdict) else {
+            continue;
+        };
+        if egress_blocks(verdict) {
+            text.push_str(&format!("\n阻擋 (t)：{line}"));
+        } else {
+            text.push_str(&format!("\n揭露 (t)：{line}（owner R84：只記錄、揭露，不擋定稿）"));
+        }
     }
     Ok(text)
 }

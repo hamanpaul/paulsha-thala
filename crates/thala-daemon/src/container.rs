@@ -1,18 +1,36 @@
 //! 容器模式的啟動檢查與 docker API 週期探測（規格 §5.2 第 2 步、D-12）。
+//!
+//! M5 出關整合修正包 P8a（owner R83）：探針每次對 TCP 目標發出連線、每次解析 `host.docker.internal`，都留一筆
+//! `egress_samples`（`socket_state` 為 `thala_domain::trial::DOCKER_PROBE_TCP_STATE`／`DOCKER_PROBE_DNS_STATE`），
+//! 作為外連判定豁免探針流量的正面證據。探針在背景執行緒、preflight 時 store 尚未開啟，所以樣本先暫存，
+//! 由 [`probe_tick`] 以 daemon 主連線寫入。
 
 use crate::config::{DaemonConfig, DeploymentKind};
 use rusqlite::Connection;
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use thala_domain::trial::EgressSampleRecord;
 
 #[cfg(any(target_os = "linux", test))]
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(all(test, not(target_os = "linux")))]
+use std::net::TcpStream;
 #[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+#[path = "platform/unix_probe_socket.rs"]
+mod probe_socket;
+
 static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
+
+/// docker API 探針一輪的期限（毫秒）。外連判定以它界定探針 DNS 時窗的長度（R83）。
+pub(crate) const DOCKER_PROBE_DEADLINE_MS: u64 = 3_000;
+
+/// R83：探針留下、尚未寫入 store 的樣本（背景執行緒與 preflight 寫入，[`probe_tick`] 取出寫入）。
+static PROBE_EVIDENCE: Mutex<Vec<EgressSampleRecord>> = Mutex::new(Vec::new());
 
 #[cfg(any(target_os = "linux", test))]
 const CAPABILITY_CHOWN: u64 = 1 << 0;
@@ -27,7 +45,7 @@ const CAPABILITY_SETGID: u64 = 1 << 6;
 #[cfg(any(target_os = "linux", test))]
 const CAPABILITY_SETUID: u64 = 1 << 7;
 #[cfg(target_os = "linux")]
-const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+const PROBE_DEADLINE: Duration = Duration::from_millis(DOCKER_PROBE_DEADLINE_MS);
 #[cfg(target_os = "linux")]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -82,9 +100,107 @@ fn default_route_gateways(routes: &str) -> Vec<IpAddr> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", test))]
+/// 一次 TCP 探測是否連上。正式路徑改走 [`tcp_targets_reachable_on`]（同一個連線函式，另取本地位址留證據）；
+/// 本函式只供既有單元測試驗證連線判定。
+#[cfg(test)]
 fn tcp_probe(address: SocketAddr, timeout: Duration) -> bool {
-    TcpStream::connect_timeout(&address, timeout).is_ok()
+    #[cfg(target_os = "linux")]
+    {
+        probe_socket::connect_with_local(address, timeout).0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TcpStream::connect_timeout(&address, timeout).is_ok()
+    }
+}
+
+/// R83：探針 TCP 連線的樣本（job 為 None；`uid` 為 daemon 自身的有效 UID）。
+#[cfg(target_os = "linux")]
+fn docker_probe_tcp_sample(
+    local: SocketAddr,
+    remote: SocketAddr,
+    uid: Option<u32>,
+    observed_unix_ms: u64,
+) -> EgressSampleRecord {
+    EgressSampleRecord {
+        job: None,
+        proto: if remote.is_ipv6() { "tcp6" } else { "tcp" }.to_owned(),
+        socket_state: thala_domain::trial::DOCKER_PROBE_TCP_STATE.to_owned(),
+        observed_unix_ms,
+        remote_addr: remote.to_string(),
+        uid,
+        local_addr: Some(local.to_string()),
+    }
+}
+
+/// R83：探針解析 `host.docker.internal` 的時窗樣本。DNS 走另一個 socket、拿不到本地埠：`local_addr` 留空，
+/// `remote_addr` 用固定字串；外連判定只對時窗 `[observed, observed + 探針期限]`（另加容差）。
+#[cfg(target_os = "linux")]
+fn docker_probe_dns_sample(uid: Option<u32>, observed_unix_ms: u64) -> EgressSampleRecord {
+    EgressSampleRecord {
+        job: None,
+        proto: "udp".to_owned(),
+        socket_state: thala_domain::trial::DOCKER_PROBE_DNS_STATE.to_owned(),
+        observed_unix_ms,
+        remote_addr: "host.docker.internal:53".to_owned(),
+        uid,
+        local_addr: None,
+    }
+}
+
+/// daemon 自身的有效 UID（樣本的 `uid` 欄）。
+#[cfg(target_os = "linux")]
+fn daemon_uid() -> Option<u32> {
+    Some(crate::platform::unix::current_uid_gid().0)
+}
+
+/// 目前時間（毫秒）；時鐘早於 epoch 時記 0（樣本照寫，判定端對不上即不豁免）。
+#[cfg(target_os = "linux")]
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// 把探針樣本放進待寫緩衝（鎖中毒時照樣取用內容，不丟證據）。
+#[cfg(target_os = "linux")]
+fn park_probe_evidence(buffer: &Mutex<Vec<EgressSampleRecord>>, samples: Vec<EgressSampleRecord>) {
+    if samples.is_empty() {
+        return;
+    }
+    let mut pending = buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.extend(samples);
+}
+
+/// 取出待寫的探針樣本並寫入 `egress_samples`（一次交易）；寫入失敗時放回緩衝，留待下一輪。
+fn flush_probe_evidence(
+    connection: &Connection,
+    buffer: &Mutex<Vec<EgressSampleRecord>>,
+) -> io::Result<usize> {
+    let pending = std::mem::take(
+        &mut *buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    match thala_store::write::record_egress_samples(connection, &pending) {
+        Ok(written) => Ok(written),
+        Err(error) => {
+            let mut retained = buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let newer = std::mem::replace(&mut *retained, pending);
+            retained.extend(newer);
+            Err(io::Error::other(format!(
+                "Docker API probe evidence was not recorded: {error}"
+            )))
+        }
+    }
 }
 
 /// Container startup steps 1–2 (M4 §5.2).
@@ -113,25 +229,29 @@ pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io
 }
 
 /// Periodic Docker API probe called from `schedule::tick`.
+///
+/// R83：每輪最後把探針留下的樣本（含 preflight 那一輪）寫入 `egress_samples`；不論部署型態都執行，
+/// 緩衝為空時不寫任何列。寫入失敗時樣本留在緩衝，下一輪再寫。
 pub fn probe_tick(connection: &Connection) -> io::Result<()> {
-    let Some(config) = ACTIVE_CONFIG.get() else {
-        return Ok(());
-    };
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
+    if let Some(config) = ACTIVE_CONFIG
+        .get()
+        .filter(|config| config.deployment == DeploymentKind::Container)
     {
-        if let Err(error) = probe_tick_linux(connection, config) {
-            eprintln!("Docker API probe failed: {error}");
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(error) = probe_tick_linux(connection, config) {
+                eprintln!("Docker API probe failed: {error}");
+            }
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = connection;
-        Ok(())
+    if let Err(error) = flush_probe_evidence(connection, &PROBE_EVIDENCE) {
+        eprintln!("{error}");
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -190,8 +310,18 @@ fn preflight_linux(
     Ok(())
 }
 
+/// 一輪 docker API 探測。不論結果或錯誤，這一輪發出連線與 DNS 解析的樣本都先放進待寫緩衝（R83）：
+/// 逾時或錯誤時 SYN／查詢可能早已送出，host 擷取照樣會記到。
 #[cfg(target_os = "linux")]
 fn docker_api_reachable() -> io::Result<bool> {
+    let mut evidence = Vec::new();
+    let result = docker_api_reachable_with_evidence(&mut evidence);
+    park_probe_evidence(&PROBE_EVIDENCE, evidence);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn docker_api_reachable_with_evidence(evidence: &mut Vec<EgressSampleRecord>) -> io::Result<bool> {
     let deadline = Instant::now() + PROBE_DEADLINE;
     for socket in ["/var/run/docker.sock", "/run/docker.sock"] {
         if path_exists(socket)? {
@@ -201,18 +331,21 @@ fn docker_api_reachable() -> io::Result<bool> {
     let routes = std::fs::read_to_string("/proc/net/route")
         .map_err(|error| with_context(error, "cannot read /proc/net/route"))?;
     let gateways = default_route_gateways(&routes);
-    if tcp_targets_reachable(&gateways, deadline)? {
+    if tcp_targets_reachable(&gateways, deadline, evidence)? {
         return Ok(true);
     }
-    let addresses = resolve_host_docker_internal(deadline)?;
-    if tcp_targets_reachable(&addresses, deadline)? {
+    let addresses = resolve_host_docker_internal(deadline, evidence)?;
+    if tcp_targets_reachable(&addresses, deadline, evidence)? {
         return Ok(true);
     }
     Ok(false)
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_host_docker_internal(deadline: Instant) -> io::Result<Vec<IpAddr>> {
+fn resolve_host_docker_internal(
+    deadline: Instant,
+    evidence: &mut Vec<EgressSampleRecord>,
+) -> io::Result<Vec<IpAddr>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
@@ -222,6 +355,8 @@ fn resolve_host_docker_internal(deadline: Instant) -> io::Result<Vec<IpAddr>> {
             "Docker API probe exceeded its deadline before DNS resolution",
         ));
     }
+    // R83：解析開始前記下時窗起點；getent 在本輪期限內結束或被終止（見 DOCKER_PROBE_DEADLINE_MS）。
+    evidence.push(docker_probe_dns_sample(daemon_uid(), unix_now_ms()));
     let mut child = Command::new("/usr/bin/getent")
         .args(["ahosts", "host.docker.internal"])
         .stdout(Stdio::piped())
@@ -270,9 +405,31 @@ fn resolve_host_docker_internal(deadline: Instant) -> io::Result<Vec<IpAddr>> {
 }
 
 #[cfg(target_os = "linux")]
-fn tcp_targets_reachable(targets: &[IpAddr], deadline: Instant) -> io::Result<bool> {
+fn tcp_targets_reachable(
+    targets: &[IpAddr],
+    deadline: Instant,
+    evidence: &mut Vec<EgressSampleRecord>,
+) -> io::Result<bool> {
+    tcp_targets_reachable_on(
+        targets,
+        &thala_domain::trial::DOCKER_API_PORTS,
+        deadline,
+        evidence,
+    )
+}
+
+/// 依序對每個目標的每個埠發一次有期限的 TCP 連線；每次發出連線都留一筆探針樣本（R83：本地 `IP:port`
+/// 在連線失敗時也取得），任一連上即回 true。埠由呼叫端給，單元測試才不必碰真的 2375／2376。
+#[cfg(target_os = "linux")]
+fn tcp_targets_reachable_on(
+    targets: &[IpAddr],
+    ports: &[u16],
+    deadline: Instant,
+    evidence: &mut Vec<EgressSampleRecord>,
+) -> io::Result<bool> {
+    let uid = daemon_uid();
     for target in targets {
-        for port in [2375, 2376] {
+        for port in ports {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
@@ -280,10 +437,14 @@ fn tcp_targets_reachable(targets: &[IpAddr], deadline: Instant) -> io::Result<bo
                     "Docker API probe exceeded its deadline during TCP checks",
                 ));
             }
-            if tcp_probe(
-                SocketAddr::new(*target, port),
-                remaining.min(CONNECT_TIMEOUT),
-            ) {
+            let remote = SocketAddr::new(*target, *port);
+            let observed_unix_ms = unix_now_ms();
+            let (connected, local) =
+                probe_socket::connect_with_local(remote, remaining.min(CONNECT_TIMEOUT));
+            if let Some(local) = local {
+                evidence.push(docker_probe_tcp_sample(local, remote, uid, observed_unix_ms));
+            }
+            if connected {
                 return Ok(true);
             }
         }
@@ -725,5 +886,114 @@ mod tests {
         );
         assert!(acknowledged.detail.starts_with("error:"));
         assert!(docker_api_doctor_entry(Some(false), false).is_none());
+    }
+
+    /// M5 出關整合修正包 P8a（owner R83）：探針連線不論連上或被拒，都要拿到本地 `IP:port`；連上時它等於
+    /// 對端看到的來源位址（即 host 擷取的容器端位址）。被拒是正式環境最常見的結果。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn m5_p8a_r83_probe_connect_keeps_local_address_when_accepted_or_refused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let open = listener.local_addr().unwrap();
+        let accept = thread::spawn(move || listener.accept().map(|(_, peer)| peer));
+        let (connected, local) = probe_socket::connect_with_local(open, Duration::from_secs(1));
+        assert!(connected);
+        let peer = accept.join().unwrap().unwrap();
+        assert_eq!(local, Some(peer), "本地位址必須等於對端看到的來源位址");
+
+        let closed = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (connected, local) =
+            probe_socket::connect_with_local(closed, Duration::from_millis(250));
+        assert!(!connected, "已關閉的埠不得判為連上");
+        let local = local.expect("被拒的連線也要留下本地位址");
+        assert_eq!(local.ip(), closed.ip());
+        assert_ne!(local.port(), 0);
+    }
+
+    /// R83：每個 TCP 目標發出連線都留一筆探針樣本（被拒者也留），寫入路徑整批寫進 `egress_samples`；
+    /// 寫入失敗時樣本留在緩衝、不丟。只連 loopback 的測試埠，不碰真的 2375／2376。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn m5_p8a_r83_probe_targets_record_samples_and_flush_writes_them() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let open = listener.local_addr().unwrap();
+        let closed = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let accept = thread::spawn(move || listener.accept().map(|(_, peer)| peer));
+        let mut evidence = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reachable = tcp_targets_reachable_on(
+            &[closed.ip()],
+            &[closed.port(), open.port()],
+            deadline,
+            &mut evidence,
+        )
+        .unwrap();
+        assert!(reachable);
+        let peer = accept.join().unwrap().unwrap();
+        assert_eq!(evidence.len(), 2, "{evidence:?}");
+        for (sample, remote) in evidence.iter().zip([closed, open]) {
+            assert!(thala_domain::trial::docker_probe_sample(sample), "{sample:?}");
+            assert_eq!(
+                sample.socket_state,
+                thala_domain::trial::DOCKER_PROBE_TCP_STATE
+            );
+            assert_eq!(sample.proto, "tcp");
+            assert_eq!(sample.remote_addr, remote.to_string());
+            assert_eq!(sample.uid, daemon_uid());
+            let local: SocketAddr = sample.local_addr.as_deref().unwrap().parse().unwrap();
+            assert_ne!(local.port(), 0, "{sample:?}");
+            assert!(!local.ip().is_unspecified(), "{sample:?}");
+        }
+        assert_eq!(
+            evidence[1].local_addr.as_deref(),
+            Some(peer.to_string().as_str())
+        );
+
+        let buffer = Mutex::new(Vec::new());
+        park_probe_evidence(&buffer, evidence.clone());
+        let bare = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(flush_probe_evidence(&bare, &buffer).is_err());
+        assert_eq!(
+            buffer.lock().unwrap().len(),
+            2,
+            "寫入失敗不得丟掉探針證據"
+        );
+        let store = thala_store::connection::open_in_memory().unwrap();
+        assert_eq!(flush_probe_evidence(&store, &buffer).unwrap(), 2);
+        assert!(buffer.lock().unwrap().is_empty());
+        assert_eq!(
+            thala_store::facts::load_egress_samples(&store).unwrap(),
+            evidence
+        );
+    }
+
+    /// R83：`probe_tick` 把暫存的探針樣本（含 preflight 那一輪，那時 store 尚未開啟）寫入 store，
+    /// 寫過的不重寫。
+    #[test]
+    fn m5_p8a_r83_probe_tick_writes_parked_probe_samples() {
+        let sample = EgressSampleRecord {
+            job: None,
+            proto: "tcp".into(),
+            socket_state: thala_domain::trial::DOCKER_PROBE_TCP_STATE.into(),
+            observed_unix_ms: 1_000,
+            remote_addr: "172.17.0.1:2375".into(),
+            uid: Some(0),
+            local_addr: Some("172.17.0.2:40100".into()),
+        };
+        PROBE_EVIDENCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(sample.clone());
+        let store = thala_store::connection::open_in_memory().unwrap();
+        probe_tick(&store).unwrap();
+        probe_tick(&store).unwrap();
+        let written = thala_store::facts::load_egress_samples(&store).unwrap();
+        assert_eq!(written, vec![sample]);
     }
 }

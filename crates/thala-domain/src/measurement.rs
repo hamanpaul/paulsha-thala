@@ -963,10 +963,12 @@ pub fn finalize_blockers(
             report.break_glass_without_follow_up.join(",")
         ));
     }
+    // M5 出關整合修正包 P8b（編排者裁決，與 (q) 一致）：只認凍結 target repo 的認證視窗；
+    // `parallel_windows` 含 store 內所有 repo 的視窗，其他 repo 的認證視窗不得替目標 repo 背書。
     if !report
         .parallel_windows
         .iter()
-        .any(|window| window.certified)
+        .any(|window| window.certified && window.repo == freeze.target_repo)
     {
         blockers.push("(j) no_certified_parallel_window".to_owned());
     }

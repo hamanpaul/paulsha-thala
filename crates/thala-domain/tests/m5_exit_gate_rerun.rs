@@ -1050,13 +1050,7 @@ fn add_unmapped_gate_evidence(
 #[test]
 fn m5_exit_p10b_unmapped_integration_gate_waits_then_reruns_then_merges() {
     let (mut facts, git, ship) = p10b_unmapped_gate_fixture("claim-p10b-unmapped");
-    add_unmapped_gate_evidence(
-        &mut facts,
-        &ship,
-        "p10b-gate-fail",
-        1,
-        flaky_gate_failure(),
-    );
+    add_unmapped_gate_evidence(&mut facts, &ship, "p10b-gate-fail", 1, flaky_gate_failure());
 
     // builder@2 已派出、尚未收取：等它，不派 builder@3。
     let running = add_running_builder_attempt(&mut facts, 2, &ship);

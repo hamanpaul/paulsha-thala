@@ -32,33 +32,57 @@ pub(crate) struct PreparedProbe {
     local: SocketAddr,
 }
 
-/// 連線已結束（連上、被拒或逾時中止）但仍 bind 在本地位址的探針 socket；drop 時關閉並釋放埠。
+/// 連線已結束（連上、被拒或逾時中止）或從未送出、但仍 bind 在本地位址的探針 socket；drop 時關閉並釋放埠。
 pub(crate) struct HeldProbe {
     _socket: OwnedFd,
 }
 
+/// M5 出關整合修正包 P10a（sol 審查 C）：[`PreparedProbe::bind_for`] 失敗的原因。只有路由明確回報不可達
+/// （`ENETUNREACH`／`EHOSTUNREACH`）才是目標不可達的依據；其餘是探測器自身的資源或競爭故障，整輪探測視為
+/// 失敗，不得計入不可達。
+#[derive(Debug)]
+pub(crate) enum BindFailure {
+    /// 路由對目標回報網路或主機不可達：connect 也送不出封包。
+    NoRoute,
+    /// socket 建立、臨時埠配置、明確埠 bind（含三次競爭都失敗）或路由查詢的其他錯誤。
+    Resource(String),
+}
+
 impl PreparedProbe {
-    /// 建立對 `address` 的 TCP socket 並以明確埠 bind 到路由選定的來源 IP。路由選不出來源 IP（例如沒有路由）、
-    /// socket 或 bind 失敗時回 None：這時 connect 也送不出封包，不需要樣本。
-    pub(crate) fn bind_for(address: SocketAddr) -> Option<Self> {
+    /// 建立對 `address` 的 TCP socket 並以明確埠 bind 到路由選定的來源 IP。失敗時都沒有送出任何封包，不需要
+    /// 樣本；原因見 [`BindFailure`]。
+    pub(crate) fn bind_for(address: SocketAddr) -> Result<Self, BindFailure> {
         let source = route_source_ip(address)?;
+        let resource = |what: &str| BindFailure::Resource(format!("{what} for {address}"));
         for _ in 0..BIND_ATTEMPTS {
             // 暫時 socket 只用來取得臨時埠：它從未 connect，關閉時埠立即釋放。
             let port = {
-                let ephemeral = bound_socket(SocketAddr::new(source, 0))?;
-                local_address(ephemeral.as_raw_fd())?.port()
+                let ephemeral = bound_socket(SocketAddr::new(source, 0))
+                    .ok_or_else(|| resource("ephemeral port bind failed"))?;
+                local_address(ephemeral.as_raw_fd())
+                    .ok_or_else(|| resource("ephemeral port lookup failed"))?
+                    .port()
             };
             if port == 0 {
-                return None;
+                return Err(resource("kernel assigned port 0"));
             }
             let Some(socket) = bound_socket(SocketAddr::new(source, port)) else {
                 continue;
             };
             let local = local_address(socket.as_raw_fd())
-                .filter(|local| local.port() == port && !local.ip().is_unspecified())?;
-            return Some(Self { socket, local });
+                .filter(|local| local.port() == port && !local.ip().is_unspecified())
+                .ok_or_else(|| resource("explicit port lookup failed"))?;
+            return Ok(Self { socket, local });
         }
-        None
+        Err(resource("explicit port bind lost the race three times"))
+    }
+
+    /// 不送出任何封包、只把已 bind 的 socket 交出來握住（sol 審查 A：樣本可能已寫入，卻因寫入過慢或回錯
+    /// 而不送 SYN 時，仍要握住本地埠到豁免時窗結束）。
+    pub(crate) fn into_held(self) -> HeldProbe {
+        HeldProbe {
+            _socket: self.socket,
+        }
     }
 
     /// 這條連線在網路上的來源 `IP:port`（host 擷取的容器端位址）。
@@ -144,11 +168,11 @@ pub(crate) fn connect_with_local(
     timeout: Duration,
 ) -> (bool, Option<SocketAddr>) {
     match PreparedProbe::bind_for(address) {
-        Some(probe) => {
+        Ok(probe) => {
             let local = probe.local();
             (probe.connect(address, timeout).0, Some(local))
         }
-        None => (false, None),
+        Err(_) => (false, None),
     }
 }
 
@@ -200,15 +224,39 @@ fn local_address(fd: RawFd) -> Option<SocketAddr> {
 }
 
 /// 路由對 `address` 選定的來源 IP：UDP socket 的 connect 只選路由、不送封包。
-fn route_source_ip(address: SocketAddr) -> Option<IpAddr> {
+fn route_source_ip(address: SocketAddr) -> Result<IpAddr, BindFailure> {
     let wildcard = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
-    let socket = UdpSocket::bind(wildcard).ok()?;
-    socket.connect(address).ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    (!ip.is_unspecified()).then_some(ip)
+    let resource = |what: &str, error: &dyn std::fmt::Display| {
+        BindFailure::Resource(format!("{what} for {address}: {error}"))
+    };
+    let socket =
+        UdpSocket::bind(wildcard).map_err(|error| resource("route lookup socket failed", &error))?;
+    if let Err(error) = socket.connect(address) {
+        return Err(
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENETUNREACH) | Some(libc::EHOSTUNREACH)
+            ) {
+                BindFailure::NoRoute
+            } else {
+                resource("route lookup failed", &error)
+            },
+        );
+    }
+    let ip = socket
+        .local_addr()
+        .map_err(|error| resource("route source lookup failed", &error))?
+        .ip();
+    if ip.is_unspecified() {
+        return Err(resource(
+            "route source lookup failed",
+            &"unspecified source address",
+        ));
+    }
+    Ok(ip)
 }
 
 /// `SocketAddr` → C 的 socket 位址與長度。

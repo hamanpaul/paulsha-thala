@@ -18,7 +18,7 @@ use thala_domain::trial::{
 use thala_store::facts;
 
 use super::finalize::{
-    egress_finding_line, isolated_overlap, refused, regular_event_directory, required_routes,
+    container_history_records, egress_finding_line, history_findings, job_history_records, isolated_overlap, refused, regular_event_directory, required_routes,
     route_key, trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary, JobEgressEvidence,
     RouteIsolationEvidence, TrialJob, UidRecheck,
 };
@@ -180,6 +180,8 @@ pub(super) fn run(
     let probes = facts::load_isolation_probes(&tx).map_err(store)?;
     let resolutions = facts::load_egress_resolutions(&tx, None).map_err(store)?;
     let proxy_events = facts::load_judgment_proxy_events(&tx).map_err(store)?;
+    // P10a（sol 審查 D）：與 finalize 相同的歷史判定，草稿一併列出歷史阻擋與揭露。
+    let history = facts::load_egress_verdicts(&tx, None).map_err(store)?;
 
     let required = required_routes(freeze, &jobs);
     let candidates: Vec<RouteIsolationEvidence> = jobs
@@ -333,7 +335,7 @@ pub(super) fn run(
             "\n缺口 (t)：job {job} 無有效視窗，判為 NoHostEvidence"
         ));
     }
-    // R84（M5 出關整合修正包 P8a）：揭露的外連與仍擋定稿的項目分開列（歷史判定由 finalize 另行核對）。
+    // R84（M5 出關整合修正包 P8a）：揭露的外連與仍擋定稿的項目分開列；P10a 起歷史判定也列（與 finalize 同源）。
     let findings = summary
         .jobs
         .iter()
@@ -358,6 +360,30 @@ pub(super) fn run(
         } else {
             text.push_str(&format!(
                 "\n揭露 (t)：{line}（owner R84：只記錄、揭露，不擋定稿）"
+            ));
+        }
+    }
+    let histories = summary
+        .jobs
+        .iter()
+        .map(|row| {
+            (
+                format!("job {}@{}", row.job.job, row.job.attempt),
+                job_history_records(&history, &row.job),
+            )
+        })
+        .chain(std::iter::once((
+            "容器層".to_owned(),
+            container_history_records(&history, installed, now),
+        )));
+    for (subject, records) in histories {
+        let (blocking, disclosed) = history_findings(&subject, &records);
+        if let Some(line) = blocking {
+            text.push_str(&format!("\n阻擋 (t)：{line}"));
+        }
+        for line in disclosed {
+            text.push_str(&format!(
+                "\n揭露 (t)：{line}（歷史判定；owner R84：只記錄、揭露，不擋定稿）"
             ));
         }
     }

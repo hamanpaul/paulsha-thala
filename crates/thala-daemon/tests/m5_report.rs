@@ -6273,6 +6273,85 @@ mod finalize_fixture_tests {
         assert!(has(&blockers, 't') && has(&blockers, 'q'), "{blockers:?}");
     }
 
+    /// M5 出關整合修正包 P10a（sol 審查 D）：evidence-draft 與 finalize 用同一份歷史範圍與分類函式。job 歷史有
+    /// docker API 違規、本次重算為 Clean 時，草稿列出「阻擋 (t)」，finalize 也擋 (t)；另一個 job 歷史只有一般
+    /// 模型外連時，兩邊都只揭露。摘要檔格式不變（草稿摘要照舊等於手寫樣本）。
+    #[test]
+    fn m5_p10a_evidence_draft_lists_history_like_finalize() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let history = |job: &str, remote: &str| {
+            let job = JobRef {
+                job: JobId::from(job),
+                attempt: 1,
+            };
+            thala_domain::trial::EgressVerdictRecord {
+                session: "t2-earlier".into(),
+                job: Some(job.clone()),
+                egress_suspect: true,
+                verdict: thala_domain::trial::EgressVerdict::Violation {
+                    job: Some(job),
+                    remote_addrs: vec![remote.into()],
+                    hosts: Vec::new(),
+                },
+                recorded_unix: now(),
+                recorded_seq: Seq(0),
+            }
+        };
+        write::record_egress_verdicts(
+            &fixture.store,
+            &[
+                history("acceptance-1", "172.17.0.1:2375"),
+                history("acceptance-0", "198.51.100.8:443"),
+            ],
+        )
+        .unwrap();
+        let draft = evidence.home.join("draft-p10a");
+        let output = draft_run(&fixture, &draft, &evidence.out.join("host-egress"));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("阻擋 (t)：job acceptance-1@1：歷史判定含擋出關項目")
+                && stdout.contains("172.17.0.1:2375"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("揭露 (t)：job acceptance-0@1：外連 remote_addrs=198.51.100.8:443")
+                && stdout.contains("歷史判定"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("阻擋 (t)：job acceptance-0@1"),
+            "{stdout}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(draft.join("egress/summary.json")).unwrap()
+            )
+            .unwrap(),
+            evidence_json(&evidence, "egress/summary.json"),
+            "摘要檔格式與內容不變"
+        );
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(
+            blockers.iter().any(|blocker| blocker
+                .starts_with("(t) job acceptance-1@1 host 保護違規（docker API）")),
+            "{blockers:?}"
+        );
+        assert!(
+            !blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("(t) job acceptance-0@1")),
+            "{blockers:?}"
+        );
+    }
+
     /// sol 審查 F3（P8a 第二輪）：同一凍結期間的容器層歷史判定（job 為 None），正式入口 `trial egress-verdict`
     /// 與定稿鎖 (t) 給出相同答案。docker API 違規的歷史：本次輸入全 Clean，正式入口仍列入 `blocking` 並退出 3，
     /// 定稿擋 (t)。一般模型外連的歷史：兩邊都只揭露（`blocking` 空、退出 0、定稿不擋）。

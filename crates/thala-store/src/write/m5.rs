@@ -1543,27 +1543,46 @@ pub fn record_egress_samples(
     connection: &rusqlite::Connection,
     samples: &[EgressSampleRecord],
 ) -> Result<usize, StoreError> {
-    immediate(connection, |tx| {
-        let mut total = 0;
-        for sample in samples {
-            total += tx.execute(
-                "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    sample.job.as_ref().map(|job| job.job.as_ref()),
-                    sample.job.as_ref().map(|job| job.attempt),
-                    sample.proto,
-                    sample.socket_state,
-                    unix(sample.observed_unix_ms, "observed_unix_ms")?,
-                    sample.remote_addr,
-                    sample.uid,
-                    sample.local_addr,
-                ],
-            )?;
-        }
-        witness_bump(tx, "egress_samples", total)?;
-        Ok(total)
+    immediate(connection, |tx| insert_egress_samples(tx, samples))
+}
+
+/// M5 出關整合修正包 P10a（sol 審查 B）：與 [`record_egress_samples`] 相同，但 `BEGIN IMMEDIATE` 的忙碌等待與
+/// 重試合計不超過 `max_wait`，不經一般寫入的 120／600 秒重試；逾時回錯、不寫任何列。供 daemon docker API
+/// 探針在送出封包之前同步寫樣本，不得長時間在維護共享鎖下等待。
+pub fn record_egress_samples_within(
+    connection: &rusqlite::Connection,
+    samples: &[EgressSampleRecord],
+    max_wait: std::time::Duration,
+) -> Result<usize, StoreError> {
+    immediate_with_retry_timeout(connection, max_wait, max_wait, |tx| {
+        insert_egress_samples(tx, samples)
     })
+}
+
+/// 在呼叫端的交易內插入外連樣本並更新 witness。
+fn insert_egress_samples(
+    tx: &rusqlite::Connection,
+    samples: &[EgressSampleRecord],
+) -> Result<usize, StoreError> {
+    let mut total = 0;
+    for sample in samples {
+        total += tx.execute(
+            "INSERT INTO egress_samples(job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                sample.job.as_ref().map(|job| job.job.as_ref()),
+                sample.job.as_ref().map(|job| job.attempt),
+                sample.proto,
+                sample.socket_state,
+                unix(sample.observed_unix_ms, "observed_unix_ms")?,
+                sample.remote_addr,
+                sample.uid,
+                sample.local_addr,
+            ],
+        )?;
+    }
+    witness_bump(tx, "egress_samples", total)?;
+    Ok(total)
 }
 
 /// WP8 第四次審查裁決：launch 白名單解析（每個 job attempt 一列）。同 job 重複寫入：內容相同 → 冪等回傳既有；不同 → REFUSED。

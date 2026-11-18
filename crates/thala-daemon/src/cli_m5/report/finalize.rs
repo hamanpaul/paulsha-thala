@@ -460,10 +460,7 @@ fn trial_evidence_blockers(
             EgressVerdict::NoHostEvidence
         };
         let subject = format!("job {}@{}", job.job.job, job.job.attempt);
-        let job_history: Vec<&EgressVerdictRecord> = history
-            .iter()
-            .filter(|r| r.job.as_ref() == Some(&job.job))
-            .collect();
+        let job_history = job_history_records(&history, &job.job);
         let verdicts = || std::iter::once(&result).chain(job_history.iter().map(|r| &r.verdict));
         disclosures.extend(disclosed_lines(&subject, verdicts()));
         let protected = host_protection_targets(verdicts());
@@ -509,10 +506,7 @@ fn trial_evidence_blockers(
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }
-    let container_history: Vec<&EgressVerdictRecord> = history
-        .iter()
-        .filter(|r| r.job.is_none() && r.recorded_unix >= installed && r.recorded_unix <= now)
-        .collect();
+    let container_history = container_history_records(&history, installed, now);
     let container_verdicts = || {
         container
             .iter()
@@ -743,6 +737,59 @@ pub(crate) fn egress_finding_line(subject: &str, verdict: &EgressVerdict) -> Opt
             list(hosts)
         ),
     })
+}
+
+/// R84：同一 job 的全部歷史判定（不分 session）；finalize 與 evidence-draft 共用（P10a，sol 審查 D）。
+pub(super) fn job_history_records<'a>(
+    history: &'a [EgressVerdictRecord],
+    job: &JobRef,
+) -> Vec<&'a EgressVerdictRecord> {
+    history
+        .iter()
+        .filter(|record| record.job.as_ref() == Some(job))
+        .collect()
+}
+
+/// R84：容器層的歷史判定（job 為 None），範圍是生效凍結安裝之後到 `now`（秒，含兩端）；finalize 與
+/// evidence-draft 共用（P10a，sol 審查 D）。
+pub(super) fn container_history_records(
+    history: &[EgressVerdictRecord],
+    installed: u64,
+    now: u64,
+) -> Vec<&EgressVerdictRecord> {
+    history
+        .iter()
+        .filter(|record| {
+            record.job.is_none() && record.recorded_unix >= installed && record.recorded_unix <= now
+        })
+        .collect()
+}
+
+/// R84（P10a，sol 審查 D）：一組歷史判定的阻擋說明（不擋則 None）與揭露行，分類規則與定稿鎖 (t) 相同
+/// （`egress_history_blocks`、`disclosed_egress`）；evidence-draft 據此列出歷史阻擋與揭露。
+pub(super) fn history_findings(
+    subject: &str,
+    records: &[&EgressVerdictRecord],
+) -> (Option<String>, Vec<String>) {
+    let verdicts = || records.iter().map(|record| &record.verdict);
+    let blocking = egress_history_blocks(records).then(|| {
+        let targets = host_protection_targets(verdicts());
+        let bypass = records
+            .iter()
+            .any(|record| matches!(record.verdict, EgressVerdict::JudgmentProxyBypass { .. }));
+        let mut reasons = Vec::new();
+        if !targets.is_empty() {
+            reasons.push(format!("host 保護違規（docker API）{}", targets.join(",")));
+        }
+        if bypass {
+            reasons.push("JEV 代理繞過（JudgmentProxyBypass）".to_owned());
+        }
+        if reasons.is_empty() {
+            reasons.push("egress_suspect 無法以可揭露的 Violation 解釋".to_owned());
+        }
+        format!("{subject}：歷史判定含擋出關項目：{}", reasons.join("；"))
+    });
+    (blocking, disclosed_lines(subject, verdicts()))
 }
 
 /// R84：可揭露判定（不含 host 保護目標的 `Violation`）的說明行，同一主體內去重、保留出現順序。

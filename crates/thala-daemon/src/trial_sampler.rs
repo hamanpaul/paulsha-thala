@@ -365,15 +365,21 @@ const DOCKER_PROBE_QNAME: &str = "host.docker.internal";
 /// 取樣週期（§9.3(3)）：樣本與 host 事件相距不超過此值才視為同一個 socket。
 const SAMPLE_PERIOD_MS: u64 = 2_000;
 
-/// R83（M5 出關整合修正包 P8a）：探針 TCP 樣本與 host 事件的時間容差（毫秒）。樣本時間是 daemon 發出 connect
-/// 前一刻的毫秒時鐘；host 端的 conntrack NEW 在 SYN 送出時記錄，被拒或 250 ms 逾時的連線都在一個 connect
-/// 期限內結束。正面證據靠的是本地 `IP:port` 與遠端完全相同；時間界限只防臨時埠被重用，取一個取樣週期
-/// （與 `sample_matches` 相同），涵蓋 host 擷取的時間戳延遲。
-const DOCKER_PROBE_TCP_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
+/// R83（M5 出關整合修正包 P8a）：探針樣本時窗前後的容差（毫秒），取一個取樣週期（與 `sample_matches` 相同），
+/// 涵蓋 host 擷取的時間戳延遲與兩端時鐘的差。
+const DOCKER_PROBE_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
 
-/// R83：探針 DNS 時窗前後的容差（毫秒）。DNS 走另一個 UDP socket、拿不到本地埠，只能對時窗：
-/// `[開始解析 − 容差, 開始解析 + 探針期限 + 容差]`；探針期限內 `getent` 不是結束就是被終止。
-const DOCKER_PROBE_DNS_SLACK_MS: u64 = SAMPLE_PERIOD_MS;
+/// R83：事件時間是否落在探針樣本的時窗 `[樣本時間 − 容差, 樣本時間 + 探針期限 + 容差]`。樣本時間是探針在
+/// 同步寫入 store 之前取的毫秒時鐘；之後的 SYN 與 `getent` 都在該輪探針期限內送出（寫入用掉期限就不送），
+/// 所以封包一定落在探針期限之內。TCP 另要本地 `IP:port` 與遠端完全相同，時間界限只防臨時埠被重用；DNS 拿不到
+/// 本地埠，只能對時窗。
+fn within_probe_window(sampled_ms: u64, event_ms: u64) -> bool {
+    event_ms >= sampled_ms.saturating_sub(DOCKER_PROBE_SLACK_MS)
+        && event_ms
+            <= sampled_ms
+                .saturating_add(crate::container::DOCKER_PROBE_DEADLINE_MS)
+                .saturating_add(DOCKER_PROBE_SLACK_MS)
+}
 
 /// 事件的 SNI，其次 DNS 查詢名。
 fn event_host(event: &EgressHostEventRecord) -> Option<&str> {
@@ -545,8 +551,8 @@ impl<'a> DockerProbeEvidence<'a> {
         Self { tcp, dns }
     }
 
-    /// 有探針 TCP 樣本與事件為同一條連線：本地位址等於事件的容器端位址、遠端相同、協定相容、
-    /// 時間相距不超過 [`DOCKER_PROBE_TCP_SLACK_MS`]。
+    /// 有探針 TCP 樣本與事件為同一條連線：本地位址等於事件的容器端位址、遠端相同、協定相容，
+    /// 事件落在樣本的探針時窗內（[`within_probe_window`]）。
     fn tcp_matches(&self, event: &EgressHostEventRecord) -> bool {
         self.tcp
             .get(event.container_addr.as_str())
@@ -555,28 +561,22 @@ impl<'a> DockerProbeEvidence<'a> {
             .any(|sample| {
                 sample.remote_addr == event.remote_addr
                     && matches!(sample.proto.as_str(), "tcp" | "tcp6")
-                    && sample.observed_unix_ms.abs_diff(event.observed_unix_ms)
-                        <= DOCKER_PROBE_TCP_SLACK_MS
+                    && within_probe_window(sample.observed_unix_ms, event.observed_unix_ms)
             })
     }
 
-    /// 事件時間落在某次探針 DNS 時窗內（見 [`DOCKER_PROBE_DNS_SLACK_MS`]）。
+    /// 事件時間落在某次探針 DNS 解析的探針時窗內（[`within_probe_window`]）。
     fn dns_window(&self, event: &EgressHostEventRecord) -> bool {
-        let at = event.observed_unix_ms;
-        self.dns.iter().any(|started| {
-            at >= started.saturating_sub(DOCKER_PROBE_DNS_SLACK_MS)
-                && at
-                    <= started
-                        .saturating_add(crate::container::DOCKER_PROBE_DEADLINE_MS)
-                        .saturating_add(DOCKER_PROBE_DNS_SLACK_MS)
-        })
+        self.dns
+            .iter()
+            .any(|started| within_probe_window(*started, event.observed_unix_ms))
     }
 }
 
 /// daemon 的 docker API 探針（實作期修訂 F1；owner R83 改為需要正面證據）。事件形狀相符之外，還必須對到
 /// daemon 探針自己寫入的樣本，才豁免：
 /// - 無 SNI、遠端埠 53、查詢名 `host.docker.internal` 的 DNS：事件時間落在某次探針 DNS 時窗內；
-/// - 無名的 TCP、遠端埠 2375／2376：有探針 TCP 樣本的本地位址等於事件的容器端位址、遠端相同、時間相近。
+/// - 無名的 TCP、遠端埠 2375／2376：有探針 TCP 樣本的本地位址等於事件的容器端位址、遠端相同、落在探針時窗內。
 ///
 /// 只有形狀相符、沒有探針樣本（例如 job 在兩秒取樣間隔內結束的短連線）不豁免，回到 Unowned／job 歸屬判定。
 /// job 的租約 UID 持有該 socket 時同樣不豁免（job 連 docker API 仍由 D-12 的 DockerApiReachable 與外連判定負責）。

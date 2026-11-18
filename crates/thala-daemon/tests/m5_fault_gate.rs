@@ -736,3 +736,65 @@ fn m5_inj12_fake_freeze_bundle_installs_and_injection_claim_submits_under_lane()
         fake_freeze_bundle(&templates, &runtime.repo_dir, tree.as_ref(), &tiers, stamp).is_err()
     );
 }
+
+/// M5 出關整合修正包 P8a（owner R84）：正式入口為模型外連寫下的 `egress_suspect`（持久化欄位不變）不再讓
+/// `doctor --strict`（upgrade-image／rollback-image 的閘門）拒絕；docker API 目標仍拒絕。`doctor --exit-gate`
+/// 只看四個清理數字與 active job，兩種情形都照樣通過。`daemon-doctor.json` 依 daemon 每輪的做法，由
+/// `isolation_run::store_derived_doctor_entries` 從 store 推導後整檔寫入。
+#[cfg(unix)]
+#[test]
+fn m5_p8a_r84_model_egress_suspect_does_not_fail_doctor_strict_or_exit_gate() {
+    use thala_domain::trial::{EgressVerdict, EgressVerdictRecord};
+    let runtime = TestRuntime::new().unwrap();
+    let config = cli::config(&runtime).unwrap();
+    common::initialize_test_store(&config).unwrap();
+    std::fs::create_dir_all(&config.paths.state_dir).unwrap();
+    let doctor = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    let record = |remote: &str| EgressVerdictRecord {
+        session: "p8a".into(),
+        job: None,
+        egress_suspect: true,
+        verdict: EgressVerdict::Violation {
+            job: None,
+            remote_addrs: vec![remote.into()],
+            hosts: Vec::new(),
+        },
+        recorded_unix: 1,
+        recorded_seq: Seq(0),
+    };
+    let rebuild_doctor = || {
+        let entries = thala_daemon::isolation_run::store_derived_doctor_entries(&connection);
+        assert!(
+            entries.iter().any(|entry| entry.kind
+                == thala_domain::projection::DoctorKind::UnexpectedEgress),
+            "{entries:?}"
+        );
+        std::fs::write(&doctor, serde_json::to_vec(&entries).unwrap()).unwrap();
+    };
+    let strict = || {
+        cli::run(&runtime, &config, &["doctor", "--strict", "--json"])
+            .unwrap()
+            .status
+            .code()
+    };
+    let exit_gate = || {
+        json_output(
+            &cli::run(&runtime, &config, &["doctor", "--exit-gate"]).unwrap(),
+            0,
+        )["verdict"]
+            .clone()
+    };
+
+    thala_store::write::record_egress_verdicts(&connection, &[record("198.51.100.8:443")])
+        .unwrap();
+    rebuild_doctor();
+    assert_eq!(strict(), Some(0), "模型外連不得讓 doctor --strict 拒絕");
+    assert_eq!(exit_gate(), json!("pass"));
+
+    thala_store::write::record_egress_verdicts(&connection, &[record("172.17.0.1:2375")])
+        .unwrap();
+    rebuild_doctor();
+    assert_eq!(strict(), Some(3), "docker API 目標仍讓 doctor --strict 拒絕");
+    assert_eq!(exit_gate(), json!("pass"));
+}

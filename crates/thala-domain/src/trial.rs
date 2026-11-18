@@ -470,6 +470,27 @@ pub fn disclosed_egress(verdict: &EgressVerdict) -> bool {
     matches!(verdict, EgressVerdict::Violation { .. }) && !host_protection_violation(verdict)
 }
 
+/// R84：判定是否擋出關（定稿鎖 (t)、正式入口的 `blocking`、doctor 的嚴重度共用）。`Clean` 與只需揭露的
+/// `Violation` 不擋；host 保護違規、`JudgmentProxyBypass`（保護 JEV 金鑰不外流）與證據缺漏
+/// （`NoHostEvidence`／`NoSamples`）照舊擋。
+pub fn egress_verdict_blocks(verdict: &EgressVerdict) -> bool {
+    *verdict != EgressVerdict::Clean && !disclosed_egress(verdict)
+}
+
+/// R84：一組歷史判定（同一 job 的全部 session，或容器層）是否擋出關。歷史仍具黏著性，後來的 `Clean`
+/// 不得洗除：host 保護違規與 `JudgmentProxyBypass` 一律擋；`egress_suspect` 為真、這組歷史卻沒有任何可揭露的
+/// `Violation` 能解釋它，無法分類，fail-closed。可揭露的歷史 `Violation` 只揭露。
+pub fn egress_history_blocks(records: &[&EgressVerdictRecord]) -> bool {
+    let explained = records
+        .iter()
+        .any(|record| disclosed_egress(&record.verdict));
+    records.iter().any(|record| {
+        host_protection_violation(&record.verdict)
+            || matches!(record.verdict, EgressVerdict::JudgmentProxyBypass { .. })
+            || (record.egress_suspect && !explained)
+    })
+}
+
 /// 時間落在放行代理事件的 `[opened−slack, closed+slack]`。
 fn during_allowed_proxy(at: u64, proxy: &JudgmentProxyEventRecord, slack_ms: u64) -> bool {
     proxy.refusal.is_none()
@@ -1372,7 +1393,37 @@ mod tests {
                 !disclosed_egress(&other) && !host_protection_violation(&other),
                 "{other:?}"
             );
+            assert_eq!(
+                egress_verdict_blocks(&other),
+                other != EgressVerdict::Clean,
+                "{other:?}"
+            );
         }
+        assert!(!egress_verdict_blocks(&model) && egress_verdict_blocks(&docker));
+
+        // 歷史：可揭露的 Violation 解釋了之後黏著的 suspect；host 保護、代理繞過與無法解釋的 suspect 擋。
+        let record = |suspect: bool, verdict: EgressVerdict| EgressVerdictRecord {
+            session: "s1".into(),
+            job: Some(job("job")),
+            egress_suspect: suspect,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: crate::ids::Seq(0),
+        };
+        let disclosed = record(true, model.clone());
+        let sticky_clean = record(true, EgressVerdict::Clean);
+        assert!(!egress_history_blocks(&[&disclosed, &sticky_clean]));
+        assert!(egress_history_blocks(&[&sticky_clean]), "無法解釋的 suspect");
+        assert!(egress_history_blocks(&[&disclosed, &record(true, docker)]));
+        let bypass = record(
+            true,
+            EgressVerdict::JudgmentProxyBypass {
+                local_addrs: vec!["172.17.0.2:41000".into()],
+                hosts: Vec::new(),
+            },
+        );
+        assert!(egress_history_blocks(&[&disclosed, &bypass]));
+        assert!(!egress_history_blocks(&[&record(false, EgressVerdict::Clean)]));
     }
 
     /// R83：daemon docker 探針的樣本不參與容器層的 UID 判定，也不算任何 job 的樣本（`NoSamples` 不翻轉）。

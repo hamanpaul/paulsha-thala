@@ -14,7 +14,10 @@ use thala_domain::agent::HarnessKind;
 use thala_domain::ids::JobId;
 use thala_domain::ids::Seq;
 use thala_domain::job::JobRef;
-use thala_domain::trial::{EgressHostEventRecord, EgressVerdict, EgressVerdictRecord};
+use thala_domain::trial::{
+    egress_history_blocks, egress_verdict_blocks, EgressHostEventRecord, EgressVerdict,
+    EgressVerdictRecord,
+};
 
 use super::report::finalize;
 use crate::cli::CliError;
@@ -317,7 +320,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
 }
 
 /// R84：把本次判定與各 job 的歷史 suspect 分成揭露（`disclosed`）與擋出關（`blocking`）兩類；
-/// 規則與定稿鎖 (t) 相同（`finalize::egress_blocks`、`finalize::history_blocks`）。
+/// 規則與定稿鎖 (t) 相同（`thala_domain::trial::egress_verdict_blocks`、`egress_history_blocks`）。
 fn classify_findings(report: &mut SessionVerdict, history: &[EgressVerdictRecord]) {
     let mut disclosed = Vec::new();
     let mut blocking = Vec::new();
@@ -330,14 +333,14 @@ fn classify_findings(report: &mut SessionVerdict, history: &[EgressVerdictRecord
     for job in &report.jobs {
         let subject = format!("job {}@{}", job.job.job, job.job.attempt);
         if let Some(line) = finalize::egress_finding_line(&subject, &job.verdict) {
-            push(line, finalize::egress_blocks(&job.verdict));
+            push(line, egress_verdict_blocks(&job.verdict));
         }
         if job.egress_suspect {
             let records: Vec<&EgressVerdictRecord> = history
                 .iter()
                 .filter(|record| record.job.as_ref() == Some(&job.job))
                 .collect();
-            if finalize::history_blocks(&records) {
+            if egress_history_blocks(&records) {
                 push(format!("{subject}：歷史判定含擋出關項目"), true);
             } else if job.verdict == EgressVerdict::Clean && !records.is_empty() {
                 push(format!("{subject}：歷史判定有揭露的模型外連"), false);
@@ -346,7 +349,7 @@ fn classify_findings(report: &mut SessionVerdict, history: &[EgressVerdictRecord
     }
     for verdict in &report.container {
         if let Some(line) = finalize::egress_finding_line("容器層", verdict) {
-            push(line, finalize::egress_blocks(verdict));
+            push(line, egress_verdict_blocks(verdict));
         }
     }
     report.disclosed = disclosed;

@@ -1009,11 +1009,41 @@ pub fn store_derived_doctor_entries(
                 kind: DoctorKind::UnexpectedEgress,
                 claim: record.job.as_ref().and_then(claim_of),
                 job: record.job.clone(),
-                detail: format!("error: egress_suspect：{json}"),
+                detail: if egress_suspect_blocks(record, &verdicts) {
+                    format!("error: egress_suspect：{json}")
+                } else {
+                    format!("egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}")
+                },
             });
         }
     }
     entries
+}
+
+/// M5 出關整合修正包 P8a（owner R84）：一筆 `egress_suspect` 是否推成 error 級的 `UnexpectedEgress`
+/// （`doctor --strict` 拒絕，即 `upgrade-image`／`rollback-image` 的閘門）。持久化的 `egress_suspect` 不變，
+/// 只改推導的嚴重度：
+/// - 本筆判定是 `Violation`／`JudgmentProxyBypass` → 依本筆分類：含 docker API 目標的 `Violation` 與代理繞過為
+///   error，其他 `Violation`（模型外連）只是揭露；
+/// - 本筆判定不是違規（`Clean`／`NoHostEvidence`／`NoSamples`，suspect 由歷史黏著而來）→ 依同一 job
+///   （或容器層）的全部歷史判定：有 host 保護違規、代理繞過或無法解釋的 suspect 才是 error。
+fn egress_suspect_blocks(
+    record: &thala_domain::trial::EgressVerdictRecord,
+    history: &[thala_domain::trial::EgressVerdictRecord],
+) -> bool {
+    use thala_domain::trial::{egress_history_blocks, egress_verdict_blocks, EgressVerdict};
+    match record.verdict {
+        EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. } => {
+            egress_verdict_blocks(&record.verdict)
+        }
+        EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence => {
+            let same: Vec<_> = history
+                .iter()
+                .filter(|other| other.job == record.job)
+                .collect();
+            egress_history_blocks(&same)
+        }
+    }
 }
 
 /// rv5 #5：job 的程序樹已結束（租約已寫 `processes_cleared_seq`，含之後已釋放者）或 job 已終態。
@@ -2495,6 +2525,76 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].kind, DoctorKind::WorktreeChangedBeforeHarvest);
         assert_eq!(entries[0].job, Some(job2));
+    }
+
+    /// M5 出關整合修正包 P8a（owner R84）：模型外連的 `egress_suspect` 推成非 error 級的 `UnexpectedEgress`
+    /// （`doctor --strict` 只拒絕 `error:` 明細，即 upgrade-image／rollback-image 不再被模型外連擋）；
+    /// docker API 目標、代理繞過與無法解釋的 suspect 仍為 error。持久化的 `egress_suspect` 不變。
+    #[test]
+    fn m5_p8a_r84_model_egress_suspect_is_not_error_level_doctor() {
+        use thala_domain::projection::DoctorKind;
+        use thala_domain::trial::{EgressVerdict, EgressVerdictRecord};
+        let record = |job: Option<JobRef>, verdict: EgressVerdict| EgressVerdictRecord {
+            session: "s1".into(),
+            job,
+            egress_suspect: true,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: thala_domain::ids::Seq(0),
+        };
+        let violation = |job: Option<JobRef>, remote: &str| EgressVerdict::Violation {
+            job,
+            remote_addrs: vec![remote.into()],
+            hosts: vec!["third-party.example".into()],
+        };
+        let details = |records: &[EgressVerdictRecord]| -> Vec<String> {
+            let connection = seeded_connection();
+            thala_store::write::record_egress_verdicts(&connection, records).unwrap();
+            store_derived_doctor_entries(&connection)
+                .into_iter()
+                .filter(|entry| entry.kind == DoctorKind::UnexpectedEgress)
+                .map(|entry| entry.detail)
+                .collect()
+        };
+
+        // 模型外連：job 的 Violation、之後黏著的 Clean suspect（由前一筆可揭露 Violation 解釋）、容器層 Violation。
+        let model = details(&[
+            record(Some(job()), violation(Some(job()), "203.0.113.7:443")),
+            record(Some(job()), EgressVerdict::Clean),
+            record(None, violation(None, "198.51.100.8:443")),
+        ]);
+        assert_eq!(model.len(), 3, "{model:?}");
+        assert!(
+            model.iter().all(|detail| !detail.starts_with("error:")),
+            "{model:?}"
+        );
+
+        // 仍為 error：docker API 目標（job 與容器層）、代理繞過、無法解釋的 suspect。
+        for records in [
+            vec![record(Some(job()), violation(Some(job()), "172.17.0.1:2375"))],
+            vec![record(None, violation(None, "172.17.0.1:2376"))],
+            vec![record(
+                None,
+                EgressVerdict::JudgmentProxyBypass {
+                    local_addrs: vec!["172.17.0.2:41000".into()],
+                    hosts: vec!["api.typesafe.ai".into()],
+                },
+            )],
+            vec![record(Some(job()), EgressVerdict::Clean)],
+        ] {
+            let blocking = details(&records);
+            assert_eq!(blocking.len(), 1, "{blocking:?}");
+            assert!(blocking[0].starts_with("error:"), "{blocking:?}");
+        }
+        // 同一 job 曾有 docker API 違規：之後黏著的 Clean suspect 也是 error。
+        let sticky = details(&[
+            record(Some(job()), violation(Some(job()), "172.17.0.1:2375")),
+            record(Some(job()), EgressVerdict::Clean),
+        ]);
+        assert!(
+            sticky.iter().all(|detail| detail.starts_with("error:")),
+            "{sticky:?}"
+        );
     }
 
     /// rv5 #5（終態缺列）：只有乾淨 BeforeAgent、沒有 AgentExited 的 job，仍在執行（launched、未清除）或從未

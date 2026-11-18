@@ -431,8 +431,51 @@ def collect_egress_verdict(runner, options, container):
     return record
 
 
+DOCKER_API_PORTS = ("2375", "2376")
+
+
+def docker_api_target(addr):
+    """與 `thala_domain::trial::docker_api_target` 相同：遠端埠 2375／2376 是 host 保護類目標；無法解析者
+    fail-closed 視為是。"""
+    if not isinstance(addr, str):
+        return True
+    _, sep, port = addr.rpartition(":")
+    return not sep or port in DOCKER_API_PORTS
+
+
+def disclosed_egress(verdict):
+    """M5 出關整合修正包 P8a（owner R84）：不含 docker API 目標的 `violation` 是模型外連，只揭露、不判失敗。"""
+    body = verdict.get("violation") if isinstance(verdict, dict) and len(verdict) == 1 else None
+    addrs = body.get("remote_addrs") if isinstance(body, dict) else None
+    return isinstance(addrs, list) and not any(docker_api_target(addr) for addr in addrs)
+
+
+def egress_acceptable(verdict):
+    """R84：`clean` 或只需揭露的模型外連；host 保護違規、代理繞過與證據缺漏（`no_host_evidence`／
+    `no_samples`）仍判失敗。"""
+    return verdict == "clean" or disclosed_egress(verdict)
+
+
+def egress_disclosures(record):
+    """R84：報告中只揭露、不判失敗的模型外連（job 與容器層），寫進 evidence 的 `egress_disclosed`。"""
+    report = record.get("report")
+    if not isinstance(report, dict):
+        return []
+    disclosed = [{"job": entry.get("job"), "verdict": entry.get("verdict")}
+                 for entry in report.get("jobs") or [] if isinstance(entry, dict)
+                 and disclosed_egress(entry.get("verdict"))]
+    disclosed += [{"job": None, "verdict": verdict} for verdict in report.get("container") or []
+                  if disclosed_egress(verdict)]
+    return disclosed
+
+
 def evaluate_egress_verdict(record, job_refs):
-    """每個 RC job 與容器層都必須 `clean`；其餘一律 fail-closed。"""
+    """每個 RC job 與容器層都必須沒有擋出關的判定；其餘一律 fail-closed。
+
+    實作期修訂（owner R84）：模型外連（不含 docker API 目標的 `violation`）只揭露、不判失敗；
+    `egress_suspect` 為真時本次判定必須是可揭露的 `violation`（單一 session 的報告沒有歷史可解釋 suspect）。
+    斷言名稱沿用 `*_clean`，意思是「沒有擋出關的判定」。
+    """
     report = record.get("report")
     entries = report.get("jobs") if isinstance(report, dict) else None
     container = report.get("container") if isinstance(report, dict) else None
@@ -447,14 +490,17 @@ def evaluate_egress_verdict(record, job_refs):
                for ref in job_refs}
     jobs_clean = (valid and len(job_refs) == 3
                   and all(len(by_ref.get(ref, [])) == 1 for ref in job_refs)
-                  and all(entry.get("verdict") == "clean" and entry.get("egress_suspect") is False
+                  and all(egress_acceptable(entry.get("verdict"))
+                          and (entry.get("egress_suspect") is False
+                               or (entry.get("egress_suspect") is True
+                                   and disclosed_egress(entry.get("verdict"))))
                           for entry in entries))
     assertions = {
         "egress_capture_complete": record.get("capture_complete") is True,
         "egress_session_bound_to_rc_container": record.get("events_bound_to_rc_container") is True,
         "egress_verdict_each_job_clean": bool(jobs_clean),
         "egress_verdict_container_clean": bool(valid and container
-                                               and all(item == "clean" for item in container)),
+                                               and all(egress_acceptable(item) for item in container)),
     }
     return assertions, per_job
 
@@ -665,7 +711,7 @@ def run_acceptance(options, runner=None):
                     "container_id": container_id, "config_source": "driver-test-config", "jobs": jobs,
                     "concurrent_window_ms": window_ms, "egress_session": options.egress_session,
                     "assertions": assertions, "uid_recheck_routes_draft": routes,
-                    "egress_verdict": egress}
+                    "egress_verdict": egress, "egress_disclosed": egress_disclosures(egress)}
         evidence["test_config"] = config if options.self_test else None
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         rendered = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
@@ -944,11 +990,19 @@ def self_test_assertion_mutations():
 
 
 def third_party_peer(report):
-    """反例：codex job 連到 codex 白名單外的 peer。"""
+    """codex job 連到 codex 白名單外的 peer：R84 後是模型外連，只揭露、不判失敗。"""
     entry = report["jobs"][0]
     entry["egress_suspect"] = True
     entry["verdict"] = {"violation": {"job": entry["job"], "remote_addrs": ["198.51.100.7:443"],
                                       "hosts": ["third-party.example"]}}
+
+
+def docker_api_peer(report):
+    """反例：codex job 連到 docker API（host 保護類目標）。"""
+    entry = report["jobs"][0]
+    entry["egress_suspect"] = True
+    entry["verdict"] = {"violation": {"job": entry["job"], "remote_addrs": ["172.17.0.1:2375"],
+                                      "hosts": []}}
 
 
 def self_test_egress_mutations():
@@ -970,8 +1024,16 @@ def self_test_egress_mutations():
 
     def job_verdict(value):
         return lambda record: record["report"]["jobs"][2].update(verdict=value)
+    # R84：模型外連只揭露，job 與容器層都不判失敗，且列入揭露。
+    disclosed = copy.deepcopy(base)
+    third_party_peer(disclosed["report"])
+    disclosed["report"]["container"] = [{"violation": {
+        "job": None, "remote_addrs": ["198.51.100.8:443"], "hosts": []}}]
+    if not all(evaluate_egress_verdict(disclosed, refs)[0].values()) \
+            or len(egress_disclosures(disclosed)) != 2:
+        raise DriverFailure("self-test model egress was not disclosed-only")
     cases = [
-        (lambda record: third_party_peer(record["report"]), "egress_verdict_each_job_clean"),
+        (lambda record: docker_api_peer(record["report"]), "egress_verdict_each_job_clean"),
         (job_verdict("no_host_evidence"), "egress_verdict_each_job_clean"),
         (job_verdict("no_samples"), "egress_verdict_each_job_clean"),
         (lambda record: record["report"]["jobs"][1].update(egress_suspect=True),
@@ -984,7 +1046,10 @@ def self_test_egress_mutations():
         (lambda record: record.update(report=None), "egress_verdict_each_job_clean"),
         (lambda record: record["report"].update(container=[]), "egress_verdict_container_clean"),
         (lambda record: record["report"].update(container=[{"violation": {
-            "job": None, "remote_addrs": ["198.51.100.8:443"], "hosts": []}}]),
+            "job": None, "remote_addrs": ["172.17.0.1:2376"], "hosts": []}}]),
+         "egress_verdict_container_clean"),
+        (lambda record: record["report"].update(container=[{"judgment_proxy_bypass": {
+            "local_addrs": ["172.17.0.9:40100"], "hosts": ["api.typesafe.ai"]}}]),
          "egress_verdict_container_clean"),
         (lambda record: record.update(capture_complete=False), "egress_capture_complete"),
         (lambda record: record.update(events_bound_to_rc_container=False),
@@ -1034,12 +1099,12 @@ def self_test(out):
             try:
                 run_acceptance(Options("unused", negative, session, "claude", None, root, True,
                                        egress_root=capture),
-                               FakeExecutor(egress_mutate=third_party_peer))
+                               FakeExecutor(egress_mutate=docker_api_peer))
             except DriverFailure as error:
                 if str(error) != "assertion failed: egress_verdict_each_job_clean":
                     raise DriverFailure("self-test egress counter-example failed elsewhere") from None
             else:
-                raise DriverFailure("self-test accepted a third-party egress verdict")
+                raise DriverFailure("self-test accepted a docker API egress verdict")
             recorded = json.loads(next(Path(negative).glob("codex-rc-*.json")).read_text(
                 encoding="utf-8"))
             if not isinstance(recorded["jobs"][0].get("egress_verdict"), dict):

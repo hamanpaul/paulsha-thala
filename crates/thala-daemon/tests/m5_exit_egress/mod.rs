@@ -1080,8 +1080,8 @@ fn m5_p8a_r83_probe_shaped_traffic_without_probe_sample_is_not_exempt() {
     ));
 }
 
-/// 有對應的探針樣本才豁免：TCP 要本地位址、遠端都相同且時間相距 ≤2000 ms；DNS 要落在
-/// `[開始解析 − 2000, 開始解析 + 3000（探針期限）+ 2000]` 內。差一個條件就不豁免。
+/// 有對應的探針樣本才豁免：TCP 要本地位址、遠端都相同，DNS 只看時間；兩者的事件都要落在
+/// `[樣本時間 − 2000, 樣本時間 + 3000（探針期限）+ 2000]` 內。差一個條件就不豁免。
 #[test]
 fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
     let connection = resolved_store();
@@ -1107,6 +1107,12 @@ fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
         EgressVerdict::Clean
     );
     assert_eq!(gate_verdict(&connection, &probe), EgressVerdict::Clean);
+    // 樣本同步寫入 store 較慢時，SYN 仍在該輪探針期限內送出：樣本後 4.9 秒的事件仍豁免。
+    let slow_write = unnamed(134_900, "tcp", "172.17.0.2:40600", "172.17.0.1:2375");
+    assert_eq!(
+        gate_verdict(&connection, std::slice::from_ref(&slow_write)),
+        EgressVerdict::Clean
+    );
     let outside = vec![
         unnamed(500_000, "tcp", "172.17.0.2:40610", "172.17.0.1:2376"),
         dns(500_002, "172.17.0.2:58610", "host.docker.internal"),
@@ -1124,7 +1130,11 @@ fn m5_p8a_r83_probe_samples_exempt_only_matching_tcp_and_dns() {
             "172.17.0.1:2376",
         ),
         (
-            unnamed(131_999, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+            unnamed(134_999, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
+            "172.17.0.1:2375",
+        ),
+        (
+            unnamed(127_997, "tcp", "172.17.0.2:40600", "172.17.0.1:2375"),
             "172.17.0.1:2375",
         ),
     ] {

@@ -19,8 +19,9 @@ use thala_domain::measurement::{
     ParallelWindowView, PriceTableRecord, RegisteredIssueRecord, RouteVersionKind,
 };
 use thala_domain::trial::{
-    disclosed_egress, docker_api_target, host_protection_violation, isolation_verdict,
-    EgressVerdict, EgressVerdictRecord, IsolationProbeRecord, IsolationVerdict,
+    disclosed_egress, docker_api_target, egress_history_blocks, egress_verdict_blocks,
+    host_protection_violation, isolation_verdict, EgressVerdict, EgressVerdictRecord,
+    IsolationProbeRecord, IsolationVerdict,
 };
 use thala_git::cli::GitCli;
 use thala_store::{connection::StoreError, facts};
@@ -462,8 +463,8 @@ fn trial_evidence_blockers(
         disclosures.extend(disclosed_lines(&subject, verdicts()));
         let protected = host_protection_targets(verdicts());
         let valid = shape_ok
-            && !egress_blocks(&result)
-            && !history_blocks(&job_history)
+            && !egress_verdict_blocks(&result)
+            && !egress_history_blocks(&job_history)
             && summary.jobs.iter().any(|row| {
                 row.job == job.job
                     && row.agent_model == job.agent_model
@@ -513,8 +514,8 @@ fn trial_evidence_blockers(
     let protected = host_protection_targets(container_verdicts());
     if !shape_ok
         || summary.container != container
-        || container.iter().any(egress_blocks)
-        || history_blocks(&container_history)
+        || container.iter().any(egress_verdict_blocks)
+        || egress_history_blocks(&container_history)
     {
         if protected.is_empty() {
             blockers.push(
@@ -616,26 +617,6 @@ pub(super) fn concurrent_routes(
                     .iter()
                     .any(|other| isolated_overlap(route, other, certified_ms))
         })
-    })
-}
-
-/// R84（M5 出關整合修正包 P8a）：判定是否擋定稿鎖 (t)。`Clean` 與只需揭露的 `Violation`（不含 docker API
-/// 目標）不擋；host 保護違規、`JudgmentProxyBypass` 與證據缺漏（`NoHostEvidence`／`NoSamples`）照舊擋。
-pub(crate) fn egress_blocks(verdict: &EgressVerdict) -> bool {
-    *verdict != EgressVerdict::Clean && !disclosed_egress(verdict)
-}
-
-/// R84：一組歷史判定（同一 job 的全部 session，或容器層）是否擋定稿。歷史仍具黏著性，後來的 `Clean`
-/// 不得洗除：host 保護違規與 `JudgmentProxyBypass` 一律擋；`egress_suspect` 為真、這組歷史卻沒有任何可揭露的
-/// `Violation` 能解釋它，無法分類，fail-closed。可揭露的歷史 `Violation` 只揭露。
-pub(crate) fn history_blocks(records: &[&EgressVerdictRecord]) -> bool {
-    let explained = records
-        .iter()
-        .any(|record| disclosed_egress(&record.verdict));
-    records.iter().any(|record| {
-        host_protection_violation(&record.verdict)
-            || matches!(record.verdict, EgressVerdict::JudgmentProxyBypass { .. })
-            || (record.egress_suspect && !explained)
     })
 }
 

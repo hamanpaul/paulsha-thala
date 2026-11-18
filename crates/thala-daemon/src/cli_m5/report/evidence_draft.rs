@@ -13,14 +13,15 @@ use thala_domain::digest::Digest;
 use thala_domain::intervention::JobCheckpointKind;
 use thala_domain::measurement::MeasurementFreezeRecord;
 use thala_domain::trial::{
-    isolation_verdict, EgressVerdict, IsolationProbeRecord, IsolationVerdict,
+    egress_verdict_blocks, isolation_verdict, EgressVerdict, IsolationProbeRecord,
+    IsolationVerdict,
 };
 use thala_store::facts;
 
 use super::finalize::{
-    certified_windows_ms, egress_blocks, egress_finding_line, isolated_overlap, refused,
-    regular_event_directory, required_routes, route_key, trial_egress_window, trial_jobs,
-    EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
+    certified_windows_ms, egress_finding_line, isolated_overlap, refused, regular_event_directory,
+    required_routes, route_key, trial_egress_window, trial_jobs, EgressSummary, JobEgressEvidence,
+    RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
 use crate::trial_sampler;
@@ -348,7 +349,7 @@ pub(super) fn run(
         let Some(line) = egress_finding_line(&subject, verdict) else {
             continue;
         };
-        if egress_blocks(verdict) {
+        if egress_verdict_blocks(verdict) {
             text.push_str(&format!("\n阻擋 (t)：{line}"));
         } else {
             text.push_str(&format!("\n揭露 (t)：{line}（owner R84：只記錄、揭露，不擋定稿）"));

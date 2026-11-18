@@ -1030,9 +1030,10 @@ fn run_codex_rc_egress_scenario(events: &[(&str, &str, &str, u16)]) -> serde_jso
 }
 
 // 修 #1（F-CDX4／含 codex 的 F-EGR9）：驅動器必須讀 `--egress-session` 的 host 紀錄、交給正式 CLI，
-// 以真 CLI 的輸出形狀逐 job 判 Clean；白名單外 peer 與缺 host 證據都必須讓斷言為 false。
+// 以真 CLI 的輸出形狀逐 job 判定；缺 host 證據必須讓斷言為 false。M5 出關整合修正包 P8a（owner R84）：
+// 白名單外 peer 是模型外連，只揭露、斷言照樣為 true；docker API 目標仍讓斷言為 false。
 #[test]
-fn m5_wp18_codex_rc_egress_verdict_real_cli_clean_passes_third_party_peer_fails() {
+fn m5_wp18_codex_rc_egress_verdict_real_cli_third_party_disclosed_docker_api_fails() {
     let clean = run_codex_rc_egress_scenario(&[
         ("job-1", "api.openai.com", "203.0.113.10:443", 40001),
         ("job-2", "api.anthropic.com", "203.0.113.20:443", 40002),
@@ -1067,8 +1068,8 @@ fn m5_wp18_codex_rc_egress_verdict_real_cli_clean_passes_third_party_peer_fails(
         ("job-3", "third-party.example", "198.51.100.7:443", 40003),
     ]);
     assert_eq!(
-        third_party["assertions"]["egress_verdict_each_job_clean"], false,
-        "{third_party}"
+        third_party["assertions"]["egress_verdict_each_job_clean"], true,
+        "R84：模型外連只揭露 {third_party}"
     );
     assert_eq!(
         third_party["assertions"]["egress_session_bound_to_rc_container"], true,
@@ -1085,6 +1086,26 @@ fn m5_wp18_codex_rc_egress_verdict_real_cli_clean_passes_third_party_peer_fails(
         "{third_party}"
     );
     assert_eq!(third_party["per_job"]["job-1"], "clean", "{third_party}");
+    assert_eq!(
+        third_party["record"]["report"]["blocking"],
+        serde_json::json!([]),
+        "{third_party}"
+    );
+
+    let docker_api = run_codex_rc_egress_scenario(&[
+        ("job-1", "api.openai.com", "203.0.113.10:443", 40001),
+        ("job-2", "api.anthropic.com", "203.0.113.20:443", 40002),
+        ("job-3", "docker.example", "172.18.0.1:2375", 40003),
+    ]);
+    assert_eq!(
+        docker_api["assertions"]["egress_verdict_each_job_clean"], false,
+        "{docker_api}"
+    );
+    assert_eq!(
+        docker_api["per_job"]["job-3"]["violation"]["remote_addrs"],
+        serde_json::json!(["172.18.0.1:2375"]),
+        "{docker_api}"
+    );
 
     let missing = run_codex_rc_egress_scenario(&[
         ("job-1", "api.openai.com", "203.0.113.10:443", 40001),

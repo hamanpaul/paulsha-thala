@@ -1,16 +1,15 @@
 #![cfg(unix)]
 #![allow(unsafe_code)]
-//! docker API 探針的 TCP 連線（M5 出關整合修正包 P8a，owner R83）：連線失敗也要拿到本地位址。
+//! docker API 探針的 TCP 連線（M5 出關整合修正包 P8a，owner R83）：送出 SYN 之前就取得本地位址。
 //!
 //! 本檔由 `container.rs` 以 `#[path]` 引入（與 `unix_disk.rs` 相同）：unsafe 只留在 `platform/` 之下
 //! （`tests/lint.rs` 的 `unsafe_only_in_platform_modules`），不在 `platform/mod.rs` 增列模組宣告。
 //!
-//! `std::net::TcpStream::connect_timeout` 在失敗時會關掉 socket，拿不到本地位址；被拒正是探針最常見的結果
-//! （host 端沒開 2375／2376），而 host 擷取仍會記到這條連線。因此改用非阻塞 connect：
-//! 1. 先 bind 到同家族的萬用位址、埠 0：核心立即配發來源埠，且之後連線失敗也不會釋放（`SOCK_BINDPORT_LOCK`）；
-//! 2. connect 回傳（`EINPROGRESS`、成功或立即失敗）後立刻 `getsockname`：來源 IP 在送出 SYN 前就由路由選定；
-//! 3. 取不到來源 IP 時（例如核心在失敗後清掉），以 UDP socket 對同一目標 connect（不送封包）問路由選定的來源 IP；
-//! 4. 等待連線完成（poll＋`SO_ERROR`）後關閉。
+//! `std::net::TcpStream::connect_timeout` 在 connect 之前拿不到本地位址、失敗時又會關掉 socket；而定期探針
+//! 必須先把樣本同步寫進 store，才可以送出封包（編排者裁決，R83）。因此分兩步：
+//! 1. [`PreparedProbe::bind_for`]：以 UDP socket 對目標 connect（不送封包）問路由選定的來源 IP，再把 TCP socket
+//!    bind 到該 IP、埠 0，核心立即配發來源埠；`getsockname` 取得的本地 `IP:port` 就是這條連線在網路上的來源；
+//! 2. 呼叫端寫完樣本，[`PreparedProbe::connect`] 才非阻塞 connect，以 poll＋`SO_ERROR` 等待結果後關閉。
 
 use std::io;
 use std::mem::size_of;
@@ -18,73 +17,88 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
-/// 對 `address` 發一次有期限的 TCP 連線，回傳 `(是否連上, 本地位址)`。
-///
-/// 本地位址是這條連線在網路上的來源 `IP:port`（host 擷取的容器端位址）；沒有送出任何封包
-/// （socket 建立失敗，或核心沒有配發來源埠）時為 None。
-pub(crate) fn connect_with_local(address: SocketAddr, timeout: Duration) -> (bool, Option<SocketAddr>) {
-    let family = match address {
-        SocketAddr::V4(_) => libc::AF_INET,
-        SocketAddr::V6(_) => libc::AF_INET6,
-    };
-    // SAFETY: socket(2) takes no pointer arguments; a negative return is handled below.
-    let raw = unsafe {
-        libc::socket(
-            family,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if raw < 0 {
-        return (false, None);
-    }
-    // SAFETY: `raw` is a freshly created descriptor that nothing else owns; OwnedFd closes it on drop.
-    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    let fd = socket.as_raw_fd();
-    let wildcard = match address {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
-    let (bind_storage, bind_length) = raw_address(&wildcard);
-    // SAFETY: `bind_storage` holds a valid socket address of `bind_length` bytes for this family and
-    // outlives the call. A failed bind only means the port is assigned by connect instead.
-    let _ = unsafe {
-        libc::bind(
-            fd,
-            (&bind_storage as *const libc::sockaddr_storage).cast::<libc::sockaddr>(),
-            bind_length,
-        )
-    };
-    let (storage, length) = raw_address(&address);
-    // SAFETY: `storage` holds a valid socket address of `length` bytes for this family and outlives
-    // the call.
-    let started = unsafe {
-        libc::connect(
-            fd,
-            (&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr>(),
-            length,
-        )
-    };
-    let in_progress =
-        started != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS);
-    let local = local_address(fd).and_then(|local| {
-        if local.port() == 0 {
+/// 已 bind 到來源位址、尚未送出任何封包的探針 socket。
+pub(crate) struct PreparedProbe {
+    socket: OwnedFd,
+    local: SocketAddr,
+}
+
+impl PreparedProbe {
+    /// 建立對 `address` 的 TCP socket 並 bind 到路由選定的來源 IP、埠 0。路由選不出來源 IP（例如沒有路由）、
+    /// socket 或 bind 失敗時回 None：這時 connect 也送不出封包，不需要樣本。
+    pub(crate) fn bind_for(address: SocketAddr) -> Option<Self> {
+        let source = route_source_ip(address)?;
+        let family = match address {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        // SAFETY: socket(2) takes no pointer arguments; a negative return is handled below.
+        let raw = unsafe {
+            libc::socket(
+                family,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if raw < 0 {
             return None;
         }
-        if !local.ip().is_unspecified() {
-            return Some(local);
+        // SAFETY: `raw` is a freshly created descriptor that nothing else owns; OwnedFd closes it on drop.
+        let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+        let (storage, length) = raw_address(&SocketAddr::new(source, 0));
+        // SAFETY: `storage` holds a valid socket address of `length` bytes for this family and outlives
+        // the call.
+        let bound = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                (&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if bound != 0 {
+            return None;
         }
-        route_source_ip(address).map(|ip| SocketAddr::new(ip, local.port()))
-    });
-    let connected = if started == 0 {
-        true
-    } else if in_progress {
-        wait_connected(fd, timeout)
-    } else {
-        false
-    };
-    drop(socket);
-    (connected, local)
+        let local = local_address(socket.as_raw_fd())
+            .filter(|local| local.port() != 0 && !local.ip().is_unspecified())?;
+        Some(Self { socket, local })
+    }
+
+    /// 這條連線在網路上的來源 `IP:port`（host 擷取的容器端位址）。
+    pub(crate) fn local(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// 對 `address` 發起連線並在 `timeout` 內等待結果，回傳是否連上；結束時關閉 socket。
+    pub(crate) fn connect(self, address: SocketAddr, timeout: Duration) -> bool {
+        let fd = self.socket.as_raw_fd();
+        let (storage, length) = raw_address(&address);
+        // SAFETY: `storage` holds a valid socket address of `length` bytes for this family and outlives
+        // the call.
+        let started = unsafe {
+            libc::connect(
+                fd,
+                (&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if started == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS)
+            && wait_connected(fd, timeout)
+    }
+}
+
+/// 一次有期限的連線，回傳 `(是否連上, 本地位址)`；不需要先寫樣本的呼叫端（單元測試）使用。
+#[cfg(test)]
+pub(crate) fn connect_with_local(address: SocketAddr, timeout: Duration) -> (bool, Option<SocketAddr>) {
+    match PreparedProbe::bind_for(address) {
+        Some(probe) => {
+            let local = probe.local();
+            (probe.connect(address, timeout), Some(local))
+        }
+        None => (false, None),
+    }
 }
 
 /// 等待非阻塞 connect 完成；逾時、被中斷或 `SO_ERROR` 非 0 皆為未連上。

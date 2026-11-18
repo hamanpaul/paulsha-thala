@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P9（integration gate 重跑沒有觸發；R75 彩排 #08）：integration gate 偶發 Fail 之後，builder 的 process tree 一結束、harvest 還沒收取，Core 就派出下一個 builder attempt（integration Fail 分支的 builder 沒有 `AlreadyRunning`），R61 的 gate 重跑條件永遠不成立而耗盡重試；改為先等仍在跑的 builder 收取，無變更即重跑同一個 ship 的 integration gate，與 unit gate 的 P1 行為一致，重試上限不變。無 schema／migration、新 enum 變體、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變（規格 §4.15a P9、§13.5 第 82 列）。
+
 - M5 出關整合修正包 P8b（skip_cap 凍結範圍、R63 repo 範圍、R62 回收時機）：重新凍結後，作廢凍結的 skip 不再佔新凍結的 `skip_cap`（歷史事件照列在作廢 cohort 之下）；(j)(q) 只認凍結 target repo 的認證並行視窗，(q) 另要求視窗含試跑 job 的根 claim；candidate ref 等產出它的 worktree 持久標記刪除後才回收，不再讓 worktree 永久卡在 `OutputNotPreserved`。另記三條裁決不修的已知限制（exit-gate 看不到卡住的 worktree、R85、R86）。無 schema／migration、DecisionKind／InterventionKind／CHECK enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
 
 - M5 出關整合修正包 P8a（外連判定；owner R83／R84）：docker 探針豁免改為需要探針自己寫入、早於封包的樣本作正面證據（TCP 對本地 `IP:port`、遠端與時間，DNS 對時窗；sol 審查 F1）；模型外連只記錄、揭露，不再擋定稿鎖 (t)、`doctor --strict` 與 codex RC 驗收，只擋 docker API 等 host 保護違規、JEV 代理繞過與證據缺漏；evidence-draft、`trial egress-verdict`（退出碼不變）與定稿報表分開列揭露與阻擋。無 schema／migration 或 protocol／wire 變更（規格 §4.15a P8a、§13.5 第 80 列）。

@@ -629,8 +629,8 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
                 nonce: "r62-p8b".into(),
             });
             let path = root
-                .join(facts.claim.id.as_ref())
-                .join(job.job.as_ref())
+                .join(facts.claim.id.to_string())
+                .join(job.job.to_string())
                 .join(job.attempt.to_string());
             let branch = format!("thala/{}/build/{}", facts.claim.id, job.attempt);
             facts.worktrees.push(WorktreeRecord {

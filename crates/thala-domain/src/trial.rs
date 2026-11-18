@@ -426,6 +426,71 @@ pub fn address_port(addr: &str) -> Option<u16> {
     addr.rsplit_once(':')?.1.parse().ok()
 }
 
+/// docker API 埠（M4 D-12）：daemon 探針的目標，也是 R84 的 host 保護類目標。
+pub const DOCKER_API_PORTS: [u16; 2] = [2375, 2376];
+
+/// M5 出關整合修正包 P8a（owner R83）：daemon docker API 探針每次發出 TCP 連線時寫入的樣本狀態
+/// （`EgressSampleRecord.socket_state`；不是 `/proc/net` 的 st 欄）。`local_addr` 為探針 socket 的本地
+/// `IP:port`、`remote_addr` 為目標、`observed_unix_ms` 為發出連線的時間。
+pub const DOCKER_PROBE_TCP_STATE: &str = "docker-probe";
+
+/// M5 出關整合修正包 P8a（owner R83）：daemon 探針解析 `host.docker.internal`（`getent ahosts`）時寫入的
+/// 時窗樣本狀態；拿不到本地埠，`observed_unix_ms` 為開始解析的時間，時窗長度為探針期限。
+pub const DOCKER_PROBE_DNS_STATE: &str = "docker-probe-dns";
+
+/// R83：樣本是否為 daemon docker API 探針自己留下的紀錄。這類樣本只作探針豁免的正面證據，
+/// 不是 `/proc/net` 取樣：不得用於 job 歸屬、`NoSamples` 判定或取樣器存活判定。
+pub fn docker_probe_sample(sample: &EgressSampleRecord) -> bool {
+    sample.job.is_none()
+        && matches!(
+            sample.socket_state.as_str(),
+            DOCKER_PROBE_TCP_STATE | DOCKER_PROBE_DNS_STATE
+        )
+}
+
+/// M5 出關整合修正包 P8a（owner R84）：遠端是否為 host 保護類目標（docker API，遠端埠 2375／2376）。
+/// 判定結果（`EgressVerdict::Violation`）只帶遠端位址、不帶容器端位址，無法核對「容器所在網段的閘道」，
+/// 因此只看埠：任何遠端的 2375／2376 都算（較寬，寧誤擋）。對到探針樣本的事件在判定前已排除。
+pub fn docker_api_target(remote_addr: &str) -> bool {
+    address_port(remote_addr).is_some_and(|port| DOCKER_API_PORTS.contains(&port))
+}
+
+/// R84：外連判定是否含 host 保護違規（`Violation` 的遠端含 docker API 目標）；仍擋定稿鎖 (t)。
+pub fn host_protection_violation(verdict: &EgressVerdict) -> bool {
+    matches!(
+        verdict,
+        EgressVerdict::Violation { remote_addrs, .. }
+            if remote_addrs.iter().any(|addr| docker_api_target(addr))
+    )
+}
+
+/// R84：只記錄、揭露而不擋定稿的外連判定：不含 host 保護目標的 `Violation`（job 或容器層皆同）。
+/// `Clean` 不需揭露；`NoHostEvidence`、`NoSamples`（證據缺漏）與 `JudgmentProxyBypass` 不屬此類，仍擋定稿。
+pub fn disclosed_egress(verdict: &EgressVerdict) -> bool {
+    matches!(verdict, EgressVerdict::Violation { .. }) && !host_protection_violation(verdict)
+}
+
+/// R84：判定是否擋出關（定稿鎖 (t)、正式入口的 `blocking`、doctor 的嚴重度共用）。`Clean` 與只需揭露的
+/// `Violation` 不擋；host 保護違規、`JudgmentProxyBypass`（保護 JEV 金鑰不外流）與證據缺漏
+/// （`NoHostEvidence`／`NoSamples`）照舊擋。
+pub fn egress_verdict_blocks(verdict: &EgressVerdict) -> bool {
+    *verdict != EgressVerdict::Clean && !disclosed_egress(verdict)
+}
+
+/// R84：一組歷史判定（同一 job 的全部 session，或容器層）是否擋出關。歷史仍具黏著性，後來的 `Clean`
+/// 不得洗除：host 保護違規與 `JudgmentProxyBypass` 一律擋；`egress_suspect` 為真、這組歷史卻沒有任何可揭露的
+/// `Violation` 能解釋它，無法分類，fail-closed。可揭露的歷史 `Violation` 只揭露。
+pub fn egress_history_blocks(records: &[&EgressVerdictRecord]) -> bool {
+    let explained = records
+        .iter()
+        .any(|record| disclosed_egress(&record.verdict));
+    records.iter().any(|record| {
+        host_protection_violation(&record.verdict)
+            || matches!(record.verdict, EgressVerdict::JudgmentProxyBypass { .. })
+            || (record.egress_suspect && !explained)
+    })
+}
+
 /// 時間落在放行代理事件的 `[opened−slack, closed+slack]`。
 fn during_allowed_proxy(at: u64, proxy: &JudgmentProxyEventRecord, slack_ms: u64) -> bool {
     proxy.refusal.is_none()
@@ -688,6 +753,7 @@ pub fn container_egress_verdict_with(
     // 容器內取樣器（§9.3 第 6 點、§10.6）：judgment UID 只能連 loopback 的代理，非 loopback → 繞過代理；
     // 代理 UID 只能連放行代理事件的 upstream_remote_addr（api.typesafe.ai 解析出的位址），其餘 → 容器層違規。
     // 樣本沒有容器端位址，繞過時以遠端位址記入 local_addrs。其他 UID（job、forge）由 egress_verdict 判定。
+    // R83：daemon docker 探針的樣本不是 /proc/net 取樣，不參與這裡的 UID 判定。
     let upstreams: BTreeSet<&str> = proxy_events
         .iter()
         .filter(|proxy| proxy.refusal.is_none())
@@ -695,7 +761,7 @@ pub fn container_egress_verdict_with(
         .collect();
     for sample in samples
         .iter()
-        .filter(|sample| within(sample.observed_unix_ms, window))
+        .filter(|sample| within(sample.observed_unix_ms, window) && !docker_probe_sample(sample))
     {
         let class = remote_class(&sample.remote_addr);
         if class != RemoteClass::External {
@@ -1292,6 +1358,133 @@ mod tests {
                 remote_addrs: vec!["198.51.100.1:443".into(), "192.0.2.1:443".into()],
                 hosts: vec!["evil.example".into()],
             }]
+        );
+    }
+
+    /// M5 出關整合修正包 P8a（owner R84）：只有 docker API 目標（遠端埠 2375／2376）的 Violation 屬 host 保護、
+    /// 仍擋定稿；其他 Violation 只揭露。證據缺漏與代理繞過兩者皆不是（由定稿鎖照舊阻擋）。
+    #[test]
+    fn m5_p8a_r84_host_protection_and_disclosed_egress_classes() {
+        let violation = |remote: &[&str]| EgressVerdict::Violation {
+            job: Some(job("job")),
+            remote_addrs: remote.iter().map(|addr| (*addr).to_owned()).collect(),
+            hosts: vec!["third-party.example".into()],
+        };
+        for addr in ["172.17.0.1:2375", "172.18.0.1:2376", "[fd00::1]:2375"] {
+            assert!(docker_api_target(addr), "{addr}");
+        }
+        for addr in [
+            "172.17.0.1:443",
+            "203.0.113.9:23750",
+            "not-an-address",
+            "[::1]:2377",
+        ] {
+            assert!(!docker_api_target(addr), "{addr}");
+        }
+        let model = violation(&["203.0.113.9:443"]);
+        assert!(disclosed_egress(&model) && !host_protection_violation(&model));
+        let docker = violation(&["203.0.113.9:443", "172.17.0.1:2375"]);
+        assert!(host_protection_violation(&docker) && !disclosed_egress(&docker));
+        for other in [
+            EgressVerdict::Clean,
+            EgressVerdict::NoSamples,
+            EgressVerdict::NoHostEvidence,
+            EgressVerdict::JudgmentProxyBypass {
+                local_addrs: vec!["172.17.0.2:41000".into()],
+                hosts: vec!["api.typesafe.ai".into()],
+            },
+        ] {
+            assert!(
+                !disclosed_egress(&other) && !host_protection_violation(&other),
+                "{other:?}"
+            );
+            assert_eq!(
+                egress_verdict_blocks(&other),
+                other != EgressVerdict::Clean,
+                "{other:?}"
+            );
+        }
+        assert!(!egress_verdict_blocks(&model) && egress_verdict_blocks(&docker));
+
+        // 歷史：可揭露的 Violation 解釋了之後黏著的 suspect；host 保護、代理繞過與無法解釋的 suspect 擋。
+        let record = |suspect: bool, verdict: EgressVerdict| EgressVerdictRecord {
+            session: "s1".into(),
+            job: Some(job("job")),
+            egress_suspect: suspect,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: crate::ids::Seq(0),
+        };
+        let disclosed = record(true, model.clone());
+        let sticky_clean = record(true, EgressVerdict::Clean);
+        assert!(!egress_history_blocks(&[&disclosed, &sticky_clean]));
+        assert!(
+            egress_history_blocks(&[&sticky_clean]),
+            "無法解釋的 suspect"
+        );
+        assert!(egress_history_blocks(&[&disclosed, &record(true, docker)]));
+        let bypass = record(
+            true,
+            EgressVerdict::JudgmentProxyBypass {
+                local_addrs: vec!["172.17.0.2:41000".into()],
+                hosts: Vec::new(),
+            },
+        );
+        assert!(egress_history_blocks(&[&disclosed, &bypass]));
+        assert!(!egress_history_blocks(&[&record(
+            false,
+            EgressVerdict::Clean
+        )]));
+    }
+
+    /// R83：daemon docker 探針的樣本不參與容器層的 UID 判定，也不算任何 job 的樣本（`NoSamples` 不翻轉）。
+    #[test]
+    fn m5_p8a_r83_docker_probe_samples_are_not_uid_or_job_samples() {
+        let probe = |state: &str, uid: u32| EgressSampleRecord {
+            socket_state: state.into(),
+            local_addr: Some("172.17.0.2:40100".into()),
+            ..uid_sample(uid, 3_000, "172.17.0.1:2375")
+        };
+        let tcp = probe(DOCKER_PROBE_TCP_STATE, 23_013);
+        let dns = EgressSampleRecord {
+            proto: "udp".into(),
+            remote_addr: "host.docker.internal:53".into(),
+            local_addr: None,
+            ..probe(DOCKER_PROBE_DNS_STATE, 23_014)
+        };
+        assert!(docker_probe_sample(&tcp) && docker_probe_sample(&dns));
+        // 只有 job 為 None 的探針狀態才是探針樣本；/proc/net 的狀態字不是。
+        assert!(!docker_probe_sample(&EgressSampleRecord {
+            job: Some(job("job")),
+            ..tcp.clone()
+        }));
+        assert!(!docker_probe_sample(&uid_sample(
+            0,
+            3_000,
+            "172.17.0.1:2375"
+        )));
+        // 即使 UID 欄恰為 judgment／代理 UID，也不產生繞過或容器層違規。
+        assert!(container_run(&[tcp.clone(), dns.clone()], &[forge_event()], &[]).is_empty());
+        // job 時窗內只有探針樣本 → 仍是 NoSamples，不得當 Clean。
+        let id = job("job");
+        let events = [host(
+            2_000,
+            "172.17.0.2:40000",
+            "198.51.100.7:443",
+            Some("api.anthropic.com"),
+        )];
+        assert_eq!(
+            egress_verdict(
+                &id,
+                (1_000, 9_000),
+                &[tcp, dns],
+                &events,
+                &BTreeSet::from(["api.anthropic.com".to_owned()]),
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+            ),
+            EgressVerdict::NoSamples
         );
     }
 }

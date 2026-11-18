@@ -351,7 +351,7 @@ pub(crate) fn run(
     report.cost_ratio_milli = x7.cost_ratio_milli;
     report.cost_ratio_with_judgment_milli = x7.cost_ratio_with_judgment_milli;
     if let Some(out) = out {
-        report.blockers = finalize::lock_blockers(
+        let (blockers, egress_disclosures) = finalize::lock_blockers_and_disclosures(
             out,
             &freeze,
             &mut report,
@@ -359,16 +359,23 @@ pub(crate) fn run(
             &connection,
             args.host_egress.as_deref(),
         );
+        report.blockers = blockers;
         report.finalizable = report.blockers.is_empty();
         if !report.finalizable {
             return Err(finalize::refused(&report.blockers));
         }
-        let text = append_operator_audit_text(
+        let mut text = append_operator_audit_text(
             render::render_markdown(&report, &x7, &freeze, &retracted_lines),
             &report,
             &idle_ops,
             receipts_outside_window,
         );
+        // R84（M5 出關整合修正包 P8a）：模型外連不擋定稿，但必須在定稿報表揭露。
+        text.push('\n');
+        text.push_str(&finalize::render_egress_disclosure_text(
+            &egress_disclosures,
+        ));
+        text.push('\n');
         let text = appendix::append(text, &side_metrics);
         let files = output::write_evidence(out, &report, &follow_up_checks, &text)
             .map_err(|lines| finalize::refused(&lines))?;

@@ -19,7 +19,9 @@ use thala_domain::measurement::{
     ParallelWindowView, PriceTableRecord, RegisteredIssueRecord, RouteVersionKind,
 };
 use thala_domain::trial::{
-    isolation_verdict, EgressVerdict, IsolationProbeRecord, IsolationVerdict,
+    disclosed_egress, docker_api_target, egress_history_blocks, egress_verdict_blocks,
+    host_protection_violation, isolation_verdict, EgressVerdict, EgressVerdictRecord,
+    IsolationProbeRecord, IsolationVerdict,
 };
 use thala_git::cli::GitCli;
 use thala_store::{connection::StoreError, facts};
@@ -51,23 +53,46 @@ pub fn lock_blockers(
     connection: &Connection,
     host_egress: Option<&Path>,
 ) -> Vec<String> {
+    lock_blockers_and_disclosures(out_dir, freeze, report, now, connection, host_egress).0
+}
+
+/// 與 [`lock_blockers`] 相同，另回傳 (t) 的外連揭露行（M5 出關整合修正包 P8a，owner R84）：job 與容器層的
+/// 模型外連（不含 docker API 等 host 保護目標的 `Violation`）只記錄、揭露，不擋定稿；定稿成功時寫進報表文字。
+pub fn lock_blockers_and_disclosures(
+    out_dir: &Path,
+    freeze: &MeasurementFreezeRecord,
+    report: &mut CohortReportView,
+    now: u64,
+    connection: &Connection,
+    host_egress: Option<&Path>,
+) -> (Vec<String>, Vec<String>) {
     fill_rc_subset(out_dir, report);
     let mut blockers = finalize_blockers(report, freeze, now);
     blockers.extend(withdrawal_blocker(report));
     blockers.extend(external_blockers(out_dir, freeze, report));
     let certified_ms = certified_windows_ms(&report.parallel_windows);
+    let mut disclosures = Vec::new();
     // All WP8 facts used for (q)(t) share one read-only snapshot.
     match connection.unchecked_transaction() {
-        Ok(tx) => {
-            match trial_evidence_blockers(out_dir, freeze, now, &tx, host_egress, &certified_ms) {
-                Ok(lines) => blockers.extend(lines),
-                Err(_) => blockers.extend(evidence_unavailable()),
+        Ok(tx) => match trial_evidence_blockers(
+            out_dir,
+            freeze,
+            now,
+            &tx,
+            host_egress,
+            &certified_ms,
+            &mut disclosures,
+        ) {
+            Ok(lines) => blockers.extend(lines),
+            Err(_) => {
+                disclosures.clear();
+                blockers.extend(evidence_unavailable());
             }
-        }
+        },
         Err(_) => blockers.extend(evidence_unavailable()),
     }
     blockers.sort_by_key(|blocker| letter(blocker));
-    blockers
+    (blockers, disclosures)
 }
 
 /// F-BYP7：`--out` 所在 checkout 的 HEAD 是 trial 或 inject 分支 → 整個定稿直接拒絕；在組報表與寫讀回請求
@@ -310,6 +335,7 @@ pub(crate) fn trial_jobs(
     rows.map(|row| row.map_err(StoreError::from)).collect()
 }
 
+/// (q)(t) 的試跑證據。`disclosures` 收 R84 的外連揭露行（只記錄、揭露，不擋定稿）。
 fn trial_evidence_blockers(
     out: &Path,
     freeze: &MeasurementFreezeRecord,
@@ -317,6 +343,7 @@ fn trial_evidence_blockers(
     connection: &Connection,
     host_dir: Option<&Path>,
     certified_ms: &[[u64; 2]],
+    disclosures: &mut Vec<String>,
 ) -> Result<Vec<String>, StoreError> {
     let Some((active, installed)) = facts::load_active_measurement_freeze(connection)? else {
         return Ok(evidence_unavailable());
@@ -388,7 +415,9 @@ fn trial_evidence_blockers(
     }
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
-    let mut clean_routes = BTreeSet::new();
+    // R84（M5 出關整合修正包 P8a）：(q) 的 F-EGR9 不再要求「無第三方外連」，改要求每條必要路由至少一個 job
+    // 有完整、與摘要相符且不擋定稿的外連證據；模型外連只揭露。
+    let mut evidenced_routes = BTreeSet::new();
     let mut windows = Vec::new();
     for job in &jobs {
         let result = if let Some([start, end]) = job.window_ms {
@@ -425,11 +454,17 @@ fn trial_evidence_blockers(
         } else {
             EgressVerdict::NoHostEvidence
         };
+        let subject = format!("job {}@{}", job.job.job, job.job.attempt);
+        let job_history: Vec<&EgressVerdictRecord> = history
+            .iter()
+            .filter(|r| r.job.as_ref() == Some(&job.job))
+            .collect();
+        let verdicts = || std::iter::once(&result).chain(job_history.iter().map(|r| &r.verdict));
+        disclosures.extend(disclosed_lines(&subject, verdicts()));
+        let protected = host_protection_targets(verdicts());
         let valid = shape_ok
-            && result == EgressVerdict::Clean
-            && !history.iter().any(|r| {
-                r.job.as_ref() == Some(&job.job) && (r.egress_suspect || suspicious(&r.verdict))
-            })
+            && !egress_verdict_blocks(&result)
+            && !egress_history_blocks(&job_history)
             && summary.jobs.iter().any(|row| {
                 row.job == job.job
                     && row.agent_model == job.agent_model
@@ -437,15 +472,23 @@ fn trial_evidence_blockers(
                     && row.verdict == result
             });
         if valid {
-            clean_routes.insert(route_key(&job.agent_model));
+            evidenced_routes.insert(route_key(&job.agent_model));
+        } else if !protected.is_empty() {
+            blockers.push(format!(
+                "(t) job {}@{} host 保護違規（docker API）：{}",
+                job.job.job,
+                job.job.attempt,
+                protected.join(", ")
+            ));
         } else {
+            // 訊息沿用 R84 之前的字面（T0 blocker 證據腳本逐字比對）；證據缺漏、摘要不符等都走這裡。
             blockers.push(format!(
                 "(t) job {}@{} egress evidence is not Clean or does not match",
                 job.job.job, job.job.attempt
             ));
         }
     }
-    if !required.is_subset(&clean_routes) {
+    if !required.is_subset(&evidenced_routes) {
         blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
     }
     let mut container = trial_sampler::container_egress_verdict(
@@ -461,18 +504,32 @@ fn trial_evidence_blockers(
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }
+    let container_history: Vec<&EgressVerdictRecord> = history
+        .iter()
+        .filter(|r| r.job.is_none() && r.recorded_unix >= installed && r.recorded_unix <= now)
+        .collect();
+    let container_verdicts = || {
+        container
+            .iter()
+            .chain(container_history.iter().map(|r| &r.verdict))
+    };
+    disclosures.extend(disclosed_lines("容器層", container_verdicts()));
+    let protected = host_protection_targets(container_verdicts());
     if !shape_ok
         || summary.container != container
-        || container != [EgressVerdict::Clean]
-        || history.iter().any(|r| {
-            r.job.is_none()
-                && r.recorded_unix >= installed
-                && r.recorded_unix <= now
-                && (r.egress_suspect || suspicious(&r.verdict))
-        })
+        || container.iter().any(egress_verdict_blocks)
+        || egress_history_blocks(&container_history)
     {
-        blockers
-            .push("(t) F-EGR13 container egress evidence is not Clean or does not match".into());
+        if protected.is_empty() {
+            blockers.push(
+                "(t) F-EGR13 container egress evidence is not Clean or does not match".into(),
+            );
+        } else {
+            blockers.push(format!(
+                "(t) F-EGR13 容器層 host 保護違規（docker API）：{}",
+                protected.join(", ")
+            ));
+        }
     }
     Ok(blockers)
 }
@@ -566,11 +623,92 @@ pub(super) fn concurrent_routes(
     })
 }
 
-fn suspicious(verdict: &EgressVerdict) -> bool {
-    matches!(
-        verdict,
-        EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. }
-    )
+/// R84：一個非 `Clean` 外連判定的說明行（`主體：內容`）；`Clean` → None。定稿揭露、evidence-draft 與正式入口
+/// `trial egress-verdict` 共用，揭露與阻擋分開標示。
+pub(crate) fn egress_finding_line(subject: &str, verdict: &EgressVerdict) -> Option<String> {
+    fn list(values: &[String]) -> String {
+        if values.is_empty() {
+            "-".to_owned()
+        } else {
+            values.join(",")
+        }
+    }
+    Some(match verdict {
+        EgressVerdict::Clean => return None,
+        EgressVerdict::Violation {
+            remote_addrs,
+            hosts,
+            ..
+        } if host_protection_violation(verdict) => format!(
+            "{subject}：host 保護違規（docker API）remote_addrs={} hosts={}",
+            list(remote_addrs),
+            list(hosts)
+        ),
+        EgressVerdict::Violation {
+            remote_addrs,
+            hosts,
+            ..
+        } => format!(
+            "{subject}：外連 remote_addrs={} hosts={}",
+            list(remote_addrs),
+            list(hosts)
+        ),
+        EgressVerdict::NoSamples => format!("{subject}：缺取樣器樣本（NoSamples）"),
+        EgressVerdict::NoHostEvidence => format!("{subject}：缺 host 外連紀錄（NoHostEvidence）"),
+        EgressVerdict::JudgmentProxyBypass { local_addrs, hosts } => format!(
+            "{subject}：JEV 代理繞過（JudgmentProxyBypass）local_addrs={} hosts={}",
+            list(local_addrs),
+            list(hosts)
+        ),
+    })
+}
+
+/// R84：可揭露判定（不含 host 保護目標的 `Violation`）的說明行，同一主體內去重、保留出現順序。
+fn disclosed_lines<'a>(
+    subject: &str,
+    verdicts: impl Iterator<Item = &'a EgressVerdict>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in verdicts
+        .filter(|verdict| disclosed_egress(verdict))
+        .filter_map(|verdict| egress_finding_line(subject, verdict))
+    {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// R84：判定中屬 docker API（host 保護）目標的遠端位址，去重、保留出現順序。
+fn host_protection_targets<'a>(verdicts: impl Iterator<Item = &'a EgressVerdict>) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for verdict in verdicts {
+        if let EgressVerdict::Violation { remote_addrs, .. } = verdict {
+            for addr in remote_addrs.iter().filter(|addr| docker_api_target(addr)) {
+                if !targets.contains(addr) {
+                    targets.push(addr.clone());
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// R84：定稿報表的外連揭露段。模型外連只記錄、揭露；docker API 等 host 保護違規由定稿鎖 (t) 阻擋，
+/// 不會出現在成功的定稿裡。
+pub(crate) fn render_egress_disclosure_text(lines: &[String]) -> String {
+    let mut text = String::from(
+        "外連揭露（owner R84：模型外連只記錄、揭露，不擋定稿；host 保護違規仍由定稿鎖 (t) 阻擋）：",
+    );
+    if lines.is_empty() {
+        text.push('無');
+    }
+    for line in lines {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
+    text
 }
 
 pub(super) fn regular_event_directory(dir: &Path) -> bool {

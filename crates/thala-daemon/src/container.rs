@@ -1460,9 +1460,11 @@ mod tests {
         assert!(entry.detail.contains("probe evidence was not recorded"));
 
         state.last_probe = None;
-        assert!(probe_tick_linux_with_state(0, false, &mut state, || Ok(false))
-            .unwrap()
-            .is_none());
+        assert!(
+            probe_tick_linux_with_state(0, false, &mut state, || Ok(false))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(finish(&mut state), Some(false), "第二次不可達才清除閘門");
         assert!(state.last_failure.is_none(), "有結果時清除探測失敗提示");
     }

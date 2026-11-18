@@ -18,8 +18,9 @@ use thala_domain::trial::{
 use thala_store::facts;
 
 use super::finalize::{
-    container_history_records, egress_finding_line, history_findings, job_history_records, isolated_overlap, refused, regular_event_directory, required_routes,
-    route_key, trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary, JobEgressEvidence,
+    container_history_records, egress_finding_line, history_findings, isolated_overlap,
+    job_history_records, refused, regular_event_directory, required_routes, route_key,
+    trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary, JobEgressEvidence,
     RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;

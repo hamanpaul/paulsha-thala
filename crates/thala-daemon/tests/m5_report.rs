@@ -6326,10 +6326,7 @@ mod finalize_fixture_tests {
                 && stdout.contains("歷史判定"),
             "{stdout}"
         );
-        assert!(
-            !stdout.contains("阻擋 (t)：job acceptance-0@1"),
-            "{stdout}"
-        );
+        assert!(!stdout.contains("阻擋 (t)：job acceptance-0@1"), "{stdout}");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
                 &fs::read(draft.join("egress/summary.json")).unwrap()
@@ -6340,8 +6337,10 @@ mod finalize_fixture_tests {
         );
         let blockers = acceptance_lock(&fixture, &evidence, &base);
         assert!(
-            blockers.iter().any(|blocker| blocker
-                .starts_with("(t) job acceptance-1@1 host 保護違規（docker API）")),
+            blockers
+                .iter()
+                .any(|blocker| blocker
+                    .starts_with("(t) job acceptance-1@1 host 保護違規（docker API）")),
             "{blockers:?}"
         );
         assert!(

@@ -382,9 +382,7 @@ mod tests {
             detail: detail.into(),
         };
         assert_eq!(
-            unhealthy_doctor(&[entry(
-                "error: Docker API is reachable from this container"
-            )]),
+            unhealthy_doctor(&[entry("error: Docker API is reachable from this container")]),
             Some("doctor 有 DockerApiReachable")
         );
         assert_eq!(

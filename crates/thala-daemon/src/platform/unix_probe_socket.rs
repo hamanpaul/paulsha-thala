@@ -232,8 +232,8 @@ fn route_source_ip(address: SocketAddr) -> Result<IpAddr, BindFailure> {
     let resource = |what: &str, error: &dyn std::fmt::Display| {
         BindFailure::Resource(format!("{what} for {address}: {error}"))
     };
-    let socket =
-        UdpSocket::bind(wildcard).map_err(|error| resource("route lookup socket failed", &error))?;
+    let socket = UdpSocket::bind(wildcard)
+        .map_err(|error| resource("route lookup socket failed", &error))?;
     if let Err(error) = socket.connect(address) {
         return Err(
             if matches!(

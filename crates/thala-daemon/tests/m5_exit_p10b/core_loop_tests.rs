@@ -193,3 +193,65 @@ fn m5_exit_p10b_stalled_builder_below_retry_limit_keeps_waiting_without_successo
         "{step:#?}"
     );
 }
+
+#[test]
+fn m5_exit_p10b_tightened_retry_limit_applies_to_stalled_builder() {
+    // sol 對 P10 的審查 F：claim 尚未改採、但已載入的最新版授權把重試上限收緊（原始 1、最新 0，
+    // 已用 0 次；與審查舉例「原始 2、最新 1、已用 1」同形：最新上限 ≤ 已用 < 原始上限）。domain 以
+    // 最新版授權判重試上限，停滯出口也必須用同一份，否則因「已用 < 原始上限」跳過而永遠等待。
+    let (mut fixture, connection, initial, form) = p9_ship_fixture_with(|facts| {
+        facts.authorization.retry_limit = 1;
+        let mut latest = facts.authorization.clone();
+        latest.version += 1;
+        latest.retry_limit = 0;
+        facts.authorization_latest_version = latest.version;
+        facts.latest_authorization = Some(latest);
+    });
+    let facts = integration_failed_ship(&mut fixture, &connection, &initial, &form);
+    let claim = facts.claim.id.clone();
+    let mut config = m4_fixture_config(&fixture, &facts);
+    config.worktree_capacity = 16;
+    let job = launched_unharvested_builder(&connection, &facts, false);
+    let now = LAUNCHED_UNIX
+        .saturating_add(job_timeout(&config, &job))
+        .saturating_add(config.kill_grace_secs)
+        .saturating_add(STALLED_RUNNING_JOB_GRACE_SECS)
+        .saturating_add(1);
+
+    let tick_facts = load_claim_facts_for_tick(&connection, &claim, RUNTIME, now, &config).unwrap();
+    assert_eq!(tick_facts.authorization.retry_limit, 1);
+    assert_eq!(
+        thala_domain::child_claim::effective_authorization(&tick_facts).retry_limit,
+        0,
+        "the tightened latest authorization is the effective one"
+    );
+
+    let blocked = tick_step(&connection, &claim, &mut fixture.cli, &config, now);
+    assert!(
+        blocked.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::RetryExhausted(stage)
+            } if stage == &StageId::from("build")
+        )),
+        "{blocked:#?}"
+    );
+    assert!(!has_ready_job(&blocked), "{blocked:#?}");
+
+    let before = build_attempts(&connection, &claim);
+    process_claim(
+        &connection,
+        &config,
+        RUNTIME,
+        thala_domain::job::JobIsolation::UidSeparated,
+        &mut fixture.cli,
+        &claim,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        build_attempts(&connection, &claim),
+        before,
+        "a stalled builder must never get a successor"
+    );
+}

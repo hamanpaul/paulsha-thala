@@ -393,7 +393,8 @@ pub fn approve_allowance_for(
 }
 
 /// 與 `derive_next_step` 相同：claim 尚未改採但內容已載入的最新授權版本優先。
-fn effective_authorization(facts: &ClaimFacts) -> &Authorization {
+/// daemon 的 tick 推導（M5 出關 P10b 等待出口）也用它取重試上限。
+pub fn effective_authorization(facts: &ClaimFacts) -> &Authorization {
     facts
         .latest_authorization
         .as_ref()

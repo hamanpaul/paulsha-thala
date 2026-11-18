@@ -1093,7 +1093,8 @@ fn derive_core_step_for_tick(
 
 /// 推導結果中等待的 `RunningJob`，若該 job 仍 current＋Launched、launch 之後已超過
 /// job 逾時＋`kill_grace_secs`＋`STALLED_RUNNING_JOB_GRACE_SECS`，且其 stage 的重試數已達授權
-/// 上限，就列為停滯。讀不到 launch 時間時不列（維持等待）。
+/// 上限，就列為停滯。讀不到 launch 時間時不列（維持等待）。重試上限取最新生效的授權
+/// （`child_claim::effective_authorization`，與 `derive_next_step` 相同）：授權收緊後以新的上限判定。
 fn stalled_waits_at_retry_limit(
     connection: &Connection,
     facts: &ClaimFacts,
@@ -1123,7 +1124,7 @@ fn stalled_waits_at_retry_limit(
             .get(&job.stage)
             .copied()
             .unwrap_or(0);
-        if retries < facts.authorization.retry_limit {
+        if retries < thala_domain::child_claim::effective_authorization(facts).retry_limit {
             continue;
         }
         let Ok(launched_unix) = connection.query_row(

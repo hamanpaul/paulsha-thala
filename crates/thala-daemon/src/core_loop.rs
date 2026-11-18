@@ -9370,7 +9370,13 @@ mod cleanup {
         let used_by_live_job = facts
             .cleanup_candidate_references
             .contains(&record.candidate);
+        // M5 出關整合修正包 P8b：產出此 candidate 的 worktree 尚未持久標記刪除時延後。worktree 清理
+        // （`worktree_condition` 的 output_preserved）要求已採信的 builder 產出仍有未回收的 ref；先回收
+        // ref 會讓該 worktree 永遠 `OutputNotPreserved`。延後時：未完成的操作只觀測（ref 仍在記可重試
+        // 失敗、已刪記成功但不登記 `recycled_by`），不新增操作；worktree 標記刪除後照常回收或補登記。
+        let worktree_pending = output_worktree_pending(facts, &record.candidate);
         let recyclable = !used_by_live_job
+            && !worktree_pending
             && thala_domain::candidate::candidate_ref_recyclable(record, facts, parent_closed, now)
                 .is_ok();
         let operations = facts
@@ -9472,6 +9478,34 @@ mod cleanup {
         let result =
             execute_recycle_candidate_ref(connection, git, &operation, &record.ref_name, true)?;
         finish_recycle_candidate_ref(connection, record, &operation, &result, true, now)
+    }
+
+    /// 以 `candidate` 為產出、仍未持久標記刪除（Deleted）的 worktree 是否存在。產出關係與
+    /// `thala_domain::worktree::worktree_condition` 的 outputs 相同：已採信的 candidate 看
+    /// `accepted.by_job`，未採信的看 lineage 的 `JobOutput`。candidate 不在 facts 或沒有登記
+    /// worktree（例如 host builder）時不延後：worktree 清理只檢查 facts 中的 candidate。
+    fn output_worktree_pending(
+        facts: &thala_domain::facts::ClaimFacts,
+        candidate: &thala_domain::ids::CandidateId,
+    ) -> bool {
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|record| &record.id == candidate)
+        else {
+            return false;
+        };
+        facts.worktrees.iter().any(|worktree| {
+            let produced = match &candidate.accepted {
+                Some(accepted) => accepted.by_job.as_ref() == Some(&worktree.intent.job),
+                None => matches!(
+                    &candidate.lineage.origin,
+                    thala_domain::candidate::CandidateOrigin::JobOutput(origin)
+                        if origin == &worktree.intent.job
+                ),
+            };
+            produced && !worktree.is_deleted()
+        })
     }
 
     fn finish_recycle_candidate_ref(

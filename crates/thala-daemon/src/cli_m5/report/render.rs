@@ -4,8 +4,8 @@
 
 use serde::Serialize;
 use thala_domain::measurement::{
-    CohortItemKey, CohortItemView, CohortOutcomeKind, CohortReportView, MeasurementFreezeRecord,
-    StatSummaryView,
+    CohortIssueEventRecord, CohortItemKey, CohortItemView, CohortOutcomeKind, CohortReportView,
+    MeasurementFreezeRecord, StatSummaryView,
 };
 
 use super::x7::{X7DirectionKind, X7SummaryView};
@@ -56,6 +56,18 @@ fn freeze_and_builds(lines: &mut Vec<String>, report: &CohortReportView) {
             cohort.reason,
             cohort.items.len()
         ));
+        // M5 出關整合修正包 P8b：作廢凍結的 issue 事件（含 skip）列在它自己的 cohort 之下揭露，
+        // 不計入本次凍結的 skip_cap（`finalize_blockers` 的 (h) 只計目前凍結）。
+        for event in report
+            .issue_events
+            .iter()
+            .filter(|event| event.freeze == cohort.freeze)
+        {
+            lines.push(format!(
+                "  - issue 事件 {}（作廢凍結，不計入本次 skip_cap）",
+                issue_event_text(event)
+            ));
+        }
     }
     lines.push(String::new());
     lines.push("| build | 起算 unix | F-RC1 子集 | work item |".to_owned());
@@ -421,24 +433,30 @@ fn appendix(lines: &mut Vec<String>, report: &CohortReportView, retracted_lines:
             cell(&lane.signoff)
         ));
     }
+    // M5 出關整合修正包 P8b：本段只列目前凍結的事件；作廢凍結的事件已列在對應的作廢 cohort 之下，
+    // 兩者都對不到的（理論上不會發生）也照列並標出凍結，不靜默丟棄。
     heading(lines, "### issue 事件");
-    if report.issue_events.is_empty() {
-        lines.push("- 無".to_owned());
-    }
+    let mut listed = false;
     for event in &report.issue_events {
-        lines.push(format!(
-            "- seq {} {} {}：{}（skip 原因 {}，evidence {}，簽註 {}）",
-            event.recorded_seq.0,
-            tag(&event.kind),
-            item_ref(&event.issue),
-            event.reason.as_str(),
-            event
-                .skip_reason
-                .as_ref()
-                .map_or_else(|| "無".to_owned(), tag),
-            event.evidence.as_deref().unwrap_or("無"),
-            event.signoff.as_deref().unwrap_or("無")
-        ));
+        if event.freeze == report.freeze {
+            lines.push(format!("- {}", issue_event_text(event)));
+        } else if report
+            .superseded_cohorts
+            .iter()
+            .any(|cohort| cohort.freeze == event.freeze)
+        {
+            continue;
+        } else {
+            lines.push(format!(
+                "- {}（凍結 {}，不計入本次 skip_cap）",
+                issue_event_text(event),
+                event.freeze
+            ));
+        }
+        listed = true;
+    }
+    if !listed {
+        lines.push("- 無".to_owned());
     }
     heading(lines, "### 量測附帶（只量測、不判定）");
     lines.push(format!(
@@ -463,6 +481,22 @@ fn appendix(lines: &mut Vec<String>, report: &CohortReportView, retracted_lines:
 
 fn item_ref(key: &CohortItemKey) -> String {
     format!("{}#{}", key.repo, key.issue)
+}
+
+fn issue_event_text(event: &CohortIssueEventRecord) -> String {
+    format!(
+        "seq {} {} {}：{}（skip 原因 {}，evidence {}，簽註 {}）",
+        event.recorded_seq.0,
+        tag(&event.kind),
+        item_ref(&event.issue),
+        event.reason.as_str(),
+        event
+            .skip_reason
+            .as_ref()
+            .map_or_else(|| "無".to_owned(), tag),
+        event.evidence.as_deref().unwrap_or("無"),
+        event.signoff.as_deref().unwrap_or("無")
+    )
 }
 
 fn cost(item: &CohortItemView) -> String {

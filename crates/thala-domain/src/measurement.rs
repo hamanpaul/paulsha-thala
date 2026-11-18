@@ -945,10 +945,14 @@ pub fn finalize_blockers(
     if unobserved > 0 {
         blockers.push(format!("(g) regression_unobserved={unobserved}"));
     }
+    // M5 出關整合修正包 P8b：`issue_events` 含作廢凍結的歷史事件（報表照列揭露），只有目前凍結的 skip
+    // 計入 skip_cap；作廢凍結的 skip 屬於它自己的 cohort。
     let skips = report
         .issue_events
         .iter()
-        .filter(|event| event.kind == CohortIssueEventKind::Skip)
+        .filter(|event| {
+            event.freeze == freeze.freeze_digest && event.kind == CohortIssueEventKind::Skip
+        })
         .count();
     if skips > freeze.skip_cap as usize {
         blockers.push(format!("(h) skips={skips} > {}", freeze.skip_cap));

@@ -18,8 +18,8 @@ use thala_domain::trial::{
 use thala_store::facts;
 
 use super::finalize::{
-    certified_windows_ms, isolated_overlap, refused, regular_event_directory, required_routes,
-    route_key, trial_egress_window, trial_jobs, EgressSummary, JobEgressEvidence,
+    isolated_overlap, refused, regular_event_directory, required_routes, route_key,
+    trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary, JobEgressEvidence,
     RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
@@ -77,11 +77,12 @@ fn latest_per_route(candidates: &[RouteIsolationEvidence]) -> Vec<RouteIsolation
 
 /// 為每個必要路由挑一對（該路由的 job、與其在認證並行視窗內重疊且 UID 不同的另一 job），
 /// 盡量重用已選的 job 以縮小證據集；結果以與 finalize 相同的 `concurrent_routes` 驗證。
+/// `certified` 只含凍結 target repo 的認證視窗（P8b）。
 /// 回傳 `(收錄的 job, 找不到配對的必要路由)`；缺任一路由時收錄集合不保證通過 finalize。
 fn overlap_combination(
     candidates: &[RouteIsolationEvidence],
     required: &BTreeSet<(String, String)>,
-    certified_ms: &[[u64; 2]],
+    certified: &CertifiedWindows,
 ) -> (Vec<RouteIsolationEvidence>, Vec<(String, String)>) {
     let mut ordered: Vec<&RouteIsolationEvidence> = candidates.iter().collect();
     ordered.sort_by(|a, b| {
@@ -97,7 +98,7 @@ fn overlap_combination(
         let mut best: Option<(usize, &RouteIsolationEvidence, &RouteIsolationEvidence)> = None;
         for a in ordered.iter().filter(|r| route_key(&r.agent_model) == *key) {
             for b in &ordered {
-                if !isolated_overlap(a, b, certified_ms) {
+                if !isolated_overlap(a, b, certified) {
                     continue;
                 }
                 let new_jobs = [a, b]
@@ -194,16 +195,20 @@ pub(super) fn run(
         })
         .map(|(harness, model)| format!("{harness}/{model} 無可用 Clean 探針的 job"))
         .collect();
-    // 與 finalize 同源：認證過的並行視窗（`load_parallel_windows`）。
-    let certified_ms =
-        certified_windows_ms(&facts::load_parallel_windows(&tx, freeze, now).map_err(store)?);
-    let (mut combination, mut unpaired) =
-        overlap_combination(&candidates, &required, &certified_ms);
+    // 與 finalize 同源：認證過的並行視窗（`load_parallel_windows`），經同一個轉換入口限縮到凍結
+    // target repo 並保留視窗識別（P8b）。
+    let certified = CertifiedWindows::for_freeze(
+        &facts::load_parallel_windows(&tx, freeze, now).map_err(store)?,
+        freeze,
+        &jobs,
+    );
+    let (mut combination, mut unpaired) = overlap_combination(&candidates, &required, &certified);
     let mut outside_window = false;
     let mut window_note = false;
     if !unpaired.is_empty() {
         // 認證視窗內找不到：改以不限視窗找（僅供提示，finalize 仍會以認證視窗擋下）。
-        let (loose, loose_unpaired) = overlap_combination(&candidates, &required, &[[0, u64::MAX]]);
+        let (loose, loose_unpaired) =
+            overlap_combination(&candidates, &required, &certified.without_time_limit());
         if loose_unpaired.is_empty() {
             combination = loose;
             unpaired = Vec::new();
@@ -335,8 +340,45 @@ pub(super) fn run(
 mod tests {
     use super::super::finalize::concurrent_routes;
     use super::*;
+    use std::collections::BTreeMap;
     use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::ClaimId;
     use thala_domain::job::JobRef;
+    use thala_domain::measurement::ParallelWindowView;
+
+    /// `repo` 的認證視窗（時段以毫秒給、須為整秒），claims 含 j-a～j-d 的根 claim。
+    fn certified_in(repo: &str, windows_ms: &[[u64; 2]]) -> CertifiedWindows {
+        let windows: Vec<_> = windows_ms
+            .iter()
+            .map(|window_ms| ParallelWindowView {
+                repo: repo.into(),
+                start_unix: window_ms[0] / 1000,
+                end_unix: window_ms[1] / 1000,
+                claims: BTreeSet::from([ClaimId::from("root")]),
+                min_concurrent_claims: 3,
+                gap_tolerance_secs: 300,
+                isolation_violations: 0,
+                certified: true,
+            })
+            .collect();
+        let roots: BTreeMap<JobRef, ClaimId> = ["j-a", "j-b", "j-c", "j-d"]
+            .into_iter()
+            .map(|job| {
+                (
+                    JobRef {
+                        job: job.into(),
+                        attempt: 1,
+                    },
+                    ClaimId::from("root"),
+                )
+            })
+            .collect();
+        CertifiedWindows::new("owner/repo", &windows, roots)
+    }
+
+    fn certified(windows_ms: &[[u64; 2]]) -> CertifiedWindows {
+        certified_in("owner/repo", windows_ms)
+    }
 
     fn route(harness: &str, job: &str, uid: u32, window_s: [u64; 2]) -> RouteIsolationEvidence {
         let job = JobRef {
@@ -380,7 +422,7 @@ mod tests {
             route("c", "j-c", 3, [140, 250]),
             route("d", "j-d", 3, [240, 300]),
         ];
-        let windows = [[0, 300_000]];
+        let windows = certified(&[[0, 300_000]]);
         let (chosen, unpaired) =
             overlap_combination(&candidates, &required(&["a", "b", "c"]), &windows);
         assert!(unpaired.is_empty(), "{unpaired:?}");
@@ -393,8 +435,31 @@ mod tests {
         let (_, unpaired) = overlap_combination(&candidates, &required(&["a", "d"]), &windows);
         assert_eq!(unpaired, vec![("d".to_owned(), "m".to_owned())]);
         // 認證視窗外：全部沒有配對。
-        let (_, unpaired) =
-            overlap_combination(&candidates, &required(&["a"]), &[[200_000, 300_000]]);
+        let (_, unpaired) = overlap_combination(
+            &candidates,
+            &required(&["a"]),
+            &certified(&[[200_000, 300_000]]),
+        );
         assert_eq!(unpaired.len(), 1);
+    }
+
+    /// M5 出關整合修正包 P8b（R63）：只有其他 repo 的認證視窗時，草稿找不到認證視窗內的配對；
+    /// 不限時段的提示仍找得到（stdout 會出「注意 (q)」，finalize 擋下）。
+    #[test]
+    fn m5_exit_p8b_r63_other_repo_window_leaves_routes_unpaired() {
+        let candidates = vec![
+            route("a", "j-a", 1, [0, 100]),
+            route("b", "j-b", 2, [50, 150]),
+        ];
+        let other = certified_in("other/repo", &[[0, 300_000]]);
+        let (_, unpaired) = overlap_combination(&candidates, &required(&["a", "b"]), &other);
+        assert_eq!(unpaired.len(), 2, "{unpaired:?}");
+        let (chosen, unpaired) = overlap_combination(
+            &candidates,
+            &required(&["a", "b"]),
+            &other.without_time_limit(),
+        );
+        assert!(unpaired.is_empty(), "{unpaired:?}");
+        assert_eq!(chosen.len(), 2);
     }
 }

@@ -970,3 +970,197 @@ fn m5_exit_p9_running_builder_at_retry_limit_waits_then_allows_last_integration_
     );
     assert!(ready_stages(&exhausted).is_empty(), "{exhausted:#?}");
 }
+
+// ---- P10b：plan 釘了 ship-required integration gate、卻沒有 integration AC（sol 審查 E）----
+//
+// 這時 criteria 迴圈看不到 integration criterion，失敗的 gate 由 ship eligibility 的
+// `ShipBlocker::IntegrationEvidenceFailed` 處理。P9 之前這裡固定派 builder（`IntegrationRepair`）：
+// builder 在跑也照派下一個 attempt，收取無變更也不重跑 gate。
+
+/// P1 的 integration fixture（含 FinalApproval）去掉 integration AC：spec、workflow binding 與 plan
+/// mapping 都不再有 AC-3，plan 仍釘 integration gate（ship-required）。spec 與 workflow 的 digest 隨之
+/// 改變，evidence 的 spec surface、claim 與 plan 的 workflow identity 一併換成新值。
+fn p10b_unmapped_gate_fixture(claim: &str) -> (ClaimFacts, SimGit, ShipCandidate) {
+    let (mut facts, git, ship) = integration_fixture(claim);
+    facts.authorization.max_concurrent_jobs_global = 4;
+    facts.authorization.max_concurrent_jobs_per_subscription = 3;
+    let integration_ac = AcceptanceCriterionId::from("AC-3");
+    let source = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == ship.source)
+        .expect("ship candidate has a source")
+        .clone();
+    let old_spec = facts.spec.content_digest();
+    facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id != integration_ac);
+    let new_spec = facts.spec.content_digest();
+    for binding in &mut facts.workflow.bindings {
+        binding
+            .satisfies
+            .retain(|criterion| criterion != &integration_ac);
+    }
+    let workflow = facts.workflow.identity();
+    facts.claim.workflow = workflow.clone();
+    let plan = facts.plan.as_mut().expect("fixture plan");
+    plan.workflow = workflow;
+    plan.acceptance_mapping.remove(&integration_ac);
+    assert!(
+        plan.gate_pins
+            .iter()
+            .any(|pin| pin.gate.as_ref() == "integration"),
+        "the plan still pins the ship-required integration gate"
+    );
+    let old_surfaces = source.surfaces(old_spec).surfaces;
+    let new_surfaces = source.surfaces(new_spec).surfaces;
+    for evidence in &mut facts.evidence {
+        evidence.criteria.remove(&integration_ac);
+        for (surface, old_digest) in &old_surfaces {
+            if evidence.required_surfaces.get(surface) == Some(old_digest) {
+                evidence
+                    .required_surfaces
+                    .insert(*surface, new_surfaces[surface]);
+            }
+        }
+    }
+    (facts, git, ship)
+}
+
+/// 沒有對應 AC 的 integration gate evidence：criteria 為空。
+fn add_unmapped_gate_evidence(
+    facts: &mut ClaimFacts,
+    ship: &ShipCandidate,
+    id: &str,
+    attempt: u32,
+    verdict: EvidenceVerdict,
+) -> EvidenceId {
+    let evidence = add_integration_evidence(facts, ship, id, attempt, verdict);
+    facts
+        .evidence
+        .iter_mut()
+        .find(|item| item.id == evidence)
+        .expect("evidence just added")
+        .criteria
+        .clear();
+    evidence
+}
+
+#[test]
+fn m5_exit_p10b_unmapped_integration_gate_waits_then_reruns_then_merges() {
+    let (mut facts, git, ship) = p10b_unmapped_gate_fixture("claim-p10b-unmapped");
+    add_unmapped_gate_evidence(&mut facts, &ship, "p10b-gate-fail", 1, flaky_gate_failure());
+
+    // builder@2 已派出、尚未收取：等它，不派 builder@3。
+    let running = add_running_builder_attempt(&mut facts, 2, &ship);
+    let waiting = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert!(
+        !waiting
+            .trace
+            .criteria
+            .iter()
+            .any(|evaluation| evaluation.id == AcceptanceCriterionId::from("AC-3")),
+        "the fixture has no integration AC: {waiting:#?}"
+    );
+    assert!(
+        ready_stages(&waiting).is_empty(),
+        "an unharvested builder must not get a successor: {waiting:#?}"
+    );
+    assert!(waits_on(&waiting, &running), "{waiting:#?}");
+
+    // 收取無變更 → 依 evidence 的 gate identity 重跑同一個 ship 的 integration gate。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    harvest_unchanged_builder(&mut facts, &running, decision_seq);
+    let rerun = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(INTEGRATION_GATE)],
+        "{rerun:#?}"
+    );
+    assert!(rerun.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(INTEGRATION_GATE)
+                && job.input.ship_candidate_input == Some(ship.id.clone())
+    )));
+
+    // 重跑通過（id 排在 Fail 之前）：可以 merge，binding 用重跑的 Pass。
+    let passed = add_unmapped_gate_evidence(
+        &mut facts,
+        &ship,
+        "p10b-a-gate-rerun-pass",
+        2,
+        EvidenceVerdict::Pass,
+    );
+    let ship_step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    let binding = ship_step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::GitOperation(GitOperationIntent::Merge(binding)) => Some(binding.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the passing rerun ships: {ship_step:#?}"));
+    assert_eq!(
+        binding.integration_evidence(),
+        std::slice::from_ref(&passed)
+    );
+}
+
+#[test]
+fn m5_exit_p10b_unmapped_integration_gate_refail_returns_to_builder_within_retry_limit() {
+    let (mut facts, git, ship) = p10b_unmapped_gate_fixture("claim-p10b-unmapped-limit");
+    facts.authorization.retry_limit = 1;
+    let failed = add_unmapped_gate_evidence(
+        &mut facts,
+        &ship,
+        "p10b-limit-gate-fail",
+        1,
+        flaky_gate_failure(),
+    );
+    let running = add_running_builder_attempt(&mut facts, 2, &ship);
+    harvest_unchanged_builder(&mut facts, &running, 200);
+    set_evidence_seq(&mut facts, &[(&failed, 100)]);
+
+    // 收取無變更（重試數 1＝上限）→ 仍放行最後一次 gate 重跑。
+    let rerun = p9_derive(&facts, &git);
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(INTEGRATION_GATE)],
+        "{rerun:#?}"
+    );
+
+    // 重跑再 Fail（晚於無變更）→ 回 builder，重試已用完 → RetryExhausted。
+    let refail = add_unmapped_gate_evidence(
+        &mut facts,
+        &ship,
+        "p10b-limit-gate-refail",
+        2,
+        flaky_gate_failure(),
+    );
+    set_evidence_seq(&mut facts, &[(&refail, 300)]);
+    let exhausted = p9_derive(&facts, &git);
+    assert!(
+        exhausted.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::RetryExhausted(stage)
+            } if stage == &StageId::from(BUILD)
+        )),
+        "{exhausted:#?}"
+    );
+    assert!(ready_stages(&exhausted).is_empty(), "{exhausted:#?}");
+}

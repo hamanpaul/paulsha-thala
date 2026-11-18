@@ -1049,7 +1049,101 @@ fn m5_shadow_after_dispatch() {}
 // capacity branch before subscription matching, so a subscription row has no
 // effect and throttled ones stay narrowed out of the candidate set. Nothing here
 // is persisted; it is only this derivation's copy.
+/// M5 出關 P10b（sol 審查 F）：仍在跑的 job 超過 job 逾時、kill 寬限之後再過這段時間仍未收取，
+/// 視為取消無法確認 process tree 結束或 harvest 持續失敗。
+const STALLED_RUNNING_JOB_GRACE_SECS: u64 = 900;
+
+/// 推導這個 tick 的下一步。等待 `RunningJob` 的出口（M5 出關 P10b，sol 審查 F）：等待的 job
+/// 已停滯（`stalled_waits_at_retry_limit`）且該 stage 的重試數已達上限時，以「該 job 不再是 current」
+/// 重新推導一次，讓推導照原本的 `RetryExhausted` 進入阻塞（等待主 agent）。只在重新推導沒有任何
+/// `ReadyJob`、且含 `Blocked` 時採用；否則維持原本的等待，程序結束未確認前不派 successor。
 fn derive_core_step_for_tick(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<Derivation> {
+    let derivation = derive_core_step_for_tick_once(connection, facts, git, config, now)?;
+    let stalled = stalled_waits_at_retry_limit(connection, facts, config, now, &derivation);
+    if stalled.is_empty() {
+        return Ok(derivation);
+    }
+    let mut released = facts.clone();
+    for job in released
+        .jobs
+        .iter_mut()
+        .filter(|job| stalled.contains(&job.r#ref))
+    {
+        job.current = false;
+    }
+    let rederived = derive_core_step_for_tick_once(connection, &released, git, config, now)?;
+    let blocks_without_dispatch = matches!(&rederived, Derivation::Continue(step)
+        if !step.actions().iter().any(|action| matches!(action, NextAction::ReadyJob(_)))
+            && step
+                .actions()
+                .iter()
+                .any(|action| matches!(action, NextAction::Blocked { .. })));
+    Ok(if blocks_without_dispatch {
+        rederived
+    } else {
+        derivation
+    })
+}
+
+/// 推導結果中等待的 `RunningJob`，若該 job 仍 current＋Launched、launch 之後已超過
+/// job 逾時＋`kill_grace_secs`＋`STALLED_RUNNING_JOB_GRACE_SECS`，且其 stage 的重試數已達授權
+/// 上限，就列為停滯。讀不到 launch 時間時不列（維持等待）。
+fn stalled_waits_at_retry_limit(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    config: &DaemonConfig,
+    now: u64,
+    derivation: &Derivation,
+) -> BTreeSet<JobRef> {
+    let mut stalled = BTreeSet::new();
+    let Derivation::Continue(step) = derivation else {
+        return stalled;
+    };
+    for action in step.actions() {
+        let NextAction::Waiting(thala_domain::next_step::WaitingCondition::RunningJob(waiting)) =
+            action
+        else {
+            continue;
+        };
+        let Some(job) = facts.jobs.iter().find(|job| {
+            &job.r#ref == waiting && job.current && matches!(job.state, JobState::Launched(_))
+        }) else {
+            continue;
+        };
+        let retries = step
+            .trace
+            .reconciled
+            .retry_counts
+            .get(&job.stage)
+            .copied()
+            .unwrap_or(0);
+        if retries < facts.authorization.retry_limit {
+            continue;
+        }
+        let Ok(launched_unix) = connection.query_row(
+            "SELECT launched_unix FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get::<_, u64>(0),
+        ) else {
+            continue;
+        };
+        let limit = job_timeout(config, job)
+            .saturating_add(config.kill_grace_secs)
+            .saturating_add(STALLED_RUNNING_JOB_GRACE_SECS);
+        if timeout_elapsed(launched_unix, now, limit) {
+            stalled.insert(job.r#ref.clone());
+        }
+    }
+    stalled
+}
+
+fn derive_core_step_for_tick_once(
     connection: &Connection,
     facts: &ClaimFacts,
     git: &mut GitCli,
@@ -10750,3 +10844,10 @@ mod m5_exit_cleanup_tests;
 #[cfg(test)]
 #[path = "../tests/m5_exit_p9/core_loop_tests.rs"]
 mod m5_exit_p9_tests;
+
+/// M5 出關整合修正包 P10b（sol 審查 F）：等待 `RunningJob` 的出口（停滯且重試已達上限時照
+/// `RetryExhausted` 阻塞）。本體在 `tests/m5_exit_p10b/core_loop_tests.rs`，沿用 `m5_exit_p9_tests`
+/// 的 fixture。
+#[cfg(test)]
+#[path = "../tests/m5_exit_p10b/core_loop_tests.rs"]
+mod m5_exit_p10b_tests;

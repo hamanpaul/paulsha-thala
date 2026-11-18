@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P8b（skip_cap 凍結範圍、R63 repo 範圍、R62 回收時機）：重新凍結後，作廢凍結的 skip 不再佔新凍結的 `skip_cap`（歷史事件照列在作廢 cohort 之下）；(q) 只認凍結 target repo、且含試跑 job 根 claim 的認證並行視窗；candidate ref 等產出它的 worktree 持久標記刪除後才回收，不再讓 worktree 永久卡在 `OutputNotPreserved`。另記 R85、R86 兩條 owner 裁決不修的已知限制。無 schema／migration、DecisionKind／InterventionKind／CHECK enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
+
 - M5 出關整合修正包 P7（修復意見綁定；R73 彩排實測）：builder 無變更（`CandidateNotRetained`）之後，下一次 builder prompt 仍帶 candidate 上目前仍有效的 gate／review 失敗意見，不再整段消失；已被同一 gate／reviewer 較新 Pass 蓋過的舊 Fail 不帶入，與 next_step 共用同一套覆蓋規則。無 schema／migration、DecisionKind／InterventionKind／CHECK enum、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變。
 
 - T0 blocker 反例 j 的期望隨 R63 加入 (q)，與 (q) 改以認證並行視窗判定的語意一致。

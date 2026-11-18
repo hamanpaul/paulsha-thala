@@ -12,10 +12,10 @@ use std::io;
 use std::sync::{Mutex, OnceLock};
 use thala_domain::trial::EgressSampleRecord;
 
-#[cfg(any(target_os = "linux", test))]
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(all(test, not(target_os = "linux")))]
 use std::net::TcpStream;
+#[cfg(any(target_os = "linux", test))]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -1049,10 +1049,7 @@ mod tests {
             &[closed.port(), open.port()],
             deadline,
             &mut |sample: &EgressSampleRecord| -> io::Result<()> {
-                assert!(
-                    no_connection_yet(&listener),
-                    "樣本必須在送出 SYN 之前記下"
-                );
+                assert!(no_connection_yet(&listener), "樣本必須在送出 SYN 之前記下");
                 recorded.push(sample.clone());
                 Ok(())
             },
@@ -1062,7 +1059,10 @@ mod tests {
         let (_, peer) = listener.accept().expect("連上之後 listener 才收到連線");
         assert_eq!(recorded.len(), 2, "{recorded:?}");
         for (sample, remote) in recorded.iter().zip([closed, open]) {
-            assert!(thala_domain::trial::docker_probe_sample(sample), "{sample:?}");
+            assert!(
+                thala_domain::trial::docker_probe_sample(sample),
+                "{sample:?}"
+            );
             assert_eq!(
                 sample.socket_state,
                 thala_domain::trial::DOCKER_PROBE_TCP_STATE
@@ -1121,10 +1121,7 @@ mod tests {
             "未到期的探針 socket 仍握住本地埠"
         );
         release_expired_probe_sockets(until + Duration::from_millis(1));
-        assert!(
-            TcpListener::bind(local).is_ok(),
-            "到期關閉之後本地埠才釋放"
-        );
+        assert!(TcpListener::bind(local).is_ok(), "到期關閉之後本地埠才釋放");
     }
 
     /// sol 審查 F1：TCP 樣本寫入超過送出上限（1000 ms）時不送 SYN、本輪回錯；判定端的 TCP 時窗因此不必涵蓋
@@ -1227,11 +1224,7 @@ mod tests {
         park_probe_evidence(&buffer, samples.clone());
         let bare = rusqlite::Connection::open_in_memory().unwrap();
         assert!(flush_probe_evidence(&bare, &buffer).is_err());
-        assert_eq!(
-            buffer.lock().unwrap().len(),
-            2,
-            "寫入失敗不得丟掉探針證據"
-        );
+        assert_eq!(buffer.lock().unwrap().len(), 2, "寫入失敗不得丟掉探針證據");
         let store = thala_store::connection::open_in_memory().unwrap();
         assert_eq!(flush_probe_evidence(&store, &buffer).unwrap(), 2);
         assert!(buffer.lock().unwrap().is_empty());

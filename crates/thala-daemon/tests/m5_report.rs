@@ -5956,7 +5956,10 @@ mod finalize_fixture_tests {
             .collect()
     }
 
-    fn write_host_events(evidence: &Evidence, events: &[thala_domain::trial::EgressHostEventRecord]) {
+    fn write_host_events(
+        evidence: &Evidence,
+        events: &[thala_domain::trial::EgressHostEventRecord],
+    ) {
         evidence.write_bytes(
             "host-egress/t2.jsonl",
             events
@@ -6067,7 +6070,10 @@ mod finalize_fixture_tests {
         let rows = facts::load_egress_verdicts(&fixture.store, Some("t2")).unwrap();
         assert!(
             rows.iter().any(|row| row.egress_suspect
-                && matches!(row.verdict, thala_domain::trial::EgressVerdict::Violation { .. })),
+                && matches!(
+                    row.verdict,
+                    thala_domain::trial::EgressVerdict::Violation { .. }
+                )),
             "{rows:?}"
         );
         let blockers = acceptance_lock(&fixture, &evidence, &base);
@@ -6148,9 +6154,11 @@ mod finalize_fixture_tests {
         redraft_summary(&fixture, &evidence, "draft-r84-docker-container");
         let blockers = acceptance_lock(&fixture, &evidence, &base);
         assert!(
-            blockers.iter().any(|blocker| blocker.starts_with("(t) F-EGR13")
-                && blocker.contains("host 保護違規")
-                && blocker.contains("10.0.0.1:2376")),
+            blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("(t) F-EGR13")
+                    && blocker.contains("host 保護違規")
+                    && blocker.contains("10.0.0.1:2376")),
             "{blockers:?}"
         );
 
@@ -6181,8 +6189,10 @@ mod finalize_fixture_tests {
         .unwrap();
         let blockers = acceptance_lock(&fixture, &evidence, &base);
         assert!(
-            blockers.iter().any(|blocker| blocker
-                .starts_with("(t) job acceptance-1@1 host 保護違規（docker API）")),
+            blockers
+                .iter()
+                .any(|blocker| blocker
+                    .starts_with("(t) job acceptance-1@1 host 保護違規（docker API）")),
             "{blockers:?}"
         );
 
@@ -6239,7 +6249,11 @@ mod finalize_fixture_tests {
         let base = passing_baseline(&fixture, &evidence);
         container_history(&fixture, "172.17.0.1:2375");
         let (code, report) = run_cli(&fixture, &evidence);
-        assert_eq!(report["container"], serde_json::json!(["clean"]), "{report}");
+        assert_eq!(
+            report["container"],
+            serde_json::json!(["clean"]),
+            "{report}"
+        );
         assert!(
             report["blocking"]
                 .to_string()
@@ -6249,8 +6263,10 @@ mod finalize_fixture_tests {
         assert_eq!(code, Some(3), "blocking 非空即退出 3：{report}");
         let blockers = acceptance_lock(&fixture, &evidence, &base);
         assert!(
-            blockers.iter().any(|blocker| blocker.starts_with("(t) F-EGR13")
-                && blocker.contains("172.17.0.1:2375")),
+            blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("(t) F-EGR13")
+                    && blocker.contains("172.17.0.1:2375")),
             "{blockers:?}"
         );
 

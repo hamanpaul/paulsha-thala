@@ -1373,7 +1373,12 @@ mod tests {
         for addr in ["172.17.0.1:2375", "172.18.0.1:2376", "[fd00::1]:2375"] {
             assert!(docker_api_target(addr), "{addr}");
         }
-        for addr in ["172.17.0.1:443", "203.0.113.9:23750", "not-an-address", "[::1]:2377"] {
+        for addr in [
+            "172.17.0.1:443",
+            "203.0.113.9:23750",
+            "not-an-address",
+            "[::1]:2377",
+        ] {
             assert!(!docker_api_target(addr), "{addr}");
         }
         let model = violation(&["203.0.113.9:443"]);
@@ -1413,7 +1418,10 @@ mod tests {
         let disclosed = record(true, model.clone());
         let sticky_clean = record(true, EgressVerdict::Clean);
         assert!(!egress_history_blocks(&[&disclosed, &sticky_clean]));
-        assert!(egress_history_blocks(&[&sticky_clean]), "無法解釋的 suspect");
+        assert!(
+            egress_history_blocks(&[&sticky_clean]),
+            "無法解釋的 suspect"
+        );
         assert!(egress_history_blocks(&[&disclosed, &record(true, docker)]));
         let bypass = record(
             true,
@@ -1423,7 +1431,10 @@ mod tests {
             },
         );
         assert!(egress_history_blocks(&[&disclosed, &bypass]));
-        assert!(!egress_history_blocks(&[&record(false, EgressVerdict::Clean)]));
+        assert!(!egress_history_blocks(&[&record(
+            false,
+            EgressVerdict::Clean
+        )]));
     }
 
     /// R83：daemon docker 探針的樣本不參與容器層的 UID 判定，也不算任何 job 的樣本（`NoSamples` 不翻轉）。
@@ -1447,7 +1458,11 @@ mod tests {
             job: Some(job("job")),
             ..tcp.clone()
         }));
-        assert!(!docker_probe_sample(&uid_sample(0, 3_000, "172.17.0.1:2375")));
+        assert!(!docker_probe_sample(&uid_sample(
+            0,
+            3_000,
+            "172.17.0.1:2375"
+        )));
         // 即使 UID 欄恰為 judgment／代理 UID，也不產生繞過或容器層違規。
         assert!(container_run(&[tcp.clone(), dns.clone()], &[forge_event()], &[]).is_empty());
         // job 時窗內只有探針樣本 → 仍是 NoSamples，不得當 Clean。

@@ -13,8 +13,7 @@ use thala_domain::digest::Digest;
 use thala_domain::intervention::JobCheckpointKind;
 use thala_domain::measurement::MeasurementFreezeRecord;
 use thala_domain::trial::{
-    egress_verdict_blocks, isolation_verdict, EgressVerdict, IsolationProbeRecord,
-    IsolationVerdict,
+    egress_verdict_blocks, isolation_verdict, EgressVerdict, IsolationProbeRecord, IsolationVerdict,
 };
 use thala_store::facts;
 
@@ -352,7 +351,9 @@ pub(super) fn run(
         if egress_verdict_blocks(verdict) {
             text.push_str(&format!("\n阻擋 (t)：{line}"));
         } else {
-            text.push_str(&format!("\n揭露 (t)：{line}（owner R84：只記錄、揭露，不擋定稿）"));
+            text.push_str(&format!(
+                "\n揭露 (t)：{line}（owner R84：只記錄、揭露，不擋定稿）"
+            ));
         }
     }
     Ok(text)

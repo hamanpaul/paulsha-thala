@@ -93,8 +93,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .map_err(|_| CliError::Io)?;
     // 實作期修訂 F9：有生效中的凍結時，容器時窗與 job 範圍對齊 finalize 的 (t)——時窗 [installed, end]、
     // 只判凍結範圍內的試跑 job；凍結前的事件不得以本次執行時間寫成凍結期間的容器層判定。沒有凍結時照舊。
-    let active_freeze = thala_store::facts::load_active_measurement_freeze(&tx)
-        .map_err(|_| CliError::Store)?;
+    let active_freeze =
+        thala_store::facts::load_active_measurement_freeze(&tx).map_err(|_| CliError::Store)?;
     // P8a（sol 審查 F3）：容器層歷史判定的範圍與 finalize (t) 相同——生效凍結安裝之後到現在；沒有凍結時全部。
     let container_history_since = active_freeze
         .as_ref()
@@ -340,7 +340,11 @@ fn classify_findings(
     let mut disclosed = Vec::new();
     let mut blocking = Vec::new();
     let mut push = |line: String, blocks: bool| {
-        let list = if blocks { &mut blocking } else { &mut disclosed };
+        let list = if blocks {
+            &mut blocking
+        } else {
+            &mut disclosed
+        };
         if !list.contains(&line) {
             list.push(line);
         }

@@ -508,8 +508,11 @@ fn trial_evidence_blockers(
         .iter()
         .filter(|r| r.job.is_none() && r.recorded_unix >= installed && r.recorded_unix <= now)
         .collect();
-    let container_verdicts =
-        || container.iter().chain(container_history.iter().map(|r| &r.verdict));
+    let container_verdicts = || {
+        container
+            .iter()
+            .chain(container_history.iter().map(|r| &r.verdict))
+    };
     disclosures.extend(disclosed_lines("容器層", container_verdicts()));
     let protected = host_protection_targets(container_verdicts());
     if !shape_ok

@@ -766,8 +766,9 @@ fn m5_p8a_r84_model_egress_suspect_does_not_fail_doctor_strict_or_exit_gate() {
     let rebuild_doctor = || {
         let entries = thala_daemon::isolation_run::store_derived_doctor_entries(&connection);
         assert!(
-            entries.iter().any(|entry| entry.kind
-                == thala_domain::projection::DoctorKind::UnexpectedEgress),
+            entries
+                .iter()
+                .any(|entry| entry.kind == thala_domain::projection::DoctorKind::UnexpectedEgress),
             "{entries:?}"
         );
         std::fs::write(&doctor, serde_json::to_vec(&entries).unwrap()).unwrap();
@@ -786,15 +787,17 @@ fn m5_p8a_r84_model_egress_suspect_does_not_fail_doctor_strict_or_exit_gate() {
             .clone()
     };
 
-    thala_store::write::record_egress_verdicts(&connection, &[record("198.51.100.8:443")])
-        .unwrap();
+    thala_store::write::record_egress_verdicts(&connection, &[record("198.51.100.8:443")]).unwrap();
     rebuild_doctor();
     assert_eq!(strict(), Some(0), "模型外連不得讓 doctor --strict 拒絕");
     assert_eq!(exit_gate(), json!("pass"));
 
-    thala_store::write::record_egress_verdicts(&connection, &[record("172.17.0.1:2375")])
-        .unwrap();
+    thala_store::write::record_egress_verdicts(&connection, &[record("172.17.0.1:2375")]).unwrap();
     rebuild_doctor();
-    assert_eq!(strict(), Some(3), "docker API 目標仍讓 doctor --strict 拒絕");
+    assert_eq!(
+        strict(),
+        Some(3),
+        "docker API 目標仍讓 doctor --strict 拒絕"
+    );
     assert_eq!(exit_gate(), json!("pass"));
 }

@@ -2571,7 +2571,10 @@ pub(crate) mod tests {
 
         // 仍為 error：docker API 目標（job 與容器層）、代理繞過、無法解釋的 suspect。
         for records in [
-            vec![record(Some(job()), violation(Some(job()), "172.17.0.1:2375"))],
+            vec![record(
+                Some(job()),
+                violation(Some(job()), "172.17.0.1:2375"),
+            )],
             vec![record(None, violation(None, "172.17.0.1:2376"))],
             vec![record(
                 None,

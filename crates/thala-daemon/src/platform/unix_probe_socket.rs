@@ -134,18 +134,15 @@ fn abort_connect(fd: RawFd) {
     let mut unspec: libc::sockaddr = unsafe { std::mem::zeroed() };
     unspec.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
     // SAFETY: `unspec` is a valid sockaddr of the advertised size and outlives the call.
-    let _ = unsafe {
-        libc::connect(
-            fd,
-            &unspec,
-            size_of::<libc::sockaddr>() as libc::socklen_t,
-        )
-    };
+    let _ = unsafe { libc::connect(fd, &unspec, size_of::<libc::sockaddr>() as libc::socklen_t) };
 }
 
 /// 一次有期限的連線，回傳 `(是否連上, 本地位址)`，結束時釋放埠；不需要先寫樣本的呼叫端（單元測試）使用。
 #[cfg(test)]
-pub(crate) fn connect_with_local(address: SocketAddr, timeout: Duration) -> (bool, Option<SocketAddr>) {
+pub(crate) fn connect_with_local(
+    address: SocketAddr,
+    timeout: Duration,
+) -> (bool, Option<SocketAddr>) {
     match PreparedProbe::bind_for(address) {
         Some(probe) => {
             let local = probe.local();
@@ -255,9 +252,8 @@ fn socket_address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
         libc::AF_INET => {
             // SAFETY: `ss_family` says the storage holds a sockaddr_in, which fits in and is no more
             // strictly aligned than sockaddr_storage.
-            let raw = unsafe {
-                &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()
-            };
+            let raw =
+                unsafe { &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
             Some(SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::from(raw.sin_addr.s_addr.to_ne_bytes()),
                 u16::from_be(raw.sin_port),

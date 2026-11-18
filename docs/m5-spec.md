@@ -4639,7 +4639,8 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
    - store 新增 `write::record_egress_samples_within(connection, samples, max_wait)`：同一插入與 witness 更新，忙碌等待與重試合計不超過 `max_wait`，逾時回錯、不寫任何列（不改 schema）。定期探針的記錄器改用它，`max_wait` 為 300 ms（`DOCKER_PROBE_WRITE_WAIT_MS`）；連線仍每筆開關、維護請求中不開。
    - 寫入失敗：本輪不送封包、回錯；`ProbeState` 記下原因（`last_failure`），doctor 以既有的 `DockerApiReachable` 留一筆 `warning:` 開頭的提示（不帶 `error:`，`doctor --strict` 不拒絕；未新增 DoctorKind），說明可達狀態與閘門維持前值。逾時仍未回來與執行緒消失也記入；下一輪有結果時清除。`cli_m4/health.rs` 原本只要有 `DockerApiReachable` 項目就判 unhealthy，改為只有 `error:` 明細（可連線或已確認）才算，探測失敗的 `warning:` 提示不讓容器 health 轉為 unhealthy（否則一次寫入忙碌就可能讓 upgrade-image 的 health 等待失敗）。
    - `pending` 照舊在結果取回時清除；寫入有界後，探測執行緒不會長期停在寫入上，探測不會長期停擺而 doctor 無異狀。
-   - 殘餘：`open_checked` 等維護共享鎖最多 5 秒（不持有鎖）；超過送出上限也不送封包。
+   - 鎖的持有：state.db 為 WAL（`open_path` 設定），`open_checked` 的設定與版本查詢是讀取，不等待寫入者；維護共享鎖只在開啟連線到這一筆有界寫入結束之間持有（寫入至多 300 ms）。殘餘：維護獨占鎖被持有時，`open_checked` 會在**不持有任何鎖**的情況下等候共享鎖最多 5 秒（`BUSY_TIMEOUT_MS`），這段時間計入送出上限，逾時就不送封包。
+   - 探測失敗不提前重試：下一輪仍等 `docker_probe_secs`，期間 doctor 顯示失敗提示（builder 的選擇）。`thala doctor` 的文字標籤對 `DockerApiReachable` 一律顯示「Docker API 可連線」，失敗提示的明細以 `warning: Docker API probe did not complete` 開頭區分。
 3. **C（medium）bind 重試耗盡被當成不可達**：`PreparedProbe::bind_for` 改回傳 `Result<_, BindFailure>`：路由對目標回報 `ENETUNREACH`／`EHOSTUNREACH` 為 `NoRoute`（送不出封包，該目標算不可達，與 P8a 之前 connect 失敗的判讀相同；builder 的選擇，編排者裁決只要求「資源或競爭故障不算不可達」）；socket 建立、臨時埠、明確埠三次競爭耗盡與路由查詢的其他錯誤為 `Resource`，整輪探測回錯——不改 `reachable`、不可達計數與閘門，doctor 留提示（第 2 點）。只有 connect 被拒、逾時或路由明確不可達，才是不可達的證據；連續兩輪才清除 `DockerApiReachable` 閘門的規則不變。
 4. **D（medium）evidence-draft 沒看歷史阻擋**：finalize 新增共用的 `job_history_records`、`container_history_records`（凍結安裝之後到現在）與 `history_findings`（`egress_history_blocks`＋`disclosed_egress`），finalize 自身改用前兩者；evidence-draft 載入同一份 `egress_verdicts`，在既有「揭露 (t)」「阻擋 (t)」之後補列各 job 與容器層的歷史阻擋（含 docker API 目標、代理繞過或無法解釋的 suspect）與歷史揭露。摘要檔（`egress/summary.json`）格式與內容不變。
 5. **regression（先紅後綠；紅綠證據於驗證階段補記）**：

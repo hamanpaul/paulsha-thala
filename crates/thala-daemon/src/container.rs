@@ -937,6 +937,11 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    /// 以未來時間呼叫 `release_expired_probe_sockets` 的測試共用全域握埠清單，彼此序列化，避免一個測試的提前
+    /// 釋放關掉另一個測試仍在斷言的 socket（P10a）。
+    #[cfg(target_os = "linux")]
+    static HELD_SOCKETS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn s17c_1_cap_set_is_minimal_and_unprivileged() {
         let status = "Name:\tdaemon\nCapEff:\t00000000000000eb\n";
@@ -1173,6 +1178,9 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released() {
+        let _serial = HELD_SOCKETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let closed = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
@@ -1337,6 +1345,9 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn m5_p10a_slow_or_failed_write_keeps_probe_port_held() {
+        let _serial = HELD_SOCKETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let open = listener.local_addr().unwrap();
@@ -1394,7 +1405,7 @@ mod tests {
         let mut recorder = store_recorder(&database);
         assert!(recorder(&sample).is_err(), "寫鎖被佔住時必須回錯");
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(2),
             "有界寫入不得長時間等待：{:?}",
             started.elapsed()
         );

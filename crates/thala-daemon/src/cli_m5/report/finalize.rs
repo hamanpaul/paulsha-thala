@@ -702,7 +702,7 @@ pub(crate) fn render_egress_disclosure_text(lines: &[String]) -> String {
         "外連揭露（owner R84：模型外連只記錄、揭露，不擋定稿；host 保護違規仍由定稿鎖 (t) 阻擋）：",
     );
     if lines.is_empty() {
-        text.push_str("無");
+        text.push('無');
     }
     for line in lines {
         text.push_str("\n- ");

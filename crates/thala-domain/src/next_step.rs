@@ -4363,35 +4363,14 @@ fn find_producers_inner(
             match &evaluation.verdict {
                 CriterionVerdict::Failed { evidence, .. } => {
                     integration_failed = true;
-                    // owner R61（issue #38）：builder 判斷不需修改之後，重跑同一個 ship 的 integration gate。
-                    let rerun = reconciled
-                        .active_ship
-                        .as_ref()
-                        .filter(|_| gate_rerun_after_unchanged_builder(facts, plan, evidence))
-                        .and_then(|_| mapped_stage(plan, &criterion.id));
-                    if let Some(stage) = rerun {
-                        producers.push(Producer::Stage {
-                            stage: stage.id.clone(),
-                            input: StageInput::ShipCandidate,
-                            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
-                        });
-                    } else if let Some(stage) = builder_stage(plan) {
-                        // M5 出關 P9（R75 #08）：上一個 builder attempt 仍在跑（含 process tree 已結束、
-                        // harvest 尚未收取）時等它收取，與 `producers_for_criterion` 的 builder 一致；
-                        // 收取後才能判斷是否無變更而重跑 gate，不再先派下一個 builder attempt。
-                        let reason = if stage_running_current(facts, reconciled, &stage.id) {
-                            ProduceReason::AlreadyRunning
-                        } else {
-                            ProduceReason::IntegrationRepair {
-                                evidence: evidence.clone(),
-                            }
-                        };
-                        producers.push(Producer::Stage {
-                            stage: stage.id.clone(),
-                            input: StageInput::ShipCandidate,
-                            reason,
-                        });
-                    }
+                    // owner R61（issue #38）＋M5 出關 P9：見 `integration_failure_producer`。
+                    producers.extend(integration_failure_producer(
+                        facts,
+                        reconciled,
+                        plan,
+                        evidence,
+                        mapped_stage(plan, &criterion.id),
+                    ));
                 }
                 CriterionVerdict::Missing => {
                     integration_missing = true;
@@ -4917,12 +4896,10 @@ fn find_producers_inner(
                         }
                     }
                     ShipBlocker::IntegrationEvidenceFailed(evidence) => {
-                        if let Some(stage) = builder_stage(plan) {
-                            producers.push(Producer::Stage {
-                                stage: stage.id.clone(),
-                                input: StageInput::ShipCandidate,
-                                reason: ProduceReason::IntegrationRepair { evidence },
-                            });
+                        // M5 出關 P10b（sol 審查 E）：與 criteria 迴圈的 integration Fail 分支相同。
+                        let producer = unmapped_gate_failure(facts, reconciled, plan, &evidence);
+                        if let Some(producer) = producer.filter(|p| !producers.contains(p)) {
+                            producers.push(producer);
                         }
                     }
                     ShipBlocker::CriterionNotSatisfied(id) => {
@@ -6958,6 +6935,65 @@ fn producers_for_criterion(
             }]
         }
     }
+}
+
+/// integration gate 的 evidence 失敗時要派的 producer（owner R61／issue #38、M5 出關 P9、P10b）。
+/// criteria 迴圈的 integration Fail 分支（`gate_stage` 取 AC mapping）與 ship eligibility 的
+/// `IntegrationEvidenceFailed`（沒有對應 AC，`gate_stage` 依 evidence 的 gate identity 找）共用：
+/// 1. 有 active ship、`gate_stage` 存在，且 builder 判斷不需修改（`gate_rerun_after_unchanged_builder`）
+///    → 重跑同一個 ship 的 gate；
+/// 2. 否則派 builder：builder stage 仍有在跑的 job（含 process tree 已結束、harvest 尚未收取）時
+///    `AlreadyRunning`，等它收取；沒有才以 `IntegrationRepair` 派新的 attempt（受重試上限約束）。
+fn integration_failure_producer(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    evidence: &EvidenceId,
+    gate_stage: Option<&Stage>,
+) -> Option<Producer> {
+    if let Some(stage) = gate_stage.filter(|_| {
+        reconciled.active_ship.is_some()
+            && gate_rerun_after_unchanged_builder(facts, plan, evidence)
+    }) {
+        return Some(Producer::Stage {
+            stage: stage.id.clone(),
+            input: StageInput::ShipCandidate,
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        });
+    }
+    let stage = builder_stage(plan)?;
+    let reason = if stage_running_current(facts, reconciled, &stage.id) {
+        ProduceReason::AlreadyRunning
+    } else {
+        ProduceReason::IntegrationRepair {
+            evidence: evidence.clone(),
+        }
+    };
+    Some(Producer::Stage {
+        stage: stage.id.clone(),
+        input: StageInput::ShipCandidate,
+        reason,
+    })
+}
+
+/// M5 出關 P10b（sol 審查 E）：ship eligibility 的 `IntegrationEvidenceFailed`。plan 釘了 ship-required
+/// integration gate、卻沒有對應 integration AC 時才到達；gate stage 依失敗 evidence 的 gate identity
+/// 找（`integration_stage`），不依賴 AC mapping，其餘與 criteria 迴圈相同。
+fn unmapped_gate_failure(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    evidence: &EvidenceId,
+) -> Option<Producer> {
+    let gate_stage = facts
+        .evidence
+        .iter()
+        .find(|item| &item.id == evidence)
+        .and_then(|failed| match &failed.producer {
+            EvidenceProducer::Gate { identity } => integration_stage(plan, facts, *identity),
+            _ => None,
+        });
+    integration_failure_producer(facts, reconciled, plan, evidence, gate_stage)
 }
 
 /// 該 stage 是否有 current、仍 Launched 且輸入仍有效的 job（`reconciled.running_current`）。

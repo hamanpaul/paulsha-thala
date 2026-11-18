@@ -23,17 +23,25 @@ use thala_domain::job::{
 };
 use thala_domain::next_step::WaitingCondition;
 
-const RUNTIME: &str = "ri-p9-runtime";
+pub(super) const RUNTIME: &str = "ri-p9-runtime";
 
 /// `tests::m4_ship_fixture` 的同形 fixture（真 Git repo、已收下的 candidate、FormShipCandidate 意圖），
 /// 授權並發上限與 claim budget 比照 R75 #08（global 4、每個 subscription 3、claim budget 100 job units），
 /// 仍在跑的 builder 不會讓派工先落到 `AgentCapacity` 或 `BudgetExhausted`。
-fn p9_ship_fixture() -> (
+pub(super) fn p9_ship_fixture() -> P9Site {
+    p9_ship_fixture_with(|_| {})
+}
+
+/// P9／P10b 的 daemon fixture：真 Git repo、store 連線、已寫入的 facts、FormShipCandidate 意圖。
+pub(super) type P9Site = (
     thala_git::fixture::RepoFixture,
     Connection,
     ClaimFacts,
     GitOperationIntent,
-) {
+);
+
+/// `p9_ship_fixture`，寫入 store 之前先以 `adjust` 調整 facts（P10b 用來調整授權的重試上限）。
+pub(super) fn p9_ship_fixture_with(adjust: impl FnOnce(&mut ClaimFacts)) -> P9Site {
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
     use thala_domain::ids::BranchName;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
@@ -86,6 +94,7 @@ fn p9_ship_fixture() -> (
         target: tip,
         strategy: thala_domain::ship_candidate::MergeStrategy::MergeCommit,
     };
+    adjust(&mut facts);
     let connection = thala_store::connection::open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     (fixture, connection, facts, intent)
@@ -93,7 +102,7 @@ fn p9_ship_fixture() -> (
 
 /// ship candidate 已建立，integration gate 對它的 evidence 是 Fail（R75：時序偶發的
 /// `m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch`），沒有 FinalApproval。
-fn integration_failed_ship(
+pub(super) fn integration_failed_ship(
     fixture: &mut thala_git::fixture::RepoFixture,
     connection: &Connection,
     initial: &ClaimFacts,
@@ -208,7 +217,7 @@ fn exited_unharvested_builder(connection: &Connection, facts: &ClaimFacts) -> Jo
     job.r#ref
 }
 
-fn build_attempts(connection: &Connection, claim: &ClaimId) -> Vec<u32> {
+pub(super) fn build_attempts(connection: &Connection, claim: &ClaimId) -> Vec<u32> {
     let mut attempts = thala_store::facts::load_jobs(connection, claim)
         .unwrap()
         .into_iter()

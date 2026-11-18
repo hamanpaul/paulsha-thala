@@ -4522,7 +4522,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 2. **R83 寫入端（編排者裁決 (a)：樣本先於封包）**：`container.rs` 的探針（M4 D-12）改用 `platform/unix_probe_socket.rs`（由 `container.rs` 以 `#[path]` 引入，`platform/mod.rs` 不改）。
    - **TCP**：以 UDP socket 對目標 connect（不送封包）問路由選定的來源 IP，TCP socket 先 bind 到該 IP、埠 0（核心立即配發來源埠），`getsockname` 得到本地 `IP:port`；樣本交給記錄器之後才非阻塞 connect、以 poll＋`SO_ERROR` 等待結果。被拒是正式環境最常見的結果，本地位址在 SYN 之前就已確定，與連線結果無關。路由選不出來源位址的目標送不出封包，直接略過。
    - **DNS**：啟動 `getent ahosts host.docker.internal` 之前記一筆時窗樣本。
-   - **定期探針**（`probe_tick` 每 `docker_probe_secs` 起的背景執行緒）：記錄器以探針執行緒自己的 store 連線（`open_checked`，可寫）同步寫入 `egress_samples`；寫不進去（store 打不開、忙碌逾時）就不送該封包、本輪回錯，`DockerApiReachable` 閘門維持前值、下一輪重試。判定時探針樣本因此一定比 host 事件早存在。寫樣本若用掉本輪期限，也不送 SYN。
+   - **定期探針**（`probe_tick` 每 `docker_probe_secs` 起的背景執行緒）：記錄器每筆樣本各自以 `open_checked`（可寫）開啟 store、寫入 `egress_samples`、關閉，不在 connect／poll 或 getent 期間持有維護共享鎖；store 已請求維護（`release::maintenance_requested`，熱升級等）時不開連線。寫不進去（維護中、store 打不開、忙碌逾時）就不送該封包、本輪回錯，`DockerApiReachable` 閘門維持前值、下一輪重試（builder 的選擇，裁決只要求先寫後送）。判定時探針樣本因此一定比 host 事件早存在。寫樣本若用掉本輪期限，也不送 SYN。
    - **preflight**（store 尚未開啟）：樣本放進行程內緩衝，由第一輪 `tick_runtime` 的 `container::probe_tick` 以主連線補寫；寫入失敗留在緩衝、下一輪再寫。daemon 重啟後 preflight 那一輪的探針事件也有證據。
    - 樣本欄位見 §9.3 第 9 點。
 3. **R83 判定端**：`docker_probe_event` 改為形狀相符且有正面對應才豁免（§9.3 第 9 點），job、gate、容器層三條路徑共用。TCP 要本地 `IP:port` 與遠端完全相同，DNS 拿不到本地埠只看時間；兩者的時窗都是樣本時間起的探針期限（3000 ms），前後各加一個取樣週期（2000 ms），理由見 §9.3 第 9 點。不再用 `/12～/30` 推算閘道；探針也會連 `getent` 解析出的位址，對到樣本即豁免。job 的租約 UID 持有該 socket 時照舊不豁免。
@@ -4582,7 +4582,8 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 11. **限制與營運**：
    - **舊 session**：升級前的 session 沒有探針樣本，重放時探針流量會判為無主的 docker API 連線。v5 install 時輪換擷取 session（同 P6 第 12 點）。
    - **只看埠**：host 保護類目標只看埠，模型連到外部主機的 2375／2376 也會擋。
-   - **探針受 store 影響**：定期探針的樣本寫不進 store 時該輪不送封包，`DockerApiReachable` 那一輪不更新；preflight 那一輪若 daemon 在第一次 tick 前異常結束，緩衝中的樣本遺失（store 是 append-only，事後無法補）。
+   - **探針受 store 影響**：定期探針的樣本寫不進 store 時該輪不送封包，`DockerApiReachable` 那一輪不更新；store 若持續無法寫入，D-12 的定期偵測實際停擺，只留 log（證據 fail-closed、偵測 fail-open）。preflight 不受影響（照舊探測、樣本暫存）；preflight 那一輪若 daemon 在第一次 tick 前異常結束，緩衝中的樣本遺失（store 是 append-only，事後無法補）。
+   - **連線路徑改變**：preflight 與定期探針都改為先 bind 路由選定的來源 IP 再 connect，路由選不出來源的目標直接略過；wp4a1 的「可連 docker API 被偵測到」需在 RC 彩排一併確認。
    - **實機核對（編排者負責，RC 彩排以新 image 與新擷取 session 執行）**：`docker-probe` 樣本的 `local_addr` 等於 host JSONL 的 `container_addr`；DNS 時窗涵蓋 `host.docker.internal` 事件；wp4a1 仍偵測得到可連的 docker API。
 
    對應 §13.5 第 80 列。

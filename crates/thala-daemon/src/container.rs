@@ -339,27 +339,28 @@ fn docker_api_reachable_recorded(state_db: &std::path::Path) -> io::Result<bool>
     docker_api_reachable_with_evidence(&mut recorder)
 }
 
-/// 同步寫入 `egress_samples` 的探針樣本記錄器；第一次寫入時才開啟 store 連線（可寫、檢查 schema 範圍）。
+/// 同步寫入 `egress_samples` 的探針樣本記錄器。每筆樣本各自開啟、寫入、關閉 store 連線（可寫、檢查 schema
+/// 範圍），不在 connect／poll 或 getent 期間持有維護共享鎖；store 已請求維護（release 熱升級等）時不開連線、
+/// 直接回錯，該輪因此不送封包。
 #[cfg(target_os = "linux")]
 fn store_recorder(
     state_db: &std::path::Path,
 ) -> impl FnMut(&EgressSampleRecord) -> io::Result<()> + '_ {
-    let mut writer: Option<thala_store::connection::StoreConnectionReceipt> = None;
     move |sample: &EgressSampleRecord| -> io::Result<()> {
         let store_error =
             |error: thala_store::connection::StoreError| io::Error::other(error.to_string());
-        if writer.is_none() {
-            writer = Some(
-                thala_store::connection::open_checked(
-                    state_db,
-                    &crate::cli::current_schema_range(),
-                    true,
-                )
-                .map_err(store_error)?,
-            );
+        if crate::release::maintenance_requested(state_db) {
+            return Err(io::Error::other(
+                "Docker API probe skipped: store maintenance is requested",
+            ));
         }
-        let connection = writer.as_ref().expect("store connection opened above");
-        thala_store::write::record_egress_samples(connection, std::slice::from_ref(sample))
+        let writer = thala_store::connection::open_checked(
+            state_db,
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .map_err(store_error)?;
+        thala_store::write::record_egress_samples(&writer, std::slice::from_ref(sample))
             .map(|_| ())
             .map_err(store_error)
     }

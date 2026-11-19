@@ -1164,3 +1164,283 @@ fn m5_exit_p10b_unmapped_integration_gate_refail_returns_to_builder_within_retry
     );
     assert!(ready_stages(&exhausted).is_empty(), "{exhausted:#?}");
 }
+
+// ---- P11：第二個 ship-required gate（衛生 gate，owner R87）----
+//
+// 衛生 gate 與 integration 一樣在 ship candidate 上執行（evidence 面含 IntegrationTree），Core 以同一套
+// integration criterion 規則處理：Fail 先回 builder，builder 無變更就只重跑衛生 gate，不重跑已通過的
+// integration gate；兩個 gate 都 Pass 才 merge。
+
+const HYGIENE_GATE: &str = "hygiene-gate";
+
+/// P1 的 integration fixture（含 FinalApproval）加上 ship-required 的 hygiene gate：spec 多 AC-4、
+/// workflow binding 與 plan（stage、pin、mapping）同步。spec 與 workflow 的 digest 隨之改變，
+/// evidence 的 spec surface、claim 與 plan 的 workflow identity 一併換成新值（比照 P10b fixture）。
+fn p11_hygiene_fixture(claim: &str) -> (ClaimFacts, SimGit, ShipCandidate) {
+    use thala_domain::gate::Gate;
+    use thala_domain::ids::{GateId, GateRevision};
+    use thala_domain::plan::{AcceptanceProducer, GatePin, Stage, StageOutput};
+    use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
+
+    let (mut facts, git, ship) = integration_fixture(claim);
+    facts.authorization.max_concurrent_jobs_global = 4;
+    facts.authorization.max_concurrent_jobs_per_subscription = 3;
+    let hygiene_ac = AcceptanceCriterionId::from("AC-4");
+    let source = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == ship.source)
+        .expect("ship candidate has a source")
+        .clone();
+    let old_spec = facts.spec.content_digest();
+    facts.spec.acceptance_criteria.push(AcceptanceCriterion {
+        id: hygiene_ac.clone(),
+        statement: "ship-required hygiene gate 在 ship candidate 上執行並通過。".into(),
+        verification: VerificationKind::MachineGate {
+            gate: GateId::from("hygiene"),
+        },
+        gherkin: Vec::new(),
+    });
+    let new_spec = facts.spec.content_digest();
+    for binding in &mut facts.workflow.bindings {
+        if binding
+            .satisfies
+            .contains(&AcceptanceCriterionId::from("AC-3"))
+        {
+            binding.satisfies.push(hygiene_ac.clone());
+        }
+    }
+    let workflow = facts.workflow.identity();
+    facts.claim.workflow = workflow.clone();
+    let gate = Gate {
+        id: GateId::from("hygiene"),
+        revision: GateRevision(1),
+        how_to_execute: ".thala/gates/hygiene/run.py --clippy".into(),
+        required_environment: "runner=worktree-exec\npackage=thala_hygiene".into(),
+        evidence_surfaces: BTreeSet::from([Surface::Base, Surface::Spec, Surface::IntegrationTree]),
+        ship_required: true,
+        implementation_paths: BTreeSet::from([".thala/gates/hygiene.json".into()]),
+    };
+    let source_commit = facts
+        .gate_sources
+        .values()
+        .next()
+        .expect("fixture gates have sources")
+        .clone();
+    facts.gate_sources.insert(gate.identity(), source_commit);
+    facts.gates.push(gate);
+    // 衛生 gate 宣告 implementation_paths：candidate 的 touched paths 必須已知且不含它們，
+    // 否則 Core 先要求核准 gate 變更（GateImplementationTouched），與正式 harvest 記錄的路徑一致。
+    facts.candidate_touched_paths.insert(
+        source.id.clone(),
+        BTreeSet::from(["crates/thala-daemon/src/lib.rs".to_owned()]),
+    );
+    let plan = facts.plan.as_mut().expect("fixture plan");
+    plan.workflow = workflow;
+    plan.stages.push(Stage {
+        id: StageId::from(HYGIENE_GATE),
+        persona: Persona::Reviewer,
+        inputs: vec![StageInput::ShipCandidate],
+        outputs: vec![StageOutput::Evidence {
+            gate: GateId::from("hygiene"),
+        }],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    });
+    plan.gate_pins.push(GatePin {
+        gate: GateId::from("hygiene"),
+        revision: GateRevision(1),
+    });
+    plan.acceptance_mapping.insert(
+        hygiene_ac,
+        AcceptanceProducer::Stage(StageId::from(HYGIENE_GATE)),
+    );
+    let old_surfaces = source.surfaces(old_spec).surfaces;
+    let new_surfaces = source.surfaces(new_spec).surfaces;
+    for evidence in &mut facts.evidence {
+        for (surface, old_digest) in &old_surfaces {
+            if evidence.required_surfaces.get(surface) == Some(old_digest) {
+                evidence
+                    .required_surfaces
+                    .insert(*surface, new_surfaces[surface]);
+            }
+        }
+    }
+    (facts, git, ship)
+}
+
+fn add_hygiene_evidence(
+    facts: &mut ClaimFacts,
+    ship: &ShipCandidate,
+    id: &str,
+    attempt: u32,
+    verdict: EvidenceVerdict,
+) -> EvidenceId {
+    let source = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == ship.source)
+        .expect("ship candidate has a source");
+    let surfaces = ship.surfaces(source, facts.spec.content_digest()).surfaces;
+    let gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id.as_ref() == "hygiene")
+        .expect("fixture has the hygiene gate");
+    let required_surfaces = gate
+        .evidence_surfaces
+        .iter()
+        .map(|surface| (*surface, surfaces[surface]))
+        .collect();
+    let evidence_id = EvidenceId::from(id);
+    facts.evidence.push(
+        Evidence::new(
+            Evidence {
+                id: evidence_id.clone(),
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+                producer: EvidenceProducer::Gate {
+                    identity: gate.identity(),
+                },
+                criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-4")]),
+                required_surfaces,
+                verdict,
+                origin: JobRef {
+                    job: JobId::from("job-p11-hygiene-gate"),
+                    attempt,
+                },
+                provenance: Provenance {
+                    agent_model: reviewer_model(),
+                    persona: Persona::Reviewer,
+                    workflow_kind: facts.workflow.kind,
+                    candidate_origin: None,
+                },
+                freshness: None,
+                accepted: true,
+            },
+            Persona::Reviewer,
+        )
+        .expect("reviewer-origin hygiene evidence is valid"),
+    );
+    evidence_id
+}
+
+/// R76 #19 的污染形狀：衛生 gate 的 fmt finding。
+fn hygiene_fmt_failure() -> EvidenceVerdict {
+    EvidenceVerdict::Fail {
+        findings: vec![Finding {
+            id: "test hygiene/fmt crates/thala-daemon/tests/wp4b_scripts.rs 未經 rustfmt 格式化 ... FAILED"
+                .into(),
+            disposition: FindingDisposition::Repair,
+        }],
+    }
+}
+
+#[test]
+fn m5_exit_p11_hygiene_fail_returns_to_builder_then_reruns_only_hygiene_then_ships() {
+    let (mut facts, git, ship) = p11_hygiene_fixture("claim-p11-hygiene");
+    let integration = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p11-integration-pass",
+        1,
+        EvidenceVerdict::Pass,
+    );
+
+    // integration 已 Pass、衛生 gate 尚無 evidence：只派衛生 gate，不 merge。
+    let missing = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&missing),
+        vec![StageId::from(HYGIENE_GATE)],
+        "{missing:#?}"
+    );
+    assert!(!missing.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::Merge(_))
+    )));
+
+    // 衛生 gate Fail：與 integration Fail 相同，先派 builder 修復（IntegrationRepair 帶衛生 evidence）。
+    let failed = add_hygiene_evidence(
+        &mut facts,
+        &ship,
+        "p11-hygiene-fail",
+        1,
+        hygiene_fmt_failure(),
+    );
+    let repair = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&repair),
+        vec![StageId::from(BUILD)],
+        "{repair:#?}"
+    );
+    assert!(repair.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            input: StageInput::ShipCandidate,
+            reason: ProduceReason::IntegrationRepair { evidence },
+        } if stage == &StageId::from(BUILD) && evidence == &failed
+    )));
+    assert!(repair.trace.criteria.iter().any(|evaluation| {
+        evaluation.id == AcceptanceCriterionId::from("AC-4")
+            && matches!(&evaluation.verdict, CriterionVerdict::Failed { evidence, .. } if evidence == &failed)
+    }));
+
+    // builder 無變更：只重跑同一個 ship 的衛生 gate，已通過的 integration gate 不重跑。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    add_unchanged_builder_attempt(&mut facts, 2, None, Some(ship.id.clone()), decision_seq);
+    let rerun = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert_eq!(
+        ready_stages(&rerun),
+        vec![StageId::from(HYGIENE_GATE)],
+        "{rerun:#?}"
+    );
+    assert!(rerun.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(HYGIENE_GATE)
+                && job.input.ship_candidate_input == Some(ship.id.clone())
+    )));
+
+    // 衛生 gate 重跑 Pass（id 排在 Fail 之前）：兩個 ship gate 都通過才 merge，binding 帶兩份 evidence。
+    let passed = add_hygiene_evidence(
+        &mut facts,
+        &ship,
+        "p11-a-hygiene-rerun-pass",
+        2,
+        EvidenceVerdict::Pass,
+    );
+    let ship_step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    let binding = ship_step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::GitOperation(GitOperationIntent::Merge(binding)) => Some(binding.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("both ship gates passed: {ship_step:#?}"));
+    assert_eq!(
+        binding
+            .integration_evidence()
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([integration, passed])
+    );
+}

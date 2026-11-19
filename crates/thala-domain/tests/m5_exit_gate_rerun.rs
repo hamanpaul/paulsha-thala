@@ -1444,3 +1444,104 @@ fn m5_exit_p11_hygiene_fail_returns_to_builder_then_reruns_only_hygiene_then_shi
         BTreeSet::from([integration, passed])
     );
 }
+
+#[test]
+fn m5_exit_p11_fresh_ship_dispatches_both_ship_gates() {
+    // 每張 claim 都會經過的形狀：ship candidate 剛建立，兩個 ship gate 都還沒有 evidence。
+    let (facts, git, ship) = p11_hygiene_fixture("claim-p11-fresh-ship");
+    let step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    let mut ready = ready_stages(&step);
+    ready.sort();
+    assert_eq!(
+        ready,
+        vec![StageId::from(HYGIENE_GATE), StageId::from(INTEGRATION_GATE)],
+        "{step:#?}"
+    );
+    assert!(step.actions().iter().all(|action| match action {
+        NextAction::ReadyJob(job) => job.input.ship_candidate_input == Some(ship.id.clone()),
+        _ => true,
+    }));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::Merge(_))
+    )));
+}
+
+#[test]
+fn m5_exit_p11_both_ship_gates_fail_dispatch_one_builder_then_rerun_both() {
+    // R76 #19 的形狀：同一個 ship 上衛生 gate（fmt 污染）與 integration gate（時序偶發）同時 Fail。
+    let (mut facts, git, ship) = p11_hygiene_fixture("claim-p11-both-fail");
+    let integration_failed = add_integration_evidence(
+        &mut facts,
+        &ship,
+        "p11-both-integration-fail",
+        1,
+        flaky_gate_failure(),
+    );
+    let hygiene_failed = add_hygiene_evidence(
+        &mut facts,
+        &ship,
+        "p11-both-hygiene-fail",
+        1,
+        hygiene_fmt_failure(),
+    );
+    let repair = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    // 兩個失敗各有一個 `IntegrationRepair` producer（evidence 不同、producer 不去重），NextStep 因此帶
+    // 兩個完全相同的 `ReadyJob(build@2)`。daemon 的派工以 claim＋stage＋contract digest 決定 job id，
+    // 第二個回 `AlreadyDispatched`，實際只有一個 builder attempt；這裡鎖定「只有一個不同的 builder
+    // attempt」，不鎖定重複的筆數。
+    let builders = repair
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from(BUILD) => Some(job.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!builders.is_empty(), "{repair:#?}");
+    assert!(
+        builders
+            .iter()
+            .all(|job| job == &builders[0] && job.attempt == 2),
+        "two failed ship gates dispatch one builder attempt: {repair:#?}"
+    );
+    assert!(
+        ready_stages(&repair)
+            .iter()
+            .all(|stage| stage == &StageId::from(BUILD)),
+        "{repair:#?}"
+    );
+    for failed in [&integration_failed, &hygiene_failed] {
+        assert!(
+            repair.trace.criteria.iter().any(|evaluation| matches!(
+                &evaluation.verdict,
+                CriterionVerdict::Failed { evidence, .. } if evidence == failed
+            )),
+            "{repair:#?}"
+        );
+    }
+
+    // builder 判斷不需修改：兩個失敗的 ship gate 都在同一個 ship 上重跑。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    add_unchanged_builder_attempt(&mut facts, 2, None, Some(ship.id.clone()), decision_seq);
+    let rerun = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    let mut ready = ready_stages(&rerun);
+    ready.sort();
+    assert_eq!(
+        ready,
+        vec![StageId::from(HYGIENE_GATE), StageId::from(INTEGRATION_GATE)],
+        "{rerun:#?}"
+    );
+}

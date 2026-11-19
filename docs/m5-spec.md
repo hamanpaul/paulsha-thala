@@ -4666,6 +4666,91 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
    對應 §13.5 第 84 列。
 
+**M5 出關整合修正包 P11：衛生 gate（實作期修訂，owner R87，2026-11-19）**：約束：不改 schema／migration，不新增 CHECK enum 值、DecisionKind、InterventionKind 或任何 enum 變體，不動 daemon-protocol、monitor-wire，不改 Rust 產品程式碼；`.thala/gates` 依 owner R87 的明確授權新增 `hygiene.json` 與 `hygiene/` 腳本目錄（本包唯一的例外，既有 `unit.json`、`integration.json` 不變）；未修改 M1～M4 既有測試（F-CHD12 無新登記）。
+
+1. **問題（彩排實證）**：產品的 `.thala/gates` 原本只有兩個 CargoTest gate：unit（`cargo test --locked --lib --bins --tests`）與 ship-required 的 integration（`cargo test --workspace --locked --all-targets --no-fail-fast`）。兩者都不帶 test-support，也不檢查 fmt；repo 自己的 `scripts/gates.sh`（CI）兩者都檢查。前一張 claim 合併進目標分支的污染因此會卡住後面的 claim：
+   - R75：#09 的合併讓 test-support 編不過，下游 #13 卡死；
+   - R76：#08 的合併留下沒跑 rustfmt 的測試（`crates/thala-daemon/tests/wp4b_scripts.rs` 7 處，來自 b6333c3f），下游 #19 被「fmt 要過」與「不得改既有測試」兩頭夾住，耗盡重試。R76 的 m5-trial tip 通過產品 gate、被判 Done，卻過不了 repo CI 的 `cargo fmt --check`。
+
+2. **gate 定義**（`.thala/gates/hygiene.json`，`hygiene@1`）：
+   - `how_to_execute`：`.thala/gates/hygiene/run.py --features thala-daemon/test-support --clippy`；
+   - `required_environment`：`runner=worktree-exec`、`package=thala_hygiene`、`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`；
+   - `evidence_surfaces` 與 integration 相同（`base`、`spec`、`integration_tree`），`ship_required: true`；
+   - `implementation_paths`：`.thala/gates/hygiene.json` 與 `.thala/gates/hygiene/`。
+
+   各欄位的理由：
+   - runner 用 worktree-exec。CargoTest 不經 shell，只接受單一 `cargo test`，也不允許 `--no-run`。
+   - worktree-exec 要求非空的 `package=` 宣告，且該模組必須從 worktree 內載入。入口以 `__main__` 執行，不算載入，所以邏輯放在模組 `thala_hygiene.py`，由入口 `run.py` 匯入。
+   - worktree-exec 不套用 CargoTest 在容器內的 `container_cargo_environment`，所以三個 cargo 環境變數寫在 `required_environment`。這三個鍵不是保留鍵；它們不影響編譯判定，只減少磁碟與連結時間，任何部署都適用。
+   - evidence 面含 `integration_tree`：gate 在 ship candidate 上執行，Core 以 integration criterion 的同一套規則處理（`is_integration_criterion`、`required_integration_gates`），不需要改 Core。
+   - candidate 動到 `implementation_paths` 時，Core 先要求核准 gate 變更（`GateImplementationTouched` → `ApproveGateChange`），claim 不能自行放寬自己的衛生檢查。
+   - bootstrap 只讀 `.thala/gates/` 第一層的 `*.json`，所以 `hygiene/` 子目錄的腳本不會被當成 gate 定義。
+   - 之後要改 gate 檔內容時必須升 revision：store 拒絕同一個 id@revision 的不同內容。
+
+3. **腳本**（`.thala/gates/hygiene/thala_hygiene.py`）依序執行：
+   - (a) `cargo fmt --all -- --check`；
+   - (b) `cargo test --workspace --locked [--features <F>] --no-run --message-format=json`，只編譯不執行；
+   - (c) 帶 `--clippy` 時執行 `cargo clippy --workspace --all-targets --locked --message-format=json -- -D warnings`。
+
+   執行規則：
+   - (a) 失敗仍跑 (b)，一次回報兩類問題；(b) 失敗時略過 (c)，避免重複回報同一批編譯錯誤。
+   - 全部通過以 0 結束，任一步失敗以 1 結束，參數錯誤以 2 結束。
+   - 失敗摘要寫成 `test hygiene/<步驟> <摘要> ... FAILED` 行輸出到 stdout。這是 harvest 擷取 gate findings 的格式（`fill_gate_findings`：以 `test ` 開頭、` FAILED` 結尾，最多 20 筆、合計 2048 位元組、每筆 512 字元）。
+   - 摘要內容：fmt 列出未格式化的檔案（相對路徑）；(b)、(c) 列出 error 等級 rustc 診斷的 `檔案:行: 訊息`；cargo 自身的錯誤（lock 檔、feature 不存在、工具缺漏）取 stderr 的 `error` 行。
+   - 上限：每步最多 4 行，超過時加一行「另有 N 項」，每行 120 字元。工具輸出轉錄到 stderr，每步最多 400 行、每行 2000 字元。
+   - `--features` 由參數決定，暫存專案的測試傳自己的 feature。
+   - cargo 以 `shutil.which` 從子程序的 PATH 解析，找不到時不啟動任何子程序，直接判 Fail。
+   - 腳本不啟動 python 或 shell 子程序，不寫 evidence。
+
+4. **worktree-exec 契約（`gate_runner.rs` 的 `run_worktree_exec`，本包未改）**：
+   - **執行方式**：以 `toolchain_executables.python3` 執行 `-B -c <bootstrap> <入口> <參數…>`，cwd 是 worktree。
+   - **入口限制**：必須是 worktree 內的相對路徑、一般檔案，且與 checkout baseline 的 digest 相同。命令不得含 shell 字元。
+   - **環境**：經 `configure_job_environment` 先清空，再設：
+     - 共通：`launch.env`，加上 `HOME`、`CARGO_HOME`（`<job_home>/.cargo`）、`THALA_JOB`、`THALA_SKILLS_DIR`、`PYTHONDONTWRITEBYTECODE`；
+     - 非容器：另設 `CARGO_TARGET_DIR`（`<worktree>/target`），PATH 是 `<job_home>/.thala-bin`（只有 `toolchain_executables` 各鍵的 symlink）加 `/usr/bin:/bin`；
+     - 容器：PATH 取 `inherited_env`（含 `/opt/rust/cargo/bin` 的 rustup proxy）並設 `RUSTUP_HOME=/opt/rust/rustup`，`CARGO_HOME` 是 vendored、離線的設定；
+     - 最後再加 `required_environment` 與 `THALA_GATE_EVIDENCE_FD`、`THALA_GATE_WORKTREE`、`THALA_GATE_PACKAGES`。
+   - **evidence**：由 bootstrap 寫入，內容有載入的套件路徑、`python_child_spawned`、子程序事件。以下三項都成立時 `artifacts_verified` 才為 true：套件從 worktree 載入、沒有 python 或 shell 子程序、入口執行後未變。
+   - **verdict 與 findings**：verdict 只看結束碼；findings 只來自 stdout／stderr 的上述格式行。
+   - **逾時**：`launch.timeout_secs`（gate 為 `gate_timeout_secs`，容器預設 3600 秒）涵蓋整支腳本。
+
+5. **耗時實測（主機 24 核、全新 target、gate 的環境變數，2026-11-19）**：
+   - 0041b9a：(a) 6.4 秒；(b) 48 秒（89 個 crate、206 個測試執行檔，target 4.0G）；(c) 接在 (b) 之後 25 秒；合計約 80 秒。
+   - R76 m5-trial tip：6.3／49.3／24.5 秒。
+   - (c) 加上後總時間遠低於約 20 分鐘的門檻，所以納入 clippy。
+   - 容器內與其他 job 共用 CPU，且會與 integration gate 同時就緒，實際耗時以 RC 彩排量測為準。
+
+6. **範本需要新增的 AC**：每張範本的 `spec.acceptance_criteria` 加一條，id 依既有 AC 順延：`{"id": "AC-<n>", "statement": "ship-required hygiene gate 在 ship candidate 上執行並通過。", "verification": {"machine_gate": {"gate": "hygiene"}}, "gherkin": []}`。
+   - 缺這條時，plan 驗證回 `ShipGateWithoutCriterion(hygiene)`，plan 無法採納。
+   - gate 在 claim 規劃之後才出現在目標分支時，plan 沒有釘它，會判 `PlanInvalid` 並改派 planner；這時 spec 也要補這條 AC。
+   - 範本的 constraints 宜同時寫明：交付前 `cargo fmt --all -- --check` 必須通過，`--features thala-daemon/test-support` 必須能編譯。
+
+7. **regression 與實證**：
+   - `m5_exit_p11_*`（`crates/thala-daemon/tests/m5_exit_p11_hygiene.rs`）：
+     - 定義測試與範本 AC 測試不需 test-support，在任何平台執行：讀 repo 內真正的 gate 檔；範本 AC 的 JSON 逐字解析。
+     - 真 Core 測試：從 target tip bootstrap unit、integration、hygiene 三個 gate，`hygiene/` 子目錄不影響 bootstrap。
+     - runner 測試（Linux＋test-support）：把真正的腳本與 gate 定義放進暫存的小型 cargo 專案，經 `run_gate`（正式 job wrapper 同一個入口）執行。案例有乾淨 Pass、未格式化檔 Fail（finding 含 `src/lib.rs`）、只在 test-support 下的編譯錯誤 Fail（不帶 feature 時 Pass，即 #09 的形狀）、clippy 警告 Fail。每個案例都斷言 runner 驗證通過（`artifacts_verified`、沒有 python 子程序、子程序全為 native），finding 行符合 harvest 的筆數與大小上限。
+   - `m5_exit_p11_hygiene_fail_returns_to_builder_then_reruns_only_hygiene_then_ships`（`thala-domain/tests/m5_exit_gate_rerun.rs`）：P1 的 integration fixture 加上第二個 ship-required gate（hygiene）。過程與結果：
+     - integration Pass、hygiene 缺 → 只派 hygiene gate；
+     - hygiene Fail → `IntegrationRepair` 派 builder；
+     - builder 無變更 → 只重跑 hygiene gate；
+     - hygiene Pass → merge，binding 帶兩份 evidence。
+
+     這則測試在修改前後都通過，證明 Core 不需修改。
+   - 紅：
+     - 移除 `.thala/gates/hygiene.json` 與 `hygiene/`（即 0041b9a 的狀態）時，daemon 的 7 則測試全數失敗（找不到 gate 檔）。
+     - 實際資料：R76 m5-trial tip 跑腳本判 Fail，finding 為 `crates/thala-daemon/tests/wp4b_scripts.rs 未經 rustfmt 格式化`。
+     - 在同一 tip 的 test-support 測試檔注入只在 test-support 下才會出現的編譯錯誤後，integration 形狀的 `cargo test --workspace --locked --all-targets --no-run` 仍通過，衛生 gate 的 (b) 判 Fail，finding 為 `crates/thala-daemon/tests/trust.rs:2395: cannot find value …`。
+   - 綠：0041b9a 加上本包，三步都通過；上列新測試全數通過。
+
+8. **限制與 RC 待核**：
+   - 容器 image 的 rustfmt 與 clippy 元件：R76 的 job 輸出顯示 job 內能跑 `cargo fmt --check`；clippy 無法在不連 docker 的條件下確認，RC 彩排要在 job 內實跑一次衛生 gate。
+   - 非容器部署要讓 cargo 找得到子命令。做法一：`toolchain_executables` 列出直接 toolchain 的 `cargo-fmt`、`rustfmt`、`cargo-clippy`、`clippy-driver`（本包測試即如此）。做法二：改用 rustup proxy 並提供 `RUSTUP_HOME`。否則 (a)、(c) 會以「no such command」判 Fail。
+   - hygiene 與 integration 在同一個 ship 上會同時就緒，兩個重負載 gate 並行，可能放大時序測試的偶發失敗（R75 #08 類），RC 彩排要觀察。
+   - ship eligibility 的 `IntegrationEvidenceNotApplicable` 以 `integration_stage_for_any` 取第一個 ship gate stage，不分 gate。只有沒有對應 AC 的 ship gate（P10b 的路徑）會走到；衛生 gate 必有 AC，本包不修，列為後續檢查點。
+
+   對應 §13.5 第 85 列。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
@@ -6003,6 +6088,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 82 | `crates/thala-domain/src/next_step.rs`；`crates/thala-daemon/src/core_loop.rs`（檔尾掛入 `m5_exit_p9_tests` 子模組，M1～M4 既有檔，只新增宣告）；新增 `crates/thala-daemon/tests/m5_exit_p9/core_loop_tests.rs`；M5 測試 `crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | criteria 迴圈 integration Fail 分支的 builder producer：builder stage 有 `running_current` job 時給 `AlreadyRunning`，否則照舊 `IntegrationRepair`；新增私有 `stage_running_current`，`stage_reason_for_facts` 改用它（行為不變） | integration gate 失敗後，上一個 builder attempt 的 process tree 已結束、harvest 尚未收取時不再先派下一個 attempt；收取無變更即重跑同一個 ship 的 integration gate，與 unit gate 的 P1 行為一致，重試上限照 P1 | R75 彩排 #08（image `thala-rc:cab6042`，2026-11-18）快照實證；owner R61（issue #38）延續。不新增 DecisionKind／InterventionKind／CHECK enum、`ProduceReason`／`Producer`／`WaitingCondition` 變體或 `ClaimFacts`／`ReconcileSummary` 欄位，無 schema／migration，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P9） | `m5_exit_p9_*`（4 項）、既有 `m5_exit_b01_*`、`m5_exit_p7_*`、F-CHD12、`naming_lint` | M5 出關修正包 P9 |
 | 83 | `crates/thala-daemon/src/container.rs`（M4 D-12，M1～M4 既有檔）、`crates/thala-daemon/src/cli_m4/health.rs`（M1～M4 既有檔：`unhealthy_doctor` 的 `DockerApiReachable` 分支加 `error:` 條件，測試模組新增一項）、`crates/thala-daemon/src/platform/unix_probe_socket.rs`；M5 檔 `crates/thala-store/src/write/m5.rs`、`crates/thala-daemon/src/cli_m5/report/{finalize,evidence_draft}.rs`；M5 測試 `crates/thala-daemon/tests/m5_report.rs`；本規格與 changelog | `container.rs`：`store_recorder` 改用有界寫入；`tcp_targets_reachable_on` 委派新增的 `tcp_targets_reachable_with`（不送 SYN 時一律握住埠、bind 資源故障整輪回錯）；`ProbeState` 加 `last_failure`、`doctor_entry` 合併新增的 `docker_api_probe_failure_entry`；檔尾新增四個單元測試。store 新增 `record_egress_samples_within`（既有 `record_egress_samples` 行為不變） | sol 第三輪 A～D：慢寫入不釋放探針埠、探針寫樣本有界且不長時間持有維護共享鎖、探測器自身故障不當成不可達且 doctor 可見、evidence-draft 與 finalize 的歷史分類一致 | sol 第三輪審查（2026-11-19）、編排者指示。不改 schema／migration，不新增 DecisionKind／InterventionKind／DoctorKind／CHECK enum／`EgressVerdict` 變體或 pub 型別，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P10a） | `m5_p10a_*`（6 項）、既有 `m5_p8a_*`、`s17c_6_*`、`s17c_1_health_*`、F-CHD12、`naming_lint` | M5 出關修正包 P10a |
 | 84 | `crates/thala-domain/src/next_step.rs`；`crates/thala-daemon/src/core_loop.rs`（M1～M4 既有檔：`derive_core_step_for_tick` 外包一層、原本體改名 `derive_core_step_for_tick_once`；檔尾掛入 `m5_exit_p10b_tests`）；新增 `crates/thala-daemon/tests/m5_exit_p10b/core_loop_tests.rs`；M5 測試 `crates/thala-daemon/tests/m5_exit_p9/core_loop_tests.rs`（helper 改 `pub(super)`、新增 `p9_ship_fixture_with`）、`crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | criteria 迴圈的 integration Fail 分支與 ship eligibility 的 `IntegrationEvidenceFailed` 共用新增私有 `integration_failure_producer`（後者經新增私有 `unmapped_gate_failure` 依 evidence 的 gate identity 找 gate stage）；daemon 新增私有 `stalled_waits_at_retry_limit` 與常數 `STALLED_RUNNING_JOB_GRACE_SECS`（重試上限取 `child_claim::effective_authorization`，該函式改為 `pub`；`crates/thala-domain/src/child_claim.rs`） | E：沒有對應 AC 的 ship-required integration gate 與有 AC 時行為一致（builder 在跑先等、收取無變更重跑 gate、仍 Fail 回 builder）；F：等待的 job 停滯（逾時＋kill 寬限＋900 秒仍未收取）且重試已達上限時，照原本的 `RetryExhausted` 阻塞，不派 successor；重試上限與 domain 同樣取最新生效授權（sol 對 P10 的審查 F） | sol 對 P9 的靜態審查 E（high）、F（medium），編排者指示（2026-11-19）。不新增 BlockedReason／DecisionKind／InterventionKind／CHECK enum、`ProduceReason`／`Producer`／`WaitingCondition` 變體或 facts 欄位，無 schema／migration，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P10b） | `m5_exit_p10b_*`（5 項）、既有 `m5_exit_p9_*`、`m5_exit_b01_*`、`m5_exit_p7_*`、F-CHD12、`naming_lint` | M5 出關修正包 P10b |
+| 85 | 新增 `.thala/gates/hygiene.json`、`.thala/gates/hygiene/run.py`、`.thala/gates/hygiene/thala_hygiene.py`（`.thala/gates` 為 M1～M4 既有目錄；`unit.json`、`integration.json` 不變）；新增 `crates/thala-daemon/tests/m5_exit_p11_hygiene.rs`；M5 測試 `crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | gate `hygiene@1`（worktree-exec、`ship_required`、evidence 面 `base`／`spec`／`integration_tree`、`implementation_paths` 為 gate 檔與 `hygiene/` 目錄、`required_environment` 含 `package=thala_hygiene` 與三個 cargo 環境變數）；腳本 `thala_hygiene.main` | 新增 ship-required 衛生 gate：依序 `cargo fmt --all -- --check`、`cargo test --workspace --locked --features thala-daemon/test-support --no-run`、`cargo clippy --workspace --all-targets --locked -- -D warnings`；失敗摘要以 `test hygiene/<步驟> <摘要> ... FAILED` 行成為 gate findings；每張範本加一條 hygiene machine_gate AC | R75 #09（test-support 編不過）與 R76 #08／#19（rustfmt 污染）：產品 gate 判 Done 的狀態過不了 repo CI；owner R87 明確授權新增 gate 定義（`.thala/gates` 的唯一例外）。不改 Rust 產品程式碼，無 schema／migration、DecisionKind／InterventionKind／CHECK enum 或任何 enum 變體，不動 protocol／wire；M1～M4 測試不變（§4.15a P11） | `m5_exit_p11_*`（daemon 7 項、domain 1 項）、既有 `m5_t1_g18_real_repo_gates_bootstrap_through_core`、`m5_exit_b01_*`、`m5_exit_p9_*`、`m5_exit_p10b_*`、F-CHD12、`naming_lint` | M5 出關修正包 P11 |
 
 
 

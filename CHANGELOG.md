@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P11（衛生 gate；owner R87）：新增 ship-required 的 worktree-exec gate `hygiene`，依序檢查 `cargo fmt --check`、test-support 的 `--no-run` 編譯與 clippy `-D warnings`，失敗摘要成為 gate findings；補上 unit／integration gate 抓不到的 claim 間污染（R75 #09、R76 #08）。每張範本須新增 hygiene 的 machine_gate AC（規格 §4.15a P11、§13.5 第 85 列）。
+
 - M5 出關整合修正包 P10a（docker 探針邊界；sol 第三輪審查）：不送 SYN 時探針埠照樣握到豁免時窗結束；探針寫樣本有界（300 ms）、不長時間持有維護共享鎖，失敗時 doctor 可見；bind 資源故障不再當成不可達；evidence-draft 與 finalize 的歷史阻擋與揭露一致（規格 §4.15a P10a、§13.5 第 83 列）。
 
 - M5 出關整合修正包 P10b（sol 審查 E、F）：沒有對應 integration AC 的 ship-required integration gate 失敗時，與有 AC 時一致——builder 在跑先等、收取無變更重跑同一個 ship 的 gate、仍 Fail 才回 builder；等待的 job 停滯（逾時＋kill 寬限＋900 秒仍未收取）且重試已達上限時，照原本的 `RetryExhausted` 阻塞，不再永遠等待，也不派 successor；停滯出口的重試上限與 domain 同樣取最新生效授權，授權收緊後照樣生效。無 schema／migration、新 enum 變體、facts 欄位、`.thala/gates` 或 protocol／wire 變更（規格 §4.15a P10b、§13.5 第 84 列）。

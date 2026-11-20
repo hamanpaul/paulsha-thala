@@ -1188,12 +1188,16 @@ fn verify_build_cache_reclaim_ancestors(root: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // 相對路徑的上層只走得到 cwd，無法一路驗證到 `/`：直接拒用。
+        if !root.is_absolute() {
+            return Err(io::Error::other(format!(
+                "待清理區的路徑 {} 不是絕對路徑",
+                root.display()
+            )));
+        }
         #[cfg(any(test, feature = "test-support"))]
         let boundary = BUILD_CACHE_TRUST_BOUNDARY.with_borrow(Clone::clone);
         for layer in root.ancestors().skip(1) {
-            if layer.as_os_str().is_empty() {
-                break;
-            }
             let metadata = fs::symlink_metadata(layer).map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -4340,7 +4344,9 @@ mod tests {
         #[test]
         fn m5_exit_p12_reclaim_area_is_not_an_orphan_worktree_for_exit_gate() {
             let directory = tempfile::tempdir().unwrap();
-            let config = p12_config(directory.path());
+            let mut config = p12_config(directory.path());
+            // exit_gate_view 會讀 release_root/current；不要碰到容器內真實的 /releases。
+            config.paths.release_root = directory.path().join("releases").display().to_string();
             fs::create_dir_all(&config.paths.state_dir).unwrap();
             let connection =
                 thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
@@ -4542,7 +4548,10 @@ mod tests {
                     return;
                 }
             }
-            let directory = tempfile::Builder::new().tempdir_in(tmp).unwrap();
+            let Ok(directory) = tempfile::Builder::new().tempdir_in(tmp) else {
+                eprintln!("無法在 /tmp 建立暫存目錄，略過");
+                return;
+            };
             let claim = directory.path().join("claim");
             fs::create_dir(&claim).unwrap();
             fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
@@ -4554,6 +4563,19 @@ mod tests {
                     .contains("待清理區的上層 /tmp 可被 group 或 other 寫入"),
                 "{error}"
             );
+        }
+
+        /// H1：worktree root 是相對路徑時，上層走不到 `/`，待清理區直接拒用（不建立、不寫檔）。
+        #[test]
+        fn m5_exit_p12_relative_reclaim_area_is_rejected() {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = p12_config(directory.path());
+            config.paths.worktree_root = "m5-exit-p12-relative-claim/worktrees".into();
+            let mut doctor = Vec::new();
+            let error = build_cache_reclaim_root(&config, true, &mut doctor).unwrap_err();
+            assert!(error.to_string().contains("不是絕對路徑"), "{error}");
+            assert!(doctor.is_empty());
+            assert!(fs::symlink_metadata("m5-exit-p12-relative-claim").is_err());
         }
 
         /// M2：建立與 chmod 之間中斷留下擁有者正確的 0755 目錄：就地修正為 0700 並寫一筆紀錄，

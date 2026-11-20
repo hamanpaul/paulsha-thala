@@ -1,5 +1,5 @@
 {
-  "freeze_digest": "9e62810997e8066b1906de0f1ef21c231b2cd71f2379f7e21abd377da95cfc7d",
+  "freeze_digest": "1d9bc9f43deda920353747350ebe595eef5bb64efe39f08df00730c38d203e92",
   "schema_version": 1,
   "source_repo": "hamanpaul/paulsha-thala",
   "rc_build_id": "97d9065e1329c92f19dd5a21486f5249354d2b58aef71809aaefb5cdc1290ee2",
@@ -404,9 +404,7 @@
   "break_glass_readiness_threshold": 2,
   "rc_subset_fixtures": [
     "F-SEC2",
-    "m5_wp18_probe_sampler_smoke",
-    "F-CT6",
-    "F-EGR8"
+    "m5_wp18_probe_sampler_smoke"
   ],
   "follow_up_issue_authors": [
     "hamanpaul"

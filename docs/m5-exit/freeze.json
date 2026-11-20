@@ -1,14 +1,14 @@
 {
-  "freeze_digest": "654918192bc8c4ef48a2d19457acf52ccf6de0332ec31f279e2f7d45c5b4382e",
+  "freeze_digest": "9e62810997e8066b1906de0f1ef21c231b2cd71f2379f7e21abd377da95cfc7d",
   "schema_version": 1,
   "source_repo": "hamanpaul/paulsha-thala",
-  "rc_build_id": "4f719075dc869ae6cfd79b584ebd238e37b04ca00a4862bea2d1dfda5a743de3",
+  "rc_build_id": "97d9065e1329c92f19dd5a21486f5249354d2b58aef71809aaefb5cdc1290ee2",
   "target_repo": "hamanpaul/paulsha-thala",
   "trial_branch": "m5-trial",
   "inject_branch": "m5-inject",
   "evidence_branch": "m5-evidence",
-  "base_commit": "12c67b1621bd4c51dae214840ee7e190136abf6b",
-  "issue_registry_digest": "b0aee67ae3bb530d542b267e133e6a33f33dda6163541ec8e72069e4565f06ac",
+  "base_commit": "8ca66d97517c8e7fb3c032756ef5169718c7721f",
+  "issue_registry_digest": "b27bbf9a54d8f38eebe94e42ee960ec62810e481de61f5bfa57bbaf1b70cff2f",
   "taxonomy_revision": "m5-taxonomy-1",
   "counted_kinds": [
     "manual_retry",
@@ -319,6 +319,18 @@
       "command": "exec trial reservation",
       "flag_names": [],
       "kinds": []
+    },
+    {
+      "command": "preflight",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "upgrade-image",
+      "flag_names": [],
+      "kinds": [
+        "manual_git_fix"
+      ]
     }
   ],
   "envelope": {
@@ -385,14 +397,16 @@
     "throttle_suspend_secs": 7200
   },
   "lane_caps": {
-    "coverage": 6,
+    "coverage": 8,
     "fault_injection": 14
   },
   "skip_cap": 1,
   "break_glass_readiness_threshold": 2,
   "rc_subset_fixtures": [
     "F-SEC2",
-    "m5_wp18_probe_sampler_smoke"
+    "m5_wp18_probe_sampler_smoke",
+    "F-CT6",
+    "F-EGR8"
   ],
   "follow_up_issue_authors": [
     "hamanpaul"

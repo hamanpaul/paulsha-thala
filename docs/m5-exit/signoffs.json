@@ -75,5 +75,12 @@
     "subject_ref": "INJ-10",
     "note": "fault_injection lane：INJ-10 C9 concurrent claim；含重跑在內 fault_injection 合計不超過 14 張；不計入 cohort 成績",
     "signed_date": "2026-11-14"
+  },
+  {
+    "signoff_id": "so-12",
+    "subject": "lane_open",
+    "subject_ref": "coverage-s9",
+    "note": "T1 v5 coverage lane：依 owner R68，coverage lane 上限為 8（凍結 lane_caps.coverage=8；fault_injection 14 不變）；根 claim 為 t1-coverage-s9-review-v5、t1-coverage-copilot-v5、t1-coverage-argon-v5，依 R70 可用於構成 X4 並行視窗，重送需新 id 範本，合計不超過 8；不計入 cohort 成績。so-1 原列保留不動（owner R77）。",
+    "signed_date": "2026-11-18"
   }
 ]

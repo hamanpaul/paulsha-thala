@@ -4752,7 +4752,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
    對應 §13.5 第 85 列。
 
-**M5 出關整合修正包 P12：agent job 的 cargo 環境、builder target 回收（實作期修訂，owner R96、issue #32 第一項，2026-11-20）**：約束：不改 schema／migration，不新增 CHECK enum 值、DecisionKind、InterventionKind、DoctorKind 或任何 enum 變體，不新增 pub 型別、capability 或特權路徑；不改 `.thala/gates`、daemon-protocol、monitor-wire、`LaunchRecord` 與 `launch.env`；未修改 M1～M4 既有測試的期望值（F-CHD12 無新登記）。本包只處理 issue #32 的第一項。
+**M5 出關整合修正包 P12：agent job 的 cargo 環境、builder target 回收（實作期修訂，owner R96、issue #32 第一項，2026-11-20）**：約束：不改 schema／migration，不新增 CHECK enum 值、DecisionKind、InterventionKind、DoctorKind 或任何 enum 變體，不新增 pub 型別、capability 或特權身分（依編排者裁決新增一個 root 管理的待清理區，見第 3 點）；不改 `.thala/gates`、daemon-protocol、monitor-wire、`LaunchRecord` 與 `launch.env`；未修改 M1～M4 既有測試的期望值（F-CHD12 無新登記）。本包只處理 issue #32 的第一項。
 
 1. **問題（量測事故，2026-11-20）**：正式試跑中，一個 builder job 自己跑 cargo，job 還在執行時，worktree 內的 `target` 在 10 分鐘內長到 52G（11-16 的同類情形是 19G）。造成這個狀況的有兩點：
    - CargoTest gate 自 R39(1) 起在 Container 部署關閉 incremental 與 debuginfo，agent job 沒有套用；
@@ -4772,7 +4772,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
 3. **(b) builder 租約釋放時回收 target**：
    - **位置**：root daemon 的 UID 租約回收 `uid_lease.rs::recover_one`。插在 harness-config 清理之後、`set_worktree_identity` 把 worktree 交還 Core 之前。走到這裡時已成立：process tree 已記錄退出、該 UID 沒有存活程序、job 已收取、憑證已撤銷。
-   - **身分與時機都沿用既有的**：同一段程式本來就以 root 刪 job home、tmp 與 attempt objects，所以不新增特權路徑。順帶省掉 `set_worktree_identity` 對整個 target 的遞迴 chown。
+   - **身分與時機都沿用既有的**：同一段程式本來就以 root 刪 job home、tmp 與 attempt objects，所以不新增特權身分或 capability；唯一新增的是 root 管理的待清理區（下列）。順帶省掉 `set_worktree_identity` 對整個 target 的遞迴 chown。
    - **下限是 job 已收取**：worktree 摘要（`worktree_digest.rs::collect_worktree_entries` 只跳過 `.git`）會把 target 算進去。在 `BeforeHarvest` 摘要之前刪除，`AgentExited` 與 `BeforeHarvest` 兩個摘要必定不同，會被判成 `WorktreeChanged`。摘要的呼叫點都在收取之前，收取之後沒有人再算。
    - **只對 builder 池**（`lease.pool == UidPoolKind::Builder`）：非 builder 的 worktree 收取後就符合 §17F.4，會被整個刪除；只有 builder 的 worktree 要等下游。
    - **`leased_worktree_path`（純重構）**：把 `set_worktree_identity` 的 worktree 查詢與路徑驗證抽成共用函式，包含 `unsafe_worktree_path_detail`、比對 `<root>/<claim>/<job>/<attempt>`、逐層 lstat 拒絕 symlink。沒有 worktree 列或任一層不存在時回 `None`，其餘錯誤照舊回錯；admin 目錄與 worktree 的 chown 仍留在 `set_worktree_identity`，行為不變。
@@ -4799,7 +4799,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
        - `disk.rs` 的 `worktree_bytes` 只走 worktree root；volume 用量（statvfs）會算到待清理區，這是正確的，因為它待清理期間確實佔空間。
      - 名稱不以 `worktrees` 開頭，避免任何以字串前綴判斷「是否在 worktree root 內」的比對誤判。
      - 由 worktree root 推導，不新增 `RuntimePaths` 欄位；Local 部署的 `tick` 直接返回，不會建立。
-   - **待清理區的權限**：由 root daemon 在第一次需要時建立，0700，擁有者是 daemon 自己（容器內為 root）。每次搬入與每次 sweep 之前都以 lstat 確認是真目錄、擁有者與 mode 相符；不符時不搬入（target 留在原地）、sweep 不跟隨也不刪，兩者都寫 doctor。job UID 無法進入 0700 的 root 目錄，所以搬進去之後即使該 UID 被下一個租約重用，新 job 也碰不到殘留檔。
+   - **待清理區的權限**：由 root daemon 在第一次需要時建立，0700，擁有者是 daemon 自己（容器內為 root）。上一層 `/claim` 由 image 建立為 root 擁有、0755（`docker/Dockerfile`；named volume 第一次掛載時沿用 image 掛載點的擁有者與權限），job UID 不能在其中建立項目，所以無法預先佔用這個名稱，`create_dir` 之後的 `set_mode` 也沒有被換成 symlink 的時窗。`layout.rs` 只管 `/claim` 底下各子目錄，不檢查 `/claim` 這一層。每次搬入與每次 sweep 之前都以 lstat 確認是真目錄、擁有者與 mode 相符；不符時不搬入（target 留在原地）、sweep 不跟隨也不刪，兩者都寫 doctor。job UID 無法進入 0700 的 root 目錄，所以搬進去之後即使該 UID 被下一個租約重用，新 job 也碰不到殘留檔。
    - **失敗處理**：
      - 錯誤由呼叫點自己接住，不以 `?` 傳回 `recover_one`。`tick` 以 `?` 逐一處理租約，往上傳會中斷同一輪其他租約的回收。
      - 接住後 `eprintln!`，並寫 doctor `WorktreeCleanupFailed`（既有種類）。detail 依失敗點分成「builder worktree target 回收失敗：搬到待清理區失敗／待清理區不可用／待清理區刪除失敗，下一輪 sweep 重試…」與 sweep 的「builder target 待清理區清除失敗，下一輪重試…」；不擋租約釋放。
@@ -4848,6 +4848,10 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
    - 關掉 incremental 之後，agent 在同一個 job 內重複建置會變慢；gate 自 R39 起就是這個設定。
    - **已知限制：刪除在 root daemon 主迴圈內同步執行，沒有時間或項目上限。** 搬入後的立即刪除與 tick 開頭的 sweep 都是如此，大型 target 會延後同一輪後續租約與主迴圈的其他工作。原本這一步要對整個 target 遞迴 chown，改成先刪，總 I/O 是減少的；(a) 也讓 target 小很多。本包依裁決不加上限。
    - 刪到一半中斷或刪除失敗時，剩下的內容留在待清理區，下一輪 sweep 續清，不再依賴簽章（sol 審查 F2）。
+   - 待清理區的驗證只看擁有者 uid 與 mode 0700，不驗 gid（root 建立時 gid 為 root）。
+   - `tick` 本身回錯的那一輪，回傳的紀錄整份丟失，只留 stderr 與 `append_doctor_entry` 直接寫檔的那一份（會被同輪發布蓋掉）。路徑驗證失敗的回收一定接著 `set_worktree_identity` 回錯，所以屬於這一類；這是既有的租約回收錯誤路徑（`schedule::tick_runtime` 記 stderr 後回空集合），本包不改。
+   - 若 rollback 到沒有 sweep 的舊版，待清理區的殘留不會被清，要手動刪除 `/claim/build-cache-reclaim` 的內容。
+   - **RC 待核**：root 跨目錄 rename 一棵 job UID 擁有的樹，只在非 root 的 host 測試跑過，沒有在真容器內驗證。彩排在 builder 收取後確認 `/claim/build-cache-reclaim` 是 root 擁有、0700、已清空，且 doctor 沒有 `WorktreeCleanupFailed`。
    - agent 偽造 `CACHEDIR.TAG` 無害：只會刪到它自己 worktree 內名為 `target` 的目錄，而且是在收取之後。
    - worktree 摘要仍會讀完整個 target（`AgentExited` 與 `BeforeHarvest` 各一次，在 root 主迴圈內）。(a) 讓它變小，但結構問題還在，建議併入 #22 評估。
    - issue #32 的第二項（單一 claim 的磁碟預算與超限處理，issue 寫明與 #22 一併設計）與第三項（prompt 契約說明正式驗證由 gate 執行）不在本包範圍，issue 不因本包關閉。

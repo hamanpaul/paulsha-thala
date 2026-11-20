@@ -514,16 +514,32 @@ pub fn validate_cargo_test_definition(command: &str, environment: &str) -> Resul
     Ok(())
 }
 
+/// Container 部署下 cargo 子程序共用的環境設定（R39(1)），非 Container 部署回傳空。
+/// CargoTest gate 經 [`container_cargo_environment`] 套用；agent job 與沒有 runner 的
+/// shell gate 自 P12（R96）起經 wrapper 的 `configure_child` 套用同一組鍵值。
+pub(crate) fn container_cargo_pairs(
+    deployment: crate::config::DeploymentKind,
+) -> Vec<(String, String)> {
+    if deployment != crate::config::DeploymentKind::Container {
+        return Vec::new();
+    }
+    [
+        "CARGO_INCREMENTAL",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_TEST_DEBUG",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), "0".to_owned()))
+    .collect()
+}
+
 fn container_cargo_environment(
     command: &mut Command,
     deployment: crate::config::DeploymentKind,
     test_executable: bool,
 ) {
     if deployment == crate::config::DeploymentKind::Container {
-        command
-            .env("CARGO_INCREMENTAL", "0")
-            .env("CARGO_PROFILE_DEV_DEBUG", "0")
-            .env("CARGO_PROFILE_TEST_DEBUG", "0");
+        command.envs(container_cargo_pairs(deployment));
         if test_executable {
             // Test-created repositories must own their object namespace. The
             // parent job and Cargo no-run build retain the attempt context.

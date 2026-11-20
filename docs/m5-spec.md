@@ -4371,7 +4371,7 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 #### T1 CargoTest 環境與範圍（owner R39／編排者 R39-a，2026-11-15）
 
 1. R39-a：僅 Container 部署的 CargoTest **test executable** 子程序移除 `GIT_OBJECT_DIRECTORY` 與 `GIT_ALTERNATE_OBJECT_DIRECTORIES`，讓各測試建立的 Git fixture 擁有自己的 object namespace。parent job、Cargo no-run build、builder／reviewer 的 attempt context 不變；UID、capabilities、state／Core objects 權限、離線 vendor 與 artifact digest 驗證不變。
-2. R39(1)：Container 的 Cargo no-run build 與 test executable 均設定 `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`。profile 由 Cargo 實際生效的設定與 build 證據核對；不改 host／Windows 的環境。
+2. R39(1)：Container 的 Cargo no-run build 與 test executable 均設定 `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`。profile 由 Cargo 實際生效的設定與 build 證據核對；不改 host／Windows 的環境。agent 子程序（與沒有 runner 的 shell gate）自 P12 起套用同一組設定，鍵值來源共用 `gate_runner.rs::container_cargo_pairs`（實作期修訂，見 §4.15a P12）。
 3. R39(3)：CargoTest `required_environment` 可宣告 `scope=changed-crates`，不得與命令的 `--workspace`／`-p`／`--package`／`--exclude` 並用。Core 從該 job 的 Git candidate identity 取 base，以 `CARGO_GATE_BASE_COMMIT` 寫入既有 immutable launch env（required_environment 不得覆寫，含大小寫變體）；保持 wrapper 對全部 `THALA_*` 的既有拒絕規則。r5 真彩排發現原鍵誤觸此防線，新增 `m5_realrh_r39_scope_passes_wrapper_validation_and_persists_payload` 先紅後綠，經完整 wrapper 驗證與 payload 保存後才重跑新 claim。runner 以 base → launch commit 的 `git diff --no-renames --name-only -z` 和離線 `cargo metadata --no-deps --locked` 對應 workspace package，向 no-run build 加 `-p <name>`，測所有對應 executable。不猜測 crate 名稱、不用 branch 當下 tip 取代 candidate／base；缺 base、diff 或 metadata 失敗均拒絕。
 4. 變更根 `Cargo.toml`／`Cargo.lock`、`.cargo/`、`rust-toolchain*`、`.thala/gates/` 時退回 `--workspace`。無 package 變更（含 docs-only／空 diff）、無法對應 package 的路徑（含移除的 package）同樣退回全 workspace；不以空清單判 Pass。只選直接變更的 package，跨 package 影響由維持全 workspace 的 ship-required integration gate 驗收。
 5. `gate-scope.json` 記 requested／selection、實際 packages、fallback_reason、base／candidate 與 changed_paths，並寫 stdout。wrapper 將 scope 放入既有 `TerminalRecord.payload`／`JobOutcome::Completed.payload.gate_scope` 持久保存，inspect JSON 可查；文字報表與定稿 report.md 的量測明細亦列出。相容性修正（2026-11-15）：cohort report JSON 維持既有 `CohortReportView` 格式，不新增 `gate_scopes` 或其他頂層欄位，取代本點原先的 JSON additive 呈現描述；該型別的 `deny_unknown_fields` 維持不變。不改 domain wire contract、DB schema 或 migration。
@@ -4752,6 +4752,76 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 
    對應 §13.5 第 85 列。
 
+**M5 出關整合修正包 P12：agent job 的 cargo 環境、builder target 回收（實作期修訂，owner R96、issue #32 第一項，2026-11-20）**：約束：不改 schema／migration，不新增 CHECK enum 值、DecisionKind、InterventionKind、DoctorKind 或任何 enum 變體，不新增 pub 型別、capability 或特權路徑；不改 `.thala/gates`、daemon-protocol、monitor-wire、`LaunchRecord` 與 `launch.env`；未修改 M1～M4 既有測試的期望值（F-CHD12 無新登記）。本包只處理 issue #32 的第一項。
+
+1. **問題（量測事故，2026-11-20）**：正式試跑中，一個 builder job 自己跑 cargo，job 還在執行時，worktree 內的 `target` 在 10 分鐘內長到 52G（11-16 的同類情形是 19G）。造成這個狀況的有兩點：
+   - CargoTest gate 自 R39(1) 起在 Container 部署關閉 incremental 與 debuginfo，agent job 沒有套用；
+   - builder 的 worktree 要等下游 gate、review 全部收取（§17F.4 的 `not_referenced`）才會刪除，`OutputNotPreserved` 時更會一直留著，target 在這段時間持續佔空間。
+
+2. **(a) agent job 套用 gate 的 cargo 環境**（做法乙，編排者裁決）：
+   - `gate_runner.rs` 新增 `pub(crate) fn container_cargo_pairs(deployment)`，作為這組鍵值的單一來源：Container 部署回傳 `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`，其他部署回傳空。`container_cargo_environment` 改為套用它，CargoTest gate 的行為不變。
+   - `wrapper.rs` 的 `configure_child` 傳給 `configure_job_environment` 的 `extra_environment` 由空改為這組鍵值。
+   - 涵蓋範圍是 `configure_child` 的兩個呼叫點：harness（agent job，不分有沒有 worktree）與沒有 runner 的 shell gate。有 runner 的 gate 經 `gate_runner.rs::configure_command` 設環境，不經 `configure_child`：CargoTest 照舊由 `container_cargo_environment` 套用；worktree-exec gate 照舊只靠 `required_environment`（P11 第 2 點）。
+   - 套用順序：三個鍵經 `extra_environment`，晚於 `launch.env` 套用，所以 `launch.env` 蓋不掉。
+   - 不寫進 `LaunchRecord.env`：`launch.json`、`validate_launch_environment` 與 Windows 保留鍵檢查都不受影響。
+   - 只限 Container 部署：Local 與 Windows 零行為變更，Local 仍設 `CARGO_TARGET_DIR=<worktree>/target`。R39(1) 的「不改 host／Windows 的環境」維持。
+   - 不動 `GIT_OBJECT_DIRECTORY`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`：builder 的 commit 經它們寫進 attempt objects，再由 Core 匯入；R39-a 只對 CargoTest 的 test executable 移除這兩個變數。
+   - **擴充 m4 §8.3 環境白名單：Container 部署加三個 cargo 鍵。** m4 §8.3 逐鍵列舉容器 job 的環境；自 P12 起，經 `configure_child` 的 Container job 在該清單之外另有 `CARGO_INCREMENTAL`、`CARGO_PROFILE_DEV_DEBUG`、`CARGO_PROFILE_TEST_DEBUG`（皆為 `0`，來源 R96）。`docs/m4-spec.md` 不改，以本段為準。
+   - 守護分工：既有的 `s11_6_job_env_is_whitelist_only` 量的是 `job_environment_values(.., &[])`，期望不改；新增的測試斷言加上這組鍵值之後的完整鍵集合，剛好等於白名單加三個鍵（第 5 點）。
+   - 這不是硬上限：agent 仍可在自己的 shell 改環境變數，或用 `--release`、`--target-dir`、交叉編譯產生另一份產物，而這三個變數對 release profile 也不起作用。硬上限屬於 #22（每 claim 磁碟預算）。
+
+3. **(b) builder 租約釋放時回收 target**：
+   - **位置**：root daemon 的 UID 租約回收 `uid_lease.rs::recover_one`。插在 harness-config 清理之後、`set_worktree_identity` 把 worktree 交還 Core 之前。走到這裡時已成立：process tree 已記錄退出、該 UID 沒有存活程序、job 已收取、憑證已撤銷。
+   - **身分與時機都沿用既有的**：同一段程式本來就以 root 刪 job home、tmp 與 attempt objects，所以不新增特權路徑。順帶省掉 `set_worktree_identity` 對整個 target 的遞迴 chown。
+   - **下限是 job 已收取**：worktree 摘要（`worktree_digest.rs::collect_worktree_entries` 只跳過 `.git`）會把 target 算進去。在 `BeforeHarvest` 摘要之前刪除，`AgentExited` 與 `BeforeHarvest` 兩個摘要必定不同，會被判成 `WorktreeChanged`。摘要的呼叫點都在收取之前，收取之後沒有人再算。
+   - **只對 builder 池**（`lease.pool == UidPoolKind::Builder`）：非 builder 的 worktree 收取後就符合 §17F.4，會被整個刪除；只有 builder 的 worktree 要等下游。
+   - **`leased_worktree_path`（純重構）**：把 `set_worktree_identity` 的 worktree 查詢與路徑驗證抽成共用函式，包含 `unsafe_worktree_path_detail`、比對 `<root>/<claim>/<job>/<attempt>`、逐層 lstat 拒絕 symlink。沒有 worktree 列或任一層不存在時回 `None`，其餘錯誤照舊回錯；admin 目錄與 worktree 的 chown 仍留在 `set_worktree_identity`，行為不變。
+   - **`reclaim_worktree_build_cache` 的刪除條件**：
+     - 先以 `leased_worktree_path` 取得已驗證的 worktree；
+     - `target` 以 lstat 確認是真目錄，不存在、是 symlink 或不是目錄都不刪；
+     - `target/CACHEDIR.TAG` 必須是一般檔（lstat 確認，開檔時帶 `O_NOFOLLOW`），而且開頭是 cargo 的簽章 `Signature: 8a477f597d28d172789f06886806bc55`。內容由 job 控制，所以只讀簽章長度的位元組。這個條件避免把其他 repo 名為 `target` 的原始碼目錄當成快取刪掉；
+     - 條件都成立才以 `fs::remove_dir_all` 刪除，不跟隨 symlink。此時該 UID 已沒有存活程序，沒有競態來源。
+   - **失敗處理**：
+     - 錯誤由呼叫點自己接住，不以 `?` 傳回 `recover_one`。`tick` 以 `?` 逐一處理租約，往上傳會中斷同一輪其他租約的回收。
+     - 接住後 `eprintln!`，並寫 doctor `WorktreeCleanupFailed`（既有種類），detail 為「builder worktree target 回收失敗：…」；不擋租約釋放。
+     - detail 不以 `error:` 開頭，所以不會讓 `doctor --strict` 拒絕；這個種類也不在 `cli_m4/health.rs::unhealthy_doctor` 的清單內，不會把容器判成 unhealthy。
+   - **不影響 §17F.4 與產出**：不刪 worktree、不寫 `worktrees` 表、不動 `deleted_seq`。四條件、candidate、candidate ref 與 `OutputNotPreserved` 的判定都只看 DB 事實；`OutputNotPreserved` 時 worktree 仍完整保留給 owner，只少了建置快取。target 在 `.gitignore` 內，不可能是產出的一部分。
+   - **後續 job 不需要這份 target**：gate、review 與 SemanticRepair 各有自己的 worktree（路徑含 attempt 編號），從 candidate commit checkout 並自行建置。查核範圍內沒有收取後還會讀 builder target 的路徑。
+   - 未啟動事故的清理路徑（`RootUnlaunchedCleanup`）不改：從未 spawn 的 attempt 沒有 target。
+
+4. **兩者的作用不同**：(a) 降的是單一 job 執行中的峰值，也就是這次事故的直接原因；(b) 只回收已收取的 builder 的 target，降的是多張 claim 並行時的累積量，對執行中的峰值沒有作用。
+
+5. **regression**：
+   - `wrapper.rs` 檔尾的 `m5_exit_p12_tests`（unix）：
+     - `m5_exit_p12_container_agent_environment_is_whitelist_plus_cargo_settings`（Linux）：Container 部署、harness job，以 `container_cargo_pairs(Container)` 呼叫 `job_environment_values`。斷言鍵集合完全等於 §8.3 白名單加三個鍵、三個鍵都是 `0`、`GIT_OBJECT_DIRECTORY` 與 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 仍在、沒有 `CARGO_TARGET_DIR`；`launch.env` 預先把三個鍵設成 `1`，結果仍是 `0`。
+     - `m5_exit_p12_local_agent_environment_unchanged`：`container_cargo_pairs(Local)` 為空；Local 的環境與傳空時完全相同，沒有這三個鍵，`CARGO_TARGET_DIR` 仍是 `<worktree>/target`。
+   - `uid_lease.rs` 測試模組的 `m5_exit_p12` 子模組（unix，都經 `tick`）：
+     - `m5_exit_p12_release_reclaims_builder_worktree_target`：已收取、有合法標記 → target 被刪，worktree 其他檔案仍在，租約釋放，doctor 沒有回收失敗。
+     - `m5_exit_p12_target_kept_until_job_collected`：未收取時 tick，target 仍在、租約未釋放；補上結果列並登記收取之後再 tick，target 被刪、租約釋放。
+     - `m5_exit_p12_target_without_cachedir_tag_is_kept`：缺標記、簽章不符、簽章截斷、空檔、標記是目錄，五種都不刪，租約照常釋放。
+     - `m5_exit_p12_target_symlink_is_never_followed`：`target` 是指向 worktree 外目錄的 symlink，或 `CACHEDIR.TAG` 是指向外部合法標記的 symlink；外部目錄完整保留，租約照常釋放。既有的交還步驟會以 lchown 把 worktree 內的 symlink 交給 Core，非 root 的測試行程只能 lchown 給自己，所以這一則的 Core 身分取測試行程自己的 uid／gid。
+     - `m5_exit_p12_non_builder_pool_target_untouched`：planner、reviewer、candidate_test 三個池都不刪，租約照常釋放。
+     - `m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease`：以 `#[cfg(any(test, feature = "test-support"))]` 的 thread_local 掛點 `test_fail_next_build_cache_remove`，讓下一次刪除在簽章驗證之後、刪除之前回錯（CI 有以 root 執行的場次，不能用 chmod 製造失敗）。同一輪 tick 另有一筆 builder 租約排在失敗那筆之後。結果：doctor 有一筆該 job 的 `WorktreeCleanupFailed`，detail 不以 `error:` 開頭；失敗那筆的 target 保留；兩筆租約都釋放；第二筆的 target 照常回收。
+   - 變異確認（實作時以暫時修改驗證後還原）：
+     - 拿掉呼叫點：release、kept_until_collected、failure 三則失敗；
+     - 把錯誤改成以 `?` 傳回：failure 一則失敗；
+     - 不分池：non_builder 一則失敗；
+     - 拿掉簽章條件：without_tag 與 symlink 兩則失敗；
+     - 改用會跟隨 symlink 的 `fs::metadata`、開檔不帶 `O_NOFOLLOW`：symlink 一則失敗；
+     - 把回收移到收取判定之前：kept_until_collected 與 failure 兩則失敗。
+   - 既有測試不改且通過：`m5_realrh_r39_container_build_and_test_environment_only`、`s11_6_*`（含 `s11_6_job_env_is_whitelist_only`、`s11_6_lease_accepts_launch_managed_three_component_worktree`）、`m5_cdx_cleanup_*` 與 uid_lease 測試模組全部；F-CHD12 無新登記。
+
+6. **限制與 RC 待核**：
+   - **`configure_child` 那一行接線沒有 host 單元測試。** Container 設定下 `configure_job_environment` 會先呼叫 `configure_cargo_vendor`，host 上沒有 `/opt/thala/cargo-vendor` 就回 `NotFound`，所以第 5 點的測試量的是同一組鍵值來源，不是 `configure_child` 本身。本包不做容器內測試，由編排者在新 RC 彩排時讀 agent 行程的環境變數，確認三個鍵都是 `0`。
+   - **target 會縮小多少沒有直接量測。** 間接根據來自編排紀錄：gate 在同一組環境下，integration 約 1.86G、unit 約 0.76G（原紀錄沒有註明是 `target` 還是整個 gate worktree）；builder 用預設環境時是 19G～52G。agent 若另跑 clippy、`--release` 或交叉編譯，每一種都是另一份產物，實際值可能是前述數字的數倍。RC 彩排重跑 s9-review 範本，在 builder 執行中與收取後各記一次 `du`：確認執行中 `target/debug` 的量級，以及收取後 builder worktree 內已沒有 `target`。
+   - 關掉 incremental 之後，agent 在同一個 job 內重複建置會變慢；gate 自 R39 起就是這個設定。
+   - 刪除在 root daemon 主迴圈內同步執行。原本這一步要對整個 target 遞迴 chown，改成先刪，總 I/O 是減少的。若刪除中途 daemon 當掉、`CACHEDIR.TAG` 已先被刪，剩下的內容不會再被本步驟處理，要等 worktree 整個刪除時才清掉，不影響正確性。
+   - agent 偽造 `CACHEDIR.TAG` 無害：只會刪到它自己 worktree 內名為 `target` 的目錄，而且是在收取之後。
+   - worktree 摘要仍會讀完整個 target（`AgentExited` 與 `BeforeHarvest` 各一次，在 root 主迴圈內）。(a) 讓它變小，但結構問題還在，建議併入 #22 評估。
+   - issue #32 的第二項（單一 claim 的磁碟預算與超限處理，issue 寫明與 #22 一併設計）與第三項（prompt 契約說明正式驗證由 gate 執行）不在本包範圍，issue 不因本包關閉。
+
+   對應 §13.5 第 86 列。
+
 ### 4.16 定稿清單
 
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
@@ -5067,6 +5137,8 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 ### 8.1 隔離（沿用 M4 機制，M5 補斷言）
 
 M4 已提供逐 attempt UID 租約（`write.rs:3714 begin_launch_with_uid_pool`、`uid_lease.rs:28 lease_apply`）、逐 job worktree（`worktree.rs:54 ensure_worktree_created`）、逐 attempt 隔離（`launch.rs:2012 isolate_unlaunched`、`:2072 isolate_paths`）、逐 attempt object 目錄與嚴格匯入（`objects_import.rs:48 import_attempt`）、GitTargetTip 去重（`core_loop.rs:2739`）。M5 不改機制，補三類斷言：路徑兩兩不相交（F-PAR1、F-PAR3）、檔案系統不可讀（F-PAR2；逐 job 探針 §9.1）、queue 不互卡（F-PAR4）。
+
+租約釋放的 builder target 回收（實作期修訂，M5 出關修正包 P12，owner R96；見 §4.15a P12）：m4 §8.1 的「收取 → 清理 → 釋放」在清理階段多一步。builder 池的租約在 job 已收取、`set_worktree_identity` 把 worktree 交還 Core 之前，由 root daemon 刪除 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/`；不跟隨 symlink，其他池不做。刪除失敗只記 doctor `WorktreeCleanupFailed`，不擋租約釋放；m4 §8.1 的釋放條件 (1)～(6) 不變。
 
 ### 8.2 上限語意（契約：`ConcurrencyLimitRecord`、`effective_concurrency_limit`；I-CC1；C-1；r2：Q-B7 (b)、Q-E9；已裁決 m5-owner-11）
 
@@ -6090,6 +6162,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 83 | `crates/thala-daemon/src/container.rs`（M4 D-12，M1～M4 既有檔）、`crates/thala-daemon/src/cli_m4/health.rs`（M1～M4 既有檔：`unhealthy_doctor` 的 `DockerApiReachable` 分支加 `error:` 條件，測試模組新增一項）、`crates/thala-daemon/src/platform/unix_probe_socket.rs`；M5 檔 `crates/thala-store/src/write/m5.rs`、`crates/thala-daemon/src/cli_m5/report/{finalize,evidence_draft}.rs`；M5 測試 `crates/thala-daemon/tests/m5_report.rs`；本規格與 changelog | `container.rs`：`store_recorder` 改用有界寫入；`tcp_targets_reachable_on` 委派新增的 `tcp_targets_reachable_with`（不送 SYN 時一律握住埠、bind 資源故障整輪回錯）；`ProbeState` 加 `last_failure`、`doctor_entry` 合併新增的 `docker_api_probe_failure_entry`；檔尾新增四個單元測試。store 新增 `record_egress_samples_within`（既有 `record_egress_samples` 行為不變） | sol 第三輪 A～D：慢寫入不釋放探針埠、探針寫樣本有界且不長時間持有維護共享鎖、探測器自身故障不當成不可達且 doctor 可見、evidence-draft 與 finalize 的歷史分類一致 | sol 第三輪審查（2026-11-19）、編排者指示。不改 schema／migration，不新增 DecisionKind／InterventionKind／DoctorKind／CHECK enum／`EgressVerdict` 變體或 pub 型別，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P10a） | `m5_p10a_*`（6 項）、既有 `m5_p8a_*`、`s17c_6_*`、`s17c_1_health_*`、F-CHD12、`naming_lint` | M5 出關修正包 P10a |
 | 84 | `crates/thala-domain/src/next_step.rs`；`crates/thala-daemon/src/core_loop.rs`（M1～M4 既有檔：`derive_core_step_for_tick` 外包一層、原本體改名 `derive_core_step_for_tick_once`；檔尾掛入 `m5_exit_p10b_tests`）；新增 `crates/thala-daemon/tests/m5_exit_p10b/core_loop_tests.rs`；M5 測試 `crates/thala-daemon/tests/m5_exit_p9/core_loop_tests.rs`（helper 改 `pub(super)`、新增 `p9_ship_fixture_with`）、`crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | criteria 迴圈的 integration Fail 分支與 ship eligibility 的 `IntegrationEvidenceFailed` 共用新增私有 `integration_failure_producer`（後者經新增私有 `unmapped_gate_failure` 依 evidence 的 gate identity 找 gate stage）；daemon 新增私有 `stalled_waits_at_retry_limit` 與常數 `STALLED_RUNNING_JOB_GRACE_SECS`（重試上限取 `child_claim::effective_authorization`，該函式改為 `pub`；`crates/thala-domain/src/child_claim.rs`） | E：沒有對應 AC 的 ship-required integration gate 與有 AC 時行為一致（builder 在跑先等、收取無變更重跑 gate、仍 Fail 回 builder）；F：等待的 job 停滯（逾時＋kill 寬限＋900 秒仍未收取）且重試已達上限時，照原本的 `RetryExhausted` 阻塞，不派 successor；重試上限與 domain 同樣取最新生效授權（sol 對 P10 的審查 F） | sol 對 P9 的靜態審查 E（high）、F（medium），編排者指示（2026-11-19）。不新增 BlockedReason／DecisionKind／InterventionKind／CHECK enum、`ProduceReason`／`Producer`／`WaitingCondition` 變體或 facts 欄位，無 schema／migration，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P10b） | `m5_exit_p10b_*`（5 項）、既有 `m5_exit_p9_*`、`m5_exit_b01_*`、`m5_exit_p7_*`、F-CHD12、`naming_lint` | M5 出關修正包 P10b |
 | 85 | 新增 `.thala/gates/hygiene.json`、`.thala/gates/hygiene/run.py`、`.thala/gates/hygiene/thala_hygiene.py`（`.thala/gates` 為 M1～M4 既有目錄；`unit.json`、`integration.json` 不變）；新增 `crates/thala-daemon/tests/m5_exit_p11_hygiene.rs`；M5 測試 `crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | gate `hygiene@1`（worktree-exec、`ship_required`、evidence 面 `base`／`spec`／`integration_tree`、`implementation_paths` 為 gate 檔與 `hygiene/` 目錄、`required_environment` 含 `package=thala_hygiene` 與三個 cargo 環境變數）；腳本 `thala_hygiene.main` | 新增 ship-required 衛生 gate：依序 `cargo fmt --all -- --check`、`cargo test --workspace --locked --features thala-daemon/test-support --no-run`、`cargo clippy --workspace --all-targets --locked -- -D warnings`；失敗摘要以 `test hygiene/<步驟> <摘要> ... FAILED` 行成為 gate findings；每張範本加一條 hygiene machine_gate AC | R75 #09（test-support 編不過）與 R76 #08／#19（rustfmt 污染）：產品 gate 判 Done 的狀態過不了 repo CI；owner R87 明確授權新增 gate 定義（`.thala/gates` 的唯一例外）。不改 Rust 產品程式碼，無 schema／migration、DecisionKind／InterventionKind／CHECK enum 或任何 enum 變體，不動 protocol／wire；M1～M4 測試不變（§4.15a P11） | `m5_exit_p11_*`（daemon 7 項、domain 3 項）、既有 `m5_t1_g18_real_repo_gates_bootstrap_through_core`、`m5_exit_b01_*`、`m5_exit_p9_*`、`m5_exit_p10b_*`、F-CHD12、`naming_lint` | M5 出關修正包 P11 |
+| 86 | `crates/thala-daemon/src/gate_runner.rs`、`crates/thala-daemon/src/wrapper.rs`、`crates/thala-daemon/src/uid_lease.rs`（M1～M4 既有檔）；本規格與 changelog | `gate_runner.rs`：新增 `pub(crate) fn container_cargo_pairs`，`container_cargo_environment` 改為套用它；`wrapper.rs`：`configure_child` 傳給 `configure_job_environment` 的 `extra_environment` 由 `&[]` 改為 `container_cargo_pairs(config.deployment)`，檔尾新增測試子模組 `m5_exit_p12_tests`；`uid_lease.rs`：自 `set_worktree_identity` 抽出私有 `leased_worktree_path`（純重構），新增私有 `reclaim_worktree_build_cache`、`cargo_cachedir_tag_present` 與常數 `CARGO_CACHEDIR_TAG_SIGNATURE`，`recover_one` 在 `set_worktree_identity` 之前加 builder 池的呼叫點（錯誤自行接住），新增 test-support 掛點 `test_fail_next_build_cache_remove`（thread_local），測試模組新增子模組 `m5_exit_p12` | (a) Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate 同一組 cargo 環境（`CARGO_INCREMENTAL`、`CARGO_PROFILE_DEV_DEBUG`、`CARGO_PROFILE_TEST_DEBUG` 皆為 `0`），擴充 m4 §8.3 環境白名單；Local／Windows 不變。(b) builder 租約釋放前（job 已收取、worktree 交還 Core 之前）刪除 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/`，不跟隨 symlink；失敗記 doctor `WorktreeCleanupFailed`，不擋租約、不中斷同一輪其他租約 | owner R96、issue #32 第一項；2026-11-20 正式試跑 builder 自己跑 cargo，target 在 10 分鐘內長到 52G。做法乙（編排者裁決）：不改 `job_environment_values`、`LaunchRecord`／`launch.env` 與任何既有測試的期望值，`docs/m4-spec.md` 不改；無 schema／migration、DecisionKind／InterventionKind／DoctorKind／CHECK enum 或任何 enum 變體、pub 型別、capability，不改 `.thala/gates` 與 protocol／wire（§4.15a P12） | `m5_exit_p12_*`（wrapper 2 項、uid_lease 6 項）、既有 `m5_realrh_r39_container_build_and_test_environment_only`、`s11_6_job_env_is_whitelist_only`、`s11_6_lease_accepts_launch_managed_three_component_worktree`、`m5_cdx_cleanup_*`、F-CHD12；`configure_child` 的接線由 RC 彩排讀 agent 行程環境變數確認 | M5 出關修正包 P12 |
 
 
 

@@ -916,7 +916,14 @@ fn configure_child(
 ) -> io::Result<()> {
     let cwd = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
     command.current_dir(cwd);
-    configure_job_environment(command, launch, config, &[])?;
+    // P12（R96）：Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate
+    // 同一組 cargo 環境（R39(1)），降低 job 執行中 target 的峰值；非 Container 為空、行為不變。
+    configure_job_environment(
+        command,
+        launch,
+        config,
+        &crate::gate_runner::container_cargo_pairs(config.deployment),
+    )?;
     let _ = runtime_dir;
     Ok(())
 }
@@ -2548,5 +2555,219 @@ mod launch_validation_tests {
         };
 
         assert_eq!(super::harness_launch_violation(&launch, &config), None);
+    }
+}
+
+/// M5 出關整合修正包 P12（R96、issue #32 第一項）：agent job 套用 CargoTest gate 的 cargo 環境。
+/// `configure_child` 在 Container 設定下會先要求 image 的 cargo vendor 目錄，host 單元測試無法
+/// 直接呼叫；這裡以它傳給 `job_environment_values` 的同一組鍵值來源斷言完整環境。
+/// Windows 沒有 Container 部署，且 `job_environment_values` 另需 SystemRoot，本模組只在 unix 編譯。
+#[cfg(all(test, unix))]
+mod m5_exit_p12_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
+
+    use crate::config::{DaemonConfig, DeploymentKind};
+    use crate::gate_runner::container_cargo_pairs;
+
+    const CARGO_KEYS: [&str; 3] = [
+        "CARGO_INCREMENTAL",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_TEST_DEBUG",
+    ];
+
+    fn p12_config(root: &Path, deployment: &str) -> DaemonConfig {
+        let mut paths = crate::config::runtime_paths_from(root, root);
+        paths.job_tmp_root = root.join("tmp").display().to_string();
+        paths.attempt_objects_root = root.join("attempt-objects").display().to_string();
+        let mut config = serde_json::from_value::<DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {
+                "PATH": "/usr/bin:/bin",
+                "SECRET_X": "nope",
+                "THALA_CONFIG": "/etc/thala/daemon.json",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "TZ": "UTC"
+            },
+            "toolchain_executables": {},
+            "deployment": deployment
+        }))
+        .unwrap();
+        config.paths = paths;
+        config
+    }
+
+    fn p12_harness_launch(
+        root: &Path,
+        env: BTreeMap<String, String>,
+        uid_gid: Option<(u32, u32)>,
+    ) -> LaunchRecord {
+        let digest = Digest::of(&"m5-exit-p12");
+        LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-1"),
+                attempt: 1,
+            },
+            claim: thala_domain::ids::ClaimId::from("claim-1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "codex".into(),
+                model: "model-x".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "/skills".into(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: if uid_gid.is_some() {
+                JobIsolation::UidSeparated
+            } else {
+                JobIsolation::SameUidOptIn
+            },
+            worktree_path: Some(root.join("work").display().to_string()),
+            job_home: root.join("home").display().to_string(),
+            argv: Vec::new(),
+            env,
+            uid_gid,
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        }
+    }
+
+    // 白名單本體與 `s11_6_job_env_is_whitelist_only` 相同（m4 §8.3，Container 部署只在 Linux）；
+    // P12 只在其上加三個 cargo 鍵。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m5_exit_p12_container_agent_environment_is_whitelist_plus_cargo_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let config = p12_config(root.path(), "container");
+        let job = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        let home = root.path().join("home").display().to_string();
+        let mut launch = p12_harness_launch(
+            root.path(),
+            crate::launch::container_job_environment(&config, &job, &home, 24000),
+            Some((24000, 24000)),
+        );
+        let pairs = container_cargo_pairs(DeploymentKind::Container);
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            CARGO_KEYS.map(|key| (key, "0")).to_vec()
+        );
+
+        let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
+        let mut expected = BTreeSet::from([
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "TERM",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "THALA_JOB",
+            "THALA_SKILLS_DIR",
+            "PYTHONDONTWRITEBYTECODE",
+        ]);
+        expected.extend(CARGO_KEYS);
+        let actual = environment
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected, "§8.3 白名單加三個 cargo 鍵，不多不少");
+        for key in CARGO_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+        assert!(!environment.contains_key("CARGO_TARGET_DIR"));
+        assert!(environment
+            .get("GIT_OBJECT_DIRECTORY")
+            .is_some_and(|value| value.ends_with("job-1@1")));
+        assert!(environment.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"));
+
+        // 三個鍵晚於 launch.env 套用，launch.env 蓋不掉。
+        for key in CARGO_KEYS {
+            launch.env.insert(key.to_owned(), "1".to_owned());
+        }
+        let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
+        for key in CARGO_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+    }
+
+    #[test]
+    fn m5_exit_p12_local_agent_environment_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let config = p12_config(root.path(), "local");
+        assert_eq!(config.deployment, DeploymentKind::Local);
+        let pairs = container_cargo_pairs(DeploymentKind::Local);
+        assert!(pairs.is_empty(), "非 Container 部署不加任何鍵");
+
+        let launch = p12_harness_launch(root.path(), BTreeMap::new(), None);
+        let with_pairs = super::job_environment_values(&launch, &config, &pairs).unwrap();
+        let without_pairs = super::job_environment_values(&launch, &config, &[]).unwrap();
+        assert_eq!(with_pairs, without_pairs, "Local 的 agent 環境與修正前相同");
+        for key in CARGO_KEYS {
+            assert!(!with_pairs.contains_key(key), "{key}");
+        }
+        assert_eq!(
+            with_pairs.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(
+                root.path()
+                    .join("work")
+                    .join("target")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
     }
 }

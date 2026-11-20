@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,15 @@ thread_local! {
     static FAKE_PIDS: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
     static UNKILLABLE_PIDS: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
 }
+
+// P12：讓下一次 builder target 回收在刪除前回錯（root 會直接刪掉 chmod 過的目錄，不能用權限製造失敗）。
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FAIL_NEXT_BUILD_CACHE_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// cargo 寫在 `target/CACHEDIR.TAG` 開頭的標準簽章（Cache Directory Tagging Specification）。
+const CARGO_CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// In container mode, create the attempt directories for the durable launch transaction's lease.
 pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
@@ -161,6 +170,12 @@ pub fn test_set_unkillable_pids(pids: impl IntoIterator<Item = u32>) {
     UNKILLABLE_PIDS.with_borrow_mut(|slot| *slot = pids.into_iter().collect());
 }
 
+/// P12：本執行緒下一次 builder worktree target 回收在簽章驗證通過、刪除之前回錯。
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_fail_next_build_cache_remove() {
+    FAIL_NEXT_BUILD_CACHE_REMOVE.with(|slot| slot.set(true));
+}
+
 fn recover_one(
     connection: &Connection,
     config: &DaemonConfig,
@@ -236,6 +251,24 @@ fn recover_one(
                 config,
                 DoctorEntry {
                     kind: DoctorKind::HarnessConfigWriteFailed,
+                    claim: claim_for(config, job),
+                    job: Some(job.clone()),
+                    detail,
+                },
+            );
+        }
+    }
+    // P12（R96）：job 已收取，worktree 摘要都已算完；先刪 builder 的建置快取，再把 worktree 交還
+    // Core（也省掉對 target 的遞迴 chown）。失敗只記 doctor，不擋租約釋放，也不得以 `?` 傳回而
+    // 中斷同一輪其他租約的回收。
+    if lease.pool == UidPoolKind::Builder {
+        if let Err(error) = reclaim_worktree_build_cache(connection, config, job) {
+            let detail = format!("builder worktree target 回收失敗：{error}");
+            eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt);
+            append_doctor_entry(
+                config,
+                DoctorEntry {
+                    kind: DoctorKind::WorktreeCleanupFailed,
                     claim: claim_for(config, job),
                     job: Some(job.clone()),
                     detail,
@@ -884,13 +917,13 @@ fn lease_identity_safe(config: &DaemonConfig, uid: u32, gid: u32) -> bool {
         .any(|(protected, _)| uid == protected)
 }
 
-fn set_worktree_identity(
+/// 該 attempt 未刪除的 worktree，已驗證為 `<root>/<claim>/<job>/<attempt>` 且每一層都是真目錄。
+/// 沒有 worktree 列、或任一層不存在時回 `None`；路徑不安全、與 job 不符或含 symlink 時回錯。
+fn leased_worktree_path(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
-    uid: u32,
-    core_gid: u32,
-) -> io::Result<()> {
+) -> io::Result<Option<PathBuf>> {
     let path: Option<String> = connection
         .query_row(
             "SELECT path FROM worktrees WHERE job_id=?1 AND attempt=?2 AND deleted_seq IS NULL",
@@ -899,7 +932,7 @@ fn set_worktree_identity(
         )
         .optional()
         .map_err(io::Error::other)?;
-    let Some(path) = path else { return Ok(()) };
+    let Some(path) = path else { return Ok(None) };
     let worktree = Path::new(&path);
     if let Some(detail) =
         crate::launch::unsafe_worktree_path_detail(&config.paths.worktree_root, &path)
@@ -937,7 +970,7 @@ fn set_worktree_identity(
         }
         match fs::symlink_metadata(&cursor) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             _ => {
                 return Err(io::Error::other(
                     "leased worktree contains a symlink or non-directory",
@@ -945,6 +978,73 @@ fn set_worktree_identity(
             }
         }
     }
+    Ok(Some(worktree.to_path_buf()))
+}
+
+/// P12（R96）：builder 租約釋放前刪掉 worktree 內 cargo 的建置快取 `target/`。
+/// 呼叫端保證程序樹已退出、UID 沒有存活程序、job 已收取（`AgentExited`／`BeforeHarvest` 摘要都已算完）。
+/// 只刪 `CACHEDIR.TAG` 帶 cargo 簽章的真目錄；不跟隨 symlink，不刪 worktree 本身、不寫 `worktrees` 表。
+fn reclaim_worktree_build_cache(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+) -> io::Result<()> {
+    let Some(worktree) = leased_worktree_path(connection, config, job)? else {
+        return Ok(());
+    };
+    let target = worktree.join("target");
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    if !cargo_cachedir_tag_present(&target.join("CACHEDIR.TAG"))? {
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if FAIL_NEXT_BUILD_CACHE_REMOVE.with(|slot| slot.replace(false)) {
+        return Err(io::Error::other("injected build cache removal failure"));
+    }
+    // std 的 remove_dir_all 不跟隨目錄內的 symlink；target 本身已以 lstat 確認是真目錄。
+    fs::remove_dir_all(&target)
+}
+
+/// `tag` 是一般檔（不是 symlink）且開頭為 cargo 的簽章。內容由 job 控制，只讀簽章長度的位元組。
+fn cargo_cachedir_tag_present(tag: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(tag) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    use std::io::Read;
+    let mut prefix = Vec::with_capacity(CARGO_CACHEDIR_TAG_SIGNATURE.len());
+    options
+        .open(tag)?
+        .take(CARGO_CACHEDIR_TAG_SIGNATURE.len() as u64)
+        .read_to_end(&mut prefix)?;
+    Ok(prefix == CARGO_CACHEDIR_TAG_SIGNATURE)
+}
+
+fn set_worktree_identity(
+    connection: &Connection,
+    config: &DaemonConfig,
+    job: &JobRef,
+    uid: u32,
+    core_gid: u32,
+) -> io::Result<()> {
+    let Some(worktree) = leased_worktree_path(connection, config, job)? else {
+        return Ok(());
+    };
+    let worktree = worktree.as_path();
     // Before launch the pointer was created by the trusted worktree adapter. At cleanup never
     // follow a job-rewritten pointer: find admin directories by their unique leased owner instead.
     #[cfg(unix)]
@@ -3438,6 +3538,297 @@ mod tests {
             assert!(!lease_held(&connection));
             assert!(!tmp.exists() && !objects.exists());
             assert_eq!(tree_exit_rows(&connection), 0);
+        }
+    }
+
+    /// M5 出關整合修正包 P12（R96、issue #32 第一項）：builder 租約釋放前回收 worktree 的 cargo target。
+    #[cfg(unix)]
+    mod m5_exit_p12 {
+        use super::*;
+
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
+        /// job 的租約 worktree：一個原始碼檔，加上一份帶 `CACHEDIR.TAG` 與建置產物的 cargo target。
+        fn builder_worktree(connection: &Connection, config: &DaemonConfig, job: &str) -> PathBuf {
+            let worktree = Path::new(&config.paths.worktree_root)
+                .join("claim-1")
+                .join(job)
+                .join("1");
+            fs::create_dir_all(worktree.join("target/debug")).unwrap();
+            fs::create_dir_all(worktree.join("src")).unwrap();
+            fs::write(worktree.join("src/lib.rs"), b"pub fn kept() {}\n").unwrap();
+            fs::write(worktree.join("target/debug/x"), b"artifact").unwrap();
+            fs::write(worktree.join("target/CACHEDIR.TAG"), TAG).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                     VALUES(?1 || '@1',?1,1,'claim-1',?2,5)",
+                    params![job, worktree.to_str().unwrap()],
+                )
+                .unwrap();
+            worktree
+        }
+
+        fn released(connection: &Connection, lease_id: &str) -> bool {
+            connection
+                .query_row(
+                    "SELECT released_seq FROM uid_leases WHERE lease_id = ?1",
+                    [lease_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap()
+                .is_some()
+        }
+
+        fn doctor_entries(config: &DaemonConfig) -> Vec<DoctorEntry> {
+            match fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")) {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("daemon-doctor.json unreadable: {error}"),
+            }
+        }
+
+        fn reclaim_failures(config: &DaemonConfig) -> Vec<DoctorEntry> {
+            doctor_entries(config)
+                .into_iter()
+                .filter(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed)
+                .collect()
+        }
+
+        fn tick_without_live_pids(connection: &Connection, config: &DaemonConfig) {
+            test_set_live_pids(Some(vec![]));
+            let result = tick(connection, config);
+            test_set_live_pids(None);
+            result.unwrap();
+        }
+
+        #[test]
+        fn m5_exit_p12_release_reclaims_builder_worktree_target() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+
+            tick_without_live_pids(&connection, &config);
+
+            assert!(
+                fs::symlink_metadata(worktree.join("target")).is_err(),
+                "已收取的 builder worktree 在租約釋放前回收 target"
+            );
+            assert_eq!(
+                fs::read(worktree.join("src/lib.rs")).unwrap(),
+                b"pub fn kept() {}\n",
+                "worktree 其他內容不動"
+            );
+            assert!(released(&connection, "job-1:1"));
+            assert!(reclaim_failures(&config).is_empty());
+        }
+
+        /// target 會進 worktree 摘要：收取（`BeforeHarvest` 摘要）之前刪掉會被判 `WorktreeChanged`。
+        #[test]
+        fn m5_exit_p12_target_kept_until_job_collected() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed(&connection, 0);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+
+            tick_without_live_pids(&connection, &config);
+            assert!(processes_cleared(&connection, &job).unwrap());
+            assert!(
+                worktree.join("target/debug/x").is_file(),
+                "收取之前不得回收 target"
+            );
+            assert!(!released(&connection, "job-1:1"));
+
+            // 收取：C8 要求先有結果列才可登記 terminal_collected。
+            connection
+                .execute_batch(
+                    "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance)
+                       VALUES ('job-1', 1, 6, '{}', 'completed', 'applied');
+                     UPDATE jobs SET terminal_collected = 1 WHERE job_id = 'job-1' AND attempt = 1;",
+                )
+                .unwrap();
+            tick_without_live_pids(&connection, &config);
+            assert!(fs::symlink_metadata(worktree.join("target")).is_err());
+            assert!(released(&connection, "job-1:1"));
+        }
+
+        #[test]
+        fn m5_exit_p12_target_without_cachedir_tag_is_kept() {
+            for variant in [
+                "missing",
+                "wrong-signature",
+                "truncated",
+                "directory",
+                "empty",
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let config = config_at(directory.path());
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                seed(&connection, 1);
+                record_exit(&connection);
+                let worktree = builder_worktree(&connection, &config, "job-1");
+                let tag = worktree.join("target/CACHEDIR.TAG");
+                match variant {
+                    "missing" => fs::remove_file(&tag).unwrap(),
+                    "wrong-signature" => {
+                        fs::write(&tag, "Signature: 00000000000000000000000000000000\n").unwrap()
+                    }
+                    "truncated" => fs::write(&tag, "Signature: 8a477f597d28d172789f").unwrap(),
+                    "directory" => {
+                        fs::remove_file(&tag).unwrap();
+                        fs::create_dir(&tag).unwrap();
+                    }
+                    "empty" => fs::write(&tag, "").unwrap(),
+                    _ => unreachable!(),
+                }
+
+                tick_without_live_pids(&connection, &config);
+
+                assert!(
+                    worktree.join("target/debug/x").is_file(),
+                    "{variant}: 沒有 cargo 簽章的 target 不刪"
+                );
+                assert!(released(&connection, "job-1:1"), "{variant}");
+                assert!(reclaim_failures(&config).is_empty(), "{variant}");
+            }
+        }
+
+        #[test]
+        fn m5_exit_p12_target_symlink_is_never_followed() {
+            use std::os::unix::fs::MetadataExt;
+            for variant in ["target-symlink", "tag-symlink"] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut config = config_at(directory.path());
+                // 既有的交還步驟以 lchown 把 worktree 內的 symlink 交給 Core；非 root 的測試行程
+                // 只能 lchown 給自己，所以 Core 身分取測試行程自己的 uid／gid。
+                let own = fs::metadata("/proc/self").unwrap();
+                config.core_uid = Some((own.uid(), own.gid()));
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                seed(&connection, 1);
+                record_exit(&connection);
+                let worktree = builder_worktree(&connection, &config, "job-1");
+                let outside = directory.path().join("outside");
+                fs::create_dir_all(outside.join("debug")).unwrap();
+                fs::write(outside.join("debug/x"), b"outside artifact").unwrap();
+                fs::write(outside.join("CACHEDIR.TAG"), TAG).unwrap();
+                match variant {
+                    "target-symlink" => {
+                        fs::remove_dir_all(worktree.join("target")).unwrap();
+                        std::os::unix::fs::symlink(&outside, worktree.join("target")).unwrap();
+                    }
+                    "tag-symlink" => {
+                        fs::remove_file(worktree.join("target/CACHEDIR.TAG")).unwrap();
+                        std::os::unix::fs::symlink(
+                            outside.join("CACHEDIR.TAG"),
+                            worktree.join("target/CACHEDIR.TAG"),
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+
+                tick_without_live_pids(&connection, &config);
+
+                assert_eq!(
+                    fs::read(outside.join("debug/x")).unwrap(),
+                    b"outside artifact",
+                    "{variant}: worktree 外的目錄完整保留"
+                );
+                assert_eq!(
+                    fs::read(outside.join("CACHEDIR.TAG")).unwrap(),
+                    TAG.as_bytes()
+                );
+                match variant {
+                    "target-symlink" => assert!(fs::symlink_metadata(worktree.join("target"))
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()),
+                    _ => assert!(worktree.join("target/debug/x").is_file(), "{variant}"),
+                }
+                assert!(released(&connection, "job-1:1"), "{variant}");
+                assert!(reclaim_failures(&config).is_empty(), "{variant}");
+            }
+        }
+
+        #[test]
+        fn m5_exit_p12_non_builder_pool_target_untouched() {
+            for pool in ["planner", "reviewer", "candidate_test"] {
+                let directory = tempfile::tempdir().unwrap();
+                let config = config_at(directory.path());
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                seed(&connection, 1);
+                record_exit(&connection);
+                connection
+                    .execute(
+                        "UPDATE uid_leases SET pool = ?1 WHERE lease_id = 'job-1:1'",
+                        [pool],
+                    )
+                    .unwrap();
+                let worktree = builder_worktree(&connection, &config, "job-1");
+
+                tick_without_live_pids(&connection, &config);
+
+                assert!(
+                    worktree.join("target/debug/x").is_file(),
+                    "{pool}: 只回收 builder 池"
+                );
+                assert!(released(&connection, "job-1:1"), "{pool}");
+            }
+        }
+
+        #[test]
+        fn m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let failing = seed(&connection, 1);
+            record_exit(&connection);
+            // 同一輪的第二筆租約排在失敗那筆之後（load_uid_leases 依 leased_seq 排序）。
+            connection
+                .execute_batch(
+                    "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                      agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                      input_manifest_json, skill_list_digest, reservation_id,
+                                      generation, state, is_current, terminal_collected, created_seq,
+                                      runtime_instance_id)
+                       VALUES ('job-2', 1, 'claim-1', 'stage-2', 'builder', 'codex', 'model-x', 'bash',
+                               'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'terminal', 1,
+                               1, 6, 'runtime-2');
+                     INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                       VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 7);
+                     INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                       VALUES ('job-2', 1, 'runtime-2', 'daemon', 'tree_exited', 8);",
+                )
+                .unwrap();
+            let failing_worktree = builder_worktree(&connection, &config, "job-1");
+            let healthy_worktree = builder_worktree(&connection, &config, "job-2");
+
+            test_fail_next_build_cache_remove();
+            tick_without_live_pids(&connection, &config);
+
+            let failures = reclaim_failures(&config);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert_eq!(failures[0].job.as_ref(), Some(&failing));
+            assert!(failures[0].detail.contains("target"), "{failures:?}");
+            assert!(
+                !failures[0].detail.starts_with("error:"),
+                "回收失敗不得讓 doctor --strict 拒絕"
+            );
+            assert!(
+                failing_worktree.join("target/debug/x").is_file(),
+                "刪除前就失敗，target 保留給下次 worktree 清理"
+            );
+            assert!(released(&connection, "job-1:1"), "回收失敗不擋租約釋放");
+            assert!(
+                released(&connection, "job-2:1"),
+                "同一輪 tick 的其他租約照常回收"
+            );
+            assert!(fs::symlink_metadata(healthy_worktree.join("target")).is_err());
         }
     }
 }

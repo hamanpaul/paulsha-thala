@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 出關整合修正包 P12（agent job 的 cargo 環境、builder target 回收；owner R96、issue #32 第一項）：Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate 同一組 cargo 設定（`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`），擴充 m4 §8.3 環境白名單，Local／Windows 不變；builder 的 UID 租約釋放前，root daemon 刪除 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/`，不跟隨 symlink，失敗只記 doctor、不擋租約。降低 11-20 試跑中 builder target 在 10 分鐘內長到 52G 的峰值與並行累積量，但不是硬上限（#22）。無 schema／migration、enum 變體或 pub 型別變更，M1～M4 測試期望不變（規格 §4.15a P12、§13.5 第 86 列）。
+
 - M5 出關整合修正包 P11（衛生 gate；owner R87）：新增 ship-required 的 worktree-exec gate `hygiene`，依序檢查 `cargo fmt --check`、test-support 的 `--no-run` 編譯與 clippy `-D warnings`，失敗摘要成為 gate findings；補上 unit／integration gate 抓不到的 claim 間污染（R75 #09、R76 #08）。每張範本須新增 hygiene 的 machine_gate AC（規格 §4.15a P11、§13.5 第 85 列）。
 
 - M5 出關整合修正包 P10a（docker 探針邊界；sol 第三輪審查）：不送 SYN 時探針埠照樣握到豁免時窗結束；探針寫樣本有界（300 ms）、不長時間持有維護共享鎖，失敗時 doctor 可見；bind 資源故障不再當成不可達；evidence-draft 與 finalize 的歷史阻擋與揭露一致（規格 §4.15a P10a、§13.5 第 83 列）。

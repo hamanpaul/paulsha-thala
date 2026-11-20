@@ -28,6 +28,10 @@ thread_local! {
 thread_local! {
     static FAIL_NEXT_BUILD_CACHE_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_NEXT_BUILD_CACHE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // 測試行程不是 root，也通常在 sticky、world-writable 的 /tmp 之下：測試以暫存目錄為信任邊界
+    // （邊界本身仍驗證），並可覆寫「daemon 自己的 uid」以模擬擁有者不符。正式建置沒有這兩個掛點。
+    static BUILD_CACHE_TRUST_BOUNDARY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static BUILD_CACHE_DAEMON_UID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// cargo 寫在 `target/CACHEDIR.TAG` 開頭的標準簽章（Cache Directory Tagging Specification）。
@@ -195,6 +199,18 @@ pub fn test_fail_next_build_cache_rename() {
     FAIL_NEXT_BUILD_CACHE_RENAME.with(|slot| slot.set(true));
 }
 
+/// P12：本執行緒驗證待清理區上層時，檢查到 `boundary`（含）為止，不再往上走到 `/`。
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_set_build_cache_trust_boundary(boundary: Option<PathBuf>) {
+    BUILD_CACHE_TRUST_BOUNDARY.with_borrow_mut(|slot| *slot = boundary);
+}
+
+/// P12：本執行緒驗證待清理區時視為「daemon 自己」的 uid；`None` 回到實際 uid。
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_set_build_cache_daemon_uid(uid: Option<u32>) {
+    BUILD_CACHE_DAEMON_UID.with(|slot| slot.set(uid));
+}
+
 /// 清理失敗：照舊寫 stderr 與 daemon-doctor.json，並放進本輪 tick 的回傳值交給 daemon 發布。
 fn report_cleanup_failure(
     config: &DaemonConfig,
@@ -298,7 +314,7 @@ fn recover_one(
     // 然後才把 worktree 交還 Core（也省掉對 target 的遞迴 chown）。失敗只記 doctor，不擋租約釋放，
     // 也不得以 `?` 傳回而中斷同一輪其他租約的回收。
     if lease.pool == UidPoolKind::Builder {
-        if let Err(error) = reclaim_worktree_build_cache(connection, config, job) {
+        if let Err(error) = reclaim_worktree_build_cache(connection, config, job, doctor) {
             report_cleanup_failure(
                 config,
                 doctor,
@@ -1022,6 +1038,7 @@ fn reclaim_worktree_build_cache(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
+    doctor: &mut Vec<DoctorEntry>,
 ) -> io::Result<()> {
     let Some(worktree) = leased_worktree_path(connection, config, job)? else {
         return Ok(());
@@ -1036,7 +1053,7 @@ fn reclaim_worktree_build_cache(
     if !cargo_cachedir_tag_present(&target.join("CACHEDIR.TAG"))? {
         return Ok(());
     }
-    let reclaim_root = build_cache_reclaim_root(config, true)
+    let reclaim_root = build_cache_reclaim_root(config, true, doctor)
         .map_err(|error| io::Error::new(error.kind(), format!("待清理區不可用：{error}")))?
         .ok_or_else(|| io::Error::other("待清理區不可用"))?;
     let staged = reclaim_root.join(format!(
@@ -1073,44 +1090,155 @@ fn reclaim_worktree_build_cache(
     })
 }
 
-/// 待清理區：worktree root 的上一層加固定名稱。存在時必須是 daemon 自己擁有、0700 的真目錄；
-/// 不存在時 `create` 才建立（只有 root daemon 會寫入，所以 sweep 不看簽章）。
-fn build_cache_reclaim_root(config: &DaemonConfig, create: bool) -> io::Result<Option<PathBuf>> {
+/// 待清理區：worktree root 的上一層加固定名稱。使用前（搬入與 sweep）先驗證待清理區的每一層上層
+/// （[`verify_build_cache_reclaim_ancestors`]），再驗證待清理區本身：必須是 daemon 自己擁有的真目錄；
+/// 只有 mode 不是 0700 時就地修正並寫 doctor（建立與 chmod 之間中斷留下的狀態）。不存在時 `create`
+/// 才建立（只有 root daemon 會寫入，所以 sweep 不看簽章）。
+fn build_cache_reclaim_root(
+    config: &DaemonConfig,
+    create: bool,
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<Option<PathBuf>> {
     let root = Path::new(&config.paths.worktree_root)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join(BUILD_CACHE_RECLAIM_DIR))
         .ok_or_else(|| io::Error::other("worktree root 沒有上一層目錄"))?;
     match fs::symlink_metadata(&root) {
-        Ok(metadata) => validate_build_cache_reclaim_root(&root, &metadata)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    verify_build_cache_reclaim_ancestors(&root)?;
+    let metadata = match fs::symlink_metadata(&root) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            fs::create_dir(&root)?;
-            set_mode(&root, 0o700)?;
-            validate_build_cache_reclaim_root(&root, &fs::symlink_metadata(&root)?)?;
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            builder.create(&root)?;
+            fs::symlink_metadata(&root)?
         }
         Err(error) => return Err(error),
-    }
+    };
+    prepare_build_cache_reclaim_root(config, &root, &metadata, doctor)?;
     Ok(Some(root))
 }
 
-fn validate_build_cache_reclaim_root(root: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+fn prepare_build_cache_reclaim_root(
+    config: &DaemonConfig,
+    root: &Path,
+    metadata: &fs::Metadata,
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<()> {
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(io::Error::other(format!("{} 不是真目錄", root.display())));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if Some(metadata.uid()) != current_uid() || metadata.mode() & 0o7777 != 0o700 {
+        if Some(metadata.uid()) != build_cache_daemon_uid() {
             return Err(io::Error::other(format!(
-                "{} 的擁有者或權限不符（須為 daemon 自己擁有、0700）",
-                root.display()
+                "{} 的擁有者 uid {} 不是 daemon 自己",
+                root.display(),
+                metadata.uid()
             )));
         }
+        let mode = metadata.mode() & 0o7777;
+        if mode != 0o700 {
+            // 擁有者正確、真目錄、上層只有 root 能改：只差權限時就地修正，不永久拒用。
+            set_mode(root, 0o700)?;
+            let repaired = fs::symlink_metadata(root)?;
+            if !repaired.is_dir()
+                || repaired.file_type().is_symlink()
+                || repaired.mode() & 0o7777 != 0o700
+            {
+                return Err(io::Error::other(format!(
+                    "{} 的權限無法修正為 0700",
+                    root.display()
+                )));
+            }
+            report_cleanup_failure(
+                config,
+                doctor,
+                DoctorKind::WorktreeCleanupFailed,
+                None,
+                format!(
+                    "builder target 待清理區 {} 的權限為 {mode:04o}，已修正為 0700",
+                    root.display()
+                ),
+            );
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (config, doctor);
     Ok(())
+}
+
+/// P12（sol 審查 H1）：從待清理區的上一層一路 lstat 到 `/`，每一層都必須是真目錄（不是 symlink）、
+/// 擁有者是 root 或 daemon 自己、沒有 group／other 寫入權限。這樣只有 root 能改動這條路徑，
+/// 驗證之後以路徑重新解析時不會被其他 UID 置換。任何一層不符就回錯，指出是哪一層。
+fn verify_build_cache_reclaim_ancestors(root: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(any(test, feature = "test-support"))]
+        let boundary = BUILD_CACHE_TRUST_BOUNDARY.with_borrow(Clone::clone);
+        for layer in root.ancestors().skip(1) {
+            if layer.as_os_str().is_empty() {
+                break;
+            }
+            let metadata = fs::symlink_metadata(layer).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("待清理區的上層 {}：{error}", layer.display()),
+                )
+            })?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(io::Error::other(format!(
+                    "待清理區的上層 {} 是 symlink 或不是目錄",
+                    layer.display()
+                )));
+            }
+            if metadata.uid() != 0 && Some(metadata.uid()) != build_cache_daemon_uid() {
+                return Err(io::Error::other(format!(
+                    "待清理區的上層 {} 的擁有者 uid {} 不是 root 或 daemon",
+                    layer.display(),
+                    metadata.uid()
+                )));
+            }
+            if metadata.mode() & 0o022 != 0 {
+                return Err(io::Error::other(format!(
+                    "待清理區的上層 {} 可被 group 或 other 寫入（mode {:04o}）",
+                    layer.display(),
+                    metadata.mode() & 0o7777
+                )));
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if boundary.as_deref() == Some(layer) {
+                break;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
+/// 視為 daemon 自己的 uid。測試可覆寫，用來在非 root 環境模擬擁有者不符。
+#[cfg(unix)]
+fn build_cache_daemon_uid() -> Option<u32> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(uid) = BUILD_CACHE_DAEMON_UID.with(std::cell::Cell::get) {
+        return Some(uid);
+    }
+    current_uid()
 }
 
 /// 刪除待清理區的一個項目，不跟隨 symlink（std 的 remove_dir_all 不跟隨目錄內的 symlink）。
@@ -1139,10 +1267,18 @@ fn sweep_build_cache_reclaim(config: &DaemonConfig, doctor: &mut Vec<DoctorEntry
             format!("builder target 待清理區清除失敗，下一輪重試：{detail}"),
         );
     };
-    let root = match build_cache_reclaim_root(config, false) {
+    let root = match build_cache_reclaim_root(config, false, doctor) {
         Ok(Some(root)) => root,
         Ok(None) => return,
-        Err(error) => return failure(doctor, error.to_string()),
+        Err(error) => {
+            return report_cleanup_failure(
+                config,
+                doctor,
+                DoctorKind::WorktreeCleanupFailed,
+                None,
+                format!("builder target 待清理區不可用，本輪不 sweep：{error}"),
+            )
+        }
     };
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -3720,6 +3856,19 @@ mod tests {
             worktree
         }
 
+        /// 以暫存目錄為待清理區上層驗證的信任邊界（暫存目錄位在 sticky、world-writable 的 /tmp 之下）。
+        fn p12_config(root: &Path) -> DaemonConfig {
+            test_set_build_cache_trust_boundary(Some(root.to_path_buf()));
+            config_at(root)
+        }
+
+        /// worktree root 改在 `<tmp>/claim/worktrees`，待清理區在 `<tmp>/claim/build-cache-reclaim`。
+        fn claim_layout_config(root: &Path, claim: &Path) -> DaemonConfig {
+            let mut config = p12_config(root);
+            config.paths.worktree_root = claim.join("worktrees").display().to_string();
+            config
+        }
+
         fn released(connection: &Connection, lease_id: &str) -> bool {
             connection
                 .query_row(
@@ -3783,7 +3932,7 @@ mod tests {
         fn m5_exit_p12_release_reclaims_builder_worktree_target() {
             use std::os::unix::fs::MetadataExt;
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
@@ -3818,7 +3967,7 @@ mod tests {
         #[test]
         fn m5_exit_p12_target_kept_until_job_collected() {
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
             let job = seed(&connection, 0);
             record_exit(&connection);
@@ -3855,7 +4004,7 @@ mod tests {
                 "empty",
             ] {
                 let directory = tempfile::tempdir().unwrap();
-                let config = config_at(directory.path());
+                let config = p12_config(directory.path());
                 let connection = thala_store::connection::open_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
@@ -3891,7 +4040,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             for variant in ["target-symlink", "tag-symlink"] {
                 let directory = tempfile::tempdir().unwrap();
-                let mut config = config_at(directory.path());
+                let mut config = p12_config(directory.path());
                 // 既有的交還步驟以 lchown 把 worktree 內的 symlink 交給 Core；非 root 的測試行程
                 // 只能 lchown 給自己，所以 Core 身分取測試行程自己的 uid／gid。
                 let own = fs::metadata("/proc/self").unwrap();
@@ -3947,7 +4096,7 @@ mod tests {
         fn m5_exit_p12_non_builder_pool_target_untouched() {
             for pool in ["planner", "reviewer", "candidate_test"] {
                 let directory = tempfile::tempdir().unwrap();
-                let config = config_at(directory.path());
+                let config = p12_config(directory.path());
                 let connection = thala_store::connection::open_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
@@ -3994,7 +4143,7 @@ mod tests {
         #[test]
         fn m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease() {
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
             let failing = seed(&connection, 1);
             record_exit(&connection);
@@ -4047,7 +4196,7 @@ mod tests {
         #[test]
         fn m5_exit_p12_staged_remainder_without_tag_is_swept_next_tick() {
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
@@ -4079,7 +4228,7 @@ mod tests {
         #[test]
         fn m5_exit_p12_rename_failure_keeps_target_in_place() {
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
             let job = seed(&connection, 1);
             record_exit(&connection);
@@ -4108,10 +4257,9 @@ mod tests {
         /// 寫 doctor，租約照常釋放。
         #[test]
         fn m5_exit_p12_untrusted_reclaim_area_is_not_used_or_followed() {
-            use std::os::unix::fs::PermissionsExt;
-            for variant in ["symlink", "mode", "file"] {
+            for variant in ["symlink", "file"] {
                 let directory = tempfile::tempdir().unwrap();
-                let config = config_at(directory.path());
+                let config = p12_config(directory.path());
                 let connection = thala_store::connection::open_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
@@ -4122,11 +4270,6 @@ mod tests {
                 let area = reclaim_area(&config);
                 match variant {
                     "symlink" => std::os::unix::fs::symlink(&outside, &area).unwrap(),
-                    "mode" => {
-                        fs::create_dir(&area).unwrap();
-                        fs::write(area.join("keep"), b"inside").unwrap();
-                        fs::set_permissions(&area, fs::Permissions::from_mode(0o755)).unwrap();
-                    }
                     "file" => fs::write(&area, b"not a directory").unwrap(),
                     _ => unreachable!(),
                 }
@@ -4142,9 +4285,6 @@ mod tests {
                     b"outside",
                     "{variant}"
                 );
-                if variant == "mode" {
-                    assert_eq!(fs::read(area.join("keep")).unwrap(), b"inside", "{variant}");
-                }
                 let returned = returned_failures(&entries);
                 assert_eq!(
                     returned.len(),
@@ -4161,7 +4301,7 @@ mod tests {
         #[test]
         fn m5_exit_p12_cleanup_failures_survive_daemon_doctor_publication() {
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
             let job = seed(&connection, 1);
             record_exit(&connection);
@@ -4200,7 +4340,7 @@ mod tests {
         #[test]
         fn m5_exit_p12_reclaim_area_is_not_an_orphan_worktree_for_exit_gate() {
             let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
+            let config = p12_config(directory.path());
             fs::create_dir_all(&config.paths.state_dir).unwrap();
             let connection =
                 thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
@@ -4248,6 +4388,210 @@ mod tests {
                 view.orphan_worktrees, 1,
                 "對照組：放進 worktree root 會被算成孤兒"
             );
+        }
+
+        /// H1：上層有一層可被 group 或 other 寫入時，不搬入也不 sweep，doctor 寫明是哪一層。
+        #[test]
+        fn m5_exit_p12_reclaim_area_rejects_writable_ancestor() {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o775, 0o757] {
+                let directory = tempfile::tempdir().unwrap();
+                let claim = directory.path().join("claim");
+                fs::create_dir(&claim).unwrap();
+                fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
+                let config = claim_layout_config(directory.path(), &claim);
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                seed(&connection, 1);
+                record_exit(&connection);
+                let worktree = builder_worktree(&connection, &config, "job-1");
+                let area = reclaim_area(&config);
+                fs::create_dir_all(area.join("leftover")).unwrap();
+                fs::write(area.join("leftover/x"), b"left").unwrap();
+                fs::set_permissions(&area, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::set_permissions(&claim, fs::Permissions::from_mode(mode)).unwrap();
+
+                let entries = tick_without_live_pids(&connection, &config);
+
+                assert!(
+                    worktree.join("target/debug/x").is_file(),
+                    "{mode:o}: 不搬入"
+                );
+                assert!(area.join("leftover/x").is_file(), "{mode:o}: 不 sweep");
+                let returned = returned_failures(&entries);
+                assert_eq!(returned.len(), 2, "{mode:o}: {entries:?}");
+                let layer = format!(
+                    "待清理區的上層 {} 可被 group 或 other 寫入",
+                    claim.display()
+                );
+                assert!(
+                    returned.iter().all(|entry| entry.detail.contains(&layer)),
+                    "{mode:o}: {returned:?}"
+                );
+                assert!(released(&connection, "job-1:1"), "{mode:o}: 不擋租約");
+            }
+        }
+
+        /// H1：上層有一層是 symlink 時拒用。
+        #[test]
+        fn m5_exit_p12_reclaim_area_rejects_symlinked_ancestor() {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().unwrap();
+            let real = directory.path().join("claim-real");
+            fs::create_dir(&real).unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+            let claim = directory.path().join("claim");
+            std::os::unix::fs::symlink(&real, &claim).unwrap();
+            let config = claim_layout_config(directory.path(), &claim);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+            let area = real.join("build-cache-reclaim");
+            fs::create_dir_all(area.join("leftover")).unwrap();
+            fs::write(area.join("leftover/x"), b"left").unwrap();
+            fs::set_permissions(&area, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let entries = tick_without_live_pids(&connection, &config);
+
+            assert!(worktree.join("target/debug/x").is_file(), "不搬入");
+            assert!(area.join("leftover/x").is_file(), "不 sweep");
+            let returned = returned_failures(&entries);
+            assert_eq!(returned.len(), 2, "{entries:?}");
+            let layer = format!("待清理區的上層 {} 是 symlink", claim.display());
+            assert!(
+                returned.iter().all(|entry| entry.detail.contains(&layer)),
+                "{returned:?}"
+            );
+            assert!(released(&connection, "job-1:1"));
+        }
+
+        /// H1：上層有一層的擁有者不是 root 也不是 daemon 時拒用。非 root 時把「daemon 自己的 uid」
+        /// 覆寫成別的值；以 root 執行時把該層 chown 給一般 UID。
+        #[test]
+        fn m5_exit_p12_reclaim_area_rejects_foreign_owned_ancestor() {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().unwrap();
+            let claim = directory.path().join("claim");
+            fs::create_dir(&claim).unwrap();
+            fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = claim_layout_config(directory.path(), &claim);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+            if current_uid() == Some(0) {
+                std::os::unix::fs::chown(&claim, Some(39990), Some(39990)).unwrap();
+            } else {
+                test_set_build_cache_daemon_uid(Some(u32::MAX - 7));
+            }
+
+            let entries = tick_without_live_pids(&connection, &config);
+            test_set_build_cache_daemon_uid(None);
+
+            assert!(worktree.join("target/debug/x").is_file(), "不搬入");
+            assert!(
+                fs::symlink_metadata(reclaim_area(&config)).is_err(),
+                "不建立"
+            );
+            let returned = returned_failures(&entries);
+            assert_eq!(returned.len(), 1, "{entries:?}");
+            assert!(
+                returned[0].detail.contains("不是 root 或 daemon"),
+                "{returned:?}"
+            );
+            assert!(released(&connection, "job-1:1"));
+        }
+
+        /// H1：標準配置（上層為 root 或 daemon 擁有、0755）可以使用。
+        #[test]
+        fn m5_exit_p12_standard_layout_reclaim_area_is_usable() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let directory = tempfile::tempdir().unwrap();
+            let claim = directory.path().join("claim");
+            fs::create_dir(&claim).unwrap();
+            fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = claim_layout_config(directory.path(), &claim);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+
+            let entries = tick_without_live_pids(&connection, &config);
+
+            assert!(fs::symlink_metadata(worktree.join("target")).is_err());
+            assert!(returned_failures(&entries).is_empty(), "{entries:?}");
+            let area = fs::symlink_metadata(claim.join("build-cache-reclaim")).unwrap();
+            assert_eq!(area.mode() & 0o7777, 0o700);
+            assert!(staged_entries(&config).is_empty());
+            assert!(released(&connection, "job-1:1"));
+        }
+
+        /// H1：正式建置沒有信任邊界，一路驗證到 `/`；world-writable 的 /tmp 會被拒絕。
+        #[test]
+        fn m5_exit_p12_full_ancestor_walk_rejects_world_writable_tmp() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            test_set_build_cache_trust_boundary(None);
+            let tmp = Path::new("/tmp");
+            match fs::symlink_metadata(tmp) {
+                Ok(metadata)
+                    if metadata.is_dir()
+                        && !metadata.file_type().is_symlink()
+                        && metadata.mode() & 0o002 != 0 => {}
+                _ => {
+                    eprintln!("/tmp 不是 world-writable 的真目錄，略過");
+                    return;
+                }
+            }
+            let directory = tempfile::Builder::new().tempdir_in(tmp).unwrap();
+            let claim = directory.path().join("claim");
+            fs::create_dir(&claim).unwrap();
+            fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
+            let error = verify_build_cache_reclaim_ancestors(&claim.join("build-cache-reclaim"))
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("待清理區的上層 /tmp 可被 group 或 other 寫入"),
+                "{error}"
+            );
+        }
+
+        /// M2：建立與 chmod 之間中斷留下擁有者正確的 0755 目錄：就地修正為 0700 並寫一筆紀錄，
+        /// sweep 與回收照常進行，下一輪不再有紀錄。
+        #[test]
+        fn m5_exit_p12_interrupted_creation_mode_is_repaired() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let directory = tempfile::tempdir().unwrap();
+            let config = p12_config(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+            let area = reclaim_area(&config);
+            fs::create_dir_all(area.join("leftover/debug")).unwrap();
+            fs::write(area.join("leftover/debug/x"), b"left").unwrap();
+            fs::set_permissions(&area, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let entries = tick_without_live_pids(&connection, &config);
+
+            assert_eq!(
+                fs::symlink_metadata(&area).unwrap().mode() & 0o7777,
+                0o700,
+                "就地修正為 0700"
+            );
+            let returned = returned_failures(&entries);
+            assert_eq!(returned.len(), 1, "{entries:?}");
+            assert!(
+                returned[0].detail.contains("權限為 0755，已修正為 0700"),
+                "{returned:?}"
+            );
+            assert!(!returned[0].detail.starts_with("error:"));
+            assert!(staged_entries(&config).is_empty(), "sweep 與回收照常");
+            assert!(fs::symlink_metadata(worktree.join("target")).is_err());
+            assert!(released(&connection, "job-1:1"));
+
+            let entries = tick_without_live_pids(&connection, &config);
+            assert!(returned_failures(&entries).is_empty(), "{entries:?}");
         }
     }
 }

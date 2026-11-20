@@ -22,14 +22,23 @@ thread_local! {
     static UNKILLABLE_PIDS: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
 }
 
-// P12：讓下一次 builder target 回收在刪除前回錯（root 會直接刪掉 chmod 過的目錄，不能用權限製造失敗）。
+// P12：讓下一次 builder target 的搬移或待清理區刪除回錯（root 會直接刪掉 chmod 過的目錄，
+// 不能用權限製造失敗；EXDEV 也無法在單一檔案系統的測試環境重現）。
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FAIL_NEXT_BUILD_CACHE_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_BUILD_CACHE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// cargo 寫在 `target/CACHEDIR.TAG` 開頭的標準簽章（Cache Directory Tagging Specification）。
 const CARGO_CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// P12：root 管理的 builder target 待清理區，放在 worktree root 的上一層（容器內為
+/// `/claim/build-cache-reclaim`）：與 worktree 同一個 claim volume，又不在任何以 worktree root
+/// 為起點的掃描範圍內。名稱刻意不以 `worktrees` 開頭，避免字串前綴比對誤判。
+const BUILD_CACHE_RECLAIM_DIR: &str = "build-cache-reclaim";
+static BUILD_CACHE_RECLAIM_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// In container mode, create the attempt directories for the durable launch transaction's lease.
 pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
@@ -146,16 +155,20 @@ pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<Vec<Do
     if config.deployment != DeploymentKind::Container {
         return Ok(Vec::new());
     }
+    // P12：清理失敗的紀錄除了直接寫 daemon-doctor.json，也放進回傳值；正式主迴圈每輪以回傳的
+    // entries 整份重寫 doctor，只靠直接寫檔的紀錄會在同一輪被蓋掉。
+    let mut doctor_entries = Vec::new();
+    sweep_build_cache_reclaim(config, &mut doctor_entries);
     let leases = thala_store::facts::load_uid_leases(connection, false)
         .map_err(|error| io::Error::other(error.to_string()))?;
     for lease in leases {
-        recover_one(connection, config, &lease)?;
+        recover_one(connection, config, &lease, &mut doctor_entries)?;
     }
-    let doctor_entries = clean_unlaunched_incidents(
+    doctor_entries.extend(clean_unlaunched_incidents(
         connection,
         &mut RootUnlaunchedCleanup { connection, config },
         unix_now(),
-    )?;
+    )?);
     crate::cred_grant::retry_revoke(connection, config)?;
     Ok(doctor_entries)
 }
@@ -170,16 +183,47 @@ pub fn test_set_unkillable_pids(pids: impl IntoIterator<Item = u32>) {
     UNKILLABLE_PIDS.with_borrow_mut(|slot| *slot = pids.into_iter().collect());
 }
 
-/// P12：本執行緒下一次 builder worktree target 回收在簽章驗證通過、刪除之前回錯。
+/// P12：本執行緒下一次刪除待清理區項目（搬移後立即刪除或 tick 開頭的 sweep）在刪除前回錯。
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_fail_next_build_cache_remove() {
     FAIL_NEXT_BUILD_CACHE_REMOVE.with(|slot| slot.set(true));
+}
+
+/// P12：本執行緒下一次把 builder target 搬進待清理區時，在 rename 之前回錯（模擬 EXDEV 等失敗）。
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_fail_next_build_cache_rename() {
+    FAIL_NEXT_BUILD_CACHE_RENAME.with(|slot| slot.set(true));
+}
+
+/// 清理失敗：照舊寫 stderr 與 daemon-doctor.json，並放進本輪 tick 的回傳值交給 daemon 發布。
+fn report_cleanup_failure(
+    config: &DaemonConfig,
+    doctor: &mut Vec<DoctorEntry>,
+    kind: DoctorKind,
+    job: Option<&JobRef>,
+    detail: String,
+) {
+    match job {
+        Some(job) => eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt),
+        None => eprintln!("[thala] {detail}"),
+    }
+    let entry = DoctorEntry {
+        kind,
+        claim: job.and_then(|job| claim_for(config, job)),
+        job: job.cloned(),
+        detail,
+    };
+    append_doctor_entry(config, entry.clone());
+    if !doctor.contains(&entry) {
+        doctor.push(entry);
+    }
 }
 
 fn recover_one(
     connection: &Connection,
     config: &DaemonConfig,
     lease: &thala_domain::job::UidLeaseRecord,
+    doctor: &mut Vec<DoctorEntry>,
 ) -> io::Result<()> {
     let job = &lease.job;
     if !lease_identity_safe(config, lease.uid, lease.gid) {
@@ -230,49 +274,37 @@ fn recover_one(
     match fs::symlink_metadata(&harness_config_root) {
         Ok(_) => {
             if let Err(error) = fs::remove_dir_all(&harness_config_root) {
-                let detail = format!("harness-config 根目錄清理失敗：{error}");
-                eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt);
-                append_doctor_entry(
+                report_cleanup_failure(
                     config,
-                    DoctorEntry {
-                        kind: DoctorKind::HarnessConfigWriteFailed,
-                        claim: claim_for(config, job),
-                        job: Some(job.clone()),
-                        detail,
-                    },
+                    doctor,
+                    DoctorKind::HarnessConfigWriteFailed,
+                    Some(job),
+                    format!("harness-config 根目錄清理失敗：{error}"),
                 );
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            let detail = format!("harness-config 根目錄清理失敗：{error}");
-            eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt);
-            append_doctor_entry(
+            report_cleanup_failure(
                 config,
-                DoctorEntry {
-                    kind: DoctorKind::HarnessConfigWriteFailed,
-                    claim: claim_for(config, job),
-                    job: Some(job.clone()),
-                    detail,
-                },
+                doctor,
+                DoctorKind::HarnessConfigWriteFailed,
+                Some(job),
+                format!("harness-config 根目錄清理失敗：{error}"),
             );
         }
     }
-    // P12（R96）：job 已收取，worktree 摘要都已算完；先刪 builder 的建置快取，再把 worktree 交還
-    // Core（也省掉對 target 的遞迴 chown）。失敗只記 doctor，不擋租約釋放，也不得以 `?` 傳回而
-    // 中斷同一輪其他租約的回收。
+    // P12（R96）：job 已收取，worktree 摘要都已算完；先把 builder 的建置快取搬出 worktree 再刪，
+    // 然後才把 worktree 交還 Core（也省掉對 target 的遞迴 chown）。失敗只記 doctor，不擋租約釋放，
+    // 也不得以 `?` 傳回而中斷同一輪其他租約的回收。
     if lease.pool == UidPoolKind::Builder {
         if let Err(error) = reclaim_worktree_build_cache(connection, config, job) {
-            let detail = format!("builder worktree target 回收失敗：{error}");
-            eprintln!("[thala] {}@{}: {detail}", job.job, job.attempt);
-            append_doctor_entry(
+            report_cleanup_failure(
                 config,
-                DoctorEntry {
-                    kind: DoctorKind::WorktreeCleanupFailed,
-                    claim: claim_for(config, job),
-                    job: Some(job.clone()),
-                    detail,
-                },
+                doctor,
+                DoctorKind::WorktreeCleanupFailed,
+                Some(job),
+                format!("builder worktree target 回收失敗：{error}"),
             );
         }
     }
@@ -981,9 +1013,11 @@ fn leased_worktree_path(
     Ok(Some(worktree.to_path_buf()))
 }
 
-/// P12（R96）：builder 租約釋放前刪掉 worktree 內 cargo 的建置快取 `target/`。
+/// P12（R96）：builder 租約釋放前回收 worktree 內 cargo 的建置快取 `target/`。
 /// 呼叫端保證程序樹已退出、UID 沒有存活程序、job 已收取（`AgentExited`／`BeforeHarvest` 摘要都已算完）。
-/// 只刪 `CACHEDIR.TAG` 帶 cargo 簽章的真目錄；不跟隨 symlink，不刪 worktree 本身、不寫 `worktrees` 表。
+/// 只處理 `CACHEDIR.TAG` 帶 cargo 簽章的真目錄；不跟隨 symlink，不刪 worktree 本身、不寫 `worktrees` 表。
+/// 先以 rename 原子搬進 root 管理的待清理區，再刪除：刪到一半中斷或失敗時，剩下的內容留在待清理區，
+/// 由下一輪 tick 開頭的 sweep 續清，不再依賴可能已先被刪掉的簽章。rename 失敗（含 EXDEV）不在原地刪。
 fn reclaim_worktree_build_cache(
     connection: &Connection,
     config: &DaemonConfig,
@@ -1002,12 +1036,129 @@ fn reclaim_worktree_build_cache(
     if !cargo_cachedir_tag_present(&target.join("CACHEDIR.TAG"))? {
         return Ok(());
     }
+    let reclaim_root = build_cache_reclaim_root(config, true)
+        .map_err(|error| io::Error::new(error.kind(), format!("待清理區不可用：{error}")))?
+        .ok_or_else(|| io::Error::other("待清理區不可用"))?;
+    let staged = reclaim_root.join(format!(
+        "{}.{:x}-{}-{}",
+        attempt_key(job),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id(),
+        BUILD_CACHE_RECLAIM_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
+    match fs::symlink_metadata(&staged) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(io::Error::other("待清理區的目的名稱已存在")),
+        Err(error) => return Err(error),
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if FAIL_NEXT_BUILD_CACHE_RENAME.with(|slot| slot.replace(false)) {
+        return Err(io::Error::other(
+            "搬到待清理區失敗：injected build cache rename failure",
+        ));
+    }
+    fs::rename(&target, &staged)
+        .map_err(|error| io::Error::new(error.kind(), format!("搬到待清理區失敗：{error}")))?;
+    remove_staged_build_cache(&staged).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "待清理區刪除失敗，下一輪 sweep 重試：{}：{error}",
+                staged.display()
+            ),
+        )
+    })
+}
+
+/// 待清理區：worktree root 的上一層加固定名稱。存在時必須是 daemon 自己擁有、0700 的真目錄；
+/// 不存在時 `create` 才建立（只有 root daemon 會寫入，所以 sweep 不看簽章）。
+fn build_cache_reclaim_root(config: &DaemonConfig, create: bool) -> io::Result<Option<PathBuf>> {
+    let root = Path::new(&config.paths.worktree_root)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join(BUILD_CACHE_RECLAIM_DIR))
+        .ok_or_else(|| io::Error::other("worktree root 沒有上一層目錄"))?;
+    match fs::symlink_metadata(&root) {
+        Ok(metadata) => validate_build_cache_reclaim_root(&root, &metadata)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            fs::create_dir(&root)?;
+            set_mode(&root, 0o700)?;
+            validate_build_cache_reclaim_root(&root, &fs::symlink_metadata(&root)?)?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(Some(root))
+}
+
+fn validate_build_cache_reclaim_root(root: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::other(format!("{} 不是真目錄", root.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if Some(metadata.uid()) != current_uid() || metadata.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::other(format!(
+                "{} 的擁有者或權限不符（須為 daemon 自己擁有、0700）",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 刪除待清理區的一個項目，不跟隨 symlink（std 的 remove_dir_all 不跟隨目錄內的 symlink）。
+fn remove_staged_build_cache(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
     if FAIL_NEXT_BUILD_CACHE_REMOVE.with(|slot| slot.replace(false)) {
         return Err(io::Error::other("injected build cache removal failure"));
     }
-    // std 的 remove_dir_all 不跟隨目錄內的 symlink；target 本身已以 lstat 確認是真目錄。
-    fs::remove_dir_all(&target)
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// P12：每次 tick 開頭清掉待清理區的殘留（刪到一半中斷、刪除失敗）。待清理區不存在就略過；
+/// 本身不可信或任一項刪除失敗都寫 doctor，下一輪再試，不中斷 tick。
+fn sweep_build_cache_reclaim(config: &DaemonConfig, doctor: &mut Vec<DoctorEntry>) {
+    let failure = |doctor: &mut Vec<DoctorEntry>, detail: String| {
+        report_cleanup_failure(
+            config,
+            doctor,
+            DoctorKind::WorktreeCleanupFailed,
+            None,
+            format!("builder target 待清理區清除失敗，下一輪重試：{detail}"),
+        );
+    };
+    let root = match build_cache_reclaim_root(config, false) {
+        Ok(Some(root)) => root,
+        Ok(None) => return,
+        Err(error) => return failure(doctor, error.to_string()),
+    };
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) => return failure(doctor, format!("{}：{error}", root.display())),
+    };
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            let path = entry.path();
+            remove_staged_build_cache(&path).map_err(|error| {
+                io::Error::new(error.kind(), format!("{}：{error}", path.display()))
+            })
+        });
+        if let Err(error) = result {
+            failure(doctor, error.to_string());
+        }
+    }
 }
 
 /// `tag` 是一般檔（不是 symlink）且開頭為 cargo 的簽章。內容由 job 控制，只讀簽章長度的位元組。
@@ -3595,15 +3746,42 @@ mod tests {
                 .collect()
         }
 
-        fn tick_without_live_pids(connection: &Connection, config: &DaemonConfig) {
+        fn tick_without_live_pids(
+            connection: &Connection,
+            config: &DaemonConfig,
+        ) -> Vec<DoctorEntry> {
             test_set_live_pids(Some(vec![]));
             let result = tick(connection, config);
             test_set_live_pids(None);
-            result.unwrap();
+            result.unwrap()
+        }
+
+        fn returned_failures(entries: &[DoctorEntry]) -> Vec<&DoctorEntry> {
+            entries
+                .iter()
+                .filter(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed)
+                .collect()
+        }
+
+        /// 待清理區：config_at 的 worktree root 是 `<tmp>/worktrees`，待清理區在 `<tmp>/build-cache-reclaim`。
+        fn reclaim_area(config: &DaemonConfig) -> PathBuf {
+            Path::new(&config.paths.worktree_root)
+                .parent()
+                .unwrap()
+                .join("build-cache-reclaim")
+        }
+
+        fn staged_entries(config: &DaemonConfig) -> Vec<PathBuf> {
+            match fs::read_dir(reclaim_area(config)) {
+                Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("reclaim area unreadable: {error}"),
+            }
         }
 
         #[test]
         fn m5_exit_p12_release_reclaims_builder_worktree_target() {
+            use std::os::unix::fs::MetadataExt;
             let directory = tempfile::tempdir().unwrap();
             let config = config_at(directory.path());
             let connection = thala_store::connection::open_in_memory().unwrap();
@@ -3611,7 +3789,7 @@ mod tests {
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
 
-            tick_without_live_pids(&connection, &config);
+            let entries = tick_without_live_pids(&connection, &config);
 
             assert!(
                 fs::symlink_metadata(worktree.join("target")).is_err(),
@@ -3624,6 +3802,16 @@ mod tests {
             );
             assert!(released(&connection, "job-1:1"));
             assert!(reclaim_failures(&config).is_empty());
+            assert!(returned_failures(&entries).is_empty(), "{entries:?}");
+            let area = fs::symlink_metadata(reclaim_area(&config)).unwrap();
+            assert!(area.is_dir() && !area.file_type().is_symlink());
+            assert_eq!(area.mode() & 0o7777, 0o700, "待清理區為 0700");
+            assert_eq!(
+                Some(area.uid()),
+                current_uid(),
+                "待清理區由 daemon 自己擁有"
+            );
+            assert!(staged_entries(&config).is_empty(), "搬入後立即刪除");
         }
 
         /// target 會進 worktree 摘要：收取（`BeforeHarvest` 摘要）之前刪掉會被判 `WorktreeChanged`。
@@ -3781,14 +3969,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease() {
-            let directory = tempfile::tempdir().unwrap();
-            let config = config_at(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
-            let failing = seed(&connection, 1);
-            record_exit(&connection);
-            // 同一輪的第二筆租約排在失敗那筆之後（load_uid_leases 依 leased_seq 排序）。
+        /// 同一輪的第二筆 builder 租約，排在 job-1 之後（load_uid_leases 依 leased_seq 排序）。
+        fn seed_second_builder(connection: &Connection) {
             connection
                 .execute_batch(
                     "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
@@ -3805,30 +3987,267 @@ mod tests {
                        VALUES ('job-2', 1, 'runtime-2', 'daemon', 'tree_exited', 8);",
                 )
                 .unwrap();
+        }
+
+        /// rename 成功、刪除失敗：內容留在待清理區，doctor（回傳值與檔案）有紀錄，租約照常釋放，
+        /// 同一輪其他租約照常回收；下一輪 tick 的 sweep 清掉殘留。
+        #[test]
+        fn m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let failing = seed(&connection, 1);
+            record_exit(&connection);
+            seed_second_builder(&connection);
             let failing_worktree = builder_worktree(&connection, &config, "job-1");
             let healthy_worktree = builder_worktree(&connection, &config, "job-2");
 
             test_fail_next_build_cache_remove();
-            tick_without_live_pids(&connection, &config);
+            let entries = tick_without_live_pids(&connection, &config);
 
-            let failures = reclaim_failures(&config);
-            assert_eq!(failures.len(), 1, "{failures:?}");
-            assert_eq!(failures[0].job.as_ref(), Some(&failing));
-            assert!(failures[0].detail.contains("target"), "{failures:?}");
+            let returned = returned_failures(&entries);
+            assert_eq!(returned.len(), 1, "{entries:?}");
+            assert_eq!(returned[0].job.as_ref(), Some(&failing));
+            assert!(returned[0].detail.contains("target"), "{returned:?}");
             assert!(
-                !failures[0].detail.starts_with("error:"),
+                returned[0].detail.contains("待清理區刪除失敗"),
+                "{returned:?}"
+            );
+            assert!(
+                !returned[0].detail.starts_with("error:"),
                 "回收失敗不得讓 doctor --strict 拒絕"
             );
+            assert_eq!(reclaim_failures(&config), vec![returned[0].clone()]);
             assert!(
-                failing_worktree.join("target/debug/x").is_file(),
-                "刪除前就失敗，target 保留給下次 worktree 清理"
+                fs::symlink_metadata(failing_worktree.join("target")).is_err(),
+                "target 已搬出 worktree"
             );
+            let staged = staged_entries(&config);
+            assert_eq!(staged.len(), 1, "{staged:?}");
+            assert!(staged[0].join("debug/x").is_file());
+            assert!(staged[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("job-1@1."));
             assert!(released(&connection, "job-1:1"), "回收失敗不擋租約釋放");
             assert!(
                 released(&connection, "job-2:1"),
                 "同一輪 tick 的其他租約照常回收"
             );
             assert!(fs::symlink_metadata(healthy_worktree.join("target")).is_err());
+
+            let entries = tick_without_live_pids(&connection, &config);
+            assert!(staged_entries(&config).is_empty(), "下一輪 sweep 清掉殘留");
+            assert!(returned_failures(&entries).is_empty(), "{entries:?}");
+        }
+
+        /// 刪到一半中斷（簽章已先被刪、內容殘留）：sweep 不看簽章照樣續清；sweep 失敗時該輪回傳值
+        /// 重新帶出 doctor 紀錄，再下一輪清掉。
+        #[test]
+        fn m5_exit_p12_staged_remainder_without_tag_is_swept_next_tick() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            seed(&connection, 1);
+            record_exit(&connection);
+            builder_worktree(&connection, &config, "job-1");
+            test_fail_next_build_cache_remove();
+            tick_without_live_pids(&connection, &config);
+            let staged = staged_entries(&config);
+            assert_eq!(staged.len(), 1, "{staged:?}");
+            fs::remove_file(staged[0].join("CACHEDIR.TAG")).unwrap();
+            assert!(staged[0].join("debug/x").is_file());
+
+            test_fail_next_build_cache_remove();
+            let entries = tick_without_live_pids(&connection, &config);
+            let returned = returned_failures(&entries);
+            assert_eq!(returned.len(), 1, "{entries:?}");
+            assert!(
+                returned[0].detail.contains("待清理區清除失敗"),
+                "{returned:?}"
+            );
+            assert!(!returned[0].detail.starts_with("error:"));
+            assert!(staged[0].join("debug/x").is_file(), "失敗的那一輪不刪");
+
+            let entries = tick_without_live_pids(&connection, &config);
+            assert!(staged_entries(&config).is_empty(), "沒有簽章也照樣續清");
+            assert!(returned_failures(&entries).is_empty(), "{entries:?}");
+        }
+
+        /// rename 失敗（例如 EXDEV）：不在原地刪，target 原封留在 worktree，租約照常釋放。
+        #[test]
+        fn m5_exit_p12_rename_failure_keeps_target_in_place() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+
+            test_fail_next_build_cache_rename();
+            let entries = tick_without_live_pids(&connection, &config);
+
+            assert!(worktree.join("target/debug/x").is_file(), "不在原地刪");
+            assert_eq!(
+                fs::read(worktree.join("target/CACHEDIR.TAG")).unwrap(),
+                TAG.as_bytes()
+            );
+            let returned = returned_failures(&entries);
+            assert_eq!(returned.len(), 1, "{entries:?}");
+            assert_eq!(returned[0].job.as_ref(), Some(&job));
+            assert!(
+                returned[0].detail.contains("搬到待清理區失敗"),
+                "{returned:?}"
+            );
+            assert!(staged_entries(&config).is_empty());
+            assert!(released(&connection, "job-1:1"), "rename 失敗不擋租約");
+        }
+
+        /// 待清理區不可信（symlink、非 daemon 自己的權限、一般檔）：不搬進去、sweep 不跟隨也不刪，
+        /// 寫 doctor，租約照常釋放。
+        #[test]
+        fn m5_exit_p12_untrusted_reclaim_area_is_not_used_or_followed() {
+            use std::os::unix::fs::PermissionsExt;
+            for variant in ["symlink", "mode", "file"] {
+                let directory = tempfile::tempdir().unwrap();
+                let config = config_at(directory.path());
+                let connection = thala_store::connection::open_in_memory().unwrap();
+                seed(&connection, 1);
+                record_exit(&connection);
+                let worktree = builder_worktree(&connection, &config, "job-1");
+                let outside = directory.path().join("outside");
+                fs::create_dir_all(&outside).unwrap();
+                fs::write(outside.join("keep"), b"outside").unwrap();
+                let area = reclaim_area(&config);
+                match variant {
+                    "symlink" => std::os::unix::fs::symlink(&outside, &area).unwrap(),
+                    "mode" => {
+                        fs::create_dir(&area).unwrap();
+                        fs::write(area.join("keep"), b"inside").unwrap();
+                        fs::set_permissions(&area, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                    "file" => fs::write(&area, b"not a directory").unwrap(),
+                    _ => unreachable!(),
+                }
+
+                let entries = tick_without_live_pids(&connection, &config);
+
+                assert!(
+                    worktree.join("target/debug/x").is_file(),
+                    "{variant}: 不可信的待清理區不使用"
+                );
+                assert_eq!(
+                    fs::read(outside.join("keep")).unwrap(),
+                    b"outside",
+                    "{variant}"
+                );
+                if variant == "mode" {
+                    assert_eq!(fs::read(area.join("keep")).unwrap(), b"inside", "{variant}");
+                }
+                let returned = returned_failures(&entries);
+                assert_eq!(
+                    returned.len(),
+                    2,
+                    "{variant}: sweep 與回收各一筆：{entries:?}"
+                );
+                assert!(released(&connection, "job-1:1"), "{variant}");
+            }
+        }
+
+        /// 正式主迴圈每輪以 tick 回傳的 entries 整份重寫 daemon-doctor.json（`bin/thala-daemon.rs` 的
+        /// `write_daemon_doctor` 是私有函式：本輪 entries 加上容器項目，經 `write_doctor_entries` 寫出）。
+        /// 這裡以同一個寫出函式重放發布，確認清理失敗的紀錄不會被覆蓋掉。
+        #[test]
+        fn m5_exit_p12_cleanup_failures_survive_daemon_doctor_publication() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed(&connection, 1);
+            record_exit(&connection);
+            builder_worktree(&connection, &config, "job-1");
+            let config_root = crate::harness_config::config_root_for(&config, &job);
+            fs::create_dir_all(config_root.parent().unwrap()).unwrap();
+            fs::write(&config_root, "unexpected non-directory at config root").unwrap();
+
+            test_fail_next_build_cache_rename();
+            let entries = tick_without_live_pids(&connection, &config);
+            for kind in [
+                DoctorKind::HarnessConfigWriteFailed,
+                DoctorKind::WorktreeCleanupFailed,
+            ] {
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry.kind == kind && entry.job.as_ref() == Some(&job)),
+                    "{kind:?} 必須在 tick 回傳值：{entries:?}"
+                );
+            }
+
+            crate::envelope_io::write_doctor_entries(Path::new(&config.paths.state_dir), &entries)
+                .unwrap();
+            let published = doctor_entries(&config);
+            for entry in &entries {
+                assert!(
+                    published.contains(entry),
+                    "{entry:?} 發布後仍在：{published:?}"
+                );
+            }
+        }
+
+        /// 待清理區在 worktree root 之外：exit-gate 的 `orphan_worktrees` 不把它（或 target 內測試建的
+        /// repo）當成孤兒 worktree。對照組：同樣的內容放進 worktree root 就會被算成孤兒。
+        #[test]
+        fn m5_exit_p12_reclaim_area_is_not_an_orphan_worktree_for_exit_gate() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = config_at(directory.path());
+            fs::create_dir_all(&config.paths.state_dir).unwrap();
+            let connection =
+                thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+            fs::create_dir_all(&config.repo_dir).unwrap();
+            let init = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&config.repo_dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", directory.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(init.status.success(), "{init:?}");
+            seed(&connection, 1);
+            record_exit(&connection);
+            let worktree = builder_worktree(&connection, &config, "job-1");
+            // cargo 測試可能在 target 內建 Git fixture；含 `.git` 的目錄會被 orphan 掃描當成 worktree。
+            fs::create_dir_all(worktree.join("target/tmp/fixture")).unwrap();
+            fs::write(
+                worktree.join("target/tmp/fixture/.git"),
+                "gitdir: missing-admin-dir\n",
+            )
+            .unwrap();
+
+            test_fail_next_build_cache_remove();
+            tick_without_live_pids(&connection, &config);
+            let staged = staged_entries(&config);
+            assert_eq!(staged.len(), 1, "{staged:?}");
+            assert!(staged[0].join("tmp/fixture/.git").is_file());
+            assert!(released(&connection, "job-1:1"));
+
+            let (view, _) = crate::cli_m5::exit_gate::exit_gate_view(&config).unwrap();
+            assert_eq!(view.orphan_worktrees, 0, "{view:?}");
+            assert_eq!(view.residual_local_branches, 0, "{view:?}");
+
+            fs::rename(
+                &staged[0],
+                Path::new(&config.paths.worktree_root).join("stray"),
+            )
+            .unwrap();
+            let (view, _) = crate::cli_m5::exit_gate::exit_gate_view(&config).unwrap();
+            assert_eq!(
+                view.orphan_worktrees, 1,
+                "對照組：放進 worktree root 會被算成孤兒"
+            );
         }
     }
 }

@@ -4776,14 +4776,35 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
    - **下限是 job 已收取**：worktree 摘要（`worktree_digest.rs::collect_worktree_entries` 只跳過 `.git`）會把 target 算進去。在 `BeforeHarvest` 摘要之前刪除，`AgentExited` 與 `BeforeHarvest` 兩個摘要必定不同，會被判成 `WorktreeChanged`。摘要的呼叫點都在收取之前，收取之後沒有人再算。
    - **只對 builder 池**（`lease.pool == UidPoolKind::Builder`）：非 builder 的 worktree 收取後就符合 §17F.4，會被整個刪除；只有 builder 的 worktree 要等下游。
    - **`leased_worktree_path`（純重構）**：把 `set_worktree_identity` 的 worktree 查詢與路徑驗證抽成共用函式，包含 `unsafe_worktree_path_detail`、比對 `<root>/<claim>/<job>/<attempt>`、逐層 lstat 拒絕 symlink。沒有 worktree 列或任一層不存在時回 `None`，其餘錯誤照舊回錯；admin 目錄與 worktree 的 chown 仍留在 `set_worktree_identity`，行為不變。
-   - **`reclaim_worktree_build_cache` 的刪除條件**：
+   - **`reclaim_worktree_build_cache` 的回收條件**：
      - 先以 `leased_worktree_path` 取得已驗證的 worktree；
-     - `target` 以 lstat 確認是真目錄，不存在、是 symlink 或不是目錄都不刪；
-     - `target/CACHEDIR.TAG` 必須是一般檔（lstat 確認，開檔時帶 `O_NOFOLLOW`），而且開頭是 cargo 的簽章 `Signature: 8a477f597d28d172789f06886806bc55`。內容由 job 控制，所以只讀簽章長度的位元組。這個條件避免把其他 repo 名為 `target` 的原始碼目錄當成快取刪掉；
-     - 條件都成立才以 `fs::remove_dir_all` 刪除，不跟隨 symlink。此時該 UID 已沒有存活程序，沒有競態來源。
+     - `target` 以 lstat 確認是真目錄，不存在、是 symlink 或不是目錄都不處理；
+     - `target/CACHEDIR.TAG` 必須是一般檔（lstat 確認，開檔時帶 `O_NOFOLLOW`），而且開頭是 cargo 的簽章 `Signature: 8a477f597d28d172789f06886806bc55`。內容由 job 控制，所以只讀簽章長度的位元組。這個條件避免把其他 repo 名為 `target` 的原始碼目錄當成快取刪掉。此時該 UID 已沒有存活程序。
+   - **先搬到待清理區再刪**（sol 審查 F2，編排者裁決，2026-11-20）。直接 `remove_dir_all` 時，若刪到一半中斷，或 `CACHEDIR.TAG` 已先被刪、其餘刪除失敗，下一輪就因找不到簽章而不再處理，剩下的內容要等整棵 worktree 刪除才會清掉。改成：
+     1. 簽章驗證通過後，以 `fs::rename` 把 `<worktree>/target` 原子搬到待清理區，名稱為 `<job>@<attempt>.<納秒時間>-<pid>-<序號>`；目的名稱若已存在就不搬。
+     2. 搬進去之後立即以 `remove_dir_all` 刪除（不跟隨 symlink）。
+     3. 每次 `uid_lease::tick`（Container 部署）先 sweep 待清理區，清掉所有殘留項目。只有 root daemon 會放東西進去，所以 sweep 不看簽章；sweep 失敗寫 doctor，下一輪再試，不中斷 tick。
+     4. rename 失敗（含 EXDEV）就寫 doctor，**不在原地刪**，target 留在 worktree，等 worktree 整個刪除；不擋租約。
+   - **待清理區的位置：worktree root 的上一層加固定名稱 `build-cache-reclaim`，容器內是 `/claim/build-cache-reclaim`。** 理由：
+     - 與 worktree 在同一個檔案系統：`thala-ctl` 只把 `thala-claim` volume 整個掛在 `/claim`（`scripts/container/thala-ctl.d/common.sh`），`/claim/worktrees` 與它是同一個 volume，rename 不跨檔案系統。若部署讓 worktree root 自成一個掛載點，rename 會回 EXDEV，依上一點處理。
+     - 不放在 worktree root 內。下列掃描都以 worktree root 或逐租約明列的路徑為起點，看不到它：
+       - doctor／exit-gate 的 `orphan_worktrees`：`cli.rs::add_live_doctor_counts` → `scan_worktree_directories` 只走 worktree root，並把含 `.git` 的目錄算成 worktree（target 內可能有測試建的 Git fixture）；`git worktree list` 只列已登記的 worktree。
+       - `residual_local_branches`、`residual_temporary_refs`：只看 Git ref。
+       - `worktree_reconcile` 與 `managed_worktree_directories`：只走 worktree root 下三層。
+       - worktree 摘要：只走該 worktree。
+       - isolation 探針：peer 清單逐租約明列 worktree、job home、skill mount、attempt objects、`/proc`、`/state`，不列舉 `/claim`。
+       - 租約清理：`cleanup_pending` 只看 job home、tmp、attempt objects、skill mount、candidate-test 的 `<job>@<attempt>`；`worktree_owned_by_uid` 只看 worktree root 第一層；`residual_count` 只掃 `/tmp`、`/dev/shm`、`/dev/mqueue`。
+       - retention 只走 isolation、runtime、job home、job tmp、skill mount、skill cache、backups 與 releases；`rediscover_orphan_runtime_directories` 只走 runtime root。
+       - volume 身分檢查只看 marker 與有無資料（`/claim` 本來就有資料）。
+       - `disk.rs` 的 `worktree_bytes` 只走 worktree root；volume 用量（statvfs）會算到待清理區，這是正確的，因為它待清理期間確實佔空間。
+     - 名稱不以 `worktrees` 開頭，避免任何以字串前綴判斷「是否在 worktree root 內」的比對誤判。
+     - 由 worktree root 推導，不新增 `RuntimePaths` 欄位；Local 部署的 `tick` 直接返回，不會建立。
+   - **待清理區的權限**：由 root daemon 在第一次需要時建立，0700，擁有者是 daemon 自己（容器內為 root）。每次搬入與每次 sweep 之前都以 lstat 確認是真目錄、擁有者與 mode 相符；不符時不搬入（target 留在原地）、sweep 不跟隨也不刪，兩者都寫 doctor。job UID 無法進入 0700 的 root 目錄，所以搬進去之後即使該 UID 被下一個租約重用，新 job 也碰不到殘留檔。
    - **失敗處理**：
      - 錯誤由呼叫點自己接住，不以 `?` 傳回 `recover_one`。`tick` 以 `?` 逐一處理租約，往上傳會中斷同一輪其他租約的回收。
-     - 接住後 `eprintln!`，並寫 doctor `WorktreeCleanupFailed`（既有種類），detail 為「builder worktree target 回收失敗：…」；不擋租約釋放。
+     - 接住後 `eprintln!`，並寫 doctor `WorktreeCleanupFailed`（既有種類）。detail 依失敗點分成「builder worktree target 回收失敗：搬到待清理區失敗／待清理區不可用／待清理區刪除失敗，下一輪 sweep 重試…」與 sweep 的「builder target 待清理區清除失敗，下一輪重試…」；不擋租約釋放。
+     - **紀錄同時放進 `uid_lease::tick` 的回傳值**（sol 審查 F1）。正式主迴圈（`bin/thala-daemon.rs`）每輪以 `schedule::tick_runtime` 收到的 entries 加上其他來源，經 `write_daemon_doctor` 整份重寫 `daemon-doctor.json`；只靠 `append_doctor_entry` 直接寫檔的紀錄會在同一輪被蓋掉。`append_doctor_entry` 保留，既有測試與行為不變。既有的 harness-config 清理失敗（`HarnessConfigWriteFailed`）是同一類問題，一併放進回傳值，屬於純加法。
+     - 不做跨輪保留：doctor 反映本輪狀態。搬入後刪除失敗的內容留在待清理區，下一輪 sweep 若仍失敗會重新產生紀錄；rename 失敗的那一輪之後租約已釋放，紀錄只出現在那一輪（target 留在 worktree，不佔待清理區）。
      - detail 不以 `error:` 開頭，所以不會讓 `doctor --strict` 拒絕；這個種類也不在 `cli_m4/health.rs::unhealthy_doctor` 的清單內，不會把容器判成 unhealthy。
    - **不影響 §17F.4 與產出**：不刪 worktree、不寫 `worktrees` 表、不動 `deleted_seq`。四條件、candidate、candidate ref 與 `OutputNotPreserved` 的判定都只看 DB 事實；`OutputNotPreserved` 時 worktree 仍完整保留給 owner，只少了建置快取。target 在 `.gitignore` 內，不可能是產出的一部分。
    - **後續 job 不需要這份 target**：gate、review 與 SemanticRepair 各有自己的 worktree（路徑含 attempt 編號），從 candidate commit checkout 並自行建置。查核範圍內沒有收取後還會讀 builder target 的路徑。
@@ -4796,26 +4817,37 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
      - `m5_exit_p12_container_agent_environment_is_whitelist_plus_cargo_settings`（Linux）：Container 部署、harness job，以 `container_cargo_pairs(Container)` 呼叫 `job_environment_values`。斷言鍵集合完全等於 §8.3 白名單加三個鍵、三個鍵都是 `0`、`GIT_OBJECT_DIRECTORY` 與 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 仍在、沒有 `CARGO_TARGET_DIR`；`launch.env` 預先把三個鍵設成 `1`，結果仍是 `0`。
      - `m5_exit_p12_local_agent_environment_unchanged`：`container_cargo_pairs(Local)` 為空；Local 的環境與傳空時完全相同，沒有這三個鍵，`CARGO_TARGET_DIR` 仍是 `<worktree>/target`。
    - `uid_lease.rs` 測試模組的 `m5_exit_p12` 子模組（unix，都經 `tick`）：
-     - `m5_exit_p12_release_reclaims_builder_worktree_target`：已收取、有合法標記 → target 被刪，worktree 其他檔案仍在，租約釋放，doctor 沒有回收失敗。
+     - `m5_exit_p12_release_reclaims_builder_worktree_target`：已收取、有合法標記 → target 被刪，worktree 其他檔案仍在，租約釋放，doctor 與 tick 回傳值都沒有回收失敗；待清理區是 daemon 自己擁有、0700 的真目錄，而且已清空。
      - `m5_exit_p12_target_kept_until_job_collected`：未收取時 tick，target 仍在、租約未釋放；補上結果列並登記收取之後再 tick，target 被刪、租約釋放。
      - `m5_exit_p12_target_without_cachedir_tag_is_kept`：缺標記、簽章不符、簽章截斷、空檔、標記是目錄，五種都不刪，租約照常釋放。
      - `m5_exit_p12_target_symlink_is_never_followed`：`target` 是指向 worktree 外目錄的 symlink，或 `CACHEDIR.TAG` 是指向外部合法標記的 symlink；外部目錄完整保留，租約照常釋放。既有的交還步驟會以 lchown 把 worktree 內的 symlink 交給 Core，非 root 的測試行程只能 lchown 給自己，所以這一則的 Core 身分取測試行程自己的 uid／gid。
      - `m5_exit_p12_non_builder_pool_target_untouched`：planner、reviewer、candidate_test 三個池都不刪，租約照常釋放。
-     - `m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease`：以 `#[cfg(any(test, feature = "test-support"))]` 的 thread_local 掛點 `test_fail_next_build_cache_remove`，讓下一次刪除在簽章驗證之後、刪除之前回錯（CI 有以 root 執行的場次，不能用 chmod 製造失敗）。同一輪 tick 另有一筆 builder 租約排在失敗那筆之後。結果：doctor 有一筆該 job 的 `WorktreeCleanupFailed`，detail 不以 `error:` 開頭；失敗那筆的 target 保留；兩筆租約都釋放；第二筆的 target 照常回收。
-   - 變異確認（實作時以暫時修改驗證後還原）：
-     - 拿掉呼叫點：release、kept_until_collected、failure 三則失敗；
-     - 把錯誤改成以 `?` 傳回：failure 一則失敗；
-     - 不分池：non_builder 一則失敗；
-     - 拿掉簽章條件：without_tag 與 symlink 兩則失敗；
-     - 改用會跟隨 symlink 的 `fs::metadata`、開檔不帶 `O_NOFOLLOW`：symlink 一則失敗；
-     - 把回收移到收取判定之前：kept_until_collected 與 failure 兩則失敗。
+     - 失敗注入用 `#[cfg(any(test, feature = "test-support"))]` 的 thread_local 掛點：`test_fail_next_build_cache_remove` 讓下一次刪除待清理區項目（搬入後立即刪除或 sweep）回錯，`test_fail_next_build_cache_rename` 讓下一次搬移在 rename 之前回錯。CI 有以 root 執行的場次，不能用 chmod 製造失敗；EXDEV 也無法在單一檔案系統的測試環境重現。
+     - `m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease`（rename 成功、刪除失敗）：同一輪另有一筆 builder 租約排在失敗那筆之後。結果：tick 回傳值與 doctor 檔都有一筆該 job 的 `WorktreeCleanupFailed`，detail 不以 `error:` 開頭；target 已搬出 worktree，內容留在待清理區；兩筆租約都釋放，第二筆的 target 照常回收；下一輪 tick 的 sweep 清掉殘留，不再有紀錄。
+     - `m5_exit_p12_staged_remainder_without_tag_is_swept_next_tick`：模擬刪到一半中斷（待清理區的項目已沒有 `CACHEDIR.TAG`、內容殘留）。下一輪 sweep 注入失敗時，該輪回傳值重新帶出紀錄、內容不刪；再下一輪清掉。
+     - `m5_exit_p12_rename_failure_keeps_target_in_place`：rename 失敗時 target 與標記原封留在 worktree，待清理區沒有東西，回傳值有「搬到待清理區失敗」，租約照常釋放。
+     - `m5_exit_p12_untrusted_reclaim_area_is_not_used_or_followed`：待清理區是指向外部目錄的 symlink、權限 0755 的目錄或一般檔時，target 不搬、sweep 不跟隨也不刪（外部目錄與 0755 目錄內的檔案都保留），sweep 與回收各一筆紀錄，租約照常釋放。
+     - `m5_exit_p12_cleanup_failures_survive_daemon_doctor_publication`：harness-config 清理失敗與 target 搬移失敗都出現在 tick 回傳值；以正式主迴圈同一個寫出函式 `envelope_io::write_doctor_entries` 重放發布，兩筆都還在。`write_daemon_doctor` 是 bin 的私有函式（本輪 entries 加容器項目後呼叫 `write_doctor_entries`），而 `schedule::tick_runtime` 會碰到行程全域的 storage-fault 閂、磁碟取樣與 docker 探測，並行測試下結果不穩定，所以不經它測。
+     - `m5_exit_p12_reclaim_area_is_not_an_orphan_worktree_for_exit_gate`：檔案型 store、初始化過的 Git repo；target 內有含 `.git` 的測試 fixture，刪除注入失敗後留在待清理區。`exit_gate_view` 的 `orphan_worktrees` 與 `residual_local_branches` 都是 0；對照組把同一個項目搬進 worktree root，`orphan_worktrees` 變成 1。
+   - 變異確認（實作時以暫時修改驗證後還原；括號內是會失敗的測試）：
+     - 拿掉 sweep（reclaim_failure、staged_remainder、untrusted_reclaim_area）；
+     - rename 改成原地刪（reclaim_failure、staged_remainder、exit_gate）；
+     - 清理失敗不放進回傳值（cleanup_failures_survive、reclaim_failure、staged_remainder、rename_failure、untrusted_reclaim_area）；
+     - 不驗證待清理區（untrusted_reclaim_area）；
+     - 拿掉呼叫點（除 without_tag、symlink、non_builder 之外的 8 則）；
+     - 把錯誤改成以 `?` 傳回（reclaim_failure、staged_remainder、rename_failure、untrusted_reclaim_area、cleanup_failures_survive、exit_gate）；
+     - 不分池（non_builder）；
+     - 拿掉簽章條件（without_tag、symlink）；
+     - 改用會跟隨 symlink 的 `fs::metadata`、開檔不帶 `O_NOFOLLOW`（symlink）；
+     - 把回收移到收取判定之前（kept_until_collected、reclaim_failure、rename_failure、cleanup_failures_survive）。
    - 既有測試不改且通過：`m5_realrh_r39_container_build_and_test_environment_only`、`s11_6_*`（含 `s11_6_job_env_is_whitelist_only`、`s11_6_lease_accepts_launch_managed_three_component_worktree`）、`m5_cdx_cleanup_*` 與 uid_lease 測試模組全部；F-CHD12 無新登記。
 
 6. **限制與 RC 待核**：
    - **`configure_child` 那一行接線沒有 host 單元測試。** Container 設定下 `configure_job_environment` 會先呼叫 `configure_cargo_vendor`，host 上沒有 `/opt/thala/cargo-vendor` 就回 `NotFound`，所以第 5 點的測試量的是同一組鍵值來源，不是 `configure_child` 本身。本包不做容器內測試，由編排者在新 RC 彩排時讀 agent 行程的環境變數，確認三個鍵都是 `0`。
    - **target 會縮小多少沒有直接量測。** 間接根據來自編排紀錄：gate 在同一組環境下，integration 約 1.86G、unit 約 0.76G（原紀錄沒有註明是 `target` 還是整個 gate worktree）；builder 用預設環境時是 19G～52G。agent 若另跑 clippy、`--release` 或交叉編譯，每一種都是另一份產物，實際值可能是前述數字的數倍。RC 彩排重跑 s9-review 範本，在 builder 執行中與收取後各記一次 `du`：確認執行中 `target/debug` 的量級，以及收取後 builder worktree 內已沒有 `target`。
    - 關掉 incremental 之後，agent 在同一個 job 內重複建置會變慢；gate 自 R39 起就是這個設定。
-   - 刪除在 root daemon 主迴圈內同步執行。原本這一步要對整個 target 遞迴 chown，改成先刪，總 I/O 是減少的。若刪除中途 daemon 當掉、`CACHEDIR.TAG` 已先被刪，剩下的內容不會再被本步驟處理，要等 worktree 整個刪除時才清掉，不影響正確性。
+   - **已知限制：刪除在 root daemon 主迴圈內同步執行，沒有時間或項目上限。** 搬入後的立即刪除與 tick 開頭的 sweep 都是如此，大型 target 會延後同一輪後續租約與主迴圈的其他工作。原本這一步要對整個 target 遞迴 chown，改成先刪，總 I/O 是減少的；(a) 也讓 target 小很多。本包依裁決不加上限。
+   - 刪到一半中斷或刪除失敗時，剩下的內容留在待清理區，下一輪 sweep 續清，不再依賴簽章（sol 審查 F2）。
    - agent 偽造 `CACHEDIR.TAG` 無害：只會刪到它自己 worktree 內名為 `target` 的目錄，而且是在收取之後。
    - worktree 摘要仍會讀完整個 target（`AgentExited` 與 `BeforeHarvest` 各一次，在 root 主迴圈內）。(a) 讓它變小，但結構問題還在，建議併入 #22 評估。
    - issue #32 的第二項（單一 claim 的磁碟預算與超限處理，issue 寫明與 #22 一併設計）與第三項（prompt 契約說明正式驗證由 gate 執行）不在本包範圍，issue 不因本包關閉。
@@ -5138,7 +5170,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 
 M4 已提供逐 attempt UID 租約（`write.rs:3714 begin_launch_with_uid_pool`、`uid_lease.rs:28 lease_apply`）、逐 job worktree（`worktree.rs:54 ensure_worktree_created`）、逐 attempt 隔離（`launch.rs:2012 isolate_unlaunched`、`:2072 isolate_paths`）、逐 attempt object 目錄與嚴格匯入（`objects_import.rs:48 import_attempt`）、GitTargetTip 去重（`core_loop.rs:2739`）。M5 不改機制，補三類斷言：路徑兩兩不相交（F-PAR1、F-PAR3）、檔案系統不可讀（F-PAR2；逐 job 探針 §9.1）、queue 不互卡（F-PAR4）。
 
-租約釋放的 builder target 回收（實作期修訂，M5 出關修正包 P12，owner R96；見 §4.15a P12）：m4 §8.1 的「收取 → 清理 → 釋放」在清理階段多一步。builder 池的租約在 job 已收取、`set_worktree_identity` 把 worktree 交還 Core 之前，由 root daemon 刪除 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/`；不跟隨 symlink，其他池不做。刪除失敗只記 doctor `WorktreeCleanupFailed`，不擋租約釋放；m4 §8.1 的釋放條件 (1)～(6) 不變。
+租約釋放的 builder target 回收（實作期修訂，M5 出關修正包 P12，owner R96；見 §4.15a P12）：m4 §8.1 的「收取 → 清理 → 釋放」在清理階段多一步。builder 池的租約在 job 已收取、`set_worktree_identity` 把 worktree 交還 Core 之前，由 root daemon 把 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/` 以 rename 搬到 root 管理的待清理區（`/claim/build-cache-reclaim`，0700）再刪除；不跟隨 symlink，其他池不做。每次租約 tick 開頭先 sweep 待清理區的殘留。搬移或刪除失敗只記 doctor `WorktreeCleanupFailed`（同時放進 tick 回傳值，由 daemon 每輪發布），不擋租約釋放；rename 失敗不在原地刪。m4 §8.1 的釋放條件 (1)～(6) 不變。
 
 ### 8.2 上限語意（契約：`ConcurrencyLimitRecord`、`effective_concurrency_limit`；I-CC1；C-1；r2：Q-B7 (b)、Q-E9；已裁決 m5-owner-11）
 
@@ -6162,7 +6194,7 @@ m5-owner-18：授權本表**逐處列出**的既有檔變更；每處必須有�
 | 83 | `crates/thala-daemon/src/container.rs`（M4 D-12，M1～M4 既有檔）、`crates/thala-daemon/src/cli_m4/health.rs`（M1～M4 既有檔：`unhealthy_doctor` 的 `DockerApiReachable` 分支加 `error:` 條件，測試模組新增一項）、`crates/thala-daemon/src/platform/unix_probe_socket.rs`；M5 檔 `crates/thala-store/src/write/m5.rs`、`crates/thala-daemon/src/cli_m5/report/{finalize,evidence_draft}.rs`；M5 測試 `crates/thala-daemon/tests/m5_report.rs`；本規格與 changelog | `container.rs`：`store_recorder` 改用有界寫入；`tcp_targets_reachable_on` 委派新增的 `tcp_targets_reachable_with`（不送 SYN 時一律握住埠、bind 資源故障整輪回錯）；`ProbeState` 加 `last_failure`、`doctor_entry` 合併新增的 `docker_api_probe_failure_entry`；檔尾新增四個單元測試。store 新增 `record_egress_samples_within`（既有 `record_egress_samples` 行為不變） | sol 第三輪 A～D：慢寫入不釋放探針埠、探針寫樣本有界且不長時間持有維護共享鎖、探測器自身故障不當成不可達且 doctor 可見、evidence-draft 與 finalize 的歷史分類一致 | sol 第三輪審查（2026-11-19）、編排者指示。不改 schema／migration，不新增 DecisionKind／InterventionKind／DoctorKind／CHECK enum／`EgressVerdict` 變體或 pub 型別，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P10a） | `m5_p10a_*`（6 項）、既有 `m5_p8a_*`、`s17c_6_*`、`s17c_1_health_*`、F-CHD12、`naming_lint` | M5 出關修正包 P10a |
 | 84 | `crates/thala-domain/src/next_step.rs`；`crates/thala-daemon/src/core_loop.rs`（M1～M4 既有檔：`derive_core_step_for_tick` 外包一層、原本體改名 `derive_core_step_for_tick_once`；檔尾掛入 `m5_exit_p10b_tests`）；新增 `crates/thala-daemon/tests/m5_exit_p10b/core_loop_tests.rs`；M5 測試 `crates/thala-daemon/tests/m5_exit_p9/core_loop_tests.rs`（helper 改 `pub(super)`、新增 `p9_ship_fixture_with`）、`crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | criteria 迴圈的 integration Fail 分支與 ship eligibility 的 `IntegrationEvidenceFailed` 共用新增私有 `integration_failure_producer`（後者經新增私有 `unmapped_gate_failure` 依 evidence 的 gate identity 找 gate stage）；daemon 新增私有 `stalled_waits_at_retry_limit` 與常數 `STALLED_RUNNING_JOB_GRACE_SECS`（重試上限取 `child_claim::effective_authorization`，該函式改為 `pub`；`crates/thala-domain/src/child_claim.rs`） | E：沒有對應 AC 的 ship-required integration gate 與有 AC 時行為一致（builder 在跑先等、收取無變更重跑 gate、仍 Fail 回 builder）；F：等待的 job 停滯（逾時＋kill 寬限＋900 秒仍未收取）且重試已達上限時，照原本的 `RetryExhausted` 阻塞，不派 successor；重試上限與 domain 同樣取最新生效授權（sol 對 P10 的審查 F） | sol 對 P9 的靜態審查 E（high）、F（medium），編排者指示（2026-11-19）。不新增 BlockedReason／DecisionKind／InterventionKind／CHECK enum、`ProduceReason`／`Producer`／`WaitingCondition` 變體或 facts 欄位，無 schema／migration，不改 `.thala/gates` 與 protocol／wire；M1～M4 測試不變（§4.15a P10b） | `m5_exit_p10b_*`（5 項）、既有 `m5_exit_p9_*`、`m5_exit_b01_*`、`m5_exit_p7_*`、F-CHD12、`naming_lint` | M5 出關修正包 P10b |
 | 85 | 新增 `.thala/gates/hygiene.json`、`.thala/gates/hygiene/run.py`、`.thala/gates/hygiene/thala_hygiene.py`（`.thala/gates` 為 M1～M4 既有目錄；`unit.json`、`integration.json` 不變）；新增 `crates/thala-daemon/tests/m5_exit_p11_hygiene.rs`；M5 測試 `crates/thala-domain/tests/m5_exit_gate_rerun.rs` 新增測試；本規格與 changelog | gate `hygiene@1`（worktree-exec、`ship_required`、evidence 面 `base`／`spec`／`integration_tree`、`implementation_paths` 為 gate 檔與 `hygiene/` 目錄、`required_environment` 含 `package=thala_hygiene` 與三個 cargo 環境變數）；腳本 `thala_hygiene.main` | 新增 ship-required 衛生 gate：依序 `cargo fmt --all -- --check`、`cargo test --workspace --locked --features thala-daemon/test-support --no-run`、`cargo clippy --workspace --all-targets --locked -- -D warnings`；失敗摘要以 `test hygiene/<步驟> <摘要> ... FAILED` 行成為 gate findings；每張範本加一條 hygiene machine_gate AC | R75 #09（test-support 編不過）與 R76 #08／#19（rustfmt 污染）：產品 gate 判 Done 的狀態過不了 repo CI；owner R87 明確授權新增 gate 定義（`.thala/gates` 的唯一例外）。不改 Rust 產品程式碼，無 schema／migration、DecisionKind／InterventionKind／CHECK enum 或任何 enum 變體，不動 protocol／wire；M1～M4 測試不變（§4.15a P11） | `m5_exit_p11_*`（daemon 7 項、domain 3 項）、既有 `m5_t1_g18_real_repo_gates_bootstrap_through_core`、`m5_exit_b01_*`、`m5_exit_p9_*`、`m5_exit_p10b_*`、F-CHD12、`naming_lint` | M5 出關修正包 P11 |
-| 86 | `crates/thala-daemon/src/gate_runner.rs`、`crates/thala-daemon/src/wrapper.rs`、`crates/thala-daemon/src/uid_lease.rs`（M1～M4 既有檔）；本規格與 changelog | `gate_runner.rs`：新增 `pub(crate) fn container_cargo_pairs`，`container_cargo_environment` 改為套用它；`wrapper.rs`：`configure_child` 傳給 `configure_job_environment` 的 `extra_environment` 由 `&[]` 改為 `container_cargo_pairs(config.deployment)`，檔尾新增測試子模組 `m5_exit_p12_tests`；`uid_lease.rs`：自 `set_worktree_identity` 抽出私有 `leased_worktree_path`（純重構），新增私有 `reclaim_worktree_build_cache`、`cargo_cachedir_tag_present` 與常數 `CARGO_CACHEDIR_TAG_SIGNATURE`，`recover_one` 在 `set_worktree_identity` 之前加 builder 池的呼叫點（錯誤自行接住），新增 test-support 掛點 `test_fail_next_build_cache_remove`（thread_local），測試模組新增子模組 `m5_exit_p12` | (a) Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate 同一組 cargo 環境（`CARGO_INCREMENTAL`、`CARGO_PROFILE_DEV_DEBUG`、`CARGO_PROFILE_TEST_DEBUG` 皆為 `0`），擴充 m4 §8.3 環境白名單；Local／Windows 不變。(b) builder 租約釋放前（job 已收取、worktree 交還 Core 之前）刪除 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/`，不跟隨 symlink；失敗記 doctor `WorktreeCleanupFailed`，不擋租約、不中斷同一輪其他租約 | owner R96、issue #32 第一項；2026-11-20 正式試跑 builder 自己跑 cargo，target 在 10 分鐘內長到 52G。做法乙（編排者裁決）：不改 `job_environment_values`、`LaunchRecord`／`launch.env` 與任何既有測試的期望值，`docs/m4-spec.md` 不改；無 schema／migration、DecisionKind／InterventionKind／DoctorKind／CHECK enum 或任何 enum 變體、pub 型別、capability，不改 `.thala/gates` 與 protocol／wire（§4.15a P12） | `m5_exit_p12_*`（wrapper 2 項、uid_lease 6 項）、既有 `m5_realrh_r39_container_build_and_test_environment_only`、`s11_6_job_env_is_whitelist_only`、`s11_6_lease_accepts_launch_managed_three_component_worktree`、`m5_cdx_cleanup_*`、F-CHD12；`configure_child` 的接線由 RC 彩排讀 agent 行程環境變數確認 | M5 出關修正包 P12 |
+| 86 | `crates/thala-daemon/src/gate_runner.rs`、`crates/thala-daemon/src/wrapper.rs`、`crates/thala-daemon/src/uid_lease.rs`（M1～M4 既有檔）；本規格與 changelog | `gate_runner.rs`：新增 `pub(crate) fn container_cargo_pairs`，`container_cargo_environment` 改為套用它；`wrapper.rs`：`configure_child` 傳給 `configure_job_environment` 的 `extra_environment` 由 `&[]` 改為 `container_cargo_pairs(config.deployment)`，檔尾新增測試子模組 `m5_exit_p12_tests`；`uid_lease.rs`：自 `set_worktree_identity` 抽出私有 `leased_worktree_path`（純重構），新增私有 `reclaim_worktree_build_cache`、`cargo_cachedir_tag_present`、`build_cache_reclaim_root`、`validate_build_cache_reclaim_root`、`remove_staged_build_cache`、`sweep_build_cache_reclaim`、`report_cleanup_failure` 與常數 `CARGO_CACHEDIR_TAG_SIGNATURE`、`BUILD_CACHE_RECLAIM_DIR`；`tick` 開頭先 sweep，並把清理失敗的 doctor 紀錄放進回傳值；`recover_one` 加 `doctor` 參數（私有函式），harness-config 清理失敗改經 `report_cleanup_failure`（照舊寫檔，另放進回傳值），在 `set_worktree_identity` 之前加 builder 池的呼叫點（錯誤自行接住）；新增 test-support 掛點 `test_fail_next_build_cache_remove`、`test_fail_next_build_cache_rename`（thread_local）；測試模組新增子模組 `m5_exit_p12` | (a) Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate 同一組 cargo 環境（`CARGO_INCREMENTAL`、`CARGO_PROFILE_DEV_DEBUG`、`CARGO_PROFILE_TEST_DEBUG` 皆為 `0`），擴充 m4 §8.3 環境白名單；Local／Windows 不變。(b) builder 租約釋放前（job 已收取、worktree 交還 Core 之前），把 worktree 內帶 cargo `CACHEDIR.TAG` 簽章的 `target/` 以 rename 搬到 root 管理的待清理區 `/claim/build-cache-reclaim`（worktree root 的上一層，0700）再刪除，不跟隨 symlink；每次 tick 開頭 sweep 殘留；rename 失敗不在原地刪；失敗記 doctor `WorktreeCleanupFailed` 並放進 tick 回傳值，不擋租約、不中斷同一輪其他租約。harness-config 清理失敗的紀錄同樣放進回傳值 | owner R96、issue #32 第一項；2026-11-20 正式試跑 builder 自己跑 cargo，target 在 10 分鐘內長到 52G。做法乙（編排者裁決）：不改 `job_environment_values`、`LaunchRecord`／`launch.env` 與任何既有測試的期望值，`docs/m4-spec.md` 不改；sol 審查 F1（doctor 同輪被覆寫）、F2（部分刪除後失去簽章不再續清）依編排者裁決修正；無 schema／migration、DecisionKind／InterventionKind／DoctorKind／CHECK enum 或任何 enum 變體、pub 型別、capability、`RuntimePaths` 欄位，不改 `.thala/gates` 與 protocol／wire（§4.15a P12） | `m5_exit_p12_*`（wrapper 2 項、uid_lease 11 項，含待清理區不影響 exit-gate 孤兒計數）、既有 `m5_realrh_r39_container_build_and_test_environment_only`、`s11_6_job_env_is_whitelist_only`、`s11_6_lease_accepts_launch_managed_three_component_worktree`、`m5_cdx_cleanup_*`、F-CHD12；`configure_child` 的接線由 RC 彩排讀 agent 行程環境變數確認 | M5 出關修正包 P12 |
 
 
 

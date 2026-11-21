@@ -54,6 +54,51 @@ THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow'''
         self.assertLess(time.monotonic()-start, 1.5)
         self.assertNotIn('error importing function definition', result.stderr)
 
+    def test_deadline_temp_files_live_in_private_dir_and_are_cleaned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = shell(f'''export TMPDIR="{tmp}"; source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+fixture() {{ find "$TMPDIR" -mindepth 1 -printf '%y %m %P\\n'; }}
+thala_ctl_m5_deadline fixture''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [line.split(' ', 2) for line in result.stdout.splitlines()]
+            dirs = [r for r in rows if r[0] == 'd' and '/' not in r[2]]
+            self.assertEqual(len(dirs), 1, result.stdout)
+            self.assertEqual(dirs[0][1], '700')
+            for kind, _mode, name in rows:
+                self.assertTrue(name == dirs[0][2] or name.startswith(dirs[0][2] + '/'), result.stdout)
+            self.assertGreaterEqual(len(rows), 3, result.stdout)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_deadline_cleans_private_dir_on_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = shell(f'''export TMPDIR="{tmp}"; source "{CTL}/m5.sh"
+THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow''')
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_deadline_ignores_predictable_sibling_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / 'victim'
+            victim.write_text('keep')
+            (Path(tmp) / 'FIXED.body').symlink_to(victim)
+            (Path(tmp) / 'FIXED.hd').write_text('evil\n')
+            result = shell(f'''export TMPDIR="{tmp}"; source "{CTL}/m5.sh"
+mktemp() {{ if [[ "$1" == -d ]]; then command mkdir -m 700 "$TMPDIR/FIXED"; else : > "$TMPDIR/FIXED"; fi
+  echo "$TMPDIR/FIXED"; }}
+fixture() {{ printf ok; }}
+thala_ctl_m5_deadline fixture''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, 'ok')
+            self.assertEqual(victim.read_text(), 'keep')
+            self.assertEqual((Path(tmp) / 'FIXED.hd').read_text(), 'evil\n')
+
+    def test_deadline_fails_fast_when_private_dir_unavailable(self):
+        result = shell(f'''source "{CTL}/m5.sh"; export TMPDIR=/nonexistent-dir
+fixture() {{ printf ran; }}
+thala_ctl_m5_deadline fixture''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+
     def test_watch_low_disk_keeps_heartbeat(self):
         result = shell(f'''source "{CTL}/m5.sh"
 thala_ctl_container_running() {{ return 0; }}

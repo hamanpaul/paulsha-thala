@@ -1046,10 +1046,15 @@ raise SystemExit(0 if any(
 # defines them (extdebug gives the file) first, then the serialised functions override it,
 # so test fixtures that redefine functions still win.
 thala_ctl_m5_deadline() (
-  local name defs src
-  defs="$(mktemp "${TMPDIR:-/tmp}/thala-m5-deadline.XXXXXX")" || return 1
-  trap 'rm -f -- "$defs" "$defs.body" "$defs.hd"' EXIT
-  declare -f | awk -v hd="$defs.hd" '
+  local name src dir defs
+  # Private 0700 directory: every temp file lives inside it, so no predictable sibling name in a
+  # shared TMPDIR can be pre-created (symlink / planted body) by another local user.
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/thala-m5-deadline.XXXXXX")" || return 1
+  [[ -n "$dir" && -d "$dir" ]] || return 1
+  trap 'rm -rf -- "$dir"' EXIT
+  chmod 700 -- "$dir" || return 1
+  defs="$dir/defs"
+  declare -f | awk -v hd="$dir/hd" '
     function flush() {
       if (blk != "" && blk !~ /(^|[^<])<<-?[ ]*[\047"\\A-Za-z_]/) printf "%s", blk
       else if (blk != "") print name >> hd
@@ -1057,19 +1062,21 @@ thala_ctl_m5_deadline() (
     }
     /^[^ \t{}][^ ]* \(\) $/ { flush(); name = $1 }
     { blk = blk $0 "\n" }
-    END { flush() }' > "$defs.body"
-  if [[ -s "$defs.hd" ]]; then
+    END { flush() }' > "$dir/body" || return 1
+  : > "$defs" || return 1
+  if [[ -s "$dir/hd" ]]; then
     while read -r name; do
       src="$(shopt -s extdebug; declare -F "$name")"
       src="${src#"$name "*[0-9] }"
       # Only library files (*.sh): the thala-ctl entry script would run main when sourced.
       [[ "$src" == *.sh && -f "$src" ]] && printf 'source %q\n' "$src"
-    done < "$defs.hd" | sort -u > "$defs"
+    done < "$dir/hd" | sort -u > "$defs"
+    [[ "${PIPESTATUS[1]}" -eq 0 ]] || return 1
   fi
-  cat "$defs.body" >> "$defs"
+  cat "$dir/body" >> "$defs" || return 1
   for name in ${!THALA_@}; do export "$name"; done
   timeout --kill-after=1s "${THALA_M5_DEADLINE_SECS:-10}s" bash -c '
-    source "$1"; shift
+    source "$1" || exit 1; shift
     rc=0; "$@" || rc=$?
     [[ -z "${THALA_M5_EXEC_OUT:-}" ]] || printf "%s\n" "$THALA_M5_EXEC_OUT"
     exit "$rc"

@@ -30,6 +30,13 @@ def main():
     ops = Path(os.environ['THALA_HOST_ROOT']) / 'audit/ops.jsonl'
     if target.exists() or (source / 'manifest.json').exists():
         raise ValueError('completed output exists')
+    egress = Path(os.environ['THALA_HOST_ROOT']) / 'audit/egress'
+    if (egress / '.chain-pending.json').exists():
+        # A sealed-but-unresumed upgrade leaves the last session without a normal T4 stop.
+        raise ValueError('capture chain pending')
+    for link in egress.glob('*.chain.json'):
+        if link.is_symlink() or not link.is_file():
+            raise ValueError('chain record must be a regular file')
     with tempfile.TemporaryDirectory(prefix='m5-finalize-') as tmp:
         stage = Path(tmp) / 'evidence'
         repo = Path(run('git', '-C', str(source), 'rev-parse', '--show-toplevel', capture_output=True, text=True).stdout.strip())
@@ -60,15 +67,11 @@ def main():
             run('docker', 'cp', str(Path(os.environ['THALA_HOST_ROOT']) / 'audit/egress'), f'{container}:{remote}/host-egress')
             run('docker', 'exec', container, 'chown', '-R', 'thala-core:thala-core', remote)
             for mode in ('--evidence-draft', '--finalize'):
-                command = ['docker', 'exec', '--user', 'thala-core', '-e', 'THALA_CONFIG=/etc/thala/daemon.json', container, 'bash', '-c',
-                    'cd "$1"; /releases/current/thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin < "$3"',
-                    'm5-finalize', remote_out, mode, remote + '/ops.jsonl']
-                if mode == '--evidence-draft':
-                    # Host capture is staged with the evidence, never mounted permanently.
-                    command[-3:] = [remote_out, mode, remote + '/ops.jsonl']
-                    command[command.index('cd "$1"; /releases/current/thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin < "$3"')] += ' --host-egress "$4"'
-                    command.append(remote + '/host-egress')
-                run(*command)
+                # Host capture (every session plus its chain records) is staged with the evidence,
+                # never mounted permanently. Both modes read the same fixed evidence set.
+                run('docker', 'exec', '--user', 'thala-core', '-e', 'THALA_CONFIG=/etc/thala/daemon.json', container, 'bash', '-c',
+                    'cd "$1"; /releases/current/thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" < "$3"',
+                    'm5-finalize', remote_out, mode, remote + '/ops.jsonl', remote + '/host-egress')
             result = Path(tmp) / 'result'
             run('docker', 'cp', f'{container}:{remote_out}', str(result))
             if (result / '.git').is_dir():

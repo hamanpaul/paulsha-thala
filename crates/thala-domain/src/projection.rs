@@ -295,7 +295,9 @@ pub fn derived_view_for(
         .actions()
         .iter()
         .filter_map(|action| match action {
-            NextAction::AskMainAgent(question) => Some(question.clone()),
+            NextAction::AskMainAgent(question) if question_is_offered(question) => {
+                Some(question.clone())
+            }
             _ => None,
         })
         .collect();
@@ -857,8 +859,28 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
     }
 }
 
+/// R101-C（F9）：回答 Approve 也無法前進的問題不提供給主 agent。`RetryExhausted`、`AdversarialReviewExhausted` 的次數只增不減，
+/// 推導不讀 `BlockedResolved`，回答只會多一筆介入、同一個問題再出現；出口是撤回或 owner 提交新版授權
+/// （改 `retry_limit`），所以只在投影（`questions` 與渲染文字）省略，推導與 `NextStep` 動作維持不變。
+fn question_is_offered(question: &Question) -> bool {
+    !matches!(
+        question,
+        Question::ResolveBlocked(
+            BlockedReason::RetryExhausted(_) | BlockedReason::AdversarialReviewExhausted { .. }
+        )
+    )
+}
+
 fn question_label(question: &Question) -> String {
     match question {
+        Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)) => format!(
+            "目前受阻：job {stage} 已達重試上限；重試已耗盡，回答無法解除。\
+             可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 retry_limit 後重新評估"
+        ),
+        Question::ResolveBlocked(BlockedReason::AdversarialReviewExhausted { rounds }) => format!(
+            "目前受阻：對抗審查已達 {rounds} 輪上限；輪數不會減少，回答無法解除。\
+             可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 adversarial_review_limit 後重新評估"
+        ),
         Question::ApproveSpecChange { .. } => "請主 agent 核准 spec 變更".into(),
         Question::ResolveBlocked(reason) => {
             format!("請主 agent 處理阻塞：{}", blocked_label(reason))

@@ -10389,3 +10389,69 @@ fn stale_exhaustion_signal_cannot_be_bypassed() {
         "resume must retain a replacement suspension while exhausted"
     );
 }
+
+#[test]
+fn p13_operator_drain_cannot_bypass_pending_envelope_review() {
+    let site = Site::new(true);
+    let (conn, _) = p13_unobservable_reserved_job(&site, "pi", 1);
+    let ready: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='ready')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(ready, "regression needs an existing Ready job");
+    // Both reasons already belong to the operator, so origin alone cannot fence recovery.
+    for reason in [DispatchGateReason::Drain, DispatchGateReason::IntakeClosed] {
+        thala_store::write::set_dispatch_gate(&conn, reason, "operator", "operator stop", true)
+            .unwrap();
+    }
+    // A malformed control sample drives the real envelope validation failure path.
+    drop(conn);
+    let failed = run_envelope_stdin(
+        &site,
+        &["envelope", "status", "--control-group-stdin"],
+        "null",
+    );
+    assert!(!failed.status.success());
+    let conn = site_connection(&site);
+    for reason in [DispatchGateReason::Drain, DispatchGateReason::IntakeClosed] {
+        assert!(
+            thala_store::write::close_dispatch_gate_origin(&conn, reason, "operator", true)
+                .is_err(),
+            "generic origin reopen bypassed pending envelope review"
+        );
+        assert!(thala_store::write::set_dispatch_gate_checked(
+            &conn, reason, "operator", "reopen", false
+        )
+        .is_err());
+    }
+    assert!(!thala_domain::release::launch_allowed(
+        &thala_store::facts::load_dispatch_gates(&conn).unwrap()
+    ));
+    drop(conn);
+    let output = run_envelope_report(&site, &["envelope", "resume", "--note", "validated"], &[]);
+    assert!(output.status.success(), "{output:?}");
+    let conn = site_connection(&site);
+    let preserved: u64 = conn.query_row("SELECT count(*) FROM dispatch_gates WHERE closed_seq IS NULL AND origin='operator' AND detail='operator stop'", [], |r| r.get(0)).unwrap();
+    assert_eq!(
+        preserved, 2,
+        "resume must preserve both original operator details"
+    );
+    assert!(
+        !thala_domain::release::launch_allowed(
+            &thala_store::facts::load_dispatch_gates(&conn).unwrap()
+        ),
+        "resume must preserve operator stop intent"
+    );
+    for reason in [DispatchGateReason::Drain, DispatchGateReason::IntakeClosed] {
+        assert!(
+            thala_store::write::close_dispatch_gate_origin(&conn, reason, "operator", true)
+                .unwrap()
+        );
+    }
+    assert!(thala_domain::release::launch_allowed(
+        &thala_store::facts::load_dispatch_gates(&conn).unwrap()
+    ));
+}

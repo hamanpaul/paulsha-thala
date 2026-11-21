@@ -501,13 +501,9 @@ pub(super) fn record_throttle_with_fence(
     suspend_after_throttle(connection, config, now).map_err(super::store_error)?;
     if !earlier_write_pending {
         // A pre-existing operator/restart Drain is not ours to clear.
-        thala_store::write::close_dispatch_gate_origin(
-            connection,
-            DispatchGateReason::Drain,
-            THROTTLE_ORIGIN,
-            false,
-        )
-        .map_err(super::store_error)?;
+        // Persisted envelope review keeps the Drain while harvest itself can finish.
+        thala_store::write::close_provider_throttle_fence(connection)
+            .map_err(super::store_error)?;
         *pending_throttle = false;
     }
 

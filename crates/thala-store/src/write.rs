@@ -286,6 +286,10 @@ pub fn close_dispatch_gate_origin(
 /// comparison, unresolved-process check, and gate close share one IMMEDIATE transaction.
 pub fn close_stale_down_gate(connection: &rusqlite::Connection) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
+        if envelope_review_pending(tx)? {
+            return Ok(false);
+        }
+
         let runtime: Option<String> = tx
             .query_row(
                 "SELECT runtime_instance_id FROM runtime_instances
@@ -369,11 +373,43 @@ pub fn set_dispatch_gate_with_refresh(
     })
 }
 
+// Stored in existing gate detail so independent stop intents survive the one-open-reason index.
+const ENVELOPE_PENDING: &str = "\ntrial_envelope_pending_review";
+
+pub(super) fn envelope_review_pending(
+    connection: &rusqlite::Connection,
+) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE closed_seq IS NULL
+         AND (origin='trial_envelope' OR instr(detail, ?1)>0))",
+        [ENVELOPE_PENDING],
+        |r| r.get(0),
+    )?)
+}
+
+fn require_envelope_review_complete(connection: &rusqlite::Connection) -> Result<(), StoreError> {
+    if envelope_review_pending(connection)? {
+        return Err(StoreError::InvalidData(
+            "REFUSED：包絡閘門須經 trial envelope resume 覆核".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn close_dispatch_gate_origin_tx(
     tx: &Transaction<'_>,
     reason: thala_domain::release::DispatchGateReason,
     origin: &str,
 ) -> Result<bool, StoreError> {
+    if origin != "trial_envelope"
+        && matches!(
+            reason,
+            thala_domain::release::DispatchGateReason::Drain
+                | thala_domain::release::DispatchGateReason::IntakeClosed
+        )
+    {
+        require_envelope_review_complete(tx)?;
+    }
     let reason_tag = enum_tag(&reason)?;
     let gate_id: Option<String> = tx
         .query_row(
@@ -408,12 +444,30 @@ pub fn set_dispatch_gate_tx(
     detail: &str,
     open: bool,
 ) -> Result<(), StoreError> {
-    if !open {
-        let protected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason=?1 AND closed_seq IS NULL AND origin='trial_envelope')", [enum_tag(&reason)?], |r| r.get(0))?;
-        if protected {
-            return Err(StoreError::InvalidData(
-                "REFUSED：包絡閘門須經 trial envelope resume 覆核".into(),
-            ));
+    if !open
+        && matches!(
+            reason,
+            thala_domain::release::DispatchGateReason::Drain
+                | thala_domain::release::DispatchGateReason::IntakeClosed
+        )
+    {
+        require_envelope_review_complete(tx)?;
+    }
+    if open && origin == "trial_envelope" {
+        let changed = tx.execute(
+            "UPDATE dispatch_gates SET detail=detail || ?1 WHERE reason=?2
+             AND closed_seq IS NULL AND origin<>'trial_envelope' AND instr(detail, ?1)=0",
+            params![ENVELOPE_PENDING, enum_tag(&reason)?],
+        )?;
+        if changed > 0 {
+            allocate_seq(tx)?;
+            insert_notification_tx(
+                tx,
+                None,
+                NotificationKind::DispatchGateChanged,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
         }
     }
     if open && origin == "upgrade" {

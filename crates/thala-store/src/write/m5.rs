@@ -568,7 +568,7 @@ pub fn resume_suspension(
         let (span_id, old_cause, started_unix) = match open.as_slice() {
             [(span_id, cause, started, _)] => (span_id.as_str(), *cause, *started),
             [] if expected.1.is_empty() => {
-                let fenced: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE closed_seq IS NULL AND origin='trial_envelope')", [], |r| r.get(0))?;
+                let fenced = super::envelope_review_pending(tx)?;
                 if !fenced {
                     return Err(refused("沒有包絡驗證失敗閘門"));
                 }
@@ -701,6 +701,12 @@ pub fn resume_suspension(
             )?;
             witness_bump(tx, "suspension_spans", inserted)?;
         } else {
+            // Successful review clears only the secondary envelope intent, preserving operator detail/origin.
+            tx.execute(
+                "UPDATE dispatch_gates SET detail=replace(detail, ?1, '')
+                WHERE closed_seq IS NULL AND instr(detail, ?1)>0",
+                [super::ENVELOPE_PENDING],
+            )?;
             // 只解除本來源的閘門，其他營運或 release 閘門仍有效。
             close_dispatch_gate_origin_tx(
                 tx,
@@ -717,12 +723,34 @@ pub fn resume_suspension(
     })
 }
 
+/// Finish a successfully persisted throttle write without clearing envelope review intent.
+/// The current collector may not yet have committed its terminal record.
+pub fn close_provider_throttle_fence(
+    connection: &rusqlite::Connection,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        if super::envelope_review_pending(tx)? {
+            return Ok(false);
+        }
+        close_dispatch_gate_origin_tx(
+            tx,
+            thala_domain::release::DispatchGateReason::Drain,
+            "core-provider-throttle",
+        )
+    })
+}
+
 /// Reconcile a durable throttle fence only after every launched terminal can be harvested.
 /// Suspension gates survive the transfer in the same transaction.
 pub fn retry_provider_throttle_fence(
     connection: &rusqlite::Connection,
 ) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
+        // Keep the throttle Drain until normal resume has reviewed the envelope intent.
+        if super::envelope_review_pending(tx)? {
+            return Ok(false);
+        }
+
         let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE launched_unix IS NOT NULL AND terminal_collected=0)", [], |r| r.get(0))?;
         if pending {
             return Ok(false);

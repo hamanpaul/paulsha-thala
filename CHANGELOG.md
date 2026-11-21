@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- builder prompt 加入 `## Gate self-check`：列出 claim 釘住 gate 的 `how_to_execute`，交付前自我檢查，無關失敗不得擴大範圍（R101-F12）。
+
 - 驗證：`scripts/gates.sh` 新增 `python` gate，接上 P13 與 docker/tests 未被 gate 執行的 python regression，並修正 fix-B2H 後失效的一則（R101-F10）。
 
 - R101 完整凍結彩排修正包：release promotion Healthy 只解除自己的 Drain（F3，fail-open）；無 gate 時被拒的 resume 不寫 gate、覆核失敗 detail 寫明原因並計入 fail_closed_count（F5）；builder 重試 prompt 帶前次 branch_mutation 失敗與 revert 提示（F8）；RetryExhausted／AdversarialReviewExhausted 不再提出回答無效的 ResolveBlocked（F9）；watch deadline 不再 export 全部函式（F4）。

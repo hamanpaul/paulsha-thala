@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- R101 獨立審查修正：python gate 不再外洩 HOME（E2）；耗盡類 ResolveBlocked 的已排入回答判為不適用、不寫 decision（C2）；deadline 暫存檔改用 0700 私人目錄（D2）。
+
 - pair-run 讀取凍結狀態改為逐欄 key=value 解析，接受行尾 `rc_subset_fixtures=`；修正 active 凍結下 pair-run 必定失敗（R101-F14）。
 
 - builder prompt 加入 `## Gate self-check`：列出 claim 釘住 gate 的 `how_to_execute`，交付前自我檢查，無關失敗不得擴大範圍（R101-F12）。

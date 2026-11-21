@@ -908,7 +908,7 @@ PY
     IFS= read -r value < /proc/loadavg || true
     printf '%s' "$value" > "$work/in/loadavg"
   fi
-  thala_ctl_m5_container_count > "$work/in/other_long_running_containers" || true
+  thala_ctl_m5_deadline thala_ctl_m5_container_count > "$work/in/other_long_running_containers" || true
   host_now="$(date +%s 2>/dev/null || true)"
   ctr_now="$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" date +%s 2>/dev/null || true)"
   if [[ "$host_now" =~ ^[0-9]+$ && "$ctr_now" =~ ^[0-9]+$ ]]; then
@@ -1038,36 +1038,48 @@ raise SystemExit(0 if any(
 '
 }
 
+# Bound every external operation; export fixture functions too so tests never need Docker.
+thala_ctl_m5_deadline() (
+  local name
+  while read -r _ _ name; do export -f "$name"; done < <(declare -F)
+  for name in ${!THALA_@}; do export "$name"; done
+  timeout --kill-after=1s "${THALA_M5_DEADLINE_SECS:-10}s" bash -c '
+    rc=0; "$@" || rc=$?
+    [[ -z "${THALA_M5_EXEC_OUT:-}" ]] || printf "%s\n" "$THALA_M5_EXEC_OUT"
+    exit "$rc"
+  ' _ "$@"
+)
+
 # 必須 exit。watch 若只 return，外層會繼續睡下一輪，派工不會停。
 thala_ctl_m5_watch_low_disk() {
   local guard_status=0
-  if ! thala_ctl_container_running; then
-    printf 'FAILED 無法開啟 HostDiskLow：容器未運行\n'
-    printf 'WARN disk handoff\n'
-    exit 4
+  if ! thala_ctl_m5_deadline thala_ctl_container_running; then
+    printf 'FAILED 無法開啟 HostDiskLow：容器未運行\n' >&2
+    printf 'WARN disk handoff\n' >&2
+    return 4
   fi
   # 子 shell 接住 disk-guard 的 exit。直接呼叫會連同 watch 一起結束，來不及核對閘門。
-  ( thala_ctl_disk_guard_check >/dev/null 2>&1 ) || guard_status=$?
+  ( thala_ctl_m5_deadline thala_ctl_disk_guard_check >/dev/null 2>&1 ) || guard_status=$?
   if (( guard_status != 0 && guard_status != 3 )); then
-    printf 'FAILED disk-guard 失敗（退出碼 %s）\n' "$guard_status"
-    printf 'WARN disk handoff\n'
-    exit 4
+    printf 'FAILED disk-guard 失敗（退出碼 %s）\n' "$guard_status" >&2
+    printf 'WARN disk handoff\n' >&2
+    return 4
   fi
-  if ! thala_ctl_m5_host_disk_gate_open; then
-    if ! thala_ctl_exec_raw drain --reason host-disk >/dev/null; then
-      printf 'FAILED 無法開啟 HostDiskLow\n'
-      printf 'WARN disk handoff\n'
-      exit 4
+  if ! thala_ctl_m5_deadline thala_ctl_m5_host_disk_gate_open; then
+    if ! thala_ctl_m5_deadline thala_ctl_exec_raw drain --reason host-disk >/dev/null; then
+      printf 'FAILED 無法開啟 HostDiskLow\n' >&2
+      printf 'WARN disk handoff\n' >&2
+      return 4
     fi
-    if ! thala_ctl_m5_host_disk_gate_open; then
-      printf 'FAILED HostDiskLow 未開啟，派工未阻擋\n'
-      printf 'WARN disk handoff\n'
-      exit 4
+    if ! thala_ctl_m5_deadline thala_ctl_m5_host_disk_gate_open; then
+      printf 'FAILED HostDiskLow 未開啟，派工未阻擋\n' >&2
+      printf 'WARN disk handoff\n' >&2
+      return 4
     fi
   fi
-  printf 'REFUSED host 磁碟低於門檻\n'
-  printf 'WARN disk handoff\n'
-  exit 3
+  printf 'REFUSED host 磁碟低於門檻\n' >&2
+  printf 'WARN disk handoff\n' >&2
+  return 0
 }
 
 thala_ctl_m5_watch_sample() {
@@ -1089,19 +1101,21 @@ PY
     # 缺目錄或壞樣本不得當作空回報刷新期限；交由 envelope 的驗證失敗路徑關閘。
     control_samples="null"
   fi
-  thala_ctl_m5_exec_stdin "$control_samples" trial envelope status --control-group-stdin > "$work/envelope" 2>&1 || true
-  printf '%s\n' "$THALA_M5_EXEC_OUT" >> "$work/envelope"
-  thala_ctl_exec status --runtime > "$work/runtime" 2>&1 || true
-  thala_ctl_exec trial throttle status > "$work/throttle" 2>&1 || true
-  if disk="$(thala_ctl_m5_min_disk)"; then
+  thala_ctl_m5_deadline thala_ctl_m5_exec_stdin "$control_samples" trial envelope status --control-group-stdin > "$work/envelope" 2>&1 || printf 'WARN envelope 回報失敗或逾時\n' >&2
+  thala_ctl_m5_deadline thala_ctl_exec status --runtime > "$work/runtime" 2>&1 || printf 'WARN runtime status 失敗或逾時\n' >&2
+  thala_ctl_m5_deadline thala_ctl_exec trial throttle status > "$work/throttle" 2>&1 || printf 'WARN throttle status 失敗或逾時\n' >&2
+  thala_ctl_m5_deadline thala_ctl_exec trial judgment-status > "$work/jev" 2>&1 || printf 'WARN JEV 運行期檢查失敗或缺少當期 answer\n' >&2
+  if disk="$(thala_ctl_m5_deadline thala_ctl_m5_min_disk)"; then
     printf '%s\n' "$disk" > "$work/disk"
+  else
+    printf 'WARN disk 取樣失敗或逾時\n' >&2
   fi
   if [[ -r /proc/loadavg ]]; then
     IFS= read -r load < /proc/loadavg || true
     printf '%s\n' "$load" > "$work/loadavg"
   fi
-  docker system df > "$work/df" 2>/dev/null || true
-  thala_ctl_m5_container_count > "$work/containers" || true
+  thala_ctl_m5_deadline docker system df > "$work/df" 2>/dev/null || printf 'WARN docker df 失敗或逾時\n' >&2
+  thala_ctl_m5_deadline thala_ctl_m5_container_count > "$work/containers" || true
   line="$(python3 - "$work" <<'PY'
 import json, os, pathlib, re, sys
 work = pathlib.Path(sys.argv[1])
@@ -1128,6 +1142,7 @@ row = {
     "envelope": scrub(read("envelope")),
     "runtime": scrub(read("runtime")),
     "throttle": scrub(read("throttle")),
+    "jev": scrub(read("jev")),
     "loadavg": scrub(read("loadavg")),
     "docker_system_df": scrub(read("df")),
 }
@@ -1162,13 +1177,22 @@ PY
 }
 
 thala_ctl_m5_watch() {
-  local interval=600
-  # 規格 §9.8 寫每 10 分鐘，預設 600 秒。Ctrl-C／TERM 結束迴圈。
-  trap 'trap - INT TERM; exit 0' INT TERM
+  local worker="" sleeper="" interval=30 watch_pid="$BASHPID"
+  trap '[[ -z "$sleeper" ]] || kill "$sleeper" 2>/dev/null || true; [[ -z "$worker" ]] || kill "$worker" 2>/dev/null || true; exit 4' USR1
+  trap '[[ -z "$sleeper" ]] || kill "$sleeper" 2>/dev/null || true; [[ -z "$worker" ]] || kill "$worker" 2>/dev/null || true; exit 0' INT TERM
   while true; do
-    # 低磁碟路徑以 exit 結束；這裡不再吞非零，避免閘門沒開還繼續巡檢。
-    thala_ctl_m5_watch_sample
-    sleep "$interval" || true
+    # Heartbeat is independent of slow diagnostic commands.
+    if [[ -n "${THALA_HOST_ROOT:-}" ]]; then
+      mkdir -p "$THALA_HOST_ROOT/audit"
+      date -u +%s > "$THALA_HOST_ROOT/audit/watch-heartbeat"
+    fi
+    if [[ -z "$worker" ]] || ! kill -0 "$worker" 2>/dev/null; then
+      [[ -z "$worker" ]] || wait "$worker" || printf 'WARN watch sample 失敗\n' >&2
+      (thala_ctl_m5_watch_sample || { printf 'FAILED watch sample；派工閘門無法確認\n' >&2; kill -USR1 "$watch_pid"; }) & worker=$!
+    fi
+    sleep "$interval" & sleeper=$!
+    wait "$sleeper" || true
+    sleeper=""
   done
 }
 

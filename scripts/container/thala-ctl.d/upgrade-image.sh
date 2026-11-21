@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
+thala_ctl_upgrade_capture_ready() {
+  local session="$1"
+  thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" || {
+    echo 'REFUSED capture 身分或 IP 已改變；保留 Drain，不得接續同一凍結'; return 3;
+  }
+}
+
 thala_ctl_upgrade_image() {
   if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     echo 'OK upgrade-image <tag> [--force]：drain、備份、替換 image，保留回退資訊'
     return 0
   fi
   local image="${1:-}" force=false previous backup output report rc=0 ctl directory run_label
-  local labels metadata old_versions new_versions versions
+  local labels metadata old_versions new_versions versions owned_drain=false capture_session="" freeze_status=""
   [[ $# -gt 0 ]] && shift
   if [[ "${1:-}" == --force ]]; then force=true; shift; fi
   if [[ $# -ne 0 || -z "$image" || "$image" == -* || -z "${THALA_HOST_ROOT:-}" ]]; then
@@ -14,6 +21,8 @@ thala_ctl_upgrade_image() {
   fi
   ctl="${THALA_CTL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/thala-ctl}"
   output=$("$ctl" disk-guard 2>&1) || { rc=$?; thala_ctl_image_result "$rc" 'host 磁碟檢查未通過' "$output"; return "$rc"; }
+  output=$(docker image inspect --format '{{ index .Config.Labels "thala.control-evidence" }}' "$image") || return 4
+  thala_ctl_control_evidence_compatible "$output" || return 3
   output=$(THALA_IMAGE="$image" "$ctl" preflight 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '新 image preflight 未通過' "$output"; return "$rc"; }
   previous=$(docker inspect --format '{{.Config.Image}}' "${THALA_CONTAINER:-thala-runtime}") || { echo 'FAILED 無法讀取前一 image'; return 4; }
   run_label=$(docker inspect --format '{{ index .Config.Labels "thala.installer-run" }}' "${THALA_CONTAINER:-thala-runtime}") || { echo 'FAILED 無法讀取 volume 歸屬'; return 4; }
@@ -42,9 +51,19 @@ print('harness versions previous=' + json.dumps(previous, sort_keys=True))
 print('harness versions current=' + json.dumps(current, sort_keys=True))
 PY_VERSIONS
 ) || { echo 'REFUSED image harness 版本表無效'; return 3; }
+  freeze_status=$("$ctl" exec trial freeze status 2>&1) || { echo 'REFUSED 無法核對凍結狀態；未停止容器'; return 3; }
+  if [[ -f "$THALA_HOST_ROOT/audit/egress/.state" ]]; then
+    capture_session=$(sed -n 's/^session=//p' "$THALA_HOST_ROOT/audit/egress/.state")
+  fi
+  if [[ "$freeze_status" == *freeze=* && -z "$capture_session" ]]; then
+    echo 'REFUSED 凍結期間缺少 active capture；未停止容器'; return 3
+  fi
   if [[ "$force" == false ]]; then
     output=$("$ctl" exec drain --reason upgrade --wait --timeout "${THALA_DRAIN_TIMEOUT:-120}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '排空未完成；未停止容器' "$output"; return "$rc"; }
+  else
+    output=$("$ctl" exec drain --reason upgrade 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '無法關閉升級派工閘門；未停止容器' "$output"; return "$rc"; }
   fi
+  if [[ "$output" == *opened=true* ]]; then owned_drain=true; fi
   backup="image-upgrade-$(date -u +%Y%m%dT%H%M%S)-${RANDOM}.sqlite"
   output=$(docker exec --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json \
     "${THALA_CONTAINER:-thala-runtime}" /releases/current/thala-core --backup-to "/state/backups/$backup" 2>&1) || { thala_ctl_image_result 4 '升級前備份失敗；未停止容器' "$output"; return 4; }
@@ -74,7 +93,14 @@ PY
     thala_ctl_image_result 4 "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous --accept-loss，或修正後重試 thala-ctl upgrade-image $image" "$output"
     return "$rc"
   }
-  output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 尚未通過重開檢查；備份=$backup" "$output"; return "$rc"; }
+  if [[ -n "$capture_session" ]]; then
+    . "$(dirname "${BASH_SOURCE[0]}")/egress-capture.sh"
+    thala_ctl_upgrade_capture_ready "$capture_session" || return 3
+  fi
+  if [[ "$owned_drain" == true ]]; then
+    output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 尚未通過重開檢查；備份=$backup" "$output"; return "$rc"; }
+  fi
+
   if [[ "$force" == true ]]; then
     thala_ctl_image_result 0 "image=$image；--force 以 C8-C 語意處理執行中 job；備份=$backup" "$metadata" "$versions" "$output"
   else

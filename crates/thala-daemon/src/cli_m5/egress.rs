@@ -29,6 +29,8 @@ use crate::{envelope_io, trial_sampler};
 struct Input {
     session: String,
     events: Vec<EgressHostEventRecord>,
+    #[serde(default)]
+    integrity: Option<trial_sampler::CaptureIntegrityRecord>,
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -58,7 +60,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     if bytes.len() > envelope_io::MAX_ENVELOPE_BYTES {
         return Err(CliError::Input("host 證據超過大小限制"));
     }
-    let input: Input = serde_json::from_slice(&bytes)
+    let mut input: Input = serde_json::from_slice(&bytes)
         .map_err(|_| CliError::Input("host 證據 stdin 缺少、為空或 JSON 格式錯誤"))?;
     if !safe_component(&input.session)
         || input
@@ -91,6 +93,11 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .as_millis()
         .try_into()
         .map_err(|_| CliError::Io)?;
+    // Host attests up to its receipt clock. CLI transport latency is not a capture gap.
+    let observed_now_ms = input
+        .integrity
+        .as_ref()
+        .map_or(now_ms, |receipt| receipt.checked_unix_ms.min(now_ms));
     // 實作期修訂 F9：有生效中的凍結時，容器時窗與 job 範圍對齊 finalize 的 (t)——時窗 [installed, end]、
     // 只判凍結範圍內的試跑 job；凍結前的事件不得以本次執行時間寫成凍結期間的容器層判定。沒有凍結時照舊。
     let active_freeze =
@@ -101,7 +108,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .map_or(0, |(_, installed)| *installed);
     let freeze_scope = match active_freeze {
         Some((freeze, installed)) => {
-            let trial = finalize::trial_jobs(&tx, &freeze, installed, now_ms / 1000)
+            let trial = finalize::trial_jobs(&tx, &freeze, installed, observed_now_ms / 1000)
                 .map_err(|_| CliError::Store)?;
             let [start, end] = finalize::trial_egress_window(&tx, &freeze, installed, &trial)
                 .map_err(|_| CliError::Store)?;
@@ -110,9 +117,26 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         }
         None => None,
     };
-    let container_window = freeze_scope
-        .as_ref()
-        .map_or((0, now_ms), |(window, _)| *window);
+    let container_window = freeze_scope.as_ref().map_or(
+        (
+            input
+                .integrity
+                .as_ref()
+                .map_or(0, |receipt| receipt.started_unix_ms),
+            observed_now_ms,
+        ),
+        |(window, _)| *window,
+    );
+    if !input.integrity.as_ref().is_some_and(|receipt| {
+        receipt.session == input.session
+            && receipt.valid_events(
+                &input.events,
+                [container_window.0, container_window.1],
+                false,
+            )
+    }) {
+        input.events.clear();
+    }
     let mut statement = tx
         .prepare(
             "SELECT j.job_id, j.attempt, j.claim_id, j.agent_harness, j.launched_unix,
@@ -179,7 +203,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             let end = terminal
                 .map(|t| t.checked_mul(1000).ok_or(CliError::Store))
                 .transpose()?
-                .unwrap_or(now_ms);
+                .unwrap_or(observed_now_ms);
             (end >= start).then_some((start, end))
         } else {
             None

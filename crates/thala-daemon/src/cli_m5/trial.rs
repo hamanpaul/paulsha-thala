@@ -21,6 +21,8 @@ pub(crate) struct TrialArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum TrialCommand {
+    #[command(about = "運行期 JEV 當期 answer 狀態（不執行安裝檢查）")]
+    JudgmentStatus,
     #[command(about = "試跑就緒檢查")]
     Preflight {
         #[arg(long, value_parser = ["json"], help = "輸出格式（僅 json）")]
@@ -211,6 +213,47 @@ pub(crate) fn run(
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match &args.command {
+        TrialCommand::JudgmentStatus => {
+            use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+            let conn = open_write(config)?;
+            let now = now_unix().saturating_mul(1000);
+            let installed = thala_store::facts::load_active_measurement_freeze(&conn)
+                .map_err(|_| CliError::Store)?
+                .map_or(0, |(_, unix)| unix.saturating_mul(1000));
+            let cutoff = installed.max(now.saturating_sub(86_400_000));
+            let calls = thala_store::facts::load_judgment_provider_calls(&conn)
+                .map_err(|_| CliError::Store)?;
+            let proxies = thala_store::facts::load_judgment_proxy_events(&conn)
+                .map_err(|_| CliError::Store)?;
+            let answer = calls.iter().any(|call| {
+                call.outcome == JudgmentCallOutcomeKind::Answer
+                    && call.started_unix_ms >= cutoff
+                    && call.proxy_event.as_ref().is_some_and(|id| {
+                        proxies.iter().any(|p| {
+                            &p.event_id == id
+                                && p.refusal.is_none()
+                                && p.upstream_remote_addr.is_some()
+                        })
+                    })
+            });
+            let refused = proxies
+                .iter()
+                .any(|p| p.opened_unix_ms >= cutoff && p.refusal.is_some());
+            let bypass = thala_store::facts::load_egress_samples(&conn)
+                .map_err(|_| CliError::Store)?
+                .iter()
+                .any(|sample| {
+                    sample.uid == Some(23_013)
+                        && sample.observed_unix_ms >= cutoff
+                        && !(sample.remote_addr.starts_with("127.0.0.1:")
+                            || sample.remote_addr.starts_with("[::1]:")
+                            || sample.remote_addr.ends_with(":0"))
+                });
+            if !answer || refused || bypass {
+                return Err(refuse("REFUSED：缺少當期 JEV answer／proxy 證據"));
+            }
+            Ok("{\"current_jev_answer\":true}".into())
+        }
         TrialCommand::Preflight { format } => preflight(config, format.as_deref()),
         TrialCommand::Freeze(freeze) => match &freeze.command {
             FreezeCommand::Install { file } => freeze_install(config, file, environment),

@@ -45,6 +45,19 @@ thala_ctl_egress_capture() {
   esac
 }
 
+# Receipt is host evidence only; no DB or wire changes.
+thala_ctl_egress_integrity() {
+  local action="$1" jsonl="$2" id="" addr=""
+  shift 2
+  if [[ "$action" == check && ! -f "${jsonl%/*}/.state" ]]; then
+    python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" verify "$jsonl"
+    return $?
+  fi
+  id="$(docker inspect --format '{{.Id}}' "$THALA_CONTAINER" 2>/dev/null)" || id=unavailable
+  addr="$(thala_ctl_egress_capture_container_addr)" || addr=unavailable
+  python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" "$action" "$jsonl" "$id" "$addr" "$@"
+}
+
 # root 擷取行程對一般使用者 kill -0 會 EPERM；用 /proc 判斷是否還在。
 thala_ctl_egress_pid_alive() {
   local pid="$1" stat=""
@@ -89,6 +102,7 @@ thala_ctl_egress_capture_complete() {
     [[ -f "$stderr" && -r "$stderr" && ! -s "$stderr" ]] || incomplete=1
     [[ ! -e "$stderr.pending" ]] || incomplete=1
   done
+  thala_ctl_egress_integrity check "$jsonl" || incomplete=1
   [[ "$incomplete" -eq 0 ]]
 }
 
@@ -477,6 +491,11 @@ thala_ctl_egress_capture_start() {
     thala_ctl_failed "無法設定外連紀錄權限"
   }
   mv -f -- "$state_tmp" "$state_file"
+  thala_ctl_egress_integrity start "$jsonl_file" "${started_pids[@]}" || {
+    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
+    thala_ctl_failed "無法保存擷取身分；拒絕不完整 session"
+  }
+
 
   thala_ctl_ok "egress-capture 已啟動 session=${session}"
 }
@@ -528,6 +547,7 @@ thala_ctl_egress_capture_stop() {
     fi
   done
 
+  thala_ctl_egress_integrity seal "$egress_dir/$session.jsonl" || true
   rm -f -- "$state_file"
   thala_ctl_ok "egress-capture 已停止 session=${session:-none}"
 }
@@ -853,7 +873,8 @@ try:
     # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
     if sys.argv[3] != 'true':
         events = []
-    print(json.dumps({'session': session, 'events': events}))
+    integrity = json.loads(Path(str(path) + '.integrity.json').read_text()) if sys.argv[3] == 'true' else None
+    print(json.dumps({'session': session, 'events': events, 'integrity': integrity}))
 except (OSError, UnicodeError, ValueError) as error:
     print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
     sys.exit(4)

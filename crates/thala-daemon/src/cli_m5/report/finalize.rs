@@ -394,16 +394,16 @@ fn trial_evidence_blockers(
         blockers.push("(q) F-ISO8 missing or inconsistent trial harness evidence".into());
     }
     // Files are only summaries. Recompute all verdicts using WP8's parser and facts, then compare.
+    let window = trial_egress_window(connection, freeze, installed, &jobs)?;
     let events = host_dir
         .filter(|dir| regular_event_directory(dir))
-        .and_then(|dir| trial_sampler::load_host_events(dir).ok());
+        .and_then(|dir| trial_sampler::load_host_events_checked(dir, window).ok());
     let summary = read_json::<EgressSummary>(&out.join("egress/summary.json"));
     let (Some(events), Some(summary)) = (events, summary) else {
         blockers.push("(q) F-EGR9 missing trial harness evidence".into());
         blockers.push("(t) host egress or summary missing or invalid".into());
         return Ok(blockers);
     };
-    let window = trial_egress_window(connection, freeze, installed, &jobs)?;
     let end = window[1];
     let shape_ok = summary.freeze == freeze.freeze_digest
         && summary.window_ms == window
@@ -940,6 +940,33 @@ mod tests {
             route("c", "j-c", 3, [140, 250]),
             route("d", "j-d", 4, [240, 300]),
         ]
+    }
+
+    #[test]
+    fn q_accepts_routes_across_rotating_window() {
+        let routes = chained_routes();
+        let roots = routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| (route.job.clone(), ClaimId::from(format!("root-{index}"))))
+            .collect();
+        let windows = [window(
+            "owner/repo",
+            &["root-0", "root-1", "root-2", "root-3"],
+            [0, 300_000],
+            true,
+        )];
+        let certified = CertifiedWindows::new("owner/repo", &windows, roots);
+        assert!(concurrent_routes(&routes, &required(), &certified));
+    }
+
+    #[test]
+    fn q_rejects_overlap_outside_certified_window() {
+        assert!(!concurrent_routes(
+            &chained_routes(),
+            &required(),
+            &certified(&[[0, 100_000]])
+        ));
     }
 
     /// F-ISO8（R63）：四條路由分散重疊、重疊都在認證視窗內 → 通過。

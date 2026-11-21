@@ -1,0 +1,76 @@
+"""P13 regressions: local files and shell functions only, no Docker invocation."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+CTL = ROOT / 'scripts/container/thala-ctl.d'
+spec = importlib.util.spec_from_file_location('capture', CTL / 'capture-integrity.py')
+capture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(capture)
+
+
+def shell(script):
+    return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=5)
+
+
+class P13(unittest.TestCase):
+    def test_rollback_rejects_incompatible_evidence_contract(self):
+        result = shell(f'source "{CTL}/common.sh"; thala_ctl_control_evidence_compatible old')
+        self.assertEqual(result.returncode, 3)
+
+    def test_watch_external_call_has_deadline(self):
+        start = time.monotonic()
+        result = shell(f'source "{CTL}/m5.sh"; THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow')
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertLess(time.monotonic()-start, 1.5)
+
+    def test_watch_low_disk_keeps_heartbeat(self):
+        result = shell(f'''source "{CTL}/m5.sh"
+thala_ctl_container_running() {{ return 0; }}
+thala_ctl_disk_guard_check() {{ return 3; }}
+thala_ctl_m5_host_disk_gate_open() {{ return 0; }}
+thala_ctl_m5_watch_low_disk
+printf 'heartbeat alive'
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('heartbeat alive', result.stdout)
+
+    def test_upgrade_ip_change_does_not_reopen_dispatch(self):
+        result = shell(f'''source "{CTL}/upgrade-image.sh"
+THALA_HOST_ROOT=/tmp/p13-fixture
+thala_ctl_egress_capture_complete() {{ return 1; }}
+thala_ctl_upgrade_capture_ready session && echo REOPENED
+''')
+        self.assertEqual(result.returncode, 3)
+        self.assertNotIn('REOPENED', result.stdout)
+
+    def fixture(self, root):
+        path = Path(root) / 'session.jsonl'
+        path.write_text('')
+        for source in ('conntrack', 'docker0'):
+            Path(str(path) + f'.{source}.stderr').write_text('')
+        capture.receipt('start', path, ['container', '172.17.0.2'], [os.getpid()])
+        return path
+
+    def test_capture_identity_change_invalidates_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            self.assertFalse(capture.receipt('check', path, ['different', '172.17.0.3']))
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+
+    def test_capture_loss_marker_survives_stop(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            Path(str(path)+'.docker0.stderr').write_text('packets dropped')
+            self.assertFalse(capture.receipt('check', path, ['container', '172.17.0.2']))
+            Path(str(path)+'.docker0.stderr').write_text('')
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+
+
+if __name__ == '__main__':
+    unittest.main()

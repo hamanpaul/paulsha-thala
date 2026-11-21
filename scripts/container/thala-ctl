@@ -101,6 +101,13 @@ main() {
   esac
 }
 
+# watch is a long-running stream. One-shot capture would hide every live alert
+# until the process exits, including a successfully gated low-disk warning.
+if [[ "${1:-}" == m5 && "${2:-}" == watch ]]; then
+  main "$@"
+  exit $?
+fi
+
 # Every entry point emits a verdict, including unhandled Docker exits 1/125.
 thala_ctl_output=""
 thala_ctl_err="$(mktemp)"

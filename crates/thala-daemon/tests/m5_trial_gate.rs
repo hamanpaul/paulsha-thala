@@ -6821,6 +6821,7 @@ fn control_sample(arm: ArmKind, input_tokens: u64) -> ControlSampleRecord {
         model: name.into(),
     };
     ControlSampleRecord {
+        review: None,
         control_issue: None,
         pair: CohortItemKey {
             repo: TARGET_REPO.into(),
@@ -7534,7 +7535,7 @@ fn m5_env4_control_arm_shares_envelope_pool() {
     );
     assert_eq!(
         envelope_stdout(&alone),
-        "harness=pi profile=vertex used_bp=6000 condition=within active_span=none\narm=thala used=6000\narm=control used=0\n"
+        "harness=pi profile=vertex used_bp=6000 condition=within active_span=none\nmodel=gemini-4-argon\narm=thala used=6000\narm=control used=0\n"
     );
     {
         let conn = site_connection(&site);
@@ -10047,4 +10048,344 @@ fn m5_pre1_flaky_collector_has_no_fixed_history_depth() {
         "WP-F merge 深於 500 個 commit 仍須判 true"
     );
     assert_eq!(run(false), "false", "歷史無 WP-F merge 必須判 false");
+}
+
+// P13 G1: persisted reservation estimates; never rewrite raw job_usage.
+fn p13_unobservable_reserved_job(
+    site: &Site,
+    harness: &str,
+    amount: u64,
+) -> (
+    thala_store::connection::StoreConnectionReceipt,
+    MeasurementFreezeRecord,
+) {
+    let mut freeze = pi_only_freeze(site);
+    if harness == "claude" {
+        freeze.envelope.per_harness = vec![HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: None,
+            profile: None,
+            limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(1_000),
+            share_basis_points: None,
+        }];
+        freeze.envelope.claude_kilo_tokens_per_basis_point.insert(
+            AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            7,
+        );
+    }
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(site, &freeze);
+    let claim = submit_cohort(site, 1, &full_registry(site)).unwrap();
+    wp6_pair_reservation(site, &claim, harness, amount);
+    let conn = site_connection(site);
+    conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,recorded_seq)
+        SELECT job_id,attempt,agent_harness,agent_model,'unobservable',0,0,0,0,0,created_seq+1 FROM jobs", []).unwrap();
+    (conn, freeze)
+}
+
+#[test]
+fn requests_unobservable_counts_frozen_jobs_once() {
+    let site = Site::new(true);
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    freeze.target_repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    freeze.envelope.per_harness = account_envelope_rows();
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let workflow: Workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+    ))
+    .unwrap();
+    let lane = thala_store::write::open_measurement_lane(
+        &conn,
+        LaneKind::Coverage,
+        "Copilot request count",
+        None,
+        "so-1",
+        unix_now(),
+    )
+    .unwrap();
+    let claim = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 1).unwrap();
+
+    trial_job_with_usage_source(
+        &conn,
+        &claim,
+        "p13-request",
+        ("copilot", "mai-code-1.1-flash", None),
+        0,
+        "ready",
+        "unobservable",
+    );
+    let rows = envelope_observe_tick(&conn, unix_now(), &[], 0, &[]).unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r.harness == HarnessKind::Copilot)
+        .unwrap();
+    let limit = freeze
+        .envelope
+        .per_harness
+        .iter()
+        .find_map(|r| {
+            if let EnvelopeLimitKind::Requests(n) = r.limit {
+                Some(n)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(row.trial_used_basis_points, (10_000 / limit) as u32);
+}
+
+#[test]
+fn unobservable_claude_uses_subscription_reserve() {
+    let site = Site::new(true);
+    let (conn, _) = p13_unobservable_reserved_job(&site, "claude", 5);
+    let rows = envelope_observe_tick(&conn, unix_now(), &[], 0, &[]).unwrap();
+    assert_eq!(rows[0].trial_used_basis_points, 5_000);
+    let source: String = conn
+        .query_row("SELECT source FROM job_usage", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(source, "unobservable");
+}
+
+#[test]
+fn unobservable_pi_uses_api_token_reserve() {
+    let site = Site::new(true);
+    let (conn, _) = p13_unobservable_reserved_job(&site, "pi", 5_000);
+    let rows = envelope_observe_tick(&conn, unix_now(), &[], 0, &[]).unwrap();
+    assert_eq!(rows[0].trial_used_basis_points, 5_000);
+}
+
+#[test]
+fn estimated_usage_preserves_high_water() {
+    let site = Site::new(true);
+    let (conn, _) = p13_unobservable_reserved_job(&site, "pi", 5_000);
+    let now = unix_now();
+    let first = envelope_observe_tick(&conn, now, &[], 1_000, &[]).unwrap();
+    let next = envelope_observe_tick(&conn, now + 1, &[], 0, &[]).unwrap();
+    assert_eq!(
+        next[0].trial_used_basis_points,
+        first[0].trial_used_basis_points
+    );
+}
+
+#[test]
+fn resume_validation_failure_without_span() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    let conn = site_connection(&site);
+    for reason in [DispatchGateReason::Drain, DispatchGateReason::IntakeClosed] {
+        thala_store::write::set_dispatch_gate(
+            &conn,
+            reason,
+            "trial_envelope",
+            "validation failed",
+            true,
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let output = run_envelope_report(&site, &["envelope", "resume", "--note", "validated"], &[]);
+    assert!(output.status.success(), "{output:?}");
+    let conn = site_connection(&site);
+    assert!(!intake_closed(&conn));
+    assert!(thala_domain::release::launch_allowed(
+        &thala_store::facts::load_dispatch_gates(&conn).unwrap()
+    ));
+}
+
+#[test]
+fn suspend_during_isolation_has_no_partial_effect() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    let conn = site_connection(&site);
+    thala_store::write::start_suspension_if_none(
+        &conn,
+        SuspensionCauseKind::IsolationIncident,
+        "isolation",
+        unix_now(),
+    )
+    .unwrap();
+    let before = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+    drop(conn);
+    let output = run_envelope(&site, &["envelope", "suspend", "--reason", "manual"]);
+    assert!(!output.status.success());
+    let conn = site_connection(&site);
+    assert_eq!(
+        thala_store::facts::load_dispatch_gates(&conn).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn control_review_usage_charges_reviewer_row() {
+    let site = Site::new(true);
+    let mut freeze = pi_only_freeze(&site);
+    let mut reviewer_row = freeze.envelope.per_harness[0].clone();
+    reviewer_row.model = Some("pi-review".into());
+    freeze.envelope.per_harness[0].model = Some("gemini-4-argon".into());
+    freeze.envelope.per_harness.push(reviewer_row);
+    freeze.freeze_digest = freeze_digest(&freeze);
+    install_freeze_direct(&site, &freeze);
+    let mut sample = control_sample(ArmKind::DirectSubagent, 1_000_000);
+    sample.reviewer = AgentModel {
+        harness: "pi".into(),
+        model: "pi-review".into(),
+    };
+    sample.review = Some(
+        serde_json::from_value(serde_json::json!({
+            "candidate_commit":"a".repeat(40),"reviewed_commit":"a".repeat(40),
+            "raw_usage_digest":"b".repeat(64),"usage_source":"harness_events",
+            "started_unix":1,"finished_unix":2,"input_tokens":2_000_000,
+            "output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"requests":1
+        }))
+        .unwrap(),
+    );
+    let conn = site_connection(&site);
+    let rows = envelope_observe_tick(&conn, unix_now(), &[], 0, &[sample]).unwrap();
+    assert_eq!(rows[0].trial_used_basis_points, 1000);
+    assert_eq!(rows[1].trial_used_basis_points, 2000);
+}
+
+#[test]
+fn missing_reserve_remains_fail_closed() {
+    let (conn, _, claim) = envelope_site();
+    trial_job_with_usage_source(
+        &conn,
+        &claim,
+        "missing-p13",
+        ("pi", "gemini-4-argon", Some("vertex")),
+        0,
+        "terminal",
+        "unobservable",
+    );
+    assert!(envelope_observe_tick(&conn, 20_000, &[], 0, &[]).is_err());
+    assert!(intake_closed(&conn));
+}
+
+#[test]
+fn unobservable_usage_does_not_mask_provider_failure() {
+    let site = Site::new(true);
+    let (conn, _) = p13_unobservable_reserved_job(&site, "pi", 5_000);
+    let rows =
+        envelope_observe_tick(&conn, unix_now(), &builder_accounts_exhausted(), 0, &[]).unwrap();
+    assert_eq!(rows[0].condition, EnvelopeCondition::Suspended);
+    assert!(intake_closed(&conn));
+}
+
+#[test]
+fn resume_failure_keeps_gates_closed() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    let conn = site_connection(&site);
+    for reason in [DispatchGateReason::Drain, DispatchGateReason::IntakeClosed] {
+        thala_store::write::set_dispatch_gate(&conn, reason, "trial_envelope", "invalid", true)
+            .unwrap();
+    }
+    drop(conn);
+    let failed = run_envelope_stdin(
+        &site,
+        &[
+            "envelope",
+            "resume",
+            "--note",
+            "invalid",
+            "--control-group-stdin",
+        ],
+        "null",
+    );
+    assert!(!failed.status.success());
+    assert!(intake_closed(&site_connection(&site)));
+}
+
+#[test]
+fn generic_reopen_cannot_bypass_envelope() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    let conn = site_connection(&site);
+    for reason in [DispatchGateReason::Drain, DispatchGateReason::IntakeClosed] {
+        thala_store::write::set_dispatch_gate(&conn, reason, "trial_envelope", "invalid", true)
+            .unwrap();
+        assert!(thala_store::write::set_dispatch_gate_checked(
+            &conn, reason, "operator", "reopen", false
+        )
+        .is_err());
+        assert!(thala_store::write::close_dispatch_gate_origin(
+            &conn,
+            reason,
+            "trial_envelope",
+            true
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn upgrade_preserves_preexisting_drain() {
+    let conn = open_in_memory().unwrap();
+    thala_store::write::set_dispatch_gate(
+        &conn,
+        DispatchGateReason::Drain,
+        "operator",
+        "existing",
+        true,
+    )
+    .unwrap();
+    let before = thala_store::facts::load_dispatch_gates(&conn).unwrap();
+    assert!(thala_store::write::set_dispatch_gate_checked_changed(
+        &conn,
+        DispatchGateReason::Drain,
+        "upgrade",
+        "upgrade",
+        true
+    )
+    .is_err());
+    assert_eq!(
+        thala_store::facts::load_dispatch_gates(&conn).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn runtime_watch_reports_missing_current_jev_answer() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    let output = run_envelope(&site, &["judgment-status"]);
+    assert!(!output.status.success());
+    assert!(envelope_stderr(&output).contains("當期 JEV answer"));
+}
+
+#[test]
+fn stale_exhaustion_signal_cannot_be_bypassed() {
+    let site = no_copilot_exhaustion_site();
+    let claim = submit_cohort(&site, 1, &full_registry(&site)).unwrap();
+    let conn = site_connection(&site);
+    insert_claude_quota(&conn, Some(0), 1_000);
+    vertex_job_result(
+        &conn,
+        &claim,
+        "still-exhausted",
+        Some("weekly_quota_exhausted"),
+    );
+    drop(conn);
+    let output = run_envelope_report(&site, &["envelope", "status"], &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(intake_closed(&site_connection(&site)));
+    let resumed = run_envelope_report(
+        &site,
+        &["envelope", "resume", "--note", "no new quota signal"],
+        &[],
+    );
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(
+        intake_closed(&site_connection(&site)),
+        "resume must retain a replacement suspension while exhausted"
+    );
 }

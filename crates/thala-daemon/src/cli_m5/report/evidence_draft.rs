@@ -166,7 +166,7 @@ pub(super) fn run(
     if !regular_event_directory(host_dir) {
         return Err(refused(&["(draft) host 外連事件目錄無法讀取".to_owned()]));
     }
-    let events = trial_sampler::load_host_events(host_dir)
+    let _parsed_events = trial_sampler::load_host_events(host_dir)
         .map_err(|_| refused(&["(draft) host 外連事件無法解析".to_owned()]))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -237,6 +237,8 @@ pub(super) fn run(
 
     // (t)：與 finalize 相同的 job 視窗、resolution 對應與 container 視窗。
     let window = trial_egress_window(&tx, freeze, installed, &jobs).map_err(store)?;
+    let events = trial_sampler::load_host_events_checked(host_dir, window)
+        .map_err(|_| refused(&["(draft) host 擷取完整性或時間覆蓋不足".into()]))?;
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
     let mut rows = Vec::new();

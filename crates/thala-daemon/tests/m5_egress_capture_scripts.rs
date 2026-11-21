@@ -87,6 +87,10 @@ exec "$@"
 if [[ -n "${THALA_EGRESS_STUB_LOG:-}" ]]; then
   printf 'docker %s\n' "$*" >>"$THALA_EGRESS_STUB_LOG"
 fi
+if [[ "$*" == *"{{.Id}}"* ]]; then
+  echo fixture-container-id
+  exit 0
+fi
 if [[ "$*" == *"State.Running"* ]]; then
   echo "${THALA_EGRESS_STUB_RUNNING:-true}"
   exit 0
@@ -843,7 +847,7 @@ fn m5_egr_capture_benign_line_prefix_waits_for_newline_without_failing() {
                 "Capturing on 'docker",
             ),
             ("THALA_EGRESS_STUB_TSHARK_STDERR_SUFFIX", "0'"),
-            ("THALA_EGRESS_STUB_TSHARK_STDERR_DELAY", "0.25"),
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_DELAY", "1"),
         ],
     );
     assert!(out.status.success(), "{out:?}");

@@ -373,6 +373,22 @@ impl Fixture {
                 .arg("--price-table")
                 .arg(self.root.path().join("price-table.json"));
         }
+        let upgraded_input = if args == ["trial", "egress-verdict"] {
+            stdin.and_then(|bytes| {
+                let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+                let path = self
+                    .root
+                    .path()
+                    .join("evidence/docs/m5-exit/host-egress/t2.jsonl.integrity.json");
+                value["integrity"] = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+                value["integrity"]["events_digest"] =
+                    serde_json::json!(Digest::of(&value["events"]));
+                serde_json::to_vec(&value).ok()
+            })
+        } else {
+            None
+        };
+        let stdin = upgraded_input.as_deref().or(stdin);
         if let Some(input) = stdin {
             command
                 .stdin(std::process::Stdio::piped())
@@ -2752,7 +2768,36 @@ impl Evidence {
     fn write_bytes(&self, name: &str, bytes: &[u8]) {
         let path = self.out.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
+        // P13: fixtures explicitly seal the captured source; assertions remain unchanged.
+        if name == "host-egress/t2.jsonl" || name == "egress/summary.json" {
+            let raw = self.out.join("host-egress/t2.jsonl");
+            let summary = self.out.join("egress/summary.json");
+            if raw.is_file() && summary.is_file() {
+                if let Ok(value) =
+                    serde_json::from_slice::<serde_json::Value>(&fs::read(summary).unwrap())
+                {
+                    if let Some(window) = value.get("window_ms") {
+                        use sha2::{Digest as _, Sha256};
+                        let receipt = serde_json::json!({
+                            "version":1,"session":"t2","boot_id":"fixture-boot","container_id":"fixture-container","container_ip":"10.0.0.2",
+                            "processes":[[100,"1000"]],"started_unix_ms":window[0],"checked_unix_ms":window[1],"ended_unix_ms":window[1],"invalid":[],
+                            "events_digest":Digest::of(&std::str::from_utf8(&fs::read(&raw).unwrap()).unwrap().lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).collect::<Vec<_>>()),
+                            "events_sha256":format!("{:x}",Sha256::digest(fs::read(&raw).unwrap()))
+                        });
+                        fs::write(
+                            raw.with_extension("jsonl.integrity.json"),
+                            receipt.to_string(),
+                        )
+                        .unwrap();
+                        for source in ["conntrack", "docker0"] {
+                            fs::write(raw.with_extension(format!("jsonl.{source}.stderr")), b"")
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn read(&self, name: &str) -> Vec<u8> {
@@ -7199,7 +7244,7 @@ mod finalize_fixture_tests {
         let schema: serde_json::Value = serde_json::from_slice(
             &fs::read(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../docs/m5-control-group.schema.json"),
+                    .join("../../docs/m5-control-group-v1.schema.json"),
             )
             .unwrap(),
         )

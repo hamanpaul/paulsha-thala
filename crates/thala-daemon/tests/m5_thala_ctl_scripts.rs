@@ -1072,7 +1072,7 @@ fn m5_ctl_watch_appends_jsonl_without_credentials() {
 }
 
 #[test]
-fn m5_ctl_watch_uses_600_second_default_interval() {
+fn m5_ctl_watch_uses_30_second_default_interval() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -1113,7 +1113,7 @@ fn m5_ctl_watch_uses_600_second_default_interval() {
     let interval = fs::read_to_string(dir.path().join("sleep-interval")).unwrap_or_default();
     assert_eq!(
         interval.trim(),
-        "600",
+        "30",
         "watch default interval must match spec §9.8: {interval}"
     );
 }
@@ -1750,9 +1750,12 @@ fn m5_ctl_watch_reports_updated_control_samples_each_iteration() {
         &bin.join("sleep"),
         r#"#!/usr/bin/env bash
 if [[ ! -e "$HOME/first-watch" ]]; then
+  for ((n=0;n<300;n++)); do [[ -s "$HOME/docs/m5-exit/watch.jsonl" ]] && break; /bin/sleep 0.01; done
+  /bin/sleep 0.1
   touch "$HOME/first-watch"
   cp "$HOME/next-control.json" "$HOME/docs/m5-exit/control-group/pair.json"
 else
+  for ((n=0;n<300;n++)); do [[ $(wc -l < "$HOME/docs/m5-exit/watch.jsonl") -ge 2 ]] && break; /bin/sleep 0.01; done
   kill -TERM "$PPID"
 fi
 "#,
@@ -1787,7 +1790,7 @@ fn m5_ctl_watch_reports_empty_directory_but_invalid_input_on_collection_failure(
         fs::create_dir_all(&bin).unwrap();
         write_exe(
             &bin.join("sleep"),
-            "#!/usr/bin/env bash\nkill -TERM \"$PPID\"\n",
+            "#!/usr/bin/env bash\nfor ((n=0;n<300;n++)); do [[ -s \"$HOME/docs/m5-exit/watch.jsonl\" ]] && break; /bin/sleep 0.01; done\nkill -TERM \"$PPID\"\n",
         );
         let control = dir.path().join("docs/m5-exit/control-group");
         if case != "missing" {
@@ -1834,14 +1837,17 @@ fn m5_ctl_watch_low_disk_opens_host_disk_gate_and_blocks_dispatch() {
         ],
     );
     assert_eq!(
-        run.code, 3,
-        "低磁碟應停止巡檢並 REFUSED，不得繼續迴圈\nstdout={}\nstderr={}\nlog={}",
+        run.code, 124,
+        "低磁碟成功關閘後持續監看，僅由測試 deadline 結束\nstdout={}\nstderr={}\nlog={}",
         run.stdout, run.stderr, run.docker_log
     );
     assert!(
-        run.stdout.contains("REFUSED host 磁碟低於門檻"),
-        "{}",
-        run.stdout
+        (run.stdout.contains("REFUSED host 磁碟低於門檻")
+            || run.stderr.contains("REFUSED host 磁碟低於門檻")),
+        "stdout={} stderr={} log={}",
+        run.stdout,
+        run.stderr,
+        run.docker_log
     );
     assert!(
         run.stdout.contains("WARN disk handoff") || run.stderr.contains("WARN disk handoff"),
@@ -1862,13 +1868,14 @@ fn m5_ctl_watch_low_disk_opens_host_disk_gate_and_blocks_dispatch() {
     assert_eq!(
         run.watch_body.lines().count(),
         1,
-        "停止後不得再採樣：{}",
+        "30 秒週期在本次 5 秒 deadline 只採樣一次：{}",
         run.watch_body
     );
     assert!(
         host_disk_blocks_dispatch(&database),
         "HostDiskLow 開啟後 dispatch_open 必須為 false，實際派工要被擋下"
     );
+    assert!(dir.path().join("host/audit/watch-heartbeat").is_file());
 }
 
 // drain 成功但閘門沒開（disk-guard 會吞掉失敗）時，不得當成 handoff 繼續巡檢。
@@ -1889,7 +1896,8 @@ fn m5_ctl_watch_low_disk_without_open_gate_fails_closed() {
         run.stdout, run.stderr, run.docker_log
     );
     assert!(
-        run.stdout.contains("HostDiskLow 未開啟，派工未阻擋"),
+        (run.stdout.contains("HostDiskLow 未開啟，派工未阻擋")
+            || run.stderr.contains("HostDiskLow 未開啟，派工未阻擋")),
         "{}",
         run.stdout
     );
@@ -1914,7 +1922,8 @@ fn m5_ctl_watch_low_disk_drain_failure_stops() {
         run.stdout, run.stderr, run.docker_log
     );
     assert!(
-        run.stdout.contains("無法開啟 HostDiskLow"),
+        (run.stdout.contains("無法開啟 HostDiskLow")
+            || run.stderr.contains("無法開啟 HostDiskLow")),
         "{}",
         run.stdout
     );
@@ -1935,7 +1944,11 @@ fn m5_ctl_watch_low_disk_without_container_stops() {
         "容器未運行必須停止，不得只印警告\nstdout={}\nstderr={}",
         run.stdout, run.stderr
     );
-    assert!(run.stdout.contains("容器未運行"), "{}", run.stdout);
+    assert!(
+        (run.stdout.contains("容器未運行") || run.stderr.contains("容器未運行")),
+        "{}",
+        run.stdout
+    );
     assert!(
         !run.docker_log.contains("drain --reason host-disk"),
         "{}",

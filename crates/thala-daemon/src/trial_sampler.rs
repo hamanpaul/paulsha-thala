@@ -214,7 +214,33 @@ pub fn sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u6
         let _ = (connection, config, now_unix);
     }
     if let Err(error) = observe_envelope_tick(connection, config, now_unix) {
-        eprintln!("Trial envelope observation failed: {error}");
+        static LAST_ERROR: Mutex<Option<u64>> = Mutex::new(None);
+        if let Ok(mut last) = LAST_ERROR.lock() {
+            if envelope_error_due(&mut last, now_unix) {
+                eprintln!("Trial envelope observation failed: {error}");
+            }
+        }
+    }
+}
+
+fn envelope_error_due(last: &mut Option<u64>, now: u64) -> bool {
+    if last.map_or(true, |previous| now.saturating_sub(previous) >= 60) {
+        *last = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod p13_error_tests {
+    #[test]
+    fn envelope_error_is_rate_limited() {
+        let mut last = None;
+        assert!(super::envelope_error_due(&mut last, 100));
+        assert!(!super::envelope_error_due(&mut last, 101));
+        assert!(!super::envelope_error_due(&mut last, 159));
+        assert!(super::envelope_error_due(&mut last, 160));
     }
 }
 
@@ -322,6 +348,143 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
             })?;
             events.push(event);
         }
+    }
+    Ok(events)
+}
+
+/// 正式證據入口：完整性與時間覆蓋必須一起驗證。
+#[derive(serde::Deserialize)]
+pub struct CaptureIntegrityRecord {
+    pub version: u32,
+    pub session: String,
+    pub boot_id: String,
+    pub container_id: String,
+    pub container_ip: String,
+    pub processes: Vec<(u32, String)>,
+    pub started_unix_ms: u64,
+    pub checked_unix_ms: u64,
+    pub ended_unix_ms: Option<u64>,
+    pub invalid: Vec<String>,
+    pub events_sha256: Option<String>,
+    pub events_digest: Option<String>,
+}
+
+impl CaptureIntegrityRecord {
+    pub fn valid_events(
+        &self,
+        events: &[EgressHostEventRecord],
+        window: [u64; 2],
+        require_stop: bool,
+    ) -> bool {
+        self.covers(window, require_stop)
+            && self.events_digest.as_deref()
+                == Some(
+                    thala_domain::digest::Digest::of(events)
+                        .to_string()
+                        .as_str(),
+                )
+            && events.iter().all(|event| event.session == self.session)
+    }
+
+    pub fn covers(&self, window: [u64; 2], require_stop: bool) -> bool {
+        self.version == 1
+            && !self.session.is_empty()
+            && !self.boot_id.is_empty()
+            && !self.container_id.is_empty()
+            && self.container_id != "unavailable"
+            && self.container_ip.parse::<std::net::Ipv4Addr>().is_ok()
+            && !self.processes.is_empty()
+            && self
+                .processes
+                .iter()
+                .all(|(pid, start)| *pid > 0 && !start.is_empty())
+            && self.invalid.is_empty()
+            && self.started_unix_ms <= window[0]
+            && window[0] < window[1]
+            && self.checked_unix_ms >= window[1]
+            && (!require_stop || self.ended_unix_ms.is_some_and(|end| end >= window[1]))
+    }
+}
+
+pub fn load_host_events_checked(
+    dir: &Path,
+    window: [u64; 2],
+) -> io::Result<Vec<EgressHostEventRecord>> {
+    use sha2::{Digest as _, Sha256};
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "host capture 完整性或時間覆蓋不足",
+        )
+    };
+    let mut coverage = Vec::new();
+    let mut identity = None;
+    let mut paths = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort();
+    let mut events = Vec::new();
+    for path in paths {
+        if path.extension().map_or(true, |e| e != "jsonl") {
+            continue;
+        }
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(invalid());
+        }
+        let meta: CaptureIntegrityRecord =
+            serde_json::from_slice(&fs::read(format!("{}.integrity.json", path.display()))?)
+                .map_err(|_| invalid())?;
+        let range = [
+            meta.started_unix_ms,
+            meta.ended_unix_ms.ok_or_else(invalid)?,
+        ];
+        if !meta.covers(range, true)
+            || path.file_stem().and_then(|s| s.to_str()) != Some(meta.session.as_str())
+        {
+            return Err(invalid());
+        }
+        let key = (
+            meta.boot_id.clone(),
+            meta.container_id.clone(),
+            meta.container_ip.clone(),
+        );
+        if identity.as_ref().is_some_and(|previous| previous != &key) {
+            return Err(invalid());
+        }
+        identity = Some(key);
+        for source in ["conntrack", "docker0"] {
+            let stderr = format!("{}.{source}.stderr", path.display());
+            if !fs::read(&stderr)?.is_empty() || Path::new(&format!("{stderr}.pending")).exists() {
+                return Err(invalid());
+            }
+        }
+        let bytes = fs::read(&path)?;
+        let parsed = String::from_utf8(bytes.clone())
+            .map_err(|_| invalid())?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<EgressHostEventRecord>, _>>()
+            .map_err(|_| invalid())?;
+        if !meta.valid_events(&parsed, range, true) {
+            return Err(invalid());
+        }
+        events.extend(parsed);
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        if meta.events_sha256.as_deref() != Some(hash.as_str()) {
+            return Err(invalid());
+        }
+        coverage.push(range);
+    }
+    coverage.sort();
+    let mut end = window[0];
+    for range in coverage {
+        if range[0] <= end {
+            end = end.max(range[1]);
+        }
+    }
+    if window[0] >= window[1] || end < window[1] {
+        return Err(invalid());
     }
     Ok(events)
 }

@@ -2470,3 +2470,54 @@ fn s11_12_container_refresh_agents_requires_daemon_and_never_executes_in_cli() {
     );
     assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
 }
+
+#[test]
+fn m5_r101_c2_decide_rejects_stale_view_exhausted_blocked_question() {
+    use thala_domain::ids::StageId;
+    use thala_domain::next_step::{BlockedReason, Question};
+
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    for reason in [
+        BlockedReason::RetryExhausted(StageId::from("build")),
+        BlockedReason::AdversarialReviewExhausted { rounds: 8 },
+    ] {
+        // 模擬升級前或投影更新前仍保留這個問題的舊 view。
+        let mut view = fixture.view.clone();
+        view.questions = vec![Question::ResolveBlocked(reason)];
+        let connection = fixture.open_database();
+        thala_store::write::persist_derived_view(&connection, &view)
+            .expect("persist stale view with exhausted question");
+        let count = |connection: &rusqlite::Connection| -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM answer_requests", [], |row| row.get(0))
+                .unwrap()
+        };
+        let before = count(&connection);
+        let answer_path = fixture.runtime.root.path().join("approve.json");
+        fs::write(
+            &answer_path,
+            serde_json::to_vec(&thala_domain::decision::AnswerRecord::Approve).unwrap(),
+        )
+        .unwrap();
+        let rejected = common::cli::run(
+            &fixture.runtime,
+            &config,
+            &[
+                "decide",
+                "--claim",
+                fixture.claim.as_ref(),
+                "--question",
+                "0",
+                "--answer",
+                answer_path.to_str().unwrap(),
+            ],
+        )
+        .expect("run decide on exhausted question");
+        assert_eq!(rejected.status.code(), Some(3), "{rejected:?}");
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains("目前狀態不接受此回答"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&rejected.stdout).contains("已送出"));
+        assert_eq!(count(&connection), before, "no request may be persisted");
+    }
+}

@@ -640,5 +640,7 @@ mod m5_exit_repairfb_tests;
 #[cfg(test)]
 #[path = "../tests/m5_exit_repairfb/harvest_failure.rs"]
 mod m5_exit_repairfb_harvest_failure_tests;
+
+#[cfg(test)]
 #[path = "../tests/r101_fix_g/gate_selfcheck.rs"]
 mod r101_fix_g_tests;

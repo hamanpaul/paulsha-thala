@@ -44,6 +44,8 @@ pub const OBSERVATION_INTERVAL_SECS: u64 = 300;
 const GATE_ORIGIN: &str = "trial_envelope";
 
 /// 用量讀取、驗證或寫入失敗時關閉閘門的原因（I-ENV、§9.6 第 4 點：無法核算共池用量就不得派工）。
+/// resume 覆核失敗建立的 gate detail 前綴；`status` 的 fail_closed_count 與 FAIL_CLOSED_REASON 並列計入。
+const RESUME_FAIL_PREFIX: &str = "包絡 resume 覆核失敗，維持 intake 與派工關閉：";
 const FAIL_CLOSED_REASON: &str = "包絡用量無法讀取或驗證，維持 intake 與派工關閉";
 
 /// 一列包絡的試跑臂、對照臂與判定。`trial_over` 只看用量（不含帳號耗盡硬停止）。
@@ -320,8 +322,9 @@ pub(crate) fn status(
     .map_err(map_store)?;
     let (count, first, last): (u64, Option<u64>, Option<u64>) = connection.query_row(
         "SELECT count(*), min(g.opened_seq), max(coalesce(g.closed_seq,g.opened_seq)) FROM dispatch_gates g JOIN measurement_freezes f ON f.active=1
-         WHERE g.origin='trial_envelope' AND g.reason='drain' AND g.detail=?1 AND g.opened_seq>f.installed_seq",
-        [FAIL_CLOSED_REASON], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_| CliError::Store)?;
+         WHERE g.origin='trial_envelope' AND g.reason='drain'
+           AND (g.detail=?1 OR substr(g.detail,1,length(?2))=?2) AND g.opened_seq>f.installed_seq",
+        [FAIL_CLOSED_REASON, RESUME_FAIL_PREFIX], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_| CliError::Store)?;
     if count > 0 {
         text.push_str(&format!("\nfail_closed_count={count} observed_seq_range={first:?}..{last:?} duration_seconds=unknown"));
     }
@@ -392,13 +395,20 @@ pub(crate) fn resume(
         ));
     }
 
+    // R101 F5：沒有未結束的 span，也沒有任何包絡閘門時無物可恢復；只回 REFUSED，
+    // 不得寫入 gate、span 或 notification（也不先讀對照臂回報）。
+    if open.is_empty()
+        && !thala_store::write::has_open_envelope_gate(&connection).map_err(map_store)?
+    {
+        return Err(refuse("REFUSED：沒有包絡驗證失敗閘門"));
+    }
+
     if !control_group_stdin {
         ensure_gates_closed(&connection, "恢復必須經 stdin 提供對照臂回報").map_err(map_store)?;
         return Err(refuse("REFUSED：恢復必須提供 --control-group-stdin"));
     }
     let report = read_control_group_report(&mut connection, &freeze, now);
-    let control_samples =
-        close_gates_on_error(&connection, FAIL_CLOSED_REASON, report).map_err(map_store)?;
+    let control_samples = close_gates_on_resume_error(&connection, report).map_err(map_store)?;
     // 回報交易完成後取版本；resume 交易仍覆核凍結、span 與後續狀態前進。
     let expected_seq = connection
         .query_row(
@@ -425,7 +435,7 @@ pub(crate) fn resume(
             )
         },
     );
-    close_gates_on_error(&connection, FAIL_CLOSED_REASON, resumed).map_err(map_store)?;
+    close_gates_on_resume_error(&connection, resumed).map_err(map_store)?;
     let intake = if intake_closed(&connection).map_err(map_store)? {
         "closed"
     } else {
@@ -447,6 +457,22 @@ fn close_gates_on_error<T>(
         Ok(value) => Ok(value),
         Err(error) => {
             close_gates_if_frozen(conn, reason)?;
+            Err(error)
+        }
+    }
+}
+
+/// resume 覆核失敗：維持 fail-closed，detail 寫明是 resume 覆核失敗及其原因（R101 F5），
+/// 不沿用「用量無法讀取」的通用說明。
+fn close_gates_on_resume_error<T>(
+    conn: &Connection,
+    result: Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let reason = format!("{RESUME_FAIL_PREFIX}{error}");
+            close_gates_if_frozen(conn, &reason)?;
             Err(error)
         }
     }

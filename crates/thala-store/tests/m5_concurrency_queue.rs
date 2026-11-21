@@ -74,7 +74,35 @@ fn install_scoped(
     per_subscription: u32,
     model: Option<&thala_domain::authorization::AgentModel>,
 ) -> (ClaimFacts, Budget) {
+    install_scoped_bound(conn, name, repo, global, per_subscription, model, None)
+}
+
+fn install_scoped_bound(
+    conn: &Connection,
+    name: &str,
+    repo: Option<&str>,
+    global: u32,
+    per_subscription: u32,
+    model: Option<&thala_domain::authorization::AgentModel>,
+    binding: Option<&MeasurementFreezeRecord>,
+) -> (ClaimFacts, Budget) {
     let mut facts = ClaimFactsBuilder::new(name).build();
+    if let Some(binding) = binding {
+        facts.authorization.measurement_freeze = Some(binding.freeze_digest);
+        facts.claim.target_branch = binding.trial_branch.clone().into();
+        for snapshot in facts.snapshots.values_mut() {
+            if let thala_domain::snapshot::SnapshotBody::GitTargetTip(tip) = &mut snapshot.body {
+                tip.branch = binding.trial_branch.clone().into();
+                *snapshot = thala_domain::snapshot::Snapshot::new(
+                    snapshot.kind,
+                    snapshot.observed_seq,
+                    snapshot.body.clone(),
+                )
+                .unwrap();
+            }
+        }
+    }
+    let repo = repo.or(binding.map(|freeze| freeze.target_repo.as_str()));
     if let Some(repo) = repo {
         facts.claim.repo = thala_domain::ids::RepoId::from(repo);
         // 目標分支 snapshot 的 key 含 repo；派工需要同 repo 的 tip。
@@ -130,6 +158,10 @@ fn install_scoped(
         }
     }
     write_claim_facts_fixture(conn, &facts).unwrap();
+    if binding.is_some() {
+        conn.execute("INSERT INTO claim_clock VALUES (?1, 1)", [name])
+            .unwrap();
+    }
     (facts, budget)
 }
 
@@ -1296,7 +1328,7 @@ fn m5_rsv2_settle_idempotent_under_concurrent_harvest() {
 // ---- F-PAR6（§8.4 第 2 點）----
 
 fn freeze() -> MeasurementFreezeRecord {
-    MeasurementFreezeRecord {
+    let mut value = MeasurementFreezeRecord {
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),
@@ -1357,7 +1389,9 @@ fn freeze() -> MeasurementFreezeRecord {
         break_glass_event_gap_secs: 1_800,
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
-    }
+    };
+    value.freeze_digest = thala_domain::measurement::freeze_digest(&value);
+    value
 }
 
 /// 三張 claim 各一個 31 分鐘的 active job；`violation` 指定第一張 claim 的 job 缺什麼。
@@ -1367,6 +1401,7 @@ fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWi
 
 fn window_fixture(violation: Option<&str>, stage: &str, with_worktree: bool) -> Connection {
     let conn = open_in_memory().unwrap();
+    write::install_measurement_freeze(&conn, &freeze(), 1).unwrap();
     conn.execute_batch(
         "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{}', 'd', 1);
          INSERT INTO workflows(workflow_identity, kind, version, definition_json) VALUES ('par-wf', 'classify_children', 1, '{}');",
@@ -1376,10 +1411,13 @@ fn window_fixture(violation: Option<&str>, stage: &str, with_worktree: bool) -> 
         conn.execute(
             "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id,
                spec_version, workflow_identity, authorization_version, created_seq)
-             VALUES (?1, ?1, NULL, NULL, 'org/repo', 'main', 'par-spec', 1, 'par-wf', 1, 2)",
+             VALUES (?1, ?1, NULL, NULL, 'org/repo', 'm5-trial', 'par-spec', 1, 'par-wf', 1, 2)",
             [claim],
         )
         .unwrap();
+        conn.execute("INSERT INTO authorization(claim_id,version,content_json,content_digest,created_seq) VALUES (?1,1,?2,'fixture',3)", params![claim, serde_json::json!({"measurement_freeze":freeze().freeze_digest}).to_string()]).unwrap();
+        conn.execute("INSERT INTO claim_clock VALUES (?1,1)", [claim])
+            .unwrap();
         let job_id = format!("{claim}-job");
         conn.execute(
             "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
@@ -1600,7 +1638,22 @@ fn record_incident(conn: &Connection, record: &DispatchRecord, phase: &str, unix
 }
 
 fn dispatched(conn: &Connection, name: &str, repo: Option<&str>) -> (DispatchRecord, Budget) {
-    let (facts, budget) = install_scoped(conn, name, repo, 8, 8, None);
+    let binding = freeze();
+    if facts::load_active_measurement_freeze(conn)
+        .unwrap()
+        .is_none()
+    {
+        write::install_measurement_freeze(conn, &binding, 1).unwrap();
+    }
+    let (facts, budget) = install_scoped_bound(
+        conn,
+        name,
+        repo,
+        8,
+        8,
+        None,
+        repo.is_none().then_some(&binding),
+    );
     let record = record(&facts, &budget, "1");
     assert_eq!(dispatch(conn, &record), DispatchOutcome::Dispatched);
     (record, budget)

@@ -161,6 +161,18 @@ impl Iso7 {
         let suffix = claim.trim_start_matches("claim-iso7-");
         let mut facts = ClaimFactsBuilder::new(claim).build();
         facts.plan = None;
+        if claim == CLAIM_W {
+            facts.authorization.measurement_freeze = Some(window_freeze().freeze_digest);
+            facts.claim.target_branch = window_freeze().trial_branch.into();
+            for snapshot in facts.snapshots.values_mut() {
+                if let SnapshotBody::GitTargetTip(tip) = &mut snapshot.body {
+                    tip.branch = window_freeze().trial_branch.into();
+                    *snapshot =
+                        Snapshot::new(snapshot.kind, snapshot.observed_seq, snapshot.body.clone())
+                            .unwrap();
+                }
+            }
+        }
         facts.authorization.same_uid_opt_in = self.config.deployment == DeploymentKind::Local;
         facts.authorization.max_concurrent_jobs_global = 8;
         facts.authorization.max_concurrent_jobs_per_subscription = 8;
@@ -461,7 +473,19 @@ impl Iso7 {
     /// 同 repo 的旁觀 claim：一個以 store API launch 的 job，兩個 checkpoint 的乾淨探針與相同 worktree 摘要，
     /// 形成一個 0 違規、已認證的並行視窗；之後落在視窗 seq 範圍內的同 repo 事故即令其失效。
     fn open_bystander_window(&self) -> JobRef {
+        thala_store::write::install_measurement_freeze(
+            &self.connection,
+            &window_freeze(),
+            now() - 1000,
+        )
+        .unwrap();
         let job = self.install(CLAIM_W).r#ref;
+        self.connection
+            .execute(
+                "INSERT INTO claim_clock VALUES (?1, ?2)",
+                rusqlite::params![CLAIM_W, now() - 600],
+            )
+            .unwrap();
         assert!(thala_store::write::begin_launch(
             &self.connection,
             &job,
@@ -803,7 +827,7 @@ fn window_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
     };
     use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 
-    MeasurementFreezeRecord {
+    let mut value = MeasurementFreezeRecord {
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),
@@ -864,7 +888,9 @@ fn window_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
         break_glass_event_gap_secs: 1_800,
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
-    }
+    };
+    value.freeze_digest = thala_domain::measurement::freeze_digest(&value);
+    value
 }
 
 /// 拒絕點處置後的共同斷言：恰一筆事故（phase／kind）、job 留 Ready 且仍是 current、launch 中登記已清、

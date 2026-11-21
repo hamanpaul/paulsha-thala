@@ -1,12 +1,12 @@
 # M5 v7 證據相容基準（P13）
 
-新 freeze 使用 `control_group_schema_revision=m5-control-2`；歷史 v1 仍可讀，不能冒充新 v7 的完整 reviewer 證據。兩臂 builder／reviewer 的實際 raw、digest 與候選綁定須由 G5 完成後才能正式凍結。
+新 freeze 使用 `control_group_schema_revision=m5-control-2`；歷史 v1 仍可讀，不能冒充新 v7 的完整 reviewer 證據。兩臂 builder／reviewer 的實際 raw、digest 與候選綁定已由 G5（c0d7bb7）交付。
 
 升級及回滾候選都須具備 `thala.control-evidence=m5-control-2` image label 與對應 reader。SQLite schema 相同不代表證據相容；8ca66d9 不具此契約，不能直接列為 v7 的回滾候選。P13 不修改 SQLite schema、daemon protocol 或 monitor wire。
 
 升級遇既有其他來源 Drain 時拒絕；只有本次新建的 Drain 才可由本次流程解除。capture container／IP 身分改變時持續關閘，保存失效收據，不透明接續。
 
-G6 尚須完成 doctor＋rc-subset PASS 後才開派，以及保留最新量測 DB 的 image 回滾。現有 rollback-image 仍含備份還原路徑，不能當成無損回滾；證據相容檢查通過也不等於這兩項已交付。正式 v7 應等 G5～G7 與完整彩排完成。
+G6（fc6611d）已交付：升級後保持排空，doctor＋rc-subset PASS 才開派；正常 rollback-image 保留最新量測 DB、只換 image，restore-backup 僅供災難恢復。正式 v7 仍須等完整彩排完成。
 
 正式定稿前正常停止 capture；封存同一固定證據集中的 JSONL、兩份來源 stderr 與 `.integrity.json`，不得只取非空 JSONL。任何 invalid、時間缺口、hash 不符或身分漂移都保留並拒絕；舊 JSONL 不補造收據。
 

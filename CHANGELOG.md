@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 文件：規格 §5.7、§7.4 與 P13 證據相容 runbook 改寫為 G5／G6 交付後的現況（R101-F7）。
+
 - P13 增量審查修正：rc-subset 在 ci-release runtime 保留呼叫端提供的 `THALA_M5_PROD_IMAGE`，交由 driver 核對 prod flavor 與 source tree。
 
 - P13 fix-B2H／fix-B2M：停機回滾無持久維護 Drain 證明即拒絕；runtime prod 與 CI images 分開核對，驗證失敗保留 Drain。

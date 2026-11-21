@@ -5040,7 +5040,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 
 ### 5.7 試跑中的 bootstrap bug 修正（R-04；L1990；J23）
 
-> P13 追加：v7 升級／回滾候選必須支援 m5-control-2 host 證據契約；SQLite schema 相同只是必要條件。升級只解除本次建立且仍屬自己的 Drain；capture 身分或 IP 漂移時維持關閘。G6 的 rc-subset 與無損 DB 回滾仍待交付。
+> P13 追加：v7 升級／回滾候選必須支援 m5-control-2 host 證據契約；SQLite schema 相同只是必要條件。升級只解除本次建立且仍屬自己的 Drain；capture 身分或 IP 漂移時維持關閘。G6 已交付（fc6611d）：升級後保持排空，`exec doctor --strict` 與 `m5 rc-subset` 都 PASS 才開派；正常 `rollback-image` 保留最新 DB、只換 image，`restore-backup` 僅供災難恢復，不能宣稱同凍結接續。
 
 允許合併修正並 hot upgrade，但：(a) 修正走 Thala（bug claim，以 `rc_defect_added` 追加 issue，進 cohort，target＝`m5-trial`）；Thala 壞到無法建 claim → break-glass（§6.5）；(b) 每次修正掛一列介入（`ManualGitFix` 或 `DataSupplement`，依實際動作；若繞過 gate 另記 `BypassOverride`）；(c) 新 build-id 自動進報表 `rc_build_ids`；(d) **不重置 cohort、不改凍結列**；(e) 只接受相容、無 migration 的 hot switch；需 migration 的修正在試跑中一律拒絕（F-MIG9），視同新 RC → 走 §5.8 作廢重來；(f) r2（finding 21；Q-E10）：promote 後立即在新 build 重跑凍結的 `rc_subset_fixtures`（F-RC1 必要子集：C4 parity 含容器 F-CT6、F-SEC2、探針 smoke F-ISO1、取樣器 smoke F-EGR1、host 外連紀錄 smoke F-EGR8），結果寫 `docs/m5-exit/rc-subset/<build>.json`；FAIL → 停線並回滾到上一個 build；報表依 build-id 分組 cohort（`build_cohorts`），**出關要求最後一個 build 的子集 PASS**（F-RC4、F-RPT14）。
 
@@ -5171,7 +5171,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 
 ### 7.4 對照組與 pair-run（S10；Q-A5、Q-A6 (a)；Q-B9 (a)；S-11；r2：finding 11）
 
-> P13 追加：新 v7 freeze 選 m5-control-2，完整 reviewer 用量、raw digest、候選與 reviewed commit 綁定不可缺；builder／reviewer 分模型計入共用包絡。v1 reader 與封存 schema 只保留歷史相容，不替代新 v2；真正獨立 reviewer 執行與成本接線留 G5。
+> P13 追加：新 v7 freeze 選 m5-control-2，完整 reviewer 用量、raw digest、候選與 reviewed commit 綁定不可缺；builder／reviewer 分模型計入共用包絡。v1 reader 與封存 schema 只保留歷史相容，不替代新 v2；G5 已交付（c0d7bb7）：pair-run 實際執行不同模型的獨立 reviewer，reviewer 用量分別解析、計價，並納入 elapsed 與共用包絡。
 
 0. **r7（m5-owner-42）修訂**：配對改為「相鄰 issue 依大小配對」——對照臂做另一個規模相近的 issue，不重做同一題；結論只需呈現速度／完成度／品質／成本的差異方向，不要求統計顯著。實作期修訂（見 §4.15a WP6）：樣本的 `pair: CohortItemKey` 保持 Thala 臂 issue；另以 additive `control_issue: Option<u64>` 指明被配對的對照臂 issue。下列第 1 點「同一 issue」作廢，其餘（一次性容器、相同 gate、用量取自事件檔、共用包絡）照舊。
 1. **配對**：~~同一 issue 兩臂各做一次~~（已由 m5-owner-42 取代）；實作報表以 `ControlSampleRecord.pair` 作為 Thala 臂 `CohortItemKey`，有 `control_issue` 時亦以該 issue 對應到 Thala item；不從 `notes` 首行猜 issue。Thala 臂的結果才 merge 到 `m5-trial`。r2：對照臂在一次性容器內走與 Thala 臂**相同的整合 gate**，並在 scratch clone 以相同 merge strategy 本機 merge（`scratch_merged`，不推送、不進受管 repo），再由同一獨立 reviewer 模型複驗（比照 L2437）；X7 的 merge 成功率以 Thala 臂 `merged_first_claim` 對對照臂 `scratch_merged`，口徑對稱（實作期修訂，見 §4.15a WP6）。

@@ -90,7 +90,7 @@ ctl() {{
 '''
 
 
-class Chain(unittest.TestCase):
+class HostCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -134,6 +134,8 @@ class Chain(unittest.TestCase):
         return subprocess.run(['python3', str(CTL / 'capture-integrity.py'), 'verify',
                                str(self.egress / f'{session}.jsonl')]).returncode == 0
 
+
+class Chain(HostCase):
     # ---- 1. active capture: seal old, start new on the new container, write the chain record ----
     def check_chained(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -276,6 +278,58 @@ class Chain(unittest.TestCase):
         self.assertEqual(result.returncode, 3)
         self.assertIn('缺少 active capture', result.stdout)
         self.assertNotIn('docker stop', self.calls())
+
+
+class Verdict(HostCase):
+    """`m5 egress-verdict --session <last>` follows the chain records and hands every session to the CLI."""
+
+    def run_verdict(self, session='S2'):
+        # docker exec -i: keep what the container CLI would read on stdin.
+        body = (
+            'docker() { if [[ "$1" == exec ]]; then cat > "$R/stdin.json"; echo ok; return 100; fi; '
+            'echo "docker $*" >> "$R/calls"; case "$*" in *"{{.Id}}"*) cat "$R/cid";; *) return 0;; esac; }\n'
+            f'thala_ctl_egress_verdict --session {session}'
+        )
+        return self.bash('upgrade-image.sh', body)
+
+    def chained_host(self):
+        self.start_capture()
+        self.assertEqual(self.upgrade().returncode, 0)
+        # Seal the second session too, as T4 does before finalization.
+        stop = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_stop')
+        self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
+        self.assertTrue(self.verify('S2'))
+
+    def test_chain_is_delivered_oldest_first_with_links(self):
+        self.chained_host()
+        result = self.run_verdict()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sent = json.loads((self.root / 'stdin.json').read_text())
+        self.assertEqual(sent['session'], 'S2')
+        self.assertEqual([part['session'] for part in sent['previous']], ['S1'])
+        self.assertNotIn('link', sent['previous'][0])
+        self.assertEqual(sent['link']['previous_session'], 'S1')
+        self.assertEqual(sent['integrity']['container_id'], 'new-container')
+        self.assertEqual(sent['previous'][0]['integrity']['container_id'], 'old-container')
+
+    def test_invalid_earlier_session_sends_no_evidence(self):
+        self.chained_host()
+        path = self.egress / 'S1.jsonl.integrity.json'
+        receipt = json.loads(path.read_text())
+        receipt['invalid'] = ['capture identity changed']
+        path.write_text(json.dumps(receipt))
+        self.assertEqual(self.run_verdict().returncode, 0)
+        sent = json.loads((self.root / 'stdin.json').read_text())
+        self.assertEqual((sent['events'], sent['integrity']), ([], None))
+        self.assertNotIn('previous', sent)
+
+    def test_single_session_request_shape_is_unchanged(self):
+        self.start_capture()
+        stop = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_stop')
+        self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
+        self.assertEqual(self.run_verdict('S1').returncode, 0)
+        sent = json.loads((self.root / 'stdin.json').read_text())
+        self.assertEqual(sorted(sent), ['events', 'integrity', 'session'])
 
 
 class Finalize(unittest.TestCase):

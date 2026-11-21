@@ -877,27 +877,71 @@ thala_ctl_egress_verdict() {
     return 0
   fi
   [[ $# -eq 2 && "${1:-}" == --session ]] || thala_ctl_usage 'egress-verdict 需要 --session <id>'
-  local session="$2" input out='' status=0 complete=true
+  local session="$2" input out='' status=0 complete=true chain_session
+  local -a chain_sessions=()
   [[ "$session" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] || thala_ctl_usage 'session 格式不安全'
   thala_ctl_require THALA_HOST_ROOT
-  thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" || complete=false
-  input="$(python3 - "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" "$complete" <<'PY'
+  # R101-F15：沿串接紀錄（<session>.jsonl.chain.json）往回找出同一凍結的所有 session（新到舊）。
+  # 沒有串接紀錄時只有 <session> 自己，請求形狀與舊版完全相同。
+  mapfile -t chain_sessions < <(python3 - "$THALA_HOST_ROOT/audit/egress" "$session" <<'PY'
+import json, re, sys
+from pathlib import Path
+directory, session = Path(sys.argv[1]), sys.argv[2]
+seen = []
+while True:
+    if session in seen or len(seen) > 32 or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', session):
+        print('!')
+        break
+    seen.append(session)
+    print(session)
+    link = directory / f'{session}.jsonl.chain.json'
+    if not link.is_file():
+        break
+    try:
+        session = json.loads(link.read_text())['previous_session']
+    except (OSError, ValueError, KeyError, TypeError):
+        print('!')
+        break
+PY
+)
+  for chain_session in "${chain_sessions[@]}"; do
+    [[ "$chain_session" != '!' ]] || { complete=false; continue; }
+    thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$chain_session.jsonl" "$chain_session" || complete=false
+  done
+  input="$(python3 - "$THALA_HOST_ROOT/audit/egress" "$complete" "${chain_sessions[@]}" <<'PY'
 import json, sys
 from pathlib import Path
-path, session = Path(sys.argv[1]), sys.argv[2]
+directory, complete, names = Path(sys.argv[1]), sys.argv[2] == 'true', sys.argv[3:]
+session = names[0]
 try:
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        text = ''
-    events = [json.loads(line) for line in text.splitlines() if line.strip()]
-    if any(not isinstance(event, dict) or event.get('session') != session for event in events):
-        raise ValueError('session mismatch')
+    def load(name):
+        path = directory / f'{name}.jsonl'
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            text = ''
+        events = [json.loads(line) for line in text.splitlines() if line.strip()]
+        if any(not isinstance(event, dict) or event.get('session') != name for event in events):
+            raise ValueError('session mismatch')
+        part = {'session': name, 'events': events}
+        if complete:
+            part['integrity'] = json.loads(Path(str(path) + '.integrity.json').read_text())
+            link = Path(str(path) + '.chain.json')
+            if link.is_file():
+                part['link'] = json.loads(link.read_text())
+        return part
+    parts = [load(name) for name in reversed(names) if name != '!']
+    last = parts[-1]
     # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
-    if sys.argv[3] != 'true':
-        events = []
-    integrity = json.loads(Path(str(path) + '.integrity.json').read_text()) if sys.argv[3] == 'true' else None
-    print(json.dumps({'session': session, 'events': events, 'integrity': integrity}))
+    if not complete:
+        payload = {'session': session, 'events': [], 'integrity': None}
+    else:
+        payload = {'session': session, 'events': last['events'], 'integrity': last['integrity']}
+        if 'link' in last:
+            payload['link'] = last['link']
+        if len(parts) > 1:
+            payload['previous'] = [{k: v for k, v in part.items()} for part in parts[:-1]]
+    print(json.dumps(payload))
 except (OSError, UnicodeError, ValueError) as error:
     print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
     sys.exit(4)

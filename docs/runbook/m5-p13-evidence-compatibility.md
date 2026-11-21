@@ -22,4 +22,4 @@ pair-run：設定 `THALA_M5_EVIDENCE_DIR`、`THALA_M5_FROZEN_IMAGE=sha256:...`�
 
 定稿：`THALA_M5_EVIDENCE_DIR` 指向 evidence branch checkout 內的 evidence 目錄（可為子目錄），owner 簽註檔為 `signoffs.json`。私有 raw 必須在同層 `<evidence>.private-raw/`，host audit 下有 ops 與已正常停止的完整 capture。設定尚不存在的 `THALA_M5_FINAL_OUT`，執行 `m5 finalize`。wrapper 保留作者歷史、不新增 owner commit，完整掃描及 manifest 讀回成功後才建立交付目錄。需要 Docker cp／exec，這次沙箱未實跑。
 
-新 v7 `command_map` 明列 `rollback-image` → `manual_git_fix`、`exec refresh` → `manual_retry`、`m5 finalize`／`m5 rc-subset` → 空 kinds（唯讀量測及輸出）；`exec trial envelope resume` → `manual_retry`、`upgrade-image` → `manual_git_fix`、內部 `up` → `manual_retry` 維持。旗標需依實際 argv 記錄。不可拿更新配套重新解讀舊 freeze 的 op。
+新 v7 `command_map` 明列 `rollback-image` → `manual_git_fix`、`exec refresh`（不帶旗標的後備列）→ `manual_retry`、`exec refresh --forge` → 空 kinds（follow-up 讀回與限流探測的營運動作；最具體的旗標匹配優先）、`m5 finalize`／`m5 rc-subset` → 空 kinds（唯讀量測及輸出）；`exec trial envelope resume` → `manual_retry`、`upgrade-image` → `manual_git_fix`、內部 `up` → `manual_retry` 維持。旗標需依實際 argv 記錄。不可拿更新配套重新解讀舊 freeze 的 op。

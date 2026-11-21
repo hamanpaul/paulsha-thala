@@ -414,7 +414,7 @@ impl CaptureIntegrityRecord {
 /// 讀到的 Drain 狀態線索，不參與判定。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CaptureChainLink {
+pub struct CaptureChainRecord {
     pub version: u32,
     pub reason: String,
     pub previous_session: String,
@@ -428,7 +428,7 @@ pub struct CaptureChainLink {
     pub recorded_unix_ms: u64,
 }
 
-impl CaptureChainLink {
+impl CaptureChainRecord {
     /// 紀錄必須與兩份收據逐值相符；兩段都正常結束且 valid、同一 boot；空檔 `[prev_end, next_start]`
     /// 由 `gap_proven` 證明。任何一項不成立都不得接續。
     pub fn joins(
@@ -457,19 +457,19 @@ impl CaptureChainLink {
 }
 
 /// R101-F15：經 stdin 交付的一段 session（`trial egress-verdict` 的串接輸入）。
-pub struct CaptureChainPart<'a> {
+pub struct CaptureChainView<'a> {
     pub session: &'a str,
     pub events: &'a [EgressHostEventRecord],
     pub integrity: &'a CaptureIntegrityRecord,
     /// 與前一段的串接紀錄；第一段必須沒有，其後每段都必須有。
-    pub link: Option<&'a CaptureChainLink>,
+    pub link: Option<&'a CaptureChainRecord>,
 }
 
 /// R101-F15：由舊到新的多段 session 是否構成一份完整、可用於判定的證據。每段的收據與事件摘要都要吻合；
 /// 非最後一段必須已正常結束；相鄰兩段由串接紀錄＋ `gap_proven`（DB 排空證明）接起來；第一段涵蓋
 /// `window` 起點，最後一段的最新有效觀察涵蓋 `window` 終點。單段不走這裡。
 pub fn capture_chain_valid(
-    parts: &[CaptureChainPart<'_>],
+    parts: &[CaptureChainView<'_>],
     window: [u64; 2],
     gap_proven: &dyn Fn(u64, u64) -> bool,
 ) -> bool {
@@ -616,7 +616,7 @@ fn load_host_events_inner(
     struct Loaded {
         meta: CaptureIntegrityRecord,
         range: [u64; 2],
-        link: Option<CaptureChainLink>,
+        link: Option<CaptureChainRecord>,
     }
     let mut loaded = Vec::new();
     let mut paths = fs::read_dir(dir)?
@@ -668,7 +668,7 @@ fn load_host_events_inner(
         let link_path = format!("{}.chain.json", path.display());
         let link = match fs::symlink_metadata(&link_path) {
             Ok(kind) if kind.is_file() => Some(
-                serde_json::from_slice::<CaptureChainLink>(&fs::read(&link_path)?)
+                serde_json::from_slice::<CaptureChainRecord>(&fs::read(&link_path)?)
                     .map_err(|_| invalid())?,
             ),
             Ok(_) => return Err(invalid()),

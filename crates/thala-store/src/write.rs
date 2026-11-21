@@ -470,14 +470,6 @@ pub fn set_dispatch_gate_tx(
             )?;
         }
     }
-    if open && origin == "upgrade" {
-        let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason=?1 AND closed_seq IS NULL AND origin<>?2)", params![enum_tag(&reason)?, origin], |r| r.get(0))?;
-        if conflict {
-            return Err(StoreError::InvalidData(
-                "REFUSED：Drain 來源衝突，保留既有閘門".into(),
-            ));
-        }
-    }
     let reason_tag = enum_tag(&reason)?;
     let current: Option<String> = tx
         .query_row(

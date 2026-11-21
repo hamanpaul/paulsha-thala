@@ -1220,6 +1220,7 @@ exec)
   if [[ "$*" == *'doctor --json'* ]]; then
     echo '{"entries":[{"kind":"release_rolled_back","detail":"Core health timeout or build mismatch"}]}'; exit 0
   fi
+  if [[ "$*" == *'drain --reason upgrade'* ]]; then echo 'opened=true'; fi
   echo OK;;
 *) echo OK;;
 esac
@@ -1231,6 +1232,7 @@ set -eu
 printf 'docker %s\\n' "$*" >> "$TRACE"
 case "$1" in
 image)
+  if [[ "$*" == *thala.control-evidence* && "$BAD_LABELS" != 1 ]]; then echo m5-control-2; exit 0; fi
   if [[ "$BAD_LABELS" == 1 ]]; then echo '{}'; else
     echo '{"org.opencontainers.image.revision":"0123456789012345678901234567890123456789","thala.daemon-protocol":"1","thala.schema-range":"5..=5","thala.monitor-wire":"2","thala.flavor":"ci-release"}'
   fi;;

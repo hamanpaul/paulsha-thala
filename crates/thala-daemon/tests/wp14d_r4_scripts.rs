@@ -19,6 +19,7 @@ if a[0]=='inspect':
     elif 'Running' in fmt: print('false' if (root/'stopped').exists() else 'true')
     else: print('old:image')
 elif a[0]=='image':
+    if 'thala.control-evidence' in ' '.join(a): print('m5-control-2'); sys.exit(0)
     print(json.dumps({'org.opencontainers.image.revision':'ab'*20, 'thala.flavor':'prod',
         'thala.daemon-protocol':'1', 'thala.monitor-wire':'2', 'thala.schema-range':'5..=5'}))
 elif a[0]=='volume': print('r4-run')
@@ -57,6 +58,7 @@ if os.environ['FAIL']==key:
     sys.exit(int(os.environ['FAIL_RC']))
 if key=='volume-key': print('OK volume_set=r4-key state=complete'); sys.exit(0)
 if key=='up': (root/'thala-runtime').write_text('replacement')
+if key=='drain': print('opened=true')
 print('OK inner succeeded'); print('diagnostic-tail')
 "#;
 
@@ -197,7 +199,7 @@ fn s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_
         let (root, output) = run("upgrade-image", "doctor", 4, dispatcher);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("thala-ctl rollback-image old:image --accept-loss"),
+            stdout.contains("thala-ctl rollback-image old:image"),
             "{output:?}"
         );
         assert!(
@@ -220,8 +222,11 @@ fn s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion() 
     for dispatcher in [false, true] {
         let (_, output) = run("upgrade-image", "backup", 4, dispatcher);
         assert_conclusion(&output, 4, "FAILED ");
-        let (_, output) = run("rollback-image", "restore", 3, dispatcher);
-        assert_conclusion(&output, 3, "REFUSED ");
+        let (root, output) = run("rollback-image", "restore", 3, dispatcher);
+        // P13 normal image rollback never invokes disaster restore, even when it would fail.
+        assert_conclusion(&output, 0, "OK ");
+        let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(!calls.contains("restore-backup"), "{calls}");
     }
 }
 

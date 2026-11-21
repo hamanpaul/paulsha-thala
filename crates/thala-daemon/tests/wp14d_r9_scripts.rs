@@ -22,6 +22,7 @@ if a[0] == 'inspect':
     else:
         print('true')
 elif a[:2] == ['image', 'inspect']:
+    if 'thala.control-evidence' in ' '.join(a): print('m5-control-2'); sys.exit(0)
     print(json.dumps({
         'org.opencontainers.image.revision': 'ab' * 20,
         'thala.flavor': 'prod',
@@ -42,7 +43,9 @@ else:
 const CTL: &str = r##"#!/usr/bin/env python3
 import os, sys
 a = sys.argv[1:]
-if a[0] in ('disk-guard', 'preflight'):
+if a[:4] == ['exec', 'trial', 'freeze', 'status']:
+    print('OK no active freeze')
+elif a[0] in ('disk-guard', 'preflight'):
     print('OK fixture check')
 elif a[:4] == ['exec', 'drain', '--reason', 'upgrade']:
     print('OK drain complete')
@@ -135,7 +138,7 @@ fn s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report(
     let stdout = assert_single_first_line_verdict(&output, 4, "FAILED 新 image doctor 檢查未通過");
     let first = stdout.lines().next().unwrap();
     assert!(
-        first.contains("thala-ctl rollback-image old:image --accept-loss"),
+        first.contains("thala-ctl rollback-image old:image"),
         "{stdout}"
     );
     assert!(

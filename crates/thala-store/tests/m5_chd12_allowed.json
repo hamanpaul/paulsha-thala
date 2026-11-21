@@ -1847,6 +1847,51 @@
         "source": "ruling",
         "locator": "authorized_by=編排者整合修正包 2026-11-17（WP20, 9e50130191c6a537d8fc138af200601a87fc16a7）；M5 出關審查 A-02、§13.5 第71列：測試環境補假 docker 與不存在的 THALA_CONTAINER，並新增不得連到 thala-runtime 的斷言；既有斷言與期望不變；分類(a)；collection=[[[[\"crates/thala-daemon/tests/wp14d_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]],[[[\"crates/thala-daemon/tests/wp14d_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]]]"
       }
+    },
+    {
+      "path": "crates/thala-daemon/tests/wp14d_r4_scripts.rs",
+      "unit": "s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion",
+      "candidate_path": "crates/thala-daemon/tests/wp14d_r4_scripts.rs",
+      "candidate_unit": "s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion",
+      "kinds": [
+        "expectation"
+      ],
+      "before_tokens": "# [ test ] fn s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion ( ) { for dispatcher in [ false , true ] { let ( _ , output ) = run ( \"upgrade-image\" , \"backup\" , 4 , dispatcher ) ; assert_conclusion ( & output , 4 , \"FAILED \" ) ; let ( _ , output ) = run ( \"rollback-image\" , \"restore\" , 3 , dispatcher ) ; assert_conclusion ( & output , 3 , \"REFUSED \" ) ; } }",
+      "after_tokens": "# [ test ] fn s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion ( ) { for dispatcher in [ false , true ] { let ( _ , output ) = run ( \"upgrade-image\" , \"backup\" , 4 , dispatcher ) ; assert_conclusion ( & output , 4 , \"FAILED \" ) ; let ( root , output ) = run ( \"rollback-image\" , \"restore\" , 3 , dispatcher ) ; assert_conclusion ( & output , 0 , \"OK \" ) ; let calls = fs : : read_to_string ( root . path ( ) . join ( \"calls\" ) ) . unwrap ( ) ; assert ! ( ! calls . contains ( \"restore-backup\" ) , \"{calls}\" ) ; } }",
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=編排者 2026-11-21 P13 完整 gate 回歸修正；docs/m5-spec.md P13 完整 gate 回歸修正與 F-CHD12 登記；WP14d 正常 image rollback 保留最新 DB、不需 --accept-loss，保留 doctor／首行／不開派斷言；P13 G6 introducing commit fc6611d1060db85968b1339697536d68abd7b6a2；collection=[[[[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]],[[[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]]]"
+      }
+    },
+    {
+      "path": "crates/thala-daemon/tests/wp14d_r4_scripts.rs",
+      "unit": "s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_reopening",
+      "candidate_path": "crates/thala-daemon/tests/wp14d_r4_scripts.rs",
+      "candidate_unit": "s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_reopening",
+      "kinds": [
+        "expectation"
+      ],
+      "before_tokens": "# [ test ] fn s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_reopening ( ) { for dispatcher in [ false , true ] { let ( root , output ) = run ( \"upgrade-image\" , \"doctor\" , 4 , dispatcher ) ; let stdout = String : : from_utf8_lossy ( & output . stdout ) ; assert ! ( stdout . contains ( \"thala-ctl rollback-image old:image --accept-loss\" ) , \"{output:?}\" ) ; assert ! ( stdout . contains ( \"重試\" ) & & stdout . contains ( \"備份=\" ) , \"{output:?}\" ) ; assert ! ( stdout . contains ( \"fixture-error\" ) | | String : : from_utf8_lossy ( & output . stderr ) . contains ( \"fixture-error\" ) , \"read-only doctor report lost: {output:?}\" ) ; let calls = fs : : read_to_string ( root . path ( ) . join ( \"calls\" ) ) . unwrap ( ) ; assert ! ( ! calls . contains ( \"drain --reopen\" ) , \"{calls}\" ) ; assert_conclusion ( & output , 4 , \"FAILED \" ) ; } }",
+      "after_tokens": "# [ test ] fn s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_reopening ( ) { for dispatcher in [ false , true ] { let ( root , output ) = run ( \"upgrade-image\" , \"doctor\" , 4 , dispatcher ) ; let stdout = String : : from_utf8_lossy ( & output . stdout ) ; assert ! ( stdout . contains ( \"thala-ctl rollback-image old:image\" ) , \"{output:?}\" ) ; assert ! ( stdout . contains ( \"重試\" ) & & stdout . contains ( \"備份=\" ) , \"{output:?}\" ) ; assert ! ( stdout . contains ( \"fixture-error\" ) | | String : : from_utf8_lossy ( & output . stderr ) . contains ( \"fixture-error\" ) , \"read-only doctor report lost: {output:?}\" ) ; let calls = fs : : read_to_string ( root . path ( ) . join ( \"calls\" ) ) . unwrap ( ) ; assert ! ( ! calls . contains ( \"drain --reopen\" ) , \"{calls}\" ) ; assert_conclusion ( & output , 4 , \"FAILED \" ) ; } }",
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=編排者 2026-11-21 P13 完整 gate 回歸修正；docs/m5-spec.md P13 完整 gate 回歸修正與 F-CHD12 登記；WP14d 正常 image rollback 保留最新 DB、不需 --accept-loss，保留 doctor／首行／不開派斷言；P13 G6 introducing commit fc6611d1060db85968b1339697536d68abd7b6a2；collection=[[[[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]],[[[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r4_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]]]"
+      }
+    },
+    {
+      "path": "crates/thala-daemon/tests/wp14d_r9_scripts.rs",
+      "unit": "s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report",
+      "candidate_path": "crates/thala-daemon/tests/wp14d_r9_scripts.rs",
+      "candidate_unit": "s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report",
+      "kinds": [
+        "expectation"
+      ],
+      "before_tokens": "# [ test ] fn s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report ( ) { let ( _root , output ) = run_with ( & [ \"upgrade-image\" , \"new:image\" ] , DOCKER , Some ( CTL ) ) ; let stdout = assert_single_first_line_verdict ( & output , 4 , \"FAILED 新 image doctor 檢查未通過\" ) ; let first = stdout . lines ( ) . next ( ) . unwrap ( ) ; assert ! ( first . contains ( \"thala-ctl rollback-image old:image --accept-loss\" ) , \"{stdout}\" ) ; assert ! ( stdout . contains ( \"\\n    doctor report from fixture\" ) , \"{stdout}\" ) ; assert ! ( String : : from_utf8_lossy ( & output . stderr ) . is_empty ( ) , \"{output:?}\" ) ; }",
+      "after_tokens": "# [ test ] fn s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report ( ) { let ( _root , output ) = run_with ( & [ \"upgrade-image\" , \"new:image\" ] , DOCKER , Some ( CTL ) ) ; let stdout = assert_single_first_line_verdict ( & output , 4 , \"FAILED 新 image doctor 檢查未通過\" ) ; let first = stdout . lines ( ) . next ( ) . unwrap ( ) ; assert ! ( first . contains ( \"thala-ctl rollback-image old:image\" ) , \"{stdout}\" ) ; assert ! ( stdout . contains ( \"\\n    doctor report from fixture\" ) , \"{stdout}\" ) ; assert ! ( String : : from_utf8_lossy ( & output . stderr ) . is_empty ( ) , \"{output:?}\" ) ; }",
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=編排者 2026-11-21 P13 完整 gate 回歸修正；docs/m5-spec.md P13 完整 gate 回歸修正與 F-CHD12 登記；WP14d 正常 image rollback 保留最新 DB、不需 --accept-loss，保留 doctor／首行／不開派斷言；P13 G6 introducing commit fc6611d1060db85968b1339697536d68abd7b6a2；collection=[[[[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]],[[[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]]]"
+      }
     }
   ],
   "pending_owner_review": [

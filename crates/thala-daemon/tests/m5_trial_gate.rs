@@ -10457,3 +10457,99 @@ fn p13_operator_drain_cannot_bypass_pending_envelope_review() {
         &thala_store::facts::load_dispatch_gates(&conn).unwrap()
     ));
 }
+
+/// R101 F5：所有會被「恢復被拒」誤寫的持久列的快照（gate、span、notification、facts 序號）。
+fn resume_write_snapshot(conn: &Connection) -> String {
+    let gates: i64 = conn
+        .query_row("SELECT count(*) FROM dispatch_gates", [], |r| r.get(0))
+        .unwrap();
+    let notifications: i64 = conn
+        .query_row("SELECT count(*) FROM notifications", [], |r| r.get(0))
+        .unwrap();
+    let facts_next: i64 = conn
+        .query_row("SELECT next FROM sequence WHERE name = 'facts'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    format!(
+        "{:?}",
+        (gates, suspension_rows(conn), notifications, facts_next)
+    )
+}
+
+#[test]
+fn r101_f5_resume_without_any_gate_is_refused_and_writes_nothing() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    install_freeze_direct(&site, &bundle.freeze);
+    let before = resume_write_snapshot(&site_connection(&site));
+    for samples_stdin in [true, false] {
+        let output = if samples_stdin {
+            run_envelope_report(&site, &["envelope", "resume", "--note", "沒有 gate"], &[])
+        } else {
+            run_envelope(&site, &["envelope", "resume", "--note", "沒有 gate"])
+        };
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = envelope_stderr(&output);
+        assert!(stderr.contains("沒有包絡驗證失敗閘門"), "{stderr}");
+        let conn = site_connection(&site);
+        assert_eq!(
+            resume_write_snapshot(&conn),
+            before,
+            "被拒的 resume 不得寫入任何資料"
+        );
+        assert!(!intake_closed(&conn));
+        assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+    }
+}
+
+#[test]
+fn r101_f5_resume_review_failure_keeps_gates_closed_and_states_reason() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    install_freeze_direct(&site, &bundle.freeze);
+    // 只有一道包絡 Drain gate（無 span）：有 gate 可恢復，覆核會因回報無法解析而失敗。
+    thala_store::write::set_dispatch_gate(
+        &site_connection(&site),
+        DispatchGateReason::Drain,
+        "trial_envelope",
+        "既有包絡閘門",
+        true,
+    )
+    .unwrap();
+    let output = run_envelope_stdin(
+        &site,
+        &[
+            "envelope",
+            "resume",
+            "--note",
+            "覆核會失敗",
+            "--control-group-stdin",
+        ],
+        "not json",
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let conn = site_connection(&site);
+    assert!(intake_closed(&conn), "覆核失敗須維持 intake 關閉");
+    let details: Vec<String> = conn
+        .prepare("SELECT detail FROM dispatch_gates WHERE origin='trial_envelope' AND closed_seq IS NULL")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(!details.is_empty());
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("resume 覆核失敗")),
+        "detail 須寫明 resume 覆核失敗及原因：{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .all(|detail| !detail.contains("用量無法讀取或驗證")),
+        "不得沿用誤導的通用說明：{details:?}"
+    );
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+}

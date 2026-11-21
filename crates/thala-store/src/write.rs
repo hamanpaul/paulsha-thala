@@ -376,6 +376,12 @@ pub fn set_dispatch_gate_with_refresh(
 // Stored in existing gate detail so independent stop intents survive the one-open-reason index.
 const ENVELOPE_PENDING: &str = "\ntrial_envelope_pending_review";
 
+/// 唯讀：是否有任何開啟中的包絡閘門（origin trial_envelope 或帶待覆核標記）。
+/// `trial envelope resume` 在沒有 span 時以此判定是否有可恢復的對象（R101 F5）。
+pub fn has_open_envelope_gate(connection: &rusqlite::Connection) -> Result<bool, StoreError> {
+    envelope_review_pending(connection)
+}
+
 pub(super) fn envelope_review_pending(
     connection: &rusqlite::Connection,
 ) -> Result<bool, StoreError> {
@@ -4916,15 +4922,22 @@ fn close_terminal_release_gates(
     if state == PromotionStateKind::Healthy {
         // J8 keeps dispatch blocked through doctor --strict. Only the host's
         // subsequent drain --reopen may close an upgrade Drain gate.
-        let origin: Option<String> = tx
-            .query_row(
+        // R101 F3：Healthy 只解除 release 流程自己建立的 Drain（origin='release'）。
+        // trial_envelope、upgrade、operator、host-disk、down 等其他來源一律保留；
+        // 帶包絡待覆核標記的 gate 只能經 trial envelope resume 解除。
+        // 任一包絡閘門仍開著時（含只開 IntakeClosed 的情形）一併保留，不讓 promotion 失敗。
+        let own: Option<String> = if envelope_review_pending(tx)? {
+            None
+        } else {
+            tx.query_row(
                 "SELECT origin FROM dispatch_gates
-                 WHERE reason = 'drain' AND origin <> 'upgrade' AND closed_seq IS NULL",
+                 WHERE reason = 'drain' AND origin = 'release' AND closed_seq IS NULL",
                 [],
                 |row| row.get(0),
             )
-            .optional()?;
-        if let Some(origin) = origin {
+            .optional()?
+        };
+        if let Some(origin) = own {
             close_dispatch_gate_origin_tx(
                 tx,
                 thala_domain::release::DispatchGateReason::Drain,
@@ -9499,6 +9512,144 @@ mod release_promotion_backup_tests {
             );
             assert_eq!(gate_notifications(&connection), notifications);
         }
+    }
+
+    /// R101 F3：把一道 Drain 與（可選）包絡待覆核標記備妥後，走完 Healthy promotion。
+    fn healthy_with_open_drain(
+        connection: &rusqlite::Connection,
+        id: &str,
+        origin: &str,
+        envelope_marker: bool,
+    ) {
+        release(connection, &format!("{id}-from"), 6);
+        release(connection, &format!("{id}-to"), 6);
+        let promotion = insert_release_promotion(
+            connection,
+            &requested(id, Some(&format!("{id}-from")), &format!("{id}-to")),
+        )
+        .unwrap();
+        set_dispatch_gate(connection, DispatchGateReason::Drain, origin, "open", true).unwrap();
+        if envelope_marker {
+            // 包絡閘門與既有 Drain 同 reason：標記併入既有 detail，不另開第二道。
+            set_dispatch_gate(
+                connection,
+                DispatchGateReason::Drain,
+                "trial_envelope",
+                "envelope",
+                true,
+            )
+            .unwrap();
+        }
+        set_dispatch_gate(
+            connection,
+            DispatchGateReason::ReleaseSwitch,
+            "release",
+            "open",
+            true,
+        )
+        .unwrap();
+        for event in [
+            PromotionEvent::CurrentSwitched,
+            PromotionEvent::CoreHealthy { build: None },
+        ] {
+            advance_release_promotion(connection, &promotion.id, &event, None).unwrap();
+        }
+        assert_eq!(state_of(connection, id), "healthy");
+    }
+
+    fn open_drain_origins(connection: &rusqlite::Connection) -> Vec<String> {
+        let mut statement = connection
+            .prepare(
+                "SELECT origin FROM dispatch_gates
+                 WHERE reason = 'drain' AND closed_seq IS NULL ORDER BY gate_id",
+            )
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    #[test]
+    fn r101_f3_healthy_promotion_keeps_every_foreign_drain_open() {
+        for origin in [
+            "trial_envelope",
+            "operator",
+            "host-disk",
+            "down",
+            "upgrade",
+            "daemon",
+            "core-provider-throttle",
+        ] {
+            let connection = database();
+            healthy_with_open_drain(&connection, "f3-foreign", origin, false);
+            assert_eq!(
+                open_drain_origins(&connection),
+                vec![origin.to_owned()],
+                "Healthy 不得解除非 release 來源的 Drain：{origin}"
+            );
+            let gates = crate::facts::load_dispatch_gates(&connection).unwrap();
+            assert!(gates
+                .iter()
+                .all(|gate| gate.reason != DispatchGateReason::ReleaseSwitch
+                    || gate.closed_seq.is_some()));
+        }
+    }
+
+    #[test]
+    fn r101_f3_healthy_promotion_closes_its_own_release_drain() {
+        let connection = database();
+        healthy_with_open_drain(&connection, "f3-own", "release", false);
+        assert!(open_drain_origins(&connection).is_empty());
+    }
+
+    #[test]
+    fn r101_f3_release_drain_with_envelope_pending_marker_survives_healthy() {
+        let connection = database();
+        healthy_with_open_drain(&connection, "f3-marker", "release", true);
+        assert_eq!(open_drain_origins(&connection), vec!["release".to_owned()]);
+        let detail: String = connection
+            .query_row(
+                "SELECT detail FROM dispatch_gates WHERE reason='drain' AND closed_seq IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(detail.contains(ENVELOPE_PENDING), "{detail:?}");
+    }
+
+    #[test]
+    fn r101_f3_release_drain_with_envelope_intake_gate_survives_healthy() {
+        let connection = database();
+        release(&connection, "f3-in-from", 6);
+        release(&connection, "f3-in-to", 6);
+        let promotion = insert_release_promotion(
+            &connection,
+            &requested("f3-intake", Some("f3-in-from"), "f3-in-to"),
+        )
+        .unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::Drain,
+            "release",
+            "open",
+            true,
+        )
+        .unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::IntakeClosed,
+            "trial_envelope",
+            "envelope",
+            true,
+        )
+        .unwrap();
+        for event in [
+            PromotionEvent::CurrentSwitched,
+            PromotionEvent::CoreHealthy { build: None },
+        ] {
+            advance_release_promotion(&connection, &promotion.id, &event, None).unwrap();
+        }
+        assert_eq!(state_of(&connection, "f3-intake"), "healthy");
+        assert_eq!(open_drain_origins(&connection), vec!["release".to_owned()]);
     }
 
     #[test]

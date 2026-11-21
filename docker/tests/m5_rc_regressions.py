@@ -1402,5 +1402,97 @@ class RootHostAuditIsolationRegressions(unittest.TestCase):
             )
 
 
+class P13RuntimeImageRegressions(unittest.TestCase):
+    def test_upgrade_and_rollback_prod_use_real_flavor_and_build_checks(self):
+        for command in ('upgrade-image', 'rollback-image'):
+            for fault in ('', 'prod-tree', 'release-flavor', 'test-tree', 'missing-release', 'ci-runtime', 'runtime-id'):
+                with self.subTest(command=command, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    tree = 'a' * 40
+                    images = {}
+                    for i, (name, flavor) in enumerate((('runtime', 'prod'), ('release', 'ci-release'), ('test', 'ci-test')), 1):
+                        labels = {'thala.flavor': flavor, 'org.opencontainers.image.revision': tree,
+                                  'thala.control-evidence': 'm5-control-2', 'thala.daemon-protocol': '1',
+                                  'thala.monitor-wire': '1', 'thala.schema-range': '1..=9'}
+                        if name == 'runtime' and fault == 'ci-runtime': labels['thala.flavor'] = 'ci-release'
+                        if fault == name + '-tree': labels['org.opencontainers.image.revision'] = 'b' * 40
+                        if name == 'runtime' and fault == 'prod-tree': labels['org.opencontainers.image.revision'] = 'b' * 40
+                        if fault == name + '-flavor': labels['thala.flavor'] = 'prod'
+                        record = {'Id': 'sha256:' + str(i) * 64, 'Config': {'Labels': labels}}
+                        images[name] = record
+                        images[record['Id']] = record
+                    (root/'images.json').write_text(json.dumps(images))
+                    (root/'image-upgrade.json').write_text(json.dumps({'previous_image': 'runtime', 'backup': 'before.sqlite'}))
+                    docker = root/'docker'
+                    docker.write_text('''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+args=sys.argv[1:]; root=Path(os.environ['THALA_HOST_ROOT'])
+with (root/'calls').open('a') as f: f.write('docker '+ ' '.join(args)+'\\n')
+if args[:2]==['image','inspect']:
+    rec=json.loads((root/'images.json').read_text())[args[-1]]
+    if '--format' not in args: print(json.dumps([rec]))
+    else:
+        fmt=args[args.index('--format')+1]
+        if fmt=='{{.Id}}': print(rec['Id'])
+        elif 'json .Config.Labels' in fmt: print(json.dumps(rec['Config']['Labels']))
+        else:
+            key=fmt.split('"')[1]; print(rec['Config']['Labels'][key])
+elif args[0]=='inspect':
+    if '--format' not in args: sys.exit(1)
+    fmt=args[args.index('--format')+1]
+    if fmt=='{{.Image}}':
+        print('sha256:' + ('9' if os.environ.get('PIN_FAULT')=='runtime-id' else '1') * 64); sys.exit(0)
+    print('true' if 'Running' in fmt else 'run' if 'installer-run' in fmt else 'runtime')
+elif args[0]=='volume': print('run')
+elif args[0]=='run': print('{}')
+''')
+                    docker.chmod(0o755)
+                    driver = root/'driver.py'
+                    driver.write_text('''import importlib.util,sys
+spec=importlib.util.spec_from_file_location('gate',sys.argv[1]); gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+a=sys.argv[2:]
+def arg(k): return a[a.index(k)+1]
+gate._rc_pin_images(arg('--release'),arg('--test'),arg('--release-id'),arg('--test-id'),arg('--build'))
+from pathlib import Path
+import os
+Path(os.environ['THALA_HOST_ROOT'], 'pin-passed').touch()
+''')
+                    # Only the expensive subset scenarios are replaced. Real shipping m5
+                    # dispatch and driver's _rc_pin_images / _pin_image execute unchanged.
+                    wrapper = root/'fault-driver'
+                    wrapper.write_text('import os,subprocess,sys\nraise SystemExit(subprocess.call([sys.executable,'+repr(str(driver))+','+repr(str(ROOT/'docker/tests/m5_fault_gate.py'))+']+sys.argv[1:]))\n')
+                    ctl = root/'ctl'
+                    ctl.write_text('''#!/usr/bin/env bash
+set -euo pipefail
+printf 'ctl %s\\n' "$*" >> "$THALA_HOST_ROOT/calls"
+case "$1" in
+m5) source "$SCRIPTS/common.sh"; source "$SCRIPTS/m5.sh"; thala_ctl_m5 "$2";;
+volume-key) echo 'OK volume_set=key state=complete';;
+exec) if [[ "$2" == drain && "$*" != *--reopen* ]]; then echo opened=true; else echo none; fi;;
+*) echo OK;;
+esac
+''')
+                    ctl.chmod(0o755)
+                    env = dict(os.environ, PATH=tmp+os.pathsep+os.environ['PATH'],
+                               THALA_HOST_ROOT=tmp, THALA_CTL=str(ctl), THALA_CONTAINER='fixture-runtime',
+                               SCRIPTS=str(ROOT/'scripts/container/thala-ctl.d'),
+                               THALA_M5_RC_RELEASE='' if fault == 'missing-release' else 'release',
+                               THALA_M5_RC_TEST='test', THALA_M5_FAULT_DRIVER=str(wrapper),
+                               THALA_M5_EVIDENCE_DIR=tmp, PIN_FAULT=fault)
+                    result = subprocess.run(['bash', str(ROOT/'scripts/container/thala-ctl.d'/ (command+'.sh')), 'runtime'],
+                                            env=env, capture_output=True, text=True)
+                    body = result.stdout + result.stderr
+                    calls = (root/'calls').read_text()
+                    if fault in ('', 'ci-runtime'):
+                        self.assertEqual(result.returncode, 0, body)
+                        self.assertTrue((root/'pin-passed').is_file(), body)
+                        self.assertLess(calls.index('ctl exec doctor --strict'), calls.index('ctl m5 rc-subset'))
+                        self.assertLess(calls.index('ctl m5 rc-subset'), calls.index('ctl exec drain --reopen'))
+                    else:
+                        self.assertNotEqual(result.returncode, 0, body)
+                        self.assertNotIn('ctl exec drain --reopen', calls)
+
+
 if __name__ == "__main__":
     unittest.main()

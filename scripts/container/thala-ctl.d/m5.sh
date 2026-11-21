@@ -1219,14 +1219,29 @@ thala_ctl_m5() {
       python3 -I "$(dirname "${BASH_SOURCE[0]}")/m5-finalize.py" "$@"
       ;;
     rc-subset)
-      [[ -n "${THALA_M5_RC_RELEASE:-}" && -n "${THALA_M5_RC_TEST:-}" ]] || thala_ctl_refused "需要 rc-subset release/test/build"
-      local release_id test_id rc_tree rc_build
-      release_id=$(docker image inspect --format '{{.Id}}' "$THALA_M5_RC_RELEASE") || return 4
-      test_id=$(docker image inspect --format '{{.Id}}' "$THALA_M5_RC_TEST") || return 4
+      local release="${THALA_M5_RC_RELEASE:-}" test="${THALA_M5_RC_TEST:-}"
+      local runtime="${THALA_M5_RUNTIME_IMAGE:-}" prod="${THALA_M5_PROD_IMAGE:-}" flavor
+      local release_id test_id rc_tree rc_build running_image
+      if [[ -n "$runtime" ]]; then
+        # Pin the actual runtime independently of the CI harness images. The
+        # driver's _rc_pin_images checks all flavors and their common build.
+        runtime=$(docker image inspect --format '{{.Id}}' "$runtime") || return 4
+        running_image=$(docker inspect --format '{{.Image}}' "${THALA_CONTAINER:-thala-runtime}") || return 4
+        [[ "$running_image" == "$runtime" ]] || thala_ctl_refused "runtime image 與現役容器不符"
+        flavor=$(thala_ctl_m5_capture_label "$runtime" thala.flavor) || return 4
+        case "$flavor" in
+          prod) prod="$runtime" ;;
+          ci-release) release="$runtime"; prod="" ;;
+          *) thala_ctl_refused "runtime image 必須為 prod 或 ci-release" ;;
+        esac
+      fi
+      [[ -n "$release" && -n "$test" ]] || thala_ctl_refused "需要 rc-subset release/test/build"
+      release_id=$(docker image inspect --format '{{.Id}}' "$release") || return 4
+      test_id=$(docker image inspect --format '{{.Id}}' "$test") || return 4
       rc_tree=$(thala_ctl_m5_capture_label "$release_id" org.opencontainers.image.revision)
       rc_build=$(thala_ctl_m5_build_id "$rc_tree") || return 4
       [[ -z "${THALA_M5_RC_BUILD:-}" || "$THALA_M5_RC_BUILD" == "$rc_build" ]] || thala_ctl_refused "rc-subset build 與 image 不符"
-      THALA_M5_EXIT_DIR="$THALA_M5_EVIDENCE_DIR" python3 -I "${THALA_M5_FAULT_DRIVER:?}" rc-subset --release "$THALA_M5_RC_RELEASE" --test "$THALA_M5_RC_TEST" --release-id "$release_id" --test-id "$test_id" --build "$rc_build"
+      THALA_M5_PROD_IMAGE="$prod" THALA_M5_EXIT_DIR="$THALA_M5_EVIDENCE_DIR" python3 -I "${THALA_M5_FAULT_DRIVER:?}" rc-subset --release "$release_id" --test "$test_id" --release-id "$release_id" --test-id "$test_id" --build "$rc_build"
       ;;
     pair-run)
       thala_ctl_m5_pair_run "$@"

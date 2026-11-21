@@ -6721,3 +6721,9 @@ F-CHD12 的 M4 期望變更僅有以下三個完整 unit，依本次要求與已
 3. `wp14d_r9_scripts::s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report`：同上僅更新正常回滾建議旗標，保留首行具體 verdict、doctor report 與退出 4。
 
 其餘 image 測試只補 stub 的 m5-control-2 label、opened=true、freeze status 與 rc-subset 入口回覆，維持一個首行結論、doctor 失敗不開派、原容器還原與 Docker healthy 的既有斷言。WP14 Python 驅動亦補同一 stub 契約，不放寬錯誤狀態或缺標籤反例。
+
+### P13 第二批獨立審查修正（fix-B2H／fix-B2M）
+
+- **fix-B2H（§5.7）**：停機容器的 `down` Drain 會由新 Core 自動解除，不能當成維護排空證明。現有 host 入口無法在不啟動 Core 的情況下建立／核對持久維護 Drain，因此 `rollback-image` 遇 `running=false` 一律在 rename、start、up 前 REFUSED；不以 IntakeClosed 代替，也不自行啟動容器取得 CLI。正常 down 後的 Ready job 不會因回滾而啟動；此拒絕路徑不執行 doctor／subset，也不解除 Drain。若要支援停機回滾，須另行提供可驗證的離線維護 Drain 契約。本次不新增離線 DB 寫入工具。
+- **fix-B2M（§5.7）**：升級與回滾以 `THALA_M5_RUNTIME_IMAGE` 傳實際 runtime image，prod 不再冒充 `THALA_M5_RC_RELEASE`。host `m5 rc-subset` 核對 runtime 與現役容器 image ID 相符；prod 以 `THALA_M5_PROD_IMAGE` 傳 driver，另由 `THALA_M5_RC_RELEASE`／`THALA_M5_RC_TEST` 提供 ci-release／ci-test。三者由 driver 既有 `_rc_pin_images`／`_pin_image` 核對 flavor、同一 source tree 與 BuildId；固定 image ID 後執行。缺 CI image 或任一核對失敗皆不得 reopen；ci-release runtime 仍以自己的 ID 作 release。doctor、subset 全部通過且為本命令建立的 Drain 才能解除。
+- **Regression／F-CHD12**：新增 `rollback_after_normal_down_refuses_before_ready_job_can_launch`，以 shipping down 腳本停止 fixture 後回滾，驗證拒絕前後均沒有 start/up、替換、doctor/subset 或 reopen，原容器及 Ready job 保留。新增 `P13RuntimeImageRegressions.test_upgrade_and_rollback_prod_use_real_flavor_and_build_checks`，在兩條 shipping image 命令與真實 m5 分派／driver flavor/build 檢查間接線，涵蓋合法 prod、ci-release runtime、prod tree 不符、release flavor 不符、test tree 不符、缺 release、runtime ID 不符；只替換昂貴 subset scenarios 與 Docker transport。未改既有 M1～M4 斷言、baseline 或 allowance，未改 schema／protocol／wire；不代表真 Docker 驗收。

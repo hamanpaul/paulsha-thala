@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- P13 fix-B2H／fix-B2M：停機回滾無持久維護 Drain 證明即拒絕；runtime prod 與 CI images 分開核對，驗證失敗保留 Drain。
+
 - 修復 P13 完整 gates 回歸：capture／RC 收據接線、image fixture 契約、凍結視窗、快照一致性及 Windows 測試 cfg。
 
 - 修正 P13 獨立審查：既有 operator gate 持久保存包絡待覆核意圖；強殺／無排空證明的 capture 永久失效，停止覆蓋不延伸至封存時刻。

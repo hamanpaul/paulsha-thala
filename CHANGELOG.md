@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修復 P13 完整 gates 回歸：capture／RC 收據接線、image fixture 契約、凍結視窗、快照一致性及 Windows 測試 cfg。
+
 - 修正 P13 獨立審查：既有 operator gate 持久保存包絡待覆核意圖；強殺／無排空證明的 capture 永久失效，停止覆蓋不延伸至封存時刻。
 
 - P13 第二批：獨立 reviewer 與私有 raw、無損 image 回滾、rc-subset 開派閘門、唯一配對及可重試 manifest 定稿。

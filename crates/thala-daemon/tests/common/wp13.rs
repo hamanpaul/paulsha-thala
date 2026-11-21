@@ -245,17 +245,14 @@ fn assert_status_actions_admitted_with_pending_rewrite(
     let database = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .expect("open Core output read-only");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let view = loop {
-        let current_seq: i64 = database
-            .query_row(
-                "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("read current facts watermark");
-        if let Some(view) = thala_store::facts::load_derived_view(&database, claim).unwrap() {
-            if view.facts_seq.0 >= u64::try_from(current_seq).unwrap() {
-                break view;
+    let (view, facts) = loop {
+        let (watermark, view, facts) =
+            thala_store::facts::load_claim_facts_with_derived_view_for_fixture(&database, claim)
+                .unwrap();
+        let current_seq = watermark.0;
+        if let Some(view) = view {
+            if view.facts_seq.0 >= current_seq {
+                break (view, facts);
             }
         }
         assert!(
@@ -272,7 +269,6 @@ fn assert_status_actions_admitted_with_pending_rewrite(
     };
     let persisted_projection = serde_json::to_value(&view.rendered)
         .expect("serialize the projection produced by the real Core tick");
-    let facts = thala_store::facts::load_claim_facts(&database, claim).unwrap();
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
     let step = continue_step(thala_domain::next_step::derive_next_step(
         &facts,

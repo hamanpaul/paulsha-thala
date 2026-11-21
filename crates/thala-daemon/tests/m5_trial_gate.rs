@@ -3896,6 +3896,8 @@ exec(compile(program, "<container judgment check>", "exec"))
         "24 小時窗口外的代理拒絕列不得阻擋 judgment: {old_refusal_facts}"
     );
 
+    // Fresh sample belongs to this readiness observation, after the bounded collector cases.
+    record_egress_sample(&site, unix_ms());
     // 成功鏈路：由 collector 採集的事實傳入真 CLI
     let mut host = preflight_host(&site);
     host["flaky_prerequisite_merged"] = collector_facts["flaky_prerequisite_merged"].clone();
@@ -10339,14 +10341,14 @@ fn upgrade_preserves_preexisting_drain() {
     )
     .unwrap();
     let before = thala_store::facts::load_dispatch_gates(&conn).unwrap();
-    assert!(thala_store::write::set_dispatch_gate_checked_changed(
+    assert!(!thala_store::write::set_dispatch_gate_checked_changed(
         &conn,
         DispatchGateReason::Drain,
         "upgrade",
         "upgrade",
         true
     )
-    .is_err());
+    .unwrap());
     assert_eq!(
         thala_store::facts::load_dispatch_gates(&conn).unwrap(),
         before

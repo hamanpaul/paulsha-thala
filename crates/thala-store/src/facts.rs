@@ -1207,6 +1207,25 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
     Ok(facts)
 }
 
+/// Read the Core projection, its watermark and the comparison facts in one fixture snapshot.
+/// Production dependencies do not enable `fixtures`.
+#[cfg(feature = "fixtures")]
+pub fn load_claim_facts_with_derived_view_for_fixture(
+    connection: &Connection,
+    id: &ClaimId,
+) -> Result<(Seq, Option<DerivedViewRecord>, ClaimFacts), StoreError> {
+    let transaction = connection.unchecked_transaction()?;
+    let watermark: u64 = transaction.query_row(
+        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
+    )?;
+    let view = load_derived_view(&transaction, id)?;
+    let facts = load_claim_facts_in_transaction(&transaction, id)?;
+    transaction.commit()?;
+    Ok((Seq(watermark), view, facts))
+}
+
 /// Load claim facts with the daemon-owned runtime facts required by M3 reconciliation.
 pub fn load_claim_facts_with_runtime(
     connection: &Connection,

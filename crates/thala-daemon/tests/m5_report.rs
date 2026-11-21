@@ -7961,6 +7961,17 @@ mod finalize_fixture_tests {
 
         // Run before synthetic launched jobs are installed. The daemon uses this report's actual
         // store, and the intact runtime epoch guard remains part of the acceptance.
+        // This witness fixture has no trial/control jobs yet; report its actual zero usage.
+        let mut report_connection = open_path(&fixture.root.path().join("state.sqlite"))
+            .map_err(|error| error.to_string())?;
+        write::record_control_group_report(
+            &mut report_connection,
+            0,
+            thala_domain::trial::EnvelopeCondition::Within,
+            now(),
+        )
+        .map_err(|error| error.to_string())?;
+        drop(report_connection);
         let runtime = common::TestRuntime::new().map_err(|error| error.to_string())?;
         let mut config = common::daemon_config(&runtime).map_err(|error| error.to_string())?;
         let state_db = fixture.root.path().join("state.sqlite");

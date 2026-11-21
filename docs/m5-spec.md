@@ -6701,3 +6701,23 @@ P13 §9.3 host 收據形狀：每個 `<session>.jsonl` 伴隨 `<session>.jsonl.i
 - fix-M2（§9.3）：需要 KILL 時在送訊號前寫入永久 stderr 失效紀錄。停止管線只有在來源／decoder pipeline 與 stderr filter 都正常退出（status=0）後寫入私有 `.drained` 完成標記；不能證明排空就永久 invalid，不能靠後補標記恢復。decoder 忽略停止訊號直到來源 EOF，以免截斷 buffered JSONL。非零退出即使由預期 TERM 引起仍保守拒絕，不猜測來源已排空。seal 的 checked／ended 時刻取停止前最後一次有效 check，不將 seal 延遲算作覆蓋；停止尾段跨過該時刻一律由正式 loader 與 finalize 拒絕。沒有新增 DB、protocol 或 wire 欄位。
 - 新增 regression：`p13_operator_drain_cannot_bypass_pending_envelope_review` 使用真實 Ready job、包絡驗證失敗入口、store 通用 reopen、正規 CLI resume 與 launch_allowed；`test_seal_without_drain_proof_is_permanently_invalid`、`test_seal_does_not_certify_stop_tail`；`p13_capture_kill_and_stop_tail_rejected_by_loader_and_finalize` 使用正式 sealer、真實子程序強殺與尾段缺口，接到 loader／定稿拒絕。
 - F-CHD12：只新增案例；不改 M1～M4 baseline／allowance manifest，不刪減既有斷言。停止收據若缺排空證明不得再宣稱完整；實際 Docker／root 來源排空仍需隔離環境驗收。
+
+
+### P13 完整 gate 回歸修正與 F-CHD12 登記（2026-11-21）
+
+本次依編排者明示要求修復 `326c821b` 完整 gate 失敗，未授權變更 M1～M4 不變式、schema、protocol、wire 或將缺證據判 Clean。
+
+- WP14d／§5.7：既有 operator Drain 下再要求 upgrade Drain，恢復原有冪等 `opened=false` 成功回覆；不覆寫 origin/detail，host 不得解除非自己建立的 Drain。P13 新增 `upgrade_preserves_preexisting_drain` 改驗 opened=false 與原 gate 完全相同，撤回 P13 自加的來源衝突錯誤。
+- WP8／§9.3：CLI／host／RC fixture 新增與原事件、raw bytes、session 及覆蓋範圍綁定的完整性收據；原違規、來源不完整、NoHostEvidence、doctor 冪等與阻擋斷言保留。host stdin 的完整 JSON 期望增加 P13 已有 integrity 欄位；缺檔明示 null。新增非空事件但無 integrity 仍拒絕的反例。RC 驅動補傳同一收據，未新增通訊欄位。純 evidence-draft 的敏感形狀測試補一段真實的非零 trial 時窗與 sealed synthetic capture，不要求 loader 接受 [t,t]。
+- WP7／§8.4：並行視窗的 isolation fixture 補本 freeze 初始授權、claim_clock、合法 trial_branch 與 target tip；未 launch 及他 repo 事故保持原本測試語意，未 launch 的事故 claim 不湊視窗成員。沒有把正式查詢換成全庫歷史查詢，也不減少任何 certified／違規斷言。
+- WP6／§7：真 daemon witness fixture 在尚無 job 時先透過正式 API 回報實際零對照用量，避免歷史 installed_unix=500 的 fixture 被 1200 秒回報期限合法關閘；不關閉 witness 或包絡檢查。collector 多反例跑完後，正向 readiness 重新記當下 egress sample，保留 60 秒新鮮度要求。
+- WP13 status fixture：live Core 下，透過既有 fixtures feature 的唯讀 helper，在同一 SQLite read snapshot 讀取 view、水位與重算 facts，避免跨 tick 比較 action_attempts；helper 在 store 內直接共用交易內 loader，不在外層嵌套 BEGIN，production dependency 不啟用 fixtures，保留原逐動作 attempt／admit／rendered 精確斷言。
+- WP14 shadow lint：judgment-status 實作移至既有允許讀 shadow 的 trial_preflight，不擴增 lint 白名單。Windows 補回因 P13 插入新測試而錯移的 unix cfg；不刪除測試或擴大整個模組的 cfg 範圍。
+
+F-CHD12 的 M4 期望變更僅有以下三個完整 unit，依本次要求與已定案 P13 G6（fc6611d1060db85968b1339697536d68abd7b6a2）登記精確 before/after token 與既有 collection；baseline 與所有既有 pending owner review 均保留：
+
+1. `wp14d_r4_scripts::s17c_9_j8_image_backup_and_restore_failures_keep_one_first_line_conclusion`：upgrade backup 失敗仍原碼拒絕；正常 image rollback 不再呼叫災難 restore，因此 restore 失敗注入不應觸發。改驗 rollback OK 且從未呼叫 restore-backup。此為 G6 明示保留最新 DB 的行為改變，不吞錯、不將失敗 restore 當成功。
+2. `wp14d_r4_scripts::s17c_9_j8_upgrade_doctor_failure_reports_old_tag_and_retry_on_stdout_without_reopening`：精確修復建議改為 `rollback-image old:image`，移除正常 image rollback 不再需要的 --accept-loss；doctor failure、舊 tag、重試、備份、詳細錯誤與禁止 reopen 斷言全部保留。
+3. `wp14d_r9_scripts::s17c_9_j8_upgrade_doctor_failure_keeps_specific_verdict_before_stderr_report`：同上僅更新正常回滾建議旗標，保留首行具體 verdict、doctor report 與退出 4。
+
+其餘 image 測試只補 stub 的 m5-control-2 label、opened=true、freeze status 與 rc-subset 入口回覆，維持一個首行結論、doctor 失敗不開派、原容器還原與 Docker healthy 的既有斷言。WP14 Python 驅動亦補同一 stub 契約，不放寬錯誤狀態或缺標籤反例。

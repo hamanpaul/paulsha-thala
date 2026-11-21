@@ -1076,7 +1076,7 @@ thala_ctl_egress_chain_resume() {
   sleep 1
   # 排空證明把 Drain 的解除時間取為該秒最早時刻：讓解除一定落在新 session 開始的那一秒之後。
   sleep 1
-  thala_ctl_ok "capture 已串接 session=$session"
+  thala_ctl_ok "capture 已串接 session=$session；Drain 仍關閉：升級請 thala-ctl exec doctor --strict 後 thala-ctl exec drain --reopen；回滾請重跑 thala-ctl rollback-image <image>（冪等，會完成保留容器清除與 Drain 解除）"
 }
 
 thala_ctl_egress_capture_chain_resume() {

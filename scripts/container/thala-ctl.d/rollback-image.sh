@@ -44,7 +44,9 @@ PY
       output=$("$ctl" exec drain --reason upgrade 2>&1) || return 4
     fi
     [[ "$output" != *opened=true* ]] || owned_drain=true
-    if [[ -f "$THALA_HOST_ROOT/audit/egress/.state" ]]; then
+    if [[ -f "$THALA_HOST_ROOT/audit/egress/.state" && -f "$THALA_HOST_ROOT/audit/egress/.chain-pending.json" ]]; then
+      thala_ctl_image_result 3 "上一次串接尚未完成（.chain-pending.json 與 active capture session 並存）；未停止容器、未再次封存。下一步：thala-ctl m5 egress-capture chain-resume 補完串接（Drain 保持關閉），再重試"; return 3
+    elif [[ -f "$THALA_HOST_ROOT/audit/egress/.state" ]]; then
       chain=seal
       capture_session=$(sed -n 's/^session=//p' "$THALA_HOST_ROOT/audit/egress/.state")
     elif [[ -f "$THALA_HOST_ROOT/audit/egress/.chain-pending.json" ]]; then

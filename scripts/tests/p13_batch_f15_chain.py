@@ -254,6 +254,39 @@ class Chain(HostCase):
             (self.egress / 'S1.jsonl.docker0.stderr').write_text('packets dropped')
         self.check_refused_before_stop(self.upgrade, taint)
 
+    # ---- pending 與 active successor 並存：不得再次封存 ----
+    def check_link_failure_then_retry(self, run):
+        self.start_capture()
+        # 新 session 啟動成功，但串接紀錄寫入失敗：留下 .state=S2 與 pending(previous=S1)。
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        first = run()
+        self.assertNotEqual(first.returncode, 0, first.stdout)
+        self.assertTrue((self.egress / '.chain-pending.json').exists())
+        self.assertIn('session=S2', (self.egress / '.state').read_text())
+        blocker.rmdir()
+        stops = self.calls().count('docker stop')
+        retry = run()
+        self.assertEqual(retry.returncode, 3, retry.stdout + retry.stderr)
+        self.assertTrue(retry.stdout.startswith('REFUSED'), retry.stdout)
+        self.assertIn('chain-resume', retry.stdout)
+        self.assertEqual(self.calls().count('docker stop'), stops, '不得再次停止容器')
+        self.assertFalse((self.root / 'capture-dead').exists(), '不得停掉活躍的 successor session')
+        self.assertTrue((self.egress / '.state').exists())
+        self.assertIsNone(self.receipt('S2')['ended_unix_ms'])
+        self.assertEqual(self.receipt('S2')['invalid'], [])
+        # 被指出的下一步確實能補完串接。
+        resumed = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertTrue((self.egress / 'S2.jsonl.chain.json').is_file())
+        self.assertFalse((self.egress / '.chain-pending.json').exists())
+
+    def test_upgrade_retry_after_link_failure_does_not_reseal(self):
+        self.check_link_failure_then_retry(self.upgrade)
+
+    def test_rollback_retry_after_link_failure_does_not_reseal(self):
+        self.check_link_failure_then_retry(self.rollback)
+
     def tearDown_and_reset(self):
         for item in self.root.iterdir():
             shutil.rmtree(item) if item.is_dir() else item.unlink()
@@ -322,6 +355,21 @@ class Verdict(HostCase):
         sent = json.loads((self.root / 'stdin.json').read_text())
         self.assertEqual((sent['events'], sent['integrity']), ([], None))
         self.assertNotIn('previous', sent)
+
+    def test_verdict_while_new_session_is_active_keeps_sealed_receipts_untouched(self):
+        # 試跑中的定期判定：升級成功、S2 仍在擷取。已封存的 S1 不得被改寫成 identity changed。
+        self.start_capture()
+        self.assertEqual(self.upgrade().returncode, 0)
+        sealed = (self.egress / 'S1.jsonl.integrity.json').read_bytes()
+        result = self.run_verdict()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.egress / 'S1.jsonl.integrity.json').read_bytes(), sealed)
+        self.assertTrue(self.verify('S1'))
+        sent = json.loads((self.root / 'stdin.json').read_text())
+        self.assertEqual([part['session'] for part in sent['previous']], ['S1'])
+        self.assertEqual(sent['previous'][0]['integrity']['invalid'], [])
+        self.assertEqual(sent['integrity']['invalid'], [])
+        self.assertIsNone(sent['integrity']['ended_unix_ms'])
 
     def test_single_session_request_shape_is_unchanged(self):
         self.start_capture()

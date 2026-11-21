@@ -414,7 +414,7 @@ impl CaptureIntegrityRecord {
 /// 讀到的 Drain 狀態線索，不參與判定。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CaptureChainLink {
+pub struct CaptureChainRecord {
     pub version: u32,
     pub reason: String,
     pub previous_session: String,
@@ -428,7 +428,7 @@ pub struct CaptureChainLink {
     pub recorded_unix_ms: u64,
 }
 
-impl CaptureChainLink {
+impl CaptureChainRecord {
     /// 紀錄必須與兩份收據逐值相符；兩段都正常結束且 valid、同一 boot；空檔 `[prev_end, next_start]`
     /// 由 `gap_proven` 證明。任何一項不成立都不得接續。
     pub fn joins(
@@ -457,19 +457,19 @@ impl CaptureChainLink {
 }
 
 /// R101-F15：經 stdin 交付的一段 session（`trial egress-verdict` 的串接輸入）。
-pub struct CaptureChainPart<'a> {
+pub struct CaptureChainView<'a> {
     pub session: &'a str,
     pub events: &'a [EgressHostEventRecord],
     pub integrity: &'a CaptureIntegrityRecord,
     /// 與前一段的串接紀錄；第一段必須沒有，其後每段都必須有。
-    pub link: Option<&'a CaptureChainLink>,
+    pub link: Option<&'a CaptureChainRecord>,
 }
 
 /// R101-F15：由舊到新的多段 session 是否構成一份完整、可用於判定的證據。每段的收據與事件摘要都要吻合；
 /// 非最後一段必須已正常結束；相鄰兩段由串接紀錄＋ `gap_proven`（DB 排空證明）接起來；第一段涵蓋
 /// `window` 起點，最後一段的最新有效觀察涵蓋 `window` 終點。單段不走這裡。
 pub fn capture_chain_valid(
-    parts: &[CaptureChainPart<'_>],
+    parts: &[CaptureChainView<'_>],
     window: [u64; 2],
     gap_proven: &dyn Fn(u64, u64) -> bool,
 ) -> bool {
@@ -514,8 +514,9 @@ pub fn capture_chain_valid(
 ///
 /// 1. 單一 `reason='drain'` 的 gate 涵蓋整段空檔（關了再開不算）。`dispatch_gates` 只有序號，時間取自
 ///    同序號的 `dispatch_gate_changed` 通知的 `created_at_core`（秒）；通知缺列（例如被 compaction 刪除）
-///    即不可證。開啟時間保守地視為該秒結束，關閉時間視為該秒結束前都仍開著（job 檢查在秒精度上
-///    另有保守備援）。
+///    即不可證。開啟時間保守地視為該秒結束；關閉時間保守地視為該秒最早可能的時刻
+///    （`closed*1000`），所以解除與空檔尾端同一秒時無法證明，一律拒絕（host 在新 session 就緒後會
+///    等過一秒才解除 Drain）。
 /// 2. 沒有任何 job 區間與空檔重疊：區間為 `[launched_unix*1000, terminal_unix*1000+999]`（未終止則無上界；
 ///    `state='launched'` 但沒有 launched_unix 視為起點未知）。全部 `jobs` 都計，不限凍結範圍。
 /// 3. DB 讀取失敗視為證不出來。
@@ -555,8 +556,7 @@ fn drained_gap_proven_inner(
         };
         opened.saturating_mul(1000).saturating_add(1000) <= from_ms
             && (still_open
-                || seconds(closed)
-                    .is_some_and(|closed| closed.saturating_mul(1000).saturating_add(999) >= to_ms))
+                || seconds(closed).is_some_and(|closed| closed.saturating_mul(1000) >= to_ms))
     });
     if !covered {
         return Ok(false);
@@ -616,7 +616,7 @@ fn load_host_events_inner(
     struct Loaded {
         meta: CaptureIntegrityRecord,
         range: [u64; 2],
-        link: Option<CaptureChainLink>,
+        link: Option<CaptureChainRecord>,
     }
     let mut loaded = Vec::new();
     let mut paths = fs::read_dir(dir)?
@@ -668,7 +668,7 @@ fn load_host_events_inner(
         let link_path = format!("{}.chain.json", path.display());
         let link = match fs::symlink_metadata(&link_path) {
             Ok(kind) if kind.is_file() => Some(
-                serde_json::from_slice::<CaptureChainLink>(&fs::read(&link_path)?)
+                serde_json::from_slice::<CaptureChainRecord>(&fs::read(&link_path)?)
                     .map_err(|_| invalid())?,
             ),
             Ok(_) => return Err(invalid()),

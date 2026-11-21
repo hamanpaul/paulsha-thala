@@ -51,9 +51,14 @@ thala_ctl_egress_capture() {
 
 # Receipt is host evidence only; no DB or wire changes.
 thala_ctl_egress_integrity() {
-  local action="$1" jsonl="$2" id="" addr=""
+  local action="$1" jsonl="$2" id="" addr="" active=""
   shift 2
-  if [[ "$action" == check && ! -f "${jsonl%/*}/.state" ]]; then
+  # R101-F15：即時身分檢查（會寫回收據）只屬於 .state 指向的 active session。已封存的 session（含串接
+  # 後的舊 session）一律用不改寫收據的 verify，否則新容器身分會把它永久標成 identity changed。
+  if [[ -f "${jsonl%/*}/.state" ]]; then
+    active="$(grep -E '^session=' "${jsonl%/*}/.state" | head -n 1 | cut -d= -f2- || true)"
+  fi
+  if [[ "$action" == check && ( -z "$active" || "$active" != "$(basename -- "$jsonl" .jsonl)" ) ]]; then
     python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" verify "$jsonl"
     return $?
   fi
@@ -1067,6 +1072,10 @@ thala_ctl_egress_chain_resume() {
     thala_ctl_image_result 3 "新 session=$session 不完整；Drain 保持關閉。下一步：thala-ctl m5 egress-capture status"
     return 3
   }
+  # 排空證明把 Drain 的解除時間取為該秒最早時刻：讓解除一定落在新 session 開始的那一秒之後。
+  sleep 1
+  # 排空證明把 Drain 的解除時間取為該秒最早時刻：讓解除一定落在新 session 開始的那一秒之後。
+  sleep 1
   thala_ctl_ok "capture 已串接 session=$session"
 }
 

@@ -33,7 +33,7 @@ struct Input {
     integrity: Option<trial_sampler::CaptureIntegrityRecord>,
     /// R101-F15：本 session 與 `previous` 最後一段的串接紀錄；單一 session 不帶。
     #[serde(default)]
-    link: Option<trial_sampler::CaptureChainLink>,
+    link: Option<trial_sampler::CaptureChainRecord>,
     /// R101-F15：同一凍結內較早的 session（由舊到新）；單一 session 不帶。
     #[serde(default)]
     previous: Vec<PreviousSession>,
@@ -46,7 +46,7 @@ struct PreviousSession {
     events: Vec<EgressHostEventRecord>,
     integrity: trial_sampler::CaptureIntegrityRecord,
     #[serde(default)]
-    link: Option<trial_sampler::CaptureChainLink>,
+    link: Option<trial_sampler::CaptureChainRecord>,
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -154,17 +154,17 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     if chained {
         // R101-F15：多段 session 必須由串接紀錄與 DB 排空證明接起來；任何一項不成立，整份證據視為不存在。
         let valid = input.integrity.as_ref().is_some_and(|last| {
-            let mut parts: Vec<trial_sampler::CaptureChainPart<'_>> = input
+            let mut parts: Vec<trial_sampler::CaptureChainView<'_>> = input
                 .previous
                 .iter()
-                .map(|part| trial_sampler::CaptureChainPart {
+                .map(|part| trial_sampler::CaptureChainView {
                     session: &part.session,
                     events: &part.events,
                     integrity: &part.integrity,
                     link: part.link.as_ref(),
                 })
                 .collect();
-            parts.push(trial_sampler::CaptureChainPart {
+            parts.push(trial_sampler::CaptureChainView {
                 session: &input.session,
                 events: &input.events,
                 integrity: last,

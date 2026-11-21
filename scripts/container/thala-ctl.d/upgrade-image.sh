@@ -54,7 +54,10 @@ print('harness versions current=' + json.dumps(current, sort_keys=True))
 PY_VERSIONS
 ) || { echo 'REFUSED image harness 版本表無效'; return 3; }
   freeze_status=$("$ctl" exec trial freeze status 2>&1) || { echo 'REFUSED 無法核對凍結狀態；未停止容器'; return 3; }
-  if [[ -f "$THALA_HOST_ROOT/audit/egress/.state" ]]; then
+  if [[ -f "$THALA_HOST_ROOT/audit/egress/.state" && -f "$THALA_HOST_ROOT/audit/egress/.chain-pending.json" ]]; then
+    # 新 session 已啟動但串接紀錄沒寫成：再封存會停掉 successor 並破壞可 chain-resume 的狀態。
+    thala_ctl_image_result 3 "上一次串接尚未完成（.chain-pending.json 與 active capture session 並存）；未停止容器、未再次封存。下一步：thala-ctl m5 egress-capture chain-resume 補完串接（Drain 保持關閉），再重試"; return 3
+  elif [[ -f "$THALA_HOST_ROOT/audit/egress/.state" ]]; then
     capture_session=$(sed -n 's/^session=//p' "$THALA_HOST_ROOT/audit/egress/.state")
     chain=seal
   elif [[ -f "$THALA_HOST_ROOT/audit/egress/.chain-pending.json" ]]; then

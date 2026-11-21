@@ -406,3 +406,49 @@ fn dangling_chain_record_on_first_session_is_refused() {
     let connection = database(dir.path());
     assert!(load_host_events_chained(dir.path(), [1_000_000, 2_000_000], &connection).is_err());
 }
+
+/// 新 session 在空檔尾端之後的第 .8 秒才開始：空檔 [2000s, 2005.8s]。
+const B_LATE: Session = Session {
+    name: "20261121000500-0002",
+    container: "new-container",
+    window: [2_005_800, 4_000_000],
+    events_at: &[2_100_000, 3_900_000],
+};
+
+fn late_chained_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_session(dir.path(), &A);
+    write_session(dir.path(), &B_LATE);
+    write_link(dir.path(), &A, &B_LATE);
+    dir
+}
+
+#[test]
+fn drain_released_in_the_same_second_as_the_gap_end_is_refused() {
+    // 通知只記到秒：2005 可能是 2005.100，早於空檔尾端 2005.8，不能當作整段涵蓋。
+    let dir = late_chained_dir();
+    let connection = database(dir.path());
+    drain_gate(&connection, "drain:10", (10, 1500), Some((11, 2005)));
+    assert!(!drained_gap_proven(&connection, 2_000_000, 2_005_800));
+    assert!(load_host_events_chained(dir.path(), WINDOW, &connection).is_err());
+}
+
+#[test]
+fn drain_released_and_reopened_within_one_second_is_refused() {
+    let dir = late_chained_dir();
+    let connection = database(dir.path());
+    // 舊 gate 在 2005 秒解除、新 gate 同秒再開；沒有 job，但兩道 gate 都不能單獨涵蓋整段空檔。
+    drain_gate(&connection, "drain:10", (10, 1500), Some((11, 2005)));
+    drain_gate(&connection, "drain:12", (12, 2005), None);
+    assert!(!drained_gap_proven(&connection, 2_000_000, 2_005_800));
+    assert!(load_host_events_chained(dir.path(), WINDOW, &connection).is_err());
+}
+
+#[test]
+fn drain_released_after_the_gap_end_second_is_accepted() {
+    let dir = late_chained_dir();
+    let connection = database(dir.path());
+    drain_gate(&connection, "drain:10", (10, 1500), Some((11, 2006)));
+    assert!(drained_gap_proven(&connection, 2_000_000, 2_005_800));
+    assert!(load_host_events_chained(dir.path(), WINDOW, &connection).is_ok());
+}

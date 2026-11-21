@@ -26,18 +26,34 @@ export THALA_HOST_ROOT="{root}" THALA_CONTAINER=fixture THALA_CTL=ctl THALA_STAT
 R="{root}"; EGRESS="$R/audit/egress"; mkdir -p "$EGRESS"
 sleep() {{ :; }}
 # ---- host/Docker stubs: only the edges; the capture scripts themselves run for real ----
+# Containers are tracked as directories (running, image) so rename/rm/stop/start behave like Docker:
+# a retry sees the real leftovers of an interrupted run, not a stub that hides them.
 docker() {{
   echo "docker $*" >> "$R/calls"
-  case "$*" in
-    *'{{{{.Id}}}}'*) cat "$R/cid";;
-    *State.Health*) echo healthy;;
-    *thala.control-evidence*) echo m5-control-2;;
-    *json*.Config.Labels*) echo '{labels}';;
-    *installer-run*) echo fixture;;
-    *State.Running*) echo true;;
-    *Config.Image*) echo old;;
-    'inspect fixture-rollback-previous') return 1;;
-    run*) echo '{{}}';;
+  local d="$R/ct" name="${{!#}}"
+  case "$1" in
+    inspect)
+      if [[ "$*" != *--format* ]]; then [[ -d "$d/$name" ]]; return; fi
+      case "$*" in
+        *'{{{{.Id}}}}'*) cat "$R/cid";;
+        *State.Health*) echo healthy;;
+        *installer-run*) echo fixture;;
+        *State.Running*) [[ -d "$d/$name" ]] || return 1; cat "$d/$name/running";;
+        *Config.Image*) [[ -d "$d/$name" ]] || return 1; cat "$d/$name/image";;
+        *) return 0;;
+      esac;;
+    image)
+      case "$*" in
+        *thala.control-evidence*) echo m5-control-2;;
+        *json*.Config.Labels*) echo '{labels}';;
+        *) return 0;;
+      esac;;
+    volume) echo fixture;;
+    rename) [[ -d "$d/$2" && ! -e "$d/$3" ]] || return 1; mv "$d/$2" "$d/$3";;
+    rm) rm -rf "$d/$name";;
+    stop) [[ -d "$d/$name" ]] && echo false > "$d/$name/running"; return 0;;
+    start) [[ -d "$d/$name" ]] || return 1; echo true > "$d/$name/running";;
+    run) echo '{{}}';;
     *) return 0;;
   esac
 }}
@@ -66,7 +82,7 @@ thala_ctl_egress_capture_start() {{
 }}
 drain_json() {{
   if [[ -f "$R/jobs" ]]; then jobs=1; else jobs=0; fi
-  if [[ -f "$R/no-drain" ]]; then gates='[]'; else gates='[{{"reason":"drain","opened_seq":5,"closed_seq":null,"detail":"upgrade"}}]'; fi
+  if [[ -f "$R/no-drain" ]]; then gates='[]'; else gates='[{{"reason":"drain","opened_seq":5,"closed_seq":null,"detail":"reason=upgrade"}}]'; fi
   printf '{{"active_jobs":%s,"pending_git_operations":0,"gates":%s}}\n' "$jobs" "$gates"
 }}
 ctl() {{
@@ -83,7 +99,8 @@ ctl() {{
     'exec doctor --strict') return "${{DOCTOR:-0}}";;
     volume-key) echo 'OK volume_set=fixture state=complete';;
     up*) [[ -z "${{FAIL_UP:-}}" ]] || {{ echo 'FAILED up'; return 4; }}
-         echo new-container > "$R/cid"; echo OK;;
+         echo new-container > "$R/cid"
+         mkdir -p "$R/ct/fixture"; echo true > "$R/ct/fixture/running"; echo "$THALA_IMAGE" > "$R/ct/fixture/image"; echo OK;;
     *) echo OK;;
   esac
 }}
@@ -97,11 +114,20 @@ class HostCase(unittest.TestCase):
         (self.root / 'audit/egress').mkdir(parents=True)
         (self.root / 'cid').write_text('old-container\n')
         (self.root / 'image-upgrade.json').write_text(json.dumps(dict(previous_image='old', backup='b.sqlite')))
+        self.add_container('fixture', 'old')
         self.addCleanup(self.tmp.cleanup)
         # A long-lived pid stands in for the capture pipeline (the receipt records its start time).
         self.capture = subprocess.Popen(['sleep', '600'])
         self.addCleanup(self.capture.wait)
         self.addCleanup(self.capture.kill)
+
+    def add_container(self, name, image, running=True):
+        (self.root / 'ct' / name).mkdir(parents=True)
+        (self.root / 'ct' / name / 'running').write_text('true\n' if running else 'false\n')
+        (self.root / 'ct' / name / 'image').write_text(image + '\n')
+
+    def container(self, name):
+        return (self.root / 'ct' / name).is_dir()
 
     def bash(self, script, body, env=None):
         text = PRELUDE.format(ctl=CTL, script=script, root=self.root, labels=LABELS) + body
@@ -128,6 +154,10 @@ class HostCase(unittest.TestCase):
         return self.bash('upgrade-image.sh', 'thala_ctl_upgrade_image new', env)
 
     def rollback(self, env=None):
+        if not (self.root / 'rb-init').exists():
+            # Rolling back: the running container carries the image being rolled back from.
+            (self.root / 'ct/fixture/image').write_text('new\n')
+            (self.root / 'rb-init').touch()
         return self.bash('rollback-image.sh', 'thala_ctl_rollback_image old --accept-loss', env)
 
     def verify(self, session):
@@ -284,8 +314,76 @@ class Chain(HostCase):
     def test_upgrade_retry_after_link_failure_does_not_reseal(self):
         self.check_link_failure_then_retry(self.upgrade)
 
-    def test_rollback_retry_after_link_failure_does_not_reseal(self):
-        self.check_link_failure_then_retry(self.rollback)
+    def test_rollback_link_failure_recovers_through_the_preserved_container(self):
+        # 真實殘留：新容器（S2）在跑、原容器被改名保留、pending 與 .state 並存、Drain 仍關閉。
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        first = self.rollback()
+        self.assertNotEqual(first.returncode, 0, first.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+        self.assertTrue(self.container('fixture'))
+        self.assertTrue((self.egress / '.chain-pending.json').exists())
+        self.assertNotIn('ctl exec drain --reopen', self.calls())
+        blocker.rmdir()
+        stops, ups = self.calls().count('docker stop'), self.calls().count('ctl up')
+        retry = self.rollback()
+        # 指引的恢復路徑（重跑 rollback-image）要真的走得通，且冪等接續，不重做 stop／rename／up。
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertTrue(retry.stdout.startswith('OK'), retry.stdout)
+        calls = self.calls()
+        self.assertEqual((calls.count('docker stop'), calls.count('ctl up')), (stops, ups))
+        self.assertFalse(self.container('fixture-rollback-previous'), '保留容器已處理')
+        self.assertTrue(self.container('fixture'))
+        self.assertTrue((self.egress / 'S2.jsonl.chain.json').is_file())
+        self.assertFalse((self.egress / '.chain-pending.json').exists())
+        self.assertEqual(calls.count('ctl exec drain --reopen'), 1)
+        self.assertEqual((self.root / 'at-reopen').read_text().split(), ['state=yes', 'chain=yes'])
+        self.assertEqual(self.receipt('S1')['invalid'], [])
+        self.assertEqual(self.receipt('S2')['invalid'], [])
+        self.assertIsNone(self.receipt('S2')['ended_unix_ms'])
+        # 之後可以再次升級（鏈繼續接 S3），也可以再次 rollback 前置檢查不被殘留擋住。
+        again = self.upgrade()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertTrue((self.egress / 'S3.jsonl.chain.json').is_file())
+
+    def test_rollback_subset_failure_then_rerun_completes_the_tail(self):
+        self.start_capture()
+        first = self.rollback({'RC_SUBSET': '3'})
+        self.assertEqual(first.returncode, 4, first.stdout)
+        self.assertIn('重跑 thala-ctl rollback-image', first.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+        self.assertNotIn('ctl exec drain --reopen', self.calls())
+        retry = self.rollback()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(self.container('fixture-rollback-previous'))
+        self.assertTrue((self.egress / 'S2.jsonl.chain.json').is_file())
+        self.assertEqual(self.calls().count('ctl up'), 1)
+
+    def test_rollback_with_unrelated_preserved_container_still_refuses(self):
+        # 新容器沒在跑（例如 doctor 失敗後被停止）：不符接續條件，維持原本拒絕。
+        self.start_capture()
+        self.add_container('fixture-rollback-previous', 'new', running=False)
+        (self.root / 'ct/fixture/running').write_text('false\n')
+        (self.root / 'rb-init').touch()
+        result = self.rollback()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertIn('保留容器仍存在', result.stdout)
+        self.assertNotIn('docker stop', self.calls())
+
+    def test_upgrade_link_failure_recovers_with_chain_resume_then_reopen(self):
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.upgrade().returncode, 0)
+        blocker.rmdir()
+        resumed = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn('drain --reopen', resumed.stdout)
+        # 殘留狀態（image-upgrade.json、已移除的舊容器）不擋後續升級。
+        again = self.upgrade()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertTrue((self.egress / 'S3.jsonl.chain.json').is_file())
 
     def tearDown_and_reset(self):
         for item in self.root.iterdir():
@@ -293,6 +391,7 @@ class Chain(HostCase):
         (self.root / 'audit/egress').mkdir(parents=True)
         (self.root / 'cid').write_text('old-container\n')
         (self.root / 'image-upgrade.json').write_text(json.dumps(dict(previous_image='old', backup='b.sqlite')))
+        self.add_container('fixture', 'old')
 
     # ---- 3. no active capture: nothing about the chain runs ----
     def test_without_capture_behaviour_is_unchanged(self):

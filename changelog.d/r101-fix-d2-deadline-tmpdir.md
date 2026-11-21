@@ -1,0 +1,1 @@
+- fix(m5): `thala_ctl_m5_deadline` 的暫存檔（defs／body／hd）改放在 `mktemp -d` 建立的 0700 私人目錄，EXIT trap 整個清除；任何檔案產生或 source 失敗立即非零退出。消除共用 TMPDIR 下可預測附加檔名的本機 symlink／內容植入競態（R101 D2）。

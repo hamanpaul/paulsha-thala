@@ -528,6 +528,9 @@ pub enum ArmKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSampleRecord {
+    /// v1 歷史缺少 review；v2 reader 必須另驗契約。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ControlReviewRecord>,
     pub pair: CohortItemKey,
     /// m5-owner-42/43: pair identifies the Thala issue; this identifies the adjacent control issue.
     #[serde(default)]
@@ -557,6 +560,48 @@ pub struct ControlSampleRecord {
     pub interventions: u32,
     pub load_avg_start_milli: u32,
     pub notes: String,
+}
+
+/// Host 證據格式，不寫入 SQLite 或 monitor wire。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlReviewRecord {
+    pub candidate_commit: String,
+    pub reviewed_commit: String,
+    pub raw_usage_digest: String,
+    pub usage_source: UsageSourceKind,
+    pub started_unix: u64,
+    pub finished_unix: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub requests: u64,
+}
+
+impl ControlSampleRecord {
+    pub fn evidence_contract_valid(&self, revision: &str) -> bool {
+        match revision {
+            "m5-control-1" => true,
+            "m5-control-2" => self.review.as_ref().is_some_and(|review| {
+                let hex = |s: &str, size| {
+                    s.len() == size
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                };
+                hex(&review.candidate_commit, 40)
+                    && review.candidate_commit == review.reviewed_commit
+                    && hex(&review.raw_usage_digest, 64)
+                    && hex(&self.raw_usage_digest, 64)
+                    && self.started_unix <= review.started_unix
+                    && review.started_unix <= review.finished_unix
+                    && review.finished_unix <= self.finished_unix
+                    && !self.reviewer.harness.is_empty()
+                    && !self.reviewer.model.is_empty()
+            }),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +670,8 @@ pub struct CohortReportView {
     pub judgment_provider_cost_micros: u64,
     pub cost_ratio_with_judgment_milli: Option<u32>,
     pub parallel_windows: Vec<ParallelWindowView>,
+    #[serde(default)]
+    pub historical_parallel_windows: Vec<ParallelWindowView>,
     pub reservation_audit: Vec<ReservationAuditView>,
     pub queue: Vec<QueueTelemetryView>,
     pub shadow: Vec<ShadowAuditView>,
@@ -972,11 +1019,28 @@ pub fn finalize_blockers(
     {
         blockers.push("(j) no_certified_parallel_window".to_owned());
     }
+    let mut coverage_total = 0_u64;
     for (lane, claims) in &report.lanes {
+        if lane.freeze != freeze.freeze_digest {
+            continue;
+        }
         let cap = freeze.lane_caps.get(&lane.kind).copied().unwrap_or(0);
+        if lane.kind == LaneKind::Coverage {
+            coverage_total += u64::from(*claims);
+        }
         if *claims > cap {
             blockers.push(format!("(k) lane {} claims={claims} > {cap}", lane.lane_id));
         }
+    }
+    let coverage_cap = freeze
+        .lane_caps
+        .get(&LaneKind::Coverage)
+        .copied()
+        .unwrap_or(0);
+    if coverage_total > u64::from(coverage_cap) {
+        blockers.push(format!(
+            "(k) coverage claims={coverage_total} > {coverage_cap}"
+        ));
     }
     if !matches!(report.bypass, Some(MergeBypassVerdict::Clean { .. })) {
         blockers.push(format!("(m) bypass={:?}", report.bypass));
@@ -2510,6 +2574,7 @@ pub(crate) mod tests {
             cost_ratio_milli: Some(1_000),
             judgment_provider_cost_micros: 0,
             cost_ratio_with_judgment_milli: Some(1_000),
+            historical_parallel_windows: Vec::new(),
             parallel_windows: vec![ParallelWindowView {
                 repo: "owner/repo".into(),
                 start_unix: 0,

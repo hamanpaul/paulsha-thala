@@ -2376,9 +2376,39 @@ pub fn load_parallel_windows(
     freeze: &MeasurementFreezeRecord,
     now_unix: u64,
 ) -> Result<Vec<ParallelWindowView>, StoreError> {
+    parallel_windows(connection, freeze, now_unix, true)
+}
+
+/// 全庫歷史視窗僅供診斷，不供正式 (j)(q) 使用。
+pub fn load_historical_parallel_windows(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    now_unix: u64,
+) -> Result<Vec<ParallelWindowView>, StoreError> {
+    parallel_windows(connection, freeze, now_unix, false)
+}
+
+fn parallel_windows(
+    connection: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    now_unix: u64,
+    current_only: bool,
+) -> Result<Vec<ParallelWindowView>, StoreError> {
     let intervals = job_intervals(connection, now_unix)?;
     let mut by_repo: BTreeMap<String, RepoClaimJobs> = BTreeMap::new();
     for (root, job, start, end) in intervals {
+        if current_only {
+            let belongs: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM authorization a JOIN claim_clock k USING(claim_id)
+                 JOIN measurement_freezes f ON f.freeze_digest=?2
+                 WHERE a.claim_id=?1 AND a.version=(SELECT MIN(version) FROM authorization WHERE claim_id=a.claim_id)
+                   AND json_extract(a.content_json,'$.measurement_freeze')=f.freeze_digest
+                   AND k.submitted_unix >= f.installed_unix AND ?3 >= f.installed_unix)",
+                params![root.as_ref(), freeze.freeze_digest.to_string(), start], |r| r.get(0))?;
+            if !belongs {
+                continue;
+            }
+        }
         let repo: String = connection.query_row(
             "SELECT repo FROM claims WHERE claim_id = ?1",
             [root.as_ref()],
@@ -2511,7 +2541,12 @@ fn awaiting_between(
 ) -> Result<bool, StoreError> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM approval_waits w JOIN claims c ON c.claim_id = w.claim_id
-           WHERE c.root_claim_id = ?1 AND w.opened_unix >= ?2 AND w.opened_unix <= ?3)",
+           WHERE c.root_claim_id = ?1 AND w.opened_unix BETWEEN ?2 AND ?3)
+         OR EXISTS(SELECT 1 FROM jobs j JOIN claims c ON c.claim_id=j.claim_id
+           JOIN workflows f ON f.workflow_identity=c.workflow_identity
+           JOIN job_result_clock k USING(job_id,attempt)
+           WHERE c.root_claim_id=?1 AND k.terminal_unix BETWEEN ?2 AND ?3
+             AND j.stage_id=json_extract(f.definition_json,'$.params.generate_select.selection.selector'))",
         params![
             claim.as_ref(),
             i64::try_from(from).unwrap_or(i64::MAX),

@@ -464,6 +464,7 @@ mod tests {
             cost_ratio_milli: Some(1_000),
             judgment_provider_cost_micros: 0,
             cost_ratio_with_judgment_milli: Some(1_000),
+            historical_parallel_windows: Vec::new(),
             parallel_windows: vec![ParallelWindowView {
                 repo: "owner/repo".into(),
                 start_unix: 0,

@@ -285,6 +285,12 @@ pub(crate) fn run(
         cost_ratio_milli: None,
         judgment_provider_cost_micros,
         cost_ratio_with_judgment_milli: None,
+        historical_parallel_windows: thala_store::facts::load_historical_parallel_windows(
+            &transaction,
+            &freeze,
+            now,
+        )
+        .map_err(|_| CliError::Store)?,
         parallel_windows,
         reservation_audit,
         queue,

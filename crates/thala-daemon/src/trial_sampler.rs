@@ -406,9 +406,201 @@ impl CaptureIntegrityRecord {
     }
 }
 
+/// R101-F15：相鄰兩段 capture session 的串接紀錄（`<next>.jsonl.chain.json`）。
+///
+/// `upgrade-image`／`rollback-image` 在 Drain 生效、active job＝0 時正常停止舊 session，新容器就緒後
+/// 對新容器身分啟動新 session，並由 host 寫下本紀錄。紀錄只是「這兩段是同一凍結的接續」的宣告；
+/// 空檔是否可信不看紀錄內容，一律由 DB 重新證明（[`drained_gap_proven`]）。`drain_basis` 只是 host 當時
+/// 讀到的 Drain 狀態線索，不參與判定。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureChainLink {
+    pub version: u32,
+    pub reason: String,
+    pub previous_session: String,
+    pub previous_ended_unix_ms: u64,
+    pub previous_container_id: String,
+    pub session: String,
+    pub started_unix_ms: u64,
+    pub container_id: String,
+    #[serde(default)]
+    pub drain_basis: serde_json::Value,
+    pub recorded_unix_ms: u64,
+}
+
+impl CaptureChainLink {
+    /// 紀錄必須與兩份收據逐值相符；兩段都正常結束且 valid、同一 boot；空檔 `[prev_end, next_start]`
+    /// 由 `gap_proven` 證明。任何一項不成立都不得接續。
+    pub fn joins(
+        &self,
+        previous: &CaptureIntegrityRecord,
+        next: &CaptureIntegrityRecord,
+        gap_proven: &dyn Fn(u64, u64) -> bool,
+    ) -> bool {
+        let Some(ended) = previous.ended_unix_ms else {
+            return false;
+        };
+        self.version == 1
+            && matches!(self.reason.as_str(), "upgrade-image" | "rollback-image")
+            && self.previous_session == previous.session
+            && self.previous_ended_unix_ms == ended
+            && self.previous_container_id == previous.container_id
+            && self.session == next.session
+            && self.started_unix_ms == next.started_unix_ms
+            && self.container_id == next.container_id
+            && previous.boot_id == next.boot_id
+            && previous.invalid.is_empty()
+            && next.invalid.is_empty()
+            && next.started_unix_ms >= ended
+            && gap_proven(ended, next.started_unix_ms)
+    }
+}
+
+/// R101-F15：經 stdin 交付的一段 session（`trial egress-verdict` 的串接輸入）。
+pub struct CaptureChainPart<'a> {
+    pub session: &'a str,
+    pub events: &'a [EgressHostEventRecord],
+    pub integrity: &'a CaptureIntegrityRecord,
+    /// 與前一段的串接紀錄；第一段必須沒有，其後每段都必須有。
+    pub link: Option<&'a CaptureChainLink>,
+}
+
+/// R101-F15：由舊到新的多段 session 是否構成一份完整、可用於判定的證據。每段的收據與事件摘要都要吻合；
+/// 非最後一段必須已正常結束；相鄰兩段由串接紀錄＋ `gap_proven`（DB 排空證明）接起來；第一段涵蓋
+/// `window` 起點，最後一段的最新有效觀察涵蓋 `window` 終點。單段不走這裡。
+pub fn capture_chain_valid(
+    parts: &[CaptureChainPart<'_>],
+    window: [u64; 2],
+    gap_proven: &dyn Fn(u64, u64) -> bool,
+) -> bool {
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return false;
+    };
+    if parts.len() < 2 || window[0] >= window[1] {
+        return false;
+    }
+    for (index, part) in parts.iter().enumerate() {
+        let is_last = index + 1 == parts.len();
+        let end = if is_last {
+            part.integrity.checked_unix_ms
+        } else {
+            match part.integrity.ended_unix_ms {
+                Some(end) => end,
+                None => return false,
+            }
+        };
+        if part.integrity.session != part.session
+            || !part.integrity.valid_events(
+                part.events,
+                [part.integrity.started_unix_ms, end],
+                !is_last,
+            )
+        {
+            return false;
+        }
+        let joined = match (index, part.link) {
+            (0, None) => true,
+            (0, Some(_)) | (_, None) => false,
+            (_, Some(link)) => link.joins(parts[index - 1].integrity, part.integrity, gap_proven),
+        };
+        if !joined {
+            return false;
+        }
+    }
+    first.integrity.started_unix_ms <= window[0] && last.integrity.checked_unix_ms >= window[1]
+}
+
+/// R101-F15：空檔 `[from_ms, to_ms]` 的排空證明（只讀 DB）。三項必須同時成立，任何缺漏一律「證不出來」：
+///
+/// 1. 單一 `reason='drain'` 的 gate 涵蓋整段空檔（關了再開不算）。`dispatch_gates` 只有序號，時間取自
+///    同序號的 `dispatch_gate_changed` 通知的 `created_at_core`（秒）；通知缺列（例如被 compaction 刪除）
+///    即不可證。開啟時間保守地視為該秒結束，關閉時間視為該秒結束前都仍開著（job 檢查在秒精度上
+///    另有保守備援）。
+/// 2. 沒有任何 job 區間與空檔重疊：區間為 `[launched_unix*1000, terminal_unix*1000+999]`（未終止則無上界；
+///    `state='launched'` 但沒有 launched_unix 視為起點未知）。全部 `jobs` 都計，不限凍結範圍。
+/// 3. DB 讀取失敗視為證不出來。
+pub fn drained_gap_proven(connection: &Connection, from_ms: u64, to_ms: u64) -> bool {
+    drained_gap_proven_inner(connection, from_ms, to_ms).unwrap_or(false)
+}
+
+fn drained_gap_proven_inner(
+    connection: &Connection,
+    from_ms: u64,
+    to_ms: u64,
+) -> rusqlite::Result<bool> {
+    if to_ms < from_ms {
+        return Ok(false);
+    }
+    let seconds = |value: Option<i64>| value.and_then(|v| u64::try_from(v).ok());
+    let mut gates = connection.prepare(
+        "SELECT g.closed_seq IS NULL,
+            (SELECT MAX(n.created_at_core) FROM notifications n
+              WHERE n.kind = 'dispatch_gate_changed' AND n.cursor_seq = g.opened_seq),
+            (SELECT MIN(n.created_at_core) FROM notifications n
+              WHERE n.kind = 'dispatch_gate_changed' AND n.cursor_seq = g.closed_seq)
+         FROM dispatch_gates g WHERE g.reason = 'drain'",
+    )?;
+    let rows = gates
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let covered = rows.into_iter().any(|(still_open, opened, closed)| {
+        let Some(opened) = seconds(opened) else {
+            return false;
+        };
+        opened.saturating_mul(1000).saturating_add(1000) <= from_ms
+            && (still_open
+                || seconds(closed)
+                    .is_some_and(|closed| closed.saturating_mul(1000).saturating_add(999) >= to_ms))
+    });
+    if !covered {
+        return Ok(false);
+    }
+    let mut jobs = connection.prepare(
+        "SELECT j.launched_unix, c.terminal_unix
+         FROM jobs j LEFT JOIN job_result_clock c USING(job_id, attempt)
+         WHERE j.launched_unix IS NOT NULL OR j.state = 'launched'",
+    )?;
+    let rows = jobs
+        .query_map([], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(!rows.into_iter().any(|(launched, terminal)| {
+        let start = seconds(launched).map(|s| s.saturating_mul(1000));
+        let end = seconds(terminal).map(|t| t.saturating_mul(1000).saturating_add(999));
+        start.map_or(true, |start| start <= to_ms) && end.map_or(true, |end| end >= from_ms)
+    }))
+}
+
 pub fn load_host_events_checked(
     dir: &Path,
     window: [u64; 2],
+) -> io::Result<Vec<EgressHostEventRecord>> {
+    load_host_events_inner(dir, window, None)
+}
+
+/// R101-F15：與 [`load_host_events_checked`] 相同的完整性要求，另接受同一凍結內由串接紀錄連起來的
+/// 多段 session；每個空檔都必須由 `connection` 的 DB 證明（[`drained_gap_proven`]）。單一 session 的行為與
+/// 舊入口完全相同。
+pub fn load_host_events_chained(
+    dir: &Path,
+    window: [u64; 2],
+    connection: &Connection,
+) -> io::Result<Vec<EgressHostEventRecord>> {
+    let prove = |from: u64, to: u64| drained_gap_proven(connection, from, to);
+    load_host_events_inner(dir, window, Some(&prove))
+}
+
+fn load_host_events_inner(
+    dir: &Path,
+    window: [u64; 2],
+    gap_proven: Option<&dyn Fn(u64, u64) -> bool>,
 ) -> io::Result<Vec<EgressHostEventRecord>> {
     use sha2::{Digest as _, Sha256};
     let invalid = || {
@@ -417,8 +609,16 @@ pub fn load_host_events_checked(
             "host capture 完整性或時間覆蓋不足",
         )
     };
-    let mut coverage = Vec::new();
-    let mut identity = None;
+    // 封存後尚未接續的升級／回滾：最後一段不是在 T4 正常停止，不得定稿。
+    if fs::symlink_metadata(dir.join(".chain-pending.json")).is_ok() {
+        return Err(invalid());
+    }
+    struct Loaded {
+        meta: CaptureIntegrityRecord,
+        range: [u64; 2],
+        link: Option<CaptureChainLink>,
+    }
+    let mut loaded = Vec::new();
     let mut paths = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -443,15 +643,6 @@ pub fn load_host_events_checked(
         {
             return Err(invalid());
         }
-        let key = (
-            meta.boot_id.clone(),
-            meta.container_id.clone(),
-            meta.container_ip.clone(),
-        );
-        if identity.as_ref().is_some_and(|previous| previous != &key) {
-            return Err(invalid());
-        }
-        identity = Some(key);
         for source in ["conntrack", "docker0"] {
             let stderr = format!("{}.{source}.stderr", path.display());
             if !fs::read(&stderr)?.is_empty() || Path::new(&format!("{stderr}.pending")).exists() {
@@ -474,14 +665,59 @@ pub fn load_host_events_checked(
         if meta.events_sha256.as_deref() != Some(hash.as_str()) {
             return Err(invalid());
         }
-        coverage.push(range);
+        let link_path = format!("{}.chain.json", path.display());
+        let link = match fs::symlink_metadata(&link_path) {
+            Ok(kind) if kind.is_file() => Some(
+                serde_json::from_slice::<CaptureChainLink>(&fs::read(&link_path)?)
+                    .map_err(|_| invalid())?,
+            ),
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        loaded.push(Loaded { meta, range, link });
     }
-    coverage.sort();
+    // 依開始時間排列相鄰關係。沒有串接紀錄時，身分（boot／container／IP）必須全部相同（P13 G4）；
+    // 有串接紀錄時，紀錄、兩份收據與 DB 排空證明必須全部成立，否則整份證據無效。
+    let mut order: Vec<usize> = (0..loaded.len()).collect();
+    order.sort_by(|a, b| {
+        (loaded[*a].range[0], &loaded[*a].meta.session)
+            .cmp(&(loaded[*b].range[0], &loaded[*b].meta.session))
+    });
+    let identity = |l: &Loaded| {
+        (
+            l.meta.boot_id.clone(),
+            l.meta.container_id.clone(),
+            l.meta.container_ip.clone(),
+        )
+    };
     let mut end = window[0];
-    for range in coverage {
-        if range[0] <= end {
-            end = end.max(range[1]);
+    let mut reached_previous = false;
+    for (position, index) in order.iter().enumerate() {
+        let current = &loaded[*index];
+        let previous = position.checked_sub(1).map(|p| &loaded[order[p]]);
+        let linked = match (previous, &current.link) {
+            (None, None) => false,
+            (None, Some(_)) => return Err(invalid()),
+            (Some(previous), None) => {
+                if identity(previous) != identity(current) {
+                    return Err(invalid());
+                }
+                false
+            }
+            (Some(previous), Some(link)) => {
+                let prove = gap_proven.ok_or_else(invalid)?;
+                if !link.joins(&previous.meta, &current.meta, prove) {
+                    return Err(invalid());
+                }
+                true
+            }
+        };
+        let reached = current.range[0] <= end || (linked && reached_previous);
+        if reached {
+            end = end.max(current.range[1]);
         }
+        reached_previous = reached;
     }
     if window[0] >= window[1] || end < window[1] {
         return Err(invalid());

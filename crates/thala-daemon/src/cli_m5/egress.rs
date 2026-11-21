@@ -31,6 +31,22 @@ struct Input {
     events: Vec<EgressHostEventRecord>,
     #[serde(default)]
     integrity: Option<trial_sampler::CaptureIntegrityRecord>,
+    /// R101-F15：本 session 與 `previous` 最後一段的串接紀錄；單一 session 不帶。
+    #[serde(default)]
+    link: Option<trial_sampler::CaptureChainLink>,
+    /// R101-F15：同一凍結內較早的 session（由舊到新）；單一 session 不帶。
+    #[serde(default)]
+    previous: Vec<PreviousSession>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviousSession {
+    session: String,
+    events: Vec<EgressHostEventRecord>,
+    integrity: trial_sampler::CaptureIntegrityRecord,
+    #[serde(default)]
+    link: Option<trial_sampler::CaptureChainLink>,
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -68,6 +84,11 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             .iter()
             .any(|event| event.session != input.session)
     {
+        return Err(CliError::Input("host 證據 session 不符或格式不安全"));
+    }
+    if input.previous.iter().any(|part| {
+        !safe_component(&part.session) || part.events.iter().any(|e| e.session != part.session)
+    }) {
         return Err(CliError::Input("host 證據 session 不符或格式不安全"));
     }
 
@@ -117,17 +138,56 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         }
         None => None,
     };
+    let chained = !input.previous.is_empty();
     let container_window = freeze_scope.as_ref().map_or(
         (
             input
-                .integrity
-                .as_ref()
+                .previous
+                .first()
+                .map(|part| &part.integrity)
+                .or(input.integrity.as_ref())
                 .map_or(0, |receipt| receipt.started_unix_ms),
             observed_now_ms,
         ),
         |(window, _)| *window,
     );
-    if !input.integrity.as_ref().is_some_and(|receipt| {
+    if chained {
+        // R101-F15：多段 session 必須由串接紀錄與 DB 排空證明接起來；任何一項不成立，整份證據視為不存在。
+        let valid = input.integrity.as_ref().is_some_and(|last| {
+            let mut parts: Vec<trial_sampler::CaptureChainPart<'_>> = input
+                .previous
+                .iter()
+                .map(|part| trial_sampler::CaptureChainPart {
+                    session: &part.session,
+                    events: &part.events,
+                    integrity: &part.integrity,
+                    link: part.link.as_ref(),
+                })
+                .collect();
+            parts.push(trial_sampler::CaptureChainPart {
+                session: &input.session,
+                events: &input.events,
+                integrity: last,
+                link: input.link.as_ref(),
+            });
+            trial_sampler::capture_chain_valid(
+                &parts,
+                [container_window.0, container_window.1],
+                &|from, to| trial_sampler::drained_gap_proven(&tx, from, to),
+            )
+        });
+        if valid {
+            let mut merged: Vec<EgressHostEventRecord> = input
+                .previous
+                .drain(..)
+                .flat_map(|part| part.events)
+                .collect();
+            merged.append(&mut input.events);
+            input.events = merged;
+        } else {
+            input.events.clear();
+        }
+    } else if !input.integrity.as_ref().is_some_and(|receipt| {
         receipt.session == input.session
             && receipt.valid_events(
                 &input.events,

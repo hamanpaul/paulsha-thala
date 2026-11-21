@@ -403,7 +403,7 @@ fn trial_evidence_blockers(
     let window = trial_egress_window(connection, freeze, installed, &jobs)?;
     let events = host_dir
         .filter(|dir| regular_event_directory(dir))
-        .and_then(|dir| trial_sampler::load_host_events_checked(dir, window).ok());
+        .and_then(|dir| trial_sampler::load_host_events_chained(dir, window, connection).ok());
     let summary = read_json::<EgressSummary>(&out.join("egress/summary.json"));
     let (Some(events), Some(summary)) = (events, summary) else {
         blockers.push("(q) F-EGR9 missing trial harness evidence".into());

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- pair-run 讀取凍結狀態改為逐欄 key=value 解析，接受行尾 `rc_subset_fixtures=`；修正 active 凍結下 pair-run 必定失敗（R101-F14）。
+
 - builder prompt 加入 `## Gate self-check`：列出 claim 釘住 gate 的 `how_to_execute`，交付前自我檢查，無關失敗不得擴大範圍（R101-F12）。
 
 - 驗證：`scripts/gates.sh` 新增 `python` gate，接上 P13 與 docker/tests 未被 gate 執行的 python regression，並修正 fix-B2H 後失效的一則（R101-F10）。

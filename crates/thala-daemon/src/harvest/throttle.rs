@@ -397,6 +397,21 @@ fn has_open_suspension(
 /// 事件寫入後推導冷卻；達門檻且所有 builder provider 同時冷卻才暫停（F-THR3／F-THR4）。
 /// 未收取的 launched job 是持久化的待處理紀錄：事件依 job／attempt 去重，暫停可重試。
 /// 寫入未完成時保留 Drain，讓下輪先派工、後 harvest 的 Core 也不能繼續派工。
+pub(super) fn retry_pending_throttle_fence(
+    connection: &Connection,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<()> {
+    let fenced: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='drain' AND origin=?1 AND closed_seq IS NULL)", [THROTTLE_ORIGIN], |r| r.get(0)).map_err(super::store_error)?;
+    let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE launched_unix IS NOT NULL AND terminal_collected=0)", [], |r| r.get(0)).map_err(super::store_error)?;
+    if fenced && !pending {
+        suspend_after_throttle(connection, config, now).map_err(super::store_error)?;
+        thala_store::write::retry_provider_throttle_fence(connection)
+            .map_err(super::store_error)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn record_throttle_before_harvest(
     connection: &Connection,

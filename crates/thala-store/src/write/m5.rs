@@ -124,10 +124,16 @@ fn registry_order(
         return Ok((None, 0));
     };
     let mut statement = tx.prepare(
-        "SELECT repo, issue_ref FROM claims WHERE parent_claim_id IS NULL AND issue_ref IS NOT NULL",
+        "SELECT c.repo, c.issue_ref FROM claims c JOIN authorization a USING(claim_id)
+         JOIN claim_clock k USING(claim_id) JOIN measurement_freezes f ON f.freeze_digest=?1
+         WHERE c.parent_claim_id IS NULL AND c.issue_ref IS NOT NULL
+           AND a.version=(SELECT MIN(version) FROM authorization WHERE claim_id=c.claim_id)
+           AND json_extract(a.content_json,'$.measurement_freeze')=f.freeze_digest
+           AND k.submitted_unix>=f.installed_unix
+           AND NOT EXISTS(SELECT 1 FROM claim_lanes l WHERE l.claim_id=c.claim_id)",
     )?;
     let submitted: BTreeSet<CohortItemKey> = statement
-        .query_map([], |row| {
+        .query_map([freeze.freeze_digest.to_string()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?
@@ -170,6 +176,11 @@ pub fn submit_claim_m5(
             None => None,
         };
         let lane_usage = match &lane {
+            Some(lane) if lane.kind == thala_domain::measurement::LaneKind::Coverage => {
+                tx.query_row("SELECT count(*) FROM claim_lanes c JOIN measurement_lanes l USING(lane_id)
+                  JOIN claims r ON r.claim_id=c.claim_id WHERE l.freeze_digest=?1 AND l.kind='coverage'
+                    AND r.parent_claim_id IS NULL", [lane.freeze.to_string()], |r| r.get(0))?
+            }
             Some(lane) => m5_facts::lane_root_claims(tx, &lane.lane_id)?,
             None => 0,
         };
@@ -450,9 +461,22 @@ pub fn start_suspension_if_none(
         let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(tx)? else {
             return Err(refused("沒有 active 凍結"));
         };
+        if cause == SuspensionCauseKind::Manual
+            && !m5_facts::load_unresolved_isolation_incidents(tx)?.is_empty()
+        {
+            return Err(refused("隔離事故未裁決，不接受手動暫停"));
+        }
         let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
         if spans.iter().any(|(_, _, _, ended)| ended.is_none()) {
             return Err(refused("已有未結束的暫停"));
+        }
+        if cause == SuspensionCauseKind::Manual {
+            for gate in [
+                thala_domain::release::DispatchGateReason::IntakeClosed,
+                thala_domain::release::DispatchGateReason::Drain,
+            ] {
+                set_dispatch_gate_tx(tx, gate, "trial_envelope", reason, true)?;
+            }
         }
         insert_suspension_span_tx(tx, &freeze, cause, reason, now_unix)
     })
@@ -536,15 +560,26 @@ pub fn resume_suspension(
         if freeze.freeze_digest != *expected.0 {
             return Err(refused("試跑凍結已改變"));
         }
+        if !m5_facts::load_unresolved_isolation_incidents(tx)?.is_empty() {
+            return Err(refused("隔離事故必須經 isolation resolve 裁決"));
+        }
         let spans = m5_facts::load_suspension_spans(tx, &freeze.freeze_digest)?;
         let open: Vec<_> = spans.iter().filter(|span| span.3.is_none()).collect();
-        let [(span_id, old_cause, started_unix, _)] = open.as_slice() else {
-            return Err(refused("必須恰好有一筆未結束的暫停"));
+        let (span_id, old_cause, started_unix) = match open.as_slice() {
+            [(span_id, cause, started, _)] => (span_id.as_str(), *cause, *started),
+            [] if expected.1.is_empty() => {
+                let fenced: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE closed_seq IS NULL AND origin='trial_envelope')", [], |r| r.get(0))?;
+                if !fenced {
+                    return Err(refused("沒有包絡驗證失敗閘門"));
+                }
+                ("", SuspensionCauseKind::Manual, now_unix)
+            }
+            _ => return Err(refused("必須恰好有一筆未結束的暫停或包絡驗證失敗閘門")),
         };
-        if span_id != expected.1 || now_unix < *started_unix {
+        if span_id != expected.1 || now_unix < started_unix {
             return Err(refused("暫停時段已改變或恢復時刻早於暫停"));
         }
-        if *old_cause == SuspensionCauseKind::IsolationIncident {
+        if old_cause == SuspensionCauseKind::IsolationIncident {
             return Err(refused("隔離事故必須經 isolation resolve 裁決"));
         }
 
@@ -582,7 +617,7 @@ pub fn resume_suspension(
         });
         let external = views.iter().any(|view| view.account_exhausted);
         let replacement =
-            if trial_over || (*old_cause == SuspensionCauseKind::EnvelopeTrialUsage && !external) {
+            if trial_over || (old_cause == SuspensionCauseKind::EnvelopeTrialUsage && !external) {
                 Some((
                     SuspensionCauseKind::EnvelopeTrialUsage,
                     "試跑自身用量達包絡上限，自動暫停",
@@ -638,7 +673,7 @@ pub fn resume_suspension(
                 span_id
             ],
         )?;
-        if changed != 1 {
+        if changed != 1 && !span_id.is_empty() {
             return Err(refused("暫停時段不存在或已結束"));
         }
         const ORIGIN: &str = "trial_envelope";
@@ -679,6 +714,36 @@ pub fn resume_suspension(
             )?;
         }
         Ok(())
+    })
+}
+
+/// Reconcile a durable throttle fence only after every launched terminal can be harvested.
+/// Suspension gates survive the transfer in the same transaction.
+pub fn retry_provider_throttle_fence(
+    connection: &rusqlite::Connection,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE launched_unix IS NOT NULL AND terminal_collected=0)", [], |r| r.get(0))?;
+        if pending {
+            return Ok(false);
+        }
+        let closed = close_dispatch_gate_origin_tx(
+            tx,
+            thala_domain::release::DispatchGateReason::Drain,
+            "core-provider-throttle",
+        )?;
+        if closed {
+            let suspended: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM suspension_spans s JOIN measurement_freezes f USING(freeze_digest) WHERE f.active=1 AND s.ended_unix IS NULL)", [], |r| r.get(0))?;
+            if suspended {
+                for gate in [
+                    thala_domain::release::DispatchGateReason::Drain,
+                    thala_domain::release::DispatchGateReason::IntakeClosed,
+                ] {
+                    set_dispatch_gate_tx(tx, gate, "trial_envelope", "持久暫停仍有效", true)?;
+                }
+            }
+        }
+        Ok(closed)
     })
 }
 

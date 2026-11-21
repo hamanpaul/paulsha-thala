@@ -1483,16 +1483,24 @@ fn s12a_reservation_audit_no_double_settle_across_restart() {
 }
 
 fn par_seed(conn: &Connection, claims: &[&str]) {
+    let freeze = sample_freeze("org/repo");
+    write::install_measurement_freeze(conn, &freeze, 500).unwrap();
     conn.execute_batch(
         "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{}', 'd', 1);
-         INSERT INTO workflows(workflow_identity, kind, version, definition_json) VALUES ('par-wf', 'classify_children', 1, '{}');",
+         INSERT INTO workflows(workflow_identity, kind, version, definition_json) VALUES ('par-wf', 'generate_select', 1, '{\"params\":{\"generate_select\":{\"selection\":{\"selector\":\"select\"}}}}');",
     )
     .unwrap();
     for claim in claims {
         conn.execute(
             "INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id,
                spec_version, workflow_identity, authorization_version, created_seq)
-             VALUES (?1, ?1, NULL, NULL, 'org/repo', 'main', 'par-spec', 1, 'par-wf', 1, 2)",
+             VALUES (?1, ?1, NULL, NULL, 'org/repo', 'm5-trial', 'par-spec', 1, 'par-wf', 1, 2)",
+            [claim],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO authorization(claim_id,version,content_json,content_digest,created_seq) VALUES (?1,1,?2,'d',2)", params![claim, serde_json::json!({"measurement_freeze":freeze.freeze_digest}).to_string()]).unwrap();
+        conn.execute(
+            "INSERT INTO claim_clock(claim_id,submitted_unix) VALUES (?1,1000)",
             [claim],
         )
         .unwrap();
@@ -1504,7 +1512,7 @@ fn par_job(conn: &Connection, claim: &str, job: &str, start: i64, end: i64) {
         "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
            stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
            generation, state, is_current, terminal_collected, created_seq, launched_unix)
-         VALUES (?1, 1, ?2, 'build', 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'terminal', 1, 0, 3, ?3)",
+         VALUES (?1, 1, ?2, CASE WHEN ?1 LIKE 'selector%' THEN 'select' ELSE 'build' END, 'builder', 'claude', 'haiku', 'bash', 'd', 'd', '{}', 'd', 'r', 0, 'terminal', 1, 0, 3, ?3)",
         params![job, claim, start],
     )
     .unwrap();
@@ -6316,4 +6324,151 @@ fn m5_iso5_facts_loaded_incident_blocks_claim_until_owner_resolution() {
     let history = facts::load_isolation_incidents(&conn).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!((&history[0].0, &history[0].1), (&incident, &job));
+}
+
+// P13 G2: no mutable derived views or notifications as historical clocks.
+#[test]
+fn select_wait_breaks_parallel_gap() {
+    let conn = open_in_memory().unwrap();
+    par_seed(&conn, &["a", "b", "c"]);
+    for claim in ["a", "b", "c"] {
+        par_job(&conn, claim, &format!("selector-{claim}"), 1000, 2000);
+        par_job(&conn, claim, &format!("{claim}-2"), 2010, 3000);
+    }
+    assert!(
+        facts::load_parallel_windows(&conn, &sample_freeze("org/repo"), 4000)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn ordinary_handoff_within_tolerance_remains_active() {
+    let conn = open_in_memory().unwrap();
+    par_seed(&conn, &["a", "b", "c"]);
+    for claim in ["a", "b", "c"] {
+        par_job(&conn, claim, &format!("{claim}-1"), 1000, 2000);
+        par_job(&conn, claim, &format!("{claim}-2"), 2010, 3000);
+    }
+    assert_eq!(
+        facts::load_parallel_windows(&conn, &sample_freeze("org/repo"), 4000)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn rotating_claim_members_preserve_window() {
+    let conn = open_in_memory().unwrap();
+    par_seed(&conn, &["a", "b", "c", "d"]);
+    par_job(&conn, "a", "a1", 1000, 4000);
+    par_job(&conn, "b", "b1", 1000, 4000);
+    par_job(&conn, "c", "c1", 1000, 2500);
+    par_job(&conn, "d", "d1", 2400, 4000);
+    let windows = facts::load_parallel_windows(&conn, &sample_freeze("org/repo"), 5000).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].claims.len(), 4);
+}
+
+#[test]
+fn historical_window_cannot_satisfy_current_freeze() {
+    let conn = open_in_memory().unwrap();
+    par_seed(&conn, &["a", "b", "c"]);
+    for claim in ["a", "b", "c"] {
+        par_job(&conn, claim, claim, 1000, 4000);
+    }
+    let freeze = sample_freeze("org/repo");
+    let mut other = freeze.clone();
+    other.rc_build_id = BuildId(Digest([8; 32]));
+    other.freeze_digest = freeze_digest(&other);
+    write::supersede_measurement_freeze(&conn, "replace freeze").unwrap();
+    write::install_measurement_freeze(&conn, &other, 500).unwrap();
+    assert_eq!(
+        facts::load_historical_parallel_windows(&conn, &other, 5000)
+            .unwrap()
+            .len(),
+        1
+    );
+    // The installed current freeze cannot reuse roots bound to the old freeze.
+    assert!(facts::load_parallel_windows(&conn, &other, 5000)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn throttle_fence_retries_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("throttle.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    write::set_dispatch_gate(
+        &conn,
+        thala_domain::release::DispatchGateReason::Drain,
+        "core-provider-throttle",
+        "pending",
+        true,
+    )
+    .unwrap();
+    drop(conn);
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    assert!(write::retry_provider_throttle_fence(&conn).unwrap());
+    assert!(!write::retry_provider_throttle_fence(&conn).unwrap());
+    assert!(thala_domain::release::launch_allowed(
+        &facts::load_dispatch_gates(&conn).unwrap()
+    ));
+}
+
+#[test]
+fn old_submission_does_not_satisfy_registry_order() {
+    let conn = open_in_memory().unwrap();
+    let old = submission("old-root", workflow_fixture("sud"), Some("#1"), "main");
+    write::submit_claim(&conn, &old.record, &old.workflow).unwrap();
+    let freeze = installed(&conn);
+    let new = frozen(
+        submission("new-root", workflow_fixture("sud"), Some("#2"), "m5-trial"),
+        &freeze,
+    );
+    assert!(is_refused(submit(
+        &conn,
+        &new,
+        &SubmitPlacementRecord::default(),
+        &registry(&[1, 2])
+    )));
+}
+
+#[test]
+fn coverage_cap_spans_multiple_lanes() {
+    let conn = open_in_memory().unwrap();
+    let mut freeze = sample_freeze(&repo());
+    freeze.lane_caps.insert(LaneKind::Coverage, 1);
+    freeze.freeze_digest = freeze_digest(&freeze);
+    write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
+    let first =
+        write::open_measurement_lane(&conn, LaneKind::Coverage, "one", None, "so-1", 600).unwrap();
+    let second =
+        write::open_measurement_lane(&conn, LaneKind::Coverage, "two", None, "so-2", 700).unwrap();
+    let sample = |id| {
+        frozen(
+            submission(
+                id,
+                workflow_fixture("multi_producer_integrate"),
+                None,
+                "m5-trial",
+            ),
+            &freeze,
+        )
+    };
+    submit(
+        &conn,
+        &sample("coverage-one"),
+        &lane_placement(&first.lane_id),
+        &[],
+    )
+    .unwrap();
+    assert!(is_refused(submit(
+        &conn,
+        &sample("coverage-two"),
+        &lane_placement(&second.lane_id),
+        &[]
+    )));
 }

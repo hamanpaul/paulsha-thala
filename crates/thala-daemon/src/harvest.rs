@@ -79,6 +79,7 @@ pub(crate) fn harvest_ready_jobs(
             );
         }
     }
+    throttle::retry_pending_throttle_fence(connection, config, now)?;
     Ok(())
 }
 

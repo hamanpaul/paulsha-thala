@@ -131,6 +131,9 @@ pub(crate) fn run(
                     )
                     .optional()
                     .map_err(|_| CliError::Store)?;
+                if origin.as_deref() == Some("trial_envelope") {
+                    return Err(CliError::Input("包絡閘門須經 trial envelope resume 覆核"));
+                }
                 if origin.as_deref() == Some("down") {
                     return Err(CliError::Input(
                         "origin=down 的 Drain gate 必須以 --reason down 重開",

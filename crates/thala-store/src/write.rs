@@ -269,6 +269,11 @@ pub fn close_dispatch_gate_origin(
     origin: &str,
     reject_release_switch: bool,
 ) -> Result<bool, StoreError> {
+    if origin == "trial_envelope" {
+        return Err(StoreError::InvalidData(
+            "REFUSED：包絡閘門須經 trial envelope resume 覆核".into(),
+        ));
+    }
     immediate(connection, |tx| {
         if reject_release_switch {
             require_no_release_switch(tx)?;
@@ -403,6 +408,22 @@ pub fn set_dispatch_gate_tx(
     detail: &str,
     open: bool,
 ) -> Result<(), StoreError> {
+    if !open {
+        let protected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason=?1 AND closed_seq IS NULL AND origin='trial_envelope')", [enum_tag(&reason)?], |r| r.get(0))?;
+        if protected {
+            return Err(StoreError::InvalidData(
+                "REFUSED：包絡閘門須經 trial envelope resume 覆核".into(),
+            ));
+        }
+    }
+    if open && origin == "upgrade" {
+        let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason=?1 AND closed_seq IS NULL AND origin<>?2)", params![enum_tag(&reason)?, origin], |r| r.get(0))?;
+        if conflict {
+            return Err(StoreError::InvalidData(
+                "REFUSED：Drain 來源衝突，保留既有閘門".into(),
+            ));
+        }
+    }
     let reason_tag = enum_tag(&reason)?;
     let current: Option<String> = tx
         .query_row(

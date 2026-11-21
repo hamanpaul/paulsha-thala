@@ -1231,7 +1231,9 @@ thala_ctl_m5() {
         flavor=$(thala_ctl_m5_capture_label "$runtime" thala.flavor) || return 4
         case "$flavor" in
           prod) prod="$runtime" ;;
-          ci-release) release="$runtime"; prod="" ;;
+          # ci-release runtime：只替換 release；保留呼叫端提供的 THALA_M5_PROD_IMAGE，
+          # 交由 driver 核對 prod flavor 與 source tree（F-EGR8 需要三個非空 image）。
+          ci-release) release="$runtime" ;;
           *) thala_ctl_refused "runtime image 必須為 prod 或 ci-release" ;;
         esac
       fi

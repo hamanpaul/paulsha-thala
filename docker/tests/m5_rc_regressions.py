@@ -1421,6 +1421,12 @@ class P13RuntimeImageRegressions(unittest.TestCase):
                         record = {'Id': 'sha256:' + str(i) * 64, 'Config': {'Labels': labels}}
                         images[name] = record
                         images[record['Id']] = record
+                    if fault == 'ci-runtime':
+                        # 呼叫端另外提供的 prod image：同 source tree、prod flavor，交由 driver 實際核對。
+                        prod_labels = dict(images['release']['Config']['Labels'], **{'thala.flavor': 'prod'})
+                        prod_record = {'Id': 'sha256:' + '4' * 64, 'Config': {'Labels': prod_labels}}
+                        images['provided-prod'] = prod_record
+                        images[prod_record['Id']] = prod_record
                     (root/'images.json').write_text(json.dumps(images))
                     (root/'image-upgrade.json').write_text(json.dumps({'previous_image': 'runtime', 'backup': 'before.sqlite'}))
                     docker = root/'docker'
@@ -1457,6 +1463,7 @@ gate._rc_pin_images(arg('--release'),arg('--test'),arg('--release-id'),arg('--te
 from pathlib import Path
 import os
 Path(os.environ['THALA_HOST_ROOT'], 'pin-passed').touch()
+Path(os.environ['THALA_HOST_ROOT'], 'prod-image').write_text(os.environ.get('THALA_M5_PROD_IMAGE', ''))
 ''')
                     # Only the expensive subset scenarios are replaced. Real shipping m5
                     # dispatch and driver's _rc_pin_images / _pin_image execute unchanged.
@@ -1479,7 +1486,8 @@ esac
                                SCRIPTS=str(ROOT/'scripts/container/thala-ctl.d'),
                                THALA_M5_RC_RELEASE='' if fault == 'missing-release' else 'release',
                                THALA_M5_RC_TEST='test', THALA_M5_FAULT_DRIVER=str(wrapper),
-                               THALA_M5_EVIDENCE_DIR=tmp, PIN_FAULT=fault)
+                               THALA_M5_EVIDENCE_DIR=tmp, PIN_FAULT=fault,
+                               THALA_M5_PROD_IMAGE='provided-prod' if fault == 'ci-runtime' else '')
                     result = subprocess.run(['bash', str(ROOT/'scripts/container/thala-ctl.d'/ (command+'.sh')), 'runtime'],
                                             env=env, capture_output=True, text=True)
                     body = result.stdout + result.stderr
@@ -1489,6 +1497,12 @@ esac
                         self.assertTrue((root/'pin-passed').is_file(), body)
                         self.assertLess(calls.index('ctl exec doctor --strict'), calls.index('ctl m5 rc-subset'))
                         self.assertLess(calls.index('ctl m5 rc-subset'), calls.index('ctl exec drain --reopen'))
+                        # ci-release runtime 不得清空呼叫端提供的 prod image；prod runtime 則以 runtime 本身為 prod。
+                        prod_seen = (root/'prod-image').read_text()
+                        if fault == 'ci-runtime':
+                            self.assertEqual(prod_seen, 'provided-prod', body)
+                        else:
+                            self.assertEqual(prod_seen, images['runtime']['Id'], body)
                     else:
                         self.assertNotEqual(result.returncode, 0, body)
                         self.assertNotIn('ctl exec drain --reopen', calls)

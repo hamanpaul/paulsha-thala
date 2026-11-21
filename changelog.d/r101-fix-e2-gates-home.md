@@ -1,0 +1,2 @@
+### Fixed
+- M5 出關 R101-E2：`scripts/gates.sh` 的 `check_python` 原本在目前 shell export 隔離用 `HOME` 與 `PYTHONDONTWRITEBYTECODE`，結束時刪除暫存目錄卻未還原，`gates.sh all` 的 windows、windows-clippy、domain-deps 會繼承已刪除的 `HOME`，在一般 rustup 環境下工具鏈與 Cargo 設定找錯位置而失敗。改為 subshell 函式，以 EXIT trap 清除暫存目錄，環境變更不外洩；其他 gate 函式（`run`、`check_domain_deps`）只用 local 變數，無同類問題。新增 `scripts/tests/gates_python_home_regressions.sh`。僅限 gate 腳本，無產品程式、schema、protocol 或 wire 變更。

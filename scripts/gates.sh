@@ -33,18 +33,20 @@ check_domain_deps() {
 # 不由 cargo test 以 python3 子行程執行的 *_regressions.py。
 # 已由 cargo test 完整執行者不重複跑：m5_fault_gate、m5_rc、m5_rc_iso4_daemon_fixture、wp14、wp14b。
 # wp4a2-regressions.py 需 WP8_FAKE_HARNESS（cargo 產物），僅由 uid.rs 以具名子集執行，不納入。
-check_python() {
+# 以 subshell 執行：HOME／PYTHONDONTWRITEBYTECODE 只在此函式內生效，EXIT trap 清除暫存 HOME，
+# 不影響之後的 windows／windows-clippy／domain-deps gate（R101-E2：曾洩漏已刪除的 HOME）。
+check_python() (
   local home rc=0 pat
   home=$(mktemp -d) || return $?
+  trap 'rm -rf "$home"' EXIT
   export HOME="$home" PYTHONDONTWRITEBYTECODE=1
   timeout 900 python3 -I -m unittest discover -s scripts/tests -p 'p13_batch*.py' </dev/null || rc=1
   for pat in 'm5_t0_*_regressions.py' 'm5_fixture_gate_regressions.py' 'm5_rc_uid_held_lease_regressions.py' \
              'm5_sec2_regressions.py' 'wp14c_regressions.py'; do
     timeout 900 python3 -I -m unittest discover -s docker/tests -p "$pat" </dev/null || rc=1
   done
-  rm -rf "$home"
   return $rc
-}
+)
 fail=0
 case "$WHICH" in
   fmt|all)     run fmt cargo fmt --all -- --check || fail=1 ;;&

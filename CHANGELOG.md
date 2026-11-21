@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 凍結期間的 hot upgrade／image 回滾延續外連擷取證據：升級與回滾在排空中串接 capture session，定稿以 DB 排空證明接受多段 session；`m5 finalize` 補帶 `--host-egress`（R101-F15）。
+
 - R101 獨立審查修正：python gate 不再外洩 HOME（E2）；耗盡類 ResolveBlocked 的已排入回答判為不適用、不寫 decision（C2）；deadline 暫存檔改用 0700 私人目錄（D2）。
 
 - pair-run 讀取凍結狀態改為逐欄 key=value 解析，接受行尾 `rc_subset_fixtures=`；修正 active 凍結下 pair-run 必定失敗（R101-F14）。

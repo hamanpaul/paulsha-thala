@@ -182,27 +182,18 @@ fn paired_items<'a>(
 )> {
     let mut matched = BTreeMap::new();
     for (sample, cost) in control {
-        let pair_issue = sample.pair.issue.clone();
-        let control_issue = sample.control_issue.map(|issue| issue.to_string());
-        let mut match_key = None;
-        for item in items {
-            let issue = item.item.issue.clone();
-            if matched.contains_key(&issue) {
-                continue;
-            }
-            if issue == pair_issue || control_issue.as_deref() == Some(issue.as_str()) {
-                match_key = Some(issue);
-                break;
-            }
-        }
-        if let Some(issue) = match_key {
-            matched.insert(issue, (sample, cost));
+        // Only the declared Thala key can pair. A control issue is never an alias.
+        if matched
+            .insert(sample.pair.clone(), (sample, cost))
+            .is_some()
+        {
+            return Vec::new();
         }
     }
 
     let mut pairs = Vec::new();
     for item in items {
-        if let Some((sample, cost)) = matched.get(&item.item.issue) {
+        if let Some((sample, cost)) = matched.get(&item.item) {
             pairs.push((item, *sample, *cost));
         }
     }
@@ -285,9 +276,7 @@ fn compute_cost_summary(
         .map(|(_, _, cost)| u128::from(cost.micros))
         .sum();
     let any_unpriced = pairs.iter().any(|(item, _, _)| item.cost.unpriced_jobs > 0)
-        || pairs
-            .iter()
-            .any(|(_, sample, cost)| sample.interventions > 0 && cost.unpriced_jobs > 0);
+        || pairs.iter().any(|(_, _, cost)| cost.unpriced_jobs > 0);
     if any_unpriced || control_total == 0 {
         return (None, false, X7DirectionKind::Worse, false, None);
     }
@@ -560,6 +549,32 @@ mod tests {
                 unpriced_jobs: 0,
             },
         )
+    }
+
+    #[test]
+    fn zero_intervention_unpriced_control_invalidates_cost() {
+        let mut sample = control("9", 100, 200, true, true, 2, 0, 1000);
+        sample.1.unpriced_jobs = 1;
+        let result = x7_summary(
+            &[item("9", "merged", 100, true, 0, 0, 1000, 0)],
+            &[sample],
+            &sample_freeze(),
+            0,
+        );
+        assert_eq!(result.cost_ratio_milli, None);
+    }
+
+    #[test]
+    fn duplicate_control_pair_is_refused() {
+        let sample = control("9", 100, 200, true, true, 2, 0, 1000);
+        let result = x7_summary(
+            &[item("9", "merged", 100, true, 0, 0, 1000, 0)],
+            &[sample.clone(), sample],
+            &sample_freeze(),
+            0,
+        );
+        assert_eq!(result.pairs_used, 0);
+        assert!(result.missing_evidence);
     }
 
     #[test]

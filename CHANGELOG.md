@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- P13 第二批：獨立 reviewer 與私有 raw、無損 image 回滾、rc-subset 開派閘門、唯一配對及可重試 manifest 定稿。
+
 ### Fixed
 
 - P13 G0～G4：整合修正凍結期包絡、並行視窗、恢復與 host 擷取路徑；control evidence v2 保留 v1 歷史讀取。

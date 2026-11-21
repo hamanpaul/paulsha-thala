@@ -7678,6 +7678,28 @@ mod finalize_fixture_tests {
     /// 檔（含主 agent 放入的巢狀檔；symlink 與 manifest 自身除外）依路徑排序的 sha256，逐檔重算相符；改一檔或多一
     /// 檔即不符（反例：不符仍通過）；再次定稿拒絕且位元不變。
     #[test]
+    fn manifest_write_failure_is_retryable() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let report = finalizable(&fixture, &evidence);
+        fs::create_dir(evidence.out.join(".manifest.json.tmp")).unwrap();
+        assert!(write_evidence(&evidence.out, &report, &[], "report text").is_err());
+        fs::remove_dir(evidence.out.join(".manifest.json.tmp")).unwrap();
+        assert!(write_evidence(&evidence.out, &report, &[], "report text").is_ok());
+    }
+
+    #[test]
+    fn completed_finalize_is_immutable() {
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let report = finalizable(&fixture, &evidence);
+        write_evidence(&evidence.out, &report, &[], "report text").unwrap();
+        fs::remove_file(evidence.out.join("follow-up-issues.json")).unwrap();
+        assert!(write_evidence(&evidence.out, &report, &[], "replacement").is_err());
+        assert_eq!(evidence.read("report.md"), b"report text\n");
+    }
+
+    #[test]
     fn m5_rpt7_output_dir_manifest_digests_match() {
         let fixture = Fixture::for_finalize();
         let evidence = Evidence::new(&fixture);
@@ -10022,4 +10044,17 @@ fn m5_report_finalize_pending_shadow_is_blocker_v() {
         evidence_before,
         "finalize 不得新增 evidence 列"
     );
+}
+
+#[test]
+fn superseded_lane_results_remain_visible() {
+    let fixture = equivalent_cohort(false, now().saturating_sub(300000));
+    write::supersede_measurement_freeze(&fixture.store, "replace RC").unwrap();
+    let results = facts::load_lane_root_results(&fixture.store, now()).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["claim"], "lane-a");
+    assert_eq!(results[1]["claim"], "lane-b");
+    assert!(results
+        .iter()
+        .all(|row| row["superseded"] == true && row["outcome"] == "timeout"));
 }

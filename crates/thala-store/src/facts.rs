@@ -4379,12 +4379,29 @@ pub fn judgment_provider_cost_total(connection: &Connection) -> Result<u64, Stor
 pub fn load_shadow_audit(
     connection: &Connection,
 ) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
+    load_shadow_audit_with_scope(connection, "")
+}
+
+/// Report-only scoped audit. The global reader remains the pending safety authority.
+pub fn load_shadow_audit_for_freeze(
+    connection: &Connection,
+    freeze: &thala_domain::digest::Digest,
+) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
+    load_shadow_audit_with_scope(connection, &measurement_scope_cte(freeze))
+}
+
+fn load_shadow_audit_with_scope(
+    connection: &Connection,
+    scope: &str,
+) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
     use thala_domain::judgment::JudgmentPoint;
     use thala_domain::judgment_provider::{JudgmentCallDeferralReason, JudgmentCallOutcomeKind};
     let count = |sql: &str, point: &str| -> Result<u32, StoreError> {
-        let value: i64 = connection.query_row(sql, [point], |row| row.get(0))?;
+        let value: i64 =
+            connection.query_row(&format!("{scope}{sql}"), [point], |row| row.get(0))?;
         Ok(u32::try_from(value).unwrap_or(u32::MAX))
     };
+    let prepare = |sql: &str| connection.prepare(&format!("{scope}{sql}"));
     let mut views = Vec::new();
     for point in [
         JudgmentPoint::SizingAndUsageForecast,
@@ -4439,7 +4456,7 @@ pub fn load_shadow_audit(
         )?;
         let mut missing_results: BTreeMap<JudgmentCallOutcomeKind, u32> = BTreeMap::new();
         let mut expired_by_deferral: BTreeMap<JudgmentCallDeferralReason, u32> = BTreeMap::new();
-        let mut statement = connection.prepare(
+        let mut statement = prepare(
             "SELECT c.outcome, c.deferral FROM judgment_shadow_results r
              JOIN judgment_shadow_inputs i USING(shadow_id) JOIN judgment_provider_calls c ON c.call_id = r.final_call_id
              WHERE i.point = ?1 AND r.reply_kind <> 'answer'",
@@ -4460,12 +4477,12 @@ pub fn load_shadow_audit(
         }
         drop(statement);
         let (calls, cost): (i64, i64) = connection.query_row(
-            "SELECT count(*) FILTER (WHERE c.attempt >= 1), coalesce(sum(c.cost_micros), 0)
-             FROM judgment_provider_calls c JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1",
+            &format!("{scope}SELECT count(*) FILTER (WHERE c.attempt >= 1), coalesce(sum(c.cost_micros), 0)
+             FROM judgment_provider_calls c JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1"),
             [&tag],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let mut statement = connection.prepare(
+        let mut statement = prepare(
             "SELECT DISTINCT r.qualification_json FROM judgment_shadow_results r
              JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1 ORDER BY 1",
         )?;
@@ -4496,6 +4513,29 @@ pub fn load_shadow_audit(
         });
     }
     Ok(views)
+}
+
+/// A query-local projection; never changes the SQLite schema or connection state.
+pub fn measurement_scope_cte(freeze: &thala_domain::digest::Digest) -> String {
+    format!("WITH claims AS (SELECT c.* FROM main.claims c JOIN main.authorization a ON a.claim_id=c.claim_id
+        AND a.version=(SELECT max(version) FROM main.authorization WHERE claim_id=c.claim_id)
+        WHERE json_extract(a.content_json, '$.measurement_freeze')='{freeze}'),
+        jobs AS (SELECT j.* FROM main.jobs j JOIN claims c USING(claim_id)),
+        review_quality AS (SELECT q.* FROM main.review_quality q JOIN claims c USING(claim_id)),
+        judgment_shadow_inputs AS (SELECT i.* FROM main.judgment_shadow_inputs i JOIN claims c USING(claim_id)),
+        judgment_provider_calls AS (SELECT p.* FROM main.judgment_provider_calls p JOIN judgment_shadow_inputs i USING(shadow_id)) ")
+}
+
+pub fn judgment_provider_cost_for_freeze(
+    connection: &Connection,
+    freeze: &thala_domain::digest::Digest,
+) -> Result<u64, StoreError> {
+    let sql = format!(
+        "{} SELECT coalesce(sum(cost_micros),0) FROM judgment_provider_calls",
+        measurement_scope_cte(freeze)
+    );
+    let total: i64 = connection.query_row(&sql, [], |row| row.get(0))?;
+    Ok(u64::try_from(total).unwrap_or(0))
 }
 
 #[cfg(test)]

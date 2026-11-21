@@ -363,7 +363,7 @@ class FSec2Regressions(unittest.TestCase):
             "--out", out_dir])
         self.assertEqual(recorded, [
             "python3", "-I", "m5_sec2.py", "--release", "release:tag",
-            "--container", "fixture-runtime", "--out", out_dir])
+            "--container", "fixture-runtime", "--out", "rc-subset-details/sec2"])
 
     def test_m5_wp18_f_sec2_dispatch_maps_inspection_failure_to_gate_exit(self):
         with tempfile.TemporaryDirectory() as temp_dir:

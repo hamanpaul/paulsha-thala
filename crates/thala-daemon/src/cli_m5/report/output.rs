@@ -43,8 +43,10 @@ pub fn write_evidence(
     checks: &[FollowUpIssueCheckRecord],
     report_md: &str,
 ) -> Result<usize, Vec<String>> {
-    if fs::symlink_metadata(out_dir.join(FOLLOW_UPS)).is_ok() {
-        return Err(vec![format!("{FOLLOW_UPS} 已存在：定稿後不重判")]);
+    if fs::symlink_metadata(out_dir.join(MANIFEST)).is_ok() {
+        return Err(vec![format!(
+            "{MANIFEST} 已存在：定稿後不重判（含 follow-up-issues.json）"
+        )]);
     }
     let mut produced = vec![
         (REPORT_JSON, json_bytes(report)?),
@@ -149,6 +151,14 @@ fn collect_existing(
         } else {
             format!("{prefix}/{name}")
         };
+        if prefix.is_empty()
+            && (relative == ".git"
+                || [REPORT_JSON, REPORT_MD, FOLLOW_UPS, MANIFEST]
+                    .iter()
+                    .any(|name| relative == format!(".{name}.tmp")))
+        {
+            continue;
+        }
         // DirEntry::file_type 不跟隨 symlink。
         let kind = entry.file_type().map_err(|_| unreadable(&relative))?;
         if kind.is_dir() {

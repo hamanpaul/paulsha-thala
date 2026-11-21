@@ -54,6 +54,7 @@ pub(super) struct SideMetrics {
     refreshed_grants: Option<u32>,
     auth_failures: Option<u32>,
     gate_scopes: Vec<serde_json::Value>,
+    lane_results: Vec<serde_json::Value>,
     load: Result<LoadSamples, &'static str>,
 }
 
@@ -89,6 +90,8 @@ pub(super) fn populate(
             .and_then(|jobs| refreshed_grants(connection, jobs)),
         auth_failures: auth_failures(connection, &claims),
         gate_scopes: gate_scopes(connection, &claims),
+        lane_results: facts::load_lane_root_results(connection, now)
+            .unwrap_or_else(|_| vec![serde_json::json!({"error":"lane results unavailable"})]),
         load: match out {
             Some(out) => load_samples(&out.join(WATCH_JSONL)),
             None => Err("--cohort 不讀 watch.jsonl"),
@@ -249,6 +252,10 @@ fn load_samples(path: &Path) -> Result<LoadSamples, &'static str> {
 
 /// 附錄「量測附帶明細」小節；接在 `render::render_markdown` 的輸出之後（同樣以 `\n` 相接、結尾不帶換行）。
 pub(super) fn append(mut text: String, metrics: &SideMetrics) -> String {
+    text.push_str("\n### lane 逐根結果（含作廢凍結）\n");
+    for result in &metrics.lane_results {
+        text.push_str(&format!("- {result}\n"));
+    }
     for line in lines(metrics) {
         text.push('\n');
         text.push_str(&line);
@@ -355,6 +362,7 @@ mod tests {
             refreshed_grants: Some(0),
             auth_failures: None,
             gate_scopes: Vec::new(),
+            lane_results: Vec::new(),
             load,
         }
     }

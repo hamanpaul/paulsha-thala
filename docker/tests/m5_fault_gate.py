@@ -2097,13 +2097,17 @@ def _rc_recorded_command(fixture: str, release: str, test: str, prod: str) -> li
         return ["bash", "m5-isolation-egress.sh", prod, release, test]
     if fixture == "F-SEC2":
         argv, _ = rc_entry_command(fixture, release, test, prod)
-        return ["python3", "-I", "m5_sec2.py", *argv[3:]] if argv else None
+        if not argv:
+            return None
+        recorded = ["python3", "-I", "m5_sec2.py", *argv[3:]]
+        root = os.environ.get("THALA_M5_EXIT_DIR", "")
+        return [str(Path(arg).relative_to(root)) if root and arg.startswith(root + os.sep) else arg for arg in recorded]
     if fixture == RC_SMOKE_FIXTURE:
         container = os.environ.get("THALA_CONTAINER") or "thala-runtime"
         exit_dir = Path(os.environ.get("THALA_M5_EXIT_DIR", ""))
         out_file = exit_dir / "rc-subset-details" / "probe-sampler-smoke.json"
         return ["python3", "-I", "m5_probe_sampler_smoke.py", "--release", release,
-                "--container", container, "--out", str(out_file)]
+                "--container", container, "--out", "rc-subset-details/probe-sampler-smoke.json"]
     return None
 
 
@@ -2249,6 +2253,13 @@ def _rc_one(fixture: str, build: str, release: str, test: str, prod: str, scenar
 
 
 def _rc_write(root: Path, details: dict) -> None:
+    # Keep failed attempts outside the publish set before replacing the latest summary.
+    if not details["passed"]:
+        private = Path(str(root) + ".private-runs") / "rc-subset"
+        private.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", prefix=details["build"] + "-", suffix=".json", dir=private, delete=False, encoding="utf-8") as archive:
+            json.dump(details, archive, indent=2)
+            archive.write("\n")
     # Details first: a result the report reads always has them next to it.
     name = f"{details['build']}.json"
     directory = root / "rc-subset-details"

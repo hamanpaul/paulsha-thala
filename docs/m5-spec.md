@@ -6667,3 +6667,30 @@ P13 host fixture 補充登記（同屬 R100 G0／G4 授權）：
 P13 §9.3 host 收據形狀：每個 `<session>.jsonl` 伴隨 `<session>.jsonl.integrity.json`，欄位為 `version=1`、`session`、`boot_id`、`container_id`、`container_ip`、`processes:[[pid,process_start],…]`、`started_unix_ms`、`checked_unix_ms`、`ended_unix_ms`（運行中為 null）、`invalid:[reason,…]`、`events_sha256`（正常停止後固定 raw bytes SHA-256）、`events_digest`（事件陣列 canonical JSON SHA-256）。兩份來源 stderr 及 pending 狀態仍是必要證據。runtime stdin 在既有 session／events 外傳同一 `integrity`；僅判至 host 收據觀測時刻，不把 CLI 傳輸延遲當成額外完整覆蓋。draft／finalize 必須正常停止且多 session 無時間缺口、身分一致，並以同次讀取的 raw bytes 核 hash／事件 digest；runtime 不要求停止，但同樣核事件 digest 與覆蓋。停止後的完整性核對可離線完成；active session 的 boot／process／container／IP 漂移仍永久失效。
 
 `m5_env4_control_arm_shares_envelope_pool` 的完整 status 字串追加 `model=gemini-4-argon`，依 R100 G1 揭露各模型列的要求；原 6000 bp、兩臂數值與未暫停斷言全部保留。
+
+### P13 第二批（R100 G5～G7）：整合追加與交付界線
+
+本段追加於第一批紀錄之後；R99 原始紀錄及第一批的「編排者措辭更正」保留，不將後續整理冒充原始逐字裁決。`min_cohort_items=5`；X2/T2 ≥8 仍人工核對。§7.2(j)、§8.4 的 1800／300／3 與 Select 等待切斷、成員輪替沿第一批契約，不因第二批放寬。
+
+- §7.4、§9.6：正式 pair-run 明示 `THALA_M5_FROZEN_IMAGE`（不可變 image ID），仍核 frozen build/source tree；J23 後不改用 runtime image。此版本正式入口限有 parser 的 Claude builder 與不同模型的 Claude reviewer。`--reviewer H/M` 是要執行的模型，`--first-review-passed` 已拒絕預填。builder → scratch merge/gate → reviewer；reviewer 看到實際 candidate commit 與 base diff，執行後核 HEAD 及 checkout 未變。失敗亦保留，不得挑選成功者。
+- §7.3／7.4：v2 的 review raw、usage、起訖與 candidate 綁定獨立保存，成本依 reviewer 自己模型計價，不混進 builder tokens；elapsed 到 review 完成之後。無 parser 不猜事件格式。公開 `control-group/*.json` 是摘要；raw 放 evidence 目錄的同層 `<evidence>.private-raw/`，不在 manifest 公開集。定稿仍核私有 builder/reviewer raw digest、usage 與 candidate 契約。
+- §7.4(5)：host 全程持有單一 control arm flock。啟動需提供最新同單位共用包絡剩餘、Thala 預留及含 reviewer 的 control 預留，純整數檢查不足即拒絕；這三個值由編排者依最新 envelope status 提供，不代表自動從 provider 查得額度。所有嘗試的容器 out／log 存私有 attempts；先保存 raw，再用不可覆寫 hard link 發布完整樣本，watch 不讀 `.pending`。
+- §5.7／5.8：正常 image 回滾不執行 `restore-backup`，保留最新 DB、usage、freeze、ops receipts；仍核 evidence parser 相容性。升級／回滾在 doctor 與當前候選 rc-subset 完成前不解除 Drain；只解除自己建立的 Drain。`restore-backup` 是另行授權的災難恢復，不得接續宣稱同凍結完整。resume、upgrade、內部 up 沿原分類，不合併或豁免。
+- §11：doctor 的 worktree 掃描失敗保留為 `WorktreeIsolated` 的 `error:` 明細，JSON 報告仍可取得；strict 仍拒絕此未完成檢查。未改 ownership／UID 可讀範圍，#61 的精確權限根因仍未證實。
+- §7.2：`thala-ctl m5 finalize` 建立獨立 Git clone staging，保留 owner 作者歷史，匯入來源目錄必要未追蹤檔；暫存複製入容器，傳 ops、host capture 及私有 raw，執行 evidence-draft／finalize，取回並逐檔重算 manifest 後才交付。Git metadata 不列入公開 evidence。wrapper 不建立永久 host evidence mount。
+- §7.2：`manifest.json` 才是完成標記；尚無 manifest 的半套 report／follow-up 可重試，有 manifest 即拒絕覆寫。秘密掃描維持。rc-subset details 的記錄命令從產生端改 evidence 相對路徑；實際執行 argv 不改，失敗資料不靠清洗換成通過。
+- §7.3 X7：只用明示 Thala pair key，control issue 不是別名；重複 pair 不採用任何一份。零介入的未定價對照仍讓成本面不可判。
+- §7.1／§10：JEV 成本與 queue 以凍結授權查詢；文字報表另列本凍結 shadow、全庫 queue／JEV 診斷與所有 lane 的逐根結果（含已作廢凍結）。`report.shadow` 保留全庫 pending 安全權威；不改 monitor wire。
+
+#### P13 第二批 F-CHD12 授權與 fixture 登記
+
+本批不改 M1～M4 baseline、allowance manifest 或既有測試期望。`report/appendix.rs` 的私有測試建構子只追加空 `lane_results`，不改原斷言；M5 新 regression 為新增案例。既有 M5 腳本測試若仍依賴預填 review／DB restore／未跑 subset 就開派，應明列為本次契約變更造成的未對齊項，不得靜默改斷言。
+
+完整 Docker 彩排、五對正式執行、J23 主鏈與回滾、X4 四根視窗、T3 十場及正式定稿均須由編排者在隔離資源完成；本機假 harness／PATH stub 的通過不能替代這些證據。
+
+第二批 fixture 對齊（依本次使用者明示 R100 G5／G6 授權）：
+
+1. `m5_pair_run_script.rs`：正式參數移除預填 first-review；fixture 加凍結 image、共用包絡與真正 reviewer PATH stub。`m5_pair_run_records_explicit_first_review_false` 保留名稱及 false 斷言，改由 reviewer 實際回 FAIL；bad-argument fixture 改測不合法 reviewer（合法 reviewer 現在可直接執行）。raw 讀取移至私有封存；scratch 清除斷言仍在，另允許持久 flock 檔。image 形狀反例改設定 frozen image，不再拿 runtime image 當對照版本。
+2. `wp14d_scripts.rs`：僅 CTL fixture 增加 `m5 rc-subset` 成功回覆與 `drain opened=true`，模擬該命令確實建立的 Drain；不改既有七項測試的期望／斷言。既有開派順序與失敗保留原容器的檢查均保留。
+3. `m5_report.rs`：只追加 manifest failure/retry 與 completed immutable 兩項案例。既有 follow-up 不可重判的斷言保留；錯誤訊息同時指明 manifest 完成標記及 follow-up 快照。
+4. `docker/tests/m5_rc_regressions.py::test_m5_wp18_rc_entry_f_sec2_wired`：只把 **recorded command** 的 `--out` 期望改為 `rc-subset-details/sec2`；實際執行 argv 的絕對暫存路徑斷言保留，對應 R100 G7 從產生端修正公開 details。未修改失敗樣本內容。

@@ -28,9 +28,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::measurement::{CohortReportView, PriceTableRecord};
 use thala_store::facts::{
-    judgment_provider_cost_total, load_active_measurement_freeze, load_cohort_items,
-    load_follow_up_issue_checks, load_model_evidence, load_parallel_windows, load_queue_telemetry,
-    load_reservation_audit, load_shadow_audit,
+    load_active_measurement_freeze, load_cohort_items, load_follow_up_issue_checks,
+    load_model_evidence, load_parallel_windows, load_queue_telemetry, load_reservation_audit,
+    load_shadow_audit,
 };
 
 use crate::cli::CliError;
@@ -165,7 +165,8 @@ pub(crate) fn run(
         .map_err(|_| CliError::Store)?
         .ok_or(CliError::Input("REFUSED：缺少 active 量測凍結"))?;
     let judgment_provider_cost_micros =
-        judgment_provider_cost_total(&transaction).map_err(|_| CliError::Store)?;
+        thala_store::facts::judgment_provider_cost_for_freeze(&transaction, &freeze.freeze_digest)
+            .map_err(|_| CliError::Store)?;
     let missing_ops_input = Err(crate::cli_m5::ops::OpsLoadError::Missing);
     let operator_audit = audit::audit_operator_actions(
         ops_input.as_ref().unwrap_or(&missing_ops_input),
@@ -253,7 +254,16 @@ pub(crate) fn run(
     let mut reservation_audit =
         load_reservation_audit(&transaction, now).map_err(|_| CliError::Store)?;
     reservation_audit.sort_by(|left, right| left.scope.cmp(&right.scope));
-    let queue = load_queue_telemetry(&transaction).map_err(|_| CliError::Store)?;
+    let global_queue = load_queue_telemetry(&transaction).map_err(|_| CliError::Store)?;
+    let queue =
+        thala_store::facts::load_queue_telemetry_for_freeze(&transaction, &freeze.freeze_digest)
+            .map_err(|_| CliError::Store)?;
+    let current_shadow =
+        thala_store::facts::load_shadow_audit_for_freeze(&transaction, &freeze.freeze_digest)
+            .map_err(|_| CliError::Store)?;
+    let global_cost = thala_store::facts::judgment_provider_cost_total(&transaction)
+        .map_err(|_| CliError::Store)?;
+    let scope_text = format!("\n### 本凍結 X8 與全庫診斷\n本凍結 shadow：{}\n全庫 queue={global_queue:?}\n全庫 JEV cost_micros={global_cost}；report.shadow 的全庫 pending 安全鎖維持。\n", serde_json::to_string(&current_shadow).map_err(|_| CliError::Store)?);
     let mut report = CohortReportView {
         freeze: freeze.freeze_digest,
         superseded_freezes: groups.superseded_freezes,
@@ -382,7 +392,7 @@ pub(crate) fn run(
             &egress_disclosures,
         ));
         text.push('\n');
-        let text = appendix::append(text, &side_metrics);
+        let text = appendix::append(text + &scope_text, &side_metrics);
         let files = output::write_evidence(out, &report, &follow_up_checks, &text)
             .map_err(|lines| finalize::refused(&lines))?;
         return Ok(format!("定稿完成：manifest.json 列 {files} 個檔"));
@@ -397,7 +407,7 @@ pub(crate) fn run(
             &idle_ops,
             receipts_outside_window,
         );
-        Ok(appendix::append(text, &side_metrics))
+        Ok(appendix::append(text + &scope_text, &side_metrics))
     }
 }
 

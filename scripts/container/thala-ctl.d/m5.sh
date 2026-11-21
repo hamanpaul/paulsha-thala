@@ -1215,6 +1215,19 @@ thala_ctl_m5() {
       fi
       thala_ctl_m5_watch
       ;;
+    finalize)
+      python3 -I "$(dirname "${BASH_SOURCE[0]}")/m5-finalize.py" "$@"
+      ;;
+    rc-subset)
+      [[ -n "${THALA_M5_RC_RELEASE:-}" && -n "${THALA_M5_RC_TEST:-}" ]] || thala_ctl_refused "需要 rc-subset release/test/build"
+      local release_id test_id rc_tree rc_build
+      release_id=$(docker image inspect --format '{{.Id}}' "$THALA_M5_RC_RELEASE") || return 4
+      test_id=$(docker image inspect --format '{{.Id}}' "$THALA_M5_RC_TEST") || return 4
+      rc_tree=$(thala_ctl_m5_capture_label "$release_id" org.opencontainers.image.revision)
+      rc_build=$(thala_ctl_m5_build_id "$rc_tree") || return 4
+      [[ -z "${THALA_M5_RC_BUILD:-}" || "$THALA_M5_RC_BUILD" == "$rc_build" ]] || thala_ctl_refused "rc-subset build 與 image 不符"
+      THALA_M5_EXIT_DIR="$THALA_M5_EVIDENCE_DIR" python3 -I "${THALA_M5_FAULT_DRIVER:?}" rc-subset --release "$THALA_M5_RC_RELEASE" --test "$THALA_M5_RC_TEST" --release-id "$release_id" --test-id "$test_id" --build "$rc_build"
+      ;;
     pair-run)
       thala_ctl_m5_pair_run "$@"
       ;;

@@ -2729,12 +2729,59 @@ fn window_view(
     }
 }
 
+/// Every lane root remains visible, including failed roots from superseded freezes.
+pub fn load_lane_root_results(
+    connection: &Connection,
+    now: u64,
+) -> Result<Vec<serde_json::Value>, StoreError> {
+    let freezes = load_measurement_freezes(connection)?;
+    let mut results = Vec::new();
+    let mut statement = connection.prepare("SELECT l.lane_id,c.claim_id FROM claim_lanes l JOIN claims c USING(claim_id) WHERE c.parent_claim_id IS NULL ORDER BY l.lane_id,c.claim_id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (lane_id, root) = row?;
+        let lane = load_measurement_lane(connection, &lane_id)?
+            .ok_or_else(|| StoreError::InvalidData("缺少 lane".into()))?;
+        let freeze = freezes
+            .iter()
+            .find(|(freeze, _, _, _)| freeze.freeze_digest == lane.freeze)
+            .ok_or_else(|| StoreError::InvalidData("缺少 lane 凍結".into()))?;
+        let outcome =
+            load_cohort_outcome(connection, &ClaimId::from(root.clone()), &freeze.0, now)?;
+        results.push(serde_json::json!({"lane":lane_id,"freeze":lane.freeze,"claim":root,"outcome":outcome,"superseded":freeze.3.is_some()}));
+    }
+    Ok(results)
+}
+
 /// §8.5 第 4 點：merge queue 觀測，每個 (repo, target_branch) 一列。
 pub fn load_queue_telemetry(
     connection: &Connection,
 ) -> Result<Vec<QueueTelemetryView>, StoreError> {
-    let mut statement = connection
-        .prepare("SELECT DISTINCT repo, target_branch FROM claims ORDER BY repo, target_branch")?;
+    load_queue_telemetry_with_scope(connection, "")
+}
+
+pub fn load_queue_telemetry_for_freeze(
+    connection: &Connection,
+    freeze: &Digest,
+) -> Result<Vec<QueueTelemetryView>, StoreError> {
+    let scope = format!(
+        "{}, decisions AS (SELECT d.* FROM main.decisions d JOIN claims c USING(claim_id)),
+        candidates AS (SELECT x.* FROM main.candidates x JOIN claims c USING(claim_id)),
+        git_operations AS (SELECT g.* FROM main.git_operations g JOIN claims c USING(claim_id)) ",
+        super::measurement_scope_cte(freeze).trim_end()
+    );
+    load_queue_telemetry_with_scope(connection, &scope)
+}
+
+fn load_queue_telemetry_with_scope(
+    connection: &Connection,
+    scope: &str,
+) -> Result<Vec<QueueTelemetryView>, StoreError> {
+    let mut statement = connection.prepare(&format!(
+        "{scope}SELECT DISTINCT repo, target_branch FROM claims ORDER BY repo, target_branch"
+    ))?;
     let targets = statement
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2744,7 +2791,10 @@ pub fn load_queue_telemetry(
     let mut views = Vec::new();
     for (repo, branch) in targets {
         let count = |sql: &str| -> Result<u32, StoreError> {
-            let value: i64 = connection.query_row(sql, params![repo, branch], |row| row.get(0))?;
+            let value: i64 =
+                connection.query_row(&format!("{scope}{sql}"), params![repo, branch], |row| {
+                    row.get(0)
+                })?;
             Ok(u32::try_from(value).unwrap_or(u32::MAX))
         };
         views.push(QueueTelemetryView {

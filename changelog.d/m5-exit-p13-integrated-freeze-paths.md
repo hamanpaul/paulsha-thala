@@ -1,3 +1,4 @@
 ## Fixed
 
 - P13 G0～G4：凍結期 control evidence 相容契約、包絡預留估算、並行視窗範圍、正規恢復與 host 擷取完整性。
+- P13 G5～G7：對照臂實跑獨立 reviewer、私有 raw 與分模型計價；image 回滾保留最新 DB，doctor／rc-subset 後才開派；唯一配對、本凍結指標、lane 歷史及 manifest 定稿入口。

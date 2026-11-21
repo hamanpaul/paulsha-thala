@@ -1,0 +1,285 @@
+"""P13 host regressions; shell functions only, no Docker client or credentials."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+CTL = Path(__file__).resolve().parents[2] / 'scripts/container/thala-ctl.d'
+
+class P13(unittest.TestCase):
+    def test_image_rollback_preserves_latest_measurement_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'image-upgrade.json').write_text(json.dumps(dict(previous_image='old', backup='old.sqlite')))
+            result = subprocess.run(['bash', '-c', f'''
+source '{CTL}/common.sh'
+source '{CTL}/rollback-image.sh'
+export THALA_HOST_ROOT='{tmp}' THALA_CONTAINER=fixture THALA_STATE_VOLUME=fixture-state THALA_CTL=ctl
+ctl() {{
+ case "$*" in
+  volume-key) echo 'OK volume_set=fixture state=complete';;
+  *) echo 'OK';;
+ esac
+}}
+docker() {{
+ case "$*" in
+  *control-evidence*) echo m5-control-2;;
+  *installer-run*) echo fixture;;
+  *State.Running*) echo false;;
+  'inspect fixture-rollback-previous') return 1;;
+  *) return 0;;
+ esac
+}}
+export -f ctl docker
+# Any invocation of disaster restore must leave a marker, even through a child bash.
+bash() {{ echo RESTORE_ATTEMPTED; return 4; }}
+thala_ctl_rollback_image old
+'''], capture_output=True, text=True)
+            self.assertNotIn('RESTORE_ATTEMPTED', result.stdout)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_pair_run_executes_independent_reviewer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / 'source'
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+            git('init', '-q')
+            git('config', 'user.email', 'fixture@example.invalid')
+            git('config', 'user.name', 'fixture')
+            (repo / 'scripts').mkdir()
+            (repo / 'scripts/gates.sh').write_text('exit 0\n')
+            git('add', '.')
+            git('commit', '-qm', 'base')
+            base, tree = git('rev-parse', 'HEAD'), git('rev-parse', 'HEAD^{tree}')
+            scratch = root / 'scratch'
+            (scratch / 'home').mkdir(parents=True)
+            (scratch / 'prompt.md').write_text('build')
+            definition = root / 'claude.json'
+            definition.write_text(json.dumps(dict(harness='claude', launch_argv=['{model}', '{prompt}'])))
+            versions = root / 'versions.json'
+            versions.write_text(json.dumps(dict(claude='fixture')))
+            executable = root / 'claude'
+            executable.write_text('''#!/bin/bash
+if [[ "$1" == builder ]]; then
+ echo changed > result.txt
+ git add result.txt
+ git commit -qm candidate
+ result=BUILT
+else
+ result=PASS
+fi
+printf '{"type":"result","result":"%s","num_turns":1,"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\\n' "$result"
+''')
+            executable.chmod(0o755)
+            script = subprocess.check_output(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; thala_ctl_m5_pair_run_container_script'], text=True)
+            import os
+            result = subprocess.run(['bash', '-c', script, 'fixture', str(scratch), str(repo), base, tree,
+                'claude', 'builder', 'merge_commit', str(definition), str(versions), '', 'reviewer'],
+                env=dict(os.environ, PATH=str(root) + ':/usr/bin:/bin'), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            review = json.loads((scratch / 'out/review-result.json').read_text())
+            self.assertTrue(review['passed'])
+            self.assertEqual(review['candidate_commit'], review['reviewed_commit'])
+            self.assertGreaterEqual(review['finished_unix'], review['started_unix'])
+
+    def record(self, root, passed=True):
+        out, evidence = root / 'out', root / 'evidence'
+        out.mkdir()
+        evidence.mkdir()
+        raw = dict(type='result', result='PASS' if passed else 'FAIL', num_turns=1,
+                   usage=dict(input_tokens=12, output_tokens=3, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+        for name in ('events.jsonl', 'review.jsonl'):
+            (out / name).write_text(json.dumps(raw) + '\n')
+        (out / 'result.json').write_text(json.dumps(dict(harness_version='fixture', harness_exit=0,
+            changed=True, mergeable=True, integration_gate_passed=passed, scratch_merged=passed,
+            lines_changed=1, files_changed=1)))
+        (out / 'review-result.json').write_text(json.dumps(dict(candidate_commit='a'*40,
+            reviewed_commit='a'*40, started_unix=150, finished_unix=190, passed=passed)))
+        result = subprocess.run(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; shift; thala_ctl_m5_pair_run_record "$@"', 'fixture', 'shift',
+            str(out), str(evidence), 'control-group/pair.json', 'control-group/raw/owner#repo#9.direct-subagent.jsonl',
+            'owner/repo', '9', '10', 'claude', 'builder', 'image', 'a'*40, '100', '200', '0', 'claude/reviewer', 'false'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads((evidence / 'control-group/pair.json').read_text()), evidence
+
+    def test_failed_control_result_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample, _ = self.record(Path(tmp), False)
+            self.assertFalse(sample['first_review_passed'])
+            self.assertFalse(sample['integration_gate_passed'])
+            self.assertIn('review', sample)
+
+    def test_control_elapsed_includes_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample, _ = self.record(Path(tmp))
+            self.assertLessEqual(sample['review']['finished_unix'], sample['finished_unix'])
+            self.assertLess(sample['started_unix'], sample['review']['started_unix'])
+
+    def test_only_complete_control_sample_is_published(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample, evidence = self.record(Path(tmp))
+            self.assertFalse((evidence / 'control-group/pair.json.pending').exists())
+            self.assertEqual(sample['review']['candidate_commit'], 'a'*40)
+            import hashlib
+            raw = Path(str(evidence) + '.private-raw') / 'owner#repo#9.review.jsonl'
+            self.assertEqual(hashlib.sha256(raw.read_bytes()).hexdigest(), sample['review']['raw_usage_digest'])
+
+    def test_private_raw_is_verified_without_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, evidence = self.record(Path(tmp))
+            self.assertFalse((evidence / 'control-group/raw').exists())
+            self.assertTrue(Path(str(evidence) + '.private-raw').is_dir())
+
+    def test_pair_run_checks_remaining_shared_envelope(self):
+        for values, code in [('10 5 6', 3), ('11 5 6', 0), ('18446744073709551616 0 0', 3)]:
+            result = subprocess.run(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; thala_ctl_m5_pair_run_check_envelope {values}'], capture_output=True)
+            self.assertEqual(result.returncode, code)
+
+    def wrapper(self):
+        import importlib.util
+        import os
+        import shutil
+        import hashlib
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location('finalize', CTL / 'm5-finalize.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(source), *args], text=True).strip()
+            git('init', '-qb', 'evidence')
+            git('config', 'user.name', 'owner-fixture')
+            git('config', 'user.email', 'owner@example.invalid')
+            (source / 'signoffs.json').write_text('[]')
+            git('add', '.')
+            git('commit', '-qm', 'owner-signoffs')
+            owner_head = git('rev-parse', 'HEAD')
+            (source / 'required-untracked.json').write_text('{}')
+            private = Path(str(source) + '.private-raw')
+            private.mkdir()
+            (private / 'private.jsonl').write_text('private raw')
+            host = root / 'host'
+            (host / 'audit/egress').mkdir(parents=True)
+            (host / 'audit/ops.jsonl').write_text('')
+            remote = Path(tempfile.mkdtemp(prefix='m5-finalize.'))
+            seen = []
+            def fake(*args, **kwargs):
+                if args[0] == 'git':
+                    return subprocess.run(args, check=True, **kwargs)
+                self.assertEqual(args[0], 'docker')
+                if args[1] == 'cp':
+                    src, dst = (Path(arg.split(':', 1)[1]) if arg.startswith('fixture:') else Path(arg) for arg in args[2:])
+                    if src.is_dir():
+                        shutil.copytree(src, dst)
+                    else:
+                        shutil.copy2(src, dst)
+                elif 'mktemp' in args:
+                    return subprocess.CompletedProcess(args, 0, stdout=str(remote) + '\n')
+                elif 'm5-finalize' in args:
+                    index = args.index('m5-finalize')
+                    out, mode = Path(args[index+1]), args[index+2]
+                    history = subprocess.check_output(['git', '-C', str(out), 'rev-parse', 'HEAD'], text=True).strip()
+                    self.assertEqual(history, owner_head)
+                    self.assertTrue((out / 'required-untracked.json').is_file())
+                    self.assertTrue(Path(str(out) + '.private-raw/private.jsonl').is_file())
+                    seen.append(mode)
+                    if mode == '--finalize':
+                        (out / 'report.md').write_text('report')
+                        manifest = {str(f.relative_to(out)): hashlib.sha256(f.read_bytes()).hexdigest()
+                            for f in out.rglob('*') if f.is_file() and '.git' not in f.relative_to(out).parts}
+                        (out / 'manifest.json').write_text(json.dumps(manifest))
+                elif 'rm' in args:
+                    shutil.rmtree(remote)
+                return subprocess.CompletedProcess(args, 0, stdout='')
+            target = root / 'published'
+            with patch.dict(os.environ, dict(THALA_M5_EVIDENCE_DIR=str(source), THALA_M5_FINAL_OUT=str(target), THALA_CONTAINER='fixture', THALA_HOST_ROOT=str(host))), patch.object(module, 'run', fake):
+                module.main()
+            self.assertEqual(seen, ['--evidence-draft', '--finalize'])
+            module.verify(target)
+            self.assertFalse((target / '.git').exists())
+            self.assertFalse((target / 'private.jsonl').exists())
+
+    def test_formal_finalize_preserves_signoff_history(self):
+        self.wrapper()
+
+    def test_formal_finalize_includes_required_untracked_files(self):
+        self.wrapper()
+
+    def test_ops_parser_preserves_control_flags(self):
+        for flag in ('--evidence-draft', '--ops-stdin', '--force', '--accept-loss', '--reopen'):
+            result = subprocess.run(['bash', '-c', f'source "{CTL}/ops-log.sh"; thala_ctl_ops_is_bool_flag {flag}'])
+            self.assertEqual(result.returncode, 0)
+
+    def test_upgrade_keeps_drain_until_subset_passes(self):
+        for subset, code in [(3, 4), (0, 0)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                labels = json.dumps({'org.opencontainers.image.revision':'a'*40, 'thala.flavor':'prod',
+                    'thala.daemon-protocol':'1','thala.monitor-wire':'1','thala.schema-range':'0..=6'})
+                result = subprocess.run(['bash', '-c', f'''source "{CTL}/common.sh"
+source "{CTL}/upgrade-image.sh"
+THALA_HOST_ROOT='{tmp}' THALA_CONTAINER=fixture THALA_CTL=ctl
+ctl() {{
+ echo "$*" >> '{tmp}/calls'
+ case "$*" in
+  'exec trial freeze status') echo none;;
+  'exec drain --reason upgrade'*) echo opened=true;;
+  'm5 rc-subset') return {subset};;
+  *) echo OK;;
+ esac
+}}
+docker() {{
+ case "$*" in
+  *thala.control-evidence*) echo m5-control-2;;
+  *json*.Config.Labels*) echo '{labels}';;
+  *installer-run*) echo fixture;;
+  *Config.Image*) echo old;;
+  run*) echo '{{}}';;
+  *) return 0;;
+ esac
+}}
+thala_ctl_upgrade_image new
+'''], capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                calls = Path(tmp, 'calls').read_text()
+                self.assertLess(calls.index('exec doctor --strict'), calls.index('m5 rc-subset'))
+                self.assertEqual('drain --reopen' in calls, subset == 0)
+
+    def test_maintenance_commands_have_explicit_classification(self):
+        rows = json.loads((CTL.parents[2] / 'docs/runbook/m5-p13-command-map.json').read_text())
+        mapping = {row['command']: row['kinds'] for row in rows}
+        self.assertEqual(mapping['rollback-image'], ['manual_git_fix'])
+        self.assertEqual(mapping['exec refresh'], ['manual_retry'])
+        self.assertEqual(mapping['m5 finalize'], [])
+        self.assertEqual(mapping['m5 rc-subset'], [])
+
+    def test_rc_subset_details_pass_publish_scan(self):
+        import importlib.util
+        import os
+        from unittest.mock import patch
+        path = CTL.parents[2] / 'docker/tests/m5_fault_gate.py'
+        spec = importlib.util.spec_from_file_location('fault_gate_p13', path)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'THALA_M5_EXIT_DIR':tmp, 'THALA_CONTAINER':'fixture'}):
+            command = gate._rc_recorded_command('F-SEC2', 'release', 'test', '')
+            self.assertEqual(command[-1], 'rc-subset-details/sec2')
+            self.assertNotIn(tmp, json.dumps(command))
+            actual, _ = gate.rc_entry_command('F-SEC2', 'release', 'test')
+            self.assertTrue(Path(actual[-1]).is_absolute())
+
+    def test_pair_run_rejects_prefilled_quality(self):
+        result = subprocess.run(['bash', '-c', f'''
+source '{CTL}/m5-pair-run.sh'
+thala_ctl_usage() {{ echo "$*"; exit 2; }}
+thala_ctl_require() {{ echo TOO_LATE; exit 9; }}
+thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --reviewer claude/claude-sonnet-5-5 --first-review-passed true
+'''], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('預填', result.stdout)
+
+if __name__ == '__main__':
+    unittest.main()

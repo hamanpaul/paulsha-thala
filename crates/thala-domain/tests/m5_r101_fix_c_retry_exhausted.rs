@@ -83,7 +83,6 @@ fn m5_r101_c_other_blocked_questions_are_still_offered() {
     for reason in [
         BlockedReason::NoEligibleAgentModel,
         BlockedReason::InputManifestUnavailable,
-        BlockedReason::AdversarialReviewExhausted { rounds: 8 },
     ] {
         step = NextStep::new(
             NextAction::Blocked {
@@ -110,4 +109,29 @@ fn m5_r101_c_other_blocked_questions_are_still_offered() {
             view.rendered.actions
         );
     }
+}
+
+#[test]
+fn m5_r101_c_adversarial_review_exhausted_projects_no_approvable_question() {
+    let (facts, step) = exhausted_step();
+    let reason = BlockedReason::AdversarialReviewExhausted { rounds: 8 };
+    let step = NextStep::new(
+        NextAction::Blocked {
+            reason: reason.clone(),
+        },
+        vec![NextAction::AskMainAgent(Question::ResolveBlocked(reason))],
+        Vec::new(),
+        step.trace.clone(),
+    );
+    let view = derived_view_for(&step, &facts, &facts.workflow, 10);
+    assert!(view.questions.is_empty(), "{:?}", view.questions);
+    let rendered = view.rendered.actions.join(" | ");
+    assert!(!rendered.contains("請主 agent 處理阻塞"), "{rendered}");
+    assert!(rendered.contains("8 輪上限"), "{rendered}");
+    assert!(rendered.contains("thala cancel"), "{rendered}");
+    assert!(
+        rendered.contains("--revise-authorization")
+            && rendered.contains("adversarial_review_limit"),
+        "{rendered}"
+    );
 }

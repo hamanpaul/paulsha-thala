@@ -25,7 +25,7 @@ docker() {{
  case "$*" in
   *control-evidence*) echo m5-control-2;;
   *installer-run*) echo fixture;;
-  *State.Running*) echo false;;
+  *State.Running*) echo true;;
   'inspect fixture-rollback-previous') return 1;;
   *) return 0;;
  esac

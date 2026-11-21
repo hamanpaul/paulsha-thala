@@ -9494,8 +9494,8 @@ mod release_promotion_backup_tests {
                     .iter()
                     .any(|gate| gate.reason == DispatchGateReason::Drain
                         && gate.closed_seq.is_none()),
-                origin == "upgrade",
-                "Healthy must preserve only the upgrade Drain: {origin}: {gates:?}"
+                origin != "release",
+                "Healthy must close only the release Drain: {origin}: {gates:?}"
             );
             // Terminal replay must also leave the upgrade gate untouched.
             let notifications = gate_notifications(&connection);
@@ -9672,7 +9672,14 @@ mod release_promotion_backup_tests {
             true,
         )
         .unwrap();
-        set_dispatch_gate(&connection, DispatchGateReason::Drain, "test", "open", true).unwrap();
+        set_dispatch_gate(
+            &connection,
+            DispatchGateReason::Drain,
+            "release",
+            "open",
+            true,
+        )
+        .unwrap();
         let opened = gate_notifications(&connection);
         advance_release_promotion(
             &connection,

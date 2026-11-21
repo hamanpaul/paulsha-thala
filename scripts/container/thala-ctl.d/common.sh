@@ -343,3 +343,27 @@ thala_ctl_cap_ok() {
 thala_ctl_control_evidence_compatible() {
   [[ "$1" == m5-control-2 ]] || { printf 'REFUSED image 不支援 m5-control-2 證據契約\n' >&2; return 3; }
 }
+
+# R101-F15d：upgrade-image／rollback-image 的 host 端操作紀錄（替換容器前寫入，整個操作成功才移除）。
+thala_ctl_image_op_file() { printf '%s\n' "$THALA_HOST_ROOT/audit/image-op-pending.json"; }
+thala_ctl_image_op() {
+  local action="$1"
+  shift
+  python3 "$(dirname "${BASH_SOURCE[0]}")/image-op-state.py" "$action" "$(thala_ctl_image_op_file)" "$@"
+}
+# 目前開著的 drain gate 的 opened_seq（沒有或讀不到則為空；讀取失敗不影響既有流程）。
+thala_ctl_image_op_open_drain_seq() {
+  local text=""
+  text="$("$1" exec drain status --json 2>/dev/null)" || return 0
+  python3 -c '
+import json, sys
+text = sys.argv[1]
+try:
+    gates = json.loads(text[text.index("{"):]).get("gates", [])
+except (ValueError, TypeError):
+    sys.exit(0)
+for gate in gates:
+    if gate.get("reason") == "drain" and gate.get("closed_seq") is None:
+        print(gate.get("opened_seq"))
+        break' "$text" || true
+}

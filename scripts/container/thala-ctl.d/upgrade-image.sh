@@ -96,6 +96,12 @@ with os.fdopen(fd, 'w') as target:
 os.replace(temporary, path)
 fd = os.open(os.path.dirname(path), os.O_RDONLY); os.fsync(fd); os.close(fd)
 PY
+  # R101-F15d：替換容器前寫入操作紀錄（容器 id、Drain 歸屬與 gate、capture session）。
+  local op_old_id="" op_seq=""
+  op_old_id="$(docker inspect --format '{{.Id}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null)" || op_old_id=""
+  [[ "$owned_drain" != true || "$chain" == none ]] || op_seq="$(thala_ctl_image_op_open_drain_seq "$ctl")"
+  thala_ctl_image_op begin upgrade-image "$image" "$op_old_id" "$owned_drain" "$op_seq" "$THALA_HOST_ROOT/audit/egress" || {
+    echo 'FAILED 無法寫入操作紀錄（audit/image-op-pending.json）；未停止容器'; return 4; }
   if [[ "$chain" == seal ]]; then
     # 容器仍執行中、Drain 生效：正常停止舊 session（不標 invalid），再替換容器。
     output=$(thala_ctl_egress_chain_seal "$ctl" upgrade-image) || { rc=$?; printf '%s\n' "$output"; return "$rc"; }
@@ -103,6 +109,7 @@ PY
   docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo "FAILED 停止容器失敗${chain_hint}"; return 4; }
   docker rm "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo "FAILED 移除已停止容器失敗${chain_hint}"; return 4; }
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 啟動失敗；備份=$backup${chain_hint}" "$output"; return "$rc"; }
+  thala_ctl_image_op set new_container_id "$(docker inspect --format '{{.Id}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null || true)" || true
   output=$("$ctl" exec doctor --strict 2>&1) || {
     rc=$?
     # Strict can fail before rendering its report. Fetch the read-only doctor
@@ -126,6 +133,7 @@ PY
     output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 尚未通過重開檢查；備份=$backup" "$output"; return "$rc"; }
   fi
 
+  rm -f -- "$(thala_ctl_image_op_file)"
   if [[ "$force" == true ]]; then
     thala_ctl_image_result 0 "image=$image；--force 以 C8-C 語意處理執行中 job；備份=$backup" "$metadata" "$versions" "$output"
   else

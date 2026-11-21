@@ -6,12 +6,13 @@
 
 thala_ctl_egress_capture_help() {
   cat <<'EOF'
-OK thala-ctl m5 egress-capture start|stop|status|transform
+OK thala-ctl m5 egress-capture start|stop|status|transform|chain-resume
 子命令：
   start      啟動 host 端 conntrack 與 tshark（TLS SNI／DNS）擷取
   stop       優雅終止外連擷取並確認無殘留程序
   status     查詢外連擷取狀態、活躍 session 與最近 60 秒事件/SNI 摘要
   transform  將 conntrack/tcpdump 文字輸出轉換為 EgressHostEventRecord JSONL
+  chain-resume  升級／回滾封存舊 session 後，為新容器啟動新 session 並寫入串接紀錄
 EOF
 }
 
@@ -36,8 +37,11 @@ thala_ctl_egress_capture() {
     transform)
       thala_ctl_egress_capture_transform "$@"
       ;;
+    chain-resume)
+      thala_ctl_egress_capture_chain_resume "$@"
+      ;;
     "")
-      thala_ctl_usage "egress-capture 需要 start|stop|status|transform"
+      thala_ctl_usage "egress-capture 需要 start|stop|status|transform|chain-resume"
       ;;
     *)
       thala_ctl_usage "未知 egress-capture 子命令：$sub"
@@ -873,27 +877,71 @@ thala_ctl_egress_verdict() {
     return 0
   fi
   [[ $# -eq 2 && "${1:-}" == --session ]] || thala_ctl_usage 'egress-verdict 需要 --session <id>'
-  local session="$2" input out='' status=0 complete=true
+  local session="$2" input out='' status=0 complete=true chain_session
+  local -a chain_sessions=()
   [[ "$session" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] || thala_ctl_usage 'session 格式不安全'
   thala_ctl_require THALA_HOST_ROOT
-  thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" || complete=false
-  input="$(python3 - "$THALA_HOST_ROOT/audit/egress/$session.jsonl" "$session" "$complete" <<'PY'
+  # R101-F15：沿串接紀錄（<session>.jsonl.chain.json）往回找出同一凍結的所有 session（新到舊）。
+  # 沒有串接紀錄時只有 <session> 自己，請求形狀與舊版完全相同。
+  mapfile -t chain_sessions < <(python3 - "$THALA_HOST_ROOT/audit/egress" "$session" <<'PY'
+import json, re, sys
+from pathlib import Path
+directory, session = Path(sys.argv[1]), sys.argv[2]
+seen = []
+while True:
+    if session in seen or len(seen) > 32 or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', session):
+        print('!')
+        break
+    seen.append(session)
+    print(session)
+    link = directory / f'{session}.jsonl.chain.json'
+    if not link.is_file():
+        break
+    try:
+        session = json.loads(link.read_text())['previous_session']
+    except (OSError, ValueError, KeyError, TypeError):
+        print('!')
+        break
+PY
+)
+  for chain_session in "${chain_sessions[@]}"; do
+    [[ "$chain_session" != '!' ]] || { complete=false; continue; }
+    thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$chain_session.jsonl" "$chain_session" || complete=false
+  done
+  input="$(python3 - "$THALA_HOST_ROOT/audit/egress" "$complete" "${chain_sessions[@]}" <<'PY'
 import json, sys
 from pathlib import Path
-path, session = Path(sys.argv[1]), sys.argv[2]
+directory, complete, names = Path(sys.argv[1]), sys.argv[2] == 'true', sys.argv[3:]
+session = names[0]
 try:
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        text = ''
-    events = [json.loads(line) for line in text.splitlines() if line.strip()]
-    if any(not isinstance(event, dict) or event.get('session') != session for event in events):
-        raise ValueError('session mismatch')
+    def load(name):
+        path = directory / f'{name}.jsonl'
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            text = ''
+        events = [json.loads(line) for line in text.splitlines() if line.strip()]
+        if any(not isinstance(event, dict) or event.get('session') != name for event in events):
+            raise ValueError('session mismatch')
+        part = {'session': name, 'events': events}
+        if complete:
+            part['integrity'] = json.loads(Path(str(path) + '.integrity.json').read_text())
+            link = Path(str(path) + '.chain.json')
+            if link.is_file():
+                part['link'] = json.loads(link.read_text())
+        return part
+    parts = [load(name) for name in reversed(names) if name != '!']
+    last = parts[-1]
     # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
-    if sys.argv[3] != 'true':
-        events = []
-    integrity = json.loads(Path(str(path) + '.integrity.json').read_text()) if sys.argv[3] == 'true' else None
-    print(json.dumps({'session': session, 'events': events, 'integrity': integrity}))
+    if not complete:
+        payload = {'session': session, 'events': [], 'integrity': None}
+    else:
+        payload = {'session': session, 'events': last['events'], 'integrity': last['integrity']}
+        if 'link' in last:
+            payload['link'] = last['link']
+        if len(parts) > 1:
+            payload['previous'] = [{k: v for k, v in part.items()} for part in parts[:-1]]
+    print(json.dumps(payload))
 except (OSError, UnicodeError, ValueError) as error:
     print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
     sys.exit(4)
@@ -922,4 +970,110 @@ PY
     *) printf 'FAILED 外連判定失敗\n%s\n' "$out" ;;
   esac
   return "$status"
+}
+
+# ---------------------------------------------------------------------------
+# R101-F15：升級／回滾期間串接 capture session（規格 §5.7、§9.3）。
+# 排空後、替換容器前正常停止舊 session（不標 invalid）並留下 .chain-pending.json；新容器 doctor 與
+# rc-subset 都通過後，為新容器身分啟動新 session 並寫 <session>.jsonl.chain.json。串接紀錄只宣告接續；
+# 空檔是否可信由 daemon 讀證據時以 DB 重新證明（Drain 一直開著、沒有 job 區間重疊）。
+# 成功前一律保持 Drain：這些函式只印 REFUSED／FAILED 與下一步，不解除任何閘門。
+# ---------------------------------------------------------------------------
+thala_ctl_egress_chain_dir() { printf '%s\n' "$THALA_HOST_ROOT/audit/egress"; }
+
+# 以全部 job 區間與 Drain 開啟狀態判斷「已排空」：Drain 生效且 active_jobs＝0，成功時印出狀態 JSON。
+thala_ctl_egress_chain_drain_status() {
+  local ctl="$1" text=""
+  text="$("$ctl" exec drain status --json 2>/dev/null)" || return 1
+  python3 -c '
+import json, sys
+text = sys.argv[1]
+status = json.loads(text[text.index("{"):])
+gates = status.get("gates", [])
+ok = (isinstance(status.get("active_jobs"), int) and status["active_jobs"] == 0
+      and any(g.get("reason") == "drain" and g.get("closed_seq") is None for g in gates))
+print(json.dumps(status, sort_keys=True) if ok else "", end="")
+sys.exit(0 if ok else 1)' "$text"
+}
+
+# 停止任何東西之前的檢查：session 仍完整、已排空。通過才可進入備份與封存。
+thala_ctl_egress_chain_precheck() {
+  local ctl="$1" session="$2"
+  thala_ctl_egress_capture_complete "$(thala_ctl_egress_chain_dir)/$session.jsonl" "$session" || {
+    thala_ctl_image_result 3 "capture session=$session 已不完整，未停止容器；凍結的外連證據無法定稿。下一步：thala-ctl m5 egress-capture status 查原因，無法修復時須作廢凍結（trial freeze supersede）"
+    return 3
+  }
+  thala_ctl_egress_chain_drain_status "$ctl" >/dev/null || {
+    thala_ctl_image_result 3 "未證明排空（Drain 未生效或仍有 active job）；未停止容器、未封存 capture。下一步：thala-ctl exec drain status --json 確認；凍結期間須待 active_jobs=0 才能升級／回滾，不接受帶著執行中 job 的 --force"
+    return 3
+  }
+}
+
+# 排空且容器仍執行中時：正常停止並封存舊 session，寫待接續標記。
+thala_ctl_egress_chain_seal() {
+  local ctl="$1" reason="$2" dir session status output
+  dir="$(thala_ctl_egress_chain_dir)"
+  session="$(grep -E '^session=' "$dir/.state" | head -n 1 | cut -d= -f2- || true)"
+  [[ -n "$session" ]] || { thala_ctl_image_result 3 '找不到 active capture session；未停止容器'; return 3; }
+  status="$(thala_ctl_egress_chain_drain_status "$ctl")" || {
+    thala_ctl_image_result 3 '封存前未證明排空；未停止容器、未封存 capture，Drain 保持關閉'
+    return 3
+  }
+  # terminal_unix 只有秒精度：確保 session 的結束時間晚於最後一個 job 終態的整個那一秒。
+  sleep 1
+  output="$(thala_ctl_egress_capture_stop 2>&1)" || {
+    thala_ctl_image_result 4 "正常停止外連擷取失敗；Drain 保持關閉。下一步：thala-ctl m5 egress-capture status 查看後重試" "$output"
+    return 4
+  }
+  if [[ -f "$dir/.state" ]] || ! thala_ctl_egress_integrity check "$dir/$session.jsonl"; then
+    thala_ctl_image_result 4 "舊 session=$session 封存後驗證未通過（已標記 invalid）；Drain 保持關閉，這個凍結的外連證據無法定稿，須作廢（trial freeze supersede）" "$output"
+    return 4
+  fi
+  THALA_CHAIN_DRAIN="$status" python3 "$(dirname "${BASH_SOURCE[0]}")/capture-chain.py" pending "$dir" "$session" "$reason" || {
+    thala_ctl_image_result 4 "舊 session=$session 已封存但無法寫入待接續標記；Drain 保持關閉。下一步：不要重啟 capture，回報 owner"
+    return 4
+  }
+  thala_ctl_ok "capture session=$session 已正常封存，待新容器就緒後以 thala-ctl m5 egress-capture chain-resume 接續"
+}
+
+# 新容器就緒後：啟動新 session、寫串接紀錄、確認完整。任何失敗都保持 Drain。
+thala_ctl_egress_chain_resume() {
+  local ctl="$1" dir session status output
+  dir="$(thala_ctl_egress_chain_dir)"
+  [[ -f "$dir/.chain-pending.json" ]] || {
+    thala_ctl_image_result 3 '沒有待接續的 capture（缺 .chain-pending.json）'
+    return 3
+  }
+  status="$(thala_ctl_egress_chain_drain_status "$ctl")" || {
+    thala_ctl_image_result 3 "Drain 未生效或仍有 active job，無法證明空檔已排空；不啟動新 session。下一步：thala-ctl exec drain status --json；Drain 已被解除者，這個凍結的外連證據無法接續，須作廢（trial freeze supersede）"
+    return 3
+  }
+  if [[ ! -f "$dir/.state" ]]; then
+    output="$(thala_ctl_egress_capture_start 2>&1)" || {
+      thala_ctl_image_result 4 "新容器的 capture session 啟動失敗；Drain 保持關閉。下一步：修正後執行 thala-ctl m5 egress-capture chain-resume" "$output"
+      return 4
+    }
+  fi
+  session="$(grep -E '^session=' "$dir/.state" | head -n 1 | cut -d= -f2- || true)"
+  [[ -n "$session" ]] || {
+    thala_ctl_image_result 4 "新 session 沒有 .state；Drain 保持關閉。下一步：thala-ctl m5 egress-capture chain-resume"
+    return 4
+  }
+  THALA_CHAIN_DRAIN="$status" python3 "$(dirname "${BASH_SOURCE[0]}")/capture-chain.py" link "$dir" "$session" || {
+    thala_ctl_image_result 4 "新 session=$session 已啟動但串接紀錄寫入失敗；Drain 保持關閉。下一步：thala-ctl m5 egress-capture chain-resume（冪等）"
+    return 4
+  }
+  thala_ctl_egress_capture_complete "$dir/$session.jsonl" "$session" || {
+    thala_ctl_image_result 3 "新 session=$session 不完整；Drain 保持關閉。下一步：thala-ctl m5 egress-capture status"
+    return 3
+  }
+  thala_ctl_ok "capture 已串接 session=$session"
+}
+
+thala_ctl_egress_capture_chain_resume() {
+  thala_ctl_require THALA_HOST_ROOT
+  local output rc=0
+  output="$(thala_ctl_egress_chain_resume "${THALA_CTL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/thala-ctl}" 2>&1)" || rc=$?
+  printf '%s\n' "$output"
+  return "$rc"
 }

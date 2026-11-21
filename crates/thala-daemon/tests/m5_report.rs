@@ -5791,6 +5791,149 @@ mod finalize_fixture_tests {
         }
     }
 
+    /// R101-F15：把 fixture 的單一 session `t2` 拆成「舊容器 t1（空）＋ 新容器 t2」，空檔夾在第一個 job 之前。
+    /// 回傳空檔 `[from_ms, to_ms]`；DB 的 Drain 與 job 由呼叫端決定。
+    fn r101_f15_split_into_chain(fixture: &Fixture, evidence: &Evidence) -> [u64; 2] {
+        use sha2::{Digest as _, Sha256};
+        let summary = evidence_json(evidence, "egress/summary.json");
+        let window: [u64; 2] = serde_json::from_value(summary["window_ms"].clone()).unwrap();
+        let first_start: u64 = fixture
+            .store
+            .query_row(
+                "SELECT MIN(launched_unix) FROM jobs WHERE launched_unix IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let gap = [window[0] + 1_000, window[0] + 2_000];
+        assert!(
+            gap[1] < first_start * 1000,
+            "fixture 的第一個 job 必須晚於空檔：window={window:?} first_start={first_start}"
+        );
+        let dir = evidence.out.join("host-egress");
+        let seal = |name: &str,
+                    container: &str,
+                    range: [u64; 2],
+                    raw: &[u8],
+                    events: &[serde_json::Value]| {
+            let receipt = serde_json::json!({
+                "version":1,"session":name,"boot_id":"fixture-boot","container_id":container,
+                "container_ip":"10.0.0.2","processes":[[100,"1000"]],"started_unix_ms":range[0],
+                "checked_unix_ms":range[1],"ended_unix_ms":range[1],"invalid":[],
+                "events_digest":Digest::of(&events),
+                "events_sha256":format!("{:x}",Sha256::digest(raw))
+            });
+            fs::write(
+                dir.join(format!("{name}.jsonl.integrity.json")),
+                receipt.to_string(),
+            )
+            .unwrap();
+            for source in ["conntrack", "docker0"] {
+                fs::write(dir.join(format!("{name}.jsonl.{source}.stderr")), b"").unwrap();
+            }
+        };
+        let raw = fs::read(dir.join("t2.jsonl")).unwrap();
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&raw)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        fs::write(dir.join("t1.jsonl"), b"").unwrap();
+        seal("t1", "old-container", [window[0], gap[0]], b"", &[]);
+        seal("t2", "new-container", [gap[1], window[1]], &raw, &events);
+        fs::write(
+            dir.join("t2.jsonl.chain.json"),
+            serde_json::json!({
+                "version":1,"reason":"upgrade-image","previous_session":"t1",
+                "previous_ended_unix_ms":gap[0],"previous_container_id":"old-container",
+                "session":"t2","started_unix_ms":gap[1],"container_id":"new-container",
+                "drain_basis":{},"recorded_unix_ms":gap[1]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        gap
+    }
+
+    fn r101_f15_drain(fixture: &Fixture, opened_unix: i64, closed_unix: Option<i64>) {
+        let seq: i64 = fixture
+            .store
+            .query_row("SELECT next FROM sequence WHERE name = 'facts'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let (open_seq, close_seq) = (seq + 1_000_000, seq + 1_000_001);
+        fixture
+            .store
+            .execute(
+                "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq, closed_seq)
+                 VALUES ('drain:f15', 'drain', 'upgrade', 'fixture', ?1, ?2)",
+                rusqlite::params![open_seq, closed_unix.map(|_| close_seq)],
+            )
+            .unwrap();
+        for (seq, unix) in [(open_seq, Some(opened_unix)), (close_seq, closed_unix)] {
+            if let Some(unix) = unix {
+                fixture
+                    .store
+                    .execute(
+                        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+                         VALUES (NULL, 'dispatch_gate_changed', ?1, ?2, ?3)",
+                        rusqlite::params![seq, format!("f15-{seq}"), unix],
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn r101_f15_finalize_accepts_chained_sessions_only_with_drain_proof() {
+        // 有排空證明：定稿鎖通過，CLI 的 evidence-draft 路徑也使用同一個載入器。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        assert!(acceptance_lock(&fixture, &evidence, &base).is_empty());
+        let gap = r101_f15_split_into_chain(&fixture, &evidence);
+        r101_f15_drain(&fixture, (gap[0] / 1000) as i64 - 5, None);
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(blockers.is_empty(), "{blockers:?}");
+
+        // Drain 在空檔中途才開 → 拒絕。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let gap = r101_f15_split_into_chain(&fixture, &evidence);
+        r101_f15_drain(&fixture, (gap[1] / 1000) as i64, None);
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 't'), "{blockers:?}");
+
+        // 空檔中有（凍結範圍外的）job 在 launched 狀態 → 仍拒絕：排空證明看全部 jobs。
+        let fixture = Fixture::for_finalize();
+        let evidence = Evidence::new(&fixture);
+        let base = passing_baseline(&fixture, &evidence);
+        let gap = r101_f15_split_into_chain(&fixture, &evidence);
+        r101_f15_drain(&fixture, (gap[0] / 1000) as i64 - 5, None);
+        fixture
+            .store
+            .execute_batch(&format!(
+                "INSERT INTO claims(claim_id, root_claim_id, repo, target_branch, spec_id,
+                     spec_version, workflow_identity, authorization_version, created_seq)
+                 SELECT 'f15-other', 'f15-other', 'other/repo', target_branch, spec_id,
+                     spec_version, workflow_identity, authorization_version, created_seq
+                 FROM claims LIMIT 1;
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                     agent_model, shell, stage_contract_digest, input_manifest_digest,
+                     input_manifest_json, skill_list_digest, reservation_id, generation, state,
+                     is_current, terminal_collected, created_seq, launched_unix)
+                 VALUES ('f15-straddler', 1, 'f15-other', 'stage', 'builder', 'codex', 'model',
+                     'bash', 'stage', 'input', '{{}}', 'skills', 'f15-res', 0, 'launched', 1, 0,
+                     999999, {});",
+                gap[0] / 1000 + 1
+            ))
+            .unwrap();
+        let blockers = acceptance_lock(&fixture, &evidence, &base);
+        assert!(has(&blockers, 't'), "{blockers:?}");
+    }
+
     #[test]
     fn m5_egr9_report_no_samples_and_sticky_violation_cannot_pass_as_clean() {
         let fixture = Fixture::for_finalize();
@@ -9475,6 +9618,26 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
         let output = draft_run(&fixture, &draft, &host);
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(fs::read(draft.join("uid-recheck.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn r101_f15_evidence_draft_accepts_chained_sessions_only_with_drain_proof() {
+        for (drained, code) in [(true, 0), (false, 3)] {
+            let fixture = Fixture::for_finalize();
+            let evidence = Evidence::new(&fixture);
+            let _base = passing_baseline(&fixture, &evidence);
+            let gap = r101_f15_split_into_chain(&fixture, &evidence);
+            if drained {
+                r101_f15_drain(&fixture, (gap[0] / 1000) as i64 - 5, None);
+            }
+            let draft = evidence.home.join("draft");
+            let output = draft_run(&fixture, &draft, &evidence.out.join("host-egress"));
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "drained={drained}: {output:?}"
+            );
+        }
     }
 
     #[test]

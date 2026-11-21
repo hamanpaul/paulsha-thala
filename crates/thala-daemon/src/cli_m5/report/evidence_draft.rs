@@ -237,7 +237,7 @@ pub(super) fn run(
 
     // (t)：與 finalize 相同的 job 視窗、resolution 對應與 container 視窗。
     let window = trial_egress_window(&tx, freeze, installed, &jobs).map_err(store)?;
-    let events = trial_sampler::load_host_events_checked(host_dir, window)
+    let events = trial_sampler::load_host_events_chained(host_dir, window, &tx)
         .map_err(|_| refused(&["(draft) host 擷取完整性或時間覆蓋不足".into()]))?;
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();

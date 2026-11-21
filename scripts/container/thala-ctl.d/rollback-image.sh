@@ -6,6 +6,7 @@ thala_ctl_rollback_image() {
     return 0
   fi
   local image="${1:-}" accept=() force=false output rc=0 backup ctl running run_label volume_key volume previous_container container owned_drain=false
+  local chain=none chain_hint="" capture_session="" manual_tail
   [[ $# -gt 0 ]] && shift
   while [[ $# -gt 0 ]]; do case "$1" in --accept-loss) accept=(--accept-loss);; --force) force=true;; *) echo 'FAILED 未知旗標'; return 2;; esac; shift; done
   if [[ -z "$image" || "$image" == -* || -z "${THALA_HOST_ROOT:-}" || ! -f "$THALA_HOST_ROOT/image-upgrade.json" ]]; then echo 'REFUSED 需要 image tag 與升級前的 host 狀態檔'; return 3; fi
@@ -43,7 +44,22 @@ PY
       output=$("$ctl" exec drain --reason upgrade 2>&1) || return 4
     fi
     [[ "$output" != *opened=true* ]] || owned_drain=true
-    docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
+    if [[ -f "$THALA_HOST_ROOT/audit/egress/.state" ]]; then
+      chain=seal
+      capture_session=$(sed -n 's/^session=//p' "$THALA_HOST_ROOT/audit/egress/.state")
+    elif [[ -f "$THALA_HOST_ROOT/audit/egress/.chain-pending.json" ]]; then
+      chain=pending
+    fi
+    if [[ "$chain" != none ]]; then
+      declare -F thala_ctl_egress_chain_seal >/dev/null || . "$(dirname "${BASH_SOURCE[0]}")/egress-capture.sh"
+      chain_hint='；capture 已封存待接續（.chain-pending.json）：新容器就緒後以 thala-ctl m5 egress-capture chain-resume 接續，成功前不得 drain --reopen'
+    fi
+    if [[ "$chain" == seal ]]; then
+      # R101-F15：已排空（Drain 生效、active job＝0）且容器仍執行中，正常停止舊 session 後才替換容器。
+      output=$(thala_ctl_egress_chain_precheck "$ctl" "$capture_session") || { rc=$?; printf '%s\n' "$output"; return "$rc"; }
+      output=$(thala_ctl_egress_chain_seal "$ctl" rollback-image) || { rc=$?; printf '%s\n' "$output"; return "$rc"; }
+    fi
+    docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo "FAILED 停止容器失敗${chain_hint}"; return 4; }
   elif [[ "$running" == false ]]; then
     # A normal down Drain is automatically cleared by the next Core. Starting
     # either image to obtain a CLI would already expose Ready jobs to dispatch.
@@ -53,7 +69,11 @@ PY
   # Image rollback preserves the latest state volume, usage and ops receipts.
   # Disaster restore is a separate command and invalidates freeze continuity.
   # Keep the original stopped container until the replacement is healthy.
-  docker rename "$container" "$previous_container" || { echo 'FAILED 保留原容器失敗'; return 4; }
+  docker rename "$container" "$previous_container" || { echo "FAILED 保留原容器失敗${chain_hint}"; return 4; }
+  manual_tail='thala-ctl exec doctor --strict，確認後 thala-ctl exec drain --reopen'
+  if [[ "$chain" != none ]]; then
+    manual_tail='thala-ctl exec doctor --strict；thala-ctl m5 egress-capture chain-resume（為仍在執行的原容器接續新 session）；確認後 thala-ctl exec drain --reopen'
+  fi
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" --expect-volume-key "$volume_key" 2>&1) || {
     rc=$?
     docker rm -f "$container" >/dev/null 2>&1 || true
@@ -73,9 +93,9 @@ PY
     # Rollback did not complete: the verdict is always FAILED (never REFUSED).
     (( rc != 3 )) || rc=4
     if [[ "$restored" == true ]]; then
-      thala_ctl_image_result 4 '舊 image 啟動失敗，rollback 未完成；原容器已恢復為執行中且 Docker health 為 healthy，Drain 閘門仍關閉；人工步驟：thala-ctl exec doctor --strict，確認後 thala-ctl exec drain --reopen' "$output" "docker health=$health"
+      thala_ctl_image_result 4 '舊 image 啟動失敗，rollback 未完成；原容器已恢復為執行中且 Docker health 為 healthy，Drain 閘門仍關閉；人工步驟：'"$manual_tail" "$output" "docker health=$health"
     else
-      thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器未能恢復為 healthy；人工步驟：docker start $container；docker inspect 確認 State.Health.Status；thala-ctl exec doctor --strict；確認後 thala-ctl exec drain --reopen" "$output" "docker health=$health"
+      thala_ctl_image_result 4 "舊 image 啟動失敗，且原容器未能恢復為 healthy；人工步驟：docker start $container；docker inspect 確認 State.Health.Status；$manual_tail" "$output" "docker health=$health"
       return 4
     fi
     return "$rc"
@@ -85,17 +105,22 @@ PY
     docker stop -t 60 "$container" >/dev/null 2>&1 || true
     # doctor errors (including thala exit 3) are container-command failures: FAILED/4.
     rc=4
-    thala_ctl_image_result 4 "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
+    thala_ctl_image_result 4 "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）${chain_hint}" "$output"
     return "$rc"
   }
-  output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 '舊 image rc-subset 未通過；保留 Drain' "$output"; return 4; }
-  local freeze_status capture_session
+  output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 "舊 image rc-subset 未通過；保留 Drain${chain_hint}" "$output"; return 4; }
+  local freeze_status
+  if [[ "$chain" != none ]]; then
+    # R101-F15：doctor 與 rc-subset 都通過後，為新容器身分啟動新 session 並寫串接紀錄；之前不解除 Drain。
+    output=$(thala_ctl_egress_chain_resume "$ctl") || { rc=$?; printf '%s\n' "$output"; return "$rc"; }
+  else
   freeze_status=$("$ctl" exec trial freeze status 2>&1) || { echo 'REFUSED 無法核對回滾後凍結；保留 Drain'; return 3; }
   if [[ "$freeze_status" == *freeze=* ]]; then
     capture_session=$(sed -n 's/^session=//p' "$THALA_HOST_ROOT/audit/egress/.state" 2>/dev/null || true)
     [[ -n "$capture_session" ]] || { echo 'REFUSED 回滾後缺少 capture；保留 Drain'; return 3; }
     . "$(dirname "${BASH_SOURCE[0]}")/egress-capture.sh"
     thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$capture_session.jsonl" "$capture_session" || { echo 'REFUSED 回滾後 capture 不完整；保留 Drain'; return 3; }
+  fi
   fi
   if [[ "$owned_drain" == true ]]; then
   output=$("$ctl" exec drain --reopen 2>&1) || {

@@ -43,7 +43,7 @@ if args[0]=='inspect':
     elif 'Running' in fmt: print('false' if (root/'stopped').exists() else 'true')
     else: print('new:image')
 elif args[0]=='stop': (root/'stopped').touch()
-elif args[0]=='image': print('old-id')
+elif args[0]=='image': print('m5-control-2' if 'thala.control-evidence' in ' '.join(args) else 'old-id')
 elif args[0]=='volume': print('rb-j8')
 elif args[0]=='rename': (root/args[1]).rename(root/args[2])
 elif args[0]=='rm': (root/args[-1]).unlink(missing_ok=True)

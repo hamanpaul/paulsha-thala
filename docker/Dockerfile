@@ -83,6 +83,7 @@ LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}" \
       thala.flavor="unset" \
       thala.daemon-protocol="2" \
       thala.schema-range="5..=5" \
+      thala.control-evidence="m5-control-2" \
       thala.monitor-wire="2"
 ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_HOME=/opt/rust/rustup \

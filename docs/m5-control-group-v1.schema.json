@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hamanpaul/paulsha-thala/m5-control-1",
+  "title": "ControlSampleRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "pair", "arm", "agent_model", "reviewer", "usage_source", "raw_usage_digest",
+    "size_bucket", "harness_version", "image_id", "base_commit", "started_unix", "finished_unix",
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "requests",
+    "first_review_passed", "mergeable", "integration_gate_passed", "scratch_merged",
+    "rework_rounds", "interventions", "load_avg_start_milli", "notes"
+  ],
+  "properties": {
+    "pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "issue"],
+      "properties": {"repo": {"type": "string"}, "issue": {"type": "string"}}
+    },
+    "control_issue": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615, "default": null},
+    "arm": {"const": "direct_subagent"},
+    "agent_model": {"$ref": "#/$defs/agent_model"},
+    "reviewer": {"$ref": "#/$defs/agent_model"},
+    "usage_source": {"enum": ["harness_events", "api_response", "unobservable"]},
+    "raw_usage_digest": {"type": "string"},
+    "size_bucket": {"type": "string"},
+    "harness_version": {"type": "string"},
+    "image_id": {"type": "string"},
+    "base_commit": {"type": "string"},
+    "started_unix": {"$ref": "#/$defs/u64"},
+    "finished_unix": {"$ref": "#/$defs/u64"},
+    "input_tokens": {"$ref": "#/$defs/u64"},
+    "output_tokens": {"$ref": "#/$defs/u64"},
+    "cache_read_tokens": {"$ref": "#/$defs/u64"},
+    "cache_write_tokens": {"$ref": "#/$defs/u64"},
+    "requests": {"$ref": "#/$defs/u64"},
+    "first_review_passed": {"type": "boolean"},
+    "mergeable": {"type": "boolean"},
+    "integration_gate_passed": {"type": "boolean"},
+    "scratch_merged": {"type": "boolean"},
+    "regression_found": {"type": ["boolean", "null"]},
+    "rework_rounds": {"$ref": "#/$defs/u32"},
+    "interventions": {"$ref": "#/$defs/u32"},
+    "load_avg_start_milli": {"$ref": "#/$defs/u32"},
+    "notes": {"type": "string"}
+  },
+  "$defs": {
+    "agent_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness", "model"],
+      "properties": {"harness": {"type": "string"}, "model": {"type": "string"}}
+    },
+    "u64": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "u32": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+  }
+}

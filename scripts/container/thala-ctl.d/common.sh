@@ -338,3 +338,8 @@ thala_ctl_cap_ok() {
   cap="$(printf '%s' "$cap" | tr 'A-F' 'a-f' | sed 's/^0x//; s/^0*//')"
   [[ "${cap:-0}" == "eb" ]]
 }
+
+# v7 host evidence parser compatibility is independent of SQLite schema.
+thala_ctl_control_evidence_compatible() {
+  [[ "$1" == m5-control-2 ]] || { printf 'REFUSED image 不支援 m5-control-2 證據契約\n' >&2; return 3; }
+}

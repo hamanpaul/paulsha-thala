@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/hamanpaul/paulsha-thala/m5-control-1",
+  "$id": "https://github.com/hamanpaul/paulsha-thala/m5-control-2",
   "title": "ControlSampleRecord",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "pair", "arm", "agent_model", "reviewer", "usage_source", "raw_usage_digest",
-    "size_bucket", "harness_version", "image_id", "base_commit", "started_unix", "finished_unix",
+    "review", "size_bucket", "harness_version", "image_id", "base_commit", "started_unix", "finished_unix",
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "requests",
     "first_review_passed", "mergeable", "integration_gate_passed", "scratch_merged",
     "rework_rounds", "interventions", "load_avg_start_milli", "notes"
@@ -43,6 +43,65 @@
     "rework_rounds": {"$ref": "#/$defs/u32"},
     "interventions": {"$ref": "#/$defs/u32"},
     "load_avg_start_milli": {"$ref": "#/$defs/u32"},
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_commit",
+        "reviewed_commit",
+        "raw_usage_digest",
+        "usage_source",
+        "started_unix",
+        "finished_unix",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "requests"
+      ],
+      "properties": {
+        "started_unix": {
+          "$ref": "#/$defs/u64"
+        },
+        "finished_unix": {
+          "$ref": "#/$defs/u64"
+        },
+        "input_tokens": {
+          "$ref": "#/$defs/u64"
+        },
+        "output_tokens": {
+          "$ref": "#/$defs/u64"
+        },
+        "cache_read_tokens": {
+          "$ref": "#/$defs/u64"
+        },
+        "cache_write_tokens": {
+          "$ref": "#/$defs/u64"
+        },
+        "requests": {
+          "$ref": "#/$defs/u64"
+        },
+        "candidate_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "reviewed_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "raw_usage_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "usage_source": {
+          "enum": [
+            "harness_events",
+            "api_response",
+            "unobservable"
+          ]
+        }
+      }
+    },
     "notes": {"type": "string"}
   },
   "$defs": {

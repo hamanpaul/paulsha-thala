@@ -23,6 +23,8 @@ PY
   run_label=$(docker inspect --format '{{ index .Config.Labels "thala.installer-run" }}' "$container") || { echo 'FAILED 無法讀取 volume 歸屬'; return 4; }
   [[ -n "$run_label" && "$run_label" != '<no value>' ]] || { echo 'REFUSED 容器缺少 installer-run label'; return 3; }
   docker image inspect "$image" >/dev/null || { echo 'FAILED 舊 image 不存在'; return 4; }
+  output=$(docker image inspect --format '{{ index .Config.Labels "thala.control-evidence" }}' "$image") || return 4
+  thala_ctl_control_evidence_compatible "$output" || return 3
   output=$(THALA_IMAGE="$image" "$ctl" preflight 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '舊 image preflight 未通過' "$output"; return "$rc"; }
   output=$("$ctl" disk-guard 2>&1) || { rc=$?; thala_ctl_image_result "$rc" 'host 磁碟檢查未通過' "$output"; return "$rc"; }
   for volume in "${THALA_STATE_VOLUME:-thala-state}" thala-git thala-claim thala-releases; do

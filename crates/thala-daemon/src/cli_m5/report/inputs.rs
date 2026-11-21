@@ -62,7 +62,10 @@ pub(crate) fn load_control_samples(
     table: Option<&PriceTableRecord>,
     profiles: &[ApiProfileRecord],
 ) -> Result<Vec<(ControlSampleRecord, NormalizedCostRecord)>, ReportInputError> {
-    if freeze.control_group_schema_revision != "m5-control-1" {
+    if !matches!(
+        freeze.control_group_schema_revision.as_str(),
+        "m5-control-1" | "m5-control-2"
+    ) {
         return Err(ReportInputError::Refused("control_group_schema_revision"));
     }
     let unpriced_table = PriceTableRecord {
@@ -120,6 +123,9 @@ pub(crate) fn load_control_samples(
     for path in paths {
         let mut sample: ControlSampleRecord = serde_json::from_slice(&read_control_input(&path)?)
             .map_err(|_| ReportInputError::Parse)?;
+        if !sample.evidence_contract_valid(&freeze.control_group_schema_revision) {
+            return Err(ReportInputError::Refused("control_review_evidence"));
+        }
         if sample.arm != ArmKind::DirectSubagent {
             return Err(ReportInputError::Refused("control_arm"));
         }
@@ -587,6 +593,16 @@ mod tests {
     fn x7_control_sample_schema_matches_record() {
         let sample: thala_domain::measurement::ControlSampleRecord =
             serde_json::from_value(control_sample_json()).expect("control sample contract");
+        let mut sample = sample;
+        sample.review = Some(
+            serde_json::from_value(serde_json::json!({
+                "candidate_commit":"a".repeat(40),"reviewed_commit":"a".repeat(40),
+                "raw_usage_digest":"b".repeat(64),"usage_source":"harness_events",
+                "started_unix":1,"finished_unix":2,"input_tokens":1,"output_tokens":1,
+                "cache_read_tokens":0,"cache_write_tokens":0,"requests":1
+            }))
+            .unwrap(),
+        );
         let schema: serde_json::Value = serde_json::from_slice(
             &fs::read(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -612,7 +628,7 @@ mod tests {
             schema["$schema"],
             "https://json-schema.org/draft/2020-12/schema"
         );
-        assert!(schema["$id"].as_str().unwrap().contains("m5-control-1"));
+        assert!(schema["$id"].as_str().unwrap().contains("m5-control-2"));
         assert_eq!(schema["additionalProperties"], false);
     }
 

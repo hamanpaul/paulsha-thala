@@ -3964,7 +3964,7 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 | `thala doctor compact-audit [--keep-rows N]`（r3，finding 5） | `mutation_audit_rollups`；刪除已彙總的 `mutation_audit` 列 | 有 active 凍結 → `REFUSED`；只取「全部成對相鄰、終點距最大 audit_id ≥N（預設 100000）」的範圍；觸發器再核；未成對列永不刪（§4.13 同步清單 8） |
 | `thala m5 uid-probe`、`thala m5 gc-readback`（r2；只經 `thala-ctl exec-root` 以 root 執行，無任何參數） | 無（uid-probe 只讀；gc-readback 改受管 repo 物件庫） | UID 與路徑由 daemon 租約表與 store 產生；gc-readback 自己檢查 drain、exit-gate `Pass`、`active_jobs==0`，不符退出 3 |
 | `thala shadow export --since SEQ`／`audit`（r4：`import` 移除） | 無 | 結果只由 daemon shadow worker 寫入（§10.5）；export 含輸入、結果與呼叫摘要（不含金鑰、header、job HOME 路徑、env 值）；audit 每個 point 一列（含 provider 呼叫數、成本、`missing_results`、`pending_results`） |
-| host：`thala-ctl m5 preflight\|watch\|pair-run --issue N\|egress-capture start\|stop\|status`；`thala-ctl advance-target --repo R --branch B --commit C [--introduce-break]`；`thala-ctl exec-root m5 uid-probe`、`thala-ctl exec-root m5 gc-readback`（恰兩個參數）；`thala-ctl sync-creds --harness copilot\|pi-vertex\|github\|jev`（r4：`jev` 為 JEV 金鑰，離線形狀檢查） | host 檔、受管 repo target ref（CAS）、ops.jsonl、`audit/egress/` | `advance-target` 舊值不符 → `REFUSED`；r2：`--branch` 不等於凍結的 `inject_branch`（含等於 `trial_branch`）→ `REFUSED`；只動受管 repo，不動 owner 工作 checkout；exec-root 多一個參數 → `REFUSED`；`egress-capture` 需 owner 在 host 以 sudo 執行。實作期修訂，見 §4.15a WP4：`m5 preflight` 的 HostFacts 經 stdin 交容器（含凍結草稿內容）；`m5 watch` 預設每 600 秒一輪，每輪把 host 的對照臂樣本經 stdin 交 `trial envelope status --control-group-stdin`；`m5 pair-run` 已於 2026-11-17 由出關整合修正包 C-04 接上分派（語意見 §4.15a WP6 第 22 條）；F-BM6 純函式仍未接進主體；手動樣本→report→manifest 路徑與界線見 §4.15a WP6 第 21 條 |
+| host：`thala-ctl m5 preflight\|watch\|pair-run --issue N\|egress-capture start\|stop\|status`；`thala-ctl advance-target --repo R --branch B --commit C [--introduce-break]`；`thala-ctl exec-root m5 uid-probe`、`thala-ctl exec-root m5 gc-readback`（恰兩個參數）；`thala-ctl sync-creds --harness copilot\|pi-vertex\|github\|jev`（r4：`jev` 為 JEV 金鑰，離線形狀檢查） | host 檔、受管 repo target ref（CAS）、ops.jsonl、`audit/egress/` | `advance-target` 舊值不符 → `REFUSED`；r2：`--branch` 不等於凍結的 `inject_branch`（含等於 `trial_branch`）→ `REFUSED`；只動受管 repo，不動 owner 工作 checkout；exec-root 多一個參數 → `REFUSED`；`egress-capture` 需 owner 在 host 以 sudo 執行。實作期修訂，見 §4.15a WP4：`m5 preflight` 的 HostFacts 經 stdin 交容器（含凍結草稿內容）；`m5 watch` 每 30 秒 heartbeat，取樣工作完成後於下一個 30 秒 tick 重啟（P13），每輪把 host 的對照臂樣本經 stdin 交 `trial envelope status --control-group-stdin`；`m5 pair-run` 已於 2026-11-17 由出關整合修正包 C-04 接上分派（語意見 §4.15a WP6 第 22 條）；F-BM6 純函式仍未接進主體；手動樣本→report→manifest 路徑與界線見 §4.15a WP6 第 21 條 |
 
 ### 4.15 命名比對結果（每個新 pub 型別；比對 `naming_lint.rs:36 check_rust_name`）
 
@@ -5040,6 +5040,8 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 
 ### 5.7 試跑中的 bootstrap bug 修正（R-04；L1990；J23）
 
+> P13 追加：v7 升級／回滾候選必須支援 m5-control-2 host 證據契約；SQLite schema 相同只是必要條件。升級只解除本次建立且仍屬自己的 Drain；capture 身分或 IP 漂移時維持關閘。G6 的 rc-subset 與無損 DB 回滾仍待交付。
+
 允許合併修正並 hot upgrade，但：(a) 修正走 Thala（bug claim，以 `rc_defect_added` 追加 issue，進 cohort，target＝`m5-trial`）；Thala 壞到無法建 claim → break-glass（§6.5）；(b) 每次修正掛一列介入（`ManualGitFix` 或 `DataSupplement`，依實際動作；若繞過 gate 另記 `BypassOverride`）；(c) 新 build-id 自動進報表 `rc_build_ids`；(d) **不重置 cohort、不改凍結列**；(e) 只接受相容、無 migration 的 hot switch；需 migration 的修正在試跑中一律拒絕（F-MIG9），視同新 RC → 走 §5.8 作廢重來；(f) r2（finding 21；Q-E10）：promote 後立即在新 build 重跑凍結的 `rc_subset_fixtures`（F-RC1 必要子集：C4 parity 含容器 F-CT6、F-SEC2、探針 smoke F-ISO1、取樣器 smoke F-EGR1、host 外連紀錄 smoke F-EGR8），結果寫 `docs/m5-exit/rc-subset/<build>.json`；FAIL → 停線並回滾到上一個 build；報表依 build-id 分組 cohort（`build_cohorts`），**出關要求最後一個 build 的子集 PASS**（F-RC4、F-RPT14）。
 
 ### 5.8 作廢（`thala trial freeze supersede`；J26）
@@ -5148,7 +5150,9 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 
 ### 7.2 定稿鎖（`thala report --finalize --out docs/m5-exit/`；S-12）
 
-任一成立即 `REFUSED` 並列 `blockers`（F-RPT6）：(a) 存在 `Open` work item；(b) 非 `Open` work item 數少於凍結 `min_cohort_items`（T1 正式值仍為 8；T0 依 2026-11-13 R1 使用 3）；(c) `OperatorAuditVerdict` 非 `Clean`；(d) 任一 `WitnessVerdict` 非 `Consistent`（r3：`UnattestedMutation` 以扣除 owner 沖銷差額後的殘差判定，沖銷後可定稿、未沖銷仍阻擋）；(e) repo 凍結檔 digest ≠ 庫內（`FreezeDrift`）；(f) `unpriced_jobs>0`；(g) 任一必要回歸結果仍為 `None`（`regression_window_secs=0` 時，僅將非 `Open` 且原值為 `None` 的 item 設為 `Some(false)`；既有 `Some(true)`／`Some(false)` 保留，見 §4.15a WP6）；(h) skip 超過 `skip_cap`（實作期修訂，M5 出關整合修正包 P8b：只計目前凍結的 skip；作廢凍結的 skip 在報表該作廢 cohort 之下揭露、不計入）；(i) `break_glass_without_follow_up` 非空（r4，m5-owner-8：任一 break-glass——含 claim=None 與自動寫入者，已經 owner 沖銷的 witness 列除外——的 follow-up issue 判定不是 `Verified`，含 `Unverifiable`；r5：判定以 forge worker 寫入的 `follow_up_issue_checks` 為準，含 `MarkerMissing`、`AuthorNotAllowed`、`Moved`、`Stale`）；(j) 無任何 `certified` 並行視窗（實作期修訂，M5 出關整合修正包 P8b：只認凍結 target repo 的視窗）；(k) lane 內 claim 數超過 `lane_caps`；(l) 價格表或 issues digest 不符凍結；(m) bypass audit 未執行或非 `Clean`；r2：(n) `--out` 所在 checkout 的 HEAD 不是 `evidence_branch`；(o) `signoff_gaps` 非空（lane、skip、撤回、手動暫停、人工不計入、witness 沖銷、憑證範圍、分支保護、路由豁免任一缺簽註）；(p) 任一 `Withdrawn` item 缺 `Withdrawal` 簽註（含於 (o)，單列以利判讀）；(q) （實作期修訂，m5-owner-69）：凍結路由實際使用的任一 harness＋model（§10.2；`FullWithCodex` 含驗收登記後的 codex:gpt-6-luna、reviewer-only sonnet；未驗收時沿原 roster，`NoCopilot` 仍須 Q-D13 豁免）缺 F-ISO8（真並行 UID 互不可讀；**實作期修訂，owner R63：每條必要路由至少一個 job 在某個認證過的並行視窗內，與另一個不同 UID 的 job 時間重疊即算，不要求全部路由同一瞬間同時 active；認證視窗限凍結 target repo，且重疊的兩個 job 的根 claim 須屬於該視窗（M5 出關整合修正包 P8b）**）或 F-EGR9（無第三方外連）實機證據 → 阻擋定稿（**實作期修訂（owner R84，2026-11-18）**：F-EGR9 不再要求無第三方外連，改為該路由至少一個 job 的外連證據完整、與摘要相符且不擋定稿；模型外連的 `Violation` 只揭露）；~~codex 不在此條件內~~ 已取代（F-RPT15）。實作基準的 required set 仍排除 codex／local，見 §4.15a WP6 第 20 條與 §14.6 WP6-20；不得據此宣稱 m5-owner-69 的 codex 驗收已完成，WP18 實機驗收與登記仍待執行；(r) 最後一個 build 的 `rc_subset_passed` 不是 `Some(true)`；(s) 任一 `UnattestedMutation`（殘差 ≠ 0）、`TriggerSetDrift`、`WorktreeChanged`、`OpsReceiptMismatch`（未經 owner 沖銷者）；(t) 任一 T2 job 的外連判定為 `NoHostEvidence`、`NoSamples` 或 `Violation`；r4：或 T2 全期 `container_egress_verdict` 有任一非 `Clean`（F-EGR13）。**實作期修訂（owner R84，2026-11-18）；§4.15a P8a**：模型外連不擋出關——job 與容器層不含 host 保護類目標（docker API：遠端埠 2375／2376；對到 daemon 探針樣本者在判定前已排除）的 `Violation` 只記錄，列在定稿報表的「外連揭露」段；仍阻擋的是含 docker API 目標的 `Violation`、`JudgmentProxyBypass`、`NoHostEvidence`／`NoSamples`（證據缺漏）、摘要對不上重算或 host 事件，以及歷史中的 host 保護違規、代理繞過與無法以同一 job（或容器層）任何可揭露 `Violation` 解釋的 `egress_suspect`。實作期修訂（見 §4.15a WP6 第 20 條）：以 `--host-egress` 的主機事件及 WP8 facts 重算全部試跑 job attempts（含 lane／child）和 daemon 全期 container verdict，再核對摘要；歷史 suspect／違規不得被後來 Clean 覆蓋；(u) 對照臂資料缺失、無法載入或缺 `raw_usage_digest`／原始檔 digest 不符（定稿載入失敗以空清單交鎖檢查，`control samples missing` 阻擋，不得視為空對照通過；實作期修訂，見 §4.15a WP6）；r4：(v) 所有 `ShadowAuditView.pending_results` 合計 > 0（shadow 結果未收斂，§10.3 第 4 點；實作期修訂，見 §4.15a WP6 第 20 條）。
+> P13 追加（j／q／t）：正式並行視窗限本 freeze 根 claim，歷史視窗另列；draft 與 finalize 共用認證視窗／不同 UID overlap 判定。外連證據另驗正常停止、raw／event digest、來源完整性與所需時間覆蓋，不能只相信非空 JSONL。
+
+任一成立即 `REFUSED` 並列 `blockers`（F-RPT6）：(a) 存在 `Open` work item；(b) 非 `Open` work item 數少於凍結 `min_cohort_items`（T1 機器定稿值依 m5-owner-43 維持 5；X2／T2 ≥8 另由人工核對；T0 依 2026-11-13 R1 使用 3）；(c) `OperatorAuditVerdict` 非 `Clean`；(d) 任一 `WitnessVerdict` 非 `Consistent`（r3：`UnattestedMutation` 以扣除 owner 沖銷差額後的殘差判定，沖銷後可定稿、未沖銷仍阻擋）；(e) repo 凍結檔 digest ≠ 庫內（`FreezeDrift`）；(f) `unpriced_jobs>0`；(g) 任一必要回歸結果仍為 `None`（`regression_window_secs=0` 時，僅將非 `Open` 且原值為 `None` 的 item 設為 `Some(false)`；既有 `Some(true)`／`Some(false)` 保留，見 §4.15a WP6）；(h) skip 超過 `skip_cap`（實作期修訂，M5 出關整合修正包 P8b：只計目前凍結的 skip；作廢凍結的 skip 在報表該作廢 cohort 之下揭露、不計入）；(i) `break_glass_without_follow_up` 非空（r4，m5-owner-8：任一 break-glass——含 claim=None 與自動寫入者，已經 owner 沖銷的 witness 列除外——的 follow-up issue 判定不是 `Verified`，含 `Unverifiable`；r5：判定以 forge worker 寫入的 `follow_up_issue_checks` 為準，含 `MarkerMissing`、`AuthorNotAllowed`、`Moved`、`Stale`）；(j) 無任何 `certified` 並行視窗（實作期修訂，M5 出關整合修正包 P8b：只認凍結 target repo 的視窗）；(k) lane 內 claim 數超過 `lane_caps`；(l) 價格表或 issues digest 不符凍結；(m) bypass audit 未執行或非 `Clean`；r2：(n) `--out` 所在 checkout 的 HEAD 不是 `evidence_branch`；(o) `signoff_gaps` 非空（lane、skip、撤回、手動暫停、人工不計入、witness 沖銷、憑證範圍、分支保護、路由豁免任一缺簽註）；(p) 任一 `Withdrawn` item 缺 `Withdrawal` 簽註（含於 (o)，單列以利判讀）；(q) （實作期修訂，m5-owner-69）：凍結路由實際使用的任一 harness＋model（§10.2；`FullWithCodex` 含驗收登記後的 codex:gpt-6-luna、reviewer-only sonnet；未驗收時沿原 roster，`NoCopilot` 仍須 Q-D13 豁免）缺 F-ISO8（真並行 UID 互不可讀；**實作期修訂，owner R63：每條必要路由至少一個 job 在某個認證過的並行視窗內，與另一個不同 UID 的 job 時間重疊即算，不要求全部路由同一瞬間同時 active；認證視窗限凍結 target repo，且重疊的兩個 job 的根 claim 須屬於該視窗（M5 出關整合修正包 P8b）**）或 F-EGR9（無第三方外連）實機證據 → 阻擋定稿（**實作期修訂（owner R84，2026-11-18）**：F-EGR9 不再要求無第三方外連，改為該路由至少一個 job 的外連證據完整、與摘要相符且不擋定稿；模型外連的 `Violation` 只揭露）；~~codex 不在此條件內~~ 已取代（F-RPT15）。實作基準的 required set 仍排除 codex／local，見 §4.15a WP6 第 20 條與 §14.6 WP6-20；不得據此宣稱 m5-owner-69 的 codex 驗收已完成，WP18 實機驗收與登記仍待執行；(r) 最後一個 build 的 `rc_subset_passed` 不是 `Some(true)`；(s) 任一 `UnattestedMutation`（殘差 ≠ 0）、`TriggerSetDrift`、`WorktreeChanged`、`OpsReceiptMismatch`（未經 owner 沖銷者）；(t) 任一 T2 job 的外連判定為 `NoHostEvidence`、`NoSamples` 或 `Violation`；r4：或 T2 全期 `container_egress_verdict` 有任一非 `Clean`（F-EGR13）。**實作期修訂（owner R84，2026-11-18）；§4.15a P8a**：模型外連不擋出關——job 與容器層不含 host 保護類目標（docker API：遠端埠 2375／2376；對到 daemon 探針樣本者在判定前已排除）的 `Violation` 只記錄，列在定稿報表的「外連揭露」段；仍阻擋的是含 docker API 目標的 `Violation`、`JudgmentProxyBypass`、`NoHostEvidence`／`NoSamples`（證據缺漏）、摘要對不上重算或 host 事件，以及歷史中的 host 保護違規、代理繞過與無法以同一 job（或容器層）任何可揭露 `Violation` 解釋的 `egress_suspect`。實作期修訂（見 §4.15a WP6 第 20 條）：以 `--host-egress` 的主機事件及 WP8 facts 重算全部試跑 job attempts（含 lane／child）和 daemon 全期 container verdict，再核對摘要；歷史 suspect／違規不得被後來 Clean 覆蓋；(u) 對照臂資料缺失、無法載入或缺 `raw_usage_digest`／原始檔 digest 不符（定稿載入失敗以空清單交鎖檢查，`control samples missing` 阻擋，不得視為空對照通過；實作期修訂，見 §4.15a WP6）；r4：(v) 所有 `ShadowAuditView.pending_results` 合計 > 0（shadow 結果未收斂，§10.3 第 4 點；實作期修訂，見 §4.15a WP6 第 20 條）。
 
 **(q)(t) 試跑證據 schema 與重算**（實作期修訂，m5-owner-69；§4.15a WP6 第 20 條）：`uid-recheck.json` 的 JSON 形狀嚴格為 `{freeze:Digest,routes:[{agent_model:AgentModel,job:JobRef,window_ms:[u64;2],before:IsolationProbeRecord,after:IsolationProbeRecord}]}`；`egress/summary.json` 的 JSON 形狀嚴格為 `{freeze:Digest,window_ms:[u64;2],host_events_digest:Digest,jobs:[{agent_model:AgentModel,job:JobRef,window_ms:[u64;2],verdict:EgressVerdict}],container:[EgressVerdict]}`。頂層及巢狀記錄拒絕未知欄位。缺檔、解析失敗、freeze digest 不符、job／attempt 不符、時間窗不符、host event digest 不符或 DB 探針不符均 fail-closed。(q) UID 證據必須對上真實 job 及 store 中同 job 的 `BeforeAgent`／`AgentExited` 探針，UID 相同且非零，before 探針 attempts > 0 且 denied == attempts、after 探針 denied == attempts，隔離 verdict 為 Clean；**（R63 放寬，取代「全部必要路由於共同瞬間同時 active 且 UID 互異」）每個必要路由必須至少有一個 job，與 `routes` 中另一個不同 job、不同 UID 的 job 以正長度時間重疊，且該重疊整段落在某個認證過的並行視窗（`report.parallel_windows` 中 `certified` 者）內；重疊在認證視窗外、與相同 UID 重疊或沒有認證視窗，皆擋下。**(t) 以 `--host-egress` 主機事件來源與 WP8 持久 facts 重算 verdict，再與摘要比對；範圍包含凍結後 cohort、lane、child 的全部試跑 job attempts，以及 daemon 全期 container 視窗。summary 只是待核對的宣告，不是 Clean 證據；任何歷史 job／container suspect 或違規均具黏著性，後續 Clean 不得洗除（實作期修訂（owner R84，2026-11-18）：黏著性保留，但只有 host 保護違規、代理繞過與無法解釋的 suspect 阻擋，可揭露的歷史 `Violation` 列入揭露）。required 路由目前含 pi／gemini-4-argon、claude／claude-haiku-5-5，`Full` 再含 copilot／mai-code-1.1-flash，並動態加入實際派出的非 codex、非 local 路由（含實際派出的 reviewer-only Sonnet）。目前 required set 尚排除 codex／local，與 m5-owner-69 要求 codex 驗收的差異及 WP18 待驗收狀態見 §14.6 WP6-20；保留 owner 裁決，不得宣稱 codex 已驗收。
 
@@ -5166,6 +5170,8 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 6. **judgment provider 成本**（r4，m5-owner-14；Q-F3 暫定 (a)）：`judgment_provider_calls.cost_micros` 實際合計列入 JSON 與 Markdown 的 `judgment_provider_cost_micros`（usage 可觀測時以凍結價格表、否則以 `per_call_upper_bound_micros` 計，`cost_estimated` 另計數）；X7 判定的普通 `cost_ratio_milli` **不含**此項（shadow 不影響派工，是 M5 量測負擔，對照臂沒有對應成本），報表同列含此項的 `cost_ratio_with_judgment_milli` 供 owner 判讀（F-JPV11；實作期修訂，見 §4.15a WP6）。
 
 ### 7.4 對照組與 pair-run（S10；Q-A5、Q-A6 (a)；Q-B9 (a)；S-11；r2：finding 11）
+
+> P13 追加：新 v7 freeze 選 m5-control-2，完整 reviewer 用量、raw digest、候選與 reviewed commit 綁定不可缺；builder／reviewer 分模型計入共用包絡。v1 reader 與封存 schema 只保留歷史相容，不替代新 v2；真正獨立 reviewer 執行與成本接線留 G5。
 
 0. **r7（m5-owner-42）修訂**：配對改為「相鄰 issue 依大小配對」——對照臂做另一個規模相近的 issue，不重做同一題；結論只需呈現速度／完成度／品質／成本的差異方向，不要求統計顯著。實作期修訂（見 §4.15a WP6）：樣本的 `pair: CohortItemKey` 保持 Thala 臂 issue；另以 additive `control_issue: Option<u64>` 指明被配對的對照臂 issue。下列第 1 點「同一 issue」作廢，其餘（一次性容器、相同 gate、用量取自事件檔、共用包絡）照舊。
 1. **配對**：~~同一 issue 兩臂各做一次~~（已由 m5-owner-42 取代）；實作報表以 `ControlSampleRecord.pair` 作為 Thala 臂 `CohortItemKey`，有 `control_issue` 時亦以該 issue 對應到 Thala item；不從 `notes` 首行猜 issue。Thala 臂的結果才 merge 到 `m5-trial`。r2：對照臂在一次性容器內走與 Thala 臂**相同的整合 gate**，並在 scratch clone 以相同 merge strategy 本機 merge（`scratch_merged`，不推送、不進受管 repo），再由同一獨立 reviewer 模型複驗（比照 L2437）；X7 的 merge 成功率以 Thala 臂 `merged_first_claim` 對對照臂 `scratch_merged`，口徑對稱（實作期修訂，見 §4.15a WP6）。
@@ -5213,6 +5219,8 @@ M4 已提供逐 attempt UID 租約（`write.rs:3714 begin_launch_with_uid_pool`�
 4. **子 claim 預留**（r4，m5-owner-13；r5 改為 hold 類，m5-owner-23）：父 claim budget 上的 `hold:<child>` 是 hold 類 reservation（§4.3b），經 `load_ledger` 合併進 `balance()`，列入 `ReservationAuditView` 的「Σ ≤ limit」檢查；它不要求 bind，也不算孤兒預留（job 類的孤兒規則不適用）；r5 另列 `open_holds`（未 HoldRelease 者；drain 且全部子樹終態後必須為空）與 `stale_holds`（子 claim 結案逾 1 小時仍未結算，附 `HoldSettlementRefusalReason`）。子 claim 自己的 job 預留與 settle 照 M4 規則（F-CHD6、F-CHD7、F-BUD6）。
 
 ### 8.4 「至少一段時間」3+ 並行（契約：`ParallelWindowView`；Q-A9 (a)；J20；S-39）
+
+> P13 追加：成員可輪替，門檻 1800／300／3 不變。Select 人工等待不橋接；沒有精確起點時，依持久 workflow 的 selector producer／job stage 保守切斷交接間隙，不讀 derived view 或通知重建歷史。
 
 1. **判定**：同 repo 有 ≥3 張 claim 同時存在 active job（launched 且未 terminal 的 build／verify／review；awaiting 不算），持續 ≥ `parallel_window_secs`（1800）；由 `jobs.launched_unix` 與 `job_result_clock.terminal_unix` 推得（F-PAR5）。r2（finding 18）：同一 claim 前一個 job terminal 到下一個 job launched 之間 ≤ `parallel_gap_tolerance_secs`（暫定 300）的空檔（gate 交接、harvest→下一次 launch、reviewer 排隊）仍視為該 claim active；空檔期間 claim 若進入 awaiting（等主 agent）則不算。理由：全域上限 3 時，3 張 claim 每次換 stage 都會出現秒級到分鐘級的空檔，不容忍空檔則「≥3 claim 連續 30 分鐘」在實務上幾乎不可達（F-PAR10）。r4（m5-owner-13）：「張 claim」以不同**根** claim 計，子 claim 的 job 歸到其根 claim，不能以子 claim 湊滿 3 張（F-CHD11）。
 2. **認證**：`thala trial parallel-window certify` 另讀時段內所有 job 兩個 checkpoint 的 `isolation_probes` 與 `worktree_digests`，`isolation_violations==0`、無 `Missing`／`Diverged`／`WorktreeChanged` 才 `certified`；報表 `parallel_windows` 列出所有時段（含未通過者）。沒有取證的並行不構成 X4 證明（C-11；F-PAR6）。
@@ -5314,6 +5322,8 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 
 ### 9.6 試跑額度包絡（契約：`TrialEnvelopeRecord`、`EnvelopeCondition`、`EnvelopeUsageView`、`SuspensionCauseKind`、`envelope_observations`、`suspension_spans`；I-ENV；J16、J18；S-04；r2：finding 19）
 
+> P13 追加修訂（R99 編排者措辭更正，原紀錄及原條文保留）：Requests 按 frozen job 數計，不因 token Unobservable 拒絕；Claude 用持久 quota_pct×100 bp，pi 用歷史 API token reserve 並驗 profile／單位。缺失／零值／溢位仍拒絕，原 usage 不回填，保留高水位。此口徑不改 R85 報表成本估算；無 span 的 validation gate 仍須正規 resume 同交易覆核，generic reopen 不得略過。
+
 1. **為什麼**：R1／R3 規定卡住與逾時都進分母、不得排除；額度中途耗盡會把樣本變成失敗且不可重來。開跑前要證明額度足夠，開跑後要有止血規則。
 2. **包絡內容**（寫入凍結；數值為 Q-A12 剩餘部分，暫定待 owner 填）：
 
@@ -5339,7 +5349,7 @@ C7 證據可由注入 claim 觸發（fault_injection lane、target＝`m5-inject`
 
 ### 9.8 試跑日常監看（RK-11、RK-12；J16）
 
-`thala-ctl m5 watch` 每 10 分鐘（預設間隔 600 秒；或手動）輸出並追加 `$THALA_HOST_ROOT/audit/watch.jsonl`（實作期修訂，見 §4.15a WP4：每輪重讀 host `docs/m5-exit/control-group/*.json`，經 stdin 交 `trial envelope status --control-group-stdin`；讀不到或樣本壞時送 `null`，走驗證失敗路徑關閘，不刷新回報時刻）：`status --runtime` 摘要、`EnvelopeUsageView`、throttle 狀態、每 repo 並行數、D 槽可用量（與 `thala-ctl disk-guard` 同源）、`loadavg`、`docker system df` 摘要（不 prune）。D 槽 <120 GiB → `WARN disk`；<100 GiB → 觸發既有 `HostDiskLow` gate 並依 owner 規則 handoff。主機上他專案的長跑容器只記數量，不操作。卡住 claim 的營運規則（S-53）：同一 stage 停留 >6 小時且無 active job、無額度 waiting → 主 agent 在 `watch.jsonl` 寫觀察註記（不是介入）；>24 小時 → 主 agent 決定繼續等（wall 時鐘照走）或撤回（`thala cancel --reason`，仍在分母；r2：需 owner `Withdrawal` 簽註），**不得**以改狀態繞過。
+`thala-ctl m5 watch` 每 30 秒寫 heartbeat，取樣工作完成後於下一個 30 秒 tick 重啟（P13；單項外部呼叫 deadline 10 秒），輸出並追加 `$THALA_HOST_ROOT/audit/watch.jsonl`（實作期修訂，見 §4.15a WP4：每輪重讀 host `docs/m5-exit/control-group/*.json`，經 stdin 交 `trial envelope status --control-group-stdin`；讀不到或樣本壞時送 `null`，走驗證失敗路徑關閘，不刷新回報時刻）：`status --runtime` 摘要、`EnvelopeUsageView`、throttle 狀態、每 repo 並行數、D 槽可用量（與 `thala-ctl disk-guard` 同源）、`loadavg`、`docker system df` 摘要（不 prune）。D 槽 <120 GiB → `WARN disk`；<100 GiB → 觸發並讀回既有 `HostDiskLow` gate，依 owner 規則 handoff，成功關閘後仍持續 heartbeat／監看；無法確認關閘則明確 FAILED。慢 df／status 不阻塞 heartbeat。主機上他專案的長跑容器只記數量，不操作。卡住 claim 的營運規則（S-53）：同一 stage 停留 >6 小時且無 active job、無額度 waiting → 主 agent 在 `watch.jsonl` 寫觀察註記（不是介入）；>24 小時 → 主 agent 決定繼續等（wall 時鐘照走）或撤回（`thala cancel --reason`，仍在分母；r2：需 owner `Withdrawal` 簽註），**不得**以改狀態繞過。
 
 ---
 
@@ -6613,3 +6623,47 @@ WP8 合併後核對（實作期修訂，見 §4.15a WP8）：
 26. **confirm 的 epoch 識別依 detail 前綴**（編排者 2026-10-28；實作期修訂，見 §4.15a WP5）：CHECK 只允許 detected_by_witness 帶 detection_key，故 confirm 列由 `main_agent_declared`＋`break_glass`＋「確認 witness 介入 {id}，」前綴識別。偽造此組合可能使 epoch 多加、重寫一列自動偵測，屬 fail-closed 的多報，不是密碼學證明的 confirm 關係；未新增欄位。
 27. **ops idle 與 doctor 的輸入範圍**（實作期修訂，見 §4.15a WP5）：ops 載體不含 actions，idle 的 Direct* 檢查在 ops 路徑收到空集合；候選含 BreakGlass 或未列命令仍不能判 idle。active 查詢也納入開放 lane，時間窗只檢查凍結起點、沒有 now 上界（§14.6 WP5-02）。doctor 只有明示 `THALA_OPS_LOG` 才比對 receipt；無該輸入時未出現 `OpsReceiptMismatch` 不證明鏈一致。report 的 stdin／finalize 全鏈仍須 WP6 接線與驗收。
 28. **冷卻模型子 claim 的端到端證據**（實作期修訂，見 §4.15a WP16 第 12 條、§14.6 WP16-16）：程式的 provider 冷卻 overlay 保留非 pi 持久授權，缺少 subscription snapshot 時於推導副本合成可用列且不落地；但目前沒有明確 fixture 覆蓋冷卻模型的子授權端到端行為。普通 F-WF5 子 claim 流程不構成冷卻證據，此項未驗證，不得宣稱已通過。
+
+
+### P13 整合契約追加（R100；G0～G4）
+
+本節追加 R100 定案，不覆寫 R99 原始紀錄或既有 freeze。
+
+- §9.6「編排者措辭更正」：R99 的 JobUnits×1000 不是訂閱／API 的通用單位。不可觀測的 Claude 用該 job 持久訂閱 `quota_pct×100 bp`；pi 用歷史 API token reserve，驗 profile 與 kilo_tokens 單位。Requests 按凍結 job 數計一次，與 token 可觀測性無關。預留缺失、零值、溢位仍拒絕；原始 usage 不回填。高水位、估算筆數、來源與兩臂用量須揭露。此變更不改 R85 報表成本估算。
+- §7.4：host control evidence 新契約為 `m5-control-2`。builder 與 reviewer 用量分開；review 包含候選 commit、實際 reviewed commit、raw SHA-256、起迄時間與用量。歷史 v1 仍可讀；新 freeze 選 v2 時，缺少完整 review 不得接受。實際 reviewer 執行與 raw 核對由下一批 G5 接續。
+- §5.7：v7 升級與回滾候選均須支援 `m5-control-2`；SQLite schema 相同只是必要條件，不能因此將 8ca66d9 當成合格回滾目標。不得新增 SQLite migration、protocol 或 monitor wire 變更。
+- §5.4／§7.3：`min_cohort_items=5` 不變，X2／T2 ≥8 維持人工核對；coverage cap 按同 freeze 全 lane 合計。
+- §6.4：resume 仍按 manual_retry；upgrade-image 與內部 up 各依既有分類歸屬，有 active claim 時不得自行合併或豁免。
+- §7.2(j)(q)／§8.4：正式並行視窗只計本 freeze 根 claim；成員可輪替。Select 等人工等待即使短於 300 秒也不橋接，沒有精確起點時保守切斷交接間隙；不得以最新 derived view 或可刪通知重建歷史。1800／300／3 門檻與 global=4 不變。
+- §9.6(4)：無 span 的 trial_envelope fail-closed 也須經正規 resume 完整覆核；通用 reopen 不得繞過。isolation 拒絕不得留下半套手動暫停。沒有更新可驗證額度訊號時不解除耗盡停止。
+- §9.3／§7.2(t)：擷取完整性包含 boot、process、container、IP 身分、來源、正常停止與時間覆蓋；stderr、丟包、死管線或身分漂移永久保留失效紀錄。非空 JSONL 不等於完整證據，舊 JSONL 不自動升格；升級身分改變不可透明接續。
+- §9.8／§10.3：watch 包絡回報採短週期與 deadline；低磁碟關閘後持續 heartbeat，慢 df／status 不得阻塞；檢查運行期 JEV 狀態，完整 J13 僅供安裝。daemon 的重複包絡錯誤須節流。
+
+#### P13 測試變更授權登記（F-CHD12）
+
+授權依據：R100 最終整合清單 G0～G4，以及本批交辦明示的「更新不可觀測 usage 預期、保留真正歸屬失敗／受損 provider 拒絕」。不更新 `e5a90d9` 基準、不放寬 M1～M4 assertion；以下 M5 fixture／測試在該基準尚不存在，故不新增會成為 stale allowance 的基準 manifest entry。
+
+| 測試／fixture | 變更及理由 |
+|---|---|
+| `trial_envelope::usage_attribution_tests::unobservable_trial_usage_is_refused_for_request_limits_too` → `requests_unobservable_usage_is_counted` | R99／G1 明示 Requests 不受 token 可觀測性影響；拒絕預期改為 `(1,10)`。token 缺 reservation 的拒絕斷言保留。 |
+| `report::inputs::tests::x7_control_sample_schema_matches_record` | G0 將 schema id 從 v1 改為 v2，fixture 補完整 review；欄位全集相等及 additionalProperties=false 斷言保留。 |
+| `m5_trial_gate::control_sample` | 新 optional review 欄設 None，只維持 v1 歷史樣本，不改原有斷言。 |
+| `m5_store_api::par_seed`／`par_job` | G2 正式視窗改限本 freeze，fixture 補真正 freeze／首次授權／提交時鐘、trial target；selector 以持久 workflow producer 名與 stage id 表示。原時長與門檻斷言不變。 |
+| `measurement::tests`／`report::follow_up` 的 report literal | 新增歷史視窗欄位設空集合，原斷言不變。 |
+| `m5_report::Evidence::write_bytes`／`Fixture::run_cli` | G4 正向擷取 fixture 補停止收據、raw／events digest、來源 stderr 與既有精確時間窗；正式 stdin 傳同一收據。原 raw violation、摘要不符與定稿拒絕斷言保留；缺收據、partial、範圍不足及 invalid 另有 P13 反例。 |
+
+P13 可持久對帳的 fail-closed 統計以新建 validation 閘門 episode 計，不宣稱逐 tick 錯誤總數；已知區間列 facts seq，`duration_seconds=unknown` 不換算停擺秒數。watch heartbeat 每 30 秒；取樣工作完成後於下一個 30 秒 tick 重啟，每項外部呼叫 deadline 10 秒，慢診斷不阻塞 heartbeat。
+
+`m5_report_owner_control_raw_reaches_finalize_validation` 保持 v1 歷史樣本與原有斷言，改讀封存的 `docs/m5-control-group-v1.schema.json`；新正式 schema 仍為 v2，歷史 schema 不作 v7 定稿替代。
+
+P13 host fixture 補充登記（同屬 R100 G0／G4 授權）：
+
+- `m5_ctl_watch_uses_600_second_default_interval` 改名並驗 30 秒；`m5_ctl_watch_low_disk_opens_host_disk_gate_and_blocks_dispatch` 從成功關閘後退出 3 改驗持續監看直到測試外層 deadline（124），另驗 heartbeat；實際 `HostDiskLow` 阻擋派工的斷言保留。三個無法確認關閘的反例仍要求退出 4；告警允許 stdout 或 stderr，內容斷言不移除。
+- `m5_ctl_watch_reports_updated_control_samples_each_iteration` 與缺／壞樣本 fixture 的 sleep stub 等待該輪輸出完成後才換樣本／停止，以配合獨立 heartbeat；仍驗兩份不同 stdin 回報，不縮減成單次取樣。
+- `m5_egress_capture_scripts::StubEnv` 補 container ID；已知 stderr 前綴 fixture 延長來源輸出間隔，讓新增身分初始化後仍能觀察 partial prefix。來源完成／失敗斷言不變。
+- `wp14d_scripts::DOCKER` 補 `thala.control-evidence=m5-control-2` 的 image metadata 回覆；既有回滾錯誤及保留原容器的斷言不變。
+- G4 額外接線 `scripts/container/thala-ctl`：僅 `m5 watch` 走串流，避免頂層一次性收集 stdout／stderr 把長跑告警緩衝到命令結束；仍經原本 main／ops hook，不做 G7 正式定稿 wrapper。
+
+P13 §9.3 host 收據形狀：每個 `<session>.jsonl` 伴隨 `<session>.jsonl.integrity.json`，欄位為 `version=1`、`session`、`boot_id`、`container_id`、`container_ip`、`processes:[[pid,process_start],…]`、`started_unix_ms`、`checked_unix_ms`、`ended_unix_ms`（運行中為 null）、`invalid:[reason,…]`、`events_sha256`（正常停止後固定 raw bytes SHA-256）、`events_digest`（事件陣列 canonical JSON SHA-256）。兩份來源 stderr 及 pending 狀態仍是必要證據。runtime stdin 在既有 session／events 外傳同一 `integrity`；僅判至 host 收據觀測時刻，不把 CLI 傳輸延遲當成額外完整覆蓋。draft／finalize 必須正常停止且多 session 無時間缺口、身分一致，並以同次讀取的 raw bytes 核 hash／事件 digest；runtime 不要求停止，但同樣核事件 digest 與覆蓋。停止後的完整性核對可離線完成；active session 的 boot／process／container／IP 漂移仍永久失效。
+
+`m5_env4_control_arm_shares_envelope_pool` 的完整 status 字串追加 `model=gemini-4-argon`，依 R100 G1 揭露各模型列的要求；原 6000 bp、兩臂數值與未暫停斷言全部保留。

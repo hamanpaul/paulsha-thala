@@ -519,12 +519,50 @@ thala_ctl_m5_pair_run() {
   status_out="$(thala_ctl_exec_raw trial freeze status 2>/dev/null)" || rc=$?
   ((rc == 0)) || thala_ctl_failed "讀不到凍結（trial freeze status 退出 ${rc}）"
   [[ "$status_out" != none ]] || thala_ctl_refused "沒有 active 凍結"
-  local pattern='^freeze=([0-9a-f]{64}) rc_build_id=([0-9a-f]{64}) trial_branch=([^[:space:]]+) inject_branch=([^[:space:]]+) evidence_branch=([^[:space:]]+) installed_unix=[0-9]+$'
-  [[ "$status_out" =~ $pattern ]] || thala_ctl_failed "凍結狀態格式不符"
-  local rc_build_id="${BASH_REMATCH[2]}" frozen_out=""
+  # 逐欄 key=value 解析：必要欄位須齊全、不重複、格式正確；唯一允許的額外欄位是行尾的
+  # rc_subset_fixtures=（產品 CLI 自 6009052a 起輸出，逗號分隔，可為空）。其餘未知欄位一律 fail-closed。
+  local -a status_words=()
+  local status_word status_key status_val
+  local -A status_seen=()
+  [[ "$status_out" != *$'\n'* ]] || thala_ctl_failed "凍結狀態格式不符"
+  read -r -a status_words <<<"$status_out"
+  local status_count=${#status_words[@]} status_index=0
+  ((status_count >= 6 && status_count <= 7)) || thala_ctl_failed "凍結狀態格式不符"
+  for status_word in "${status_words[@]}"; do
+    status_index=$((status_index + 1))
+    status_key="${status_word%%=*}"
+    [[ "$status_word" == *=* ]] || thala_ctl_failed "凍結狀態格式不符"
+    status_val="${status_word#*=}"
+    [[ -z "${status_seen[$status_key]:-}" ]] || thala_ctl_failed "凍結狀態格式不符"
+    status_seen[$status_key]=1
+    case "$status_key" in
+      freeze|rc_build_id) [[ "$status_val" =~ ^[0-9a-f]{64}$ ]] || thala_ctl_failed "凍結狀態格式不符" ;;
+      trial_branch|inject_branch|evidence_branch) [[ -n "$status_val" ]] || thala_ctl_failed "凍結狀態格式不符" ;;
+      installed_unix) [[ "$status_val" =~ ^[0-9]+$ ]] || thala_ctl_failed "凍結狀態格式不符" ;;
+      rc_subset_fixtures)
+        ((status_index == status_count)) || thala_ctl_failed "凍結狀態格式不符"
+        [[ "$status_val" =~ ^[A-Za-z0-9_.,-]*$ ]] || thala_ctl_failed "凍結狀態格式不符" ;;
+      *) thala_ctl_failed "凍結狀態格式不符" ;;
+    esac
+  done
+  local required_key
+  for required_key in freeze rc_build_id trial_branch inject_branch evidence_branch installed_unix; do
+    [[ -n "${status_seen[$required_key]:-}" ]] || thala_ctl_failed "凍結狀態格式不符"
+  done
+  local f_freeze="" f_build="" f_trial="" f_inject="" f_evidence=""
+  for status_word in "${status_words[@]}"; do
+    case "$status_word" in
+      freeze=*) f_freeze="${status_word#*=}" ;;
+      rc_build_id=*) f_build="${status_word#*=}" ;;
+      trial_branch=*) f_trial="${status_word#*=}" ;;
+      inject_branch=*) f_inject="${status_word#*=}" ;;
+      evidence_branch=*) f_evidence="${status_word#*=}" ;;
+    esac
+  done
+  local rc_build_id="$f_build" frozen_out=""
   rc=0
-  frozen_out="$(thala_ctl_m5_pair_run_freeze "$evidence/freeze.json" "${BASH_REMATCH[1]}" "$rc_build_id" \
-    "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}" 2>/dev/null)" || rc=$?
+  frozen_out="$(thala_ctl_m5_pair_run_freeze "$evidence/freeze.json" "$f_freeze" "$rc_build_id" \
+    "$f_trial" "$f_inject" "$f_evidence" 2>/dev/null)" || rc=$?
   case "$rc" in
     0) ;;
     3) thala_ctl_refused "evidence 的 freeze.json 與 active 凍結不符" ;;

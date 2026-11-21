@@ -1,6 +1,9 @@
 //! F-EGR1/8 的 host CLI 邊界：Docker stub 只記 argv/stdin，不冒充容器或網路實測。
 #![cfg(unix)]
 
+#[path = "support/capture.rs"]
+mod capture;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -30,6 +33,7 @@ fn m5_egr1_host_verdict_passes_session_evidence_only_via_stdin() {
         )
         .unwrap();
     }
+    let integrity = capture::seal(&host.join("audit/egress/session-1.jsonl"), [1000, 4000]);
     fs::write(bin.join("docker"), "#!/bin/bash\nprintf '%s\\0' \"$@\" >\"$DOCKER_LOG\"\ncat >\"$DOCKER_INPUT\"\nexit \"${DOCKER_RC:-100}\"\n").unwrap();
     fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
     let ctl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl");
@@ -53,7 +57,10 @@ fn m5_egr1_host_verdict_passes_session_evidence_only_via_stdin() {
     let output = run("session-1", "100");
     assert!(output.status.success(), "{output:?}");
     let input: Value = serde_json::from_slice(&fs::read(&input_log).unwrap()).unwrap();
-    assert_eq!(input, json!({"session":"session-1", "events":[event]}));
+    assert_eq!(
+        input,
+        json!({"session":"session-1", "events":[event], "integrity":integrity})
+    );
     let argv = fs::read_to_string(&argv_log).unwrap();
     let args: Vec<_> = argv.trim_end_matches('\0').split('\0').collect();
     assert_eq!(
@@ -78,7 +85,10 @@ fn m5_egr1_host_verdict_passes_session_evidence_only_via_stdin() {
     let output = run("missing", "103");
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let input: Value = serde_json::from_slice(&fs::read(&input_log).unwrap()).unwrap();
-    assert_eq!(input, json!({"session":"missing", "events":[]}));
+    assert_eq!(
+        input,
+        json!({"session":"missing", "events":[], "integrity":null})
+    );
 
     fs::remove_file(&argv_log).unwrap();
     fs::write(host.join("audit/egress/bad.jsonl"), "{broken\n").unwrap();
@@ -110,7 +120,7 @@ fn m5_egr8_host_verdict_rejects_incomplete_capture_session() {
     let input_log = tmp.path().join("stdin");
     fs::write(
         bin.join("docker"),
-        "#!/bin/bash\nif [[ \"${1:-}\" == inspect ]]; then exit 0; fi\ncat >\"$DOCKER_INPUT\"\nexit 103\n",
+        "#!/bin/bash\nif [[ \"${1:-}\" == inspect ]]; then if [[ \"$*\" == *GlobalIPv6Address* ]]; then :; elif [[ \"$*\" == *State.Running* ]]; then echo true; elif [[ \"$*\" == *Id* ]]; then echo fixture-container; else echo 172.18.0.2; fi; exit 0; fi\ncat >\"$DOCKER_INPUT\"\nexit 103\n",
     )
     .unwrap();
     fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -152,6 +162,33 @@ fn m5_egr8_host_verdict_rejects_incomplete_capture_session() {
         "missing-stderr-docker0",
         "missing-pid",
     ] {
+        let mut integrity = capture::seal(&jsonl, [1000, 4_000_000_000_000]);
+        integrity["boot_id"] = json!(fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim());
+        integrity["processes"] = json!([std::process::id(), parent.parse::<u32>().unwrap()]
+            .into_iter()
+            .map(|pid| {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                let start = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .nth(19)
+                    .unwrap()
+                    .to_owned();
+                json!([pid, start])
+            })
+            .collect::<Vec<_>>());
+        if case != "healthy-stopped" {
+            integrity["ended_unix_ms"] = Value::Null;
+        }
+        fs::write(
+            format!("{}.integrity.json", jsonl.display()),
+            integrity.to_string(),
+        )
+        .unwrap();
         for source in ["conntrack", "docker0"] {
             let path = dir.join(format!("session-1.jsonl.{source}.stderr"));
             fs::write(&path, "").unwrap();

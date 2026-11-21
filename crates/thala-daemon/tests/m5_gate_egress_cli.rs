@@ -3,6 +3,8 @@
 //! launch 為無 harness 的 gate job 寫空白名單解析紀錄；同時段 harness 與 gate 都乾淨 → 退出碼 0，
 //! gate 時窗內有歸因到它的 host 外連 → Violation（退出碼 3）。
 
+#[path = "support/capture.rs"]
+mod capture;
 mod common;
 
 use std::thread;
@@ -81,7 +83,14 @@ fn verdict_cli(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let body = json!({"session": "s", "events": events}).to_string();
+    let raw = fixture.runtime.root.path().join("s.jsonl");
+    std::fs::write(
+        &raw,
+        events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let integrity = capture::seal(&raw, [0, 4_000_000_000_000]);
+    let body = json!({"session": "s", "events": events, "integrity": integrity}).to_string();
     child
         .stdin
         .take()

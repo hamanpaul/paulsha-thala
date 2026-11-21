@@ -2,6 +2,9 @@
 //! 不需 root、docker 或真憑證：PATH 放假 cargo、假 docker、假 id 與假測試執行檔。
 #![cfg(unix)]
 
+#[path = "support/capture.rs"]
+mod capture;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -661,6 +664,29 @@ fn m5_wp18_e2e_evidence_outputs_contain_no_credential_shapes() {
     let state_db = root.join("state.sqlite");
     let store = open_path(&state_db).unwrap();
     write::install_measurement_freeze(&store, &freeze, 1_700_000_000).unwrap();
+    // Give draft a real nonzero completed trial window, rather than asking capture to cover [t,t].
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("draft-closed").build();
+    facts.claim.repo = freeze.target_repo.clone().into();
+    facts.claim.target_branch = freeze.trial_branch.clone().into();
+    facts.authorization.measurement_freeze = Some(freeze.freeze_digest);
+    thala_testkit::builders::write_claim_facts_fixture(&store, &facts).unwrap();
+    store
+        .execute(
+            "INSERT INTO claim_clock VALUES (?1,1700000000)",
+            [facts.claim.id.as_ref()],
+        )
+        .unwrap();
+    write::close_claim(
+        &store,
+        &facts.claim.id,
+        &thala_domain::closure::Closure::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("fixture completed trial").unwrap(),
+            decided_by: "fixture-owner".into(),
+        },
+        1_700_000_001,
+        0,
+    )
+    .unwrap();
     drop(store);
 
     let mut paths = serde_json::Map::new();
@@ -692,6 +718,10 @@ fn m5_wp18_e2e_evidence_outputs_contain_no_credential_shapes() {
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let host = root.join("host-egress");
     fs::create_dir(&host).unwrap();
+    // Empty but normally sealed capture proves coverage; missing receipt remains a refusal.
+    let raw = host.join("fixture.jsonl");
+    fs::write(&raw, b"").unwrap();
+    capture::seal(&raw, [0, 4_000_000_000_000]);
     let draft = root.join("draft");
     let output = Command::new(env!("CARGO_BIN_EXE_thala"))
         .env_clear()
@@ -995,6 +1025,7 @@ fn run_codex_rc_egress_scenario(events: &[(&str, &str, &str, u16)]) -> serde_jso
     fs::create_dir_all(&egress).unwrap();
     let jsonl = egress.join(format!("{session}.jsonl"));
     fs::write(&jsonl, lines).unwrap();
+    capture::seal(&jsonl, [0, 10_000]);
     for source in ["conntrack", "docker0"] {
         fs::write(format!("{}.{source}.stderr", jsonl.display()), "").unwrap();
     }

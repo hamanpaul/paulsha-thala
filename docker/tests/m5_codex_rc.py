@@ -418,7 +418,14 @@ def collect_egress_verdict(runner, options, container):
                          check=False).strip()
     event_ips = {str(event.get("container_addr", "")).rpartition(":")[0] for event in events}
     record["events_bound_to_rc_container"] = bool(events and address and event_ips == {address})
-    payload = json.dumps({"session": options.egress_session, "events": events},
+    integrity = None
+    if record["capture_complete"]:
+        try:
+            integrity = json.loads(Path(str(path) + ".integrity.json").read_text())
+        except (OSError, ValueError):
+            record["capture_complete"] = False
+            events = []
+    payload = json.dumps({"session": options.egress_session, "events": events, "integrity": integrity},
                          separators=(",", ":")).encode("utf-8")
     output = runner.run(["docker", "exec", "-i", "--user", "thala-core", container,
                          "/opt/thala/bin/thala", "--config", "/etc/thala/daemon.json",
@@ -1067,6 +1074,20 @@ def self_test_egress_mutations():
             raise DriverFailure("self-test egress mutation was not rejected: " + expected_false)
 
 
+def write_self_test_capture_receipt(jsonl, events, container_ip):
+    """Synthetic proof for self-test transport fixtures only; never host capture evidence."""
+    import hashlib
+    end = max([int(time.time() * 1000)] + [e['observed_unix_ms'] for e in events]) + 60_000
+    receipt = dict(version=1, session=jsonl.stem, boot_id='fixture-boot',
+                   container_id='fixture-container', container_ip=container_ip,
+                   processes=[[1, 'fixture-start']], started_unix_ms=0,
+                   checked_unix_ms=end, ended_unix_ms=end, invalid=[],
+                   events_sha256=hashlib.sha256(jsonl.read_bytes()).hexdigest(),
+                   events_digest=hashlib.sha256(json.dumps(events, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest())
+    Path(str(jsonl) + '.integrity.json').write_text(json.dumps(receipt))
+    return receipt
+
+
 def write_self_test_capture(root, session, container_ip):
     """以真實 EgressHostEventRecord JSONL 形狀寫 capture 固定資料，附兩個空 stderr 檔。"""
     egress = root / "audit" / "egress"
@@ -1081,6 +1102,7 @@ def write_self_test_capture(root, session, container_ip):
     jsonl.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
     for source in ("conntrack", "docker0"):
         Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
+    write_self_test_capture_receipt(jsonl, events, container_ip)
     write_self_test_state(root, session, container_ip)
     return events
 
@@ -1122,7 +1144,8 @@ def self_test(out):
                 write_self_test_capture(Path(late), session, FakeExecutor().container_ip)))
             evidence = run_acceptance(Options("unused", out, session, "claude", None, root, True,
                                               egress_root=late, egress_poll_secs=0.01), runner)
-            if not written or runner.egress_input != {"session": session, "events": written[0]}:
+            integrity = json.loads((Path(late) / 'audit/egress' / (session + '.jsonl.integrity.json')).read_text())
+            if not written or runner.egress_input != {"session": session, "events": written[0], "integrity": integrity}:
                 raise DriverFailure("self-test egress session records were not delivered")
             started = next(i for i, call in enumerate(runner.calls) if call[:3] == ["docker", "run", "-d"])
             submitted = next(i for i, call in enumerate(runner.calls) if "submit" in call)

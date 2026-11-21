@@ -6,6 +6,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 
+#[path = "support/capture.rs"]
+mod capture;
+
 struct Fixture {
     root: tempfile::TempDir,
 }
@@ -60,6 +63,28 @@ impl Fixture {
     }
 
     fn run(&self, input: &[u8]) -> Output {
+        let sealed = serde_json::from_slice::<Value>(input)
+            .ok()
+            .filter(|value| {
+                value.get("integrity").is_none()
+                    && value["session"].as_str() == Some("session-1")
+                    && value["events"]
+                        .as_array()
+                        .is_some_and(|events| !events.is_empty())
+            })
+            .map(|mut value| {
+                let raw = self.root.path().join("session-1.jsonl");
+                let lines = value["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| format!("{e}\n"))
+                    .collect::<String>();
+                fs::write(&raw, lines).unwrap();
+                value["integrity"] = capture::seal(&raw, [0, 4_000_000_000_000]);
+                serde_json::to_vec(&value).unwrap()
+            });
+        let input = sealed.as_deref().unwrap_or(input);
         let mut child = Command::new(env!("CARGO_BIN_EXE_thala"))
             .env_clear()
             .env("HOME", self.root.path())
@@ -532,4 +557,14 @@ fn m5_egr10_cli_only_daemon_dns_does_not_supply_job_evidence() {
         assert_eq!(job["egress_suspect"], false);
     }
     assert_eq!(report["container"], json!(["clean"]));
+}
+
+#[test]
+fn p13_nonempty_events_without_integrity_remain_no_host_evidence() {
+    let f = Fixture::new();
+    let mut request = f.request(Some("allowed.example"));
+    request["integrity"] = Value::Null;
+    let output = f.run(request.to_string().as_bytes());
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(f.verdict()["jobs"][0]["verdict"], "no_host_evidence");
 }

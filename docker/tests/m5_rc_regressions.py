@@ -798,6 +798,7 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
             Path(str(jsonl) + "." + source + ".stderr").write_text("", encoding="utf-8")
         if write_state:
             self.write_state(root, session)
+        self.module.write_self_test_capture_receipt(egress / (session + ".jsonl"), events, self.CONTAINER_IP)
         return events
 
     def write_state(self, root, session=None, container_addr=None):
@@ -918,7 +919,9 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:
             events = self.write_capture(capture)
             evidence = self.run_flow(runner, capture, out)
-        self.assertEqual(runner.egress_input, {"session": self.SESSION, "events": events})
+            integrity = json.loads((Path(capture) / 'audit/egress' / (self.SESSION + '.jsonl.integrity.json')).read_text())
+        self.assertEqual(runner.egress_input, {"session": self.SESSION, "events": events,
+            "integrity": integrity})
         cli = [call for call in runner.calls if call[-2:] == ["trial", "egress-verdict"]]
         self.assertEqual(len(cli), 1)
         self.assertEqual(cli[0][:5], ["docker", "exec", "-i", "--user", "thala-core"])

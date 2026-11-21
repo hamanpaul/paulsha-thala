@@ -81,6 +81,18 @@ fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
     fs::write(root.path().join("image-upgrade.json"), r#"{"previous_image":"old:image","image":"new:image","backup":"before.sqlite","force":false}"#).unwrap();
     fs::write(root.path().join("latest-state.db"), b"latest measurement").unwrap();
     fs::write(root.path().join("ops-receipts.json"), b"latest receipt").unwrap();
+    if failure == "stopped" {
+        fs::write(root.path().join("ready-job"), "ready").unwrap();
+        let down = Command::new("bash")
+            .args(["-c", r#"source "$1/down.sh"; thala_ctl_exec_raw() { if [[ "$*" == *status* ]]; then echo '{"active_jobs":0,"pending_git_operations":0,"gates":[{"reason":"drain","origin":"down","closed_seq":null}]}'; else echo opened=true; fi; }; thala_ctl_ok() { echo "OK $*"; }; thala_ctl_down"#, "fixture"])
+            .arg(scripts().join("thala-ctl.d"))
+            .env("THALA_CONTAINER", "thala-runtime")
+            .env("THALA_HOST_ROOT", root.path())
+            .env("PATH", format!("{}:{}", root.path().display(), std::env::var("PATH").unwrap()))
+            .output().unwrap();
+        assert!(down.status.success(), "{}", combined(&down));
+        assert!(root.path().join("stopped").exists());
+    }
     let output = Command::new("bash")
         .arg(scripts().join("thala-ctl.d/rollback-image.sh"))
         .args(["old:image", "--accept-loss"])
@@ -271,5 +283,32 @@ fn j1_build_failure_preserves_diagnostic_tail() {
         combined(&out).contains("compiler-error-evidence"),
         "{}",
         combined(&out)
+    );
+}
+
+#[test]
+fn rollback_after_normal_down_refuses_before_ready_job_can_launch() {
+    let (root, output) = rollback("stopped", "rb-j8");
+    let text = combined(&output);
+    assert_eq!(
+        fs::read_to_string(root.path().join("ready-job")).unwrap(),
+        "ready"
+    );
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("維護 Drain"), "{text}");
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    for forbidden in [
+        "ctl up",
+        "docker start",
+        "docker rename",
+        "ctl exec doctor",
+        "ctl m5 rc-subset",
+        "--reopen",
+    ] {
+        assert!(!calls.contains(forbidden), "{calls}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.path().join("thala-runtime")).unwrap(),
+        "original"
     );
 }

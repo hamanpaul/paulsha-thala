@@ -44,7 +44,12 @@ PY
     fi
     [[ "$output" != *opened=true* ]] || owned_drain=true
     docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
-  elif [[ "$running" != false ]]; then echo 'REFUSED 容器狀態未知'; return 3; fi
+  elif [[ "$running" == false ]]; then
+    # A normal down Drain is automatically cleared by the next Core. Starting
+    # either image to obtain a CLI would already expose Ready jobs to dispatch.
+    echo 'REFUSED 停機容器無法證明持久維護 Drain；未啟動或替換容器，須先以獨立授權建立維護 Drain'
+    return 3
+  else echo 'REFUSED 容器狀態未知'; return 3; fi
   # Image rollback preserves the latest state volume, usage and ops receipts.
   # Disaster restore is a separate command and invalidates freeze continuity.
   # Keep the original stopped container until the replacement is healthy.
@@ -83,7 +88,7 @@ PY
     thala_ctl_image_result 4 "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
     return "$rc"
   }
-  output=$(THALA_M5_RC_RELEASE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 '舊 image rc-subset 未通過；保留 Drain' "$output"; return 4; }
+  output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 '舊 image rc-subset 未通過；保留 Drain' "$output"; return 4; }
   local freeze_status capture_session
   freeze_status=$("$ctl" exec trial freeze status 2>&1) || { echo 'REFUSED 無法核對回滾後凍結；保留 Drain'; return 3; }
   if [[ "$freeze_status" == *freeze=* ]]; then

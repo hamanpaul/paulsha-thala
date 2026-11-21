@@ -325,13 +325,73 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
         "builder attempt: {}@{}\n",
         previous.r#ref.job, previous.r#ref.attempt
     ));
+    prompt.push_str(REWRITE_HISTORY_HINT);
     let text = serde_json::to_string_pretty(&feedback).expect("feedback serializes");
     prompt.push_str(&crate::feedback::scrub(&text, &BTreeMap::new()));
     prompt.push('\n');
 }
 
+/// M5 出關 R101-B（F8）：本 stage 最新一次已收取的 builder attempt 若以 harvest 層失敗
+/// （`BranchMutation`）結束，就沒有 candidate、P7 的修復意見又只綁在更早的 attempt，重試 prompt 會與
+/// 上一次逐 byte 相同、builder 重複同一個動作。這裡補上該次失敗的 attempt 編號、failure_class 與固定提示。
+/// 只看「最新」attempt：之後只要有更新的 attempt（成功或其他分類）就不再帶。
+fn append_harvest_failure(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    use thala_domain::job::{FailureClass, JobOutcome, JobState};
+    if stage.persona != Persona::Builder {
+        return;
+    }
+    let latest = facts
+        .jobs
+        .iter()
+        .filter(|j| {
+            j.claim == facts.claim.id
+                && j.stage == stage.id
+                && j.persona == Persona::Builder
+                && matches!(j.state, JobState::Terminal { collected: true })
+        })
+        .max_by_key(|j| {
+            (
+                j.generation,
+                j.r#ref.attempt,
+                facts
+                    .pending_results
+                    .iter()
+                    .filter(|r| r.binding.job == j.r#ref)
+                    .map(|r| r.result_seq)
+                    .max(),
+                &j.r#ref,
+            )
+        });
+    let Some(latest) = latest else {
+        return;
+    };
+    let failed = facts.pending_results.iter().any(|r| {
+        r.binding.job == latest.r#ref
+            && matches!(r.outcome, JobOutcome::Failed(FailureClass::BranchMutation))
+    });
+    // 有 candidate 的 attempt（例如 resync 後被採信）不是這個情境。
+    if !failed
+        || facts
+            .candidates
+            .iter()
+            .any(|c| feedback_from_attempt(c, facts, &latest.r#ref))
+    {
+        return;
+    }
+    prompt.push_str("\n# BuilderHarvestFailure\n前次 builder attempt 在 harvest 階段失敗，沒有產出 candidate；這次不得重複同一個動作。\n");
+    prompt.push_str(&format!(
+        "builder attempt: {}@{}\nfailure_class: branch_mutation\n",
+        latest.r#ref.job, latest.r#ref.attempt
+    ));
+    prompt.push_str(REWRITE_HISTORY_HINT);
+}
+
+/// 已交付歷史的固定提示（BuilderHarvestFailure 與 SemanticRepair 共用）。
+const REWRITE_HISTORY_HINT: &str = "已交付的歷史不得 reset、rebase、amend、squash 或 force（含 `git reset --hard`、`git push --force`）；改寫歷史會讓 harvest 判 branch_mutation 且不產出 candidate。要移除某個 commit 的變更，必須用 `git revert <sha>` 產生新的 commit，或依 spec 改以新 commit 撤銷該變更。\n";
+
 pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     append_repair_feedback(prompt, facts, stage);
+    append_harvest_failure(prompt, facts, stage);
     prompt.push_str("\n## Payload contract\n輸出必須是寫入上述 payload 路徑的單一 JSON object；不要 Markdown fence 或自由格式報告。skill 使用回報鍵依前述 Skills 指示；adapter 會先移除這兩個 metadata 鍵再嚴格解析產品 payload。\n");
     if let Some((plan, _)) = thala_domain::next_step::plan_review::plan_for_stage(facts, &stage.id)
     {
@@ -537,3 +597,7 @@ mod m5_r47_tests;
 #[cfg(test)]
 #[path = "../tests/m5_exit_repairfb/prompt.rs"]
 mod m5_exit_repairfb_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_exit_repairfb/harvest_failure.rs"]
+mod m5_exit_repairfb_harvest_failure_tests;

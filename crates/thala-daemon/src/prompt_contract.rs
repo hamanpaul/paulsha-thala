@@ -389,6 +389,42 @@ fn append_harvest_failure(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
 /// 已交付歷史的固定提示（BuilderHarvestFailure 與 SemanticRepair 共用）。
 const REWRITE_HISTORY_HINT: &str = "已交付的歷史不得 reset、rebase、amend、squash 或 force（含 `git reset --hard`、`git push --force`）；改寫歷史會讓 harvest 判 branch_mutation 且不產出 candidate。要移除某個 commit 的變更，必須用 `git revert <sha>` 產生新的 commit，或依 spec 改以新 commit 撤銷該變更。\n";
 
+/// R101-G（F12）：builder 系 prompt 的固定 `## Gate self-check` 段落。
+///
+/// 資料來源與 `launch::gate_launch_kind` 相同：`facts.plan.gate_pins` 逐一對到 `facts.gates`
+/// 中同 id＋同 revision 的 Gate，命令即 gate runner 實際執行的 `how_to_execute`；不寫死任何命令。
+/// 沒有 plan、沒有 pin 或 pin 解析不到 Gate 時不輸出此段落。
+fn append_gate_self_check(prompt: &mut String, facts: &ClaimFacts) {
+    let Some(plan) = facts.plan.as_ref() else {
+        return;
+    };
+    let mut lines = Vec::new();
+    for pin in &plan.gate_pins {
+        let Some(gate) = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == pin.gate && gate.revision == pin.revision)
+        else {
+            continue;
+        };
+        lines.push(format!(
+            "- gate `{}`（revision {}，ship_required: {}）：`{}`\n",
+            gate.id,
+            gate.revision.0,
+            gate.ship_required,
+            gate.how_to_execute.trim()
+        ));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    prompt.push_str("\n## Gate self-check\n本 claim 的 plan 釘住下列 gate；daemon 會在你交付的 candidate 上以相同命令執行它們。交付（git commit）前，請先在自己的 checkout 執行這些命令自我檢查：至少先跑格式／靜態檢查類（如 hygiene）與 unit；integration 類耗時較長，可視需要執行。命令失敗時先修正再交付。\n");
+    for line in lines {
+        prompt.push_str(&line);
+    }
+    prompt.push_str("若某個失敗與本任務無關（例如失敗的測試不在本次變更範圍內），不得為它擴大修改範圍；請在 payload 的 summary 中如實回報該失敗。\n");
+}
+
 pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     append_repair_feedback(prompt, facts, stage);
     append_harvest_failure(prompt, facts, stage);
@@ -455,7 +491,10 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
             prompt.push_str(&serde_json::to_string_pretty(&planner_skeleton(facts)).expect("Plan serializes"));
             prompt.push_str("\n<!-- /plan-json -->\n");
         }
-        Persona::Builder => prompt.push_str("在本 job 的獨立 detached checkout 實作並驗證 scope（integrator 也遵循此契約；子產出見 Child outputs）。使用 git add <明確檔案> 與 git commit 交付新 commit；保留 detached HEAD，不切分支、不建額外 worktree、不 push、不直接 merge target。daemon 從實際 HEAD、lineage、workspace check 與物件匯入驗收 candidate，payload 不能自行宣告 candidate id 或 accepted。僅未提交的修改或 HEAD 未變不會成為 candidate。完成後寫入 {}（如須 skill 回報則加入那兩個 metadata 鍵）；可另附 summary 字串記錄驗證結果，無需 findings 或 quality。不得捏造測試成功。\n"),
+        Persona::Builder => {
+            prompt.push_str("在本 job 的獨立 detached checkout 實作並驗證 scope（integrator 也遵循此契約；子產出見 Child outputs）。使用 git add <明確檔案> 與 git commit 交付新 commit；保留 detached HEAD，不切分支、不建額外 worktree、不 push、不直接 merge target。daemon 從實際 HEAD、lineage、workspace check 與物件匯入驗收 candidate，payload 不能自行宣告 candidate id 或 accepted。僅未提交的修改或 HEAD 未變不會成為 candidate。完成後寫入 {}（如須 skill 回報則加入那兩個 metadata 鍵）；可另附 summary 字串記錄驗證結果，無需 findings 或 quality。不得捏造測試成功。\n");
+            append_gate_self_check(prompt, facts);
+        }
         Persona::Reviewer => prompt.push_str("只審查輸入 candidate／ship candidate／plan，不修改 checkout 或 commit。一般 reviewer 必須輸出 {\"findings\": []}；空陣列表示 Pass，有 finding 則 Fail。每個 finding 僅有 id（用可識別、含檔案位置與問題／修正建議的字串）與 disposition。disposition 可為 \"repair\"（需修正）、\"re_review\"（需再審）、\"spec_issue\"（規格問題）或 {\"dismissed\":{\"reason\":\"非空理由\"}}；Finding 使用 deny_unknown_fields，不要 severity、title、body、line 等額外鍵。quality 選填且只記錄品質，不改 findings/verdict；四欄均為 1..=5 整數。selector／comparison 另依 Candidates 段落輸出 recommended／preferred 的真 candidate id，不用 left／right 字面值；推薦不在 seed／pair 內會 OutputInvalid。\n"),
     }
 }
@@ -601,3 +640,5 @@ mod m5_exit_repairfb_tests;
 #[cfg(test)]
 #[path = "../tests/m5_exit_repairfb/harvest_failure.rs"]
 mod m5_exit_repairfb_harvest_failure_tests;
+#[path = "../tests/r101_fix_g/gate_selfcheck.rs"]
+mod r101_fix_g_tests;

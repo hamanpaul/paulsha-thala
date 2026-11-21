@@ -164,7 +164,7 @@ printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7,"ca
 
     fn freeze_status(tree: &str) -> String {
         format!(
-            "freeze={FREEZE_DIGEST} rc_build_id={} trial_branch=m5-trial inject_branch=m5-inject evidence_branch=m5-evidence installed_unix=1700000000",
+            "freeze={FREEZE_DIGEST} rc_build_id={} trial_branch=m5-trial inject_branch=m5-inject evidence_branch=m5-evidence installed_unix=1700000000 rc_subset_fixtures=F-SEC2,m5_wp18_probe_sampler_smoke",
             build_id(tree)
         )
     }
@@ -762,6 +762,65 @@ thala_ctl_m5 pair-run "$@""#;
         assert_eq!(run.code, 4, "{}", run.stdout);
         fixture.assert_clean(&run);
         assert!(fixture.run_calls().is_empty());
+    }
+
+    /// F14：產品 CLI 的狀態行含行尾 rc_subset_fixtures；pair-run 必須接受（含空清單），
+    /// 並仍拒絕重複、未知欄位、非行尾的 rc_subset_fixtures、必要欄位缺漏或格式錯誤。
+    #[test]
+    fn m5_pair_run_parses_product_freeze_status_with_rc_subset() {
+        // 防漂移：fixture 的欄位順序必須與產品格式化函式的模板逐字一致。
+        let producer = include_str!("../src/cli_m5/trial_report_views.rs");
+        assert!(producer.contains(
+            "freeze={} rc_build_id={} trial_branch={} inject_branch={} evidence_branch={} installed_unix={} rc_subset_fixtures={}"
+        ));
+        let fixture = fixture();
+        let base = freeze_status(&fixture.tree);
+        assert!(base.ends_with(" rc_subset_fixtures=F-SEC2,m5_wp18_probe_sampler_smoke"));
+        let head = base
+            .split(" rc_subset_fixtures=")
+            .next()
+            .unwrap()
+            .to_owned();
+        let with_empty = format!("{head} rc_subset_fixtures=");
+        // 通過解析者不得再得到「凍結狀態格式不符」（之後的結果由其他測試涵蓋）。
+        // 成功一次會寫出對照樣本，故每個合法狀態用獨立 fixture。
+        for status in [base.as_str(), with_empty.as_str(), head.as_str()] {
+            let run = self::fixture().run(CLAUDE_ARGS, &[("FAKE_FREEZE_STATUS", status)]);
+            assert!(
+                !run.stdout.contains("凍結狀態格式不符"),
+                "{status}: {}",
+                run.stdout
+            );
+            assert_eq!(run.code, 0, "{status}: {}{}", run.stdout, run.stderr);
+        }
+        let bad = [
+            format!("{base} rc_subset_fixtures=dup"),
+            format!("{base} extra=1"),
+            format!("rc_subset_fixtures=F-SEC2 {head}"),
+            format!("{head} rc_subset_fixtures=a;b"),
+            format!(
+                "{} installed_unix=2",
+                base.replace(" installed_unix=1700000000", "")
+            ),
+            base.replace("installed_unix=1700000000", "installed_unix=x"),
+            base.replace(" trial_branch=m5-trial", ""),
+            base.replace("freeze=", "freeze=0"),
+            format!("{base}\nfreeze=x"),
+        ];
+        for status in &bad {
+            let run = fixture.run(CLAUDE_ARGS, &[("FAKE_FREEZE_STATUS", status.as_str())]);
+            assert_eq!(run.code, 4, "{status}: {}", run.stdout);
+            assert!(
+                first_line(&run).starts_with("FAILED"),
+                "{status}: {}",
+                run.stdout
+            );
+            assert!(
+                run.stdout.contains("凍結狀態格式不符"),
+                "{status}: {}",
+                run.stdout
+            );
+        }
     }
 
     /// harness／model 必須是凍結路由的 builder；NoCopilot 路由排除 copilot。

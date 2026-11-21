@@ -514,8 +514,9 @@ pub fn capture_chain_valid(
 ///
 /// 1. 單一 `reason='drain'` 的 gate 涵蓋整段空檔（關了再開不算）。`dispatch_gates` 只有序號，時間取自
 ///    同序號的 `dispatch_gate_changed` 通知的 `created_at_core`（秒）；通知缺列（例如被 compaction 刪除）
-///    即不可證。開啟時間保守地視為該秒結束，關閉時間視為該秒結束前都仍開著（job 檢查在秒精度上
-///    另有保守備援）。
+///    即不可證。開啟時間保守地視為該秒結束；關閉時間保守地視為該秒最早可能的時刻
+///    （`closed*1000`），所以解除與空檔尾端同一秒時無法證明，一律拒絕（host 在新 session 就緒後會
+///    等過一秒才解除 Drain）。
 /// 2. 沒有任何 job 區間與空檔重疊：區間為 `[launched_unix*1000, terminal_unix*1000+999]`（未終止則無上界；
 ///    `state='launched'` 但沒有 launched_unix 視為起點未知）。全部 `jobs` 都計，不限凍結範圍。
 /// 3. DB 讀取失敗視為證不出來。
@@ -555,8 +556,7 @@ fn drained_gap_proven_inner(
         };
         opened.saturating_mul(1000).saturating_add(1000) <= from_ms
             && (still_open
-                || seconds(closed)
-                    .is_some_and(|closed| closed.saturating_mul(1000).saturating_add(999) >= to_ms))
+                || seconds(closed).is_some_and(|closed| closed.saturating_mul(1000) >= to_ms))
     });
     if !covered {
         return Ok(false);

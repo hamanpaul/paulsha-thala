@@ -44,6 +44,8 @@ pub const OBSERVATION_INTERVAL_SECS: u64 = 300;
 const GATE_ORIGIN: &str = "trial_envelope";
 
 /// 用量讀取、驗證或寫入失敗時關閉閘門的原因（I-ENV、§9.6 第 4 點：無法核算共池用量就不得派工）。
+/// resume 覆核失敗建立的 gate detail 前綴；`status` 的 fail_closed_count 與 FAIL_CLOSED_REASON 並列計入。
+const RESUME_FAIL_PREFIX: &str = "包絡 resume 覆核失敗，維持 intake 與派工關閉：";
 const FAIL_CLOSED_REASON: &str = "包絡用量無法讀取或驗證，維持 intake 與派工關閉";
 
 /// 一列包絡的試跑臂、對照臂與判定。`trial_over` 只看用量（不含帳號耗盡硬停止）。
@@ -320,8 +322,9 @@ pub(crate) fn status(
     .map_err(map_store)?;
     let (count, first, last): (u64, Option<u64>, Option<u64>) = connection.query_row(
         "SELECT count(*), min(g.opened_seq), max(coalesce(g.closed_seq,g.opened_seq)) FROM dispatch_gates g JOIN measurement_freezes f ON f.active=1
-         WHERE g.origin='trial_envelope' AND g.reason='drain' AND g.detail=?1 AND g.opened_seq>f.installed_seq",
-        [FAIL_CLOSED_REASON], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_| CliError::Store)?;
+         WHERE g.origin='trial_envelope' AND g.reason='drain'
+           AND (g.detail=?1 OR substr(g.detail,1,length(?2))=?2) AND g.opened_seq>f.installed_seq",
+        [FAIL_CLOSED_REASON, RESUME_FAIL_PREFIX], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_| CliError::Store)?;
     if count > 0 {
         text.push_str(&format!("\nfail_closed_count={count} observed_seq_range={first:?}..{last:?} duration_seconds=unknown"));
     }
@@ -468,7 +471,7 @@ fn close_gates_on_resume_error<T>(
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            let reason = format!("包絡 resume 覆核失敗，維持 intake 與派工關閉：{error}");
+            let reason = format!("{RESUME_FAIL_PREFIX}{error}");
             close_gates_if_frozen(conn, &reason)?;
             Err(error)
         }

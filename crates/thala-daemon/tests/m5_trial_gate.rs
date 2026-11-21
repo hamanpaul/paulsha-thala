@@ -10553,3 +10553,50 @@ fn r101_f5_resume_review_failure_keeps_gates_closed_and_states_reason() {
     );
     assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
 }
+
+#[test]
+fn r101_f5_resume_failure_gate_counts_in_status_fail_closed_count() {
+    let site = Site::new(true);
+    let bundle = FreezeBundle::valid(&site);
+    install_freeze_direct(&site, &bundle.freeze);
+    // 只有 IntakeClosed 包絡 gate（有可恢復對象）；覆核失敗會新建 Drain gate。
+    thala_store::write::set_dispatch_gate(
+        &site_connection(&site),
+        DispatchGateReason::IntakeClosed,
+        "trial_envelope",
+        "既有包絡閘門",
+        true,
+    )
+    .unwrap();
+    let failed = run_envelope_stdin(
+        &site,
+        &[
+            "envelope",
+            "resume",
+            "--note",
+            "覆核會失敗",
+            "--control-group-stdin",
+        ],
+        "not json",
+    );
+    assert!(!failed.status.success(), "{failed:?}");
+    let (opened_seq, detail): (u64, String) = site_connection(&site)
+        .query_row(
+            "SELECT opened_seq, detail FROM dispatch_gates WHERE reason='drain' AND origin='trial_envelope'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(detail.starts_with("包絡 resume 覆核失敗"), "{detail}");
+    let status = run_envelope_report(&site, &["envelope", "status"], &[]);
+    let text = envelope_stdout(&status);
+    assert!(
+        text.contains("fail_closed_count=1"),
+        "{text} / {}",
+        envelope_stderr(&status)
+    );
+    assert!(
+        text.contains(&format!("observed_seq_range=Some({opened_seq})..")),
+        "{text}"
+    );
+}

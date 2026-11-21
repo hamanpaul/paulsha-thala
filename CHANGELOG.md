@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- P13 增量審查修正：rc-subset 在 ci-release runtime 保留呼叫端提供的 `THALA_M5_PROD_IMAGE`，交由 driver 核對 prod flavor 與 source tree。
+
 - P13 fix-B2H／fix-B2M：停機回滾無持久維護 Drain 證明即拒絕；runtime prod 與 CI images 分開核對，驗證失敗保留 Drain。
 
 - 修復 P13 完整 gates 回歸：capture／RC 收據接線、image fixture 契約、凍結視窗、快照一致性及 Windows 測試 cfg。

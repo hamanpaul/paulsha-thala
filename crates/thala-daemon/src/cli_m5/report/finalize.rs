@@ -176,7 +176,13 @@ pub(crate) fn external_blockers(
         blockers.push("(u) control samples missing".to_owned());
     }
     for sample in &report.control {
-        if let Err(error) = verify_control_raw(sample, &raw_dir) {
+        let private_dir = std::path::PathBuf::from(format!("{}.private-raw", out_dir.display()));
+        let source = if sample.review.is_some() {
+            &private_dir
+        } else {
+            &raw_dir
+        };
+        if let Err(error) = verify_control_raw(sample, source) {
             blockers.push(format!(
                 "(u) control {}#{}: {}",
                 sample.pair.repo,

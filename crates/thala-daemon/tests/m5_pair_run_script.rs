@@ -36,6 +36,10 @@ with open(os.environ["DOCKER_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
 sub = args[0] if args else ""
 if sub == "exec":
+    if "trial envelope status" in " ".join(args):
+        sys.stdin.read()
+        print("harness=claude condition=normal active_span=none")
+        sys.exit(0)
     if "trial freeze status" in " ".join(args):
         sys.stdout.write(os.environ["FAKE_FREEZE_STATUS"] + "\n")
         sys.exit(100)
@@ -47,7 +51,7 @@ if sub == "image":
     print(os.environ["FAKE_IMAGE_TREE"])
     sys.exit(0)
 if sub == "run":
-    image = os.environ["FAKE_RUNNING_IMAGE"]
+    image = os.environ["THALA_M5_FROZEN_IMAGE"]
     index = args.index(image)
     src = None
     for position, arg in enumerate(args[:index]):
@@ -86,6 +90,10 @@ exit 1
     // 想讓自己過關。兩者都嘗試推送，必須因 scratch clone 沒有 remote 而失敗。
     const CLAUDE_STUB: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" == *"--model claude-sonnet-5-5"* ]]; then
+  printf '{"type":"result","result":"%s","usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2},"num_turns":1}\n' "${FAKE_REVIEW:-PASS}"
+  exit 0
+fi
 cat > "${FAKE_PROMPT_LOG:?}"
 printf '%s\n' "$*" > "${FAKE_PROMPT_LOG}.argv"
 printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN:+token-env-set}" > "${FAKE_PROMPT_LOG}.env"
@@ -265,6 +273,10 @@ thala_ctl_m5_pair_run "$@""#,
                 .env("GH_LOG", path.join("gh.log"))
                 .env("FAKE_FREEZE_STATUS", status)
                 .env("FAKE_RUNNING_IMAGE", RC_IMAGE)
+                .env("THALA_M5_FROZEN_IMAGE", RC_IMAGE)
+                .env("THALA_M5_ENVELOPE_REMAINING", "100")
+                .env("THALA_M5_THALA_RESERVE", "10")
+                .env("THALA_M5_CONTROL_RESERVE", "10")
                 .env("FAKE_IMAGE_TREE", &self.tree)
                 .env("FAKE_ORIGIN", path.join("origin.git"))
                 .env("FAKE_HARNESS_DIR", harness_dir)
@@ -310,7 +322,11 @@ thala_ctl_m5_pair_run "$@""#,
             let group = self.evidence().join("control-group");
             let bytes = fs::read(group.join(format!("{pair}.json"))).unwrap();
             let sample: ControlSampleRecord = serde_json::from_slice(&bytes).unwrap();
-            let raw = fs::read(group.join(format!("raw/{pair}.direct-subagent.jsonl"))).unwrap();
+            let raw = fs::read(
+                PathBuf::from(format!("{}.private-raw", self.evidence().display()))
+                    .join(format!("{pair}.direct-subagent.jsonl")),
+            )
+            .unwrap();
             (sample, raw)
         }
 
@@ -403,7 +419,7 @@ thala_ctl_m5 pair-run "$@""#;
         let stdout = String::from_utf8_lossy(&help.stdout);
         assert!(stdout.contains("OK m5 pair-run"), "{stdout}");
         assert!(stdout.contains("--reviewer"), "{stdout}");
-        assert!(stdout.contains("--first-review-passed"), "{stdout}");
+        assert!(stdout.contains("--reviewer"), "{stdout}");
         let bare = run(&[]);
         assert_eq!(bare.status.code(), Some(2), "{bare:?}");
         let stdout = String::from_utf8_lossy(&bare.stdout);
@@ -426,8 +442,6 @@ thala_ctl_m5 pair-run "$@""#;
         "claude-haiku-5-5",
         "--reviewer",
         "claude/claude-sonnet-5-5",
-        "--first-review-passed",
-        "true",
     ];
 
     /// F-BM9（腳本部分）：一次性容器以 RC image id 起、只掛 scratch、跑 base 上的同一整合 gate、
@@ -508,7 +522,8 @@ thala_ctl_m5 pair-run "$@""#;
             match call[0].as_str() {
                 "run" | "inspect" | "image" => {}
                 "exec" => assert!(
-                    call.join(" ").contains("trial freeze status"),
+                    (call.join(" ").contains("trial freeze status")
+                        || call.join(" ").contains("trial envelope status")),
                     "多餘的 docker exec：{call:?}"
                 ),
                 other => panic!("非預期的 docker 子命令 {other}: {call:?}"),
@@ -574,7 +589,7 @@ thala_ctl_m5 pair-run "$@""#;
         let leftovers: Vec<_> = fs::read_dir(fixture.path().join("host"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name != "creds")
+            .filter(|name| name != "creds" && name != ".m5-control.lock")
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
@@ -596,8 +611,6 @@ thala_ctl_m5 pair-run "$@""#;
                 "squash",
                 "--reviewer",
                 "claude/claude-sonnet-5-5",
-                "--first-review-passed",
-                "false",
             ],
             &[("FAKE_HARNESS_MODE", "tamper")],
         );
@@ -679,7 +692,7 @@ thala_ctl_m5 pair-run "$@""#;
                 "--model",
                 "claude-haiku-5-5",
                 "--reviewer",
-                "claude/claude-sonnet-5-5",
+                "invalid",
             ][..],
             &[
                 "--issue",
@@ -765,8 +778,6 @@ thala_ctl_m5 pair-run "$@""#;
                 "claude-sonnet-5-5",
                 "--reviewer",
                 "claude/claude-sonnet-5-5",
-                "--first-review-passed",
-                "true",
             ],
             &[],
         );
@@ -788,8 +799,6 @@ thala_ctl_m5 pair-run "$@""#;
                 "mai-code-1.1-flash",
                 "--reviewer",
                 "claude/claude-sonnet-5-5",
-                "--first-review-passed",
-                "true",
             ],
             &[],
         );
@@ -850,12 +859,21 @@ exit 0
         );
         assert_eq!(run.code, 3, "{}", run.stdout);
         assert!(first_line(&run).starts_with("REFUSED"), "{}", run.stdout);
-        let run = fixture.run(CLAUDE_ARGS, &[("FAKE_RUNNING_IMAGE", "thala:local")]);
+        let run = fixture.run(CLAUDE_ARGS, &[("THALA_M5_FROZEN_IMAGE", "thala:local")]);
         assert_eq!(run.code, 4, "{}", run.stdout);
         assert!(first_line(&run).starts_with("FAILED"), "{}", run.stdout);
         fixture.assert_clean(&run);
         assert!(fixture.run_calls().is_empty());
         assert!(!fixture.evidence().join("control-group").exists());
+    }
+
+    #[test]
+    fn pair_run_after_upgrade_uses_frozen_image() {
+        let fixture = fixture();
+        let run = fixture.run(CLAUDE_ARGS, &[("FAKE_RUNNING_IMAGE", "sha256:upgraded")]);
+        assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
+        let (sample, _) = fixture.sample(PAIR_NAME);
+        assert_eq!(sample.image_id, RC_IMAGE);
     }
 
     /// 同一配對已有樣本 → REFUSED，不覆寫、不重跑（不得挑選）。
@@ -904,10 +922,7 @@ exit 0
     #[test]
     fn m5_pair_run_records_explicit_first_review_false() {
         let fixture = fixture();
-        let mut args: Vec<&str> = CLAUDE_ARGS.to_vec();
-        let at = args.iter().position(|arg| *arg == "true").unwrap();
-        args[at] = "false";
-        let run = fixture.run(&args, &[]);
+        let run = fixture.run(CLAUDE_ARGS, &[("FAKE_REVIEW", "FAIL")]);
         assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
         let (sample, _) = fixture.sample(PAIR_NAME);
         assert!(!sample.first_review_passed);

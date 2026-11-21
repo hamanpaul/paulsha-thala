@@ -121,7 +121,7 @@ thala_ctl_m5_pair_run_container_script() {
   cat <<'SH'
 set -euo pipefail
 scratch="$1" source_url="$2" base="$3" tree="$4" harness="$5" model="$6" strategy="$7"
-definition="$8" versions="$9" provider="${10}"
+definition="$8" versions="$9" provider="${10}" reviewer_model="${11}"
 repo="$scratch/repo" out="$scratch/out"
 export HOME="$scratch/home" GIT_TERMINAL_PROMPT=0
 export GIT_AUTHOR_NAME=thala-m5-control GIT_AUTHOR_EMAIL=m5-control@thala.invalid
@@ -217,10 +217,61 @@ print(lines, files)
     if (cd "$repo" && bash "$scratch/gate.sh" "$repo" all) > "$out/gate.log" 2>&1; then
       gate=true merged=true
     else
-      git -C "$repo" reset --quiet --hard "$base"
+      : # Preserve the failed candidate and gate output for independent review.
     fi
   fi
 fi
+
+
+# Independent review sees the exact merged candidate and the pinned base diff.
+candidate="$(git -C "$repo" rev-parse HEAD)"
+review_started="$(date +%s)"
+printf 'Review candidate %s against base %s. Do not modify files. Return only PASS or FAIL.\n' "$candidate" "$base" > "$scratch/review-prompt.md"
+git -C "$repo" diff "$base" HEAD >> "$scratch/review-prompt.md"
+python3 -I - "$definition" claude "$reviewer_model" "$scratch/skills" "$provider" "$scratch/review-prompt.md" > "$scratch/argv" <<'PY' || exit 4
+import json, re, sys
+definition, harness, model, skills, provider, prompt_path = sys.argv[1:]
+with open(definition, encoding="utf-8") as handle:
+    data = json.load(handle)
+if data.get("harness") != harness:
+    sys.exit(4)
+with open(prompt_path, encoding="utf-8") as handle:
+    prompt = handle.read()
+values = {"model": model, "skills": skills, "provider": provider, "prompt": prompt}
+placeholder = re.compile(r"\{([a-z_]+)\}")
+template = data["launch_argv"]
+names = {name for item in template for name in placeholder.findall(item)}
+if not names <= values.keys() or ("provider" in names and not provider):
+    sys.exit(4)
+argv = [placeholder.sub(lambda match: values[match.group(1)], item) for item in template]
+mode = "argv" if "prompt" in names else "stdin"
+sys.stdout.write("\0".join([mode] + argv) + "\0")
+PY
+mapfile -d '' -t argv < "$scratch/argv"
+mode="${argv[0]}"
+argv=("${argv[@]:1}")
+review_exit=0
+if [[ "$mode" == argv ]]; then
+  (cd "$repo" && claude "${argv[@]}") < /dev/null > "$out/review.jsonl" 2> "$out/review.stderr" || review_exit=$?
+else
+  (cd "$repo" && claude "${argv[@]}") < "$scratch/review-prompt.md" > "$out/review.jsonl" 2> "$out/review.stderr" || review_exit=$?
+fi
+
+review_finished="$(date +%s)"
+reviewed="$(git -C "$repo" rev-parse HEAD)"
+[[ -z "$(git -C "$repo" status --porcelain)" ]] || reviewed=dirty
+python3 -I - "$out/review.jsonl" "$out/review-result.json" "$candidate" "$reviewed" "$review_started" "$review_finished" "$review_exit" <<'PY_REVIEW'
+import json, sys
+raw, dest, candidate, reviewed, start, end, code = sys.argv[1:]
+try:
+    rows = [json.loads(line) for line in open(raw) if line.strip()]
+    last = [row for row in rows if row.get('type') == 'result'][-1]
+    passed = int(code) == 0 and not last.get('is_error', False) and last.get('result', '').strip() == 'PASS' and candidate == reviewed
+except (ValueError, IndexError, OSError, AttributeError):
+    passed = False
+with open(dest, 'w') as handle:
+    json.dump(dict(candidate_commit=candidate, reviewed_commit=reviewed, started_unix=int(start), finished_unix=int(end), passed=passed), handle)
+PY_REVIEW
 
 python3 -I - "$out/result.json" "$version" "$harness_exit" "$changed" "$mergeable" "$gate" "$merged" "$lines" "$files" <<'PY'
 import json, sys
@@ -322,7 +373,7 @@ if (
 ):
     sys.exit(4)
 reviewer_harness, _, reviewer_model = reviewer.partition("/")
-if not reviewer_harness or not reviewer_model or first_review not in ("true", "false"):
+if not reviewer_harness or not reviewer_model or (first_review not in ("true", "false") and not regular(os.path.join(out, "review-result.json"))):
     sys.exit(4)
 usage = parse_claude_stream_json(raw) if harness == "claude" else None
 tokens = usage or (0, 0, 0, 0, 0)
@@ -361,19 +412,46 @@ sample = {
         f"size_bucket 依 m5-size-1 由對照臂變更（{result['lines_changed']} 行、{result['files_changed']} 檔）產生"
     ),
 }
+review_path = os.path.join(out, "review-result.json")
+review_raw = None
+if regular(review_path):
+    with open(review_path, encoding="utf-8") as handle:
+        review = json.load(handle)
+    with open(os.path.join(out, "review.jsonl"), "rb") as handle:
+        review_raw = handle.read()
+    parsed_review = parse_claude_stream_json(review_raw)
+    review_source = "harness_events" if parsed_review else "unobservable"
+    parsed_review = parsed_review or (0, 0, 0, 0, 0)
+    sample["first_review_passed"] = review.pop("passed")
+    sample["review"] = dict(review, raw_usage_digest=hashlib.sha256(review_raw).hexdigest(), usage_source=review_source,
+        **dict(zip(("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "requests"), parsed_review)))
+    sample["notes"] = "pair-run：獨立 reviewer 實際結果；失敗樣本亦保留"
+
 group = os.path.join(evidence, "control-group")
-raw_path = os.path.join(evidence, raw_rel)
+private = evidence + ".private-raw"
+raw_path = os.path.join(private, os.path.basename(raw_rel)) if review_raw is not None else os.path.join(evidence, raw_rel)
 sample_path = os.path.join(evidence, sample_rel)
 try:
-    for directory in (group, os.path.join(group, "raw")):
+    for directory in (group, private) if review_raw is not None else (group, os.path.join(group, "raw")):
         if os.path.islink(directory):
             sys.exit(4)
-        os.makedirs(directory, exist_ok=True)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    if review_raw is not None:
+        os.chmod(private, 0o700)
     with open(raw_path, "xb") as handle:
         handle.write(raw)
+    if review_raw is not None:
+        with open(raw_path.replace('.direct-subagent.jsonl', '.review.jsonl'), 'xb') as handle:
+            handle.write(review_raw)
     try:
-        with open(sample_path, "x", encoding="utf-8") as handle:
+        # A hard link publishes the fully flushed sample atomically without overwriting.
+        temporary = sample_path + ".pending"
+        with open(temporary, "x", encoding="utf-8") as handle:
             handle.write(json.dumps(sample, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, sample_path)
+        os.unlink(temporary)
     except BaseException:
         os.unlink(raw_path)
         raise
@@ -393,7 +471,7 @@ thala_ctl_m5_pair_run() {
   while (($# > 0)); do
     case "$1" in
       -h | --help)
-        printf 'OK m5 pair-run --issue N [--pair-of M] --harness H --model M --reviewer H/M --first-review-passed true|false [--merge-strategy merge_commit|squash|rebase]\n'
+        printf 'OK m5 pair-run --issue N [--pair-of M] --harness H --model M --reviewer H/M [--merge-strategy merge_commit|squash|rebase]\n'
         return 0
         ;;
       --issue | --pair-of | --harness | --model | --merge-strategy | --reviewer | --first-review-passed)
@@ -423,16 +501,18 @@ thala_ctl_m5_pair_run() {
     merge_commit | squash | rebase) ;;
     *) thala_ctl_usage "pair-run --merge-strategy 只接受 merge_commit、squash、rebase" ;;
   esac
+  [[ -z "$first_review" ]] || thala_ctl_usage "不得預填品質結果；由獨立 reviewer 產生"
   # 品質面不得有預設值：reviewer 與 first_review_passed 由人工或獨立 reviewer 複驗後明確提供。
   [[ "$reviewer" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || thala_ctl_usage "pair-run 需要 --reviewer harness/model（複驗者）"
-  case "$first_review" in
-    true | false) ;;
-    *) thala_ctl_usage "pair-run 需要 --first-review-passed true|false（複驗結果）" ;;
-  esac
   [[ -n "${THALA_M5_EVIDENCE_DIR:-}" ]] || thala_ctl_usage "缺少 THALA_M5_EVIDENCE_DIR（evidence 根目錄）"
-  local evidence="$THALA_M5_EVIDENCE_DIR"
+  local evidence="${THALA_M5_EVIDENCE_DIR%/}"
   [[ -d "$evidence" && ! -L "$evidence" ]] || thala_ctl_usage "THALA_M5_EVIDENCE_DIR 不是目錄"
   thala_ctl_require THALA_HOST_ROOT
+  # Host-wide exclusive arm lock; held through private archive and publication.
+  exec {pair_lock}>"$THALA_HOST_ROOT/.m5-control.lock"
+  flock -n "$pair_lock" || thala_ctl_refused "另一個 control arm 執行中"
+  [[ -n "${THALA_M5_ENVELOPE_REMAINING:-}" && -n "${THALA_M5_THALA_RESERVE:-}" && -n "${THALA_M5_CONTROL_RESERVE:-}" ]] || thala_ctl_refused "需要最新共用包絡剩餘與兩臂預留（含 reviewer）"
+  thala_ctl_m5_pair_run_check_envelope "$THALA_M5_ENVELOPE_REMAINING" "$THALA_M5_THALA_RESERVE" "$THALA_M5_CONTROL_RESERVE" || return 3
 
   # 1. 凍結：active 凍結取自 trial freeze status；base_commit 與路由取自同 digest 的 evidence freeze.json。
   local status_out="" rc=0
@@ -457,9 +537,10 @@ thala_ctl_m5_pair_run() {
   thala_ctl_m5_pair_run_route_ok "$route" "$harness/$model" \
     || thala_ctl_refused "${harness}/${model} 不在凍結路由（${route}）的 builder 內"
 
+  [[ "$harness" == claude && "$reviewer" == claude/* && "$reviewer" != "$harness/$model" ]] || thala_ctl_usage "本版需要 Claude builder 與不同模型的 Claude reviewer"
   # RC image：執行中容器的 image id（不是 tag），其 source tree 推得的 build-id 必須等於凍結。
   local image="" tree="" build=""
-  image="$(docker inspect --format '{{.Image}}' "$THALA_CONTAINER" 2>/dev/null || true)"
+  image="${THALA_M5_FROZEN_IMAGE:-}"
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || thala_ctl_failed "取不到執行中容器的 RC image id"
   tree="$(thala_ctl_m5_capture_label "$image" org.opencontainers.image.revision)"
   [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || thala_ctl_failed "RC image 缺 source tree label"
@@ -474,6 +555,19 @@ thala_ctl_m5_pair_run() {
   if [[ -e "$evidence/$sample_rel" || -L "$evidence/$sample_rel" || -e "$evidence/$raw_rel" || -L "$evidence/$raw_rel" ]]; then
     thala_ctl_refused "對照樣本 ${sample_rel} 已存在（不覆寫、不重跑）"
   fi
+  # Refresh both arms from complete published samples and refuse current closed envelopes.
+  local control_samples envelope_status
+  control_samples=$(python3 -I - "$evidence/control-group" <<'PY_ENVELOPE'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+paths = sorted(root.glob('*.json')) if root.is_dir() else []
+if any(path.is_symlink() for path in paths):
+    raise SystemExit(3)
+print(json.dumps([json.loads(path.read_text()) for path in paths]))
+PY_ENVELOPE
+) || thala_ctl_refused "無法核對完整對照樣本"
+  envelope_status=$(thala_ctl_m5_deadline thala_ctl_m5_exec_stdin "$control_samples" trial envelope status --control-group-stdin) || thala_ctl_refused "目前包絡覆核未通過"
+  [[ "$envelope_status" == *harness=* && "$envelope_status" != *condition=suspended* && "$envelope_status" == *active_span=none* ]] || thala_ctl_refused "目前包絡不允許啟動 control arm"
   # claude 優先用長期 token（不複製 OAuth 登入檔，避免 refresh 輪替讓正式容器的憑證失效）。
   local long_lived="" token_rc=0 cred_src="" cred_dest=""
   if [[ "$harness" == claude ]]; then
@@ -490,7 +584,10 @@ thala_ctl_m5_pair_run() {
   local work="" scratch=""
   work="$(thala_ctl_m5_work_dir)" || thala_ctl_failed "無法建立 scratch"
   # shellcheck disable=SC2064
-  trap "rm -rf -- $(printf '%q' "$work")" EXIT
+  THALA_M5_PAIR_WORK="$work"
+  THALA_M5_PAIR_EVIDENCE="$evidence"
+  # Keep every attempt privately, including infrastructure failures; never archive HOME.
+  trap 'pair_rc=$?; work="$THALA_M5_PAIR_WORK"; evidence="$THALA_M5_PAIR_EVIDENCE"; archive="$evidence.private-raw/attempts/$(basename "$work")"; mkdir -p "$archive"; chmod 0700 "$evidence.private-raw" "$evidence.private-raw/attempts" "$archive"; cp -a "$work/scratch/out" "$archive/" 2>/dev/null || true; cp "$work/container.log" "$work/record.stderr" "$archive/" 2>/dev/null || true; rm -rf -- "$work"; exit "$pair_rc"' EXIT
   scratch="$work/scratch"
   mkdir -p "$scratch/home" "$scratch/out"
   gh issue view "$issue" --repo "$source_repo" --json title,body > "$work/issue.json" 2>/dev/null \
@@ -535,7 +632,7 @@ thala_ctl_m5_pair_run() {
   run_args+=(
     "$image" -c "$(thala_ctl_m5_pair_run_container_script)" thala-m5-pair-run
     /scratch "https://github.com/${source_repo}.git" "$base_commit" "$tree" "$harness" "$model" "$strategy"
-    "/usr/share/thala/harness/${harness}.json" /opt/thala/harness-versions.json "$provider"
+    "/usr/share/thala/harness/${harness}.json" /opt/thala/harness-versions.json "$provider" "${reviewer#*/}"
   )
   local started="" finished="" run_rc=0
   started="$(date +%s)"
@@ -552,7 +649,7 @@ thala_ctl_m5_pair_run() {
   rc=0
   summary="$(thala_ctl_m5_pair_run_record "$scratch/out" "$evidence" "$sample_rel" "$raw_rel" \
     "$source_repo" "$pair_issue" "$control_issue" "$harness" "$model" "$image" "$base_commit" \
-    "$started" "$finished" "$load_milli" "$reviewer" "$first_review" 2>/dev/null)" || rc=$?
+    "$started" "$finished" "$load_milli" "$reviewer" "$first_review" 2>"$work/record.stderr")" || rc=$?
   case "$rc" in
     0) ;;
     3) thala_ctl_refused "對照樣本 ${sample_rel} 已存在（不覆寫）" ;;

@@ -41,6 +41,64 @@ pub(crate) fn verify_control_raw(
     sample: &ControlSampleRecord,
     raw_dir: &Path,
 ) -> Result<(), String> {
+    if let Some(review) = &sample.review {
+        if !sample.evidence_contract_valid("m5-control-2") {
+            return Err("control review candidate mismatch".into());
+        }
+        let builder_path = raw_usage_path(sample, raw_dir)?;
+        let filename = builder_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "control review filename".to_owned())?
+            .replace(".direct-subagent.jsonl", ".review.jsonl");
+        let bytes = read_raw_usage(&raw_dir.join(filename))?;
+        if sha256_hex(&bytes) != review.raw_usage_digest {
+            return Err("control review raw digest mismatch".into());
+        }
+        if sample.first_review_passed {
+            let rows = bytes
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+                .map(serde_json::from_slice::<serde_json::Value>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "control review result invalid".to_owned())?;
+            let last = rows.iter().rev().find(|row| row["type"] == "result");
+            if !last.is_some_and(|row| {
+                row["result"]
+                    .as_str()
+                    .is_some_and(|value| value.trim() == "PASS")
+                    && row["is_error"] != true
+            }) {
+                return Err("control review result mismatch".into());
+            }
+        }
+        let usage = if sample.reviewer.harness == "claude" {
+            parse_harness_usage(HarnessKind::Claude, &bytes)
+        } else {
+            None
+        };
+        let expected = UsageTotals {
+            input: review.input_tokens,
+            output: review.output_tokens,
+            cache_read: review.cache_read_tokens,
+            cache_write: review.cache_write_tokens,
+            requests: review.requests,
+        };
+        if usage != Some(expected)
+            && !(usage.is_none()
+                && review.usage_source == UsageSourceKind::Unobservable
+                && expected
+                    == (UsageTotals {
+                        input: 0,
+                        output: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        requests: 0,
+                    }))
+        {
+            return Err("control review usage mismatch".into());
+        }
+    }
     let path = raw_usage_path(sample, raw_dir)?;
     let bytes = read_raw_usage(&path)?;
     if sha256_hex(&bytes) != sample.raw_usage_digest {
@@ -204,6 +262,56 @@ mod tests {
             "notes": "fixture"
         }))
         .expect("valid control sample fixture")
+    }
+
+    #[test]
+    fn review_raw_mismatch_is_refused() {
+        let raw = br#"{"type":"result","result":"PASS","num_turns":2,"usage":{"input_tokens":19,"output_tokens":7,"cache_read_input_tokens":11,"cache_creation_input_tokens":5}}"#;
+        let mut sample = control_sample(UsageSourceKind::HarnessEvents, raw);
+        sample.review = Some(thala_domain::measurement::ControlReviewRecord {
+            candidate_commit: "a".repeat(40),
+            reviewed_commit: "a".repeat(40),
+            raw_usage_digest: raw_usage_digest(raw),
+            usage_source: UsageSourceKind::HarnessEvents,
+            started_unix: 150,
+            finished_unix: 180,
+            input_tokens: 19,
+            output_tokens: 7,
+            cache_read_tokens: 11,
+            cache_write_tokens: 5,
+            requests: 2,
+        });
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(raw_path(temp.path()), raw).unwrap();
+        let review_path = temp.path().join("owner#repo#9.review.jsonl");
+        fs::write(&review_path, raw).unwrap();
+        assert_eq!(verify_control_raw(&sample, temp.path()), Ok(()));
+        fs::write(review_path, b"different").unwrap();
+        assert!(verify_control_raw(&sample, temp.path())
+            .unwrap_err()
+            .contains("review raw digest"));
+    }
+
+    #[test]
+    fn review_result_is_bound_to_candidate() {
+        let mut sample = control_sample(UsageSourceKind::HarnessEvents, b"");
+        sample.review = Some(thala_domain::measurement::ControlReviewRecord {
+            candidate_commit: "a".repeat(40),
+            reviewed_commit: "b".repeat(40),
+            raw_usage_digest: "c".repeat(64),
+            usage_source: UsageSourceKind::HarnessEvents,
+            started_unix: 150,
+            finished_unix: 180,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            requests: 0,
+        });
+        assert_eq!(
+            verify_control_raw(&sample, Path::new("unread")),
+            Err("control review candidate mismatch".into())
+        );
     }
 
     fn raw_path(raw_dir: &Path) -> std::path::PathBuf {

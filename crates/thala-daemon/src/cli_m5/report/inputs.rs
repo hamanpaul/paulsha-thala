@@ -154,7 +154,30 @@ pub(crate) fn load_control_samples(
             .map(|profile| (job, profile.reserve_units_per_job))
             .into_iter()
             .collect();
-        let cost = normalized_cost(&[usage], &upper, table);
+        let mut cost = normalized_cost(&[usage], &upper, table);
+        if let Some(review) = &sample.review {
+            let reviewer_usage = UsageRecord {
+                job: JobRef {
+                    job: JobId::from("m5-control-review"),
+                    attempt: 1,
+                },
+                agent_model: sample.reviewer.clone(),
+                source: review.usage_source,
+                input_tokens: review.input_tokens,
+                output_tokens: review.output_tokens,
+                cache_read_tokens: review.cache_read_tokens,
+                cache_write_tokens: review.cache_write_tokens,
+                cost_micros: None,
+            };
+            let reviewer_cost = normalized_cost(&[reviewer_usage], &[], table);
+            cost.micros = cost.micros.saturating_add(reviewer_cost.micros);
+            cost.estimated_jobs = cost
+                .estimated_jobs
+                .saturating_add(reviewer_cost.estimated_jobs);
+            cost.unpriced_jobs = cost
+                .unpriced_jobs
+                .saturating_add(reviewer_cost.unpriced_jobs);
+        }
         if cost.estimated_jobs > 0 {
             if let Some(profile) = profile {
                 // Keep estimation provenance in the existing report notes without extending a contract.
@@ -688,6 +711,36 @@ mod tests {
 
     /// F-BM5: missing/extra fields must fail, and control costs must use the frozen Thala table.
     #[cfg(unix)]
+    #[test]
+    fn control_cost_includes_reviewer_model() {
+        let (_root, dir, freeze, table) = control_fixture();
+        let mut sample = control_sample_json();
+        write_input(&dir, "pair.json", &serde_json::to_vec(&sample).unwrap());
+        let builder = load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap()[0]
+            .1
+            .micros;
+        sample["reviewer"] = sample["agent_model"].clone();
+        sample["review"] = serde_json::json!({
+            "candidate_commit":"a".repeat(40),"reviewed_commit":"a".repeat(40),
+            "raw_usage_digest":"b".repeat(64),"usage_source":"harness_events",
+            "started_unix":150,"finished_unix":180,
+            "input_tokens":1000000,"output_tokens":1000000,"cache_read_tokens":0,"cache_write_tokens":0,"requests":1
+        });
+        write_input(&dir, "pair.json", &serde_json::to_vec(&sample).unwrap());
+        let reviewed = load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap()[0]
+            .1
+            .micros;
+        assert!(reviewed > builder);
+        sample["reviewer"]["model"] = serde_json::json!("unpriced-reviewer");
+        write_input(&dir, "pair.json", &serde_json::to_vec(&sample).unwrap());
+        assert_eq!(
+            load_control_samples(&dir, &freeze, Some(&table), &[]).unwrap()[0]
+                .1
+                .unpriced_jobs,
+            1
+        );
+    }
+
     #[test]
     fn x7_control_sample_schema_validates_and_costs_with_same_table() {
         use thala_domain::budget::{UsageRecord, UsageSourceKind};

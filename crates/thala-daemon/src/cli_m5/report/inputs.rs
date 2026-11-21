@@ -741,6 +741,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn x7_control_sample_schema_validates_and_costs_with_same_table() {
         use thala_domain::budget::{UsageRecord, UsageSourceKind};

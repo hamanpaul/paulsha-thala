@@ -2031,7 +2031,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn launch_permission_failure_is_not_hidden() {
         let temp = tempfile::tempdir().unwrap();
@@ -2041,6 +2040,7 @@ mod tests {
         assert_eq!(fs::read(root).unwrap(), b"fixture");
     }
 
+    #[cfg(unix)]
     #[test]
     fn m5_iso12_unresolved_incidents_open_and_close_only_their_suspension_span() {
         use thala_domain::trial::SuspensionCauseKind;

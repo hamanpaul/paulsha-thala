@@ -29,6 +29,31 @@ class P13(unittest.TestCase):
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertLess(time.monotonic()-start, 1.5)
 
+    def test_deadline_does_not_emit_function_import_errors(self):
+        result = shell(f'''source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+fixture() {{ printf 'payload'; return 7; }}
+thala_ctl_m5_deadline fixture''')
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, 'payload')
+        self.assertNotIn('error importing function definition', result.stderr)
+        self.assertNotIn('syntax error', result.stderr)
+
+    def test_deadline_target_can_call_heredoc_function(self):
+        result = shell(f'''source "{CTL}/common.sh"; source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+caller() {{ thala_ctl_gib_bytes 1; }}
+thala_ctl_m5_deadline caller''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '1073741824')
+        self.assertNotIn('error importing function definition', result.stderr)
+
+    def test_deadline_still_times_out_with_heredoc_functions_loaded(self):
+        start = time.monotonic()
+        result = shell(f'''source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow''')
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertLess(time.monotonic()-start, 1.5)
+        self.assertNotIn('error importing function definition', result.stderr)
+
     def test_watch_low_disk_keeps_heartbeat(self):
         result = shell(f'''source "{CTL}/m5.sh"
 thala_ctl_container_running() {{ return 0; }}

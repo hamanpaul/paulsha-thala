@@ -1038,16 +1038,42 @@ raise SystemExit(0 if any(
 '
 }
 
-# Bound every external operation; export fixture functions too so tests never need Docker.
+# Bound every external operation. Fixture/helper functions reach the child bash as
+# `declare -f` source in a temp file, not `export -f`: bash's env-function import fails on
+# heredoc bodies (thala_ctl_cred_shape_check) and prints import errors in front of the output.
+# bash 5.2 also mis-prints `cmd <<EOF || x` heredocs in `declare -f` (here-strings `<<<` are
+# fine), so heredoc-bearing functions are not serialised; the child re-sources the file that
+# defines them (extdebug gives the file) first, then the serialised functions override it,
+# so test fixtures that redefine functions still win.
 thala_ctl_m5_deadline() (
-  local name
-  while read -r _ _ name; do export -f "$name"; done < <(declare -F)
+  local name defs src
+  defs="$(mktemp "${TMPDIR:-/tmp}/thala-m5-deadline.XXXXXX")" || return 1
+  trap 'rm -f -- "$defs" "$defs.body" "$defs.hd"' EXIT
+  declare -f | awk -v hd="$defs.hd" '
+    function flush() {
+      if (blk != "" && blk !~ /(^|[^<])<<-?[ ]*[\047"\\A-Za-z_]/) printf "%s", blk
+      else if (blk != "") print name >> hd
+      blk = ""
+    }
+    /^[^ \t{}][^ ]* \(\) $/ { flush(); name = $1 }
+    { blk = blk $0 "\n" }
+    END { flush() }' > "$defs.body"
+  if [[ -s "$defs.hd" ]]; then
+    while read -r name; do
+      src="$(shopt -s extdebug; declare -F "$name")"
+      src="${src#"$name "*[0-9] }"
+      # Only library files (*.sh): the thala-ctl entry script would run main when sourced.
+      [[ "$src" == *.sh && -f "$src" ]] && printf 'source %q\n' "$src"
+    done < "$defs.hd" | sort -u > "$defs"
+  fi
+  cat "$defs.body" >> "$defs"
   for name in ${!THALA_@}; do export "$name"; done
   timeout --kill-after=1s "${THALA_M5_DEADLINE_SECS:-10}s" bash -c '
+    source "$1"; shift
     rc=0; "$@" || rc=$?
     [[ -z "${THALA_M5_EXEC_OUT:-}" ]] || printf "%s\n" "$THALA_M5_EXEC_OUT"
     exit "$rc"
-  ' _ "$@"
+  ' _ "$defs" "$@"
 )
 
 # 必須 exit。watch 若只 return，外層會繼續睡下一輪，派工不會停。

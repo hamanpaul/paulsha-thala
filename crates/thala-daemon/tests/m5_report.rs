@@ -5750,6 +5750,47 @@ mod finalize_fixture_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn p13_capture_kill_and_stop_tail_rejected_by_loader_and_finalize() {
+        for mode in ["kill", "tail"] {
+            let fixture = Fixture::for_finalize();
+            let evidence = Evidence::new(&fixture);
+            let base = passing_baseline(&fixture, &evidence);
+            assert!(acceptance_lock(&fixture, &evidence, &base).is_empty());
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let raw = evidence.out.join("host-egress/t2.jsonl");
+            let output = Command::new("python3")
+                .arg(root.join("scripts/tests/p13_capture_stop_fixture.py"))
+                .arg(root.join("scripts/container/thala-ctl.d/capture-integrity.py"))
+                .arg(&raw)
+                .arg(mode)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let summary = evidence_json(&evidence, "egress/summary.json");
+            let window = serde_json::from_value(summary["window_ms"].clone()).unwrap();
+            assert!(
+                thala_daemon::trial_sampler::load_host_events_checked(
+                    raw.parent().unwrap(),
+                    window
+                )
+                .is_err(),
+                "{mode} accepted by loader"
+            );
+            let blockers = acceptance_lock(&fixture, &evidence, &base);
+            assert!(
+                has(&blockers, 'q') && has(&blockers, 't'),
+                "{mode}: {blockers:?}"
+            );
+            let cli_blockers = fixture.finalize_refused(&evidence.out);
+            assert!(
+                has(&cli_blockers, 'q') && has(&cli_blockers, 't'),
+                "{mode}: {cli_blockers:?}"
+            );
+        }
+    }
+
     #[test]
     fn m5_egr9_report_no_samples_and_sticky_violation_cannot_pass_as_clean() {
         let fixture = Fixture::for_finalize();

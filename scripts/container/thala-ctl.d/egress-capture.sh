@@ -196,9 +196,13 @@ thala_ctl_egress_capture_abort() {
 # argv: session source container_addr。只保留來源位址等於目標容器的列（finding #5）：
 # host、其他容器與 dockerd 的流量在這裡丟棄，不進入 JSONL。
 thala_ctl_egress_capture_decode() {
+  trap "" TERM INT
   local py_script
   read -r -d '' py_script <<'PY' || true
-import ipaddress, json, os, re, sys
+import ipaddress, json, os, re, signal, sys
+# Keep decoding until source EOF; stopping the source must not truncate buffered JSONL.
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
 from decimal import Decimal
 
 session, source, target_text = sys.argv[1:4]
@@ -375,7 +379,20 @@ thala_ctl_egress_capture_spawn() {
     stderr_fifo="$jsonl.$token.stderr.fifo"
     exec 2>>"$jsonl.$token.stderr"
     python3 -c '\''import os, sys; os.mkfifo(sys.argv[1])'\'' "$stderr_fifo"
-    trap '\''wait; rm -f -- "$stderr_fifo"; exit 0'\'' TERM INT
+    stop_capture() {
+      trap "" TERM INT
+      local pipeline_status=0 filter_status=0
+      wait "$pipeline_pid" || pipeline_status=$?
+      wait "$filter_pid" || filter_status=$?
+      if [[ "$pipeline_status" -eq 0 && "$filter_status" -eq 0 ]]; then
+        printf "complete\n" >"$jsonl.$token.drained"
+      else
+        printf "capture drain unproven\n" >&2
+      fi
+      rm -f -- "$stderr_fifo"
+      exit 0
+    }
+    trap stop_capture TERM INT
     (trap "" TERM INT; thala_ctl_egress_capture_filter_stderr "$jsonl.$token.stderr.pending" <"$stderr_fifo" >>"$jsonl.$token.stderr") &
     filter_pid=$!
     printf "%s\n" "$$" >"$pid_file"
@@ -536,6 +553,8 @@ thala_ctl_egress_capture_stop() {
 
   for pid in $pids; do
     if thala_ctl_egress_pid_alive "$pid"; then
+      # Persist before KILL: even a surviving stale drain marker cannot certify this stop.
+      printf 'capture required KILL\n' >>"$egress_dir/$session.jsonl.conntrack.stderr"
       thala_ctl_egress_capture_signal KILL "$pid"
     fi
   done

@@ -71,6 +71,55 @@ thala_ctl_upgrade_capture_ready session && echo REOPENED
             Path(str(path)+'.docker0.stderr').write_text('')
             self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
 
+    def test_seal_without_drain_proof_is_permanently_invalid(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+            for source in ('conntrack', 'docker0'):
+                Path(str(path)+f'.{source}.drained').write_text('complete\n')
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+
+    def test_seal_does_not_certify_stop_tail(self):
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            self.assertTrue(capture.receipt('check', path, ['container', '172.17.0.2']))
+            checked = json.loads(Path(str(path)+'.integrity.json').read_text())['checked_unix_ms']
+            for source in ('conntrack', 'docker0'):
+                Path(str(path)+f'.{source}.drained').write_text('complete\n')
+            time.sleep(0.02)
+            self.assertTrue(capture.receipt('seal', path, ['container', '172.17.0.2']))
+            data = json.loads(Path(str(path)+'.integrity.json').read_text())
+            self.assertEqual(data['ended_unix_ms'], checked)
+            self.assertEqual(data['checked_unix_ms'], checked)
+
+    def test_stop_requiring_kill_persists_invalid_receipt(self):
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            state = Path(root) / '.state'
+            state.write_text('session=session\npids=101 102\n')
+            result = shell(f"""source "{CTL}/egress-capture.sh"
+THALA_HOST_ROOT='{root}'
+# stop uses audit/egress; point it at the isolated receipt fixture.
+mkdir -p '{root}/audit'
+ln -s '{root}' '{root}/audit/egress'
+thala_ctl_require() {{ :; }}
+thala_ctl_ok() {{ :; }}
+thala_ctl_failed() {{ exit 3; }}
+thala_ctl_egress_capture_ipv4_only() {{ return 0; }}
+thala_ctl_egress_pid_alive() {{ [[ ! -f '{root}/killed' ]]; }}
+thala_ctl_egress_capture_signal() {{ [[ "$1" != KILL ]] || touch '{root}/killed'; }}
+sleep() {{ :; }}
+thala_ctl_egress_integrity() {{ python3 '{CTL}/capture-integrity.py' "$1" "$2" container 172.17.0.2; }}
+thala_ctl_egress_capture_stop
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((Path(root)/'killed').exists())
+            data = json.loads(Path(str(path)+'.integrity.json').read_text())
+            self.assertTrue(data['invalid'])
+            self.assertFalse(capture.receipt('verify', path, []))
+
 
 if __name__ == '__main__':
     unittest.main()

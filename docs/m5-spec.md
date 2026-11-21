@@ -6694,3 +6694,10 @@ P13 §9.3 host 收據形狀：每個 `<session>.jsonl` 伴隨 `<session>.jsonl.i
 2. `wp14d_scripts.rs`：僅 CTL fixture 增加 `m5 rc-subset` 成功回覆與 `drain opened=true`，模擬該命令確實建立的 Drain；不改既有七項測試的期望／斷言。既有開派順序與失敗保留原容器的檢查均保留。
 3. `m5_report.rs`：只追加 manifest failure/retry 與 completed immutable 兩項案例。既有 follow-up 不可重判的斷言保留；錯誤訊息同時指明 manifest 完成標記及 follow-up 快照。
 4. `docker/tests/m5_rc_regressions.py::test_m5_wp18_rc_entry_f_sec2_wired`：只把 **recorded command** 的 `--out` 期望改為 `rc-subset-details/sec2`；實際執行 argv 的絕對暫存路徑斷言保留，對應 R100 G7 從產生端修正公開 details。未修改失敗樣本內容。
+
+### P13 第一批獨立審查修正：fix-H1／fix-M2
+
+- fix-H1（§5.7、§9 包絡恢復）：沿用 dispatch_gates.detail 的換行標記 `trial_envelope_pending_review` 保存第二個包絡待覆核意圖，不改 schema／migration。既有 operator origin 與 detail 原文保留；所有通用 close／reopen 在同一交易檢查全部開啟 gate 的包絡 origin 或標記，不依被解除 gate 的來源決定。Core 自動解除舊 down 亦須保留此鎖。正規 resume 對無 span 的標記亦可覆核；失敗回滾，通過才清除標記，且保留原 operator 停派意圖，之後仍須 operator reopen。Ready job 的 launch_allowed 必須在兩種意圖都解除後才通過。
+- fix-M2（§9.3）：需要 KILL 時在送訊號前寫入永久 stderr 失效紀錄。停止管線只有在來源／decoder pipeline 與 stderr filter 都正常退出（status=0）後寫入私有 `.drained` 完成標記；不能證明排空就永久 invalid，不能靠後補標記恢復。decoder 忽略停止訊號直到來源 EOF，以免截斷 buffered JSONL。非零退出即使由預期 TERM 引起仍保守拒絕，不猜測來源已排空。seal 的 checked／ended 時刻取停止前最後一次有效 check，不將 seal 延遲算作覆蓋；停止尾段跨過該時刻一律由正式 loader 與 finalize 拒絕。沒有新增 DB、protocol 或 wire 欄位。
+- 新增 regression：`p13_operator_drain_cannot_bypass_pending_envelope_review` 使用真實 Ready job、包絡驗證失敗入口、store 通用 reopen、正規 CLI resume 與 launch_allowed；`test_seal_without_drain_proof_is_permanently_invalid`、`test_seal_does_not_certify_stop_tail`；`p13_capture_kill_and_stop_tail_rejected_by_loader_and_finalize` 使用正式 sealer、真實子程序強殺與尾段缺口，接到 loader／定稿拒絕。
+- F-CHD12：只新增案例；不改 M1～M4 baseline／allowance manifest，不刪減既有斷言。停止收據若缺排空證明不得再宣稱完整；實際 Docker／root 來源排空仍需隔離環境驗收。

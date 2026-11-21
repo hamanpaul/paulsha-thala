@@ -81,9 +81,15 @@ def receipt(action, jsonl, identity, pids=()):
             invalid("event session mismatch")
         canonical = json.dumps(events, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         data["events_digest"] = hashlib.sha256(canonical).hexdigest()
-        data["checked_unix_ms"] = now
+        if action != "seal" and not data["invalid"] and not pending and data["ended_unix_ms"] is None:
+            data["checked_unix_ms"] = now
         if action == "seal" and data["ended_unix_ms"] is None:
-            data["ended_unix_ms"] = now
+            # A seal cannot extend coverage past the last live, valid observation.
+            for source in ("conntrack", "docker0"):
+                drained = Path(str(jsonl) + f".{source}.drained")
+                if not drained.is_file() or drained.read_text() != "complete\n":
+                    invalid("capture drain unproven: " + source)
+            data["ended_unix_ms"] = data["checked_unix_ms"]
             data["events_sha256"] = hashlib.sha256(jsonl.read_bytes()).hexdigest()
     save(path, data)
     return not data["invalid"] and not pending

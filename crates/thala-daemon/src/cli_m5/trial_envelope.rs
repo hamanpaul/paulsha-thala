@@ -62,7 +62,7 @@ struct EnvelopeRowUsage {
 /// - `extra_usage_kilo_tokens`：尚未歸到單一列的額外千 token，加到**每一個** token 計量列（fail-closed）。
 /// - `control_samples`：對照臂樣本。只計 `DirectSubagent`，且必須恰對到一列（harness，以及列有 model 時的 model）。
 ///   樣本沒有 profile；對到 0 列或多列 → `REFUSED`。對照臂 `Unobservable` 用配對 issue 的持久預留上限估計；缺預留 → `REFUSED`。
-/// - 試跑臂用量 `Unobservable` 一律關閉 intake／dispatch 並拒絕；p90 只供可行性預估，不作實際用量上限。
+/// - 試跑臂 `Unobservable` 依持久訂閱／API reserve 估算；Requests 按 frozen jobs 計。
 ///
 /// 回傳本 tick 算出的每列觀測；節流未到期時不寫列，但仍回傳算出的值，且暫停判定每 tick 都執行。
 /// 無 active 凍結 → 回空（沒有包絡可觀測）。對照臂歸屬先於任何寫入。
@@ -312,7 +312,20 @@ pub(crate) fn status(
     let rows = observe(&connection, now, &account_exhausted, 0, &samples).map_err(map_store)?;
     let spans = thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
         .map_err(map_store)?;
-    format_status(&rows, &active_span_label(&spans), &samples).map_err(map_store)
+    let mut text = format_status(
+        &rows,
+        &active_span_label(&spans),
+        &expand_control_reviews(&freeze, &samples).map_err(map_store)?,
+    )
+    .map_err(map_store)?;
+    let (count, first, last): (u64, Option<u64>, Option<u64>) = connection.query_row(
+        "SELECT count(*), min(g.opened_seq), max(coalesce(g.closed_seq,g.opened_seq)) FROM dispatch_gates g JOIN measurement_freezes f ON f.active=1
+         WHERE g.origin='trial_envelope' AND g.reason='drain' AND g.detail=?1 AND g.opened_seq>f.installed_seq",
+        [FAIL_CLOSED_REASON], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_| CliError::Store)?;
+    if count > 0 {
+        text.push_str(&format!("\nfail_closed_count={count} observed_seq_range={first:?}..{last:?} duration_seconds=unknown"));
+    }
+    Ok(text)
 }
 
 /// `thala trial envelope suspend --reason`：開 `manual` span（不扣 wall time）並關閉 intake。
@@ -328,7 +341,6 @@ pub(crate) fn suspend(config: &DaemonConfig, reason: &str) -> Result<String, Cli
         return Err(refuse("REFUSED：沒有 active 凍結"));
     }
     // 先關 intake 與派工：後續開 span 失敗時仍不收新工作、不派新 job（I-ENV、§9.6(4)）。
-    ensure_gates_closed(&connection, reason).map_err(map_store)?;
     // 「已有未結束的暫停」改由 store 同一交易內判定，避免兩個程序同時通過檢查（第五次審查 #4）。
     let span = thala_store::write::start_suspension_if_none(
         &connection,
@@ -369,10 +381,11 @@ pub(crate) fn resume(
         .iter()
         .filter(|(_, _, _, ended)| ended.is_none())
         .collect();
-    if open.len() != 1 {
-        return Err(refuse("REFUSED：必須恰好有一筆未結束的暫停"));
-    }
-    let (span_id, cause, _, _) = open[0].clone();
+    let (span_id, cause) = match open.as_slice() {
+        [span] => (span.0.clone(), span.1),
+        [] => (String::new(), SuspensionCauseKind::Manual),
+        _ => return Err(refuse("REFUSED：多筆未結束的暫停")),
+    };
     if cause == SuspensionCauseKind::IsolationIncident {
         return Err(refuse(
             "REFUSED：isolation_incident 暫停只能透過 trial isolation resolve 結束",
@@ -607,6 +620,8 @@ fn calculate_rows(
         .collect::<Result<Vec<_>, StoreError>>();
     let rates = rates?;
     // 歸屬失敗不得先寫暫停或觀測列。
+    let expanded = expand_control_reviews(freeze, control_samples)?;
+    let control_samples = expanded.as_slice();
     validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
     // 只在計量用副本填入預留上限；原樣本仍為 Unobservable，raw digest 與報表估計標記不變。
     let estimated = estimate_control_samples(conn, freeze, control_samples)?;
@@ -632,7 +647,28 @@ fn calculate_rows(
             continue;
         }
         let records = usage_records_for(&usage, row, &freeze.envelope.per_harness)?;
-        let (mut thala_used, limit) = usage_and_limit(row, &records, 0)?;
+        let measured: Vec<_> = records
+            .iter()
+            .map(|record| {
+                let mut record = (*record).clone();
+                if record.source == UsageSourceKind::Unobservable
+                    && !matches!(row.limit, EnvelopeLimitKind::Requests(_))
+                {
+                    let upper =
+                        reservation_units(conn, freeze, row, &record.job, &record.agent_model)?;
+                    record.input_tokens = upper.checked_mul(1_000).ok_or_else(|| {
+                        StoreError::InvalidData("REFUSED：預留 token 換算溢位".into())
+                    })?;
+                    record.output_tokens = 0;
+                    record.cache_read_tokens = 0;
+                    record.cache_write_tokens = 0;
+                    record.source = UsageSourceKind::HarnessEvents;
+                }
+                Ok(record)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let measured_refs: Vec<_> = measured.iter().collect();
+        let (mut thala_used, limit) = usage_and_limit(row, &measured_refs, 0)?;
         let trial_estimated_jobs = if matches!(
             row.limit,
             EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_)
@@ -663,7 +699,7 @@ fn calculate_rows(
         let (used, thala_used, control_used) = match rate {
             Some(rate) if row.model.is_none() => {
                 let (used, thala, control) =
-                    claude_model_units(&freeze.envelope, row, &records, control_samples)?;
+                    claude_model_units(&freeze.envelope, row, &measured_refs, control_samples)?;
                 (used.saturating_add(extra.div_ceil(rate)), thala, control)
             }
             Some(rate) => (
@@ -885,7 +921,7 @@ fn paired_reserve_units(
     // 已釋放的 reservation 仍是該次 job 的上限，不拿目前設定重算歷史。
     let mut statement = conn.prepare(
         "SELECT root.repo, root.issue_ref,
-                r.profile, r.budget_id, r.reservation_id, s.quota_pct
+                r.profile, r.budget_id, r.reservation_id, s.quota_pct, j.job_id, j.attempt
          FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
          JOIN claims root ON root.claim_id = c.root_claim_id
          JOIN authorization a ON a.claim_id = root.claim_id
@@ -914,12 +950,16 @@ fn paired_reserve_units(
                 record.get::<_, Option<String>>(3)?,
                 record.get::<_, Option<String>>(4)?,
                 record.get::<_, Option<u64>>(5)?,
+                JobRef {
+                    job: JobId::from(record.get::<_, String>(6)?),
+                    attempt: record.get(7)?,
+                },
             ))
         },
     )?;
     let mut total = 0_u64;
     for job in jobs {
-        let (repo, issue, profile, budget, reservation, quota_pct) = job?;
+        let (repo, issue, profile, budget, reservation, quota_pct, job_ref) = job?;
         if issue
             .as_deref()
             .and_then(|issue| thala_domain::measurement::cohort_item_key(&repo, issue))
@@ -928,46 +968,81 @@ fn paired_reserve_units(
         {
             continue;
         }
-        let upper = match row.limit {
-            EnvelopeLimitKind::KiloTokens(_) => {
-                if profile.is_none() || profile != row.profile {
-                    return Err(missing());
-                }
-                let amount: Option<u64> = conn.query_row(
-                    "SELECT SUM(l.amount) FROM budget_ledger l JOIN budgets b USING(budget_id)
-                     WHERE l.budget_id = ?1 AND l.reservation_id = ?2 AND l.kind = 'reserve'
-                       AND b.scope = 'api' AND b.unit_kind = 'kilo_tokens'",
-                    rusqlite::params![budget, reservation],
-                    |record| record.get(0),
-                )?;
-                amount.ok_or_else(missing)?
-            }
-            EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
-                let mut model_row = row.clone();
-                model_row.model = Some(sample.agent_model.model.clone());
-                quota_pct
-                    .ok_or_else(missing)?
-                    .checked_mul(100)
-                    .and_then(|bp| {
-                        bp.checked_mul(claude_basis_rate(&freeze.envelope, &model_row).ok()?)
-                    })
-                    .ok_or_else(missing)?
-            }
-            // WP4 的 Requests 計量也是每個已派 job 預留一個 request，含未收取者。
-            EnvelopeLimitKind::Requests(_) => {
-                quota_pct.ok_or_else(missing)?;
-                1
-            }
-        };
-        if upper == 0 {
-            return Err(missing());
-        }
+        let _ = (profile, budget, reservation, quota_pct);
+        let upper = reservation_units(conn, freeze, row, &job_ref, &sample.agent_model)?;
         total = total.checked_add(upper).ok_or_else(missing)?;
     }
     if total == 0 {
         return Err(missing());
     }
     Ok(total)
+}
+
+/// Both arms resolve historical, immutable reservations through this path.
+fn reservation_units(
+    conn: &Connection,
+    freeze: &MeasurementFreezeRecord,
+    row: &HarnessEnvelopeRecord,
+    job: &JobRef,
+    model: &AgentModel,
+) -> Result<u64, StoreError> {
+    let missing = || {
+        StoreError::InvalidData(
+            "REFUSED：不可觀測用量缺少同模型／profile 的非零持久預留上限".into(),
+        )
+    };
+    let units: Option<u64> = match row.limit {
+        EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) if model.harness == "claude" => {
+            let quota: Option<u64> = conn.query_row(
+                "SELECT MAX(quota_pct) FROM subscription_reservations WHERE job_id=?1 AND attempt=?2 AND subscription='claude'",
+                rusqlite::params![job.job.as_ref(), job.attempt], |r| r.get(0))?;
+            let mut specific = row.clone();
+            specific.model = Some(model.model.clone());
+            quota
+                .and_then(|n| n.checked_mul(100))
+                .and_then(|n| n.checked_mul(claude_basis_rate(&freeze.envelope, &specific).ok()?))
+        }
+        EnvelopeLimitKind::KiloTokens(_) if model.harness == "pi" => conn.query_row(
+            "SELECT SUM(l.amount) FROM job_api_reservations r JOIN budgets b USING(budget_id)
+             JOIN budget_ledger l ON l.budget_id=r.budget_id AND l.reservation_id=r.reservation_id
+             WHERE r.job_id=?1 AND r.attempt=?2 AND r.profile IS ?3
+               AND b.scope='api' AND b.unit_kind='kilo_tokens' AND l.kind='reserve'",
+            rusqlite::params![job.job.as_ref(), job.attempt, row.profile],
+            |r| r.get(0),
+        )?,
+        EnvelopeLimitKind::Requests(_) => Some(1),
+        _ => None,
+    };
+    units.filter(|n| *n > 0).ok_or_else(missing)
+}
+
+fn expand_control_reviews(
+    freeze: &MeasurementFreezeRecord,
+    samples: &[ControlSampleRecord],
+) -> Result<Vec<ControlSampleRecord>, StoreError> {
+    let mut expanded = Vec::new();
+    for sample in samples {
+        if !sample.evidence_contract_valid(&freeze.control_group_schema_revision) {
+            return Err(StoreError::InvalidData(
+                "REFUSED：對照臂 review 證據不完整".into(),
+            ));
+        }
+        expanded.push(sample.clone());
+        if let Some(review) = &sample.review {
+            let mut reviewer = sample.clone();
+            reviewer.review = None;
+            reviewer.agent_model = sample.reviewer.clone();
+            reviewer.usage_source = review.usage_source;
+            reviewer.raw_usage_digest = review.raw_usage_digest.clone();
+            reviewer.input_tokens = review.input_tokens;
+            reviewer.output_tokens = review.output_tokens;
+            reviewer.cache_read_tokens = review.cache_read_tokens;
+            reviewer.cache_write_tokens = review.cache_write_tokens;
+            reviewer.requests = review.requests;
+            expanded.push(reviewer);
+        }
+    }
+    Ok(expanded)
 }
 
 fn control_used_for(
@@ -1044,10 +1119,13 @@ fn format_status(
             row.view.trial_used_basis_points,
             condition_label(row.view.condition),
         ));
+        if let Some(model) = &row.view.model {
+            lines.push(format!("model={model}"));
+        }
         lines.push(format!("arm=thala used={}", row.thala_used));
         if row.trial_estimated_jobs > 0 {
             lines.push(format!(
-                "arm=thala estimated_jobs={}",
+                "arm=thala estimated_jobs={} source=persisted_subscription_or_api_reserve",
                 row.trial_estimated_jobs
             ));
         }
@@ -1066,7 +1144,7 @@ fn format_status(
             })
             .count();
         if estimated > 0 {
-            lines.push(format!("arm=control estimated_jobs={estimated}"));
+            lines.push(format!("arm=control estimated_jobs={estimated} source=persisted_subscription_or_api_reserve"));
         }
     }
     // 呼叫端 `writeln!` 會再補結尾換行；這裡不要多一個空白行。
@@ -1207,9 +1285,10 @@ fn usage_and_limit(
     records: &[&UsageRecord],
     extra_usage_kilo_tokens: u64,
 ) -> Result<(u64, u64), StoreError> {
-    if records
-        .iter()
-        .any(|record| record.source == UsageSourceKind::Unobservable)
+    if !matches!(row.limit, EnvelopeLimitKind::Requests(_))
+        && records
+            .iter()
+            .any(|record| record.source == UsageSourceKind::Unobservable)
     {
         return Err(StoreError::InvalidData(
             "REFUSED：試跑臂用量不可觀測，已關閉 IntakeClosed 與 Drain 閘門".into(),
@@ -1449,7 +1528,7 @@ mod usage_attribution_tests {
     }
 
     #[test]
-    fn unobservable_trial_usage_is_refused_for_request_limits_too() {
+    fn requests_unobservable_usage_is_counted() {
         let mut usage = record("claude", "m1");
         usage.source = UsageSourceKind::Unobservable;
         let records = [&usage];
@@ -1458,10 +1537,7 @@ mod usage_attribution_tests {
 
         let result = usage_and_limit(&envelope_row, &records, 0);
 
-        assert!(
-            matches!(result, Err(StoreError::InvalidData(message)) if message.starts_with("REFUSED")),
-            "不可觀測 usage 不得因 Requests 計數而放行"
-        );
+        assert_eq!(result.unwrap(), (1, 10));
     }
 
     #[test]

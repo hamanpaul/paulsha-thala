@@ -494,6 +494,14 @@ fn handle_command(
                     return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
                 }
                 add_live_doctor_counts(config, environment, &mut doctor)?;
+                if strict
+                    && doctor
+                        .entries
+                        .iter()
+                        .any(|entry| entry.detail.starts_with("error: worktree scan:"))
+                {
+                    return Err(CliError::Rejected("doctor --strict 無法完成 worktree 檢查"));
+                }
                 if output.text {
                     Ok(render_doctor_text(&doctor))
                 } else {
@@ -1352,13 +1360,14 @@ pub(crate) fn add_live_doctor_counts(
             live_worktrees.insert(path_key(&canonical));
         }
     }
-    scan_worktree_directories(
+    scan_worktree_diagnostics(
         root,
         &canonical_root,
         &main_checkout,
         &main_git_metadata,
         &mut live_worktrees,
-    )?;
+        doctor,
+    );
     let orphan_worktrees = live_worktrees
         .iter()
         .filter(|path| !registered_paths.contains(*path))
@@ -1401,6 +1410,35 @@ pub(crate) fn add_live_doctor_counts(
     Ok(())
 }
 
+fn scan_worktree_diagnostics(
+    root: &Path,
+    canonical_root: &Path,
+    main_checkout: &Path,
+    main_git_metadata: &Path,
+    live_worktrees: &mut BTreeSet<String>,
+    doctor: &mut DoctorView,
+) {
+    if let Err(error) = scan_worktree_directories(
+        root,
+        canonical_root,
+        main_checkout,
+        main_git_metadata,
+        live_worktrees,
+    ) {
+        doctor.entries.push(DoctorEntry {
+            kind: DoctorKind::WorktreeIsolated,
+            claim: None,
+            job: None,
+            detail: match error {
+                CliError::IoAt { stage, detail } => {
+                    format!("error: worktree scan: {stage}: {detail}")
+                }
+                _ => "error: worktree scan: 無法完成檢查".into(),
+            },
+        });
+    }
+}
+
 fn scan_worktree_directories(
     root: &Path,
     canonical_root: &Path,
@@ -1408,8 +1446,11 @@ fn scan_worktree_directories(
     main_git_metadata: &Path,
     live_worktrees: &mut BTreeSet<String>,
 ) -> Result<(), CliError> {
-    if !root.is_dir() {
-        return Ok(());
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(CliError::Rejected("worktree_root 不是目錄")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_at("讀取 worktree_root")(error)),
     }
     if path_is_within(canonical_root, main_git_metadata) {
         return Ok(());
@@ -2820,5 +2861,42 @@ mod wp7_inspect_tests {
     #[test]
     fn s17_1_inspect_job_cli_accepts_usage_trace_query() {
         assert!(Cli::try_parse_from(["thala", "inspect", "--claim", "c", "j@1", "--text"]).is_ok());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod p13_doctor_tests {
+    use super::*;
+    #[test]
+    fn doctor_permission_error_keeps_structured_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut doctor = DoctorView {
+            entries: Vec::new(),
+            thala_refs: Vec::new(),
+            volumes: Vec::new(),
+            worktree_bytes: None,
+            orphan_worktrees: 0,
+            residual_local_branches: 0,
+            temporary_refs: 0,
+            candidate_refs: 0,
+        };
+        scan_worktree_diagnostics(
+            &root,
+            &root,
+            &temp.path().join("main"),
+            &temp.path().join("main/.git"),
+            &mut BTreeSet::new(),
+            &mut doctor,
+        );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(doctor.entries.len(), 1);
+        assert!(doctor.entries[0]
+            .detail
+            .starts_with("error: worktree scan:"));
+        assert!(serde_json::to_string(&doctor).unwrap().contains("error:"));
     }
 }

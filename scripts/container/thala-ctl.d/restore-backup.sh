@@ -3,7 +3,7 @@
 set -euo pipefail
 thala_ctl_restore_backup() {
   if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    echo 'OK restore-backup <備份檔名> [--accept-loss]：停止容器後以 Core UID 還原'
+    echo 'OK restore-backup <備份檔名> [--accept-loss]：災難恢復：停止容器後以 Core UID 還原，不得接續同凍結'
     return 0
   fi
   local backup="${1:-}" accept=() running output rc=0

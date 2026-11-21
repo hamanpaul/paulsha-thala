@@ -90,9 +90,10 @@ PY
     printf '%s\n' "$report" | sed 's/^/  /' >&2
     # doctor errors (including thala exit 3) are container-command failures: FAILED/4, never REFUSED.
     rc=4
-    thala_ctl_image_result 4 "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous --accept-loss，或修正後重試 thala-ctl upgrade-image $image" "$output"
+    thala_ctl_image_result 4 "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous，或修正後重試 thala-ctl upgrade-image $image" "$output"
     return "$rc"
   }
+  output=$(THALA_M5_RC_RELEASE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 '新 image rc-subset 未通過；保留 Drain，下一步 rollback-image' "$output"; return 4; }
   if [[ -n "$capture_session" ]]; then
     . "$(dirname "${BASH_SOURCE[0]}")/egress-capture.sh"
     thala_ctl_upgrade_capture_ready "$capture_session" || return 3

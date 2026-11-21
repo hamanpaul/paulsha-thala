@@ -2,10 +2,10 @@
 set -euo pipefail
 thala_ctl_rollback_image() {
   if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    echo 'OK rollback-image <tag> [--accept-loss] [--force]：drain、手動還原升級前備份、替換 image'
+    echo 'OK rollback-image <tag> [--accept-loss] [--force]：drain、保留最新 DB、替換相容 image'
     return 0
   fi
-  local image="${1:-}" accept=() force=false output rc=0 backup ctl running run_label volume_key volume previous_container container
+  local image="${1:-}" accept=() force=false output rc=0 backup ctl running run_label volume_key volume previous_container container owned_drain=false
   [[ $# -gt 0 ]] && shift
   while [[ $# -gt 0 ]]; do case "$1" in --accept-loss) accept=(--accept-loss);; --force) force=true;; *) echo 'FAILED 未知旗標'; return 2;; esac; shift; done
   if [[ -z "$image" || "$image" == -* || -z "${THALA_HOST_ROOT:-}" || ! -f "$THALA_HOST_ROOT/image-upgrade.json" ]]; then echo 'REFUSED 需要 image tag 與升級前的 host 狀態檔'; return 3; fi
@@ -39,10 +39,14 @@ PY
   if [[ "$running" == true ]]; then
     if [[ "$force" == false ]]; then
       output=$("$ctl" exec drain --reason upgrade --wait --timeout "${THALA_DRAIN_TIMEOUT:-120}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '排空未完成；未停止容器' "$output"; return "$rc"; }
+    else
+      output=$("$ctl" exec drain --reason upgrade 2>&1) || return 4
     fi
+    [[ "$output" != *opened=true* ]] || owned_drain=true
     docker stop -t 60 "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo 'FAILED 停止容器失敗'; return 4; }
   elif [[ "$running" != false ]]; then echo 'REFUSED 容器狀態未知'; return 3; fi
-  output=$(THALA_IMAGE="$image" USER=upgrade bash "$(dirname "${BASH_SOURCE[0]}")/restore-backup.sh" "$backup" "${accept[@]}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '還原未完成；保留已停止的容器' "$output"; return "$rc"; }
+  # Image rollback preserves the latest state volume, usage and ops receipts.
+  # Disaster restore is a separate command and invalidates freeze continuity.
   # Keep the original stopped container until the replacement is healthy.
   docker rename "$container" "$previous_container" || { echo 'FAILED 保留原容器失敗'; return 4; }
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" --expect-volume-key "$volume_key" 2>&1) || {
@@ -79,12 +83,23 @@ PY
     thala_ctl_image_result 4 "舊 image doctor 檢查未通過；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
     return "$rc"
   }
+  output=$(THALA_M5_RC_RELEASE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 '舊 image rc-subset 未通過；保留 Drain' "$output"; return 4; }
+  local freeze_status capture_session
+  freeze_status=$("$ctl" exec trial freeze status 2>&1) || { echo 'REFUSED 無法核對回滾後凍結；保留 Drain'; return 3; }
+  if [[ "$freeze_status" == *freeze=* ]]; then
+    capture_session=$(sed -n 's/^session=//p' "$THALA_HOST_ROOT/audit/egress/.state" 2>/dev/null || true)
+    [[ -n "$capture_session" ]] || { echo 'REFUSED 回滾後缺少 capture；保留 Drain'; return 3; }
+    . "$(dirname "${BASH_SOURCE[0]}")/egress-capture.sh"
+    thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$capture_session.jsonl" "$capture_session" || { echo 'REFUSED 回滾後 capture 不完整；保留 Drain'; return 3; }
+  fi
+  if [[ "$owned_drain" == true ]]; then
   output=$("$ctl" exec drain --reopen 2>&1) || {
     rc=$?
     docker stop -t 60 "$container" >/dev/null 2>&1 || true
     thala_ctl_image_result "$rc" "舊 image 尚未通過重開檢查；已停止替換容器，原容器保留為 $previous_container（可重試，或以 docker rm -f $container && docker rename $previous_container $container 復原）" "$output"
     return "$rc"
   }
+  fi
   docker rm "$previous_container" >/dev/null || { echo 'FAILED 清除已停止原容器失敗'; return 4; }
   if [[ "$force" == true ]]; then
     thala_ctl_image_result 0 "image=$image；--force 以 C8-C 語意處理執行中 job" "$output"

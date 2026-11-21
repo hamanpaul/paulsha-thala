@@ -63,7 +63,9 @@ elif args[0]=='up':
         print('FAILED up 需要 resume、原 label 與 key'); sys.exit(2)
     (root/'thala-runtime').write_text('replacement')
     if os.environ.get('FAIL')=='up': print('FAILED old image failed'); sys.exit(5)
-elif args[:4]==['exec','drain','--reason','upgrade']: pass
+elif args[:4]==['exec','drain','--reason','upgrade']: print('opened=true')
+elif args==['m5','rc-subset']: pass
+elif args==['exec','trial','freeze','status']: print('none')
 elif args[:3]==['exec','doctor','--strict']:
     if os.environ.get('FAIL')=='doctor': print('FAILED strict'); sys.exit(3)
 elif args[:3]==['exec','drain','--reopen']:
@@ -77,6 +79,8 @@ fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
     executable(&root.path().join("ctl"), CTL);
     fs::write(root.path().join("thala-runtime"), "original").unwrap();
     fs::write(root.path().join("image-upgrade.json"), r#"{"previous_image":"old:image","image":"new:image","backup":"before.sqlite","force":false}"#).unwrap();
+    fs::write(root.path().join("latest-state.db"), b"latest measurement").unwrap();
+    fs::write(root.path().join("ops-receipts.json"), b"latest receipt").unwrap();
     let output = Command::new("bash")
         .arg(scripts().join("thala-ctl.d/rollback-image.sh"))
         .args(["old:image", "--accept-loss"])
@@ -114,6 +118,25 @@ fn s17c_9_j8_rollback_resumes_original_volumes_then_doctor_and_reopens() {
         "replacement"
     );
 }
+#[test]
+fn rollback_preserves_ops_receipts() {
+    let (root, out) = rollback("", "rb-j8");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        fs::read(root.path().join("latest-state.db")).unwrap(),
+        b"latest measurement"
+    );
+    assert_eq!(
+        fs::read(root.path().join("ops-receipts.json")).unwrap(),
+        b"latest receipt"
+    );
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    assert!(
+        !calls.contains("docker run"),
+        "image rollback must not invoke disaster restore: {calls}"
+    );
+}
+
 #[test]
 fn s17c_9_j8_rollback_failed_old_image_restores_original_container() {
     let (root, out) = rollback("up", "rb-j8");

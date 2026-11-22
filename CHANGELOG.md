@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- JEV 判斷回覆在 proxy 事件寫入前完成時不再被誤判為格式錯誤（R103-JEV）。
+
 - 派工拒絕訊息寫明訂閱週額度低於保留門檻或並行 slot 已滿的實際數值（R102-F21）；git 歷史查詢逐筆容錯、診斷節流（R102-F20b）。
 
 - git 歷史查詢失敗改為等下一個 tick 重試並寫入 daemon stderr，不再渲染成 NoLegalPath 或向主 agent 提問（R102-F20）；探針分批補上 self_dirs 單獨成批的邊界（R102-F19b）。

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- git 歷史查詢失敗改為等下一個 tick 重試並寫入 daemon stderr，不再渲染成 NoLegalPath 或向主 agent 提問（R102-F20）；探針分批補上 self_dirs 單獨成批的邊界（R102-F19b）。
+
 - 隔離探針輸入超過單框上限時由 daemon 分批執行並彙整（不截斷、不抽樣），修正並行時 before_agent 誤記 probe_error 隔離事故；完整清單另設 1 MiB fail-closed 上限（R102-F19）。
 
 - 凍結期間的 hot upgrade／image 回滾延續外連擷取證據：升級與回滾在排空中串接 capture session，定稿以 DB 排空證明接受多段 session；`m5 finalize` 補帶 `--host-egress`（R101-F15）。

@@ -1395,18 +1395,108 @@ fn derive_core_step_with_gate(
     thala_domain::next_step::derive_next_step(&eligible_facts, &history, &DeterministicFallback)
 }
 
-/// One stderr line for a failed candidate commit lookup. The error text is git's exit status and
-/// stderr summary (the command label carries no credentials); it is bounded to keep the line short.
+/// How often a persistent, identical lookup failure is summarized on stderr.
+const LOOKUP_FAILURE_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// One stderr line for a candidate commit lookup failure. `error` should already be scrubbed; it
+/// is collapsed to a single line and bounded here. `suppressed` is the number of identical
+/// failures since the previous line.
 fn commit_lookup_failure_line(
     claim: &thala_domain::ids::ClaimId,
     candidate: &str,
     error: &str,
+    suppressed: u64,
 ) -> String {
-    let summary: String = error.chars().take(400).collect();
+    let single_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary: String = single_line.chars().take(400).collect();
+    let repeated = if suppressed > 0 {
+        format!("（自上次記錄起另有 {suppressed} 次相同失敗）")
+    } else {
+        String::new()
+    };
     format!(
-        "Core 推導的 git 查詢失敗，下一個 tick 重試：操作=commit_of_candidate claim={claim} candidate={candidate} 原因={summary}"
+        "Core 推導的 git 查詢失敗，下一個 tick 重試：操作=commit_of_candidate claim={claim} candidate={candidate} 原因={summary}{repeated}"
     )
 }
+
+struct LookupFailureEntry {
+    error: String,
+    last_logged: Instant,
+    suppressed: u64,
+}
+
+/// Deduplicates the stderr diagnostic per (claim, candidate): the first failure, a changed error
+/// and the recovery are logged at once; a persistent identical failure only once per
+/// `LOOKUP_FAILURE_SUMMARY_INTERVAL`.
+struct LookupFailureLog {
+    entries: BTreeMap<(String, String), LookupFailureEntry>,
+}
+
+impl LookupFailureLog {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn failure(
+        &mut self,
+        claim: &thala_domain::ids::ClaimId,
+        candidate: &str,
+        error: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let normalized = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = (claim.to_string(), candidate.to_owned());
+        match self.entries.get_mut(&key) {
+            Some(entry)
+                if entry.error == normalized
+                    && now.saturating_duration_since(entry.last_logged)
+                        < LOOKUP_FAILURE_SUMMARY_INTERVAL =>
+            {
+                entry.suppressed += 1;
+                None
+            }
+            Some(entry) => {
+                let suppressed = if entry.error == normalized {
+                    entry.suppressed
+                } else {
+                    0
+                };
+                entry.error = normalized;
+                entry.last_logged = now;
+                entry.suppressed = 0;
+                Some(commit_lookup_failure_line(
+                    claim, candidate, error, suppressed,
+                ))
+            }
+            None => {
+                self.entries.insert(
+                    key,
+                    LookupFailureEntry {
+                        error: normalized,
+                        last_logged: now,
+                        suppressed: 0,
+                    },
+                );
+                Some(commit_lookup_failure_line(claim, candidate, error, 0))
+            }
+        }
+    }
+
+    fn recovered(&mut self, claim: &thala_domain::ids::ClaimId, candidate: &str) -> Option<String> {
+        let entry = self
+            .entries
+            .remove(&(claim.to_string(), candidate.to_owned()))?;
+        Some(format!(
+            "Core 推導的 git 查詢已恢復：操作=commit_of_candidate claim={claim} candidate={candidate}（自上次記錄起另有 {} 次相同失敗）",
+            entry.suppressed
+        ))
+    }
+}
+
+static LOOKUP_FAILURES: std::sync::Mutex<LookupFailureLog> =
+    std::sync::Mutex::new(LookupFailureLog::new());
 
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
@@ -1590,16 +1680,27 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
     ) -> Result<Option<thala_domain::ids::CommitId>, String> {
         let result =
             thala_domain::ports::GitHistoryPort::commit_of_candidate_checked(self.git, candidate);
-        if let Err(error) = &result {
-            let candidate_id = self
-                .candidate_ids
-                .iter()
-                .find(|(identity, _)| identity == candidate)
-                .map_or("unknown", |(_, id)| id.as_ref());
-            eprintln!(
-                "{}",
-                commit_lookup_failure_line(&self.claim, candidate_id, error)
-            );
+        let candidate_id = self
+            .candidate_ids
+            .iter()
+            .find(|(identity, _)| identity == candidate)
+            .map_or("unknown", |(_, id)| id.as_ref());
+        let line = {
+            let mut log = LOOKUP_FAILURES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &result {
+                Err(error) => {
+                    // Scrub before truncation, with the process environment's credential values.
+                    let environment = std::env::vars().collect::<BTreeMap<_, _>>();
+                    let scrubbed = crate::feedback::scrub(error, &environment);
+                    log.failure(&self.claim, candidate_id, &scrubbed, Instant::now())
+                }
+                Ok(_) => log.recovered(&self.claim, candidate_id),
+            }
+        };
+        if let Some(line) = line {
+            eprintln!("{line}");
         }
         result
     }

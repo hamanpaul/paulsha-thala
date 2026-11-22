@@ -7,10 +7,14 @@
 //! `process_claim`／`derive_core_step_for_tick`，真 Git repo、真 SQLite store；git 以 wrapper 指令碼
 //! 讓 `rev-list --all` 在旗標檔存在時失敗（模擬瞬斷），旗標移除即恢復。
 
-use super::m5_exit_p9_tests::{p9_ship_fixture, RUNTIME};
-use super::tests::m4_fixture_config;
 use super::*;
 use thala_domain::ids::ClaimId;
+// 以下只被 Unix 的測試使用（wrapper 指令碼與 `process_claim` 驅動）；Windows 的 clippy 不得有 unused import。
+#[cfg(unix)]
+use super::m5_exit_p9_tests::{p9_ship_fixture, RUNTIME};
+#[cfg(unix)]
+use super::tests::m4_fixture_config;
+#[cfg(unix)]
 use thala_domain::next_step::{Diagnostic, WaitingCondition};
 
 /// 回傳旗標檔路徑；旗標存在時 `git rev-list --all` 以 128 離開（stderr 帶可辨識的字串）。
@@ -142,17 +146,107 @@ fn m5_r102_f20_lookup_failure_line_names_operation_claim_candidate_and_git_error
     let line = commit_lookup_failure_line(
         &ClaimId::from("claim-x"),
         "cand-y",
-        "git 子程序失敗：git rev-list --all: fatal: simulated",
+        "git 子程序失敗：git rev-list --all (exit status 128): fatal: simulated",
+        0,
     );
     for expected in [
         "commit_of_candidate",
         "claim=claim-x",
         "candidate=cand-y",
         "rev-list --all",
+        "exit status 128",
         "fatal: simulated",
     ] {
         assert!(line.contains(expected), "{expected}: {line}");
     }
-    let long = commit_lookup_failure_line(&ClaimId::from("c"), "d", &"e".repeat(5000));
+    let long = commit_lookup_failure_line(&ClaimId::from("c"), "d", &"e".repeat(5000), 0);
     assert!(long.chars().count() < 600, "bounded");
+}
+
+#[test]
+fn m5_r102_f20_lookup_failure_line_is_a_single_line() {
+    let line = commit_lookup_failure_line(
+        &ClaimId::from("claim-x"),
+        "cand-y",
+        "fatal: first\nsecond\r\n\tthird\n",
+        0,
+    );
+    assert!(!line.contains('\n') && !line.contains('\r'), "{line:?}");
+    assert!(line.contains("fatal: first second third"), "{line}");
+}
+
+#[test]
+fn m5_r102_f20_lookup_failure_log_logs_first_summarizes_and_reports_recovery() {
+    let claim = ClaimId::from("claim-x");
+    let mut log = LookupFailureLog::new();
+    let t0 = Instant::now();
+    let first = log.failure(&claim, "cand-1", "fatal: boom", t0).unwrap();
+    assert!(!first.contains("另有"), "{first}");
+    // 持續的相同失敗（含同 tick 再推導）在間隔內不再輸出。
+    for seconds in [0, 1, 20, 59] {
+        assert_eq!(
+            log.failure(
+                &claim,
+                "cand-1",
+                "fatal: boom",
+                t0 + Duration::from_secs(seconds)
+            ),
+            None,
+            "{seconds}s"
+        );
+    }
+    // 另一個 candidate 與另一個錯誤各自立即記錄。
+    assert!(log.failure(&claim, "cand-2", "fatal: boom", t0).is_some());
+    assert!(log
+        .failure(
+            &claim,
+            "cand-1",
+            "fatal: different",
+            t0 + Duration::from_secs(5)
+        )
+        .is_some());
+    // 同一個錯誤超過間隔後輸出摘要，帶被省略的次數。
+    let summary = log
+        .failure(
+            &claim,
+            "cand-2",
+            "fatal: boom",
+            t0 + LOOKUP_FAILURE_SUMMARY_INTERVAL,
+        )
+        .unwrap();
+    assert!(
+        summary.contains("另有 0 次") || !summary.contains("另有"),
+        "{summary}"
+    );
+    let again = log.failure(
+        &claim,
+        "cand-2",
+        "fatal: boom",
+        t0 + LOOKUP_FAILURE_SUMMARY_INTERVAL,
+    );
+    assert_eq!(again, None);
+    let summary = log
+        .failure(
+            &claim,
+            "cand-2",
+            "fatal: boom",
+            t0 + LOOKUP_FAILURE_SUMMARY_INTERVAL * 2,
+        )
+        .unwrap();
+    assert!(summary.contains("另有 1 次相同失敗"), "{summary}");
+    // 恢復立即記錄一次，之後的失敗重新從「首次」開始。
+    let recovered = log.recovered(&claim, "cand-2").unwrap();
+    assert!(
+        recovered.contains("已恢復") && recovered.contains("cand-2"),
+        "{recovered}"
+    );
+    assert_eq!(log.recovered(&claim, "cand-2"), None);
+    assert!(log
+        .failure(
+            &claim,
+            "cand-2",
+            "fatal: boom",
+            t0 + LOOKUP_FAILURE_SUMMARY_INTERVAL * 2
+        )
+        .is_some());
 }

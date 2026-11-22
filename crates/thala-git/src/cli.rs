@@ -80,7 +80,15 @@ impl GitCli {
         if output.status.success() {
             Ok(output)
         } else {
-            Err(self.command_error(args, &output.stderr))
+            let mut error = self.command_error(args, &output.stderr);
+            // R102-F20: keep the exit status in the message (a signal death has no code).
+            if let GitCliError::Command { command, .. } = &mut error {
+                match output.status.code() {
+                    Some(code) => command.push_str(&format!(" (exit status {code})")),
+                    None => command.push_str(" (terminated by signal)"),
+                }
+            }
+            Err(error)
         }
     }
 

@@ -353,11 +353,16 @@ impl GitHistoryPort for GitCli {
     }
 
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
+        // M1 semantics (same as 56ec893): a commit whose lookup fails is skipped; a failed
+        // `rev-list` or no match is `None`.
         self.commit_of_candidate_checked(candidate).ok().flatten()
     }
 
-    /// R102-F20: `Ok(None)` only after the whole history was scanned without a match; a failed
-    /// git subprocess (spawn, exit status, output decoding) is an `Err`, never a silent "not found".
+    /// R102-F20: `Ok(None)` only after the whole history was scanned without a match and without
+    /// a failed per-commit query. A failed git subprocess is an `Err`, never a silent "not found".
+    /// A per-commit failure does not stop the scan: a fully verified match later in the history
+    /// is still returned (`Ok(Some)`); if nothing matches, the first failure and the number of
+    /// failed commits are reported as `Err`.
     fn commit_of_candidate_checked(
         &self,
         candidate: &CandidateIdentity,
@@ -375,24 +380,36 @@ impl GitHistoryPort for GitCli {
             .map_err(|error| error.to_string())?;
         let commits =
             output_text(output.stdout, "rev-list --all").map_err(|error| error.to_string())?;
+        let mut first_error: Option<String> = None;
+        let mut failed = 0usize;
         for line in commits.lines() {
             let commit = CommitId::from(line.trim());
-            if &self
-                .tree_id_of(&commit)
-                .map_err(|error| error.to_string())?
-                != tree
-            {
+            let commit_tree = match self.tree_id_of(&commit) {
+                Ok(commit_tree) => commit_tree,
+                Err(error) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| error.to_string());
+                    continue;
+                }
+            };
+            if &commit_tree != tree {
                 continue;
             }
-            if &self
-                .work_diff_id_of(base, &commit)
-                .map_err(|error| error.to_string())?
-                == work_diff
-            {
-                return Ok(Some(commit));
+            match self.work_diff_id_of(base, &commit) {
+                Ok(found) if &found == work_diff => return Ok(Some(commit)),
+                Ok(_) => {}
+                Err(error) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| error.to_string());
+                }
             }
         }
-        Ok(None)
+        match first_error {
+            Some(error) => Err(format!(
+                "{error} (per-commit query failed for {failed} commit(s); no verified match)"
+            )),
+            None => Ok(None),
+        }
     }
 
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff {

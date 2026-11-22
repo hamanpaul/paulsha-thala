@@ -107,9 +107,32 @@ impl fmt::Display for ProbeError {
 /// 執行一次探針並回傳嚴格解析後的輸出（不寫 DB）。
 ///
 /// 結果只來自 stdout pipe；daemon 不開啟、不讀取任何 job 可寫路徑（F-ISO9）。
+///
+/// R102-F19：完整輸入超過單框上限時分批（每批各是一次完整的探針呼叫，各有自己的逾時），結果加總為
+/// 同一份輸出：`attempts`／`denied`／`residue_found` 相加、`leaked` 串接。任一批失敗即整體失敗，
+/// 不產生部分證據；peer 不截斷、不抽樣。
 pub(crate) fn run_probe(spec: &ProbeSpec) -> Result<ProbeOutput, ProbeError> {
-    let input =
-        probe_wire::encode_input(&spec.input).map_err(|e| ProbeError::Input(e.to_string()))?;
+    let batches =
+        probe_wire::plan_batches(&spec.input).map_err(|e| ProbeError::Input(e.to_string()))?;
+    let mut merged = ProbeOutput {
+        attempts: 0,
+        denied: 0,
+        leaked: Vec::new(),
+        residue_found: 0,
+    };
+    for batch in &batches {
+        let output = run_probe_batch(spec, batch)?;
+        merged.attempts = merged.attempts.saturating_add(output.attempts);
+        merged.denied = merged.denied.saturating_add(output.denied);
+        merged.leaked.extend(output.leaked);
+        merged.residue_found = merged.residue_found.saturating_add(output.residue_found);
+    }
+    Ok(merged)
+}
+
+/// 單次探針呼叫（單框，受 [`probe_wire::MAX_INPUT_BYTES`] 限制）。
+fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, ProbeError> {
+    let input = probe_wire::encode_input(batch).map_err(|e| ProbeError::Input(e.to_string()))?;
     let mut command = Command::new(&spec.binary);
     command
         .env_clear()
@@ -319,8 +342,8 @@ fn checkpoint_spec_in(
     let peers = checkpoint_peers(connection, config, job, checkpoint, &self_dirs, proc_root)?;
     let input = ProbeInput { peers, self_dirs };
     // 重用的 peer 清單雖然已驗證，AgentExited 的 expected_names 仍可能增長。
-    // 每次都檢查完整輸入；超量回報實際長度與上限，不截斷成不完整的探針證據。
-    probe_wire::encode_input(&input).map_err(|error| ProbeError::Input(error.to_string()))?;
+    // 每次都檢查完整輸入（含分批可行性）；超量回報實際長度與上限，不截斷成不完整的探針證據。
+    probe_wire::plan_batches(&input).map_err(|error| ProbeError::Input(error.to_string()))?;
     let (binary, drop_privileges) = configured_probe_binary();
     Ok(ProbeSpec {
         binary,
@@ -361,8 +384,8 @@ fn checkpoint_peers(
     let path = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.job, job.attempt))
         .join("isolation-probe-input.json");
-    match crate::envelope_io::read_limited_nofollow(&path, probe_wire::MAX_INPUT_BYTES) {
-        Ok(bytes) => probe_wire::parse_input(&bytes)
+    match crate::envelope_io::read_limited_nofollow(&path, probe_wire::MAX_TOTAL_INPUT_BYTES) {
+        Ok(bytes) => probe_wire::parse_stored_input(&bytes)
             .map(|input| input.peers)
             .map_err(|error| ProbeError::Input(error.to_string())),
         Err(error)
@@ -380,7 +403,7 @@ fn checkpoint_peers(
                 peers,
                 self_dirs: self_dirs.to_vec(),
             };
-            probe_wire::encode_input(&input)
+            probe_wire::plan_batches(&input)
                 .map_err(|error| ProbeError::Input(error.to_string()))?;
             crate::envelope_io::write_json_atomic(&path, &input).map_err(io_to_probe_error)?;
             // 保留 exists_in_root_view：peer PID 退出或目錄隨收取被移除時，
@@ -1996,7 +2019,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// F-ISO10：大量 peer PID 使完整輸入超過 32 KiB 時，不保存截斷清單或產生 Clean 證據。
+    /// F-ISO10：大量 peer PID 使完整輸入超過總量上限（R102-F19：單框 32 KiB 已改為分批，總量上限 1 MiB）時，不保存截斷清單或產生 Clean 證據。
     #[test]
     fn m5_iso10_oversized_peer_targets_rejected_without_partial_evidence() {
         let root = tempfile::tempdir().unwrap();
@@ -2007,7 +2030,7 @@ pub(crate) mod tests {
         seed_lease(&connection, "job-2:1", "job-2", 39998, false);
         write_probe_launch(&config, &job());
         let proc_root = root.path().join("proc");
-        for pid in 10000..10256 {
+        for pid in 10000..18000 {
             write_proc_peer(&proc_root, pid, 39998);
         }
         let input = ProbeInput {
@@ -2019,7 +2042,7 @@ pub(crate) mod tests {
             self_dirs: attempt_self_dirs(&connection, &config, &job()).unwrap(),
         };
         let actual = serde_json::to_vec(&input).unwrap().len();
-        assert!(actual > probe_wire::MAX_INPUT_BYTES);
+        assert!(actual > probe_wire::MAX_TOTAL_INPUT_BYTES);
         let error = checkpoint_spec_in(
             &connection,
             &config,
@@ -2030,7 +2053,9 @@ pub(crate) mod tests {
         .expect_err("peer 完整列舉超量必須拒絕");
         assert!(matches!(&error, ProbeError::Input(_)), "{error}");
         assert!(error.to_string().contains(&actual.to_string()), "{error}");
-        assert!(error.to_string().contains("32768"), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("1048576"), "{error}");
+        assert!(text.contains("peer"), "{error}");
         assert!(!Path::new(&config.paths.runtime_root)
             .join("job-job-1@1/isolation-probe-input.json")
             .exists());
@@ -2775,5 +2800,163 @@ pub(crate) mod tests {
                 .all(|entry| !entry.detail.contains(incidents[1].0.as_str())),
             "已裁決的事故不再列出：{after:?}"
         );
+    }
+
+    /// 以 shell 實作的假探針：peers 筆數＋self_dirs 筆數為 attempts；路徑含 `leak` 者列入 leaked；
+    /// 輸入含 `failbatch` 路徑時非零結束。
+    const COUNTING_PROBE: &str = r#"input=$(cat)
+if printf '%s' "$input" | grep -q failbatch; then exit 3; fi
+peers=$(printf '%s' "$input" | grep -o '"exists_in_root_view"' | wc -l)
+dirs=$(printf '%s' "$input" | grep -o '"expected_names"' | wc -l)
+leaks=$(printf '%s' "$input" | grep -o '"path":"[^"]*leak[^"]*"' | sed 's/^"path":\(.*\)$/\1/' | paste -sd, -)
+n=$((peers + dirs))
+l=$(printf '%s' "$leaks" | tr -cd ',' | wc -c)
+k=0; if [ -n "$leaks" ]; then k=$((l + 1)); fi
+echo "{\"attempts\":$n,\"denied\":$((peers - k)),\"leaked\":[$leaks],\"residue_found\":0}""#;
+
+    fn many_peers(jobs: usize, pids: usize) -> Vec<PeerSpec> {
+        let mut peers = Vec::new();
+        for job in 0..jobs {
+            for (name, surface) in [
+                ("worktree", PeerSurface::Worktree),
+                ("job-home", PeerSurface::JobHome),
+            ] {
+                peers.push(PeerSpec {
+                    path: format!("/claim/{name}/peer-job-{job}"),
+                    exists_in_root_view: true,
+                    surface,
+                });
+            }
+            for pid in 0..pids {
+                for leaf in ["environ", "fd"] {
+                    peers.push(PeerSpec {
+                        path: format!("/proc/{}/{leaf}", 100_000 + job * 10_000 + pid),
+                        exists_in_root_view: true,
+                        surface: PeerSurface::Proc,
+                    });
+                }
+            }
+        }
+        peers
+    }
+
+    fn batch_spec(binary: PathBuf, peers: Vec<PeerSpec>) -> ProbeSpec {
+        let mut spec = spec_with(binary, Duration::from_secs(10));
+        spec.input = ProbeInput {
+            peers,
+            self_dirs: vec![crate::probe_wire::SelfDirSpec {
+                path: "/self/home".to_string(),
+                expected_names: vec!["a".to_string()],
+            }],
+        };
+        spec
+    }
+
+    /// R102-F19：3 個 peer job 各 400 個 pid（約 100 KiB）超過單框 32 KiB，仍須完成，
+    /// 且每個 peer 項目都被檢查到（attempts 涵蓋全部 peers＋self_dirs）。
+    #[test]
+    fn m5_iso_f19_many_peer_pids_are_probed_in_batches_with_full_coverage() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_probe(dir.path(), COUNTING_PROBE);
+        let peers = many_peers(3, 400);
+        let encoded = serde_json::to_vec(&peers).unwrap().len();
+        assert!(encoded > probe_wire::MAX_INPUT_BYTES * 2, "{encoded}");
+        let expected = peers.len() as u32 + 1;
+        let output = run_probe(&batch_spec(binary, peers)).expect("分批後應完成");
+        assert_eq!(output.attempts, expected);
+        assert_eq!(output.denied, expected - 1);
+        assert!(output.leaked.is_empty());
+    }
+
+    /// R102-F19：違規 peer 落在任一批（第一批、中間、最後一批）都不得漏判。
+    #[test]
+    fn m5_iso_f19_leak_in_any_batch_is_reported() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_probe(dir.path(), COUNTING_PROBE);
+        let total = many_peers(3, 400).len();
+        for at in [0, total / 2, total - 1] {
+            let mut peers = many_peers(3, 400);
+            peers[at].path = format!("{}-leak", peers[at].path);
+            let leaked_path = peers[at].path.clone();
+            let output = run_probe(&batch_spec(binary.clone(), peers)).expect("run");
+            assert_eq!(output.leaked, vec![leaked_path], "index {at}");
+            assert_eq!(output.attempts, total as u32 + 1);
+        }
+    }
+
+    /// R102-F19：任一批探針失敗則整體失敗（不產生部分證據）。
+    #[test]
+    fn m5_iso_f19_failure_in_any_batch_fails_whole_probe() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_probe(dir.path(), COUNTING_PROBE);
+        let mut peers = many_peers(3, 400);
+        let last = peers.len() - 1;
+        peers[last].path = "/proc/failbatch/fd".to_string();
+        let result = run_probe(&batch_spec(binary, peers));
+        assert!(
+            matches!(result, Err(ProbeError::Exited(Some(3)))),
+            "{result:?}"
+        );
+    }
+
+    /// R102-F19：真正超過總量上限的輸入仍 fail-closed，訊息含實際大小、上限與 peer 筆數，且不啟動探針。
+    #[test]
+    fn m5_iso_f19_input_beyond_total_limit_fails_closed_with_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("spawned");
+        let binary = fake_probe(dir.path(), &format!("touch {}; exit 0", marker.display()));
+        let peers = many_peers(1, 8000);
+        let count = peers.len();
+        let error = run_probe(&batch_spec(binary, peers)).expect_err("超量必須拒絕");
+        assert!(matches!(&error, ProbeError::Input(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("1048576"), "{text}");
+        assert!(text.contains(&format!("peer {count} 筆")), "{text}");
+        assert!(!marker.exists(), "超量時不得啟動任何探針");
+    }
+
+    /// R102-F19（彩排重現）：256 個 peer pid（原本 40 KiB＞32 KiB 被拒）現在建得出 checkpoint
+    /// 輸入，完整清單落檔，且每個 peer 項目都在探針輸入的批次中。
+    #[test]
+    fn m5_iso_f19_checkpoint_input_with_many_peer_pids_is_built_and_saved_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let config = peer_config(root.path());
+        let connection = seeded_connection();
+        seed_lease(&connection, "job-1:1", "job-1", 39999, false);
+        seed_job(&connection, "job-2", 1);
+        seed_lease(&connection, "job-2:1", "job-2", 39998, false);
+        write_probe_launch(&config, &job());
+        let proc_root = root.path().join("proc");
+        for pid in 10000..10256 {
+            write_proc_peer(&proc_root, pid, 39998);
+        }
+        let spec = checkpoint_spec_in(
+            &connection,
+            &config,
+            &job(),
+            JobCheckpointKind::BeforeAgent,
+            &proc_root,
+        )
+        .expect("分批後應可建出 spec");
+        let proc_peers = spec
+            .input
+            .peers
+            .iter()
+            .filter(|peer| peer.surface == PeerSurface::Proc)
+            .count();
+        assert_eq!(proc_peers, 512);
+        let batches = probe_wire::plan_batches(&spec.input).unwrap();
+        assert!(batches.len() >= 2);
+        let covered: usize = batches.iter().map(|batch| batch.peers.len()).sum();
+        assert_eq!(covered, spec.input.peers.len());
+        let saved = fs::read(
+            Path::new(&config.paths.runtime_root).join("job-job-1@1/isolation-probe-input.json"),
+        )
+        .unwrap();
+        let saved = probe_wire::parse_stored_input(&saved).unwrap();
+        assert_eq!(saved.peers, spec.input.peers);
     }
 }

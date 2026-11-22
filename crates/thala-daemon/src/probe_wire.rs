@@ -23,6 +23,13 @@ pub(crate) const MAX_WIRE_BYTES: usize = 64 * 1024;
 /// 因此輸入取 32 KiB 可保證輸出遠低於 [`MAX_WIRE_BYTES`]。
 pub(crate) const MAX_INPUT_BYTES: usize = 32 * 1024;
 
+/// 一次 launch 前 peer 清單（含 self_dirs）的總量上限，存於 daemon 保管的
+/// `isolation-probe-input.json`。單次探針呼叫仍受 [`MAX_INPUT_BYTES`] 限制：超過時由
+/// [`plan_batches`] 把 peers 分成多批，各批各自成為一次不超過單框上限的探針呼叫，
+/// daemon 端把結果加總成同一份 checkpoint。總量上限僅是 fail-closed 的防線（約為單框的 32 倍，
+/// 足以容納每個 peer job 數千個行程），不是為了縮小涵蓋；超過時整體拒絕，不截斷。
+pub(crate) const MAX_TOTAL_INPUT_BYTES: usize = 1024 * 1024;
+
 /// 探針要嘗試讀取的表面（規格 §9.1 第 4 點的四個隔離面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +80,12 @@ pub(crate) struct ProbeOutput {
 pub(crate) enum WireError {
     /// 超過長度上限。
     TooLarge { limit: usize, actual: usize },
+    /// 完整清單超過總量上限（含 peer 筆數，供診斷）。
+    TotalTooLarge {
+        limit: usize,
+        actual: usize,
+        peers: usize,
+    },
     /// JSON 語法或 schema 不符（含未知欄位、未知 surface）。
     Malformed(String),
     /// schema 正確但值不合法（相對路徑、空名稱、含路徑分隔符等）。
@@ -85,6 +98,14 @@ impl fmt::Display for WireError {
             Self::TooLarge { limit, actual } => {
                 write!(f, "超過長度上限（{actual} > {limit} bytes）")
             }
+            Self::TotalTooLarge {
+                limit,
+                actual,
+                peers,
+            } => write!(
+                f,
+                "完整探針輸入超過總量上限（{actual} > {limit} bytes，peer {peers} 筆）"
+            ),
             Self::Malformed(detail) => write!(f, "格式不合法：{detail}"),
             Self::Invalid(detail) => write!(f, "值不合法：{detail}"),
         }
@@ -152,6 +173,87 @@ pub(crate) fn encode_input(input: &ProbeInput) -> Result<Vec<u8>, WireError> {
         });
     }
     Ok(bytes)
+}
+
+/// 解析 daemon 保管的完整清單檔（不經 stdin，上限為 [`MAX_TOTAL_INPUT_BYTES`]）。
+pub(crate) fn parse_stored_input(bytes: &[u8]) -> Result<ProbeInput, WireError> {
+    if bytes.len() > MAX_TOTAL_INPUT_BYTES {
+        return Err(WireError::TotalTooLarge {
+            limit: MAX_TOTAL_INPUT_BYTES,
+            actual: bytes.len(),
+            peers: 0,
+        });
+    }
+    let input: ProbeInput =
+        serde_json::from_slice(bytes).map_err(|e| WireError::Malformed(e.to_string()))?;
+    input.validate()?;
+    Ok(input)
+}
+
+/// 把完整輸入切成一到多批，每批編碼後不超過 [`MAX_INPUT_BYTES`]。
+///
+/// - 每個 peer 恰好落在一批（不截斷、不抽樣、不重複）；`self_dirs` 只在第一批。
+/// - `self_dirs` 單獨就超過單框上限，或單一 peer 無法放進一批，回 [`WireError::TooLarge`]。
+/// - 完整輸入超過 [`MAX_TOTAL_INPUT_BYTES`] 回 [`WireError::TotalTooLarge`]。
+pub(crate) fn plan_batches(input: &ProbeInput) -> Result<Vec<ProbeInput>, WireError> {
+    input.validate()?;
+    let total = serde_json::to_vec(input)
+        .map_err(|e| WireError::Malformed(e.to_string()))?
+        .len();
+    if total > MAX_TOTAL_INPUT_BYTES {
+        return Err(WireError::TotalTooLarge {
+            limit: MAX_TOTAL_INPUT_BYTES,
+            actual: total,
+            peers: input.peers.len(),
+        });
+    }
+    let empty_len = |self_dirs: &[SelfDirSpec]| -> Result<usize, WireError> {
+        serde_json::to_vec(&ProbeInput {
+            peers: Vec::new(),
+            self_dirs: self_dirs.to_vec(),
+        })
+        .map(|bytes| bytes.len())
+        .map_err(|e| WireError::Malformed(e.to_string()))
+    };
+    let mut batches = Vec::new();
+    let mut current = ProbeInput {
+        peers: Vec::new(),
+        self_dirs: input.self_dirs.clone(),
+    };
+    let mut size = empty_len(&current.self_dirs)?;
+    if size > MAX_INPUT_BYTES {
+        return Err(WireError::TooLarge {
+            limit: MAX_INPUT_BYTES,
+            actual: size,
+        });
+    }
+    for peer in &input.peers {
+        // 每筆多算一個逗號：略為高估，保證實際編碼不超過上限。
+        let peer_len = serde_json::to_vec(peer)
+            .map_err(|e| WireError::Malformed(e.to_string()))?
+            .len()
+            + 1;
+        if size + peer_len > MAX_INPUT_BYTES {
+            if current.peers.is_empty() {
+                return Err(WireError::TooLarge {
+                    limit: MAX_INPUT_BYTES,
+                    actual: size + peer_len,
+                });
+            }
+            batches.push(std::mem::replace(
+                &mut current,
+                ProbeInput {
+                    peers: Vec::new(),
+                    self_dirs: Vec::new(),
+                },
+            ));
+            size = empty_len(&[])?;
+        }
+        size += peer_len;
+        current.peers.push(peer.clone());
+    }
+    batches.push(current);
+    Ok(batches)
 }
 
 /// 編碼探針輸出：一行 JSON 加結尾換行。
@@ -277,5 +379,102 @@ mod tests {
             Err(WireError::TooLarge { .. })
         ));
         assert!(matches!(parse_output(b""), Err(WireError::Malformed(_))));
+    }
+
+    fn peers(count: usize) -> Vec<PeerSpec> {
+        (0..count)
+            .map(|index| PeerSpec {
+                path: format!("/proc/{}/environ", 100_000 + index),
+                exists_in_root_view: true,
+                surface: PeerSurface::Proc,
+            })
+            .collect()
+    }
+
+    fn self_dir() -> SelfDirSpec {
+        SelfDirSpec {
+            path: "/self/home".to_string(),
+            expected_names: vec!["a".to_string()],
+        }
+    }
+
+    /// R102-F19：切批保留每個 peer（順序不變、不重複、不遺漏），每批編碼不超過單框上限，
+    /// self_dirs 只在第一批。
+    #[test]
+    fn plan_batches_covers_every_peer_within_frame_limit() {
+        let input = ProbeInput {
+            peers: peers(3000),
+            self_dirs: vec![self_dir()],
+        };
+        assert!(serde_json::to_vec(&input).unwrap().len() > MAX_INPUT_BYTES);
+        let batches = plan_batches(&input).expect("plan");
+        assert!(batches.len() >= 2);
+        let flat: Vec<PeerSpec> = batches.iter().flat_map(|b| b.peers.clone()).collect();
+        assert_eq!(flat, input.peers);
+        assert_eq!(batches[0].self_dirs, input.self_dirs);
+        assert!(batches[1..].iter().all(|b| b.self_dirs.is_empty()));
+        for batch in &batches {
+            assert!(encode_input(batch).is_ok());
+        }
+    }
+
+    #[test]
+    fn plan_batches_small_input_is_single_unchanged_batch() {
+        let input = ProbeInput {
+            peers: peers(3),
+            self_dirs: vec![self_dir()],
+        };
+        assert_eq!(plan_batches(&input).unwrap(), vec![input]);
+        let empty = ProbeInput {
+            peers: Vec::new(),
+            self_dirs: Vec::new(),
+        };
+        assert_eq!(plan_batches(&empty).unwrap().len(), 1);
+    }
+
+    /// 超過總量上限與單框無法容納（self_dirs 過大）都 fail-closed，且訊息帶大小／上限／peer 筆數。
+    #[test]
+    fn plan_batches_rejects_beyond_total_and_oversized_self_dirs() {
+        let huge = ProbeInput {
+            peers: peers(20_000),
+            self_dirs: Vec::new(),
+        };
+        let error = plan_batches(&huge).expect_err("total");
+        assert!(matches!(
+            error,
+            WireError::TotalTooLarge { peers: 20_000, .. }
+        ));
+        let text = error.to_string();
+        assert!(text.contains(&MAX_TOTAL_INPUT_BYTES.to_string()), "{text}");
+        assert!(text.contains("peer 20000 筆"), "{text}");
+
+        let fat = ProbeInput {
+            peers: peers(1),
+            self_dirs: vec![SelfDirSpec {
+                path: "/self/home".to_string(),
+                expected_names: (0..600)
+                    .map(|i| format!("{i:04}{}", "x".repeat(80)))
+                    .collect(),
+            }],
+        };
+        assert!(matches!(
+            plan_batches(&fat),
+            Err(WireError::TooLarge { limit, .. }) if limit == MAX_INPUT_BYTES
+        ));
+    }
+
+    #[test]
+    fn stored_input_limit_is_the_total_limit() {
+        let ok = serde_json::to_vec(&ProbeInput {
+            peers: peers(1000),
+            self_dirs: Vec::new(),
+        })
+        .unwrap();
+        assert!(ok.len() > MAX_INPUT_BYTES);
+        assert!(parse_stored_input(&ok).is_ok());
+        assert!(matches!(
+            parse_stored_input(&vec![b' '; MAX_TOTAL_INPUT_BYTES + 1]),
+            Err(WireError::TotalTooLarge { .. })
+        ));
     }
 }

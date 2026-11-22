@@ -10365,6 +10365,22 @@ fn runtime_watch_reports_missing_current_jev_answer() {
 }
 
 #[test]
+fn r103_judgment_status_accepts_current_answer_with_proxy_evidence() {
+    let site = Site::new(true);
+    install_freeze_direct(&site, &pi_only_freeze(&site));
+    // 沿用 preflight 的正式 schema fixture；只略過未建立的 shadow 父列 FK。
+    let conn = Connection::open(&site.config.paths.state_db).unwrap();
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    seed_judgment_db(&conn, JudgmentDb::Answer);
+    drop(conn);
+
+    let output = run_envelope(&site, &["judgment-status"]);
+    assert!(output.status.success(), "{output:?}");
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status, json!({"current_jev_answer": true}));
+}
+
+#[test]
 fn stale_exhaustion_signal_cannot_be_bypassed() {
     let site = no_copilot_exhaustion_site();
     let claim = submit_cohort(&site, 1, &full_registry(&site)).unwrap();

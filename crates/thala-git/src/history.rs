@@ -353,28 +353,46 @@ impl GitHistoryPort for GitCli {
     }
 
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
+        self.commit_of_candidate_checked(candidate).ok().flatten()
+    }
+
+    /// R102-F20: `Ok(None)` only after the whole history was scanned without a match; a failed
+    /// git subprocess (spawn, exit status, output decoding) is an `Err`, never a silent "not found".
+    fn commit_of_candidate_checked(
+        &self,
+        candidate: &CandidateIdentity,
+    ) -> Result<Option<CommitId>, String> {
         let CandidateIdentity::Git {
             tree,
             base,
             work_diff,
         } = candidate
         else {
-            return None;
+            return Ok(None);
         };
         let output = self
             .run([OsString::from("rev-list"), OsString::from("--all")])
-            .ok()?;
-        let commits = output_text(output.stdout, "rev-list --all").ok()?;
+            .map_err(|error| error.to_string())?;
+        let commits =
+            output_text(output.stdout, "rev-list --all").map_err(|error| error.to_string())?;
         for line in commits.lines() {
             let commit = CommitId::from(line.trim());
-            if self.tree_id_of(&commit).ok().as_ref() != Some(tree) {
+            if &self
+                .tree_id_of(&commit)
+                .map_err(|error| error.to_string())?
+                != tree
+            {
                 continue;
             }
-            if self.work_diff_id_of(base, &commit).ok().as_ref() == Some(work_diff) {
-                return Some(commit);
+            if &self
+                .work_diff_id_of(base, &commit)
+                .map_err(|error| error.to_string())?
+                == work_diff
+            {
+                return Ok(Some(commit));
             }
         }
-        None
+        Ok(None)
     }
 
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff {

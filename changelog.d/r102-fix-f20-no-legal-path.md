@@ -1,0 +1,2 @@
+### Fixed
+- R102-F20：形成 ship candidate 時，git 歷史查詢失敗（`rev-list --all` 等子程序非零退出、spawn 失敗、輸出無法解析）不再被吞成「查無 commit」而渲染成 `Blocked(NoLegalPath)`＋主 agent 提問。`GitHistoryPort` 新增帶預設實作的 `commit_of_candidate_checked`（`Ok(None)`＝查完沒有符合、`Err`＝查詢失敗；既有 adapter 與 M1 方法不變），`GitCli` 覆寫之；推導在查詢失敗時沿用 `Waiting(MergeQueueTurn)` 等下一個 tick、診斷帶出原因、保留 merge queue 位置，也不再因查詢失敗誤問 FinalApproval。查完沒有符合的 commit 仍是原本的 `NoLegalPath`。Core 在查詢失敗時寫一行 stderr（操作、claim、candidate、git 退出狀態與 stderr 摘要）供事後查證。

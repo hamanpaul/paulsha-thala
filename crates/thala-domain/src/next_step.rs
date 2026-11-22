@@ -4513,13 +4513,23 @@ fn find_producers_inner(
         if !failed_operation.is_some_and(|operation| {
             rebuilt_ship_after_merge_failure(facts, operation, reconciled.active_ship.as_ref())
         }) {
-            queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
-            if let Some(producer) = form_ship_producer(facts, reconciled, git, source_id) {
-                producers.push(producer);
-            } else {
-                diagnostics.push(Diagnostic::ResourcePolicy(
-                    "current candidate commit is unavailable".into(),
-                ));
+            match form_ship_producer(facts, reconciled, git, source_id) {
+                Ok(producer) => {
+                    queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+                    producers.push(producer);
+                }
+                Err(unavailable) => {
+                    // A failed git query is not a verdict: keep the queue position and retry.
+                    if !matches!(unavailable, ShipSourceUnavailable::QueryFailed(_)) {
+                        queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+                    }
+                    note_ship_source_unavailable(
+                        unavailable,
+                        "current candidate commit is unavailable",
+                        &mut producers,
+                        &mut diagnostics,
+                    );
+                }
             }
             return (
                 producers,
@@ -4531,12 +4541,14 @@ fn find_producers_inner(
         }
     }
     if reconciled.target_moved_to.is_some() && reconciled.active_ship.is_none() {
-        if let Some(producer) = form_ship_producer(facts, reconciled, git, source_id) {
-            producers.push(producer);
-        } else {
-            diagnostics.push(Diagnostic::ResourcePolicy(
-                "current candidate commit is unavailable".into(),
-            ));
+        match form_ship_producer(facts, reconciled, git, source_id) {
+            Ok(producer) => producers.push(producer),
+            Err(unavailable) => note_ship_source_unavailable(
+                unavailable,
+                "current candidate commit is unavailable",
+                &mut producers,
+                &mut diagnostics,
+            ),
         }
         return (
             producers,
@@ -4547,12 +4559,14 @@ fn find_producers_inner(
         );
     }
     let Some(ship) = reconciled.active_ship.as_ref() else {
-        if let Some(producer) = form_ship_producer(facts, reconciled, git, source_id) {
-            producers.push(producer);
-        } else {
-            diagnostics.push(Diagnostic::ResourcePolicy(
-                "current candidate commit is unavailable".into(),
-            ));
+        match form_ship_producer(facts, reconciled, git, source_id) {
+            Ok(producer) => producers.push(producer),
+            Err(unavailable) => note_ship_source_unavailable(
+                unavailable,
+                "current candidate commit is unavailable",
+                &mut producers,
+                &mut diagnostics,
+            ),
         }
         return (
             producers,
@@ -4732,12 +4746,14 @@ fn find_producers_inner(
         }
 
         if conflict_scope_final_approval_matches(facts, ship, resolution) {
-            if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
-                producers.push(producer);
-            } else {
-                diagnostics.push(Diagnostic::ResourcePolicy(
-                    "conflict resolution candidate commit is unavailable".into(),
-                ));
+            match form_ship_producer(facts, reconciled, git, &resolution.id) {
+                Ok(producer) => producers.push(producer),
+                Err(unavailable) => note_ship_source_unavailable(
+                    unavailable,
+                    "conflict resolution candidate commit is unavailable",
+                    &mut producers,
+                    &mut diagnostics,
+                ),
             }
             return (
                 producers,
@@ -4812,12 +4828,14 @@ fn find_producers_inner(
                     authorization_version: facts.authorization.version,
                 });
                 judgments.push(judgment);
-                if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
-                    producers.push(producer);
-                } else {
-                    diagnostics.push(Diagnostic::ResourcePolicy(
-                        "conflict resolution candidate commit is unavailable".into(),
-                    ));
+                match form_ship_producer(facts, reconciled, git, &resolution.id) {
+                    Ok(producer) => producers.push(producer),
+                    Err(unavailable) => note_ship_source_unavailable(
+                        unavailable,
+                        "conflict resolution candidate commit is unavailable",
+                        &mut producers,
+                        &mut diagnostics,
+                    ),
                 }
             } else {
                 judgments.push(judgment);
@@ -4842,8 +4860,28 @@ fn find_producers_inner(
         );
     }
 
-    let source_commit =
-        source_identity(facts, source_id).and_then(|identity| git.commit_of_candidate(identity));
+    let source_commit = match source_identity(facts, source_id)
+        .map(|identity| git.commit_of_candidate_checked(identity))
+        .unwrap_or(Ok(None))
+    {
+        Ok(commit) => commit,
+        Err(error) => {
+            // A failed git query must not turn into a (spurious) final-approval question.
+            note_ship_source_unavailable(
+                ShipSourceUnavailable::QueryFailed(error),
+                "",
+                &mut producers,
+                &mut diagnostics,
+            );
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+    };
     let Some(source_commit) = source_commit else {
         producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
         return (
@@ -7358,15 +7396,51 @@ fn source_identity<'a>(
         .map(|candidate| &candidate.identity)
 }
 
+/// Why a ship candidate cannot be formed from the current source right now.
+enum ShipSourceUnavailable {
+    /// The history query completed and found no commit for the candidate identity.
+    Missing,
+    /// The history query itself failed (git subprocess or parsing). No verdict about the
+    /// candidate; the next tick retries.
+    QueryFailed(String),
+}
+
+/// R102-F20: a failed query waits for the next tick (`WaitQueueTurn`, rendered as the existing
+/// merge-queue wait) with a diagnostic; only a completed query with no match keeps the
+/// deterministic "unavailable" diagnostic that can end in `NoLegalPath`.
+fn note_ship_source_unavailable(
+    unavailable: ShipSourceUnavailable,
+    missing_message: &str,
+    producers: &mut Vec<Producer>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match unavailable {
+        ShipSourceUnavailable::Missing => {
+            diagnostics.push(Diagnostic::ResourcePolicy(missing_message.into()));
+        }
+        ShipSourceUnavailable::QueryFailed(error) => {
+            diagnostics.push(Diagnostic::ResourcePolicy(format!(
+                "git history query failed; retrying on the next tick: {error}"
+            )));
+            producers.push(Producer::WaitQueueTurn);
+        }
+    }
+}
+
 fn form_ship_producer(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     git: &dyn GitHistoryPort,
     source: &CandidateId,
-) -> Option<Producer> {
-    let source_commit =
-        source_identity(facts, source).and_then(|identity| git.commit_of_candidate(identity))?;
-    Some(Producer::Git(GitOperationIntent::FormShipCandidate {
+) -> Result<Producer, ShipSourceUnavailable> {
+    let source_commit = match source_identity(facts, source)
+        .map(|identity| git.commit_of_candidate_checked(identity))
+    {
+        Some(Ok(Some(commit))) => commit,
+        Some(Err(error)) => return Err(ShipSourceUnavailable::QueryFailed(error)),
+        Some(Ok(None)) | None => return Err(ShipSourceUnavailable::Missing),
+    };
+    Ok(Producer::Git(GitOperationIntent::FormShipCandidate {
         source: source.clone(),
         source_commit,
         target: TargetTip {

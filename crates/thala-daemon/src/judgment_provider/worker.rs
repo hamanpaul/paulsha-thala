@@ -522,6 +522,12 @@ pub(crate) fn worker_tick(
                     call.outcome = JudgmentCallOutcomeKind::MalformedReply;
                     call.http_status = None;
                     call.proxy_event = None;
+                    if call.local_addr.is_some() {
+                        doctors.push(doctor(
+                            &provider_id,
+                            "判斷回覆已解析為 Answer，但找不到唯一可用的 proxy 事件（事件缺失、符合事件不唯一或讀取失敗）；已記為 malformed_reply",
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -785,13 +791,16 @@ fn matching_proxy_event(
     };
     let low = call.started_unix_ms.min(call.finished_unix_ms);
     let high = call.started_unix_ms.max(call.finished_unix_ms);
-    // PeerUnresolved spends at least 30 ms rereading /proc before curl sees the close. Give the
-    // pipe reader time to commit that event; synthetic/fake failures must not advance past their
-    // injected call clock while waiting for an event that will never exist.
+    // curl can return an Answer before the pipe reader commits the closed connection's event.
+    // PeerUnresolved spends at least 30 ms rereading /proc before curl sees the close; preserve
+    // its existing 1 s allowance. Calls without local_addr return above without waiting.
+    // Use Instant so synthetic/fake calls with an injected, frozen clock still stop waiting.
     let peer_lookup_window = call.outcome == JudgmentCallOutcomeKind::TransportError
         && call.finished_unix_ms.saturating_sub(call.started_unix_ms) >= 20;
     let deadline = std::time::Instant::now()
-        + if peer_lookup_window {
+        + if call.outcome == JudgmentCallOutcomeKind::Answer {
+            Duration::from_secs(2)
+        } else if peer_lookup_window {
             Duration::from_secs(1)
         } else {
             Duration::ZERO
@@ -3716,6 +3725,155 @@ mod tests {
         assert_eq!(agrees, Some(false));
         assert_eq!(store_count(&connection, "judgements"), 0);
         assert_eq!(store_count(&connection, "decisions"), 0);
+    }
+
+    fn r103_answer_port(local_addr: Option<String>) -> Arc<FakeJudgmentPort> {
+        Arc::new(
+            FakeJudgmentPort::new(
+                "jev",
+                BTreeSet::from([JudgmentPoint::SizingAndUsageForecast]),
+                qualification(),
+                [FakeJudgmentBehaviorKind::Reply {
+                    reply: JudgmentReply::Answer {
+                        value: serde_json::json!({"size": 1}),
+                        qualification: qualification(),
+                    },
+                    outcome: JudgmentCallOutcomeKind::Answer,
+                    http_status: Some(200),
+                    input_tokens: Some(449),
+                    output_tokens: Some(36),
+                }],
+            )
+            .with_local_addr(local_addr),
+        )
+    }
+
+    fn r103_proxy_event(now: u64) -> JudgmentProxyEventRecord {
+        JudgmentProxyEventRecord {
+            event_id: String::new(),
+            peer_addr: "127.0.0.1:43210".into(),
+            peer_uid: Some(23_013),
+            target: Some("api.typesafe.ai:443".into()),
+            refusal: None,
+            upstream_local_addr: Some("127.0.0.1:39443".into()),
+            upstream_remote_addr: Some("203.0.113.5:443".into()),
+            opened_unix_ms: now,
+            closed_unix_ms: now,
+            bytes_up: 1,
+            bytes_down: 1,
+            recorded_seq: Seq(0),
+        }
+    }
+
+    #[test]
+    fn r103_answer_waits_for_proxy_event_written_after_call_returns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let (dir, connection, facts) = worker_store();
+        record_sizing_input(&connection, &facts, 0, serde_json::json!({"size": 1}), None);
+        let path = dir.path().join("state.db");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let connection = thala_store::connection::open_path(&path).unwrap();
+            ready_tx.send(()).unwrap();
+            let now = returned_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            thala_store::write::record_judgment_proxy_event(&connection, &r103_proxy_event(now))
+                .unwrap()
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let now = now_unix_ms();
+        let fake = r103_answer_port(Some("127.0.0.1:43210".into()));
+        let table = provider_table(fake.clone(), provider_record(1_000));
+        let mut env = worker_env(now, BTreeSet::new(), scan_context());
+        let clock_reads = AtomicUsize::new(0);
+        // execute_call 第二次讀時鐘是在收到 provider 回覆後；事件必定更晚才提交。
+        // 時鐘固定不前進，等待仍必須以 Instant 有界結束。
+        env.call_clock = Arc::new(move || {
+            if clock_reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                returned_tx.send(now).unwrap();
+            }
+            now
+        });
+        let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
+        let event = writer.join().unwrap();
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].outcome, JudgmentCallOutcomeKind::Answer);
+        assert_eq!(
+            calls[0].proxy_event.as_deref(),
+            Some(event.event_id.as_str())
+        );
+        assert_eq!(calls[0].http_status, Some(200));
+        assert!(event.recorded_seq < calls[0].recorded_seq);
+        assert_eq!(fake.call_count(), 1);
+        assert!(doctors.is_empty(), "{doctors:?}");
+    }
+
+    #[test]
+    fn r103_answer_proxy_evidence_remains_fail_closed() {
+        use thala_domain::judgment_provider::JudgmentProxyRefusalReason;
+
+        for case in ["missing", "no_local_addr", "refused", "ambiguous"] {
+            let (_dir, connection, facts) = worker_store();
+            record_sizing_input(&connection, &facts, 0, serde_json::json!({"size": 1}), None);
+            let now = now_unix_ms();
+            let mut event = r103_proxy_event(now);
+            if case == "refused" {
+                event.refusal = Some(JudgmentProxyRefusalReason::PeerUnresolved);
+                event.target = None;
+                event.upstream_local_addr = None;
+                event.upstream_remote_addr = None;
+                event.bytes_up = 0;
+                event.bytes_down = 0;
+            }
+            if matches!(case, "refused" | "ambiguous") {
+                thala_store::write::record_judgment_proxy_event(&connection, &event).unwrap();
+            }
+            if case == "ambiguous" {
+                thala_store::write::record_judgment_proxy_event(&connection, &event).unwrap();
+            }
+            let local_addr = (case != "no_local_addr").then(|| "127.0.0.1:43210".into());
+            let fake = r103_answer_port(local_addr);
+            let table = provider_table(fake.clone(), provider_record(1_000));
+            // 固定的注入時鐘不能讓缺失事件的輪詢永久等待。
+            let env = worker_env(now, BTreeSet::new(), scan_context());
+            let started = Instant::now();
+            let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
+            let elapsed = started.elapsed();
+            let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+            assert_eq!(calls.len(), 1, "{case}");
+            let expected = if case == "refused" {
+                JudgmentCallOutcomeKind::ProxyRefused
+            } else {
+                JudgmentCallOutcomeKind::MalformedReply
+            };
+            assert_eq!(calls[0].outcome, expected, "{case}");
+            assert!(calls[0].proxy_event.is_none(), "{case}");
+            assert_eq!(fake.call_count(), 1);
+            if case != "refused" {
+                if case != "no_local_addr" {
+                    assert!(calls[0].http_status.is_none(), "{case}");
+                    assert!(
+                        doctors.iter().any(|entry| {
+                            entry.kind == DoctorKind::JudgmentProviderDegraded
+                                && entry.detail.contains("找不到唯一可用的 proxy 事件")
+                        }),
+                        "{case}: {doctors:?}"
+                    );
+                } else {
+                    assert!(doctors.is_empty(), "{doctors:?}");
+                }
+            }
+            if case == "missing" {
+                assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+                assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+            } else {
+                assert!(elapsed < Duration::from_secs(1), "{case}: {elapsed:?}");
+            }
+        }
     }
 
     /// 回傳 Answer 的 fake 與其代理事件；供呼叫時窗測試共用。

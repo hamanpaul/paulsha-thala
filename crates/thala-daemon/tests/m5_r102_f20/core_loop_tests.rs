@@ -250,3 +250,89 @@ fn m5_r102_f20_lookup_failure_log_logs_first_summarizes_and_reports_recovery() {
         )
         .is_some());
 }
+
+#[test]
+fn m5_r102_f20_lookup_failure_log_evicts_least_recently_updated_and_relogs() {
+    let claim = ClaimId::from("claim-capacity");
+    let mut log = LookupFailureLog::new();
+    let t0 = Instant::now();
+    for n in 0..256 {
+        assert!(log
+            .failure(&claim, &format!("cand-{n:03}"), "fatal: boom", t0)
+            .is_some());
+    }
+    // A suppressed repeat still refreshes recency, independently of last_logged.
+    let t1 = t0 + Duration::from_secs(1);
+    assert!(log.failure(&claim, "cand-000", "fatal: boom", t1).is_none());
+    assert!(log.failure(&claim, "overflow", "fatal: boom", t1).is_some());
+    assert_eq!(log.entries.len(), 256);
+    assert!(log
+        .entries
+        .contains_key(&(claim.to_string(), "cand-000".into())));
+    assert!(!log
+        .entries
+        .contains_key(&(claim.to_string(), "cand-001".into())));
+    let line = log.failure(&claim, "cand-001", "fatal: boom", t1).unwrap();
+    assert!(
+        !line.contains("另有"),
+        "evicted key must log immediately: {line}"
+    );
+    assert_eq!(log.entries.len(), 256);
+}
+
+#[test]
+fn m5_r102_f20_lookup_failure_log_bounds_retained_error() {
+    let claim = ClaimId::from("claim-long-error");
+    let mut log = LookupFailureLog::new();
+    let error = format!("fatal: {}\n tail", "錯".repeat(5000));
+    let line = log.failure(&claim, "cand", &error, Instant::now()).unwrap();
+    let retained = &log.entries[&(claim.to_string(), "cand".into())].error;
+    assert_eq!(retained.chars().count(), 400);
+    assert!(!retained.contains('\n'));
+    assert!(line.contains(retained));
+    let now = Instant::now();
+    assert!(log.failure(&claim, "cand", &error, now).is_none());
+    // A changed tail still counts as a changed error even beyond the retained prefix.
+    assert!(log
+        .failure(&claim, "cand", &format!("{error} changed"), now)
+        .is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_r102_f20_lookup_failure_scrubs_inherited_environment_before_retaining() {
+    let (mut fixture, connection, facts, _) = p9_ship_fixture();
+    let flag = flaky_rev_list_git(&mut fixture);
+    let wrapper = std::fs::read_to_string(&fixture.cli.git_bin)
+        .unwrap()
+        .replace("simulated transient failure", "synthetic-credential-value");
+    std::fs::write(&fixture.cli.git_bin, wrapper).unwrap();
+    std::fs::write(flag, b"x").unwrap();
+    let mut config = m4_fixture_config(&fixture, &facts);
+    config
+        .inherited_env
+        .insert("GH_TOKEN".into(), "synthetic-credential-value".into());
+    let mut history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    // Keep this test's process-global diagnostic key separate from other p9 fixtures.
+    history.claim = ClaimId::from("r102g-scrub-environment");
+    history.scrub_environment = Some(&config.inherited_env);
+    assert!(
+        thala_domain::ports::GitHistoryPort::commit_of_candidate_checked(
+            &history,
+            &facts.candidates[0].identity,
+        )
+        .is_err()
+    );
+    let log = LOOKUP_FAILURES.lock().unwrap();
+    let errors: Vec<_> = log
+        .entries
+        .iter()
+        .filter(|((claim, _), _)| claim == history.claim.as_ref())
+        .map(|(_, entry)| &entry.error)
+        .collect();
+    assert!(!errors.is_empty());
+    for error in errors {
+        assert!(!error.contains("synthetic-credential-value"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
+    }
+}

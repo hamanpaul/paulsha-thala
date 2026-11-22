@@ -1180,7 +1180,13 @@ fn derive_core_step_for_tick_once(
         }
     }
     let derive = |facts: &ClaimFacts, git: &mut GitCli| {
-        derive_core_step_with_gate(Some(connection), facts, git, &config.harness_tables)
+        derive_core_step_with_gate(
+            Some(connection),
+            facts,
+            git,
+            &config.harness_tables,
+            &config.inherited_env,
+        )
     };
     let mut derivation = if overlays.is_empty() {
         derive(&available_facts, git)
@@ -1301,7 +1307,7 @@ fn derive_core_step(
     git: &mut GitCli,
     harness_tables: &[HarnessCommandTable],
 ) -> Derivation {
-    derive_core_step_with_gate(None, facts, git, harness_tables)
+    derive_core_step_with_gate(None, facts, git, harness_tables, &BTreeMap::new())
 }
 
 fn derive_core_step_with_gate(
@@ -1309,8 +1315,10 @@ fn derive_core_step_with_gate(
     facts: &ClaimFacts,
     git: &mut GitCli,
     harness_tables: &[HarnessCommandTable],
+    environment: &BTreeMap<String, String>,
 ) -> Derivation {
-    let history = ConflictPreviewHistory::new(facts, git, connection);
+    let mut history = ConflictPreviewHistory::new(facts, git, connection);
+    history.scrub_environment = Some(environment);
     let initial =
         thala_domain::next_step::derive_next_step(facts, &history, &DeterministicFallback);
     let Derivation::Continue(step) = &initial else {
@@ -1397,6 +1405,17 @@ fn derive_core_step_with_gate(
 
 /// How often a persistent, identical lookup failure is summarized on stderr.
 const LOOKUP_FAILURE_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+const LOOKUP_FAILURE_CAPACITY: usize = 256;
+const LOOKUP_FAILURE_ERROR_CHARS: usize = 400;
+
+fn lookup_failure_summary(error: &str) -> String {
+    error
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(LOOKUP_FAILURE_ERROR_CHARS)
+        .collect()
+}
 
 /// One stderr line for a candidate commit lookup failure. `error` should already be scrubbed; it
 /// is collapsed to a single line and bounded here. `suppressed` is the number of identical
@@ -1407,8 +1426,7 @@ fn commit_lookup_failure_line(
     error: &str,
     suppressed: u64,
 ) -> String {
-    let single_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    let summary: String = single_line.chars().take(400).collect();
+    let summary = lookup_failure_summary(error);
     let repeated = if suppressed > 0 {
         format!("（自上次記錄起另有 {suppressed} 次相同失敗）")
     } else {
@@ -1421,7 +1439,9 @@ fn commit_lookup_failure_line(
 
 struct LookupFailureEntry {
     error: String,
+    error_hash: u64,
     last_logged: Instant,
+    last_updated: Instant,
     suppressed: u64,
 }
 
@@ -1446,36 +1466,59 @@ impl LookupFailureLog {
         error: &str,
         now: Instant,
     ) -> Option<String> {
-        let normalized = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        use std::hash::{Hash, Hasher};
+        // Compare the whole scrubbed error without retaining its unbounded tail.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for word in error.split_whitespace() {
+            word.hash(&mut hasher);
+        }
+        let error_hash = hasher.finish();
+        let normalized = lookup_failure_summary(error);
         let key = (claim.to_string(), candidate.to_owned());
         match self.entries.get_mut(&key) {
             Some(entry)
-                if entry.error == normalized
+                if entry.error_hash == error_hash
+                    && entry.error == normalized
                     && now.saturating_duration_since(entry.last_logged)
                         < LOOKUP_FAILURE_SUMMARY_INTERVAL =>
             {
-                entry.suppressed += 1;
+                entry.last_updated = now;
+                entry.suppressed = entry.suppressed.saturating_add(1);
                 None
             }
             Some(entry) => {
-                let suppressed = if entry.error == normalized {
+                let suppressed = if entry.error_hash == error_hash && entry.error == normalized {
                     entry.suppressed
                 } else {
                     0
                 };
                 entry.error = normalized;
+                entry.error_hash = error_hash;
                 entry.last_logged = now;
+                entry.last_updated = now;
                 entry.suppressed = 0;
                 Some(commit_lookup_failure_line(
                     claim, candidate, error, suppressed,
                 ))
             }
             None => {
+                if self.entries.len() >= LOOKUP_FAILURE_CAPACITY {
+                    if let Some(oldest) = self
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_updated)
+                        .map(|(key, _)| key.clone())
+                    {
+                        self.entries.remove(&oldest);
+                    }
+                }
                 self.entries.insert(
                     key,
                     LookupFailureEntry {
                         error: normalized,
+                        error_hash,
                         last_logged: now,
+                        last_updated: now,
                         suppressed: 0,
                     },
                 );
@@ -1500,6 +1543,7 @@ static LOOKUP_FAILURES: std::sync::Mutex<LookupFailureLog> =
 
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
+    scrub_environment: Option<&'a BTreeMap<String, String>>,
     connection: Option<&'a Connection>,
     merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
     unverified_conflict_trees: std::collections::BTreeSet<thala_domain::ids::TreeId>,
@@ -1571,6 +1615,7 @@ impl<'a> ConflictPreviewHistory<'a> {
             .collect();
         Self {
             git,
+            scrub_environment: None,
             connection,
             merge_intent,
             unverified_conflict_trees,
@@ -1691,9 +1736,10 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match &result {
                 Err(error) => {
-                    // Scrub before truncation, with the process environment's credential values.
-                    let environment = std::env::vars().collect::<BTreeMap<_, _>>();
-                    let scrubbed = crate::feedback::scrub(error, &environment);
+                    // Same inherited environment source as harvest; library code never reads env.
+                    let empty = BTreeMap::new();
+                    let scrubbed =
+                        crate::feedback::scrub(error, self.scrub_environment.unwrap_or(&empty));
                     log.failure(&self.claim, candidate_id, &scrubbed, Instant::now())
                 }
                 Ok(_) => log.recovered(&self.claim, candidate_id),

@@ -234,7 +234,9 @@ pub(crate) fn plan_batches(input: &ProbeInput) -> Result<Vec<ProbeInput>, WireEr
             .len()
             + 1;
         if size + peer_len > MAX_INPUT_BYTES {
-            if current.peers.is_empty() {
+            // 空批（無 peer、無 self_dirs）仍放不下才是單一 peer 超框；
+            // 只含 self_dirs 的第一批是合法的，換空批後再檢查該 peer。
+            if current.peers.is_empty() && current.self_dirs.is_empty() {
                 return Err(WireError::TooLarge {
                     limit: MAX_INPUT_BYTES,
                     actual: size + peer_len,
@@ -248,6 +250,12 @@ pub(crate) fn plan_batches(input: &ProbeInput) -> Result<Vec<ProbeInput>, WireEr
                 },
             ));
             size = empty_len(&[])?;
+            if size + peer_len > MAX_INPUT_BYTES {
+                return Err(WireError::TooLarge {
+                    limit: MAX_INPUT_BYTES,
+                    actual: size + peer_len,
+                });
+            }
         }
         size += peer_len;
         current.peers.push(peer.clone());
@@ -476,5 +484,65 @@ mod tests {
             parse_stored_input(&vec![b' '; MAX_TOTAL_INPUT_BYTES + 1]),
             Err(WireError::TotalTooLarge { .. })
         ));
+    }
+
+    /// R102-F19b：self_dirs 自己放得進單框，但剩餘空間放不下第一個 peer 時，
+    /// 第一批只含 self_dirs，peer 移到後續批；不得誤拒。
+    #[test]
+    fn plan_batches_self_dirs_filling_frame_gets_own_batch() {
+        // 調整 expected_names 數量，使 self_dirs 編碼後距上限不足以放一個 peer。
+        let one = peers(1);
+        let peer_len = serde_json::to_vec(&one[0]).unwrap().len() + 1;
+        let mut count = 300;
+        let input = loop {
+            let candidate = ProbeInput {
+                peers: peers(5),
+                self_dirs: vec![SelfDirSpec {
+                    path: "/self/home".to_string(),
+                    expected_names: (0..count).map(|i| format!("n{i:05}")).collect(),
+                }],
+            };
+            let base = serde_json::to_vec(&ProbeInput {
+                peers: Vec::new(),
+                self_dirs: candidate.self_dirs.clone(),
+            })
+            .unwrap()
+            .len();
+            if base <= MAX_INPUT_BYTES && base + peer_len > MAX_INPUT_BYTES {
+                break candidate;
+            }
+            assert!(base <= MAX_INPUT_BYTES, "調整範圍錯誤");
+            count += 1;
+        };
+        let batches = plan_batches(&input).expect("可合法分批");
+        assert_eq!(batches[0].self_dirs, input.self_dirs);
+        assert!(batches[0].peers.is_empty());
+        let with_dirs = batches.iter().filter(|b| !b.self_dirs.is_empty()).count();
+        assert_eq!(with_dirs, 1, "self_dirs 只檢查一次");
+        let flat: Vec<PeerSpec> = batches.iter().flat_map(|b| b.peers.clone()).collect();
+        assert_eq!(flat, input.peers, "每個 peer 恰一次");
+        for batch in &batches {
+            assert!(encode_input(batch).is_ok());
+        }
+    }
+
+    /// 單一 peer 自己就超框仍 fail-closed（不論是否有 self_dirs）。
+    #[test]
+    fn plan_batches_single_peer_beyond_frame_still_rejected() {
+        let giant = PeerSpec {
+            path: format!("/{}", "p".repeat(MAX_INPUT_BYTES)),
+            exists_in_root_view: true,
+            surface: PeerSurface::Proc,
+        };
+        for self_dirs in [Vec::new(), vec![self_dir()]] {
+            let input = ProbeInput {
+                peers: vec![giant.clone()],
+                self_dirs,
+            };
+            assert!(matches!(
+                plan_batches(&input),
+                Err(WireError::TooLarge { limit, .. }) if limit == MAX_INPUT_BYTES
+            ));
+        }
     }
 }

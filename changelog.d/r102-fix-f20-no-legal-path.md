@@ -1,3 +1,5 @@
 ### Fixed
 - R102-F20：形成 ship candidate 時，git 歷史查詢失敗（`rev-list --all` 等子程序非零退出、spawn 失敗、輸出無法解析）不再被吞成「查無 commit」而渲染成 `Blocked(NoLegalPath)`＋主 agent 提問。`GitHistoryPort` 新增帶預設實作的 `commit_of_candidate_checked`（`Ok(None)`＝查完沒有符合、`Err`＝查詢失敗；既有 adapter 與 M1 方法不變），`GitCli` 覆寫之；推導在查詢失敗時沿用 `Waiting(MergeQueueTurn)` 等下一個 tick、診斷帶出原因、保留 merge queue 位置，也不再因查詢失敗誤問 FinalApproval。查完沒有符合的 commit 仍是原本的 `NoLegalPath`。Core 在查詢失敗時寫一行 stderr（操作、claim、candidate、git 退出狀態與 stderr 摘要）供事後查證。
 - R102-F20b：`GitCli::commit_of_candidate_checked` 對單一 commit 的 tree／work_diff 查詢失敗不再中止掃描：先記下第一個錯誤與失敗筆數、繼續找，找到完整驗證符合的 commit 就回 `Ok(Some)`，掃完沒有符合且曾遇錯才回 `Err`；M1 的 `commit_of_candidate` 恢復為與 `56ec893` 相同的「略過單筆錯誤」語意。`git` 子程序失敗的錯誤訊息帶退出狀態。Core 的 stderr 診斷改為依 claim／candidate／錯誤去重（首次、錯誤改變與恢復立即記錄，持續失敗每 60 秒摘要一次並帶省略次數）、折成單行、先以 `feedback::scrub` 遮罩再截斷。測試檔的 Unix 專用 import 加 `cfg(unix)`，修正 Windows clippy 的 unused import。
+
+- R102-F20g：Core 的 git 查詢失敗診斷沿既有設定傳入 inherited env 作遮罩，不再直接讀行程環境；節流紀錄上限 256 組，超限淘汰最後更新最舊者（含被省略的重複失敗也更新時間），被淘汰的組合再次失敗立即記錄。保存與輸出共用單行 400 字上限，另保存完整遮罩錯誤的固定大小雜湊以辨識截短尾端的變化；新增容量淘汰、重新記錄、多位元長錯誤保存上限及 inherited env 遮罩測試。

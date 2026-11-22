@@ -4113,7 +4113,7 @@ fn subscription_refusal_text(
             format!(
                 "訂閱 {subscription} 週額度低於保留門檻（{}）：觀測剩餘 {remaining}、進行中預留 {reserved}%、\
                  本 job 預留 {quota_pct}%，扣除後低於 10%；快照到期 unix {}、週重置 unix {}；\
-                 到期或重置後才會再派工",
+                 預留釋放、額度觀測更新、快照到期或週重置後重新判定",
                 observed.agent_model.model,
                 at(observed.valid_until_unix),
                 at(observed.weekly_reset_unix),
@@ -9954,6 +9954,7 @@ mod r102_fix_f21_refusal_tests {
             "10%",
             "快照到期 unix 1795335784",
             "週重置 unix 1795381200",
+            "預留釋放、額度觀測更新、快照到期或週重置後重新判定",
         ] {
             assert!(text.contains(expected), "缺 {expected}：{text}");
         }

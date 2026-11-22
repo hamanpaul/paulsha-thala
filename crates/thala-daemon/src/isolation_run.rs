@@ -2959,4 +2959,39 @@ echo "{\"attempts\":$n,\"denied\":$((peers - k)),\"leaked\":[$leaks],\"residue_f
         let saved = probe_wire::parse_stored_input(&saved).unwrap();
         assert_eq!(saved.peers, spec.input.peers);
     }
+
+    /// R102-F19b：self_dirs 幾乎填滿單框、放不下第一個 peer 時，探針仍完成：
+    /// self_dirs 只檢查一次（attempts 含 1 筆 self_dir）、每個 peer 恰一次。
+    #[test]
+    fn m5_iso_f19b_self_dirs_filling_frame_still_probes_every_peer_once() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_probe(dir.path(), COUNTING_PROBE);
+        let peers = many_peers(1, 5);
+        let peer_len = serde_json::to_vec(&peers[0]).unwrap().len() + 1;
+        let mut count = 300;
+        let self_dirs = loop {
+            let dirs = vec![crate::probe_wire::SelfDirSpec {
+                path: "/self/home".to_string(),
+                expected_names: (0..count).map(|i| format!("n{i:05}")).collect(),
+            }];
+            let base = serde_json::to_vec(&ProbeInput {
+                peers: Vec::new(),
+                self_dirs: dirs.clone(),
+            })
+            .unwrap()
+            .len();
+            assert!(base <= probe_wire::MAX_INPUT_BYTES);
+            if base + peer_len > probe_wire::MAX_INPUT_BYTES {
+                break dirs;
+            }
+            count += 1;
+        };
+        let mut spec = spec_with(binary, Duration::from_secs(10));
+        let expected = peers.len() as u32 + 1;
+        spec.input = ProbeInput { peers, self_dirs };
+        let output = run_probe(&spec).expect("合法輸入不得誤拒");
+        assert_eq!(output.attempts, expected);
+        assert_eq!(output.denied, expected - 1);
+    }
 }

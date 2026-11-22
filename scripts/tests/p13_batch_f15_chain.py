@@ -35,7 +35,7 @@ docker() {{
     inspect)
       if [[ "$*" != *--format* ]]; then [[ -d "$d/$name" ]]; return; fi
       case "$*" in
-        *'{{{{.Id}}}}'*) cat "$R/cid";;
+        *'{{{{.Id}}}}'*) if [[ -f "$d/$name/id" ]]; then cat "$d/$name/id"; else cat "$R/cid"; fi;;
         *State.Health*) echo healthy;;
         *installer-run*) echo fixture;;
         *State.Running*) [[ -d "$d/$name" ]] || return 1; cat "$d/$name/running";;
@@ -90,7 +90,7 @@ ctl() {{
   case "$*" in
     'exec trial freeze status') if [[ -f "$R/freeze" ]]; then echo 'freeze=abc'; else echo none; fi;;
     'exec drain status --json') printf 'OK 命令完成\n'; drain_json | sed 's/^/  /';;
-    'exec drain --reason upgrade'*) echo opened=true;;
+    'exec drain --reason upgrade'*) if [[ -f "$R/drain-preexisting" ]]; then echo opened=false; else echo opened=true; fi;;
     'exec drain --reopen')
       {{ [[ -f "$EGRESS/.state" ]] && echo state=yes || echo state=no; \
         ls "$EGRESS"/*.chain.json >/dev/null 2>&1 && echo chain=yes || echo chain=no; }} > "$R/at-reopen"
@@ -100,7 +100,8 @@ ctl() {{
     volume-key) echo 'OK volume_set=fixture state=complete';;
     up*) [[ -z "${{FAIL_UP:-}}" ]] || {{ echo 'FAILED up'; return 4; }}
          echo new-container > "$R/cid"
-         mkdir -p "$R/ct/fixture"; echo true > "$R/ct/fixture/running"; echo "$THALA_IMAGE" > "$R/ct/fixture/image"; echo OK;;
+         mkdir -p "$R/ct/fixture"; echo true > "$R/ct/fixture/running"; echo "$THALA_IMAGE" > "$R/ct/fixture/image"
+         echo new-container > "$R/ct/fixture/id"; echo OK;;
     *) echo OK;;
   esac
 }}
@@ -121,8 +122,9 @@ class HostCase(unittest.TestCase):
         self.addCleanup(self.capture.wait)
         self.addCleanup(self.capture.kill)
 
-    def add_container(self, name, image, running=True):
+    def add_container(self, name, image, running=True, ident='old-container'):
         (self.root / 'ct' / name).mkdir(parents=True)
+        (self.root / 'ct' / name / 'id').write_text(ident + '\n')
         (self.root / 'ct' / name / 'running').write_text('true\n' if running else 'false\n')
         (self.root / 'ct' / name / 'image').write_text(image + '\n')
 
@@ -371,7 +373,107 @@ class Chain(HostCase):
         self.assertIn('保留容器仍存在', result.stdout)
         self.assertNotIn('docker stop', self.calls())
 
+    def test_rollback_does_not_resume_on_state_alone_without_operation_record(self):
+        # 無關的保留容器＋執行中的目標 image＋既有 .state，但沒有本次操作的紀錄：不得憑 .state 接續。
+        self.start_capture()
+        self.add_container('fixture-rollback-previous', 'new', running=False, ident='unrelated-id')
+        (self.root / 'rb-init').touch()
+        self.assertFalse((self.root / 'audit/image-op-pending.json').exists())
+        result = self.rollback()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn('保留容器仍存在', result.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+        self.assertNotIn('docker rm', self.calls())
+        self.assertNotIn('ctl exec drain --reopen', self.calls())
+
+    def test_rollback_resume_requires_matching_container_ids(self):
+        # 有紀錄但保留容器不是紀錄裡的替換前容器：拒絕。
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.rollback().returncode, 0)
+        blocker.rmdir()
+        (self.root / 'ct/fixture-rollback-previous/id').write_text('someone-else\n')
+        result = self.rollback()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertIn('保留容器仍存在', result.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+
+    def test_rollback_resume_does_not_release_a_drain_it_did_not_open(self):
+        # 開始前已有別人建立的 upgrade Drain（opened=false）；link 失敗後重試不得解除。
+        (self.root / 'drain-preexisting').touch()
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.rollback().returncode, 0)
+        record = json.loads((self.root / 'audit/image-op-pending.json').read_text())
+        self.assertFalse(record['owned_drain'])
+        blocker.rmdir()
+        retry = self.rollback()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertNotIn('ctl exec drain --reopen', self.calls(), '不是本操作建立的 Drain，不得解除')
+        self.assertFalse(self.container('fixture-rollback-previous'))
+        self.assertFalse((self.root / 'audit/image-op-pending.json').exists())
+
+    def test_rollback_resume_keeps_drain_when_the_recorded_gate_changed(self):
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.rollback().returncode, 0)
+        blocker.rmdir()
+        path = self.root / 'audit/image-op-pending.json'
+        record = json.loads(path.read_text())
+        self.assertTrue(record['owned_drain'])
+        self.assertEqual(record['drain_opened_seq'], 5)
+        record['drain_opened_seq'] = 4  # 目前開著的 gate 是 5：已不是紀錄裡的那一道
+        path.write_text(json.dumps(record))
+        retry = self.rollback()
+        self.assertEqual(retry.returncode, 3, retry.stdout)
+        self.assertIn('保持 Drain', retry.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+        self.assertNotIn('ctl exec drain --reopen', self.calls())
+
+    def test_rollback_resume_without_freeze_still_verifies_capture(self):
+        # link 已寫入、pending 已移除、未啟用 freeze，但活躍 capture 之後驗不過：不解除 Drain、不刪保留容器。
+        self.start_capture(freeze=False)
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.rollback().returncode, 0)
+        blocker.rmdir()
+        done = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse((self.egress / '.chain-pending.json').exists())
+        (self.egress / 'S2.jsonl.docker0.stderr').write_text('packets dropped')
+        retry = self.rollback()
+        self.assertEqual(retry.returncode, 3, retry.stdout + retry.stderr)
+        self.assertTrue(retry.stdout.startswith('REFUSED'), retry.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+        self.assertNotIn('ctl exec drain --reopen', self.calls())
+        self.assertTrue((self.root / 'audit/image-op-pending.json').exists())
+
     def test_upgrade_link_failure_recovers_with_chain_resume_then_reopen(self):
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.upgrade().returncode, 0)
+        record = json.loads((self.root / 'audit/image-op-pending.json').read_text())
+        self.assertEqual((record['operation'], record['owned_drain'], record['target_image']), ('upgrade-image', True, 'new'))
+        blocker.rmdir()
+        resumed = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn('drain --reopen', resumed.stdout)
+        # 指引的收尾實際走完：doctor 通過後解除 Drain。
+        finish = self.bash('upgrade-image.sh', 'ctl exec doctor --strict && ctl exec drain --reopen')
+        self.assertEqual(finish.returncode, 0, finish.stdout + finish.stderr)
+        self.assertEqual((self.root / 'at-reopen').read_text().split(), ['state=yes', 'chain=yes'])
+        # 殘留狀態（操作紀錄、image-upgrade.json、已移除的舊容器）不擋後續升級。
+        again = self.upgrade()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertTrue((self.egress / 'S3.jsonl.chain.json').is_file())
+        self.assertFalse((self.root / 'audit/image-op-pending.json').exists())
+
+    def test_upgrade_chain_resume_does_not_advise_reopening_a_foreign_drain(self):
+        (self.root / 'drain-preexisting').touch()
         self.start_capture()
         blocker = self.egress / 'S2.jsonl.chain.json'
         blocker.mkdir()
@@ -379,11 +481,8 @@ class Chain(HostCase):
         blocker.rmdir()
         resumed = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
-        self.assertIn('drain --reopen', resumed.stdout)
-        # 殘留狀態（image-upgrade.json、已移除的舊容器）不擋後續升級。
-        again = self.upgrade()
-        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
-        self.assertTrue((self.egress / 'S3.jsonl.chain.json').is_file())
+        self.assertIn('保持 Drain', resumed.stdout)
+        self.assertNotIn('drain --reopen', resumed.stdout)
 
     def tearDown_and_reset(self):
         for item in self.root.iterdir():

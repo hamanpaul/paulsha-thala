@@ -1074,9 +1074,17 @@ thala_ctl_egress_chain_resume() {
   }
   # 排空證明把 Drain 的解除時間取為該秒最早時刻：讓解除一定落在新 session 開始的那一秒之後。
   sleep 1
-  # 排空證明把 Drain 的解除時間取為該秒最早時刻：讓解除一定落在新 session 開始的那一秒之後。
-  sleep 1
-  thala_ctl_ok "capture 已串接 session=$session；Drain 仍關閉：升級請 thala-ctl exec doctor --strict 後 thala-ctl exec drain --reopen；回滾請重跑 thala-ctl rollback-image <image>（冪等，會完成保留容器清除與 Drain 解除）"
+  # 後續步驟與 Drain 歸屬以 host 操作紀錄為準（audit/image-op-pending.json）；沒有紀錄時不替人決定。
+  local guide='Drain 仍關閉：確認 Drain 來源後再由其建立者解除'
+  if [[ -f "$(thala_ctl_image_op_file)" ]]; then
+    thala_ctl_image_op set new_session "$session" >/dev/null 2>&1 || true
+    case "$(thala_ctl_image_op get operation 2>/dev/null):$(thala_ctl_image_op get owned_drain 2>/dev/null)" in
+      upgrade-image:true) guide='Drain 由本次升級建立，仍關閉：thala-ctl exec doctor --strict 通過後 thala-ctl exec drain --reopen';;
+      upgrade-image:*) guide='Drain 不是本次升級建立，保持 Drain；由其建立者解除';;
+      rollback-image:*) guide='Drain 仍關閉：重跑 thala-ctl rollback-image <image>（冪等，會核對紀錄後完成保留容器清除與 Drain 解除）';;
+    esac
+  fi
+  thala_ctl_ok "capture 已串接 session=$session；$guide"
 }
 
 thala_ctl_egress_capture_chain_resume() {

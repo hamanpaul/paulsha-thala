@@ -1395,11 +1395,30 @@ fn derive_core_step_with_gate(
     thala_domain::next_step::derive_next_step(&eligible_facts, &history, &DeterministicFallback)
 }
 
+/// One stderr line for a failed candidate commit lookup. The error text is git's exit status and
+/// stderr summary (the command label carries no credentials); it is bounded to keep the line short.
+fn commit_lookup_failure_line(
+    claim: &thala_domain::ids::ClaimId,
+    candidate: &str,
+    error: &str,
+) -> String {
+    let summary: String = error.chars().take(400).collect();
+    format!(
+        "Core 推導的 git 查詢失敗，下一個 tick 重試：操作=commit_of_candidate claim={claim} candidate={candidate} 原因={summary}"
+    )
+}
+
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
     connection: Option<&'a Connection>,
     merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
     unverified_conflict_trees: std::collections::BTreeSet<thala_domain::ids::TreeId>,
+    /// R102-F20: context for the stderr line written when a candidate commit lookup fails.
+    claim: thala_domain::ids::ClaimId,
+    candidate_ids: Vec<(
+        thala_domain::candidate::CandidateIdentity,
+        thala_domain::ids::CandidateId,
+    )>,
 }
 
 impl<'a> ConflictPreviewHistory<'a> {
@@ -1465,6 +1484,12 @@ impl<'a> ConflictPreviewHistory<'a> {
             connection,
             merge_intent,
             unverified_conflict_trees,
+            claim: facts.claim.id.clone(),
+            candidate_ids: facts
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.identity.clone(), candidate.id.clone()))
+                .collect(),
         }
     }
 }
@@ -1557,6 +1582,26 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         candidate: &thala_domain::candidate::CandidateIdentity,
     ) -> Option<thala_domain::ids::CommitId> {
         thala_domain::ports::GitHistoryPort::commit_of_candidate(self.git, candidate)
+    }
+
+    fn commit_of_candidate_checked(
+        &self,
+        candidate: &thala_domain::candidate::CandidateIdentity,
+    ) -> Result<Option<thala_domain::ids::CommitId>, String> {
+        let result =
+            thala_domain::ports::GitHistoryPort::commit_of_candidate_checked(self.git, candidate);
+        if let Err(error) = &result {
+            let candidate_id = self
+                .candidate_ids
+                .iter()
+                .find(|(identity, _)| identity == candidate)
+                .map_or("unknown", |(_, id)| id.as_ref());
+            eprintln!(
+                "{}",
+                commit_lookup_failure_line(&self.claim, candidate_id, error)
+            );
+        }
+        result
     }
 
     fn resolution_diff(
@@ -10852,3 +10897,9 @@ mod m5_exit_p9_tests;
 #[cfg(test)]
 #[path = "../tests/m5_exit_p10b/core_loop_tests.rs"]
 mod m5_exit_p10b_tests;
+
+/// M5 出關整合修正包 R102-F20：git 歷史查詢瞬斷不得渲染成 `NoLegalPath`／主 agent 問題。
+/// 本體在 `tests/m5_r102_f20/core_loop_tests.rs`，沿用 `m5_exit_p9_tests` 的 fixture。
+#[cfg(test)]
+#[path = "../tests/m5_r102_f20/core_loop_tests.rs"]
+mod m5_r102_f20_tests;

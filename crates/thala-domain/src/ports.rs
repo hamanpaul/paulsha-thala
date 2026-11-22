@@ -44,6 +44,15 @@ pub trait GitHistoryPort {
         expected: &ExpectedResult,
     ) -> Option<CommitId>;
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId>;
+    /// R102-F20：fallible lookup that separates "the query completed and found nothing"
+    /// (`Ok(None)`) from "the query itself failed" (`Err`). Existing adapters keep the M1
+    /// method only; the default maps it to `Ok`. GitCli overrides this with the real errors.
+    fn commit_of_candidate_checked(
+        &self,
+        candidate: &CandidateIdentity,
+    ) -> Result<Option<CommitId>, String> {
+        Ok(self.commit_of_candidate(candidate))
+    }
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff;
     /// m2-adv-04：fallible path used by conflict approval so adapter failures cannot look like an empty diff.
     /// The M1 method remains intact for existing adapters; GitCli overrides this with command and parser errors.

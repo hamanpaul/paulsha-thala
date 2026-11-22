@@ -3677,19 +3677,21 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         }
 
         let subscription_reservation = if harness.is_some() && !is_pi {
-            let Some(reservation) = subscription_reservation_for_job(
+            let reservation = match subscription_reservation_for_job(
                 tx,
                 &record.job,
                 per_subscription_limit.unwrap_or(0),
                 now,
                 quota_reservation_pct.get(&record.job.persona).copied(),
                 weekly_quota_ttl_secs,
-            )?
-            else {
-                if let Some(diagnostic) = diagnostic {
-                    persist_subscription_wait_tx(tx, diagnostic, &record.job)?;
+            )? {
+                Ok(reservation) => reservation,
+                Err(refusal) => {
+                    if let Some(diagnostic) = diagnostic {
+                        persist_subscription_wait_tx(tx, diagnostic, &record.job, &refusal)?;
+                    }
+                    return Ok(DispatchOutcome::CapacityFull);
                 }
-                return Ok(DispatchOutcome::CapacityFull);
             };
             Some(reservation)
         } else {
@@ -3893,6 +3895,7 @@ fn persist_subscription_wait_tx(
     tx: &Transaction<'_>,
     diagnostic: &DerivedViewRecord,
     job: &Job,
+    refusal: &str,
 ) -> Result<(), StoreError> {
     if diagnostic.claim != job.claim {
         return Err(StoreError::InvalidData("claim diagnostic 不符".into()));
@@ -3909,7 +3912,7 @@ fn persist_subscription_wait_tx(
     if let Some(trace) = waiting.rendered.selection_traces.get_mut(&job.stage) {
         trace.selected = None;
         trace.entered_api = false;
-        trace.refusal = Some("每訂閱 slot 或預留額度不足".into());
+        trace.refusal = Some(refusal.to_owned());
     }
     persist_derived_view_tx(tx, &waiting)?;
     Ok(())
@@ -4005,7 +4008,7 @@ fn subscription_reservation_for_job(
     now_unix: u64,
     configured_quota_pct: Option<u8>,
     weekly_quota_ttl_secs: u64,
-) -> Result<Option<(String, u8)>, StoreError> {
+) -> Result<Result<(String, u8), String>, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
         "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
@@ -4066,8 +4069,56 @@ fn subscription_reservation_for_job(
         per_subscription_limit,
         quota_pct,
     ) {
-        Ok(()) => Ok(Some((subscription, quota_pct))),
-        Err(_) => Ok(None),
+        Ok(()) => Ok(Ok((subscription, quota_pct))),
+        Err(error) => Ok(Err(subscription_refusal_text(
+            &error, &active, &observed, quota_pct,
+        ))),
+    }
+}
+
+/// 派工被每訂閱 slot 或週額度保留門檻拒絕時，寫進 status refusal 的說明。內容只由事實決定
+/// （不含目前時間），derived view 才不會每個 tick 都變。
+fn subscription_refusal_text(
+    error: &thala_domain::resource::SubscriptionReservationError,
+    active: &[thala_domain::resource::SubscriptionReservationRecord],
+    observed: &thala_domain::resource::SubscriptionAvailability,
+    quota_pct: u8,
+) -> String {
+    use thala_domain::resource::SubscriptionReservationError;
+    let open = |subscription: &str| {
+        active
+            .iter()
+            .filter(|reservation| {
+                reservation.subscription == subscription && reservation.released_seq.is_none()
+            })
+            .collect::<Vec<_>>()
+    };
+    match error {
+        SubscriptionReservationError::SlotsFull {
+            subscription,
+            limit,
+        } => format!(
+            "訂閱 {subscription} 並行 slot 已滿：進行中 {} 個、上限 {limit}",
+            open(subscription).iter().filter(|r| r.slot).count()
+        ),
+        SubscriptionReservationError::QuotaReservedBelowThreshold { subscription } => {
+            let reserved: u16 = open(subscription)
+                .iter()
+                .map(|reservation| u16::from(reservation.quota_pct))
+                .sum();
+            let remaining = observed
+                .weekly_remaining_pct
+                .map_or_else(|| "未知".to_owned(), |pct| format!("{pct}%"));
+            let at = |value: Option<u64>| value.map_or_else(|| "無".to_owned(), |v| v.to_string());
+            format!(
+                "訂閱 {subscription} 週額度低於保留門檻（{}）：觀測剩餘 {remaining}、進行中預留 {reserved}%、\
+                 本 job 預留 {quota_pct}%，扣除後低於 10%；快照到期 unix {}、週重置 unix {}；\
+                 到期或重置後才會再派工",
+                observed.agent_model.model,
+                at(observed.valid_until_unix),
+                at(observed.weekly_reset_unix),
+            )
+        }
     }
 }
 
@@ -9832,5 +9883,106 @@ mod m5_wp7_provider_tests {
             true,
             64
         ));
+    }
+}
+
+#[cfg(test)]
+mod r102_fix_f21_refusal_tests {
+    use super::subscription_refusal_text;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::{JobId, Seq};
+    use thala_domain::job::JobRef;
+    use thala_domain::resource::{
+        SubscriptionAvailability, SubscriptionReservationError, SubscriptionReservationRecord,
+    };
+
+    fn observed(weekly: Option<u8>) -> SubscriptionAvailability {
+        SubscriptionAvailability {
+            subscription: "claude".into(),
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "claude-sonnet-5-5".into(),
+            },
+            weekly_remaining_pct: weekly,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: Some(1_795_381_200),
+            five_hour_reset_unix: None,
+            observed_unix: Some(1_795_314_184),
+            valid_until_unix: Some(1_795_335_784),
+            weekly_observed_unix: Some(1_795_314_184),
+            five_hour_observed_unix: None,
+        }
+    }
+
+    fn reservation(job: &str, pct: u8, released: Option<u64>) -> SubscriptionReservationRecord {
+        SubscriptionReservationRecord {
+            subscription: "claude".into(),
+            job: JobRef {
+                job: JobId::from(job),
+                attempt: 1,
+            },
+            slot: true,
+            quota_pct: pct,
+            reserved_seq: Seq(1),
+            released_seq: released.map(Seq),
+        }
+    }
+
+    #[test]
+    fn weekly_threshold_refusal_names_subscription_remaining_threshold_and_times() {
+        let text = subscription_refusal_text(
+            &SubscriptionReservationError::QuotaReservedBelowThreshold {
+                subscription: "claude".into(),
+            },
+            &[
+                reservation("open", 5, None),
+                reservation("done", 5, Some(9)),
+            ],
+            &observed(Some(11)),
+            3,
+        );
+        for expected in [
+            "週額度低於保留門檻",
+            "claude",
+            "claude-sonnet-5-5",
+            "觀測剩餘 11%",
+            "進行中預留 5%",
+            "本 job 預留 3%",
+            "10%",
+            "快照到期 unix 1795335784",
+            "週重置 unix 1795381200",
+        ] {
+            assert!(text.contains(expected), "缺 {expected}：{text}");
+        }
+        assert!(
+            !text.contains("slot"),
+            "週額度拒絕不得混入 slot 字樣：{text}"
+        );
+    }
+
+    #[test]
+    fn slot_refusal_names_open_slots_and_limit_only() {
+        let text = subscription_refusal_text(
+            &SubscriptionReservationError::SlotsFull {
+                subscription: "claude".into(),
+                limit: 1,
+            },
+            &[
+                reservation("open", 5, None),
+                reservation("done", 5, Some(9)),
+            ],
+            &observed(Some(80)),
+            3,
+        );
+        assert!(text.contains("並行 slot 已滿"), "{text}");
+        assert!(text.contains("進行中 1 個"), "{text}");
+        assert!(text.contains("上限 1"), "{text}");
+        assert!(
+            !text.contains("週額度"),
+            "slot 拒絕不得混入週額度字樣：{text}"
+        );
     }
 }

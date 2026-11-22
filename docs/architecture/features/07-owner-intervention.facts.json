@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "07-owner-intervention",
+    "order": 7,
+    "title": "Owner 介入與簽核",
+    "summary": "涵蓋 Select、FinalApproval、ResolveBlocked、簽核（signoffs）與提問回答，明確區分自動流程與人工裁決並驗證無直接寫碼救援。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "Core loop 遇到需人類決策的判斷點（Select、FinalApproval、ResolveBlocked、ChoosePi 等）時開立 JudgmentRequest 並記錄等待時間。",
+      "Owner 透過 thala decide 回答提問、選擇方案、簽核出貨，或透過 revise-spec／revise-authorization 修訂規格與授權。",
+      "介入分類與稽核（counted vs not_counted InterventionKind）、禁止直接寫碼救援（violates_direct_rescue）以及與容器外 ops.jsonl 雜湊鏈對帳。"
+    ],
+    "excludes": [
+      "首次送件（thala submit）的收件與 lane 分流流程，另見 01 工作受理。",
+      "M5 試跑定稿報表如何彙總介入次數，另見 08 量測與試跑（M5）。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "owner-operator",
+      "label": "Owner",
+      "type": "frontend",
+      "sublabel": "裁決、簽核與解卡",
+      "overview_component": "owner-intervention",
+      "responsibility": "儲存庫擁有者／操作者：檢視待裁決問題並透過 thala decide 或修訂命令提供決策與簽核。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 959,
+          "end_line": 1035,
+          "excerpt_sha256": "03a48ef820aff5a748c8ba138a3186a7c97330632209da42852fad914610971e",
+          "claim": "decide 與 cancel 等操作者介入命令。"
+        }
+      ]
+    },
+    {
+      "id": "core-judgment",
+      "label": "判斷點引擎",
+      "type": "backend",
+      "sublabel": "judgment::JudgmentPoint",
+      "overview_component": "planning-next-step",
+      "responsibility": "在推導下一步時識別需人工裁決的 JudgmentPoint，開立 JudgmentRequest 並驗證回覆是否符合當前 authority_digest。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 12,
+          "end_line": 95,
+          "excerpt_sha256": "9bd5bb2a0c92da611b92d07185006220d0a8250499e9fbc502e57afaf397bdd8",
+          "claim": "JudgmentPoint、JudgmentRequest 與 AskReason 定義。"
+        },
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 155,
+          "excerpt_sha256": "055339483be443af4749abd4a13199d0be98ed3d4354175ef51d9a547508aada",
+          "claim": "promote 驗證裁決回覆與授權摘要一致性。"
+        }
+      ]
+    },
+    {
+      "id": "decide-cli",
+      "label": "Decide／Signoff",
+      "type": "frontend",
+      "sublabel": "thala decide 與簽核",
+      "overview_component": "owner-intervention",
+      "responsibility": "處理 thala decide、revise-spec、revise-authorization 與 OwnerSignoffRecord，將人工決策寫入狀態庫。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 846,
+          "end_line": 905,
+          "excerpt_sha256": "e23f1a2a242a5ed0488dbd6a186c1b4250dbc1958d1d2ee77ece6a5b2965d03a",
+          "claim": "revise_spec 與 revise_authorization 修訂入口。"
+        },
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 110,
+          "end_line": 145,
+          "excerpt_sha256": "60bd1512546dbf017d7e3cde543ffdb9cbfa5311cbd912012b4e9dab31c5e854",
+          "claim": "OwnerSignoffRecord 記錄量測與出貨簽核。"
+        }
+      ]
+    },
+    {
+      "id": "intervention-tracker",
+      "label": "介入分類與稽核",
+      "type": "security",
+      "sublabel": "InterventionRecord",
+      "overview_component": "owner-intervention",
+      "responsibility": "分類每次人工操作屬於計次介入（counted）或常規簽核（not_counted），並強制阻擋直接改碼救援（violates_direct_rescue）。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 19,
+          "end_line": 85,
+          "excerpt_sha256": "df55a99ab40ca86e2a86eb47d9abcee19754c9826ffeae1af89f4fdeb76dd012",
+          "claim": "InterventionKind 與 InterventionRecord 定義。"
+        },
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 358,
+          "end_line": 434,
+          "excerpt_sha256": "0feece0f4845a7b48ee0f27980dbfffc4f3ec6d417b69958fd474663a0b906a9",
+          "claim": "counted_intervention_kinds 與 violates_direct_rescue 檢驗。"
+        }
+      ]
+    },
+    {
+      "id": "ops-chain",
+      "label": "操作稽核雜湊鏈",
+      "type": "database",
+      "sublabel": "ops.jsonl 收據鏈",
+      "overview_component": "ops-audit",
+      "responsibility": "保存宿主機與容器外操作的雜湊鏈收據（OpsChainReceipt），與容器內 SQLite 的介入紀錄交叉對帳。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 178,
+          "end_line": 230,
+          "excerpt_sha256": "dce95e8272f236ea86388f167003c6e6446df8ce59093d4de200c077f2003e99",
+          "claim": "OperatorActionRecord 與 OpsChainReceipt 結構。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/ops-log.sh",
+          "line": 296,
+          "end_line": 320,
+          "excerpt_sha256": "592242be0513b7ab431b28071ad3a1b71d5e08e03310399cd64dde8d8425ade3",
+          "claim": "ops_log_append 寫入不可竄改的容器外操作鏈。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "label": "SQLite 狀態庫",
+      "type": "database",
+      "sublabel": "/state 裁決與介入表",
+      "overview_component": "state-audit",
+      "responsibility": "持久化 judgments、approval_waits、interventions 與 ops_chain_receipts，解除等待條件讓 Core 繼續推進。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 793,
+          "end_line": 835,
+          "excerpt_sha256": "9b3e31a42db6089eb8bd4318601d83932dddd87984d4f01c39b181ff19ab5121",
+          "claim": "寫入裁決回覆並更新等待狀態。"
+        },
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 780,
+          "end_line": 865,
+          "excerpt_sha256": "33e4f533d63f72f91e1ed0730ba7086772a481b5d73f63b8f99925c1e58e51ac",
+          "claim": "record_intervention 寫入受稽核的介入紀錄。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-raise-judgment",
+      "from": "core-judgment",
+      "to": "sqlite-store",
+      "label": "遇到需裁決點（Select／ResolveBlocked／FinalApproval）時開立 JudgmentRequest",
+      "phase": "1. 自動流程觸發判斷點並等待 Owner",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 12,
+          "end_line": 95,
+          "excerpt_sha256": "9bd5bb2a0c92da611b92d07185006220d0a8250499e9fbc502e57afaf397bdd8",
+          "claim": "開立 JudgmentRequest 並標明 AskReason。"
+        },
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 413,
+          "end_line": 460,
+          "excerpt_sha256": "3239ff0cea30d8397245a45dcc045de0b28b4f39bc0292ada22ebf9143293d0e",
+          "claim": "record_approval_wait 與 start_suspension 記錄等待區間。"
+        }
+      ],
+      "note": "同時啟動 ApprovalWait 或 Suspension 計時，將等待 owner 的時間與自動執行時間分離"
+    },
+    {
+      "id": "s02-notify-owner",
+      "from": "sqlite-store",
+      "to": "owner-operator",
+      "label": "透過 thala status／inspect 呈現待回答問題、候選方案與卡關原因",
+      "phase": "1. 自動流程觸發判斷點並等待 Owner",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 1040,
+          "end_line": 1135,
+          "excerpt_sha256": "5103d6b1b122cbc453383eadfd07ac484c50cd3e8b9646e4058e0b616d47227a",
+          "claim": "inspect_job 與 status_view 顯示待裁決資訊。"
+        }
+      ]
+    },
+    {
+      "id": "s03-submit-decision",
+      "from": "owner-operator",
+      "to": "decide-cli",
+      "label": "執行 thala decide 送出回答或簽核",
+      "phase": "2. Owner 回答提問、選擇方案與簽核",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 959,
+          "end_line": 1004,
+          "excerpt_sha256": "bed194933e70457031325b7181cbfab34cb54a7b7f922d4bf125cdf5551de18d",
+          "claim": "執行 thala decide 提交裁決。"
+        },
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 155,
+          "excerpt_sha256": "055339483be443af4749abd4a13199d0be98ed3d4354175ef51d9a547508aada",
+          "claim": "核對 authority_digest 並晉升裁決狀態。"
+        }
+      ],
+      "note": "Owner 介入點：所有裁決皆綁定當前 authority_digest，防止對過期規格誤簽核"
+    },
+    {
+      "id": "s04-write-decision",
+      "from": "decide-cli",
+      "to": "sqlite-store",
+      "label": "寫入 JudgmentReply、OwnerSignoffRecord 並結束等待計時",
+      "phase": "2. Owner 回答提問、選擇方案與簽核",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 793,
+          "end_line": 835,
+          "excerpt_sha256": "9b3e31a42db6089eb8bd4318601d83932dddd87984d4f01c39b181ff19ab5121",
+          "claim": "在交易內寫入裁決回覆。"
+        },
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 110,
+          "end_line": 145,
+          "excerpt_sha256": "60bd1512546dbf017d7e3cde543ffdb9cbfa5311cbd912012b4e9dab31c5e854",
+          "claim": "記錄 OwnerSignoffRecord 簽核。"
+        }
+      ]
+    },
+    {
+      "id": "s05-classify-intervention",
+      "from": "decide-cli",
+      "to": "intervention-tracker",
+      "label": "依 InterventionKind 判定是否計入量測介入次數（counted vs not_counted）",
+      "phase": "3. 強制介入計次、直接救援禁止與雜湊鏈對帳",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 358,
+          "end_line": 434,
+          "excerpt_sha256": "0feece0f4845a7b48ee0f27980dbfffc4f3ec6d417b69958fd474663a0b906a9",
+          "claim": "分類介入型別並阻擋直接救援違規。"
+        }
+      ],
+      "condition": "嚴格檢查 violates_direct_rescue，禁止 owner 繞過 agent 直接替候選分支寫 code"
+    },
+    {
+      "id": "s06-sync-ops-chain",
+      "from": "ops-chain",
+      "to": "intervention-tracker",
+      "label": "匯入容器外 thala-ctl 記錄的 ops.jsonl 雜湊鏈收據與狀態見證（StateWitness）",
+      "phase": "3. 強制介入計次、直接救援禁止與雜湊鏈對帳",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 178,
+          "end_line": 255,
+          "excerpt_sha256": "3dbfe614e93f053869e9a81b7faea51b6f50e1dad7fb2b836f56a80abf163cfd",
+          "claim": "核對容器外 OpsChainReceipt 與狀態見證。"
+        }
+      ]
+    },
+    {
+      "id": "s07-persist-intervention",
+      "from": "intervention-tracker",
+      "to": "sqlite-store",
+      "label": "落盤 InterventionRecord 與追蹤請求",
+      "phase": "3. 強制介入計次、直接救援禁止與雜湊鏈對帳",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 780,
+          "end_line": 865,
+          "excerpt_sha256": "33e4f533d63f72f91e1ed0730ba7086772a481b5d73f63b8f99925c1e58e51ac",
+          "claim": "寫入介入紀錄與後續追蹤請求。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "judgment-proxy-shadow",
+      "question": "M5 另支援 judgment shadow 觀測模式（記錄自動代理建議以供比對），但不取代 owner 的實際最終裁決權。",
+      "impact": "所有影響出貨與授權邊界的裁決均以 SQLite 內的正式 Judgment 與 OwnerSignoffRecord 為準。"
+    }
+  ],
+  "conflicts": []
+}

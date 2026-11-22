@@ -1,0 +1,367 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "09-container-ops",
+    "order": 9,
+    "title": "容器營運與升級",
+    "summary": "透過 thala-ctl 執行 build／upgrade-image／rollback-image，配合 drain 排空、SQLite 備份還原、thala-init 退避重啟與磁碟守衛確保營運不中斷。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "宿主機 thala-ctl 的 build、upgrade-image、rollback-image 與變更前 ops.jsonl 雜湊鏈記錄。",
+      "升級或版本切換（/releases/current）前的 Drain／ReleaseSwitch 閘門排空、SQLite 備份與失敗自動回退還原。",
+      "容器內 tini → thala-init 退避監督、thala-daemon 重啟後的舊租約清場與週期性磁碟守衛（回收建置快取與空間不足關閘）。"
+    ],
+    "excludes": [
+      "日常單一 job attempt 的 UID 租用與沙箱執行，另見 04 Job 執行與隔離。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "operator-ctl",
+      "label": "thala-ctl",
+      "type": "frontend",
+      "sublabel": "build／upgrade／rollback",
+      "overview_component": "container-ops",
+      "responsibility": "宿主機容器管理腳本：封裝映像建置、容器啟動參數（最小 capability 與四個具名 volume）、映像升級與退版。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl",
+          "line": 38,
+          "end_line": 102,
+          "excerpt_sha256": "b28e47494bd9ba8310119a0d303a799e06e8e79733608015f6d30255115bbf4d",
+          "claim": "thala-ctl 主命令分派。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
+          "line": 74,
+          "end_line": 111,
+          "excerpt_sha256": "305e8e5c88910c413e2cbaf2f015abc0ba265f1d80040efbf7cee1c94b579cb2",
+          "claim": "upgrade-image 執行升級前檢查、排空與切換。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/rollback-image.sh",
+          "line": 40,
+          "end_line": 95,
+          "excerpt_sha256": "3477c24ceaf347ca0443e8c4c85ccc2e2bb3c3eab64f41a1b0217dfb47550a33",
+          "claim": "rollback-image 執行容器映像與資料庫退版。"
+        }
+      ]
+    },
+    {
+      "id": "ops-log",
+      "label": "操作稽核雜湊鏈",
+      "type": "database",
+      "sublabel": "ops.jsonl 雜湊鏈",
+      "overview_component": "ops-audit",
+      "responsibility": "在執行任何會改變容器或版本狀態的營運指令前，強制追加帶前項雜湊的操作紀錄。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/ops-log.sh",
+          "line": 296,
+          "end_line": 345,
+          "excerpt_sha256": "94f1e7d85e40dfc54836c35d425eabaab8ecaf374907f4b4defc6408ef8ab435",
+          "claim": "ops_log_append 寫入雜湊鏈紀錄。"
+        }
+      ]
+    },
+    {
+      "id": "thala-init",
+      "label": "thala-init",
+      "type": "backend",
+      "sublabel": "容器內監督與退避重啟",
+      "overview_component": "daemon-supervisor",
+      "responsibility": "容器 PID 1（tini）之下的長駐監督器：解析 /releases/current 啟動 thala-daemon，處理訊號轉發、崩潰退避重啟與健康狀態檔。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-init/src/main.rs",
+          "line": 148,
+          "end_line": 210,
+          "excerpt_sha256": "38c53caf297de131aacb97d1862a63301d85cf4aa56e8bdaf360eb3004b038af",
+          "claim": "supervise 迴圈監控 daemon 子行程並實作退避重啟。"
+        },
+        {
+          "path": "crates/thala-init/src/main.rs",
+          "line": 317,
+          "end_line": 386,
+          "excerpt_sha256": "b090e02a1673bfda3ee93a4bc7d359d93e7aaa997a7cdf6ba6057bb1aab952a1",
+          "claim": "spawn_daemon_at 解析執行檔並產生新 runtime_instance_id。"
+        }
+      ]
+    },
+    {
+      "id": "thala-daemon",
+      "label": "thala-daemon",
+      "type": "backend",
+      "sublabel": "重啟清場與磁碟守衛",
+      "overview_component": "daemon-supervisor",
+      "responsibility": "容器內主守護行程：啟動時驗證 volume 與 schema、清理舊實例殘留 job 與憑證，執行期定期巡檢磁碟水位並回收快取。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 151,
+          "end_line": 188,
+          "excerpt_sha256": "ac96b84e47d5f74129cab2fdad9c3891592150fc90b9dffc3f05684facc33bc0",
+          "claim": "thala-daemon 啟動入口。"
+        },
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 567,
+          "end_line": 620,
+          "excerpt_sha256": "4675913132a219ff8da5456124917687c32dcce75fb74150e8fbc8ebbe3bbabb",
+          "claim": "run_daemon 主迴圈協調維護排程與版本切換。"
+        }
+      ]
+    },
+    {
+      "id": "release-mgr",
+      "label": "版本晉升與備份",
+      "type": "backend",
+      "sublabel": "release::Maintenance",
+      "overview_component": "daemon-supervisor",
+      "responsibility": "管理容器內版本晉升（ReleasePromotionRecord）：開啟維護鎖、等待讀寫連線排空、執行 SQLite 備份並在失敗時自動還原。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/release.rs",
+          "line": 124,
+          "end_line": 185,
+          "excerpt_sha256": "155d9d340fc5568278f68239b748ba24e71c12b50ce3502a46df51b8cc3094c2",
+          "claim": "Maintenance 協調連線排空與維護鎖。"
+        },
+        {
+          "path": "crates/thala-daemon/src/release.rs",
+          "line": 214,
+          "end_line": 275,
+          "excerpt_sha256": "af763caf0a694b8aae3931026be8d65bfcf59de67aff8d4200fc0bb97abb8ac3",
+          "claim": "backup_database 在版本切換前建立一致性資料庫備份。"
+        },
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 154,
+          "end_line": 215,
+          "excerpt_sha256": "8ab3be2b36944e7dacfd1bc97dea01e20ca505b350e3e71e74a01c26c5e39279",
+          "claim": "promotion_next 定義版本晉升與回退狀態機。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "label": "SQLite 狀態庫",
+      "type": "database",
+      "sublabel": "/state 閘門與健康紀錄",
+      "overview_component": "state-audit",
+      "responsibility": "記錄 dispatch_gates、release_promotions、volume_sets 與 runtime_instance 狀態，確保跨重啟一致性。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 27,
+          "end_line": 75,
+          "excerpt_sha256": "474e422e74f98ee886a6ad3c7c6fa4b512717447394ab82ddc8f00bbe9d4ee31",
+          "claim": "reconcile_after_core_ready 在重啟復原完成後重開派工閘門。"
+        },
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 393,
+          "end_line": 445,
+          "excerpt_sha256": "e521b4fceec5b566e840604f5ee84462c2b471c8589044b345f3d79d208024ee",
+          "claim": "volume_set_verdict 檢驗四個持久化 volume 的身分一致性。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-append-ops-log",
+      "from": "operator-ctl",
+      "to": "ops-log",
+      "label": "變更容器前先寫入 ops.jsonl 雜湊鏈",
+      "phase": "1. 容器變更前寫入雜湊鏈與 Drain 排空",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/ops-log.sh",
+          "line": 296,
+          "end_line": 345,
+          "excerpt_sha256": "94f1e7d85e40dfc54836c35d425eabaab8ecaf374907f4b4defc6408ef8ab435",
+          "claim": "變更前強制寫入 ops.jsonl 雜湊鏈。"
+        }
+      ],
+      "note": "Owner／營運介入點：發起容器映像升級、退版或容器內版本晉升"
+    },
+    {
+      "id": "s02-drain-backup",
+      "from": "operator-ctl",
+      "to": "release-mgr",
+      "label": "開啟 ReleaseSwitch／Drain 閘門停止新派工，等待連線排空並備份 SQLite",
+      "phase": "1. 容器變更前寫入雜湊鏈與 Drain 排空",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/release.rs",
+          "line": 154,
+          "end_line": 255,
+          "excerpt_sha256": "9fc621ef813be4f325285fdaf2d96077c9fb83fab24ac3a6359b7d12ebb2c693",
+          "claim": "排空資料庫連線並建立備份。"
+        }
+      ]
+    },
+    {
+      "id": "s03-switch-image",
+      "from": "release-mgr",
+      "to": "thala-init",
+      "label": "切換 /releases/current 或由 thala-ctl 以六項最小 capability 重建容器",
+      "phase": "1. 容器變更前寫入雜湊鏈與 Drain 排空",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/common.sh",
+          "line": 137,
+          "end_line": 179,
+          "excerpt_sha256": "d5a3d5b1157990460337ec60fb1210e50551d52bb6d8416706b73db15806746f",
+          "claim": "以受限 capability 與四個 volume 啟動容器。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
+          "line": 74,
+          "end_line": 111,
+          "excerpt_sha256": "305e8e5c88910c413e2cbaf2f015abc0ba265f1d80040efbf7cee1c94b579cb2",
+          "claim": "切換至新容器映像。"
+        }
+      ]
+    },
+    {
+      "id": "s04-spawn-daemon",
+      "from": "thala-init",
+      "to": "thala-daemon",
+      "label": "tini 下的 thala-init 解析執行檔路徑、產生 runtime_instance_id 並啟動 daemon",
+      "phase": "2. 容器啟動、監督退避與崩潰後重啟恢復",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-init/src/main.rs",
+          "line": 148,
+          "end_line": 210,
+          "excerpt_sha256": "38c53caf297de131aacb97d1862a63301d85cf4aa56e8bdaf360eb3004b038af",
+          "claim": "監督 daemon 並計算退避延遲與崩潰上限。"
+        },
+        {
+          "path": "crates/thala-init/src/main.rs",
+          "line": 317,
+          "end_line": 386,
+          "excerpt_sha256": "b090e02a1673bfda3ee93a4bc7d359d93e7aaa997a7cdf6ba6057bb1aab952a1",
+          "claim": "產生新 runtime_instance_id 並啟動 daemon。"
+        }
+      ],
+      "condition": "若 daemon 異常退出，依退避策略重啟；短時間連續崩潰達上限則標為 unhealthy 並停機"
+    },
+    {
+      "id": "s05-validate-volumes",
+      "from": "thala-daemon",
+      "to": "sqlite-store",
+      "label": "核對四個 volume 綁定與 schema 相容",
+      "phase": "2. 容器啟動、監督退避與崩潰後重啟恢復",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 310,
+          "end_line": 365,
+          "excerpt_sha256": "380cb7a4f44b032ddd75c866a31ba58075071e112598d54b1f78d7e974c07c39",
+          "claim": "檢查程式碼與資料庫 schema 相容範圍。"
+        },
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 393,
+          "end_line": 445,
+          "excerpt_sha256": "e521b4fceec5b566e840604f5ee84462c2b471c8589044b345f3d79d208024ee",
+          "claim": "驗證四個持久化 volume 未發生錯綁或遺失。"
+        }
+      ]
+    },
+    {
+      "id": "s06-recover-leases",
+      "from": "thala-daemon",
+      "to": "sqlite-store",
+      "label": "清掃舊實例殘留 job 並重開派工閘門",
+      "phase": "2. 容器啟動、監督退避與崩潰後重啟恢復",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 27,
+          "end_line": 75,
+          "excerpt_sha256": "474e422e74f98ee886a6ad3c7c6fa4b512717447394ab82ddc8f00bbe9d4ee31",
+          "claim": "待舊實例殘留 job 清算完成且 Core 就緒後重開閘門。"
+        },
+        {
+          "path": "crates/thala-daemon/src/uid_lease.rs",
+          "line": 391,
+          "end_line": 445,
+          "excerpt_sha256": "3321ecd136a34fadfa0b34bb89571c42efcdc06f1abc9f4ebff1fc87a63eb038",
+          "claim": "清理舊實例未完成啟動的租約與目錄。"
+        }
+      ]
+    },
+    {
+      "id": "s07-disk-guard",
+      "from": "thala-daemon",
+      "to": "sqlite-store",
+      "label": "週期檢查磁碟水位與回收建置快取；若空間不足自動開閘停派",
+      "phase": "3. 執行期磁碟守衛與晉升健康確認",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/uid_lease.rs",
+          "line": 1037,
+          "end_line": 1095,
+          "excerpt_sha256": "de40333ef8284fdc4d5d5dd004cddf5d55374bd5cdbdcbb7520f42ef4e7b1c40",
+          "claim": "reclaim_worktree_build_cache 自動回收過期建置快取。"
+        }
+      ]
+    },
+    {
+      "id": "s08-confirm-health",
+      "from": "thala-daemon",
+      "to": "thala-init",
+      "label": "寫出 daemon_ready 與 init health 狀態，若新版本驗證失敗則自動回退上一版並還原 DB",
+      "phase": "3. 執行期磁碟守衛與晉升健康確認",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-init/src/main.rs",
+          "line": 595,
+          "end_line": 635,
+          "excerpt_sha256": "c3c05bbac661fb03d3cca52ccb261bd7c23d911b65f9523c89368fa2b0b2a315",
+          "claim": "write_health 原子更新容器健康狀態檔。"
+        },
+        {
+          "path": "crates/thala-daemon/src/release.rs",
+          "line": 308,
+          "end_line": 365,
+          "excerpt_sha256": "ec69b43ece4034473a99d4abf60764ed25c7a8bf1f24944a6f86bad55413b319",
+          "claim": "restore_database 在晉升失敗時從備份還原 SQLite。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "host-docker-engine",
+      "question": "thala-ctl 依賴宿主機的 Docker Engine 執行容器重建與 volume 掛載。",
+      "impact": "容器內部本身不掛載 docker.sock，所有容器級別的映像升級與退版皆由宿主機側發起。"
+    }
+  ],
+  "conflicts": []
+}

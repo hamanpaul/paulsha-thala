@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜02 規劃與下一步決策",
+    "subtitle": "Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/02-planning-next-step.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    }
+  },
+  "participants": [
+    {
+      "id": "core-loop",
+      "type": "backend",
+      "label": "Core Loop",
+      "sublabel": "core_loop::run_tick",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 59,
+          "end_line": 83
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 357,
+          "end_line": 410
+        }
+      ]
+    },
+    {
+      "id": "facts-loader",
+      "type": "database",
+      "label": "Facts 載入器",
+      "sublabel": "store::facts 讀交易",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1203,
+          "end_line": 1262
+        }
+      ]
+    },
+    {
+      "id": "plan-validator",
+      "type": "backend",
+      "label": "計畫驗證器",
+      "sublabel": "plan::validate_plan",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 23,
+          "end_line": 65
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 410,
+          "end_line": 470
+        }
+      ]
+    },
+    {
+      "id": "next-step-engine",
+      "type": "backend",
+      "label": "NextStep 引擎",
+      "sublabel": "derive_next_step 純函數",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 1721,
+          "end_line": 1765
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 2097,
+          "end_line": 2145
+        }
+      ]
+    },
+    {
+      "id": "state-writer",
+      "type": "database",
+      "label": "狀態寫入器",
+      "sublabel": "SQLite /state 寫交易",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 621,
+          "end_line": 686
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 308,
+      "label": "1. 每輪讀取完整事實快照"
+    },
+    {
+      "from": 322,
+      "to": 586,
+      "label": "2. 驗證規劃與推導下一步"
+    },
+    {
+      "from": 600,
+      "to": 722,
+      "label": "3. 落盤決策與推進狀態"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-tick-start",
+      "from": "core-loop",
+      "to": "facts-loader",
+      "y": 176,
+      "label": "每輪 tick 對開啟中的 claim 啟動唯讀交易載入事實",
+      "variant": "default",
+      "note": "全自動迴圈：Core loop 不保存跨 tick 記憶體狀態，每次皆從 SQLite 重建"
+    },
+    {
+      "id": "s02-return-facts",
+      "from": "facts-loader",
+      "to": "core-loop",
+      "y": 260,
+      "label": "回傳完整 ClaimFacts 事實快照",
+      "variant": "default",
+      "note": "含 Spec、Authorization、Plan、Job、Evidence、Judgment、Budget"
+    },
+    {
+      "id": "s03-check-plan",
+      "from": "core-loop",
+      "to": "plan-validator",
+      "y": 338,
+      "label": "檢查 planner 產出的 Plan 是否符合驗收標準與 gate 契約",
+      "variant": "default"
+    },
+    {
+      "id": "s04-plan-verdict",
+      "from": "plan-validator",
+      "to": "next-step-engine",
+      "y": 396,
+      "label": "確認 Stage 拓撲、JEV 綁定與 PlanningRisk 等級",
+      "variant": "default",
+      "note": "條件：若高風險或複審退回，觸發 PlanReview 或升級請求"
+    },
+    {
+      "id": "s05-derive-call",
+      "from": "core-loop",
+      "to": "next-step-engine",
+      "y": 480,
+      "label": "呼叫純函數 derive_next_step(facts) 計算唯一合法動作",
+      "variant": "default"
+    },
+    {
+      "id": "s06-derive-result",
+      "from": "next-step-engine",
+      "to": "core-loop",
+      "y": 538,
+      "label": "回傳 NextStep（派發 Stage／Gate、請求裁決、排入合併或完成）",
+      "variant": "default",
+      "note": "當推導出需裁決點時暫停自動推進，等待 owner 以 thala decide 介入"
+    },
+    {
+      "id": "s07-apply-step",
+      "from": "core-loop",
+      "to": "state-writer",
+      "y": 616,
+      "label": "在單一寫入交易內建立 ReadyJob、JudgmentRequest 或更新衍生檢視",
+      "variant": "default"
+    },
+    {
+      "id": "s08-commit-step",
+      "from": "state-writer",
+      "to": "core-loop",
+      "y": 674,
+      "label": "提交交易並寫入不可變狀態序列，供下一輪 launch 或 monitor 讀取",
+      "variant": "default"
+    }
+  ]
+}

@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜11 外部整合",
+    "subtitle": "以專屬 forge UID 唯讀同步 GitHub Forge 快照，並透過統一 JSON 命令表與轉接器收納 claude、codex、copilot、pi、agy 五家 Agent CLI。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/11-external-integration.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    }
+  },
+  "participants": [
+    {
+      "id": "daemon-forge",
+      "type": "backend",
+      "label": "Forge 同步服務",
+      "sublabel": "github::tick_background",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 319,
+          "end_line": 365
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 564,
+          "end_line": 615
+        }
+      ]
+    },
+    {
+      "id": "gh-cli-runner",
+      "type": "external",
+      "label": "GitHub Forge",
+      "sublabel": "gh api 唯讀抓取",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 118,
+          "end_line": 175
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 1007,
+          "end_line": 1051
+        }
+      ]
+    },
+    {
+      "id": "harness-table",
+      "type": "backend",
+      "label": "Harness 命令表",
+      "sublabel": "5 家 JSON 契約載入",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 96,
+          "end_line": 175
+        },
+        {
+          "path": "crates/thala-daemon/harness/claude.json",
+          "line": 1,
+          "end_line": 32
+        },
+        {
+          "path": "crates/thala-daemon/harness/codex.json",
+          "line": 1,
+          "end_line": 42
+        }
+      ]
+    },
+    {
+      "id": "wrapper-adapter",
+      "type": "backend",
+      "label": "Wrapper 轉接器",
+      "sublabel": "展開 argv 與過濾環境",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 435,
+          "end_line": 505
+        },
+        {
+          "path": "crates/thala-daemon/src/wrapper.rs",
+          "line": 776,
+          "end_line": 835
+        }
+      ]
+    },
+    {
+      "id": "agent-clis",
+      "type": "external",
+      "label": "5 家 Agent CLI",
+      "sublabel": "claude／codex／copilot 等",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/harness/copilot.json",
+          "line": 1,
+          "end_line": 24
+        },
+        {
+          "path": "crates/thala-daemon/harness/pi.json",
+          "line": 1,
+          "end_line": 33
+        },
+        {
+          "path": "crates/thala-daemon/harness/agy.json",
+          "line": 1,
+          "end_line": 32
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "type": "database",
+      "label": "SQLite 狀態庫",
+      "sublabel": "Snapshot 與 Doctor 紀錄",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 915,
+          "end_line": 967
+        },
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 510,
+          "end_line": 536
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 424,
+      "label": "1. GitHub Forge 唯讀同步與節流保護"
+    },
+    {
+      "from": 438,
+      "to": 676,
+      "label": "2. 五家外部 Agent CLI 契約載入與統一呼叫"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-schedule-forge",
+      "from": "daemon-forge",
+      "to": "sqlite-store",
+      "y": 176,
+      "label": "排程掃描待抓取或需定期刷新的 GitHub issue 與後續追蹤請求",
+      "variant": "default"
+    },
+    {
+      "id": "s02-invoke-gh",
+      "from": "daemon-forge",
+      "to": "gh-cli-runner",
+      "y": 234,
+      "label": "以專屬 forge UID 呼叫唯讀 gh api",
+      "variant": "default",
+      "note": "與 job persona UID 完全隔離，agent 沙箱無法直接存取 forge token"
+    },
+    {
+      "id": "s03-gh-response",
+      "from": "gh-cli-runner",
+      "to": "daemon-forge",
+      "y": 318,
+      "label": "回傳 issue JSON（遇 429 則記錄節流退避）",
+      "variant": "default"
+    },
+    {
+      "id": "s04-save-forge-snapshot",
+      "from": "daemon-forge",
+      "to": "sqlite-store",
+      "y": 376,
+      "label": "驗證欄位完整性後寫入不可變 Snapshot 與 ForgeFetchRecord",
+      "variant": "default"
+    },
+    {
+      "id": "s05-load-harness-json",
+      "from": "wrapper-adapter",
+      "to": "harness-table",
+      "y": 454,
+      "label": "載入內嵌的 harness/*.json 命令表，驗證設定檔路徑與免憑證探測指令",
+      "variant": "default"
+    },
+    {
+      "id": "s06-expand-argv",
+      "from": "harness-table",
+      "to": "wrapper-adapter",
+      "y": 512,
+      "label": "依選定模型展開 launch_argv 模板、移除 JEV 敏感鍵並統一走 stdin 餵入 prompt",
+      "variant": "default"
+    },
+    {
+      "id": "s07-exec-agent-cli",
+      "from": "wrapper-adapter",
+      "to": "agent-clis",
+      "y": 570,
+      "label": "在租用 persona UID 下啟動 claude／codex／copilot／pi／agy 執行任務",
+      "variant": "default"
+    },
+    {
+      "id": "s08-collect-agent-output",
+      "from": "agent-clis",
+      "to": "wrapper-adapter",
+      "y": 628,
+      "label": "收集標準輸出、退出碼、token 用量與 worktree commit，封裝為統一 terminal.json",
+      "variant": "default"
+    }
+  ]
+}

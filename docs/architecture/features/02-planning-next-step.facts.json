@@ -1,0 +1,296 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "02-planning-next-step",
+    "order": 2,
+    "title": "規劃與下一步決策",
+    "summary": "Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "thala-core 主迴圈每輪（run_tick）從 /state 讀取每張開放 claim 的完整事實快照（ClaimFacts）。",
+      "驗證 planner 產出的 Plan 是否涵蓋所有驗收標準、綁定合法的 GatePin 並評估 PlanningRisk。",
+      "呼叫 thala-domain::next_step::derive_next_step 純函數推導下一步（派發 job、請求 owner 裁決、排入合併佇列或完成）。"
+    ],
+    "excludes": [
+      "選定具體外部 harness／model 與扣減預留額度的細節，另見 03 Agent 選擇與派工。",
+      "ReadyJob 寫入後由 daemon 實際配置 UID 與啟動子行程，另見 04 Job 執行與隔離。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "core-loop",
+      "label": "Core Loop",
+      "type": "backend",
+      "sublabel": "core_loop::run_tick",
+      "overview_component": "planning-next-step",
+      "responsibility": "thala-core 決策主迴圈：持有 core.lock，每輪對所有開放 claim 依序執行事實載入、推導與狀態落盤。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 59,
+          "end_line": 83,
+          "excerpt_sha256": "96b586189530163a326980a0f59682f7e84b1bffe4e4f8b8550eda1288d29320",
+          "claim": "run_core 初始化 core.lock 與寫入連線。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 357,
+          "end_line": 410,
+          "excerpt_sha256": "89502fcb2d7140b7a8d9740002164c2b916a7dd40db60a30d31bb38241235556",
+          "claim": "run_tick 遍歷開放 claim 推進狀態。"
+        }
+      ]
+    },
+    {
+      "id": "facts-loader",
+      "label": "Facts 載入器",
+      "type": "database",
+      "sublabel": "store::facts 讀交易",
+      "overview_component": "state-audit",
+      "responsibility": "在單一唯讀交易內從 SQLite 讀取 Spec、Authorization、Plan、Job、Evidence、Judgment、Budget 組裝為 ClaimFacts。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1203,
+          "end_line": 1262,
+          "excerpt_sha256": "4b9989bae722f2927cbcbc87a5776af63446e05bbc21e3a7faa93623d7eae401",
+          "claim": "load_claim_facts 組裝單一 claim 的完整事實結構。"
+        }
+      ]
+    },
+    {
+      "id": "plan-validator",
+      "label": "計畫驗證器",
+      "type": "backend",
+      "sublabel": "plan::validate_plan",
+      "overview_component": "planning-next-step",
+      "responsibility": "驗證 planner 產出的 Plan 結構：檢查 Stage 拓撲、AcceptanceCriterion 覆蓋、GatePin 一致性與 PlanningRisk。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 23,
+          "end_line": 65,
+          "excerpt_sha256": "92fb16e4b0a9d1f960bc3b44fc4866b98209633b0d82b4fbd561fa0777f4b032",
+          "claim": "Plan 與 Stage 結構定義。"
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 410,
+          "end_line": 470,
+          "excerpt_sha256": "afd486d454ae75eb192c3005bbec193841264d08ccc679fd78e2de3745d4cfae",
+          "claim": "validate_plan 檢驗計畫完整性與風險旗標。"
+        }
+      ]
+    },
+    {
+      "id": "next-step-engine",
+      "label": "NextStep 引擎",
+      "type": "backend",
+      "sublabel": "derive_next_step 純函數",
+      "overview_component": "planning-next-step",
+      "responsibility": "無副作用的領域決策核心：根據 ClaimFacts 推導唯一合法的 NextStep，決定自動派工或暫停等待 owner 介入。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 1721,
+          "end_line": 1765,
+          "excerpt_sha256": "57ab23a8b5f8909d9a27ea809bb642d37bb2672d0b6fcd29b9ca17a30670fdcb",
+          "claim": "derive_next_step 純函數入口。"
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 2097,
+          "end_line": 2145,
+          "excerpt_sha256": "faed8a6489d32d5daee7619112d765d873ac31f2f6985c05832f905833389028",
+          "claim": "NextStep 列舉推導出的下一步動作。"
+        }
+      ]
+    },
+    {
+      "id": "state-writer",
+      "label": "狀態寫入器",
+      "type": "database",
+      "sublabel": "SQLite /state 寫交易",
+      "overview_component": "state-audit",
+      "responsibility": "將推導出的 ReadyJob、JudgmentRequest、衍生檢視或完成狀態在單一寫入交易內落盤至 SQLite /state。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 621,
+          "end_line": 686,
+          "excerpt_sha256": "2fca6606d3b42805662d9f6c3f2b79c230307bae299e2828d64c9dcfd4ff12f4",
+          "claim": "process_claim 執行推導並將結果寫入 store。"
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215,
+          "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
+          "claim": "DispatchOutcome 記錄派工交易結果。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-tick-start",
+      "from": "core-loop",
+      "to": "facts-loader",
+      "label": "每輪 tick 對開啟中的 claim 啟動唯讀交易載入事實",
+      "phase": "1. 每輪讀取完整事實快照",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 357,
+          "end_line": 410,
+          "excerpt_sha256": "89502fcb2d7140b7a8d9740002164c2b916a7dd40db60a30d31bb38241235556",
+          "claim": "每輪 tick 載入開放中的 claim。"
+        }
+      ],
+      "note": "全自動迴圈：Core loop 不保存跨 tick 記憶體狀態，每次皆從 SQLite 重建"
+    },
+    {
+      "id": "s02-return-facts",
+      "from": "facts-loader",
+      "to": "core-loop",
+      "label": "回傳完整 ClaimFacts 事實快照",
+      "phase": "1. 每輪讀取完整事實快照",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1203,
+          "end_line": 1262,
+          "excerpt_sha256": "4b9989bae722f2927cbcbc87a5776af63446e05bbc21e3a7faa93623d7eae401",
+          "claim": "回傳組裝完成的 ClaimFacts。"
+        }
+      ],
+      "note": "含 Spec、Authorization、Plan、Job、Evidence、Judgment、Budget"
+    },
+    {
+      "id": "s03-check-plan",
+      "from": "core-loop",
+      "to": "plan-validator",
+      "label": "檢查 planner 產出的 Plan 是否符合驗收標準與 gate 契約",
+      "phase": "2. 驗證規劃與推導下一步",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 221,
+          "end_line": 275,
+          "excerpt_sha256": "dd6468fbccdb9f83f63bdabb3a695f5cfa1a416c17b01c7180878f5319c59467",
+          "claim": "validate_plan_against_gates 核對計畫與 gate 定義。"
+        }
+      ]
+    },
+    {
+      "id": "s04-plan-verdict",
+      "from": "plan-validator",
+      "to": "next-step-engine",
+      "label": "確認 Stage 拓撲、JEV 綁定與 PlanningRisk 等級",
+      "phase": "2. 驗證規劃與推導下一步",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 410,
+          "end_line": 470,
+          "excerpt_sha256": "afd486d454ae75eb192c3005bbec193841264d08ccc679fd78e2de3745d4cfae",
+          "claim": "傳回計畫驗證結果與風險等級。"
+        }
+      ],
+      "condition": "若高風險或複審退回，觸發 PlanReview 或升級請求"
+    },
+    {
+      "id": "s05-derive-call",
+      "from": "core-loop",
+      "to": "next-step-engine",
+      "label": "呼叫純函數 derive_next_step(facts) 計算唯一合法動作",
+      "phase": "2. 驗證規劃與推導下一步",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 1721,
+          "end_line": 1765,
+          "excerpt_sha256": "57ab23a8b5f8909d9a27ea809bb642d37bb2672d0b6fcd29b9ca17a30670fdcb",
+          "claim": "以純函數推導下一步。"
+        }
+      ]
+    },
+    {
+      "id": "s06-derive-result",
+      "from": "next-step-engine",
+      "to": "core-loop",
+      "label": "回傳 NextStep（派發 Stage／Gate、請求裁決、排入合併或完成）",
+      "phase": "2. 驗證規劃與推導下一步",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 2097,
+          "end_line": 2145,
+          "excerpt_sha256": "faed8a6489d32d5daee7619112d765d873ac31f2f6985c05832f905833389028",
+          "claim": "回傳 NextStep 與等待條件。"
+        }
+      ],
+      "note": "當推導出需裁決點時暫停自動推進，等待 owner 以 thala decide 介入"
+    },
+    {
+      "id": "s07-apply-step",
+      "from": "core-loop",
+      "to": "state-writer",
+      "label": "在單一寫入交易內建立 ReadyJob、JudgmentRequest 或更新衍生檢視",
+      "phase": "3. 落盤決策與推進狀態",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 621,
+          "end_line": 686,
+          "excerpt_sha256": "2fca6606d3b42805662d9f6c3f2b79c230307bae299e2828d64c9dcfd4ff12f4",
+          "claim": "依推導結果執行對應資料庫寫入。"
+        }
+      ]
+    },
+    {
+      "id": "s08-commit-step",
+      "from": "state-writer",
+      "to": "core-loop",
+      "label": "提交交易並寫入不可變狀態序列，供下一輪 launch 或 monitor 讀取",
+      "phase": "3. 落盤決策與推進狀態",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215,
+          "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
+          "claim": "完成派工或狀態轉移交易。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "branching-combinatorics",
+      "question": "derive_next_step 內部包含語意修復、衝突重同步與多輪複審等細部狀態分支，本頁僅抽取主幹決策契約。",
+      "impact": "細部錯誤復原分支均遵循相同的「讀 ClaimFacts → 純函數推導 → 單一交易落盤」模式。"
+    }
+  ],
+  "conflicts": []
+}

@@ -1,0 +1,362 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "01-work-intake",
+    "order": 1,
+    "title": "工作受理",
+    "summary": "Owner 送入 claim／issue、檢查收件開關（submit_allowed）與量測凍結名冊，將工作分流至對應 lane 並落盤於 SQLite /state。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "Owner 透過 thala submit 送入 spec、authorization、workflow 與 GitHub issue 綁定，或以 revise-spec／revise-authorization 修訂既有 claim。",
+      "量測凍結期間（M5）的 lane 分流（Cohort／Dogfood／Shadow）、目標分支白名單與 issue 名冊順序檢驗。",
+      "交易內檢查收件開關（submit_allowed：阻擋 ReleaseSwitch 與 IntakeClosed）並寫入 SQLite /state，背景排程抓取 GitHub issue 快照。"
+    ],
+    "excludes": [
+      "送件落盤後的 Core loop 下一步推導與 stage 派工，另見 02 規劃與下一步決策。",
+      "GitHub gh api 唯讀抓取與節流退避的完整細節，另見 11 外部整合。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "owner-cli",
+      "label": "Owner／CLI",
+      "type": "frontend",
+      "sublabel": "thala submit／revise",
+      "overview_component": "work-intake",
+      "responsibility": "Owner 透過 thala CLI 提交新工作（submit）或修訂既有規格與授權（revise-spec、revise-authorization）。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala.rs",
+          "line": 3,
+          "end_line": 28,
+          "excerpt_sha256": "8f038cbf6b2c6112a32ddadf252f992053e0e06354629ce8933f93e15e3e3cfd",
+          "claim": "thala CLI 主程式入口。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 85,
+          "end_line": 134,
+          "excerpt_sha256": "29b15d523bd54528e1e3c34491a924c565cd354240252bf59ecf1f72ca4f520e",
+          "claim": "Commands 列舉 submit 與修訂子命令。"
+        }
+      ]
+    },
+    {
+      "id": "submit-handler",
+      "label": "受理處理器",
+      "type": "backend",
+      "sublabel": "cli::submit 與修訂",
+      "overview_component": "work-intake",
+      "responsibility": "解析並驗證命令列送入的 spec、authorization 與內建／自訂 workflow，組裝寫入請求。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 684,
+          "end_line": 747,
+          "excerpt_sha256": "39581dcb404652fb0895e6d5cb16eee9ac7fffaed664eca565f8e0dd72c1b47c",
+          "claim": "submit 解析輸入檔案並呼叫 store 寫入新 claim。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 846,
+          "end_line": 905,
+          "excerpt_sha256": "e23f1a2a242a5ed0488dbd6a186c1b4250dbc1958d1d2ee77ece6a5b2965d03a",
+          "claim": "revise_spec 與 revise_authorization 處理規格及授權修訂。"
+        }
+      ]
+    },
+    {
+      "id": "freeze-lane",
+      "label": "凍結與 Lane",
+      "type": "security",
+      "sublabel": "量測凍結與名冊檢驗",
+      "overview_component": "m5-envelope",
+      "responsibility": "核對當前是否存在 active 量測凍結（MeasurementFreezeRecord），決定工作所屬 lane 並檢查目標分支與 issue 名冊順序。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 762,
+          "end_line": 815,
+          "excerpt_sha256": "19026dce216c566b8c69ef3b7e837eaff3bc0953a3d06fe9caf824164a0a313a",
+          "claim": "submit_placement 與 submit_issue_registry 檢查量測分流與名冊。"
+        },
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 323,
+          "end_line": 375,
+          "excerpt_sha256": "1ff696f07c949e8a261bd956c7961fcc107f325ee2179b570a964d37791b00d7",
+          "claim": "validate_submit_m5 驗證凍結期間的送件約束。"
+        }
+      ]
+    },
+    {
+      "id": "intake-gates",
+      "label": "收件閘門",
+      "type": "security",
+      "sublabel": "submit_allowed 檢查",
+      "overview_component": "agent-dispatch",
+      "responsibility": "檢查持久閘門表（dispatch_gates）：若處於版本切換（ReleaseSwitch）或包絡超限關閉收件（IntakeClosed）則拒絕新送件。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 265,
+          "end_line": 305,
+          "excerpt_sha256": "a7db0f43f622a7a5a38d4517cedb7f3060b07198d96d6a6c14a7064b1f0b0469",
+          "claim": "submit_allowed 定義允許收件的閘門條件。"
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 528,
+          "end_line": 560,
+          "excerpt_sha256": "ca3f0cc99f57bd58aceee16d9dd0f2f3d1f1118bcd05a7531a84ddfb5deaf9ea",
+          "claim": "require_submit_open 在寫入交易內強制檢查收件開關。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "label": "SQLite 狀態庫",
+      "type": "database",
+      "sublabel": "/state 單一狀態權威",
+      "overview_component": "state-audit",
+      "responsibility": "在單一 IMMEDIATE 交易內寫入 claim、spec、authorization、claim_clock 與待抓 GitHub issue 請求，計算 authority_digest。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 160,
+          "end_line": 220,
+          "excerpt_sha256": "a61ae9026f3f50f04ecb9cf5389bf9c38b0c98d04b4adaed644d0a12c800a2fa",
+          "claim": "submit_claim_m5 在交易內寫入 claim 與量測分類紀錄。"
+        },
+        {
+          "path": "crates/thala-domain/src/claim.rs",
+          "line": 10,
+          "end_line": 65,
+          "excerpt_sha256": "fba35a6391200826bc89beac64eaab1ea6c8f653103f934d76b282216092d8d4",
+          "claim": "Claim 以 authority_digest 鎖定當前 spec 與 authorization。"
+        }
+      ]
+    },
+    {
+      "id": "github-forge",
+      "label": "GitHub Forge",
+      "type": "external",
+      "sublabel": "背景抓取 issue 快照",
+      "overview_component": "github-forge",
+      "responsibility": "由 daemon 背景排程讀取待抓 issue 請求，以 forge UID 呼叫 gh api 取得遠端快照並寫回 SQLite。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 468,
+          "end_line": 515,
+          "excerpt_sha256": "68aa4975d25ec277147fcee8a434c92ca963542047e7f7106cdeca1dcf1cdea1",
+          "claim": "service_pending 處理待抓取的 GitHub issue 佇列。"
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 793,
+          "end_line": 835,
+          "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
+          "claim": "service_issue_request 驗證並儲存遠端 issue 快照。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-submit-cmd",
+      "from": "owner-cli",
+      "to": "submit-handler",
+      "label": "執行 thala submit 送入 spec、authorization 與 workflow",
+      "phase": "1. Owner 送件與規格解析",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 684,
+          "end_line": 747,
+          "excerpt_sha256": "39581dcb404652fb0895e6d5cb16eee9ac7fffaed664eca565f8e0dd72c1b47c",
+          "claim": "CLI 接收並解析 submit 參數。"
+        }
+      ],
+      "note": "Owner 介入點：首次送件或以 revise-spec／revise-authorization 修訂工作範圍"
+    },
+    {
+      "id": "s02-check-placement",
+      "from": "submit-handler",
+      "to": "freeze-lane",
+      "label": "解析 issue 綁定與量測 lane（Cohort／Dogfood／Shadow）",
+      "phase": "1. Owner 送件與規格解析",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 762,
+          "end_line": 815,
+          "excerpt_sha256": "19026dce216c566b8c69ef3b7e837eaff3bc0953a3d06fe9caf824164a0a313a",
+          "claim": "解析送件的量測 lane 與對應名冊。"
+        }
+      ]
+    },
+    {
+      "id": "s03-validate-m5",
+      "from": "freeze-lane",
+      "to": "submit-handler",
+      "label": "核對 active 量測凍結、目標分支白名單與 issue 名冊順序",
+      "phase": "1. Owner 送件與規格解析",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 323,
+          "end_line": 375,
+          "excerpt_sha256": "1ff696f07c949e8a261bd956c7961fcc107f325ee2179b570a964d37791b00d7",
+          "claim": "驗證量測凍結下的目標分支與名冊規則。"
+        }
+      ],
+      "condition": "若處於 M5 量測凍結期間，禁止 built-in smoke 且強制對齊名冊"
+    },
+    {
+      "id": "s04-begin-tx",
+      "from": "submit-handler",
+      "to": "sqlite-store",
+      "label": "開啟 IMMEDIATE 寫入交易準備落盤",
+      "phase": "2. 收件開關檢查與交易寫入",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 160,
+          "end_line": 220,
+          "excerpt_sha256": "a61ae9026f3f50f04ecb9cf5389bf9c38b0c98d04b4adaed644d0a12c800a2fa",
+          "claim": "啟動寫入交易執行送件落盤。"
+        }
+      ]
+    },
+    {
+      "id": "s05-check-gate",
+      "from": "sqlite-store",
+      "to": "intake-gates",
+      "label": "交易內檢查 ReleaseSwitch 與 IntakeClosed 等持久閘門",
+      "phase": "2. 收件開關檢查與交易寫入",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 540,
+          "end_line": 560,
+          "excerpt_sha256": "b94a9aeef4dddf20ba6793797cc8681936eeac078288d17c3834685a30205c15",
+          "claim": "交易內查詢持久閘門確認是否允許收件。"
+        }
+      ]
+    },
+    {
+      "id": "s06-gate-verdict",
+      "from": "intake-gates",
+      "to": "sqlite-store",
+      "label": "確認 submit_allowed 放行（若關閘則拒絕送件）",
+      "phase": "2. 收件開關檢查與交易寫入",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 285,
+          "end_line": 305,
+          "excerpt_sha256": "79ba5622e1750d998757a8494666d732cb680d7d051ea39291573fd05caa0239",
+          "claim": "判定 submit_allowed 是否放行。"
+        }
+      ]
+    },
+    {
+      "id": "s07-persist-claim",
+      "from": "sqlite-store",
+      "to": "submit-handler",
+      "label": "寫入 claims、specs、authorizations、claim_clock 與待抓 issue 請求",
+      "phase": "2. 收件開關檢查與交易寫入",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/claim.rs",
+          "line": 10,
+          "end_line": 65,
+          "excerpt_sha256": "fba35a6391200826bc89beac64eaab1ea6c8f653103f934d76b282216092d8d4",
+          "claim": "計算 authority_digest 並綁定 spec 與 authorization。"
+        }
+      ],
+      "note": "產出持久化於 /state SQLite，計算 authority_digest 鎖定規格與授權版本"
+    },
+    {
+      "id": "s08-fetch-issue",
+      "from": "sqlite-store",
+      "to": "github-forge",
+      "label": "背景讀取待抓請求並呼叫 gh api",
+      "phase": "3. 背景同步 GitHub Issue 快照",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 468,
+          "end_line": 515,
+          "excerpt_sha256": "68aa4975d25ec277147fcee8a434c92ca963542047e7f7106cdeca1dcf1cdea1",
+          "claim": "背景排程服務待抓取的 GitHub issue 請求。"
+        }
+      ],
+      "condition": "自動背景執行，無須 owner 等待"
+    },
+    {
+      "id": "s09-save-snapshot",
+      "from": "github-forge",
+      "to": "sqlite-store",
+      "label": "驗證並寫入遠端 issue Snapshot",
+      "phase": "3. 背景同步 GitHub Issue 快照",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 793,
+          "end_line": 835,
+          "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
+          "claim": "驗證回傳欄位並寫入 Snapshot。"
+        }
+      ]
+    },
+    {
+      "id": "s10-return-receipt",
+      "from": "submit-handler",
+      "to": "owner-cli",
+      "label": "回傳新 claim ID、lane 分流結果與初始狀態",
+      "phase": "3. 背景同步 GitHub Issue 快照",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 720,
+          "end_line": 747,
+          "excerpt_sha256": "133ea5bd559713dbbac4220250784c3983f1a118f31c36e8ec2dfab826c037f7",
+          "claim": "向 CLI 輸出新建立的 claim 摘要。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "async-forge-latency",
+      "question": "GitHub issue 快照採背景佇列非同步抓取，本次靜態檢視未量測外部網路異常時的重試延遲。",
+      "impact": "即使外部 GitHub 暫時無法連線，submit 交易仍會先成功建立 claim 並由背景排程與 doctor 追蹤。"
+    }
+  ],
+  "conflicts": []
+}

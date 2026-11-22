@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "06-merge-ship",
+    "order": 6,
+    "title": "合併與出貨",
+    "summary": "集齊必備驗證的 Candidate 進入 FIFO MergeQueue，經 FinalApproval 產生 ShipCandidate，於受管 /git 儲存庫原子更新目標分支與 ship ref。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "Candidate 通過所有必備 Gate 後，依 FIFO 與冪等規則排入目標分支的 MergeQueue。",
+      "佇列首位（head）與目標分支最新 tip 比對（必要時自動 Resync），並依授權請求 owner FinalApproval 或自動放行以建立 ShipCandidate。",
+      "透過具備 ExpectedResult 的 GitOperation 與 reconcile_merge，在受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支。"
+    ],
+    "excludes": [
+      "進入 MergeQueue 前的本地測試與獨立審查流程，另見 05 審查與測試閘門。",
+      "Owner 透過 thala decide 進行裁決與介入計次的完整分類，另見 07 Owner 介入與簽核。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "core-loop",
+      "label": "Core Loop",
+      "type": "backend",
+      "sublabel": "推進合併與 Git 操作",
+      "overview_component": "planning-next-step",
+      "responsibility": "每輪對帳在途 GitOperation、推進 MergeQueue 首位候選並派發合併或重同步操作。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 944,
+          "end_line": 995,
+          "excerpt_sha256": "a661eb9ca116db689c86d44d3f1219af9b4bda345be91d7f0cbd64fe521b7511",
+          "claim": "admit_merged_queue 推進合併佇列狀態。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 2247,
+          "end_line": 2296,
+          "excerpt_sha256": "017a2ba52bd7936bf4abc4c343bf7829bcfada5ffe30cfcc6bcb77838e0a6d90",
+          "claim": "執行並對帳受管 /git 的 GitOperation。"
+        }
+      ]
+    },
+    {
+      "id": "merge-queue",
+      "label": "Merge Queue",
+      "type": "messagebus",
+      "sublabel": "merge_queue::MergeQueue",
+      "overview_component": "merge-ship",
+      "responsibility": "依目標分支維護 FIFO 合併佇列：確保同一時刻僅有佇列首位（head）執行最終合併，若候選失效則自動移出佇列。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 15,
+          "end_line": 78,
+          "excerpt_sha256": "ee7476810eb071340243b07a9f14dd97b242d6313a48f1693edd9ec3fefbe923",
+          "claim": "merge_queue_apply 定義 FIFO 入列與出列狀態機。"
+        },
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 120,
+          "end_line": 160,
+          "excerpt_sha256": "d296b75dcd2d770f9dff7db6420c5e5acab5926828a6fdbb53d6bf63dca2b275",
+          "claim": "view_for 計算各 claim 在佇列中的順位與前方等待數。"
+        }
+      ]
+    },
+    {
+      "id": "owner-approval",
+      "label": "Owner 簽核",
+      "type": "frontend",
+      "sublabel": "FinalApproval 裁決",
+      "overview_component": "owner-intervention",
+      "responsibility": "當授權策略要求人工出貨簽核時，由 owner 執行 thala decide 核准 FinalApproval。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 12,
+          "end_line": 65,
+          "excerpt_sha256": "0a010c7d9bd9df406c7168ec4cf396f619db33765b102dbad162fab5b77e3cc7",
+          "claim": "JudgmentPoint 包含 FinalApproval 出貨簽核點。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 959,
+          "end_line": 1004,
+          "excerpt_sha256": "bed194933e70457031325b7181cbfab34cb54a7b7f922d4bf125cdf5551de18d",
+          "claim": "decide 命令提交 FinalApproval 裁決。"
+        }
+      ]
+    },
+    {
+      "id": "git-ops-runner",
+      "label": "Git 操作執行器",
+      "type": "backend",
+      "sublabel": "GitOperation 與對帳",
+      "overview_component": "merge-ship",
+      "responsibility": "執行 Merge、Resync 與 Archive 操作，並以 reconcile_merge 比對預期 parent／tree 實現崩潰後冪等恢復。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 10,
+          "end_line": 85,
+          "excerpt_sha256": "378466a3f10e38000b6f9c09b89824d3eea683ea2954a78b3e3886cf74863143",
+          "claim": "GitOperation 與 ExpectedResult 定義預期合併結果。"
+        },
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 153,
+          "end_line": 220,
+          "excerpt_sha256": "86feb35bb44bdd29752737628702535d4f66ac021dbc5756b09970d0f25861a1",
+          "claim": "reconcile_merge 在重啟或結果未知時對帳實際 Git 歷史。"
+        }
+      ]
+    },
+    {
+      "id": "managed-git",
+      "label": "受管 Git 儲存庫",
+      "type": "database",
+      "sublabel": "/git 裸倉庫與 refs",
+      "overview_component": "managed-repo",
+      "responsibility": "容器內 /git 受管裸倉庫：保存 refs/thala/candidates/*、refs/thala/ship/* 與受管目標分支。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-git/src/git_env.rs",
+          "line": 33,
+          "end_line": 77,
+          "excerpt_sha256": "021c55ee81c4a27d956b7b3a0924ecef4ac89f989bd0c0d4ce83d780a9f51c13",
+          "claim": "isolated_git_command 以乾淨環境操作受管 /git 儲存庫。"
+        },
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 441,
+          "end_line": 474,
+          "excerpt_sha256": "3f2d1ca1f8f2368878d05fedd9c329db1f4fa6ffd5339057f02c0ec54ec26642",
+          "claim": "ship_candidate 綁定出貨候選與對應 Git 操作。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "label": "SQLite 狀態庫",
+      "type": "database",
+      "sublabel": "ShipCandidate 與收據",
+      "overview_component": "state-audit",
+      "responsibility": "持久化 MergeQueue 事件、ShipCandidate 與 MergeReceipt，作為合併完成的唯一狀態根據。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 312,
+          "end_line": 356,
+          "excerpt_sha256": "d3379648a588dfd8f9b6e6386b309a9e43d2ae9040551a5de4833feaa656e613",
+          "claim": "load_ship_candidates 載入已簽核的出貨候選。"
+        },
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 770,
+          "end_line": 825,
+          "excerpt_sha256": "05fe3397a991c3ddf1e71179ed95d0338cd1e4d611a9fbdd2ad7103815ebbe4b",
+          "claim": "load_git_operations 載入歷史與在途 Git 操作紀錄。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-enqueue-claim",
+      "from": "core-loop",
+      "to": "merge-queue",
+      "label": "集齊必備 Gate 後申請排入佇列",
+      "phase": "1. 通過所有 Gate 後排入 FIFO Merge Queue",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 36,
+          "end_line": 78,
+          "excerpt_sha256": "87154f3ebe7d46837e3d4626bada066cac900727f33b0de86c436743cff2b577",
+          "claim": "以 FIFO 且冪等的方式將就緒 claim 排入佇列。"
+        }
+      ]
+    },
+    {
+      "id": "s02-queue-head",
+      "from": "merge-queue",
+      "to": "core-loop",
+      "label": "依 FIFO 決定首位並檢查分支衝突",
+      "phase": "1. 通過所有 Gate 後排入 FIFO Merge Queue",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 120,
+          "end_line": 160,
+          "excerpt_sha256": "d296b75dcd2d770f9dff7db6420c5e5acab5926828a6fdbb53d6bf63dca2b275",
+          "claim": "計算佇列首位與前方等待狀態。"
+        }
+      ],
+      "condition": "若目標分支已前進導致衝突，自動觸發 Resync／重跑驗證"
+    },
+    {
+      "id": "s03-request-final-approval",
+      "from": "core-loop",
+      "to": "owner-approval",
+      "label": "佇列首位就緒後，依授權策略發出 FinalApproval 判斷請求（或自動核准）",
+      "phase": "2. 最終簽核（FinalApproval）與建立 ShipCandidate",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 12,
+          "end_line": 65,
+          "excerpt_sha256": "0a010c7d9bd9df406c7168ec4cf396f619db33765b102dbad162fab5b77e3cc7",
+          "claim": "產生 FinalApproval 判斷請求。"
+        }
+      ],
+      "note": "Owner 介入點：執行 thala decide 對候選成果做最終出貨簽核"
+    },
+    {
+      "id": "s04-owner-approve",
+      "from": "owner-approval",
+      "to": "sqlite-store",
+      "label": "寫入 FinalApproval 核准紀錄並於 /state 產生 ShipCandidate",
+      "phase": "2. 最終簽核（FinalApproval）與建立 ShipCandidate",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 312,
+          "end_line": 356,
+          "excerpt_sha256": "d3379648a588dfd8f9b6e6386b309a9e43d2ae9040551a5de4833feaa656e613",
+          "claim": "寫入並載入 ShipCandidate 紀錄。"
+        }
+      ]
+    },
+    {
+      "id": "s05-dispatch-git-op",
+      "from": "core-loop",
+      "to": "git-ops-runner",
+      "label": "建立具備 ExpectedResult（預期 parent 與 tree）的 GitOperation",
+      "phase": "3. 受管 /git 原子合併、對帳與出貨",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 59,
+          "end_line": 98,
+          "excerpt_sha256": "089040ea810c88ea8f886e70becf51213992977aef72a7d9638c8ca542847bb0",
+          "claim": "建構帶預期結果指紋的 Merge GitOperation。"
+        }
+      ]
+    },
+    {
+      "id": "s06-cas-update-ref",
+      "from": "git-ops-runner",
+      "to": "managed-git",
+      "label": "在受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支",
+      "phase": "3. 受管 /git 原子合併、對帳與出貨",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 153,
+          "end_line": 220,
+          "excerpt_sha256": "86feb35bb44bdd29752737628702535d4f66ac021dbc5756b09970d0f25861a1",
+          "claim": "reconcile_merge 對帳實際分支歷史防止重複合併。"
+        },
+        {
+          "path": "crates/thala-git/src/git_env.rs",
+          "line": 33,
+          "end_line": 77,
+          "excerpt_sha256": "021c55ee81c4a27d956b7b3a0924ecef4ac89f989bd0c0d4ce83d780a9f51c13",
+          "claim": "在受管 /git 執行隔離 git 命令更新 refs。"
+        }
+      ],
+      "note": "若中途崩潰重啟，reconcile_merge 會比對祖先與 tree 自動恢復而不重複合併"
+    },
+    {
+      "id": "s07-record-receipt",
+      "from": "managed-git",
+      "to": "sqlite-store",
+      "label": "落盤 MergeReceipt 並完成出列",
+      "phase": "3. 受管 /git 原子合併、對帳與出貨",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 2247,
+          "end_line": 2296,
+          "excerpt_sha256": "017a2ba52bd7936bf4abc4c343bf7829bcfada5ffe30cfcc6bcb77838e0a6d90",
+          "claim": "寫入 MergeReceipt 並完成佇列首位出列。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "remote-push-boundary",
+      "question": "受管 /git 儲存庫完成目標分支與 refs/thala/ship/* 更新後，何時推送至外部 GitHub 由宿主或外部同步流程決定。",
+      "impact": "容器內 Core 與 agent 均不持有外部 GitHub 寫入憑證，保證出貨邊界受控。"
+    }
+  ],
+  "conflicts": []
+}

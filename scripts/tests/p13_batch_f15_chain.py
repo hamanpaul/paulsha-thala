@@ -82,7 +82,8 @@ thala_ctl_egress_capture_start() {{
 }}
 drain_json() {{
   if [[ -f "$R/jobs" ]]; then jobs=1; else jobs=0; fi
-  if [[ -f "$R/no-drain" ]]; then gates='[]'; else gates='[{{"reason":"drain","opened_seq":5,"closed_seq":null,"detail":"reason=upgrade"}}]'; fi
+  local seq=5; [[ ! -f "$R/gate-seq" ]] || seq=$(cat "$R/gate-seq")
+  if [[ -f "$R/no-drain" || -f "$R/gate-closed" ]]; then gates='[]'; else gates='[{{"reason":"drain","opened_seq":'"$seq"',"closed_seq":null,"detail":"reason=upgrade"}}]'; fi
   printf '{{"active_jobs":%s,"pending_git_operations":0,"gates":%s}}\n' "$jobs" "$gates"
 }}
 ctl() {{
@@ -90,11 +91,18 @@ ctl() {{
   case "$*" in
     'exec trial freeze status') if [[ -f "$R/freeze" ]]; then echo 'freeze=abc'; else echo none; fi;;
     'exec drain status --json') printf 'OK 命令完成\n'; drain_json | sed 's/^/  /';;
-    'exec drain --reason upgrade'*) if [[ -f "$R/drain-preexisting" ]]; then echo opened=false; else echo opened=true; fi;;
+    'exec drain --reason upgrade'*)
+      # A real gate: opening one that is already open changes nothing; after a reopen a new gate gets a new seq.
+      if [[ -f "$R/drain-preexisting" ]]; then echo opened=false
+      elif [[ -f "$R/gate-opened" && ! -f "$R/gate-closed" ]]; then echo opened=false
+      else
+        if [[ -f "$R/gate-opened" ]]; then echo $(( $(cat "$R/gate-seq" 2>/dev/null || echo 5) + 1 )) > "$R/gate-seq"; fi
+        touch "$R/gate-opened"; rm -f "$R/gate-closed"; echo opened=true
+      fi;;
     'exec drain --reopen')
       {{ [[ -f "$EGRESS/.state" ]] && echo state=yes || echo state=no; \
         ls "$EGRESS"/*.chain.json >/dev/null 2>&1 && echo chain=yes || echo chain=no; }} > "$R/at-reopen"
-      echo OK;;
+      touch "$R/gate-closed"; echo OK;;
     'm5 rc-subset') return "${{RC_SUBSET:-0}}";;
     'exec doctor --strict') return "${{DOCTOR:-0}}";;
     volume-key) echo 'OK volume_set=fixture state=complete';;
@@ -471,6 +479,60 @@ class Chain(HostCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertTrue((self.egress / 'S3.jsonl.chain.json').is_file())
         self.assertFalse((self.root / 'audit/image-op-pending.json').exists())
+        # 手動 reopen 真的關閉了第一道 gate，第二次升級建立的是新的一道。
+        self.assertEqual((self.root / 'gate-seq').read_text().strip(), '6')
+
+    def interrupted_upgrade(self):
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.upgrade().returncode, 0)
+        blocker.rmdir()
+        record = json.loads((self.root / 'audit/image-op-pending.json').read_text())
+        self.assertEqual((record['owned_drain'], record['drain_opened_seq']), (True, 5))
+        self.assertTrue(record['new_container_id'], '新容器 id 在 up 成功後立即落盤')
+        return record
+
+    def test_upgrade_chain_resume_refuses_reopen_guidance_when_the_drain_was_replaced(self):
+        self.interrupted_upgrade()
+        # 原本的 Drain（seq 5）被人工解除，別的操作另建 seq 6。
+        (self.root / 'gate-seq').write_text('6\n')
+        resumed = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn('保持 Drain', resumed.stdout)
+        self.assertNotIn('drain --reopen', resumed.stdout)
+        self.assertNotIn('由本次升級建立', resumed.stdout)
+
+    def test_upgrade_chain_resume_refuses_when_the_record_is_for_another_container(self):
+        self.interrupted_upgrade()
+        path = self.root / 'audit/image-op-pending.json'
+        record = json.loads(path.read_text())
+        record['new_container_id'] = 'some-other-container'
+        path.write_text(json.dumps(record))
+        resumed = self.bash('upgrade-image.sh', 'thala_ctl_egress_capture_chain_resume')
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn('不符', resumed.stdout)
+        self.assertNotIn('drain --reopen', resumed.stdout)
+        self.assertIsNone(json.loads(path.read_text())['new_session'], '不符時不更新紀錄')
+
+    def test_rollback_resume_refuses_when_new_container_id_was_never_recorded(self):
+        self.start_capture()
+        blocker = self.egress / 'S2.jsonl.chain.json'
+        blocker.mkdir()
+        self.assertNotEqual(self.rollback().returncode, 0)
+        blocker.rmdir()
+        path = self.root / 'audit/image-op-pending.json'
+        record = json.loads(path.read_text())
+        self.assertTrue(record['new_container_id'])
+        # 寫入新容器 id 前中斷，且之後執行中的是另一個同 image 的容器。
+        record['new_container_id'] = None
+        path.write_text(json.dumps(record))
+        (self.root / 'ct/fixture/id').write_text('replacement-container\n')
+        retry = self.rollback()
+        self.assertEqual(retry.returncode, 3, retry.stdout + retry.stderr)
+        self.assertIn('保留容器仍存在', retry.stdout)
+        self.assertTrue(self.container('fixture-rollback-previous'))
+        self.assertNotIn('ctl exec drain --reopen', self.calls())
 
     def test_upgrade_chain_resume_does_not_advise_reopening_a_foreign_drain(self):
         (self.root / 'drain-preexisting').touch()

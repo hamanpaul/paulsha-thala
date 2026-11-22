@@ -89,8 +89,10 @@ def match_resume(record, operation, image, preserved_id, running_id, egress):
             or record.get("target_image") != image
             or not preserved_id or preserved_id != record.get("old_container_id")):
         return False
+    # The new container's id must have been recorded right after `up`; a missing id is never "any container
+    # with this image" (it could be a different container that replaced the real one): manual recovery.
     recorded_new = record.get("new_container_id")
-    if recorded_new is not None and recorded_new != running_id:
+    if not recorded_new or recorded_new != running_id:
         return False
     if not running_id or running_id == record.get("old_container_id"):
         return False
@@ -117,6 +119,13 @@ def main(argv):
         print("" if value is None else json.dumps(value) if isinstance(value, bool) else value)
     elif action == "match-resume":
         return 0 if match_resume(load(path), *argv[3:9]) else 1
+    elif action == "bind-check":
+        # argv[3]: id of the running container, argv[4]: egress dir. The record must belong to the container
+        # and the chained capture session that exist right now.
+        record = load(path)
+        recorded = record.get("new_container_id")
+        ok = bool(recorded) and recorded == argv[3] and verify_capture(record, argv[4])
+        return 0 if ok else 1
     elif action == "verify-capture":
         return 0 if verify_capture(load(path), argv[3]) else 1
     elif action == "drain-matches":

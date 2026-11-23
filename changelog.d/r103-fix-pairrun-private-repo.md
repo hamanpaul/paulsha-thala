@@ -1,0 +1,1 @@
+- 修正 `thala-ctl m5 pair-run`：在 host 端以既有 git 憑證／credential helper 取出凍結 `base_commit`，並支援彩排專用 `THALA_M5_PAIR_SOURCE_URL` 覆寫到本機 bare repo；容器只讀 `/scratch/repo`，不再在容器內用 `git clone` 連 GitHub 私有 repo。保留 tree 不符時的 `exit 3` / `REFUSED` 檢查。

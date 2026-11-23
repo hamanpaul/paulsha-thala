@@ -1,16 +1,16 @@
 {
   "schema_version": 2,
   "skill_repository": "hamanpaul/custom-skills",
-  "skill_revision": "304eab04e158c126b977480888cea04e6ae86b14",
+  "skill_revision": "e30af476878834c56ece3d623cab25fa126fa0df",
   "archify_repository": "tt-a1i/archify",
   "archify_version": "3.2.0",
   "archify_revision": "208acba8d412335185b2056fedf54b3405df43fb",
   "overlay": {
     "tool": "tools/architecture_overlay.py",
     "skill_path": "architecture-fact-layer/scripts/viewer_overlay.py",
-    "skill_revision": "304eab04e158c126b977480888cea04e6ae86b14",
+    "skill_revision": "e30af476878834c56ece3d623cab25fa126fa0df",
     "version": 3,
-    "sha256": "35b92da74313bf7651e2531ab80dfb2ae2f23be10268a460fa73906935cae0fd"
+    "sha256": "dadc1e386d5afa652554607dbd6b2184098560a512fc7446c854023e1d851a78"
   },
   "pages": {
     "overview": {
@@ -24,7 +24,7 @@
         "facts": "cd5f7915df14ac4f85b9b95c1807c7482899a22e5a3302239a34c6d15a6cfaf4",
         "ir": "14c9593e5e81f306dab06d24f8e3ee7071760bba96694d647ab42ad580e645c1",
         "delivery": "7691fbe3a3b38c4f01424f2eb8ab1d87bc18f1b4aba30852f784c889da7a2ade",
-        "html": "c34dade73e5ec97695fdf46e41460a48b4c4e9854a54feb29676f42d10b0806d"
+        "html": "20ac68d46f6da6188aa406d53d26716065d94d9a8120c9870d0f916b97b0f775"
       }
     },
     "01-work-intake": {
@@ -38,7 +38,7 @@
         "facts": "d073fd4be3a07080c57efcc6323d82eceae08af6b0ce75a7166a146553b84b8d",
         "ir": "40eade1c5d893b9c66d59100c560d8a84e32a2942565de4b78ad8db1f743f8ab",
         "delivery": "ca8c12ecb160a4fbfcee58ee31ad4ac0d915658c345c69f95bc84f5e592b80cd",
-        "html": "7e78294c44670feae2b541e5201cd1cbf9c821e2e6605df14c559d821ea6366a"
+        "html": "2ca034cdb0309327ab0118e760e2596fb285685adf95becb1001ab26b84b3cbd"
       }
     },
     "02-planning-next-step": {
@@ -52,7 +52,7 @@
         "facts": "baed00d003f54a8ee0c7971e3047d75105a0675e9ef33f91582154f17c0860a9",
         "ir": "9c38d065bf604f26f6bd0dfb18dffb73f4254d01b692ce1af4c13c2c2dddb836",
         "delivery": "831372cdc4ad62a7609dd499a627fe3e533e2c640c14864143d2428c682fd3d8",
-        "html": "bd2242747dbeb00a27016d16d87892189c31ce8ab7a5446c05c928a668ab59f1"
+        "html": "108e32484623e47ffa2e9b4067b0eaeba2e7bbd109588e03e9b6c9cc7081d3f1"
       }
     },
     "03-agent-dispatch": {
@@ -66,7 +66,7 @@
         "facts": "5752fd3b22d4457aa57d51117a5439e46495ec31ee2223dcb5c3643c8130577d",
         "ir": "26eeba3a5fa8f7fd6696158c6a46426e4759a2b79c9882732fa7179b4e231417",
         "delivery": "70010f83fc18fa6e48a8b7067c86898b6532de4de58f0c411c6b48b41b0bed47",
-        "html": "779e579af16f5f55652d3149d6951bf13c7365f95f8e685f65a11d8800cf6008"
+        "html": "be889da88550e23dd6203e3d01ae1601867af3afdf3e6ab3e20f7dd50fcab88f"
       }
     },
     "04-job-isolation": {
@@ -80,7 +80,7 @@
         "facts": "ea354cd17e225d68f1658fa42fcd497b4b2cf6b2103bc00621d52b2c9d20ddee",
         "ir": "38d95eb545e31f175fa14f3683a444ac5d717a8eddea911f0476a73b32b4f1aa",
         "delivery": "133194cf27812a53ef83d8e68c23346f87ce1f128552d2a86f93a9dffd965c63",
-        "html": "91b6321c5afa920ee3e54c7d4c8f7762a64e85ae40750a34a6b381d02c2439c9"
+        "html": "0cb3a34d77e47ef4c208ec4d4a090fd4dce1f4d12e7bce9665ee828f62de2e3f"
       }
     },
     "05-review-gates": {
@@ -94,7 +94,7 @@
         "facts": "49281a300674f1c59ae8b1c54439449a7d22002e5046442667c8179098a58117",
         "ir": "5369355457746182cb8ed16d5c106ba77a7d764a04fe25e4eb06a703f67318d9",
         "delivery": "7d780dc1b566c776e328608b4fbd68e71bb1620e10e63746e3e7422f655a8612",
-        "html": "bc58e56173ab880aff69345c0437dd75f6162f1ade34ff978ffd33c3546d4a77"
+        "html": "d7ab8a09f223164421cac13f4b11d8d6c2e799abb049bdcf24b28359ea7a63e0"
       }
     },
     "06-merge-ship": {
@@ -108,7 +108,7 @@
         "facts": "d4ade1ff4a1134f09c820ff7a645234f092f688aca58ad983642cc56ed2e6fcd",
         "ir": "6bf30e1a739461a39804b8012b002ce3d7dce7f04e33e5f84314c4eeaa7bff2b",
         "delivery": "b3f276262f8b8fa02c1127abf5278e957dd7c7066bc73f018b20bd4a2c6e2f8f",
-        "html": "afae765321b60f06bc86d8740159dd4c2c6f0131722674afe3d19c5e86c29278"
+        "html": "875c50f5467158a5fb54896aaaff5b7c517c44db0b3598c7370b37c2ebd2186a"
       }
     },
     "07-owner-intervention": {
@@ -122,7 +122,7 @@
         "facts": "c286a9370e101af1ccf6f7085b9c103e20ccfe0f3aa521df37bee204b3dc3a28",
         "ir": "87d35fc99cb12a1cd94ef29281a267a0a29cf922c9f84005901e559bcd5612e5",
         "delivery": "72933b16fd64e3c862b0151e17f8750e4d5a8542b76fb5eb28464e0c73b952e4",
-        "html": "82f1bb994274cd8ced4ef8cc84879cd45ab59a42c3c5daa012ea785b6f86bfa7"
+        "html": "712695f216950780a3b54bdddf09e53101db9b6c94099b45b268d221990b9d92"
       }
     },
     "08-m5-trial": {
@@ -136,7 +136,7 @@
         "facts": "473b1171af30394963049690e6966f7c3466daa57a10294727dd0a873798d6e6",
         "ir": "cc82ab7e2b08629cb631baad04297ffba98fbcd30889b8073afa9f54fe2a5eed",
         "delivery": "b0bae6d81690ad8a27ba7d75af7e70932bc430aeb22c87e6e61b05ca0adc7716",
-        "html": "432a1236818c1c3783f3f23ef4a571807f0d7e119788fc37d9b28819dc9d9412"
+        "html": "0b1478b0ab6a76812d3e93652c9ba4475f1ee76b5d4609afd7e1e62b4a2c3007"
       }
     },
     "09-container-ops": {
@@ -150,7 +150,7 @@
         "facts": "e958c217d94eb7dcdaf4e24849ede4a414a64386e1feeaa6f037b12bca7d6af6",
         "ir": "46a28ae55dbc942258cd78491c650c01a93b0d8122a0db0571adcc98cb1daca3",
         "delivery": "800c307c09677e7c2dae4f2a190488fde177b341ad99d11f26959890cb5a01e9",
-        "html": "d4556171b5c379c93000ed9a476778e57f86ed6ed03c5b14c0d46ea4476cd0e8"
+        "html": "39a585bdb60e95d000601ac0c2bde2c9644e0d5c1ae0f461b54a2baf8f2c5a5f"
       }
     },
     "10-state-audit": {
@@ -164,7 +164,7 @@
         "facts": "0527efd5f1aceb7845c216080e157074510fbd5a009e8a9f9ee6c2b46f0916a6",
         "ir": "7ffda9e10ac8a967bd9f26cfe036f8c6cc497dd335498abc6a480680ce19f160",
         "delivery": "a7ca62650fa9e492a3aacfb8cf3fc5cfc622dab4cf2dabb892350b980b16fbfa",
-        "html": "7ca16c42905e968b297425ae9fdc217bd4a63bce599276809062d111320e84cd"
+        "html": "a1307c5c6b8ba1be2b14a153d4976c087766ae7e1054382fb4002940ae86987e"
       }
     },
     "11-external-integration": {
@@ -178,7 +178,7 @@
         "facts": "29f4a2706a6873c7e3bf2e3bd4b00bd0b0a5834b7fb281e5d59e422397b1647b",
         "ir": "d810e22deb5241fd748dbc912b7ab7dcd12e62dbea64af2f35ddab2e290944a3",
         "delivery": "7be2144c24ce0a8884401eeee83e5f1da6613d48dcd9beb0a84cc1b7be0e9996",
-        "html": "513f898d8ab0ab601e26a184b1641a2b8799695308f36f01f1337512b7132b54"
+        "html": "72368bfc9230157307056fcee1de713a24d3af51e07c45825aaa62c565e37e7b"
       }
     }
   }

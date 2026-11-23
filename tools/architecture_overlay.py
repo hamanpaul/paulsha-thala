@@ -2,8 +2,9 @@
 """Add a versioned, removable viewer overlay to an original Archify delivery.
 
 The overlay is the only HTML change this skill allows after delivery. It adds
-(a) wheel zoom that calls the public ``Archify.view`` API and (b) a navigation
-bar between pages of the same diagram set. Everything lives in one marked block
+(a) wheel zoom that calls the public ``Archify.view`` API, (b) a navigation bar
+between pages of the same diagram set, and (c) sticky participant headers when
+scrolling down tall sequence diagrams. Everything lives in one marked block
 right after ``<body>``; removing that block restores the original delivery byte
 for byte. The output is deterministic and idempotent.
 
@@ -38,7 +39,7 @@ import re
 import sys
 from pathlib import Path
 
-VERSION = 3  # 3：時序圖往下捲動時凍結頂部參與者表頭（隨縮放與水平平移對齊）
+VERSION = 3  # 3：時序圖捲動時凍結頂部參與者表頭（隨縮放與水平平移對齊）
 SCHEMA = 'viewer-overlay-pages/v1'
 START = '<!-- SW-OVERLAY:START'
 END = '<!-- SW-OVERLAY:END -->\n'
@@ -70,7 +71,7 @@ STYLE = """<style id="sw-overlay-style">
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
 #sw-seq-sticky{position:fixed;top:0;left:0;z-index:6;display:none;overflow:hidden;pointer-events:none;background:var(--surface,var(--bg,#0f172a));border-bottom:1px solid var(--toolbar-border,rgba(148,163,184,.28));box-shadow:0 4px 14px rgba(0,0,0,.14)}
 #sw-seq-sticky.is-visible{display:block}
-#sw-seq-sticky .sw-seq-svg{position:absolute;top:0;display:block;overflow:visible;pointer-events:none}
+#sw-seq-sticky .sw-seq-svg{position:absolute;top:0;display:block;min-width:0;max-width:none;min-height:0;max-height:none;overflow:visible;pointer-events:none}
 #sw-seq-sticky .sw-seq-node{pointer-events:auto;cursor:pointer}
 #sw-seq-sticky .sw-seq-node:hover rect:not(.c-mask){filter:brightness(1.06)}
 html[data-present="true"] #sw-seq-sticky,html[data-embed="true"] #sw-seq-sticky{display:none!important}
@@ -224,19 +225,59 @@ SCRIPT = """<script id="sw-overlay-script">
     }
   }
   function sync() { place(); syncHint(); updateSticky(); }
-  // 時序圖頂部參與者表頭凍結：僅在 sequence 圖且原表頭捲出視窗上緣時顯示，並與主 SVG 縮放／平移精準對齊。
+  // 時序圖頂部參與者表頭凍結：僅在 sequence 圖且原表頭捲出可視上緣時顯示，以 getScreenCTM() 對齊主 SVG 座標。
   var stickyBar = null, stickySvg = null, stickyBand = null, stickyRaf = 0;
+  var stickyObserved = null, stickyAnimUntil = 0, stickyInTrans = false;
+  function isSvgTransformEvent(svg, e) {
+    return !!e && e.target === svg && e.propertyName === 'transform';
+  }
+  function parseTimeMs(s) {
+    var t = (s || '').trim();
+    if (!t) return 0;
+    var v = parseFloat(t);
+    if (!isFinite(v) || v <= 0) return 0;
+    return t.slice(-2) === 'ms' ? v : v * 1000;
+  }
+  function maxTransitionMs(el) {
+    var cs = getComputedStyle(el);
+    var durs = (cs.transitionDuration || '0s').split(',');
+    var dels = (cs.transitionDelay || '0s').split(',');
+    var best = 0;
+    for (var i = 0; i < durs.length; i++) {
+      var d = parseTimeMs(durs[i]) + parseTimeMs(dels[i % dels.length] || '0s');
+      if (d > best) best = d;
+    }
+    return best;
+  }
+  function topNodes(svg) {
+    var all = svg.querySelectorAll('g[data-node-id]');
+    var out = [];
+    for (var i = 0; i < all.length; i++) {
+      var p = all[i].parentNode;
+      if (!p || !p.closest || !p.closest('g[data-node-id]')) out.push(all[i]);
+    }
+    return out;
+  }
+  function findRealNode(svg, targetId) {
+    if (!svg || !targetId) return null;
+    var nodes = topNodes(svg);
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute('data-node-id') === targetId) return nodes[i];
+    }
+    return null;
+  }
   function buildSticky() {
     if (stickyBar) return true;
     var svg = diagram();
     if (!svg || svg.getAttribute('data-motion-choreography') !== 'sequence') return false;
     var vb = svg.viewBox && svg.viewBox.baseVal;
     if (!vb || vb.width <= 0 || vb.height <= 0) return false;
-    var heads = svg.querySelectorAll('g[data-node-id]');
+    var heads = topNodes(svg);
     if (heads.length < 2) return false;
     var minY = Infinity, maxY = -Infinity;
     for (var i = 0; i < heads.length; i++) {
-      var bb = heads[i].getBBox();
+      var bb;
+      try { bb = heads[i].getBBox(); } catch (_) { return false; }
       if (bb.height > 0) {
         if (bb.y < minY) minY = bb.y;
         if (bb.y + bb.height > maxY) maxY = bb.y + bb.height;
@@ -250,11 +291,10 @@ SCRIPT = """<script id="sw-overlay-script">
     stickyBar = document.createElement('div');
     stickyBar.id = 'sw-seq-sticky';
     stickyBar.setAttribute('aria-hidden', 'true');
-    var ns = svg.namespaceURI;
-    stickySvg = document.createElementNS(ns, 'svg');
+    stickySvg = document.createElementNS(svg.namespaceURI, 'svg');
     stickySvg.setAttribute('class', 'sw-seq-svg');
     stickySvg.setAttribute('viewBox', vb.x + ' ' + bandY + ' ' + vb.width + ' ' + bandH);
-    stickySvg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    stickySvg.setAttribute('preserveAspectRatio', 'none');
     for (var j = 0; j < heads.length; j++) {
       var orig = heads[j];
       var nodeId = orig.getAttribute('data-node-id');
@@ -267,14 +307,15 @@ SCRIPT = """<script id="sw-overlay-script">
       clone.removeAttribute('aria-pressed');
       clone.setAttribute('class', 'sw-seq-node');
       clone.setAttribute('data-sw-sticky-target', nodeId || '');
-      var anims = clone.querySelectorAll('[data-animate]');
-      for (var k = 0; k < anims.length; k++) anims[k].removeAttribute('data-animate');
-      var ids = clone.querySelectorAll('[id]');
-      for (var m = 0; m < ids.length; m++) ids[m].removeAttribute('id');
+      var dupAttrs = clone.querySelectorAll('[id],[data-node-id],[data-animate]');
+      for (var k = 0; k < dupAttrs.length; k++) {
+        dupAttrs[k].removeAttribute('id');
+        dupAttrs[k].removeAttribute('data-node-id');
+        dupAttrs[k].removeAttribute('data-animate');
+      }
       (function (targetId) {
         clone.addEventListener('click', function () {
-          var s = diagram();
-          var real = s && s.querySelector('g[data-node-id="' + targetId + '"]');
+          var real = findRealNode(diagram(), targetId);
           if (real) real.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
         });
       })(nodeId);
@@ -282,6 +323,15 @@ SCRIPT = """<script id="sw-overlay-script">
     }
     stickyBar.appendChild(stickySvg);
     document.body.appendChild(stickyBar);
+    if (stickyObserved !== svg) {
+      stickyObserved = svg;
+      if (typeof MutationObserver === 'function') {
+        new MutationObserver(function () { scheduleSticky(true); }).observe(svg, { attributes: true, attributeFilter: ['style', 'class'] });
+      }
+      svg.addEventListener('transitionstart', function (e) { if (isSvgTransformEvent(svg, e)) { stickyInTrans = true; scheduleSticky(true); } });
+      svg.addEventListener('transitionend', function (e) { if (isSvgTransformEvent(svg, e)) { stickyInTrans = false; stickyAnimUntil = 0; scheduleSticky(false); } });
+      svg.addEventListener('transitioncancel', function (e) { if (isSvgTransformEvent(svg, e)) { stickyInTrans = false; stickyAnimUntil = 0; scheduleSticky(false); } });
+    }
     return true;
   }
   function updateSticky() {
@@ -294,7 +344,13 @@ SCRIPT = """<script id="sw-overlay-script">
     var svg = diagram();
     var box = document.querySelector('.diagram-container');
     if (!svg || !box) { stickyBar.classList.remove('is-visible'); return; }
-    var heads = svg.querySelectorAll('g[data-node-id]');
+    var ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+    if (!ctm || !isFinite(ctm.a) || !isFinite(ctm.d) || ctm.a <= 0 || ctm.d <= 0 ||
+        Math.abs(ctm.b) > 1e-4 || Math.abs(ctm.c) > 1e-4) {
+      stickyBar.classList.remove('is-visible');
+      return;
+    }
+    var heads = topNodes(svg);
     var headTop = Infinity;
     for (var i = 0; i < heads.length; i++) {
       var r = heads[i].getBoundingClientRect();
@@ -302,16 +358,16 @@ SCRIPT = """<script id="sw-overlay-script">
     }
     var svgRect = svg.getBoundingClientRect();
     var boxRect = box.getBoundingClientRect();
-    var vb = svg.viewBox && svg.viewBox.baseVal;
-    if (!isFinite(headTop) || !vb || vb.width <= 0 || vb.height <= 0) {
+    if (!isFinite(headTop)) {
       stickyBar.classList.remove('is-visible');
       return;
     }
-    var scale = Math.min(svgRect.width / vb.width, svgRect.height / vb.height);
-    var renderW = vb.width * scale;
-    var renderH = stickyBand.h * scale;
-    var renderLeft = svgRect.left + (svgRect.width - renderW) / 2;
-    var show = headTop < 0 && svgRect.bottom > renderH + 40;
+    var renderLeft = ctm.a * stickyBand.x + ctm.e;
+    var renderW = stickyBand.w * ctm.a;
+    var renderH = stickyBand.h * ctm.d;
+    var stickyTop = Math.max(0, Math.round(boxRect.top));
+    var visibleBottom = Math.min(svgRect.bottom, boxRect.bottom);
+    var show = headTop < stickyTop && visibleBottom > stickyTop + renderH + 40 && renderH <= window.innerHeight * 0.4;
     if (!show) {
       stickyBar.classList.remove('is-visible');
       return;
@@ -319,6 +375,7 @@ SCRIPT = """<script id="sw-overlay-script">
     var clipLeft = Math.max(0, boxRect.left);
     var clipRight = Math.min(window.innerWidth, boxRect.right);
     var clipW = Math.max(0, clipRight - clipLeft);
+    stickyBar.style.top = stickyTop + 'px';
     stickyBar.style.left = clipLeft + 'px';
     stickyBar.style.width = clipW + 'px';
     stickyBar.style.height = Math.ceil(renderH) + 'px';
@@ -327,9 +384,20 @@ SCRIPT = """<script id="sw-overlay-script">
     stickySvg.style.height = renderH + 'px';
     stickyBar.classList.add('is-visible');
   }
-  function scheduleSticky() {
-    if (stickyRaf) return;
-    stickyRaf = requestAnimationFrame(function () { stickyRaf = 0; updateSticky(); });
+  function pumpSticky() {
+    stickyRaf = 0;
+    updateSticky();
+    if (stickyInTrans || Date.now() < stickyAnimUntil) {
+      stickyRaf = requestAnimationFrame(pumpSticky);
+    }
+  }
+  function scheduleSticky(trackAnim) {
+    if (trackAnim) {
+      var svg = diagram();
+      var ms = svg ? maxTransitionMs(svg) : 0;
+      if (ms > 0) stickyAnimUntil = Math.max(stickyAnimUntil, Date.now() + ms + 80);
+    }
+    if (!stickyRaf) stickyRaf = requestAnimationFrame(pumpSticky);
   }
   // Archify 的 Reader 在 resize 後的下一個畫格才重排標題與工具列，故延到其後再量。
   var pending = 0;
@@ -340,9 +408,14 @@ SCRIPT = """<script id="sw-overlay-script">
     setTimeout(sync, 700);
   }
   document.addEventListener('wheel', onWheel, { passive: false });
-  window.addEventListener('scroll', scheduleSticky, { passive: true });
+  window.addEventListener('scroll', function () { scheduleSticky(false); }, { passive: true });
   window.addEventListener('resize', schedule);
   window.addEventListener('load', schedule);
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(function () { scheduleSticky(false); }).observe(document.documentElement, {
+      attributes: true, attributeFilter: ['data-present', 'data-embed']
+    });
+  }
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
   if (typeof ResizeObserver === 'function') {
     var watch = new ResizeObserver(schedule);
@@ -354,10 +427,6 @@ SCRIPT = """<script id="sw-overlay-script">
         var el = document.querySelector(sel);
         if (el) watch.observe(el);
       });
-      var svg = diagram();
-      if (svg && typeof MutationObserver === 'function') {
-        new MutationObserver(scheduleSticky).observe(svg, { attributes: true, attributeFilter: ['style', 'class'] });
-      }
     });
   }
   document.addEventListener('DOMContentLoaded', sync);

@@ -266,14 +266,67 @@ SCRIPT = """<script id="sw-overlay-script">
     }
     return null;
   }
+  function collectLifelines(svg) {
+    var out = [];
+    var els = svg.querySelectorAll('path[stroke-dasharray],line[stroke-dasharray]');
+    var re = /^M\\s*([-\\d.]+)[,\\s]+([-\\d.]+)\\s*L\\s*([-\\d.]+)[,\\s]+([-\\d.]+)\\s*$/i;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.hasAttribute('marker-end') || el.hasAttribute('data-edge-id') || (el.closest && el.closest('[data-edge-id]'))) continue;
+      var x1, y1, x2, y2;
+      if (el.tagName.toLowerCase() === 'line') {
+        x1 = parseFloat(el.getAttribute('x1')); y1 = parseFloat(el.getAttribute('y1'));
+        x2 = parseFloat(el.getAttribute('x2')); y2 = parseFloat(el.getAttribute('y2'));
+      } else {
+        var m = (el.getAttribute('d') || '').trim().match(re);
+        if (!m) continue;
+        x1 = parseFloat(m[1]); y1 = parseFloat(m[2]); x2 = parseFloat(m[3]); y2 = parseFloat(m[4]);
+      }
+      if (!isFinite(x1) || !isFinite(y1) || !isFinite(x2) || !isFinite(y2)) continue;
+      if (Math.abs(x1 - x2) <= 0.5 && y2 - y1 >= 80) out.push({ x: (x1 + x2) / 2, y1: y1, y2: y2 });
+    }
+    return out;
+  }
+  function isSequenceSvg(svg, heads, vb) {
+    var choreo = svg.getAttribute('data-motion-choreography');
+    if (choreo) return choreo === 'sequence';
+    if (svg.hasAttribute('data-sequence-column-fit')) return true;
+    var minTop = Infinity, maxTop = -Infinity, maxBot = -Infinity;
+    var boxes = [];
+    for (var i = 0; i < heads.length; i++) {
+      var bb;
+      try { bb = heads[i].getBBox(); } catch (_) { return false; }
+      if (!(bb.width > 0 && bb.height > 0)) return false;
+      boxes.push(bb);
+      if (bb.y < minTop) minTop = bb.y;
+      if (bb.y > maxTop) maxTop = bb.y;
+      if (bb.y + bb.height > maxBot) maxBot = bb.y + bb.height;
+    }
+    if (!isFinite(minTop) || (maxTop - minTop > 2) || maxBot >= vb.y + vb.height * 0.45) return false;
+    var lifelines = collectLifelines(svg);
+    if (lifelines.length < boxes.length) return false;
+    for (var j = 0; j < boxes.length; j++) {
+      var cx = boxes[j].x + boxes[j].width / 2;
+      var bot = boxes[j].y + boxes[j].height;
+      var matched = false;
+      for (var k = 0; k < lifelines.length; k++) {
+        if (Math.abs(lifelines[k].x - cx) <= 2 && lifelines[k].y1 >= bot - 2 && lifelines[k].y1 <= bot + 40) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
   function buildSticky() {
     if (stickyBar) return true;
     var svg = diagram();
-    if (!svg || svg.getAttribute('data-motion-choreography') !== 'sequence') return false;
+    if (!svg) return false;
     var vb = svg.viewBox && svg.viewBox.baseVal;
     if (!vb || vb.width <= 0 || vb.height <= 0) return false;
     var heads = topNodes(svg);
-    if (heads.length < 2) return false;
+    if (heads.length < 2 || !isSequenceSvg(svg, heads, vb)) return false;
     var minY = Infinity, maxY = -Infinity;
     for (var i = 0; i < heads.length; i++) {
       var bb;

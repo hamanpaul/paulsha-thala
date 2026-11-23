@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=09-container-ops original-sha256=50887847916999781376e4c4dfaec9ca4103fd9f6dcb72a981b240d1eca77428 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=09-container-ops original-sha256=800c307c09677e7c2dae4f2a190488fde177b341ad99d11f26959890cb5a01e9 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5101,7 +5101,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
 @media print{#sw-overlay-nav{display:none}}
 </style>
-<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試閘門">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="09 容器營運與升級">09 營運</span></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試 gate">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="09 容器營運與升級">09 營運</span></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
 <script id="sw-overlay-script">
 (function () {
   'use strict';
@@ -5480,11 +5480,11 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
         </g>
 
-        <g data-edge-from="thala-daemon" data-edge-to="sqlite-store" data-edge-label="清掃舊實例殘留 job 並重開派工閘門" data-edge-key="5" data-edge-id="s06-recover-leases">
+        <g data-edge-from="thala-daemon" data-edge-to="sqlite-store" data-edge-label="清掃舊實例殘留 job 並重開派工 gate" data-edge-key="5" data-edge-id="s06-recover-leases">
           <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-recover-leases" data-composition-points="548.9000000000001,558;818.5,558" d="M 548.9000000000001 558 L 818.5 558" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="568.8000000000001" y="538" width="229.79999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="683.7" y="548" class="t-muted" font-size="11" text-anchor="middle">清掃舊實例殘留 job 並重開派工閘門</text>
+          <rect x="565.5" y="538" width="236.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="683.7" y="548" class="t-muted" font-size="11" text-anchor="middle">清掃舊實例殘留 job 並重開派工 gate</text>
         </g>
         </g>
 
@@ -5580,8 +5580,8 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text data-detail="context" x="683.7" y="122" class="t-muted" font-size="7" text-anchor="middle">release::Maintenance</text>
         </g>
 
-        <g id="node-sqlite-store" data-node-id="sqlite-store" data-node-label="SQLite 狀態庫" tabindex="0" role="button" aria-label="聚焦SQLite 狀態庫，/state 閘門與健康紀錄, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="/state 閘門與健康紀錄" data-node-context="循序圖參與者">
-          <title>SQLite 狀態庫 · /state 閘門與健康紀錄 · 循序圖參與者</title>
+        <g id="node-sqlite-store" data-node-id="sqlite-store" data-node-label="SQLite 狀態庫" tabindex="0" role="button" aria-label="聚焦SQLite 狀態庫，/state gate與健康紀錄, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="/state gate與健康紀錄" data-node-context="循序圖參與者">
+          <title>SQLite 狀態庫 · /state gate與健康紀錄 · 循序圖參與者</title>
           <rect x="771" y="72" width="109" height="60" rx="6" class="c-mask"/>
           <rect x="771" y="72" width="109" height="60" rx="6" class="c-database" data-animate="node" style="--step:5" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(777 78) scale(0.6875)">
@@ -5589,7 +5589,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
           <text data-node-label="" data-detail-anchor="" x="825.5" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">SQLite 狀態庫</text>
-          <text data-detail="context" x="825.5" y="122" class="t-muted" font-size="7" text-anchor="middle">/state 閘門與健康紀錄</text>
+          <text data-detail="context" x="825.5" y="122" class="t-muted" font-size="7" text-anchor="middle">/state gate與健康紀錄</text>
         </g>
 
         <!-- Legend -->

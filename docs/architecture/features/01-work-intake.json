@@ -71,7 +71,7 @@
     {
       "id": "intake-gates",
       "type": "security",
-      "label": "收件閘門",
+      "label": "收件 gate",
       "sublabel": "submit_allowed 檢查",
       "sources": [
         {

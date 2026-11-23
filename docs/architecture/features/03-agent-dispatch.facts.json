@@ -5,7 +5,7 @@
     "id": "03-agent-dispatch",
     "order": 3,
     "title": "Agent 選擇與派工",
-    "summary": "依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。"
+    "summary": "依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工 gate、訂閱額度預留與並行上限，必要時切換 API fallback。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
@@ -15,7 +15,7 @@
   "scope": {
     "includes": [
       "定期探測容器內五家外部 CLI（claude、codex、copilot、pi、agy）可用模型與額度（DiscoveryPool）。",
-      "派工前檢查持久閘門（DispatchGateReason：Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable），launch_allowed 只阻擋未關閉的非 IntakeClosed 閘門。",
+      "派工前檢查持久 gate（DispatchGateReason：Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable），launch_allowed 只阻擋未關閉的非 IntakeClosed gate。",
       "依 builder／reviewer／adversary 角色與獨立性規則優先選用訂閱模型，耗盡時依授權進入 pi API fallback lane。"
     ],
     "excludes": [
@@ -30,7 +30,7 @@
       "type": "backend",
       "sublabel": "core_loop 派工流程",
       "overview_component": "planning-next-step",
-      "responsibility": "在 Core loop 推導出需執行 stage 時，協調探測快照、閘門檢查與模型選型並發出派工寫入。",
+      "responsibility": "在 Core loop 推導出需執行 stage 時，協調探測快照、gate檢查與模型選型並發出派工寫入。",
       "basis": "observed",
       "evidence": [
         {
@@ -45,17 +45,17 @@
           "line": 1305,
           "end_line": 1350,
           "excerpt_sha256": "f4e090a39fedb6186f1e3fa6f220f52e818bc9905b1c5fa3a2aec03c088672f1",
-          "claim": "derive_core_step_with_gate 結合閘門狀態推導派工。"
+          "claim": "derive_core_step_with_gate 結合gate狀態推導派工。"
         }
       ]
     },
     {
       "id": "dispatch-gate",
-      "label": "派工閘門",
+      "label": "派工 gate",
       "type": "security",
       "sublabel": "gates::dispatch_open",
       "overview_component": "agent-dispatch",
-      "responsibility": "管理持久派工閘門（Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable）：launch_allowed 排除 IntakeClosed，其他未關閉閘門都會阻擋新 job 派發。",
+      "responsibility": "管理持久派工 gate（Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable）：launch_allowed 排除 IntakeClosed，其他未關閉gate都會阻擋新 job 派發。",
       "basis": "observed",
       "evidence": [
         {
@@ -63,14 +63,14 @@
           "line": 11,
           "end_line": 40,
           "excerpt_sha256": "e35e66c3fda2826bf9bc47d6d4c9fd4b23f7469a2ea8af24f630751ef7dc2c4c",
-          "claim": "dispatch_open 查詢並判定派工閘門是否開啟。"
+          "claim": "dispatch_open 查詢並判定派工 gate是否開啟。"
         },
         {
           "path": "crates/thala-domain/src/release.rs",
           "line": 265,
           "end_line": 290,
           "excerpt_sha256": "944e214a1f4e4ba2d5eecb56e7aadf7791cf343f6d84e31365aad1de31bd1808",
-          "claim": "launch_allowed 判斷當前閘門集合是否允許啟動。"
+          "claim": "launch_allowed 判斷當前gate集合是否允許啟動。"
         }
       ]
     },
@@ -163,7 +163,7 @@
       "from": "core-dispatcher",
       "to": "discovery-pool",
       "label": "定期排程探測容器內 claude／codex／copilot／pi／agy 可用模型與額度",
-      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "phase": "1. 探測可用 Harness 與檢查派工 gate",
       "basis": "observed",
       "evidence": [
         {
@@ -180,7 +180,7 @@
       "from": "discovery-pool",
       "to": "core-dispatcher",
       "label": "回傳各家 CLI 健康狀態、profile 與訂閱剩餘額度快照",
-      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "phase": "1. 探測可用 Harness 與檢查派工 gate",
       "basis": "observed",
       "evidence": [
         {
@@ -196,8 +196,8 @@
       "id": "s03-query-gates",
       "from": "core-dispatcher",
       "to": "dispatch-gate",
-      "label": "查詢派工閘門狀態",
-      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "label": "查詢派工 gate狀態",
+      "phase": "1. 探測可用 Harness 與檢查派工 gate",
       "basis": "observed",
       "evidence": [
         {
@@ -205,7 +205,7 @@
           "line": 11,
           "end_line": 35,
           "excerpt_sha256": "b971bfbdee32ceebf9fcc8e70bc7b3fb868f9a916dd8009cab0508747b1d756c",
-          "claim": "查詢持久派工閘門狀態。"
+          "claim": "查詢持久派工 gate狀態。"
         }
       ]
     },
@@ -213,8 +213,8 @@
       "id": "s04-gates-ok",
       "from": "dispatch-gate",
       "to": "core-dispatcher",
-      "label": "無未關閉的非 IntakeClosed 閘門時放行",
-      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "label": "無未關閉的非 IntakeClosed gate時放行",
+      "phase": "1. 探測可用 Harness 與檢查派工 gate",
       "basis": "observed",
       "evidence": [
         {
@@ -222,7 +222,7 @@
           "line": 283,
           "end_line": 287,
           "excerpt_sha256": "44f12a75e3c3a3f746b02182b7b4d280d29bb47dbaf9113f3558ebe2c5cb05b9",
-          "claim": "launch_allowed 排除 IntakeClosed，其餘未關閉閘門阻擋啟動。"
+          "claim": "launch_allowed 排除 IntakeClosed，其餘未關閉gate阻擋啟動。"
         }
       ]
     },

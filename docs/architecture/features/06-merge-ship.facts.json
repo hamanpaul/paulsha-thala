@@ -19,7 +19,7 @@
       "先建 ShipCandidate，再由 FinalApproval 問題核准出貨；透過具備 ExpectedResult 的 GitOperation，於受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支。"
     ],
     "excludes": [
-      "進入 MergeQueue 前的本地測試與獨立審查流程，另見 05 審查與測試閘門。",
+      "進入 MergeQueue 前的本地測試與獨立審查流程，另見 05 審查與測試 gate。",
       "Owner 透過 thala decide 進行裁決與介入計次的完整分類，另見 07 Owner 介入與簽核。"
     ]
   },

@@ -20,7 +20,7 @@
     ],
     "excludes": [
       "選用哪一家 harness／model 的路由與額度預留規則，另見 03 Agent 選擇與派工。",
-      "租用 persona UID 與啟動前隔離探針的細節，另見 04 Job 執行與隔離。"
+      "租用 persona UID 與啟動前隔離 probe的細節，另見 04 Job 執行與隔離。"
     ]
   },
   "participants": [

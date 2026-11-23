@@ -101,7 +101,7 @@
     },
     {
       "id": "intake-gates",
-      "label": "收件閘門",
+      "label": "收件 gate",
       "type": "security",
       "sublabel": "submit_allowed 檢查",
       "overview_component": "agent-dispatch",
@@ -259,7 +259,7 @@
           "line": 551,
           "end_line": 565,
           "excerpt_sha256": "f8acc939f14bd4e9920f1d0f8eb4a094a6e494d93bc052f780297ac7afb75f39",
-          "claim": "交易內檢查收件開關，不套用 launch_allowed 的閘門規則。"
+          "claim": "交易內檢查收件開關，不套用 launch_allowed 的gate規則。"
         }
       ]
     },

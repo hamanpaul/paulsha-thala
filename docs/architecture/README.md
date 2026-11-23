@@ -3,7 +3,7 @@
 這套文件以**功能為主（Feature-oriented）**呈現 `thala` 在 commit `7d6012bad65f7b051d3d4280ade2e2cbc18da084` 的架構事實，讓第一次閱讀的人直接回答三個問題：
 
 1. **thala 是什麼、替誰做什麼事？**
-   > **一句話定義**：`thala` 是替工程團隊與儲存庫 owner 自動編排多家 AI agents 完成「規劃→實作→獨立審查→測試閘門→合併出貨」的單一容器工作編排核心，以 SQLite `/state` 為核心工作狀態的單一權威，把能自動推進的步驟交給純函數決策引擎與 UID 隔離沙箱，把需要人類裁決的關鍵點（選方案、解卡、最終簽核）收斂為明確的 owner 介入介面。
+   > **一句話定義**：`thala` 是替工程團隊與儲存庫 owner 自動編排多家 AI agents 完成「規劃→實作→獨立審查→測試 gate→合併出貨」的單一容器工作編排核心，以 SQLite `/state` 為核心工作狀態的單一權威，把能自動推進的步驟交給純函數決策引擎與 UID 隔離沙箱，把需要人類裁決的關鍵點（選方案、解卡、最終簽核）收斂為明確的 owner 介入介面。
 2. **它有哪些功能，每個功能從誰觸發、經過哪些步驟、產出什麼、存在哪裡？**
    > 由「架構總覽」與 **11 張功能頁**（`01-work-intake` ～ `11-external-integration`）逐一呈現，每頁皆標註觸發者、執行步驟、產出物與儲存位置（`/state` SQLite、`/git` 受管裸倉庫、`/claim` 隔離 worktree、`/releases` 或宿主 `ops.jsonl`）。
 3. **哪些地方需要 owner 介入（簽核、裁決、回答提問），哪些是自動的？**
@@ -19,13 +19,38 @@
 
 1. **派單受理（`1 派單受理`）**：User 或 Main Agent 透過 `thala submit` 送入 `Spec`（含驗收標準與 `jev_fields`）、`Authorization` 與選定的 **六大 Workflow 之一**，檢驗收件開關（`submit_allowed`）與評測選用的量測凍結名冊後寫入 SQLite `/state`。
 2. **Core 決策與六大 Workflow（`2 Core 決策與六大 Workflow`）**：`thala-core` 每輪從 `/state` 載入完整 `ClaimFacts`，由純函數 `derive_next_step` 依綁定的六大 `WorkflowKind`（`SatisfyUntilDone`、`ClassifyChildren`、`MultiProducerIntegrate`、`CrossValidation`、`GenerateSelect`、`CompareTournament`）展開階段，推導可執行動作與等待／阻擋狀態：`ReadyJob`、`Waiting`、`Blocked`、`CreateChildClaim`、`GitOperation` 或 `AskMainAgent`。
-   - **單拆分（`2a 單拆分`）**：當 Workflow 宣告 `children` 且父授權允許 `child_claim_allowance` 時，推導 `CreateChildClaim` 產生確定性 ID `<parent>+<name>`（深度上限 `CHILD_CLAIM_MAX_DEPTH = 1`），自父 `Budget` 扣除 `hold` 預留；子單寫回 `/state` 獨立跑完後，透過 `FanIn`／`ChildOutput` 匯聚回父單整合。
-   - **Decision 模型（`2b Decision 模型（Judgment 層）`＋`外部 JEV（Shadow 旁路）`）**：覆蓋全系統 **10 個 `JudgmentPoint`**（收件、任務分類、規模預估、選模、審查／失敗分類、PR 阻擋、成本控制、能力證據、衝突範圍）。經 `judgment::promote` 嚴格分三路：① 回覆的 `QualificationKey` 與 `Authorization.auto_adopt_judgment` 吻合 → **`Adopted`（自動採納）**；② 4 個確定性決策點（任務分類、選模、審查分類、失敗分類）→ **`Fallback`（確定性規則退路）**；③ 無確定性規則或未授權且無規則退路 → **`AskMainAgent`（停下問 Owner／Main Agent，由 `thala decide` 裁決）**。外部 **JEV（TypeSafe System One）** 由 root daemon 啟動獨立 CONNECT 代理 `thala-judgment-proxy`（限連 `api.typesafe.ai:443`）目前僅走 **Shadow 旁路** 稽核與校正，**永不直接成為 authority**。
+   - **單拆分（`單拆分（Child Claim）`）**：當 Workflow 宣告 `children` 且 `Plan` 對應到宣告的子名稱時，若父授權 `child_claim_allowance` 已涵蓋且未超額，推導 `CreateChildClaim` 產生確定性 ID `<parent>+<name>`（深度上限 `CHILD_CLAIM_MAX_DEPTH = 1`），自父 `Budget` 扣除 `hold` 預留；若未涵蓋則發出 `AskMainAgent(Question::ApproveChildClaim)` 請 Owner／Main Agent 核准。非 `SatisfyUntilDone` 子單寫回 `/state` 獨立跑完後進入 `Waiting(ParentIntegration)`，由父單 `integrator` 透過 `FanIn`／`ChildOutput` 匯聚整合，並隨父單 merge 同一交易標記 `Done`。
+   - **Decision 判斷層（`Decision 判斷層（Judgment）`＋`外部 JEV（Shadow 旁路）`）**：透過可抽換的 `JudgmentProviderPort` 接入（不是特定參數量的 2B 模型），覆蓋全系統 **10 個 `JudgmentPoint`**。經 `judgment::promote` 嚴格分三路：① 回覆的 `QualificationKey` 與 `Authorization.auto_adopt_judgment` 吻合 → **`Adopted`（自動採納）**；② 4 個具確定性規則的決策點 → **`Fallback`（確定性規則退路）**；③ 其餘無確定性規則或未授權且無規則退路 → **`AskMainAgent`（停下問 Owner／Main Agent，由 `thala decide` 裁決）**。目前唯一的外部實作 **JEV（TypeSafe System One，`jev-latest`）** 由 root daemon 啟動獨立 CONNECT 代理 `thala-judgment-proxy`（限連 `api.typesafe.ai:443`）僅走 **Shadow 旁路** 稽核與校正，**永不直接成為 authority**。
 3. **Persona × Skill 組合（`3 Persona × Skill 組合`）**：Workflow 與 Plan 為每個 stage 指派三大 `Persona`（`Planner`、`Builder`、`Reviewer`）與 `required_skills`；`skills.rs` 掃描技能目錄產生 `SkillListSnapshot`（內容雜湊 `list_digest`），由 `resolve_required_skills` 驗雜湊並於啟動時物化至隔離工作區，決定角色契約、prompt 與 UID 池分類。
-4. **資源調派與額度控管（`4 資源調派與額度控管`）**：依 `Persona`、授權模型清單與審查獨立性（`IndependenceRequirement`），檢查持久派工閘門（`dispatch_gates`）、各訂閱的週／5 小時視窗與並行 slot 上限（`SubscriptionAvailability`／`SubscriptionReservation`，週額度保留 10% 安全緩衝）以及 `Budget` 預留帳本（含父對子 `hold`）。**訂閱優先**，全部訂閱候選耗盡且授權與預算允許時才切入 `pi` API fallback，扣減預留後寫入 `ReadyJob`。
-5. **隔離啟動與沙箱執行（`5 隔離啟動` → `5b 沙箱 Wrapper`）**：root `thala-daemon` 核對閘門放行後領取 `ReadyJob`，依 `Persona` 從專屬 UID 池（`planner`／`builder`／`reviewer`，容器部署的本地測試使用無憑證 `candidate_test` 池）租用獨立 UID，建立 `/claim` 隔離 worktree、物化短效憑證與 skills，通過啟動前隔離探針後啟動 `job-wrapper` 降權跑 5 家 Agent CLI（`claude`／`codex`／`copilot`／`pi`／`agy`）或 `.thala/gates` 測試，結束寫出 `terminal.json`、清殘留程序、撤銷憑證並釋放 UID 租約。
+4. **資源調派與額度控管（`4 資源調派與額度控管`）**：依 `Persona`、授權模型清單與審查獨立性（`IndependenceRequirement`），檢查持久派工 gate（`dispatch_gates`）、各訂閱的週／5 小時視窗與並行 slot 上限（`SubscriptionAvailability`／`SubscriptionReservation`，週額度保留 10% 安全緩衝）以及 `Budget` 預留帳本（含父對子 `hold`）。**訂閱優先**，全部訂閱候選耗盡且授權與預算允許時才切入 `pi` API fallback，扣減預留後寫入 `ReadyJob`。
+5. **隔離啟動與沙箱執行（`5 隔離啟動` → `沙箱 Wrapper 執行`）**：root `thala-daemon` 核對gate放行後領取 `ReadyJob`，依 `Persona` 從專屬 UID 池（`planner`／`builder`／`reviewer`，容器部署的本地測試使用無憑證 `candidate_test` 池）租用獨立 UID，建立 `/claim` 隔離 worktree、物化短效憑證與 skills，通過啟動前隔離 probe後啟動 `job-wrapper` 降權跑 5 家 Agent CLI（`claude`／`codex`／`copilot`／`pi`／`agy`）或 `.thala/gates` 測試，結束寫出 `terminal.json`、清殘留程序、撤銷憑證並釋放 UID 租約。
 6. **成果收割、獨立審查與額度結算（`6 成果收割`）**：`harvest` 讀取 `terminal.json`、經 `objects_import` 隔離驗包匯入 `/git` 建 `Candidate`、收割測試與依授權獨立性要求核驗的審查 `Evidence` 並於 `Budget` 帳本結算實際用量；未通過則回到步驟 2 自動派修。
 7. **合併佇列、最終簽核與出貨（`7 合併與出貨`）**：集齊必備 Gate 後進入目標分支 FIFO `MergeQueue`。先形成 `ShipCandidate` 與 `refs/thala/ship/*`，再檢查出貨簽核，缺少或過期時由 Owner 回答 `FinalApproval`。衝突修復若已採納範圍未變的判斷，且既有簽核的候選、spec 與 work_diff 綁定符合條件，可形成 `DerivedApproval`（`next_step.rs:4795–4829`）。通過後以帶 `reconcile_merge` 冪等對帳的 `GitOperation` 在受管 `/git` 以 CAS 更新目標分支結案。
+
+---
+
+## 六大 Workflow 判斷、拆單與 Decision 決策點對照
+
+### 1. 六大 Workflow 的判斷規則（`workflow.rs:300–329`）
+任務分類與預設 Workflow 對應到決策點 **`JudgmentPoint::TaskTypeAndDefaultWorkflow`**（具確定性退路）：外部 Decision 模型已授權採納時走 `Adopted`，否則退回 `workflow::default_workflow(TaskClass)`，或依 `RoutingOverride` 顯式指定：
+
+| `TaskClass`（任務分類） | 預設 `WorkflowKind` | 運作方式與拆單特性 |
+| --- | --- | --- |
+| `ComplexIssueDecomposition`（複雜大單拆解） | **`ClassifyChildren`** | 先由 `classifier` 分類再依 `children` 拆出子單，各自獨立執行後 `FanIn` 匯聚 |
+| `Research`（研究型任務） | **`MultiProducerIntegrate`** | 多個產出者／子單各自探索產出，最後由 `integrator` 透過 `FanIn`／`ChildOutput` 整合 |
+| `RefactorAlternatives`（多方案重構比選） | **`GenerateSelect`** | 由多個 `generators` 產出候選方案，再交 `selector` 依驗收標準挑選 |
+| `EvaluationComparison`（評測／方案對比） | **`CompareTournament`** | 以 `RoundRobin` 或 `SingleElimination` 兩兩比較決出勝者 |
+| `NormalDevelopment`（一般開發交付） | **`SatisfyUntilDone`** | Builder 實作 → 本地測試 gate＋獨立審查 → 未過自動派修直到驗收標準全部滿足 |
+| *顯式指定／`RoutingOverride`* | **`CrossValidation`** | 透過 `required_independent_reviews` 與 `IndependenceRequirement` 強制多份獨立審查交叉驗證 |
+
+### 2. 拆單（`CreateChildClaim`）把關規則（`next_step.rs:6415–6450`）
+- **何時觸發**：父單 Workflow 宣告 `children`，且 `Plan` 將驗收標準映射到對應子名稱。
+- **自動 vs 人工**：父授權 `child_claim_allowance` 已涵蓋該子名稱（或已有 `DecisionKind::ChildClaimAuthorized`）→ Core 直接建立確定性子單 `<parent>+<name>`（深度上限 `1`、從父 `Budget` 扣 `hold` 預留）；**未涵蓋則不擅自拆單**，改提 `AskMainAgent(Question::ApproveChildClaim)` 請 Owner 核准。
+- **收攏與結案**：非 `SatisfyUntilDone` 子單不自行 merge，產出已採信的 terminal candidate 後進入 `Waiting(ParentIntegration)`，由父單 `integrator` 整合，於父單 merge 結案同一交易一併寫入 `Done`。
+
+### 3. Decision 判斷層 10 個決策點分工（`judgment.rs:12–128`）
+- **4 個具確定性規則退路（未授權採納時自動 `Fallback`）**：`TaskTypeAndDefaultWorkflow`（任務分類與 Workflow）、`AgentModelSelection`（選模）、`ReviewFindingClassification`（審查意見分類）、`FailureClassification`（失敗分類）。
+- **6 個無確定性規則（未授權採納時停下走 `AskMainAgent`）**：`ClaimOrSkip`（受理／跳過）、`SizingAndUsageForecast`（規模與額度預估）、`PrCommentBlocking`（PR 留言阻擋）、`CostControlOptionEvaluation`（成本控制選項）、`ModelCapabilityEvidence`（模型能力證據）、`ConflictResolutionScope`（合併衝突修復範圍）。
 
 ---
 
@@ -35,9 +60,9 @@
 | --- | --- | --- | --- | --- |
 | [01 工作受理](features/01-work-intake.html) | Owner（`thala submit`／`revise-*`） | 收件開關檢查（`submit_allowed`）、量測凍結名冊核對、lane 分流、背景抓取 GitHub issue 快照 | **必介入**：首次送出 `spec`／`authorization` 或修訂工作範圍；`LaneKind` 只限 `Coverage`／`FaultInjection`，`Cohort` 只是成員分類 | `claims`、`specs`、`authorizations`、`snapshots`（存於 `/state` SQLite） |
 | [02 規劃與下一步決策](features/02-planning-next-step.html) | `thala-core` 每輪 tick 自動觸發 | 讀取 `ClaimFacts`、驗證 `Plan` 與 `PlanningRisk`、呼叫純函數 `derive_next_step` 推導並落盤 | **免介入**（全自動；推導結果可為 `ReadyJob`、`Waiting`、`Blocked`、`GitOperation` 或 `AskMainAgent`，僅需裁決時才發出 `JudgmentRequest`） | `ReadyJob`、`JudgmentRequest`、衍生狀態檢視（存於 `/state` SQLite） |
-| [03 Agent 選擇與派工](features/03-agent-dispatch.html) | `thala-core` 派工階段自動觸發 | 定期探測 5 家 CLI、檢查持久派工閘門、依角色與獨立性選型、扣減預留額度、自動切換 `pi` API fallback | **原則自動**：僅當所有可用模型與 fallback 皆耗盡或需人工選用 `ChoosePi` 時才請 owner 裁決 | `discovery` 快照、`budget` 預留帳本、`Ready` 狀態 `Job`（存於 `/state` SQLite） |
-| [04 Job 執行與隔離](features/04-job-isolation.html) | `thala-daemon` 每輪啟動迴圈自動觸發 | 租用獨立 persona／gate UID、建立 `/claim` worktree、注入短效憑證、跑隔離探針、降權執行 `job-wrapper`、清場與撤銷憑證 | **免介入**（全自動；若隔離探針失敗則自動關閘停派並告警） | `/claim` 隔離 worktree、`runtime.json`、`terminal.json`、`uid_leases`、`cred_grants` |
-| [05 審查與測試閘門](features/05-review-gates.html) | `thala-core` 與 `harvest` 自動觸發 | 隔離匯入 builder commit、以無憑證測試 UID 跑 `.thala/gates/*.json`（unit／integration／hygiene）、依 `IndependenceRequirement` 排程 review／adversary（`None` 不檢查獨立性）、未通過時自動重修 | **原則自動**：測試或審查失敗會自動派發修復 attempt；超過重試上限才升級請 owner 裁決 | `/git` 的 `candidate` ref、`Candidate`、`GateFindings`、`Evidence`（存於 `/state` SQLite） |
+| [03 Agent 選擇與派工](features/03-agent-dispatch.html) | `thala-core` 派工階段自動觸發 | 定期探測 5 家 CLI、檢查持久派工 gate、依角色與獨立性選型、扣減預留額度、自動切換 `pi` API fallback | **原則自動**：僅當所有可用模型與 fallback 皆耗盡或需人工選用 `ChoosePi` 時才請 owner 裁決 | `discovery` 快照、`budget` 預留帳本、`Ready` 狀態 `Job`（存於 `/state` SQLite） |
+| [04 Job 執行與隔離](features/04-job-isolation.html) | `thala-daemon` 每輪啟動迴圈自動觸發 | 租用獨立 persona／gate UID、建立 `/claim` worktree、注入短效憑證、跑隔離 probe、降權執行 `job-wrapper`、清場與撤銷憑證 | **免介入**（全自動；若隔離 probe失敗則自動關閘停派並告警） | `/claim` 隔離 worktree、`runtime.json`、`terminal.json`、`uid_leases`、`cred_grants` |
+| [05 審查與測試 gate](features/05-review-gates.html) | `thala-core` 與 `harvest` 自動觸發 | 隔離匯入 builder commit、以無憑證測試 UID 跑 `.thala/gates/*.json`（unit／integration／hygiene）、依 `IndependenceRequirement` 排程 review／adversary（`None` 不檢查獨立性）、未通過時自動重修 | **原則自動**：測試或審查失敗會自動派發修復 attempt；超過重試上限才升級請 owner 裁決 | `/git` 的 `candidate` ref、`Candidate`、`GateFindings`、`Evidence`（存於 `/state` SQLite） |
 | [06 合併與出貨](features/06-merge-ship.html) | `thala-core` 集齊必備 Gate 後自動入列 | 排入 FIFO `MergeQueue`、首位衝突檢測與自動 `Resync`、執行 `GitOperation` 寫入 `refs/thala/ship/*` 並以 CAS 更新目標分支 | **依簽核狀態介入**：佇列首位就緒後，先建立 `ShipCandidate`，缺少或過期簽核時由 owner 執行 `thala decide` 回答 `FinalApproval`；沿用簽核須符合 `DerivedApproval` 條件 | `ShipCandidate`、`MergeReceipt`（存於 `/state`）與 `/git` 的 `refs/thala/ship/*` 及目標分支 |
 | [07 Owner 介入與簽核](features/07-owner-intervention.html) | 自動判斷點開立後由 Owner（`thala decide`）觸發 | 開立 `JudgmentRequest`、分離等待計時（`ApprovalWait`）、依當前問題與事實驗證回答、分類介入計次、判定直接救援違規、對帳 `ops.jsonl` | **必介入**：回答 `Select` 方案選擇、`ResolveBlocked` 解卡、`FinalApproval` 出貨簽核與 `OwnerSignoffRecord` | `AnswerRequest`、`JudgmentReply`、`InterventionRecord`、`OpsChainReceipt`（`/state` 與 `ops.jsonl`）；`OwnerSignoffRecord` 另存 `signoffs.json`、不入 DB |
 | [08 量測與試跑（評測選用）](features/08-m5-trial.html) | 評測選用：宿主 `thala-ctl m5` 與容器內每輪取樣觸發 | 容器內 `/proc/net` 取樣、宿主 `conntrack`＋`tshark` 外連擷取鏈、每輪計算包絡與 `pair-run` 保留額度、超限自動關閘、定稿對帳 | **僅評測首尾介入（日常可不啟用）**：試跑前簽核並安裝量測凍結（`trial freeze install`），試跑結束執行 `m5 finalize` 定稿 | `MeasurementFreezeRecord`、外連擷取雜湊鏈、附 SHA-256 manifest 並經讀回比對的試跑定稿報告與證據包（拒絕重複定稿） |
@@ -52,7 +77,7 @@
 | 檔案 | 角色 |
 | --- | --- |
 | `docs/architecture/pages.json` | 總覽與 11 張功能頁的導覽清單（標題、短標籤、路徑、一句話摘要） |
-| `docs/architecture/facts.json` | 架構總覽的事實層（21 個功能與決策節點、4 個權限邊界、29 條關係與原始碼 SHA-256 錨點） |
+| `docs/architecture/facts.json` | 架構總覽的事實層（22 個功能與決策節點、4 個權限邊界、30 條關係與原始碼 SHA-256 錨點） |
 | `docs/architecture/architecture.json` | 架構總覽的 Archify `architecture` IR |
 | `docs/architecture/architecture.html` | 架構總覽交付 HTML（Archify 原版輸出＋功能導覽列與事實檢視抽屜 overlay） |
 | `docs/architecture/features/README.md` | 功能頁索引、閱讀指南與建模規範 |

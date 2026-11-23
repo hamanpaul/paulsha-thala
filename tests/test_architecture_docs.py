@@ -131,6 +131,7 @@ def test_thala_feature_overview_follows_domain_and_boundary_contracts():
         "persona-skill",
         "agent-dispatch",
         "state-audit",
+        "monitor-doctor",
         "merge-ship",
         "harvest",
         "managed-repo",

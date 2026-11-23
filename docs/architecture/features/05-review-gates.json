@@ -2,8 +2,8 @@
   "schema_version": 1,
   "diagram_type": "sequence",
   "meta": {
-    "title": "thala｜05 審查與測試閘門",
-    "subtitle": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。",
+    "title": "thala｜05 審查與測試 gate",
+    "subtitle": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/05-review-gates.html",
     "quality_profile": "showcase",
@@ -18,7 +18,7 @@
       "id": "core-loop",
       "type": "backend",
       "label": "Core Loop",
-      "sublabel": "排程審查與測試閘門",
+      "sublabel": "排程審查與測試 gate",
       "sources": [
         {
           "path": "crates/thala-domain/src/gate.rs",
@@ -137,7 +137,7 @@
     {
       "from": 354,
       "to": 512,
-      "label": "2. 執行本地測試閘門（Unit／Integration／Hygiene）"
+      "label": "2. 執行本地測試 gate（Unit／Integration／Hygiene）"
     },
     {
       "from": 526,
@@ -184,7 +184,7 @@
       "from": "gate-runner",
       "to": "harvester",
       "y": 464,
-      "label": "執行審查閘門與安全檢查",
+      "label": "執行審查 gate與安全檢查",
       "variant": "default"
     },
     {

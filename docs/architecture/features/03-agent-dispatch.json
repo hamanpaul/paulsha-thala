@@ -3,7 +3,7 @@
   "diagram_type": "sequence",
   "meta": {
     "title": "thala｜03 Agent 選擇與派工",
-    "subtitle": "依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。",
+    "subtitle": "依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工 gate、訂閱額度預留與並行上限，必要時切換 API fallback。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/03-agent-dispatch.html",
     "quality_profile": "showcase",
@@ -35,7 +35,7 @@
     {
       "id": "dispatch-gate",
       "type": "security",
-      "label": "派工閘門",
+      "label": "派工 gate",
       "sublabel": "gates::dispatch_open",
       "sources": [
         {
@@ -114,7 +114,7 @@
     {
       "from": 160,
       "to": 398,
-      "label": "1. 探測可用 Harness 與檢查派工閘門"
+      "label": "1. 探測可用 Harness 與檢查派工 gate"
     },
     {
       "from": 412,
@@ -149,7 +149,7 @@
       "from": "core-dispatcher",
       "to": "dispatch-gate",
       "y": 292,
-      "label": "查詢派工閘門狀態",
+      "label": "查詢派工 gate狀態",
       "variant": "default"
     },
     {
@@ -157,7 +157,7 @@
       "from": "dispatch-gate",
       "to": "core-dispatcher",
       "y": 350,
-      "label": "無未關閉的非 IntakeClosed 閘門時放行",
+      "label": "無未關閉的非 IntakeClosed gate時放行",
       "variant": "default"
     },
     {

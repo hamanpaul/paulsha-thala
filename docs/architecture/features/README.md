@@ -13,10 +13,10 @@
 | 序號 | 頁面 ID | 標題 | 導覽短名 | HTML | 摘要 |
 | --- | --- | --- | --- | --- | --- |
 | 01 | `01-work-intake` | 工作受理 | 受理 | `docs/architecture/features/01-work-intake.html` | Owner 送入 claim／issue、檢查收件開關（submit_allowed）與量測凍結名冊，將工作分流至對應 lane 並落盤於 SQLite /state。 |
-| 02 | `02-planning-next-step` | 規劃與下一步決策 | 決策 | `docs/architecture/features/02-planning-next-step.html` | Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導本輪可執行的動作，以及等待／阻擋狀態。 |
-| 03 | `03-agent-dispatch` | Agent 選擇與派工 | 派工 | `docs/architecture/features/03-agent-dispatch.html` | 依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。 |
-| 04 | `04-job-isolation` | Job 執行與隔離 | 隔離 | `docs/architecture/features/04-job-isolation.html` | 為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。 |
-| 05 | `05-review-gates` | 審查與測試閘門 | 審查 | `docs/architecture/features/05-review-gates.html` | 收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。 |
+| 02 | `02-planning-next-step` | 規劃與下一步決策 | 決策 | `docs/architecture/features/02-planning-next-step.html` | Core loop 每輪讀 ClaimFacts，經 Decision 判斷層與 TaskClass 規則決定六大 Workflow、驗證 Persona×Skill、由 derive_next_step 推導本輪行動，並把關子單拆分授權與 FanIn 匯聚。 |
+| 03 | `03-agent-dispatch` | Agent 選擇與派工 | 派工 | `docs/architecture/features/03-agent-dispatch.html` | 依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工 gate、訂閱額度預留與並行上限，必要時切換 API fallback。 |
+| 04 | `04-job-isolation` | Job 執行與隔離 | 隔離 | `docs/architecture/features/04-job-isolation.html` | 為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。 |
+| 05 | `05-review-gates` | 審查與測試 gate | 審查 | `docs/architecture/features/05-review-gates.html` | 收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。 |
 | 06 | `06-merge-ship` | 合併與出貨 | 合併 | `docs/architecture/features/06-merge-ship.html` | 集齊必備驗證的 Candidate 進入 FIFO MergeQueue，先形成 ShipCandidate，再檢查 FinalApproval；通過後於受管 /git 以 CAS 更新目標分支。 |
 | 07 | `07-owner-intervention` | Owner 介入與簽核 | 介入 | `docs/architecture/features/07-owner-intervention.html` | 涵蓋 Select、FinalApproval、ResolveBlocked、簽核（signoffs）與提問回答，明確區分自動流程與人工裁決並驗證無直接寫碼救援。 |
 | 08 | `08-m5-trial` | 量測與試跑（評測選用） | 試跑 | `docs/architecture/features/08-m5-trial.html` | 評測選用模式：透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。 |

@@ -79,7 +79,7 @@
       "type": "security",
       "sublabel": "trial_envelope::observe",
       "overview_component": "m5-envelope",
-      "responsibility": "每輪計算各帳戶用量水位與對照組（pair-run）保留額度；若超限或異常則自動開啟 IntakeClosed 與 Drain 閘門並暫停計時。",
+      "responsibility": "每輪計算各帳戶用量水位與對照組（pair-run）保留額度；若超限或異常則自動開啟 IntakeClosed 與 Drain gate並暫停計時。",
       "basis": "observed",
       "evidence": [
         {
@@ -94,7 +94,7 @@
           "line": 532,
           "end_line": 600,
           "excerpt_sha256": "dbc196ecf779daf322d2154542b29fadc270bf915cfc0e79a0b61acb49c1925d",
-          "claim": "observe_frozen 評估凍結期間的用量上限與閘門反應。"
+          "claim": "observe_frozen 評估凍結期間的用量上限與gate反應。"
         }
       ]
     },
@@ -298,7 +298,7 @@
           "claim": "計算對照組配對保留額度。"
         }
       ],
-      "condition": "若超過試跑包絡上限或擷取鏈斷裂，自動開啟 IntakeClosed＋Drain 閘門並暫停計時"
+      "condition": "若超過試跑包絡上限或擷取鏈斷裂，自動開啟 IntakeClosed＋Drain gate並暫停計時"
     },
     {
       "id": "s07-run-finalize",

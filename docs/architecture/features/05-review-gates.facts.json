@@ -4,8 +4,8 @@
   "feature": {
     "id": "05-review-gates",
     "order": 5,
-    "title": "審查與測試閘門",
-    "summary": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。"
+    "title": "審查與測試 gate",
+    "summary": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
@@ -15,7 +15,7 @@
   "scope": {
     "includes": [
       "harvest 掃描已完成的 builder attempt，檢驗私有物件目錄並隔離匯入 pack 建立 Candidate。",
-      "依 .thala/gates/*.json 與 bootstrap_gate_pins 執行本地測試閘門（unit、integration、hygiene），檢查 gate 自修改違規。",
+      "依 .thala/gates/*.json 與 bootstrap_gate_pins 執行本地測試 gate（unit、integration、hygiene），檢查 gate 自修改違規。",
       "依 IndependenceRequirement 決定審查獨立性：None 不檢查；DifferentAgentModel 比較完整 AgentModel（harness＋model）；DifferentHarness 比較 harness。"
     ],
     "excludes": [
@@ -27,9 +27,9 @@
       "id": "core-loop",
       "label": "Core Loop",
       "type": "backend",
-      "sublabel": "排程審查與測試閘門",
+      "sublabel": "排程審查與測試 gate",
       "overview_component": "planning-next-step",
-      "responsibility": "每輪觸發 harvest 收割已完成工作，並依 Candidate 缺少的驗證項目排程本地測試閘門與獨立審查 stage。",
+      "responsibility": "每輪觸發 harvest 收割已完成工作，並依 Candidate 缺少的驗證項目排程本地測試 gate與獨立審查 stage。",
       "basis": "observed",
       "evidence": [
         {
@@ -37,7 +37,7 @@
           "line": 15,
           "end_line": 75,
           "excerpt_sha256": "3537ad016dd0507c504ed8c724b88248c3432e7175029771216b48391a47e12e",
-          "claim": "Gate 與 ship_required_gate_ids 定義出貨必備閘門。"
+          "claim": "Gate 與 ship_required_gate_ids 定義出貨必備 gate。"
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
@@ -62,7 +62,7 @@
           "line": 555,
           "end_line": 625,
           "excerpt_sha256": "1fc64059d72d329f3b47fddaf42cba499fe07fdad184c4521cdba4dd4fdaa760",
-          "claim": "run_gate 執行釘選的本地測試閘門。"
+          "claim": "run_gate 執行釘選的本地測試 gate。"
         },
         {
           "path": ".thala/gates/unit.json",
@@ -238,7 +238,7 @@
       "from": "core-loop",
       "to": "gate-runner",
       "label": "依 .thala/gates 契約啟動測試 UID",
-      "phase": "2. 執行本地測試閘門（Unit／Integration／Hygiene）",
+      "phase": "2. 執行本地測試 gate（Unit／Integration／Hygiene）",
       "basis": "observed",
       "evidence": [
         {
@@ -262,8 +262,8 @@
       "id": "s05-gate-output",
       "from": "gate-runner",
       "to": "harvester",
-      "label": "執行審查閘門與安全檢查",
-      "phase": "2. 執行本地測試閘門（Unit／Integration／Hygiene）",
+      "label": "執行審查 gate與安全檢查",
+      "phase": "2. 執行本地測試 gate（Unit／Integration／Hygiene）",
       "basis": "observed",
       "evidence": [
         {

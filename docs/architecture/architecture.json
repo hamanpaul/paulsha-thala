@@ -47,8 +47,8 @@
     {
       "id": "child-split",
       "type": "backend",
-      "label": "2a 單拆分（Child Claim）",
-      "sublabel": "拆子單（父 hold / FanIn）",
+      "label": "單拆分（Child Claim）",
+      "sublabel": "拆子單（授權／Approve／FanIn）",
       "sources": [
         {
           "path": "crates/thala-domain/src/child_claim.rs",
@@ -56,9 +56,9 @@
           "end_line": 55
         },
         {
-          "path": "crates/thala-domain/src/child_claim.rs",
-          "line": 75,
-          "end_line": 104
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 6415,
+          "end_line": 6450
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
@@ -140,7 +140,7 @@
     {
       "id": "decision-judgment",
       "type": "security",
-      "label": "2b Decision 模型（Judgment 層）",
+      "label": "Decision 判斷層（Judgment）",
       "sublabel": "10 決策點：Adopted／Fallback／Ask",
       "sources": [
         {
@@ -166,8 +166,8 @@
     {
       "id": "external-agents",
       "type": "external",
-      "label": "5 家 Agent CLI",
-      "sublabel": "claude／codex／copilot／pi／agy",
+      "label": "容器內 5 家 Agent CLI",
+      "sublabel": "映像內建 5 CLI（獨立 job HOME）",
       "sources": [
         {
           "path": "crates/thala-daemon/harness/claude.json",
@@ -285,7 +285,7 @@
     {
       "id": "job-isolation",
       "type": "security",
-      "label": "5 隔離啟動（UID 池＋憑證＋探針）",
+      "label": "5 隔離啟動（UID 池＋憑證＋probe）",
       "sublabel": "獨立 UID／worktree／短效憑證",
       "sources": [
         {
@@ -316,8 +316,8 @@
     {
       "id": "m5-envelope",
       "type": "security",
-      "label": "派工閘門與量測凍結（評測選用）",
-      "sublabel": "日常派工閘門｜評測選用：凍結、包絡與取樣",
+      "label": "派工 gate與量測凍結（評測選用）",
+      "sublabel": "日常派工 gate｜評測選用：凍結、包絡與取樣",
       "sources": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
@@ -507,8 +507,8 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/workflow.rs",
-          "line": 10,
-          "end_line": 32
+          "line": 300,
+          "end_line": 329
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
@@ -533,7 +533,7 @@
     {
       "id": "review-gates",
       "type": "backend",
-      "label": "本地測試閘門",
+      "label": "本地測試 gate",
       "sublabel": "無網路測試 UID 跑 .thala/gates",
       "sources": [
         {
@@ -562,9 +562,40 @@
       ]
     },
     {
+      "id": "monitor-doctor",
+      "type": "backend",
+      "label": "Monitor／Doctor 唯讀觀測",
+      "sublabel": "monitor.sock 推播／doctor 診斷",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 235,
+          "end_line": 295
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 583,
+          "end_line": 645
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 1192,
+          "end_line": 1245
+        }
+      ],
+      "pos": [
+        850,
+        380
+      ],
+      "size": [
+        230,
+        54
+      ]
+    },
+    {
       "id": "state-audit",
       "type": "database",
-      "label": "SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor）",
+      "label": "SQLite /state 單一狀態權威與稽核",
       "sublabel": "WAL／IMMEDIATE／StateWitness",
       "sources": [
         {
@@ -578,9 +609,9 @@
           "end_line": 1262
         },
         {
-          "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 235,
-          "end_line": 248
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 582,
+          "end_line": 615
         }
       ],
       "pos": [
@@ -588,7 +619,7 @@
         380
       ],
       "size": [
-        1040,
+        740,
         54
       ]
     },
@@ -626,7 +657,7 @@
     {
       "id": "wrapper-sandbox",
       "type": "backend",
-      "label": "5b 沙箱 Wrapper 執行（降權子行程）",
+      "label": "沙箱 Wrapper 執行（降權子行程）",
       "sublabel": "每 attempt 獨立沙箱",
       "sources": [
         {
@@ -679,6 +710,7 @@
         "harvest",
         "managed-repo",
         "merge-ship",
+        "monitor-doctor",
         "persona-skill",
         "planning-next-step",
         "state-audit"
@@ -687,7 +719,7 @@
     },
     {
       "kind": "security-group",
-      "label": "單一容器 thala-runtime 內部｜root UID 監督、閘門與隔離啟動層",
+      "label": "單一容器 thala-runtime 內部｜root UID 監督、gate與隔離啟動層",
       "wraps": [
         "daemon-supervisor",
         "job-isolation",
@@ -755,7 +787,7 @@
       "id": "core-to-split",
       "from": "planning-next-step",
       "to": "child-split",
-      "label": "2a. CreateChildClaim 拆單／FanIn",
+      "label": "CreateChildClaim 拆單／FanIn",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"
@@ -780,7 +812,7 @@
       "id": "daemon-to-envelope",
       "from": "daemon-supervisor",
       "to": "m5-envelope",
-      "label": "週期取樣、磁碟與閘門對帳",
+      "label": "週期取樣、磁碟與gate對帳",
       "fromSide": "bottom",
       "toSide": "top"
     },
@@ -806,7 +838,7 @@
       "id": "envelope-to-dispatch",
       "from": "m5-envelope",
       "to": "agent-dispatch",
-      "label": "閘門停派",
+      "label": "gate停派",
       "variant": "security",
       "fromSide": "left",
       "toSide": "right"
@@ -815,7 +847,7 @@
       "id": "envelope-to-isolation",
       "from": "m5-envelope",
       "to": "job-isolation",
-      "label": "閘門放行才准啟動 job",
+      "label": "gate放行才准啟動 job",
       "variant": "security",
       "fromSide": "bottom",
       "toSide": "top"
@@ -859,7 +891,7 @@
       "id": "isolation-to-wrapper",
       "from": "job-isolation",
       "to": "wrapper-sandbox",
-      "label": "5b. 探針通過啟動 job-wrapper",
+      "label": "probe 通過啟動 job-wrapper",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"
@@ -926,12 +958,21 @@
       "toSide": "top"
     },
     {
+      "id": "state-to-monitor",
+      "from": "state-audit",
+      "to": "monitor-doctor",
+      "label": "唯讀快照",
+      "variant": "dashed",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
       "id": "state-to-isolation",
       "from": "state-audit",
       "to": "job-isolation",
       "label": "5. 領 ReadyJob",
       "variant": "emphasis",
-      "fromSide": "right",
+      "fromSide": "bottom",
       "toSide": "left"
     },
     {

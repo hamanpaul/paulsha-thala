@@ -174,7 +174,7 @@
       "id": "sqlite-store",
       "label": "SQLite 狀態庫",
       "type": "database",
-      "sublabel": "/state 閘門與健康紀錄",
+      "sublabel": "/state gate與健康紀錄",
       "overview_component": "state-audit",
       "responsibility": "記錄 dispatch_gates、release_promotions、volume_sets 與 runtime_instance 狀態，確保跨重啟一致性。",
       "basis": "observed",
@@ -184,7 +184,7 @@
           "line": 27,
           "end_line": 75,
           "excerpt_sha256": "474e422e74f98ee886a6ad3c7c6fa4b512717447394ab82ddc8f00bbe9d4ee31",
-          "claim": "reconcile_after_core_ready 在重啟復原完成後重開派工閘門。"
+          "claim": "reconcile_after_core_ready 在重啟復原完成後重開派工 gate。"
         },
         {
           "path": "crates/thala-domain/src/release.rs",
@@ -310,7 +310,7 @@
       "id": "s06-recover-leases",
       "from": "thala-daemon",
       "to": "sqlite-store",
-      "label": "清掃舊實例殘留 job 並重開派工閘門",
+      "label": "清掃舊實例殘留 job 並重開派工 gate",
       "phase": "2. 容器啟動、監督退避與崩潰後重啟恢復",
       "basis": "observed",
       "evidence": [
@@ -319,7 +319,7 @@
           "line": 27,
           "end_line": 75,
           "excerpt_sha256": "474e422e74f98ee886a6ad3c7c6fa4b512717447394ab82ddc8f00bbe9d4ee31",
-          "claim": "待舊實例殘留 job 清算完成且 Core 就緒後重開閘門。"
+          "claim": "待舊實例殘留 job 清算完成且 Core 就緒後重開gate。"
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",

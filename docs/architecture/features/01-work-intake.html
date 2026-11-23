@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=01-work-intake original-sha256=cfbdde2c432ca3ad4831472c133e54fa73301886074aed5e203bc309dd1c65bc -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=01-work-intake original-sha256=ca8c12ecb160a4fbfcee58ee31ad4ac0d915658c345c69f95bc84f5e592b80cd -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5101,7 +5101,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
 @media print{#sw-overlay-nav{display:none}}
 </style>
-<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="01 工作受理">01 受理</span></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試閘門">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="01 工作受理">01 受理</span></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試 gate">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
 <script id="sw-overlay-script">
 (function () {
   'use strict';
@@ -5575,15 +5575,15 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text data-detail="context" x="400.1" y="122" class="t-muted" font-size="7" text-anchor="middle">量測凍結與名冊檢驗</text>
         </g>
 
-        <g id="node-intake-gates" data-node-id="intake-gates" data-node-label="收件閘門" tabindex="0" role="button" aria-label="聚焦收件閘門，submit_allowed 檢查, 循序圖參與者" aria-pressed="false" data-node-kind="security" data-node-sublabel="submit_allowed 檢查" data-node-context="循序圖參與者">
-          <title>收件閘門 · submit_allowed 檢查 · 循序圖參與者</title>
+        <g id="node-intake-gates" data-node-id="intake-gates" data-node-label="收件 gate" tabindex="0" role="button" aria-label="聚焦收件 gate，submit_allowed 檢查, 循序圖參與者" aria-pressed="false" data-node-kind="security" data-node-sublabel="submit_allowed 檢查" data-node-context="循序圖參與者">
+          <title>收件 gate · submit_allowed 檢查 · 循序圖參與者</title>
           <rect x="487.4000000000001" y="72" width="109" height="60" rx="6" class="c-mask"/>
           <rect x="487.4000000000001" y="72" width="109" height="60" rx="6" class="c-security" data-animate="node" style="--step:3" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(493.4000000000001 78) scale(0.6875)">
             <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
             <path d="m5.8 8 1.5 1.5 3-3"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="541.9000000000001" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">收件閘門</text>
+          <text data-node-label="" data-detail-anchor="" x="541.9000000000001" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">收件 gate</text>
           <text data-detail="context" x="541.9000000000001" y="122" class="t-muted" font-size="7" text-anchor="middle">submit_allowed 檢查</text>
         </g>
 

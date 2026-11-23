@@ -44,7 +44,7 @@
     {
       "id": "05-review-gates",
       "order": 5,
-      "title": "審查與測試閘門",
+      "title": "審查與測試 gate",
       "nav": "審查",
       "continuations": []
     },

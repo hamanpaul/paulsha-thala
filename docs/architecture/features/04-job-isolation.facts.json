@@ -5,7 +5,7 @@
     "id": "04-job-isolation",
     "order": 4,
     "title": "Job 執行與隔離",
-    "summary": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。"
+    "summary": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
@@ -15,11 +15,11 @@
   "scope": {
     "includes": [
       "daemon 從 UID 池租用獨立 persona UID（或無憑證的 candidate_test UID），建立 /claim 隔離 worktree 與私有 git 物件目錄。",
-      "cred_grant 將目標 harness 憑證複製至該 attempt 私有 HOME（0600），並在啟動前執行隔離探針驗證不可越權。",
+      "cred_grant 將目標 harness 憑證複製至該 attempt 私有 HOME（0600），並在啟動前執行隔離 probe驗證不可越權。",
       "re-exec 啟動獨立 job-wrapper 子行程，降權至租用 UID 執行任務、寫出 runtime.json 與 terminal.json，結束後清掃殘留程序、撤銷憑證並釋放 UID 租約。"
     ],
     "excludes": [
-      "terminal.json 寫出後由 harvest 收割 commit 與測試結果的流程，另見 05 審查與測試閘門。",
+      "terminal.json 寫出後由 harvest 收割 commit 與測試結果的流程，另見 05 審查與測試 gate。",
       "容器啟動時由 thala-init 監督 daemon 的流程，另見 09 容器營運與升級。"
     ]
   },
@@ -30,7 +30,7 @@
       "type": "backend",
       "sublabel": "launch::launch_ready_jobs",
       "overview_component": "job-isolation",
-      "responsibility": "daemon（root）每輪掃描 ReadyJob，協調 UID 租用、worktree 建立、憑證注入、隔離探針與 wrapper 啟動。",
+      "responsibility": "daemon（root）每輪掃描 ReadyJob，協調 UID 租用、worktree 建立、憑證注入、隔離 probe與 wrapper 啟動。",
       "basis": "observed",
       "evidence": [
         {
@@ -174,9 +174,9 @@
       "id": "sqlite-store",
       "label": "SQLite 狀態庫",
       "type": "database",
-      "sublabel": "租約、探針與回收紀錄",
+      "sublabel": "租約、probe與回收紀錄",
       "overview_component": "state-audit",
-      "responsibility": "持久化 uid_leases、cred_grants、隔離探針結果與 Job 狀態（Ready → Launched → Exited）。",
+      "responsibility": "持久化 uid_leases、cred_grants、隔離 probe結果與 Job 狀態（Ready → Launched → Exited）。",
       "basis": "observed",
       "evidence": [
         {
@@ -243,7 +243,7 @@
       "id": "s03-run-probes",
       "from": "daemon-launcher",
       "to": "sqlite-store",
-      "label": "啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）",
+      "label": "啟動前執行隔離 probe（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）",
       "phase": "1. 租用獨立 UID 與準備隔離環境",
       "basis": "observed",
       "evidence": [
@@ -252,23 +252,23 @@
           "line": 738,
           "end_line": 810,
           "excerpt_sha256": "35d467dbb5acbe0c0077b33da97d21b1cf229134d4532348eca9a6e084efcf1c",
-          "claim": "authorize_launch 執行啟動前隔離探針驗證。"
+          "claim": "authorize_launch 執行啟動前隔離 probe驗證。"
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
           "line": 1939,
           "end_line": 1985,
           "excerpt_sha256": "4eb8fc0b4387f8cdc1851eeaa641a7638125f0e668afdc071f6e415c80157bc3",
-          "claim": "refuse_for_isolation 處理隔離探針失敗並阻擋啟動。"
+          "claim": "refuse_for_isolation 處理隔離 probe失敗並阻擋啟動。"
         }
       ],
-      "condition": "若任一探針失敗，立即走 refuse_for_isolation 撤銷憑證並開閘停派"
+      "condition": "若任一probe失敗，立即走 refuse_for_isolation 撤銷憑證並開閘停派"
     },
     {
       "id": "s04-spawn-wrapper",
       "from": "daemon-launcher",
       "to": "job-wrapper",
-      "label": "探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程",
+      "label": "probe通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程",
       "phase": "2. 沙箱降權執行與落盤 Terminal",
       "basis": "observed",
       "evidence": [

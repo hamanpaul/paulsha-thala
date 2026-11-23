@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=04-job-isolation original-sha256=1c142ce68e64d6845e50d9b86686a497528e271557f775e7edced921af471c40 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=04-job-isolation original-sha256=133194cf27812a53ef83d8e68c23346f87ce1f128552d2a86f93a9dffd965c63 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5101,7 +5101,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
 @media print{#sw-overlay-nav{display:none}}
 </style>
-<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="04 Job 執行與隔離">04 隔離</span></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試閘門">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="04 Job 執行與隔離">04 隔離</span></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試 gate">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
 <script id="sw-overlay-script">
 (function () {
   'use strict';
@@ -5385,7 +5385,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <div class="pulse-dot"></div>
         <h1>thala｜04 Job 執行與隔離</h1>
       </div>
-      <p class="subtitle">為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。</p>
+      <p class="subtitle">為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。</p>
     </div>
 
     <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":15,"nodes":{"daemon-launcher":[{"path":"crates/thala-daemon/src/launch.rs","line":156,"endLine":210,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/launch.rs#L156-L210"},{"path":"crates/thala-daemon/src/launch.rs","line":658,"endLine":725,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/launch.rs#L658-L725"}],"uid-pool":[{"path":"crates/thala-daemon/src/uid_lease.rs","line":48,"endLine":115,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/uid_lease.rs#L48-L115"},{"path":"crates/thala-daemon/src/uid_lease.rs","line":153,"endLine":210,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/uid_lease.rs#L153-L210"},{"path":"crates/thala-store/migrations/0005_m4.sql","line":62,"endLine":76,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/migrations/0005_m4.sql#L62-L76"}],"cred-worktree":[{"path":"crates/thala-daemon/src/cred_grant.rs","line":18,"endLine":75,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cred_grant.rs#L18-L75"},{"path":"crates/thala-daemon/src/cred_grant.rs","line":83,"endLine":140,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cred_grant.rs#L83-L140"},{"path":"crates/thala-daemon/src/worktree.rs","line":54,"endLine":110,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/worktree.rs#L54-L110"}],"job-wrapper":[{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":216,"endLine":252,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L216-L252"},{"path":"crates/thala-daemon/src/wrapper.rs","line":47,"endLine":115,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/wrapper.rs#L47-L115"},{"path":"crates/thala-daemon/src/platform/unix.rs","line":453,"endLine":482,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/platform/unix.rs#L453-L482"}],"sandbox-child":[{"path":"crates/thala-daemon/src/platform/unix.rs","line":42,"endLine":95,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/platform/unix.rs#L42-L95"},{"path":"crates/thala-daemon/src/wrapper.rs","line":1228,"endLine":1275,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/wrapper.rs#L1228-L1275"}],"sqlite-store":[{"path":"crates/thala-daemon/src/launch.rs","line":1165,"endLine":1213,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/launch.rs#L1165-L1213"},{"path":"crates/thala-daemon/src/uid_lease.rs","line":391,"endLine":445,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/uid_lease.rs#L391-L445"}]}}</script>
@@ -5395,7 +5395,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
       <svg viewBox="0 0 920 862" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜04 Job 執行與隔離</title>
-        <desc id="archify-diagram-description">為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。</desc>
+        <desc id="archify-diagram-description">為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5454,20 +5454,20 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <text data-detail="context" x="135.5" y="252" class="t-muted" font-size="7"><tspan x="135.5" dy="0">憑證僅寫入該 attempt 私有</tspan><tspan x="135.5" dy="11">HOME（0600），絕不授予 JEV</tspan><tspan x="135.5" dy="11">內部控制權限</tspan></text>
         </g>
 
-        <g data-edge-from="daemon-launcher" data-edge-to="sqlite-store" data-edge-label="啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）" data-edge-key="2" data-edge-id="s03-run-probes">
+        <g data-edge-from="daemon-launcher" data-edge-to="sqlite-store" data-edge-label="啟動前執行隔離 probe（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）" data-edge-key="2" data-edge-id="s03-run-probes">
           <path data-composition-edge-from="daemon-launcher" data-composition-edge-to="sqlite-store" data-composition-edge-id="s03-run-probes" data-composition-points="123.5,328;818.5,328" d="M 123.5 328 L 818.5 328" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="227.4" y="308" width="487.2" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="318" class="t-muted" font-size="11" text-anchor="middle">啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）</text>
+          <rect x="220.8" y="308" width="500.4" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="318" class="t-muted" font-size="11" text-anchor="middle">啟動前執行隔離 probe（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）</text>
         </g>
-        <text data-detail="context" x="135.5" y="346" class="t-muted" font-size="7"><tspan x="135.5" dy="0">條件：若任一探針失敗，立即</tspan><tspan x="135.5" dy="11">走 refuse_for_isolation</tspan><tspan x="135.5" dy="11">撤銷憑證並開閘停派</tspan></text>
+        <text data-detail="context" x="135.5" y="346" class="t-muted" font-size="7"><tspan x="135.5" dy="0">條件：若任一probe失敗，立</tspan><tspan x="135.5" dy="11">即走 refuse_for_isolation</tspan><tspan x="135.5" dy="11">撤銷憑證並開閘停派</tspan></text>
         </g>
 
-        <g data-edge-from="daemon-launcher" data-edge-to="job-wrapper" data-edge-label="探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程" data-edge-key="3" data-edge-id="s04-spawn-wrapper">
+        <g data-edge-from="daemon-launcher" data-edge-to="job-wrapper" data-edge-label="probe通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程" data-edge-key="3" data-edge-id="s04-spawn-wrapper">
           <path data-composition-edge-from="daemon-launcher" data-composition-edge-to="job-wrapper" data-composition-edge-id="s04-spawn-wrapper" data-composition-points="123.5,406;534.9000000000001,406" d="M 123.5 406 L 534.9000000000001 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="92.20000000000005" y="386" width="474" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="396" class="t-muted" font-size="11" text-anchor="middle">探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程</text>
+          <rect x="88.90000000000006" y="386" width="480.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="396" class="t-muted" font-size="11" text-anchor="middle">probe通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程</text>
         </g>
         </g>
 
@@ -5584,8 +5584,8 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text data-detail="context" x="683.7" y="122" class="t-muted" font-size="7" text-anchor="middle">租用 UID 跑 CLI／Gate</text>
         </g>
 
-        <g id="node-sqlite-store" data-node-id="sqlite-store" data-node-label="SQLite 狀態庫" tabindex="0" role="button" aria-label="聚焦SQLite 狀態庫，租約、探針與回收紀錄, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="租約、探針與回收紀錄" data-node-context="循序圖參與者">
-          <title>SQLite 狀態庫 · 租約、探針與回收紀錄 · 循序圖參與者</title>
+        <g id="node-sqlite-store" data-node-id="sqlite-store" data-node-label="SQLite 狀態庫" tabindex="0" role="button" aria-label="聚焦SQLite 狀態庫，租約、probe與回收紀錄, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="租約、probe與回收紀錄" data-node-context="循序圖參與者">
+          <title>SQLite 狀態庫 · 租約、probe與回收紀錄 · 循序圖參與者</title>
           <rect x="771" y="72" width="109" height="60" rx="6" class="c-mask"/>
           <rect x="771" y="72" width="109" height="60" rx="6" class="c-database" data-animate="node" style="--step:5" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(777 78) scale(0.6875)">
@@ -5593,7 +5593,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
           <text data-node-label="" data-detail-anchor="" x="825.5" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">SQLite 狀態庫</text>
-          <text data-detail="context" x="825.5" y="122" class="t-muted" font-size="7" text-anchor="middle">租約、探針與回收紀錄</text>
+          <text data-detail="context" x="825.5" y="122" class="t-muted" font-size="7" text-anchor="middle">租約、probe與回收紀錄</text>
         </g>
 
         <!-- Legend -->

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="generator" content="archify 3.2.0">
   <meta name="archify-reader-contract" content="declared-wide-v1">
-  <title>thala｜05 審查與測試閘門</title>
+  <title>thala｜05 審查與測試 gate</title>
   <script>
     // Resolve the theme before first paint so light-preference users don't
     // see a dark flash. The toolbar script below re-applies with UI state.
@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=05-review-gates original-sha256=a9f8ddb0f85d5f080c661196888c33a22c91ee4104bc1900716f7c4719cc4426 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=05-review-gates original-sha256=7d780dc1b566c776e328608b4fbd68e71bb1620e10e63746e3e7422f655a8612 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5101,7 +5101,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
 @media print{#sw-overlay-nav{display:none}}
 </style>
-<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="05 審查與測試閘門">05 審查</span></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><a class="sw-ov-item" href="03-agent-dispatch.html" title="03 Agent 選擇與派工">03 派工</a></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="05 審查與測試 gate">05 審查</span></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
 <script id="sw-overlay-script">
 (function () {
   'use strict';
@@ -5383,9 +5383,9 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
            data-preset-badge-blueprint="藍圖 / 修訂 01"
            data-preset-badge-editorial="編輯風格 / 現場筆記">
         <div class="pulse-dot"></div>
-        <h1>thala｜05 審查與測試閘門</h1>
+        <h1>thala｜05 審查與測試 gate</h1>
       </div>
-      <p class="subtitle">收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。</p>
+      <p class="subtitle">收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。</p>
     </div>
 
     <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":13,"nodes":{"core-loop":[{"path":"crates/thala-domain/src/gate.rs","line":15,"endLine":75,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/gate.rs#L15-L75"},{"path":"crates/thala-domain/src/plan.rs","line":377,"endLine":420,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/plan.rs#L377-L420"}],"gate-runner":[{"path":"crates/thala-daemon/src/gate_runner.rs","line":555,"endLine":625,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/gate_runner.rs#L555-L625"},{"path":".thala/gates/unit.json","line":1,"endLine":14,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/.thala/gates/unit.json#L1-L14"},{"path":".thala/gates/integration.json","line":1,"endLine":15,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/.thala/gates/integration.json#L1-L15"}],"reviewer-agent":[{"path":"crates/thala-domain/src/authorization.rs","line":66,"endLine":72,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/authorization.rs#L66-L72"},{"path":"crates/thala-domain/src/next_step.rs","line":6157,"endLine":6189,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L6157-L6189"}],"harvester":[{"path":"crates/thala-daemon/src/harvest.rs","line":48,"endLine":86,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L48-L86"},{"path":"crates/thala-daemon/src/harvest.rs","line":1388,"endLine":1445,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L1388-L1445"}],"git-quarantine":[{"path":"crates/thala-daemon/src/objects_import.rs","line":48,"endLine":125,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/objects_import.rs#L48-L125"},{"path":"crates/thala-daemon/src/harvest.rs","line":650,"endLine":710,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L650-L710"}],"sqlite-store":[{"path":"crates/thala-daemon/src/harvest.rs","line":1698,"endLine":1755,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L1698-L1755"},{"path":"crates/thala-store/src/facts.rs","line":573,"endLine":625,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/facts.rs#L573-L625"}]}}</script>
@@ -5394,8 +5394,8 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
       <svg viewBox="0 0 920 847" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
-        <title id="archify-diagram-title">thala｜05 審查與測試閘門</title>
-        <desc id="archify-diagram-description">收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。</desc>
+        <title id="archify-diagram-title">thala｜05 審查與測試 gate</title>
+        <desc id="archify-diagram-description">收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5470,11 +5470,11 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <text data-detail="context" x="135.5" y="388" class="t-muted" font-size="7"><tspan x="135.5" dy="0">同時檢查</tspan><tspan x="135.5" dy="11">gate_self_modification，</tspan><tspan x="135.5" dy="11">防止候選版本竄改驗證門檻</tspan></text>
         </g>
 
-        <g data-edge-from="gate-runner" data-edge-to="harvester" data-edge-label="執行審查閘門與安全檢查" data-edge-key="4" data-edge-id="s05-gate-output">
+        <g data-edge-from="gate-runner" data-edge-to="harvester" data-edge-label="執行審查 gate與安全檢查" data-edge-key="4" data-edge-id="s05-gate-output">
           <path data-composition-edge-from="gate-runner" data-composition-edge-to="harvester" data-composition-edge-id="s05-gate-output" data-composition-points="265.3,464;534.9000000000001,464" d="M 265.3 464 L 534.9000000000001 464" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="321.5" y="444" width="157.2" height="18" rx="3" class="c-mask"/>
-          <text x="400.1" y="454" class="t-muted" font-size="11" text-anchor="middle">執行審查閘門與安全檢查</text>
+          <rect x="318.20000000000005" y="444" width="163.79999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="400.1" y="454" class="t-muted" font-size="11" text-anchor="middle">執行審查 gate與安全檢查</text>
         </g>
         </g>
 
@@ -5511,8 +5511,8 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text x="62" y="199" class="t-muted" font-size="9" font-weight="600">1. 收割 Builder 產出與隔離匯入 Candidate</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="424" width="268.8" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="437" class="t-muted" font-size="9" font-weight="600">2. 執行本地測試閘門（Unit／Integration／Hygiene）</text>
+          <rect x="56" y="424" width="274" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="437" class="t-muted" font-size="9" font-weight="600">2. 執行本地測試 gate（Unit／Integration／Hygiene）</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
           <rect x="56" y="482" width="253.20000000000002" height="18" rx="3" class="c-mask"/>
@@ -5520,15 +5520,15 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <!-- Participants -->
-        <g id="node-core-loop" data-node-id="core-loop" data-node-label="Core Loop" tabindex="0" role="button" aria-label="聚焦Core Loop，排程審查與測試閘門, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="排程審查與測試閘門" data-node-context="循序圖參與者">
-          <title>Core Loop · 排程審查與測試閘門 · 循序圖參與者</title>
+        <g id="node-core-loop" data-node-id="core-loop" data-node-label="Core Loop" tabindex="0" role="button" aria-label="聚焦Core Loop，排程審查與測試 gate, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="排程審查與測試 gate" data-node-context="循序圖參與者">
+          <title>Core Loop · 排程審查與測試 gate · 循序圖參與者</title>
           <rect x="62" y="72" width="109" height="60" rx="6" class="c-mask"/>
           <rect x="62" y="72" width="109" height="60" rx="6" class="c-backend" data-animate="node" style="--step:0" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(68 78) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
           <text data-node-label="" data-detail-anchor="" x="116.5" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Core Loop</text>
-          <text data-detail="context" x="116.5" y="122" class="t-muted" font-size="7" text-anchor="middle">排程審查與測試閘門</text>
+          <text data-detail="context" x="116.5" y="122" class="t-muted" font-size="7" text-anchor="middle">排程審查與測試 gate</text>
         </g>
 
         <g id="node-gate-runner" data-node-id="gate-runner" data-node-label="Gate Runner" tabindex="0" role="button" aria-label="聚焦Gate Runner，gate_runner::run_gate, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="gate_runner::run_gate" data-node-context="循序圖參與者">

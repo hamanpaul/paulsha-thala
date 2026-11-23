@@ -123,7 +123,7 @@
       "id": "sqlite-store",
       "type": "database",
       "label": "SQLite 狀態庫",
-      "sublabel": "/state 閘門與健康紀錄",
+      "sublabel": "/state gate與健康紀錄",
       "sources": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
@@ -204,7 +204,7 @@
       "from": "thala-daemon",
       "to": "sqlite-store",
       "y": 558,
-      "label": "清掃舊實例殘留 job 並重開派工閘門",
+      "label": "清掃舊實例殘留 job 並重開派工 gate",
       "variant": "default"
     },
     {

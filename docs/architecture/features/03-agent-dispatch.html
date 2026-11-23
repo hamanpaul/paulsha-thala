@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=03-agent-dispatch original-sha256=84eadcd44aa21163fc621f63518897a5c16cf0b39476e09587aeef0d0a5a8ab5 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=03-agent-dispatch original-sha256=70010f83fc18fa6e48a8b7067c86898b6532de4de58f0c411c6b48b41b0bed47 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5101,7 +5101,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
 @media print{#sw-overlay-nav{display:none}}
 </style>
-<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="03 Agent 選擇與派工">03 派工</span></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試閘門">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="03 Agent 選擇與派工">03 派工</span></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試 gate">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
 <script id="sw-overlay-script">
 (function () {
   'use strict';
@@ -5385,7 +5385,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <div class="pulse-dot"></div>
         <h1>thala｜03 Agent 選擇與派工</h1>
       </div>
-      <p class="subtitle">依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。</p>
+      <p class="subtitle">依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工 gate、訂閱額度預留與並行上限，必要時切換 API fallback。</p>
     </div>
 
     <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":11,"nodes":{"core-dispatcher":[{"path":"crates/thala-daemon/src/core_loop.rs","line":233,"endLine":290,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L233-L290"},{"path":"crates/thala-daemon/src/core_loop.rs","line":1305,"endLine":1350,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L1305-L1350"}],"dispatch-gate":[{"path":"crates/thala-daemon/src/gates.rs","line":11,"endLine":40,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/gates.rs#L11-L40"},{"path":"crates/thala-domain/src/release.rs","line":265,"endLine":290,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/release.rs#L265-L290"}],"discovery-pool":[{"path":"crates/thala-daemon/src/discovery.rs","line":84,"endLine":145,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/discovery.rs#L84-L145"},{"path":"crates/thala-daemon/src/agents/mod.rs","line":61,"endLine":95,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/agents/mod.rs#L61-L95"}],"route-scheduler":[{"path":"crates/thala-domain/src/next_step.rs","line":151,"endLine":210,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L151-L210"},{"path":"crates/thala-domain/src/next_step.rs","line":352,"endLine":415,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L352-L415"}],"budget-ledger":[{"path":"crates/thala-domain/src/budget.rs","line":206,"endLine":265,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/budget.rs#L206-L265"},{"path":"crates/thala-domain/src/budget.rs","line":338,"endLine":385,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/budget.rs#L338-L385"},{"path":"crates/thala-store/src/facts.rs","line":1340,"endLine":1390,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/facts.rs#L1340-L1390"}]}}</script>
@@ -5395,7 +5395,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
       <svg viewBox="0 0 920 826" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜03 Agent 選擇與派工</title>
-        <desc id="archify-diagram-description">依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。</desc>
+        <desc id="archify-diagram-description">依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工 gate、訂閱額度預留與並行上限，必要時切換 API fallback。</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5452,19 +5452,19 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
         </g>
 
-        <g data-edge-from="core-dispatcher" data-edge-to="dispatch-gate" data-edge-label="查詢派工閘門狀態" data-edge-key="2" data-edge-id="s03-query-gates">
+        <g data-edge-from="core-dispatcher" data-edge-to="dispatch-gate" data-edge-label="查詢派工 gate狀態" data-edge-key="2" data-edge-id="s03-query-gates">
           <path data-composition-edge-from="core-dispatcher" data-composition-edge-to="dispatch-gate" data-composition-edge-id="s03-query-gates" data-composition-points="136.5,292;293.25,292" d="M 136.5 292 L 293.25 292" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="156.075" y="272" width="117.6" height="18" rx="3" class="c-mask"/>
-          <text x="214.875" y="282" class="t-muted" font-size="11" text-anchor="middle">查詢派工閘門狀態</text>
+          <rect x="152.775" y="272" width="124.19999999999999" height="18" rx="3" class="c-mask"/>
+          <text x="214.875" y="282" class="t-muted" font-size="11" text-anchor="middle">查詢派工 gate狀態</text>
         </g>
         </g>
 
-        <g data-edge-from="dispatch-gate" data-edge-to="core-dispatcher" data-edge-label="無未關閉的非 IntakeClosed 閘門時放行" data-edge-key="3" data-edge-id="s04-gates-ok">
+        <g data-edge-from="dispatch-gate" data-edge-to="core-dispatcher" data-edge-label="無未關閉的非 IntakeClosed gate時放行" data-edge-key="3" data-edge-id="s04-gates-ok">
           <path data-composition-edge-from="dispatch-gate" data-composition-edge-to="core-dispatcher" data-composition-edge-id="s04-gates-ok" data-composition-points="293.25,350;136.5,350" d="M 293.25 350 L 136.5 350" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
           <rect x="90.075" y="330" width="249.6" height="18" rx="3" class="c-mask"/>
-          <text x="214.875" y="340" class="t-muted" font-size="11" text-anchor="middle">無未關閉的非 IntakeClosed 閘門時放行</text>
+          <text x="214.875" y="340" class="t-muted" font-size="11" text-anchor="middle">無未關閉的非 IntakeClosed gate時放行</text>
         </g>
         </g>
 
@@ -5511,8 +5511,8 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Segment Labels -->
         <g data-graph-role="segment-label" data-segment-id="0">
-          <rect x="56" y="186" width="190.8" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="199" class="t-muted" font-size="9" font-weight="600">1. 探測可用 Harness 與檢查派工閘門</text>
+          <rect x="56" y="186" width="196" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="199" class="t-muted" font-size="9" font-weight="600">1. 探測可用 Harness 與檢查派工 gate</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
           <rect x="56" y="390" width="222" height="18" rx="3" class="c-mask"/>
@@ -5535,15 +5535,15 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text data-detail="context" x="129.5" y="122" class="t-muted" font-size="7" text-anchor="middle">core_loop 派工流程</text>
         </g>
 
-        <g id="node-dispatch-gate" data-node-id="dispatch-gate" data-node-label="派工閘門" tabindex="0" role="button" aria-label="聚焦派工閘門，gates::dispatch_open, 循序圖參與者" aria-pressed="false" data-node-kind="security" data-node-sublabel="gates::dispatch_open" data-node-context="循序圖參與者">
-          <title>派工閘門 · gates::dispatch_open · 循序圖參與者</title>
+        <g id="node-dispatch-gate" data-node-id="dispatch-gate" data-node-label="派工 gate" tabindex="0" role="button" aria-label="聚焦派工 gate，gates::dispatch_open, 循序圖參與者" aria-pressed="false" data-node-kind="security" data-node-sublabel="gates::dispatch_open" data-node-context="循序圖參與者">
+          <title>派工 gate · gates::dispatch_open · 循序圖參與者</title>
           <rect x="232.75" y="72" width="135" height="60" rx="6" class="c-mask"/>
           <rect x="232.75" y="72" width="135" height="60" rx="6" class="c-security" data-animate="node" style="--step:1" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(238.75 78) scale(0.6875)">
             <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
             <path d="m5.8 8 1.5 1.5 3-3"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="300.25" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">派工閘門</text>
+          <text data-node-label="" data-detail-anchor="" x="300.25" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">派工 gate</text>
           <text data-detail="context" x="300.25" y="122" class="t-muted" font-size="7" text-anchor="middle">gates::dispatch_open</text>
         </g>
 

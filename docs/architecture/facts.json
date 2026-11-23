@@ -6,14 +6,14 @@
     "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
   },
   "scope": {
-    "name": "thala 功能架構總覽：從 User／Main Agent 派出一張單（1）出發，完整串聯六大 Workflow 展開（2）、單拆分（2a）、Decision 判斷層與 JEV 旁路（2b）、Persona×Skill 組合（3）、資源調派與額度控管（4）、UID 沙箱隔離執行（5）、收割審查與結算（6）到合併出貨（7）",
+    "name": "thala 功能架構總覽：從 User／Main Agent 派出一張單（1）出發，完整串聯六大 Workflow 展開（2）、單拆分（Child Claim）、Decision 判斷層與 JEV 旁路、Persona×Skill 組合（3）、資源調派與額度控管（4）、UID 沙箱隔離執行（5）、收割審查與結算（6）到合併出貨（7）",
     "includes": [
       "派單主線（1→7）：清楚標示 User／Main Agent 透過 thala submit 送單後，經 Core 推導、拆單、角色技能組裝、資源額度調派、沙箱隔離執行、收割審查到合併出貨的完整生命週期",
-      "六大 Workflow（WorkflowKind）：SatisfyUntilDone、ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament",
-      "單拆分（Child Claim）：父單依 child_claim_allowance 拆出確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留），子單重進 Core 完工後 FanIn 匯聚",
+      "六大 Workflow（WorkflowKind）與判斷：TaskClass 對應 ClassifyChildren、MultiProducerIntegrate、GenerateSelect、CompareTournament、SatisfyUntilDone（另支援顯式 CrossValidation 與 RoutingOverride）",
+      "單拆分（Child Claim）：父單依 child_claim_allowance 拆出確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留），未涵蓋時改問 ApproveChildClaim，子單重進 Core 完工後 FanIn 匯聚",
       "Persona × Skill 組合：三大 Persona（Planner／Builder／Reviewer）搭配 SkillListSnapshot 雜湊驗證與物化，決定角色契約、prompt 與 UID 池分類",
-      "資源調派與額度控管：訂閱優先選模、週／5h 額度與並行 slot 上限、Budget 預留帳本（含父對子 hold 與完工結算）、持久派工閘門與 pi API fallback",
-      "Decision 模型（Judgment 層）定位：覆蓋 10 個 JudgmentPoint，透過 judgment::promote 分三路（授權吻合→自動採納、4 點確定性規則→退回規則、其餘→AskMainAgent 問 Owner／Main Agent）；外部 JEV 經 thala-judgment-proxy（api.typesafe.ai:443）目前僅作 Shadow 旁路校正，不直接當 authority"
+      "資源調派與額度控管：訂閱優先選模、週／5h 額度與並行 slot 上限、Budget 預留帳本（含父對子 hold 與完工結算）、持久派工 gate與 pi API fallback",
+      "Decision 判斷層（Judgment）定位：覆蓋 10 個 JudgmentPoint，透過 judgment::promote 分三路（授權吻合→自動採納、4 點確定性規則→退回規則、其餘→AskMainAgent 問 Owner／Main Agent）；外部 JEV 經 thala-judgment-proxy（api.typesafe.ai:443）目前僅作 Shadow 旁路校正，不直接當 authority"
     ],
     "excludes": [
       "不發明原始碼不存在的內部別名（嚴守計畫 §21A P1 統一名詞）",
@@ -55,10 +55,10 @@
     },
     {
       "id": "child-split",
-      "label": "2a 單拆分（Child Claim）",
+      "label": "單拆分（Child Claim）",
       "type": "backend",
-      "sublabel": "拆子單（父 hold / FanIn）",
-      "responsibility": "父單拆子單與匯聚機制：當 Workflow 宣告 children（如 ClassifyChildren、MultiProducerIntegrate）且父授權提供 child_claim_allowance 時，Core 推導 CreateChildClaim 產生確定性 ID <parent>+<name>（深度上限 1），從父 Budget 扣除 hold 預留；子單寫回 /state 獨立跑完後，透過 FanIn／ChildOutput 匯聚回父單整合。",
+      "sublabel": "拆子單（授權／Approve／FanIn）",
+      "responsibility": "父單拆子單與匯聚機制：當 Workflow 宣告 children（如 ClassifyChildren、MultiProducerIntegrate）且 Plan 對應到子名稱時，若父授權 child_claim_allowance 涵蓋該子名稱即推導 CreateChildClaim 產生確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留）；未涵蓋則發出 AskMainAgent(ApproveChildClaim) 請 Owner 核准。子單完工後透過 FanIn／ChildOutput 匯聚回父單整合。",
       "basis": "observed",
       "evidence": [
         {
@@ -69,11 +69,11 @@
           "claim": "ChildClaimAllowanceRecord 與 ChildClaimIntent 定義拆單額度與意圖。"
         },
         {
-          "path": "crates/thala-domain/src/child_claim.rs",
-          "line": 75,
-          "end_line": 104,
-          "excerpt_sha256": "acf06af52c496b15f1c36e46d84958b7b7282c1f82e042b3c214a1d5e8b09980",
-          "claim": "ChildClaimSpawnRecord（父 hold 預留）與深度上限 CHILD_CLAIM_MAX_DEPTH=1。"
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 6415,
+          "end_line": 6450,
+          "excerpt_sha256": "830d05971b0aa05ac6ed7bc7e66a2b5b25e7863415cb7ea1a324a878af36267c",
+          "claim": "父授權涵蓋時推導 CreateChild，未涵蓋則提出 Question::ApproveChildClaim。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
@@ -81,6 +81,13 @@
           "end_line": 926,
           "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
           "claim": "Core 執行 NextAction::CreateChildClaim 派發子單建立。"
+        },
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 75,
+          "end_line": 104,
+          "excerpt_sha256": "acf06af52c496b15f1c36e46d84958b7b7282c1f82e042b3c214a1d5e8b09980",
+          "claim": "ChildClaimSpawnRecord（父 hold 預留）與深度上限 CHILD_CLAIM_MAX_DEPTH=1。"
         }
       ]
     },
@@ -148,10 +155,10 @@
     },
     {
       "id": "decision-judgment",
-      "label": "2b Decision 模型（Judgment 層）",
+      "label": "Decision 判斷層（Judgment）",
       "type": "security",
       "sublabel": "10 決策點：Adopted／Fallback／Ask",
-      "responsibility": "Decision 判斷層涵蓋 10 個 JudgmentPoint；judgment::promote 依回覆、QualificationKey 與授權分為 Adopted、Fallback 或 AskMainAgent，四類決策點有確定性規則退路。",
+      "responsibility": "Decision 判斷層（可抽換 JudgmentProviderPort，非特定參數量模型）涵蓋 10 個 JudgmentPoint；judgment::promote 依回覆、QualificationKey 與授權分為 Adopted、Fallback 或 AskMainAgent，其中 TaskTypeAndDefaultWorkflow、AgentModelSelection、ReviewFindingClassification、FailureClassification 四類決策點有確定性規則退路。",
       "basis": "observed",
       "evidence": [
         {
@@ -172,10 +179,10 @@
     },
     {
       "id": "external-agents",
-      "label": "5 家 Agent CLI",
+      "label": "容器內 5 家 Agent CLI",
       "type": "external",
-      "sublabel": "claude／codex／copilot／pi／agy",
-      "responsibility": "透過容器內隨附的命令表（依目錄列舉 JSON 檔並反序列化）收納五家外部 AI Agent CLI（claude、codex、copilot、pi、agy），在租用 persona UID 下由 stdin 接收 prompt 並在隔離 worktree 內執行規劃、實作或審查。",
+      "sublabel": "映像內建 5 CLI（獨立 job HOME）",
+      "responsibility": "直接安裝於 Docker 映像內（/opt/harness/bin/ 與 /opt/harness-extra/agy，非執行 host binary 亦不掛載 host $HOME）的五家 AI Agent CLI（claude、codex、copilot、pi、agy），依容器內隨附命令表於租用 persona UID 與每 attempt 獨立 0700 job HOME（僅物化該家短效憑證）下由 stdin 接收 prompt，在隔離 worktree 內執行規劃、實作或審查。",
       "basis": "observed",
       "evidence": [
         {
@@ -230,7 +237,7 @@
       "label": "6 成果收割、獨立審查與額度結算",
       "type": "backend",
       "sublabel": "讀 terminal.json，匯入 Candidate／Evidence",
-      "responsibility": "成果收割器（harvest）：讀取 job 寫出的 terminal.json，由 objects_import 隔離檢驗私有物件目錄並匯入 /git 建立 Candidate，收割本地測試閘門與獨立模型審查（IndependenceRequirement）產出的 Evidence，並於 Budget 帳本結算實際額度（未通過則回步驟 2 自動派修）。",
+      "responsibility": "成果收割器（harvest）：讀取 job 寫出的 terminal.json，由 objects_import 隔離檢驗私有物件目錄並匯入 /git 建立 Candidate，收割本地測試 gate與獨立模型審查（IndependenceRequirement）產出的 Evidence，並於 Budget 帳本結算實際額度（未通過則回步驟 2 自動派修）。",
       "basis": "observed",
       "evidence": [
         {
@@ -296,10 +303,10 @@
     },
     {
       "id": "job-isolation",
-      "label": "5 隔離啟動（UID 池＋憑證＋探針）",
+      "label": "5 隔離啟動（UID 池＋憑證＋probe）",
       "type": "security",
       "sublabel": "獨立 UID／worktree／短效憑證",
-      "responsibility": "Job 隔離啟動層（launch）：從 SQLite 領取 ReadyJob，依 Persona 分配專屬 UID 池（planner／builder／reviewer，容器部署的本地測試閘門使用無憑證 candidate_test 池），建立隔離 worktree、物化短效憑證與 skills，通過啟動前隔離探針後才啟動 wrapper，結束後撤銷憑證並回收 UID 租約。",
+      "responsibility": "Job 隔離啟動層（launch）：從 SQLite 領取 ReadyJob，依 Persona 分配專屬 UID 池（planner／builder／reviewer，容器部署的本地測試 gate使用無憑證 candidate_test 池），建立隔離 worktree、物化短效憑證與 skills，通過啟動前隔離 probe後才啟動 wrapper，結束後撤銷憑證並回收 UID 租約。",
       "basis": "observed",
       "evidence": [
         {
@@ -334,10 +341,10 @@
     },
     {
       "id": "m5-envelope",
-      "label": "派工閘門與量測凍結（評測選用）",
+      "label": "派工 gate與量測凍結（評測選用）",
       "type": "security",
-      "sublabel": "日常派工閘門｜評測選用：凍結、包絡與取樣",
-      "responsibility": "全域派工閘門與評測選用守衛：日常維護持久 dispatch_gates（Drain、DiskCritical、ReleaseSwitch、IntakeClosed 等）；僅於正式評測試跑時額外啟用唯一 active 量測凍結、/proc/net 外連取樣對帳與配對額度包絡守衛，異常或超限即自動開閘停止派工與啟動。",
+      "sublabel": "日常派工 gate｜評測選用：凍結、包絡與取樣",
+      "responsibility": "全域派工 gate與評測選用守衛：日常維護持久 dispatch_gates（Drain、DiskCritical、ReleaseSwitch、IntakeClosed 等）；僅於正式評測試跑時額外啟用唯一 active 量測凍結、/proc/net 外連取樣對帳與配對額度包絡守衛，異常或超限即自動開閘停止派工與啟動。",
       "basis": "observed",
       "evidence": [
         {
@@ -345,7 +352,7 @@
           "line": 11,
           "end_line": 38,
           "excerpt_sha256": "a21c8089dc63b55434afbbe5ca1baea52d88e88ef7f64fd22c222a47ec1735b9",
-          "claim": "dispatch_open 與 launch 閘門檢查。"
+          "claim": "dispatch_open 與 launch gate檢查。"
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
@@ -544,15 +551,15 @@
       "label": "2 Core 決策與六大 Workflow（Core Loop）",
       "type": "backend",
       "sublabel": "6 workflow 推導可執行動作",
-      "responsibility": "thala-core 決策中樞（core UID）：每輪從 /state 載入 ClaimFacts，依綁定的六大 WorkflowKind（SatisfyUntilDone、ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament）呼叫純函數 derive_next_step，推導可執行動作與等待／阻擋狀態：派發 ReadyJob、等待條件（Waiting）、阻擋原因（Blocked）、拆子單（CreateChildClaim）、執行 GitOperation 或問人（AskMainAgent）。",
+      "responsibility": "thala-core 決策中樞（core UID）：每輪從 /state 載入 ClaimFacts，依 TaskClass（default_workflow／RoutingOverride）與綁定的六大 WorkflowKind（SatisfyUntilDone、ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament）呼叫純函數 derive_next_step，推導可執行動作與等待／阻擋狀態：派發 ReadyJob、等待條件（Waiting）、阻擋原因（Blocked）、拆子單（CreateChildClaim）、執行 GitOperation 或問人（AskMainAgent）。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-domain/src/workflow.rs",
-          "line": 10,
-          "end_line": 32,
-          "excerpt_sha256": "fcdce5cd50321d95781ba7874471d2c353d2363a37965d7d2af97355ff2a4a5c",
-          "claim": "WorkflowKind 列舉六大內建 workflow 與 Workflow 結構。"
+          "line": 300,
+          "end_line": 329,
+          "excerpt_sha256": "bef3a23c6ae33a35f7ef5cb45cd998ad24a3ea63915f799e094fc083cb414866",
+          "claim": "TaskClass 對應 default_workflow 與 RoutingOverride 路由規則。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
@@ -567,15 +574,22 @@
           "end_line": 1730,
           "excerpt_sha256": "1530557ea6b650785eab52b4b56c63cddd251959b77fa427c154d34e7490f467",
           "claim": "NextStep.actions 是向量；NextAction 表達本輪可執行的動作，以及等待／阻擋狀態。"
+        },
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32,
+          "excerpt_sha256": "fcdce5cd50321d95781ba7874471d2c353d2363a37965d7d2af97355ff2a4a5c",
+          "claim": "WorkflowKind 列舉六大內建 workflow 與 Workflow 結構。"
         }
       ]
     },
     {
       "id": "review-gates",
-      "label": "本地測試閘門",
+      "label": "本地測試 gate",
       "type": "backend",
       "sublabel": "無網路測試 UID 跑 .thala/gates",
-      "responsibility": "在無憑證 candidate_test UID 與隔離 worktree 下執行 .thala/gates/*.json 定義的單元、整合與衛生測試閘門（unit／integration／hygiene），並防範候選版本自修改閘門契約。",
+      "responsibility": "在無憑證 candidate_test UID 與隔離 worktree 下執行 .thala/gates/*.json 定義的單元、整合與衛生測試 gate（unit／integration／hygiene），並防範候選版本自修改gate契約。",
       "basis": "observed",
       "evidence": [
         {
@@ -602,11 +616,42 @@
       ]
     },
     {
+      "id": "monitor-doctor",
+      "label": "Monitor／Doctor 唯讀觀測",
+      "type": "backend",
+      "sublabel": "monitor.sock 推播／doctor 診斷",
+      "responsibility": "唯讀觀測與診斷介面：Monitor 透過 /state/monitor.sock 以 open_read_only 唯讀連線提供一致性快照與增量事件訂閱（events_after_snapshot），CLI 的 thala status／inspect／doctor 則彙整資料庫、容器與外部整合健康診斷（monitor 忙碌時可直接唯讀查詢 SQLite fallback）。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 235,
+          "end_line": 295,
+          "excerpt_sha256": "a9467f464ee0f9cf672c4ef21685333dafd8b9b5d3c54d09b9343c2eddaaaa3e",
+          "claim": "serve_connection 以唯讀連線處理查詢與事件訂閱。"
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 583,
+          "end_line": 645,
+          "excerpt_sha256": "add452f4d3f3e867520d6e68c8c64783056a744905f029823939a5e4bc31ba77",
+          "claim": "events_after_snapshot 提供快照後的有序增量事件。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 1192,
+          "end_line": 1245,
+          "excerpt_sha256": "6bd1b500e9550e9676f85077478c68117d1ccd2db3149e0bf512220443b49cdf",
+          "claim": "doctor_view 彙整資料庫、容器與外部整合診斷。"
+        }
+      ]
+    },
+    {
       "id": "state-audit",
-      "label": "SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor）",
+      "label": "SQLite /state 單一狀態權威與稽核",
       "type": "database",
       "sublabel": "WAL／IMMEDIATE／StateWitness",
-      "responsibility": "核心工作狀態的單一權威（/state SQLite）：採 WAL 模式、FOREIGN KEY 約束與只增不改觸發器，保存 Claim、子單、Plan、Skill 快照、Budget 帳本、ReadyJob、Evidence 與 Judgment；Core 週期執行 StateWitness 見證掃描，Monitor 與 Doctor 則以唯讀連線提供即時進度與診斷。",
+      "responsibility": "核心工作狀態的單一權威（/state SQLite）：採 WAL 模式、FOREIGN KEY 約束與只增不改觸發器，保存 Claim、子單、Plan、Skill 快照、Budget 帳本、ReadyJob、Evidence 與 Judgment；Core 週期執行 StateWitness 見證掃描，並供 Monitor／Doctor 唯讀連線查詢。",
       "basis": "observed",
       "evidence": [
         {
@@ -624,11 +669,11 @@
           "claim": "load_claim_facts 在單一讀交易組裝完整 ClaimFacts。"
         },
         {
-          "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 235,
-          "end_line": 248,
-          "excerpt_sha256": "4ab3a82d688604ff42302dad4a4e16c81f8c8f2a8a0e1428fed34e80799266b9",
-          "claim": "monitor 以唯讀連線提供狀態快照與增量事件。"
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 582,
+          "end_line": 615,
+          "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
+          "claim": "witness_scan_tick 定期掃描並核對狀態見證。"
         }
       ]
     },
@@ -665,7 +710,7 @@
     },
     {
       "id": "wrapper-sandbox",
-      "label": "5b 沙箱 Wrapper 執行（降權子行程）",
+      "label": "沙箱 Wrapper 執行（降權子行程）",
       "type": "backend",
       "sublabel": "每 attempt 獨立沙箱",
       "responsibility": "單一 attempt 執行沙箱（job-wrapper）：驗證環境後寫出 runtime.json，將子行程降權至租用的 UID 與新 session 執行，結束或超時後強制清掃同 session 殘留子孫行程並原子寫出 terminal.json。",
@@ -744,6 +789,7 @@
         "harvest",
         "managed-repo",
         "merge-ship",
+        "monitor-doctor",
         "persona-skill",
         "planning-next-step",
         "state-audit"
@@ -769,7 +815,7 @@
     {
       "id": "daemon-root-zone",
       "kind": "security-group",
-      "label": "單一容器 thala-runtime 內部｜root UID 監督、閘門與隔離啟動層",
+      "label": "單一容器 thala-runtime 內部｜root UID 監督、gate與隔離啟動層",
       "wraps": [
         "daemon-supervisor",
         "job-isolation",
@@ -910,7 +956,7 @@
       "id": "core-to-split",
       "from": "planning-next-step",
       "to": "child-split",
-      "label": "2a. CreateChildClaim 拆單／FanIn",
+      "label": "CreateChildClaim 拆單／FanIn",
       "variant": "emphasis",
       "basis": "observed",
       "evidence": [
@@ -959,7 +1005,7 @@
       "id": "daemon-to-envelope",
       "from": "daemon-supervisor",
       "to": "m5-envelope",
-      "label": "週期取樣、磁碟與閘門對帳",
+      "label": "週期取樣、磁碟與gate對帳",
       "basis": "observed",
       "evidence": [
         {
@@ -967,7 +1013,7 @@
           "line": 259,
           "end_line": 277,
           "excerpt_sha256": "082261619226118f5542f3db0e0b60c9d60f21993c2b71ad1c79246c55383bed",
-          "claim": "daemon 週期觀測包絡與同步持久閘門狀態。"
+          "claim": "daemon 週期觀測包絡與同步持久 gate狀態。"
         }
       ]
     },
@@ -1016,7 +1062,7 @@
       "id": "envelope-to-dispatch",
       "from": "m5-envelope",
       "to": "agent-dispatch",
-      "label": "閘門停派",
+      "label": "gate停派",
       "variant": "security",
       "basis": "observed",
       "evidence": [
@@ -1025,7 +1071,7 @@
           "line": 17,
           "end_line": 38,
           "excerpt_sha256": "3b11e3b83ac14bae88332a6b5f32fa48415350032328c9f17262cf1c4ce0ce2c",
-          "claim": "任一持久閘門開啟即阻擋新 job 派工。"
+          "claim": "任一持久 gate開啟即阻擋新 job 派工。"
         }
       ]
     },
@@ -1033,7 +1079,7 @@
       "id": "envelope-to-isolation",
       "from": "m5-envelope",
       "to": "job-isolation",
-      "label": "閘門放行才准啟動 job",
+      "label": "gate放行才准啟動 job",
       "variant": "security",
       "basis": "observed",
       "evidence": [
@@ -1117,7 +1163,7 @@
       "id": "isolation-to-wrapper",
       "from": "job-isolation",
       "to": "wrapper-sandbox",
-      "label": "5b. 探針通過啟動 job-wrapper",
+      "label": "probe 通過啟動 job-wrapper",
       "variant": "emphasis",
       "basis": "observed",
       "evidence": [
@@ -1126,7 +1172,7 @@
           "line": 216,
           "end_line": 252,
           "excerpt_sha256": "41d3b88a2f2d4473a19a11a79410e98f7edb3b1c819ddc857532959269df0efc",
-          "claim": "隔離探針通過後 re-exec 啟動獨立 job-wrapper。"
+          "claim": "隔離 probe通過後 re-exec 啟動獨立 job-wrapper。"
         }
       ]
     },
@@ -1269,6 +1315,23 @@
       ]
     },
     {
+      "id": "state-to-monitor",
+      "from": "state-audit",
+      "to": "monitor-doctor",
+      "label": "唯讀快照",
+      "variant": "dashed",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 235,
+          "end_line": 295,
+          "excerpt_sha256": "a9467f464ee0f9cf672c4ef21685333dafd8b9b5d3c54d09b9343c2eddaaaa3e",
+          "claim": "Monitor 以 open_read_only 唯讀讀取 /state 並推播增量事件。"
+        }
+      ]
+    },
+    {
       "id": "state-to-isolation",
       "from": "state-audit",
       "to": "job-isolation",
@@ -1314,7 +1377,7 @@
           "line": 584,
           "end_line": 625,
           "excerpt_sha256": "479093d3be7ba967af062d58eeba868aeda48f7d9e330dcec37ff7370baf3be3",
-          "claim": "以無網路測試 UID 執行本地測試閘門。"
+          "claim": "以無網路測試 UID 執行本地測試 gate。"
         }
       ]
     },

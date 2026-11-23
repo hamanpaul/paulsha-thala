@@ -194,7 +194,7 @@
       "y": 522,
       "label": "每輪計算各帳戶用量與對照組保留額度（paired_reserve_units）",
       "variant": "default",
-      "note": "條件：若超過試跑包絡上限或擷取鏈斷裂，自動開啟 IntakeClosed＋Drain 閘門並暫停計時"
+      "note": "條件：若超過試跑包絡上限或擷取鏈斷裂，自動開啟 IntakeClosed＋Drain gate並暫停計時"
     },
     {
       "id": "s07-run-finalize",

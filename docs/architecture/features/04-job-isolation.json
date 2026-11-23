@@ -3,7 +3,7 @@
   "diagram_type": "sequence",
   "meta": {
     "title": "thala｜04 Job 執行與隔離",
-    "subtitle": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。",
+    "subtitle": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/04-job-isolation.html",
     "quality_profile": "showcase",
@@ -123,7 +123,7 @@
       "id": "sqlite-store",
       "type": "database",
       "label": "SQLite 狀態庫",
-      "sublabel": "租約、探針與回收紀錄",
+      "sublabel": "租約、probe與回收紀錄",
       "sources": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
@@ -178,16 +178,16 @@
       "from": "daemon-launcher",
       "to": "sqlite-store",
       "y": 328,
-      "label": "啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）",
+      "label": "啟動前執行隔離 probe（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）",
       "variant": "default",
-      "note": "條件：若任一探針失敗，立即走 refuse_for_isolation 撤銷憑證並開閘停派"
+      "note": "條件：若任一probe失敗，立即走 refuse_for_isolation 撤銷憑證並開閘停派"
     },
     {
       "id": "s04-spawn-wrapper",
       "from": "daemon-launcher",
       "to": "job-wrapper",
       "y": 406,
-      "label": "探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程",
+      "label": "probe通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程",
       "variant": "default"
     },
     {

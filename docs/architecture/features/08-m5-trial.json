@@ -176,7 +176,7 @@
       "from": "host-m5-ctl",
       "to": "egress-sampler",
       "y": 406,
-      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，容器內每 tick 取樣 /proc/net",
+      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 以 ≥2 秒節流取樣 /proc/net",
       "variant": "default"
     },
     {

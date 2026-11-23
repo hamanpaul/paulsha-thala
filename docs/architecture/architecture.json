@@ -36,11 +36,11 @@
         }
       ],
       "pos": [
-        695,
+        780,
         268
       ],
       "size": [
-        385,
+        300,
         56
       ]
     },
@@ -67,11 +67,11 @@
         }
       ],
       "pos": [
-        40,
+        290,
         268
       ],
       "size": [
-        265,
+        195,
         56
       ]
     },
@@ -109,8 +109,8 @@
     {
       "id": "daemon-supervisor",
       "type": "backend",
-      "label": "Root 監督、重啟恢復與磁碟守衛",
-      "sublabel": "root 監督／重啟清場／排程維護",
+      "label": "Root 監督、重啟恢復與磁碟／gate 排程",
+      "sublabel": "root 監督／disk·probe 寫 gate／排程",
       "sources": [
         {
           "path": "crates/thala-init/src/main.rs",
@@ -152,6 +152,11 @@
           "path": "crates/thala-domain/src/judgment.rs",
           "line": 96,
           "end_line": 128
+        },
+        {
+          "path": "crates/thala-daemon/src/judgment_provider/mod.rs",
+          "line": 35,
+          "end_line": 55
         }
       ],
       "pos": [
@@ -166,23 +171,23 @@
     {
       "id": "external-agents",
       "type": "external",
-      "label": "容器內 5 家 Agent CLI",
-      "sublabel": "映像內建 5 CLI（獨立 job HOME）",
+      "label": "容器內 Agent CLI（支援 5 家）",
+      "sublabel": "/opt/harness/bin（agy 選配／獨立 HOME）",
       "sources": [
         {
-          "path": "crates/thala-daemon/harness/claude.json",
-          "line": 23,
-          "end_line": 31
+          "path": "docker/Dockerfile",
+          "line": 260,
+          "end_line": 278
         },
         {
-          "path": "crates/thala-daemon/src/agents/mod.rs",
-          "line": 488,
-          "end_line": 504
+          "path": "docker/build.sh",
+          "line": 20,
+          "end_line": 24
         },
         {
-          "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 287,
-          "end_line": 307
+          "path": "docker/generate-harness-versions.py",
+          "line": 35,
+          "end_line": 49
         }
       ],
       "pos": [
@@ -309,38 +314,38 @@
         380
       ],
       "size": [
-        535,
+        305,
         54
       ]
     },
     {
       "id": "m5-envelope",
       "type": "security",
-      "label": "派工 gate與量測凍結（評測選用）",
-      "sublabel": "日常派工 gate｜評測選用：凍結、包絡與取樣",
+      "label": "Core 取樣與評測包絡（評測選用）",
+      "sublabel": "/proc/net(≥2s)＋trial_envelope 寫 gate",
       "sources": [
         {
-          "path": "crates/thala-daemon/src/gates.rs",
-          "line": 11,
-          "end_line": 38
-        },
-        {
-          "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 570,
-          "end_line": 622
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 164,
+          "end_line": 166
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 75,
-          "end_line": 105
+          "line": 187,
+          "end_line": 224
+        },
+        {
+          "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
+          "line": 552,
+          "end_line": 570
         }
       ],
       "pos": [
-        1195,
+        40,
         268
       ],
       "size": [
-        535,
+        235,
         56
       ]
     },
@@ -491,11 +496,11 @@
         }
       ],
       "pos": [
-        325,
+        500,
         268
       ],
       "size": [
-        255,
+        190,
         56
       ]
     },
@@ -503,22 +508,22 @@
       "id": "planning-next-step",
       "type": "backend",
       "label": "2 Core 決策與六大 Workflow（Core Loop）",
-      "sublabel": "6 workflow 推導可執行動作",
+      "sublabel": "依綁定 6 workflow 純函數推導",
       "sources": [
         {
-          "path": "crates/thala-domain/src/workflow.rs",
-          "line": 300,
-          "end_line": 329
-        },
-        {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 59,
-          "end_line": 83
+          "line": 1315,
+          "end_line": 1326
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
           "line": 1688,
           "end_line": 1730
+        },
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32
         }
       ],
       "pos": [
@@ -564,32 +569,32 @@
     {
       "id": "monitor-doctor",
       "type": "backend",
-      "label": "Monitor／Doctor 唯讀觀測",
-      "sublabel": "monitor.sock 推播／doctor 診斷",
+      "label": "Monitor 唯讀服務（供 Doctor／CLI）",
+      "sublabel": "root 執行緒／monitor.sock（core 0600）",
       "sources": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 488,
+          "end_line": 508
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/unix.rs",
+          "line": 55,
+          "end_line": 73
+        },
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
           "line": 235,
           "end_line": 295
-        },
-        {
-          "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 583,
-          "end_line": 645
-        },
-        {
-          "path": "crates/thala-daemon/src/cli.rs",
-          "line": 1192,
-          "end_line": 1245
         }
       ],
       "pos": [
-        850,
-        380
+        1510,
+        268
       ],
       "size": [
-        230,
-        54
+        220,
+        56
       ]
     },
     {
@@ -619,7 +624,7 @@
         380
       ],
       "size": [
-        740,
+        1040,
         54
       ]
     },
@@ -702,15 +707,15 @@
     },
     {
       "kind": "region",
-      "label": "單一容器 thala-runtime 內部｜core UID 編排、Workflow、Decision 與狀態層（/state＋/git）",
+      "label": "單一容器 thala-runtime 內部｜core UID 編排、Workflow、Decision、取樣包絡與狀態層（/state＋/git）",
       "wraps": [
         "agent-dispatch",
         "child-split",
         "decision-judgment",
         "harvest",
+        "m5-envelope",
         "managed-repo",
         "merge-ship",
-        "monitor-doctor",
         "persona-skill",
         "planning-next-step",
         "state-audit"
@@ -719,11 +724,11 @@
     },
     {
       "kind": "security-group",
-      "label": "單一容器 thala-runtime 內部｜root UID 監督、gate與隔離啟動層",
+      "label": "單一容器 thala-runtime 內部｜root UID 監督、啟動 gate、Monitor 與隔離啟動層",
       "wraps": [
         "daemon-supervisor",
         "job-isolation",
-        "m5-envelope"
+        "monitor-doctor"
       ],
       "pad": 14
     },
@@ -753,6 +758,15 @@
       "to": "daemon-supervisor",
       "label": "對帳 ops 收據",
       "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "core-to-envelope",
+      "from": "planning-next-step",
+      "to": "m5-envelope",
+      "label": "呼叫取樣(≥2s)／包絡觀測",
+      "variant": "security",
       "fromSide": "bottom",
       "toSide": "top"
     },
@@ -790,7 +804,11 @@
       "label": "CreateChildClaim 拆單／FanIn",
       "variant": "emphasis",
       "fromSide": "bottom",
-      "toSide": "top"
+      "toSide": "top",
+      "labelAt": [
+        388,
+        236
+      ]
     },
     {
       "id": "ctl-to-audit",
@@ -809,14 +827,6 @@
       "toSide": "top"
     },
     {
-      "id": "daemon-to-envelope",
-      "from": "daemon-supervisor",
-      "to": "m5-envelope",
-      "label": "週期取樣、磁碟與gate對帳",
-      "fromSide": "bottom",
-      "toSide": "top"
-    },
-    {
       "id": "daemon-to-github",
       "from": "daemon-supervisor",
       "to": "github-forge",
@@ -826,28 +836,46 @@
       "toSide": "bottom"
     },
     {
-      "id": "dispatch-to-state",
-      "from": "agent-dispatch",
-      "to": "state-audit",
-      "label": "4. 扣預留額度寫 ReadyJob",
-      "variant": "emphasis",
+      "id": "daemon-to-isolation",
+      "from": "daemon-supervisor",
+      "to": "job-isolation",
+      "label": "核對 launch gate 才啟動",
+      "variant": "security",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "id": "envelope-to-dispatch",
-      "from": "m5-envelope",
-      "to": "agent-dispatch",
-      "label": "gate停派",
+      "id": "daemon-to-monitor",
+      "from": "daemon-supervisor",
+      "to": "monitor-doctor",
+      "label": "啟動 Monitor 執行緒",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "daemon-to-state",
+      "from": "daemon-supervisor",
+      "to": "state-audit",
+      "label": "磁碟／probe 寫 gate，查 git_effects",
       "variant": "security",
       "fromSide": "left",
       "toSide": "right"
     },
     {
-      "id": "envelope-to-isolation",
+      "id": "dispatch-to-state",
+      "from": "agent-dispatch",
+      "to": "state-audit",
+      "label": "4. 查 dispatch_gates／扣預留寫 ReadyJob",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "envelope-to-state",
       "from": "m5-envelope",
-      "to": "job-isolation",
-      "label": "gate放行才准啟動 job",
+      "to": "state-audit",
+      "label": "寫 /proc/net 與評測 gate",
       "variant": "security",
       "fromSide": "bottom",
       "toSide": "top"
@@ -964,15 +992,15 @@
       "label": "唯讀快照",
       "variant": "dashed",
       "fromSide": "right",
-      "toSide": "left"
+      "toSide": "bottom"
     },
     {
       "id": "state-to-isolation",
       "from": "state-audit",
       "to": "job-isolation",
-      "label": "5. 領 ReadyJob",
+      "label": "5. 查 launch gate 領 ReadyJob",
       "variant": "emphasis",
-      "fromSide": "bottom",
+      "fromSide": "right",
       "toSide": "left"
     },
     {

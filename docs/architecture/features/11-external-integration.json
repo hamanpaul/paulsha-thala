@@ -94,8 +94,8 @@
     {
       "id": "agent-clis",
       "type": "external",
-      "label": "5 家 Agent CLI",
-      "sublabel": "claude／codex／copilot 等",
+      "label": "Agent CLI",
+      "sublabel": "支援 5 家（agy 選配）",
       "sources": [
         {
           "path": "crates/thala-daemon/harness/copilot.json",
@@ -200,7 +200,7 @@
       "from": "wrapper-adapter",
       "to": "agent-clis",
       "y": 580,
-      "label": "在租用 persona UID 下啟動 claude／codex／copilot／pi／agy 執行任務",
+      "label": "在租用 persona UID 下啟動容器內已安裝的目標 Agent CLI（agy 選配）",
       "variant": "default"
     },
     {

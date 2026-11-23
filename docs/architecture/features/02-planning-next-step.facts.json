@@ -5,7 +5,7 @@
     "id": "02-planning-next-step",
     "order": 2,
     "title": "規劃與下一步決策",
-    "summary": "Core loop 每輪讀 ClaimFacts，經 Decision 判斷層與 TaskClass 規則決定六大 Workflow、驗證 Persona×Skill、由 derive_next_step 推導本輪行動，並把關子單拆分授權與 FanIn 匯聚。"
+    "summary": "Core loop 每輪讀 ClaimFacts，依送件已綁定的六大 Workflow 驗證 Persona×Skill、傳入 DeterministicFallback 經 derive_next_step 推導本輪行動，並把關子單拆分授權與 FanIn 匯聚。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
@@ -14,7 +14,8 @@
   "diagram_type": "sequence",
   "scope": {
     "includes": [
-      "thala-core 每輪（run_tick）從 /state 載入完整 ClaimFacts，結合 Decision 判斷層（10 個 JudgmentPoint，含 TaskTypeAndDefaultWorkflow）與確定性規則 default_workflow(TaskClass)／RoutingOverride 對應六大 WorkflowKind（ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament、SatisfyUntilDone）。",
+      "thala-core 每輪（run_tick）從 /state 載入完整 ClaimFacts，依 claim 送件時已綁定的六大 WorkflowKind（ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament、SatisfyUntilDone）推導下一步（workflow.rs 另定義 TaskClass→default_workflow 與 RoutingOverride 契約，尚未接入 Core 正式執行路徑）。",
+      "Core 主線呼叫 derive_next_step 時固定傳入 DeterministicFallback（JudgmentPort 實作，固定回 Unavailable），由 judgment::promote 依 4 點確定性退路（Fallback）或 6 點無退路（AskMainAgent）分流；可抽換的 JudgmentProviderPort（外部 JEV）僅限於 shadow worker 旁路，不直接接入 Core。",
       "單拆分（CreateChildClaim）：父單 Workflow 宣告 children 且 Plan 對應子名稱時，父授權 child_claim_allowance 已涵蓋則自動建立確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留），未涵蓋則發出 AskMainAgent(ApproveChildClaim) 請 Owner 核准；非 SatisfyUntilDone 子單完工進 Waiting(ParentIntegration)，由父單 FanIn 匯聚並隨父單 merge 結案。",
       "Persona × Skill 組合：驗證 Plan 的 Stage 拓撲、三大 Persona（Planner／Builder／Reviewer）與 resolve_required_skills 技能雜湊，決定派發 ReadyJob、Waiting、Blocked、拆單、合併或 AskMainAgent。"
     ],
@@ -28,9 +29,9 @@
       "id": "core-loop",
       "label": "Core Loop",
       "type": "backend",
-      "sublabel": "6 大 Workflow 驅動",
+      "sublabel": "已綁定 6 Workflow 驅動",
       "overview_component": "planning-next-step",
-      "responsibility": "thala-core 決策主迴圈：持有 core.lock，每輪對所有開放 claim 依六大 WorkflowKind 執行事實載入、純函數推導與分派動作。",
+      "responsibility": "thala-core 決策主迴圈：持有 core.lock，每輪對所有開放 claim 依送件時已綁定的六大 WorkflowKind 執行事實載入、傳入 DeterministicFallback 推導與分派動作。",
       "basis": "observed",
       "evidence": [
         {
@@ -41,18 +42,18 @@
           "claim": "WorkflowKind 列舉六大內建 workflow。"
         },
         {
-          "path": "crates/thala-domain/src/workflow.rs",
-          "line": 300,
-          "end_line": 329,
-          "excerpt_sha256": "bef3a23c6ae33a35f7ef5cb45cd998ad24a3ea63915f799e094fc083cb414866",
-          "claim": "TaskClass 經 default_workflow 與 RoutingOverride 對應六大 WorkflowKind。"
-        },
-        {
           "path": "crates/thala-daemon/src/core_loop.rs",
           "line": 357,
           "end_line": 410,
           "excerpt_sha256": "89502fcb2d7140b7a8d9740002164c2b916a7dd40db60a30d31bb38241235556",
           "claim": "run_tick 遍歷開放 claim 推進狀態。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 1315,
+          "end_line": 1326,
+          "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
+          "claim": "Core 主線固定傳入 DeterministicFallback 呼叫 derive_next_step。"
         }
       ]
     },
@@ -78,38 +79,6 @@
           "end_line": 215,
           "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
           "claim": "DispatchOutcome 記錄派工交易結果。"
-        }
-      ]
-    },
-    {
-      "id": "decision-judgment",
-      "label": "Decision 判斷層",
-      "type": "security",
-      "sublabel": "10 點三路分流",
-      "overview_component": "decision-judgment",
-      "responsibility": "thala 的 Decision 判斷層（可抽換 JudgmentProviderPort，目前外部 JEV 僅走 Shadow 旁路）：涵蓋 10 個 JudgmentPoint，其中 TaskTypeAndDefaultWorkflow、AgentModelSelection、ReviewFindingClassification、FailureClassification 四點具確定性規則退路，其餘未授權則走 AskMainAgent。",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-domain/src/judgment.rs",
-          "line": 12,
-          "end_line": 33,
-          "excerpt_sha256": "0aacf36ebf7c9130a8b8ef4c155291d7652bc154b0d83b8a23c17c31abf6a2f1",
-          "claim": "JudgmentPoint 定義十類決策點與 QualificationKey。"
-        },
-        {
-          "path": "crates/thala-domain/src/judgment.rs",
-          "line": 96,
-          "end_line": 128,
-          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
-          "claim": "promote 分三路（Adopted／Fallback／AskMainAgent）並定義 4 點確定性退路。"
-        },
-        {
-          "path": "crates/thala-domain/src/workflow.rs",
-          "line": 300,
-          "end_line": 329,
-          "excerpt_sha256": "bef3a23c6ae33a35f7ef5cb45cd998ad24a3ea63915f799e094fc083cb414866",
-          "claim": "default_workflow 與 route 定義 TaskClass 到 WorkflowKind 的確定性映射。"
         }
       ]
     },
@@ -151,7 +120,7 @@
       "type": "backend",
       "sublabel": "derive_next_step 純函數",
       "overview_component": "planning-next-step",
-      "responsibility": "無副作用的領域決策核心：依 Workflow 狀態與 ClaimFacts 推導可執行動作與等待／阻擋狀態（ReadyJob／Waiting／Blocked／CreateChildClaim／GitOperation／AskMainAgent）。",
+      "responsibility": "無副作用的領域決策核心：依已綁定 Workflow 狀態、ClaimFacts 與 JudgmentPort（目前傳入 DeterministicFallback）推導可執行動作與等待／阻擋狀態（ReadyJob／Waiting／Blocked／CreateChildClaim／GitOperation／AskMainAgent）。",
       "basis": "observed",
       "evidence": [
         {
@@ -167,6 +136,38 @@
           "end_line": 2113,
           "excerpt_sha256": "dfc2263bf0741ad27e8ad85e9ac2e62716f30235b3992c42c20e8ef2549d90ef",
           "claim": "derive_next_step 依 ClaimFacts 與 ports 推導本輪動作。"
+        }
+      ]
+    },
+    {
+      "id": "decision-judgment",
+      "label": "Decision 判斷層",
+      "type": "security",
+      "sublabel": "promote 三路／退路契約",
+      "overview_component": "decision-judgment",
+      "responsibility": "領域判斷契約（JudgmentPoint 10 點）：Core 主線經 JudgmentPort（目前固定為 DeterministicFallback）交 judgment::promote 依 4 點確定性退路或 6 點無退路分流；可抽換的 JudgmentProviderPort（外部 JEV）僅限 shadow worker 旁路，不直接接入 Core。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 12,
+          "end_line": 33,
+          "excerpt_sha256": "0aacf36ebf7c9130a8b8ef4c155291d7652bc154b0d83b8a23c17c31abf6a2f1",
+          "claim": "JudgmentPoint 定義十類決策點與 QualificationKey。"
+        },
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 128,
+          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
+          "claim": "promote 分三路（Adopted／Fallback／AskMainAgent）並定義 4 點確定性退路。"
+        },
+        {
+          "path": "crates/thala-daemon/src/judgment_provider/mod.rs",
+          "line": 35,
+          "end_line": 55,
+          "excerpt_sha256": "3ef5a3852f9b85613835b9264aa1e9796470ae62897d76d20154d815f28adf69",
+          "claim": "JudgmentProviderPort 明確僅限於 shadow worker，非 Core 使用的 JudgmentPort。"
         }
       ]
     },
@@ -209,7 +210,7 @@
       "from": "core-loop",
       "to": "facts-loader",
       "label": "每輪 tick 載入開放 claim 的 ClaimFacts",
-      "phase": "1. 讀取事實與 Workflow／Decision 判斷",
+      "phase": "1. 讀取事實與既有綁定 Workflow",
       "basis": "observed",
       "evidence": [
         {
@@ -226,8 +227,8 @@
       "id": "s02-return-facts",
       "from": "facts-loader",
       "to": "core-loop",
-      "label": "回傳 ClaimFacts 與綁定 Workflow",
-      "phase": "1. 讀取事實與 Workflow／Decision 判斷",
+      "label": "回傳 ClaimFacts 與送件已綁定 Workflow",
+      "phase": "1. 讀取事實與既有綁定 Workflow",
       "basis": "observed",
       "evidence": [
         {
@@ -238,56 +239,14 @@
           "claim": "回傳組裝完成的 ClaimFacts。"
         }
       ],
-      "note": "含 Spec、Authorization、Workflow、Plan、子單、Evidence、Budget"
+      "note": "含 Spec、Authorization、已綁定 WorkflowKind、Plan、子單、Evidence、Budget"
     },
     {
-      "id": "s03-workflow-judgment",
-      "from": "core-loop",
-      "to": "decision-judgment",
-      "label": "評估決策點與六大 Workflow 判斷規則",
-      "phase": "1. 讀取事實與 Workflow／Decision 判斷",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-domain/src/workflow.rs",
-          "line": 300,
-          "end_line": 329,
-          "excerpt_sha256": "bef3a23c6ae33a35f7ef5cb45cd998ad24a3ea63915f799e094fc083cb414866",
-          "claim": "TaskClass 經 default_workflow 與 RoutingOverride 對應六大 WorkflowKind。"
-        },
-        {
-          "path": "crates/thala-domain/src/judgment.rs",
-          "line": 96,
-          "end_line": 128,
-          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
-          "claim": "TaskTypeAndDefaultWorkflow 等 4 點具確定性規則退路，未授權採納時退回 Fallback。"
-        }
-      ],
-      "condition": "TaskTypeAndDefaultWorkflow 等 4 點具確定性退路；未授權採納時退回 default_workflow 規則"
-    },
-    {
-      "id": "s04-judgment-outcome",
-      "from": "decision-judgment",
-      "to": "next-step-engine",
-      "label": "送入 Adopted／Fallback／AskMainAgent 分流結果",
-      "phase": "2. 驗證 Persona × Skill 與推導行動",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-domain/src/judgment.rs",
-          "line": 96,
-          "end_line": 128,
-          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
-          "claim": "promote 輸出 Adopted、Fallback 或 AskMainAgent 供推導使用。"
-        }
-      ]
-    },
-    {
-      "id": "s05-check-plan",
+      "id": "s03-check-plan",
       "from": "core-loop",
       "to": "persona-skill",
       "label": "驗證 Plan 與 required_skills",
-      "phase": "2. 驗證 Persona × Skill 與推導行動",
+      "phase": "2. 驗證 Persona × Skill、決策退路與推導行動",
       "basis": "observed",
       "evidence": [
         {
@@ -307,11 +266,11 @@
       ]
     },
     {
-      "id": "s06-plan-verdict",
+      "id": "s04-plan-verdict",
       "from": "persona-skill",
       "to": "next-step-engine",
       "label": "傳入已驗證的 Stage、Persona 與 Skill 契約",
-      "phase": "2. 驗證 Persona × Skill 與推導行動",
+      "phase": "2. 驗證 Persona × Skill、決策退路與推導行動",
       "basis": "observed",
       "evidence": [
         {
@@ -325,13 +284,20 @@
       "condition": "若高風險或複審退回，觸發 PlanReview 或升級請求"
     },
     {
-      "id": "s07-derive-call",
+      "id": "s05-derive-call",
       "from": "core-loop",
       "to": "next-step-engine",
-      "label": "呼叫 derive_next_step 推導行動",
-      "phase": "2. 驗證 Persona × Skill 與推導行動",
+      "label": "傳入 DeterministicFallback 呼叫 derive_next_step",
+      "phase": "2. 驗證 Persona × Skill、決策退路與推導行動",
       "basis": "observed",
       "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 1315,
+          "end_line": 1326,
+          "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
+          "claim": "Core 呼叫 derive_next_step 並固定傳入 DeterministicFallback。"
+        },
         {
           "path": "crates/thala-domain/src/next_step.rs",
           "line": 2097,
@@ -342,11 +308,29 @@
       ]
     },
     {
-      "id": "s08-derive-result",
+      "id": "s06-promote-judgment",
+      "from": "next-step-engine",
+      "to": "decision-judgment",
+      "label": "遇決策點時經 promote 分流（4 點退路或 AskMainAgent）",
+      "phase": "2. 驗證 Persona × Skill、決策退路與推導行動",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 128,
+          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
+          "claim": "promote 依回覆與授權分流為 Adopted、Fallback 或 AskMainAgent。"
+        }
+      ],
+      "note": "DeterministicFallback 固定回 Unavailable；workflow.rs 的 TaskClass 映射尚未接入 Core 執行路徑"
+    },
+    {
+      "id": "s07-derive-result",
       "from": "next-step-engine",
       "to": "core-loop",
       "label": "回傳動作向量與等待／阻擋狀態",
-      "phase": "2. 驗證 Persona × Skill 與推導行動",
+      "phase": "2. 驗證 Persona × Skill、決策退路與推導行動",
       "basis": "observed",
       "evidence": [
         {
@@ -360,7 +344,7 @@
       "note": "NextAction：ReadyJob、Waiting、Blocked、CreateChildClaim、GitOperation、AskMainAgent"
     },
     {
-      "id": "s09-spawn-child",
+      "id": "s08-spawn-child",
       "from": "core-loop",
       "to": "child-splitter",
       "label": "核對拆單授權或提出 ApproveChildClaim",
@@ -385,7 +369,7 @@
       "condition": "父 child_claim_allowance 涵蓋才自動拆單（深度上限 1），否則請 Owner 核准"
     },
     {
-      "id": "s10-commit-step",
+      "id": "s09-commit-step",
       "from": "child-splitter",
       "to": "facts-loader",
       "label": "寫入子單與父 hold 預留（完工後 FanIn 匯聚）",
@@ -406,8 +390,8 @@
   "unknowns": [
     {
       "id": "branching-combinatorics",
-      "question": "derive_next_step 內部包含語意修復、衝突重同步與多輪複審等細部狀態分支，本頁呈現六大 Workflow 判斷、Decision 三路分流、拆單授權與 Persona×Skill 的主幹契約。",
-      "impact": "所有子單建立後同樣進入 SQLite /state 並由同一套 Core loop 推進，完工後以 FanIn 匯聚。"
+      "question": "workflow.rs 定義的 TaskClass→default_workflow 路由與 JudgmentPoint::TaskTypeAndDefaultWorkflow 尚未接入 Core 正式執行路徑；目前由送件端綁定 WorkflowKind，Core 主線固定傳入 DeterministicFallback。",
+      "impact": "外部 JEV 透過僅限 shadow worker 的 JudgmentProviderPort 作旁路校正，不影響本頁繪製的 Core 主線推導與 FanIn 拆單行為。"
     }
   ],
   "conflicts": []

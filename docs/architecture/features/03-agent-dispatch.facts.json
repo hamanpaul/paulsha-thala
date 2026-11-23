@@ -14,7 +14,7 @@
   "diagram_type": "sequence",
   "scope": {
     "includes": [
-      "定期探測容器內五家外部 CLI（claude、codex、copilot、pi、agy）可用模型與額度（DiscoveryPool）。",
+      "定期探測容器內支援的五家外部 CLI（claude、codex、copilot、pi，以及建置選配的 agy）可用模型與額度（DiscoveryPool）。",
       "派工前檢查持久 gate（DispatchGateReason：Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable），launch_allowed 只阻擋未關閉的非 IntakeClosed gate。",
       "依 builder／reviewer／adversary 角色與獨立性規則優先選用訂閱模型，耗盡時依授權進入 pi API fallback lane。"
     ],

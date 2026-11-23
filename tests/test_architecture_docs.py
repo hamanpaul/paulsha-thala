@@ -145,9 +145,16 @@ def test_thala_feature_overview_follows_domain_and_boundary_contracts():
     assert set(nodes) == expected_nodes
     for cid, node in nodes.items():
         assert node.get("sublabel") and len(node["sublabel"]) >= 8, cid
-    # 四個互斥的權限與環境邊界，涵蓋全部 21 個總覽節點
+    # 四個互斥的權限與環境邊界，涵蓋全部 22 個總覽節點，並明確鎖定關鍵權限歸屬
     bounds = {b["id"]: b for b in facts["boundaries"]}
     assert set(bounds) == {"host-external", "daemon-root-zone", "job-sandbox", "core-state-zone"}
+    assert "monitor-doctor" in bounds["daemon-root-zone"]["wraps"]
+    assert "monitor-doctor" not in bounds["core-state-zone"]["wraps"]
+    assert {"planning-next-step", "state-audit", "decision-judgment", "m5-envelope"}.issubset(
+        bounds["core-state-zone"]["wraps"]
+    )
+    assert "m5-envelope" not in bounds["daemon-root-zone"]["wraps"]
+    assert {"wrapper-sandbox", "external-agents", "review-gates"} == set(bounds["job-sandbox"]["wraps"])
     wrapped = [w for b in facts["boundaries"] for w in b["wraps"]]
     assert len(wrapped) == len(set(wrapped)) and set(wrapped) == set(nodes)
     assert [b["label"] for b in ir["boundaries"]] == [b["label"] for b in facts["boundaries"]]

@@ -21,10 +21,10 @@
       "html": "architecture.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "56f0e9d10972b74c6fe0c4d550da851dbdf7f867bb5d7b1c97386c57f5f763b0",
-        "ir": "27aed47388ffce999f835a36104f8902af02c5f34e23f41da36238e6ba8a6107",
-        "delivery": "b91fb2810ecfa3f8371e24bd52245cc3f6268fb82303584b8034b80ebbc2b870",
-        "html": "b9769bd197b731d161cbfbb61910f4d5a3a5fbb2d3b7493f51e06f96609a8fd8"
+        "facts": "cd5f7915df14ac4f85b9b95c1807c7482899a22e5a3302239a34c6d15a6cfaf4",
+        "ir": "14c9593e5e81f306dab06d24f8e3ee7071760bba96694d647ab42ad580e645c1",
+        "delivery": "7691fbe3a3b38c4f01424f2eb8ab1d87bc18f1b4aba30852f784c889da7a2ade",
+        "html": "396f3686342e603135d715e493bced5c6e55bce29f4cf95fb773b4bbd216da0e"
       }
     },
     "01-work-intake": {
@@ -49,10 +49,10 @@
       "html": "features/02-planning-next-step.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "e44e348ffa891a251ac6a4b5f7f5e26e0627c423b2b73c8effd235c42278fb9f",
-        "ir": "9a4821b19d7cb537ceb26ecc6a4553ea329e33fc908bad6a1910831b40f5eedf",
-        "delivery": "2516dc0503d12ae44df8e3365f7cdebc4dd4fe4737e6356d36804cfcf9a4e235",
-        "html": "f1d17b72a813bfac4a93c4e9e4c02e1210d8ad931391d88a6ac088db741b17ab"
+        "facts": "baed00d003f54a8ee0c7971e3047d75105a0675e9ef33f91582154f17c0860a9",
+        "ir": "9c38d065bf604f26f6bd0dfb18dffb73f4254d01b692ce1af4c13c2c2dddb836",
+        "delivery": "831372cdc4ad62a7609dd499a627fe3e533e2c640c14864143d2428c682fd3d8",
+        "html": "0b797a250f12003e2dc6241fe0e7a1aa7e0fa89a5d878b0847977a342a01f2a6"
       }
     },
     "03-agent-dispatch": {
@@ -63,7 +63,7 @@
       "html": "features/03-agent-dispatch.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "c44974743bd65279e2a7b993438432c99e1b54e01841eb8f972f8759f178c5f5",
+        "facts": "5752fd3b22d4457aa57d51117a5439e46495ec31ee2223dcb5c3643c8130577d",
         "ir": "26eeba3a5fa8f7fd6696158c6a46426e4759a2b79c9882732fa7179b4e231417",
         "delivery": "70010f83fc18fa6e48a8b7067c86898b6532de4de58f0c411c6b48b41b0bed47",
         "html": "73cad1d82159111b798481ebd25f54b4422a6aab976115d36c3e25e718cdc1d6"
@@ -133,10 +133,10 @@
       "html": "features/08-m5-trial.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "e68af2e5f3fca72f0edb3a62af61e394549ef16be33dcb249f669b34d7e2e5b2",
-        "ir": "16268b0d0c2412e805c05c1bb45bad6000023d383ce0c9e1a5722f7723b70717",
-        "delivery": "c1cef59101ab7366a0b1bc78dd1cd542bef6f9f4586dfe998eab2d69518867d7",
-        "html": "6d8d3f4b8826517b022e0befc81eff7fc257e4ad605aafabc213fec02c08400a"
+        "facts": "473b1171af30394963049690e6966f7c3466daa57a10294727dd0a873798d6e6",
+        "ir": "cc82ab7e2b08629cb631baad04297ffba98fbcd30889b8073afa9f54fe2a5eed",
+        "delivery": "b0bae6d81690ad8a27ba7d75af7e70932bc430aeb22c87e6e61b05ca0adc7716",
+        "html": "0ba4985f5c78ebe15e9b275ba4ba16dd8c66895fb77405ba5f87a4d1cea4df46"
       }
     },
     "09-container-ops": {
@@ -175,10 +175,10 @@
       "html": "features/11-external-integration.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "3e4ae34fe272b3f95d7688f0cdecb88a78b022d5f81edb61fbd346cc5c89e7aa",
-        "ir": "95caf3569c5b8bc262095948dcc7d8abe885ad0bad087ae40916470d9007de68",
-        "delivery": "4e63a92a6e50f79dabdcb4b974c1960ee4b9b0097442a400dec4194f60768dca",
-        "html": "69d136739d6679e7bb690087691b2c507b29afdf7b5e9bbadb1498a72583a00d"
+        "facts": "29f4a2706a6873c7e3bf2e3bd4b00bd0b0a5834b7fb281e5d59e422397b1647b",
+        "ir": "d810e22deb5241fd748dbc912b7ab7dcd12e62dbea64af2f35ddab2e290944a3",
+        "delivery": "7be2144c24ce0a8884401eeee83e5f1da6613d48dcd9beb0a84cc1b7be0e9996",
+        "html": "45b5d778411d6025f48090f22025dac9e31ee73feeefa4fd2fcc14176eca0ac5"
       }
     }
   }

@@ -15,7 +15,7 @@
   "scope": {
     "includes": [
       "安裝全系統唯一 active 的量測凍結（MeasurementFreezeRecord），鎖定路由版本、價格表、issue 名冊與對照組（pair-run）樣本。",
-      "試跑期間每輪監看帳戶用量包絡（trial_envelope）與對照組保留額度，並結合容器內 /proc/net 取樣與宿主機 conntrack＋tshark 外連擷取雜湊鏈。",
+      "試跑期間由 Core 主迴圈每輪監看帳戶用量包絡（trial_envelope）與對照組保留額度，並結合 egress_sampling=true 時 ≥2 秒節流之容器內 /proc/net 取樣與宿主機 conntrack＋tshark 外連擷取雜湊鏈。",
       "試跑完成時透過 m5-finalize.py 與 thala report 檢查 SHA-256 manifest 完整性，拒絕重複定稿，並產出定稿報告。"
     ],
     "excludes": [
@@ -79,7 +79,7 @@
       "type": "security",
       "sublabel": "trial_envelope::observe",
       "overview_component": "m5-envelope",
-      "responsibility": "每輪計算各帳戶用量水位與對照組（pair-run）保留額度；若超限或異常則自動開啟 IntakeClosed 與 Drain gate並暫停計時。",
+      "responsibility": "在 Core（core UID）呼叫鏈內每輪計算各帳戶用量水位與對照組（pair-run）保留額度；若超限或異常則自動開啟 IntakeClosed 與 Drain gate 並暫停計時。",
       "basis": "observed",
       "evidence": [
         {
@@ -104,7 +104,7 @@
       "type": "security",
       "sublabel": "/proc/net＋tshark 鏈",
       "overview_component": "container-ops",
-      "responsibility": "宿主機以 conntrack＋tshark 記錄外連封包雜湊鏈（capture-chain.py），容器內每 tick 取樣 /proc/net 並交叉核對白名單主機與擷取連續性。",
+      "responsibility": "宿主機以 conntrack＋tshark 記錄外連封包雜湊鏈（capture-chain.py），容器內由 Core 在 egress_sampling=true 時以 ≥2 秒節流取樣 /proc/net（不依賴 active freeze），並交叉核對白名單主機與擷取連續性。",
       "basis": "observed",
       "evidence": [
         {
@@ -238,7 +238,7 @@
       "id": "s04-capture-egress",
       "from": "host-m5-ctl",
       "to": "egress-sampler",
-      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，容器內每 tick 取樣 /proc/net",
+      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 以 ≥2 秒節流取樣 /proc/net",
       "phase": "2. 試跑期間包絡監看與外連封包擷取",
       "basis": "observed",
       "evidence": [
@@ -251,10 +251,10 @@
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 75,
-          "end_line": 125,
-          "excerpt_sha256": "128a7a51abbc786e8554c5421945a22a15417c3cddd468cacbd64208a1b4913b",
-          "claim": "容器內每輪取樣 /proc/net。"
+          "line": 185,
+          "end_line": 204,
+          "excerpt_sha256": "542640f188c4d8318dc1ae1a2c0326bbcd3f67dbe8149a13d8ed3ab07eab1e92",
+          "claim": "egress_sampling=true 時由 Core 節流每 ≥2 秒取樣 /proc/net。"
         }
       ]
     },

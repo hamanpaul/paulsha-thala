@@ -133,11 +133,11 @@
     },
     {
       "id": "agent-clis",
-      "label": "5 家 Agent CLI",
+      "label": "Agent CLI",
       "type": "external",
-      "sublabel": "claude／codex／copilot 等",
+      "sublabel": "支援 5 家（agy 選配）",
       "overview_component": "external-agents",
-      "responsibility": "容器內預先安裝的五家外部 AI Agent CLI 執行檔，在租用 persona UID 與 attempt worktree 下執行規劃、實作或審查任務。",
+      "responsibility": "容器內 /opt/harness/bin/ 支援五家外部 AI Agent CLI（claude、codex、copilot、pi、agy），實際安裝依映像建置輸入決定，其中 agy 為建置選配（prod 映像須提供 THALA_AGY_FILE 或 THALA_AGY_URL 並驗證 THALA_AGY_SHA256 才納入，兩者皆未提供則省略）；於租用 persona UID 與獨立 job HOME、attempt worktree 下執行規劃、實作或審查任務。",
       "basis": "observed",
       "evidence": [
         {
@@ -311,7 +311,7 @@
       "id": "s07-exec-agent-cli",
       "from": "wrapper-adapter",
       "to": "agent-clis",
-      "label": "在租用 persona UID 下啟動 claude／codex／copilot／pi／agy 執行任務",
+      "label": "在租用 persona UID 下啟動容器內已安裝的目標 Agent CLI（agy 選配）",
       "phase": "2. 五家外部 Agent CLI 契約載入與統一呼叫",
       "basis": "observed",
       "evidence": [

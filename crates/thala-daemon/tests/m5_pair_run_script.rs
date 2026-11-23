@@ -1,8 +1,9 @@
 //! WP6-18（F-BM9 腳本部分；§7.4 第 1～4 點，m5-owner-42 相鄰 issue 配對）：
 //! `thala_ctl_m5_pair_run` 的一次性容器主體。docker、gh 與 harness 都是 PATH 上的 stub；
 //! fake docker 記下每次 argv，並把 `docker run` 的容器內腳本在 host 上照跑——只把 `/scratch`
-//! 換成 bind 來源、GitHub URL 換成本機 bare repo、映像內的 harness 定義與版本檔換成 fixture——
-//! 藉此實跑 base clone、整合 gate 與 scratch merge。容器內實跑的同名驗收在 WP6-20。
+//! 換成 bind 來源、映像內的 harness 定義與版本檔換成 fixture。host 透過
+//! `THALA_M5_PAIR_SOURCE_URL` 從本機 bare repo 取得 base，容器只用已備妥的 `/scratch/repo`，
+//! 藉此實跑 host 準備、整合 gate 與 scratch merge。容器內實跑的同名驗收在 WP6-20。
 #![cfg(unix)]
 
 mod m5_pair_run_script {
@@ -66,8 +67,6 @@ if sub == "run":
     for arg in args[index + 3:]:
         if arg == "/scratch" or arg.startswith("/scratch/"):
             arg = src + arg[len("/scratch"):]
-        elif arg.startswith("https://github.com/"):
-            arg = os.environ["FAKE_ORIGIN"]
         elif arg.startswith("/usr/share/thala/harness/"):
             arg = os.path.join(os.environ["FAKE_HARNESS_DIR"], os.path.basename(arg))
         elif arg == "/opt/thala/harness-versions.json":
@@ -142,6 +141,8 @@ printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7,"ca
             .args(args)
             .env("HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .unwrap();
         assert!(
@@ -265,6 +266,7 @@ thala_ctl_m5_pair_run "$@""#,
                 )
                 .env("HOME", path)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .env("THALA_HOST_ROOT", path.join("host"))
                 .env("THALA_CONTAINER", "thala-runtime")
                 .env("GH_TOKEN", SECRET_GHP)
@@ -278,7 +280,7 @@ thala_ctl_m5_pair_run "$@""#,
                 .env("THALA_M5_THALA_RESERVE", "10")
                 .env("THALA_M5_CONTROL_RESERVE", "10")
                 .env("FAKE_IMAGE_TREE", &self.tree)
-                .env("FAKE_ORIGIN", path.join("origin.git"))
+                .env("THALA_M5_PAIR_SOURCE_URL", path.join("origin.git"))
                 .env("FAKE_HARNESS_DIR", harness_dir)
                 .env("FAKE_VERSIONS", path.join("versions.json"))
                 .env("FAKE_PROMPT_LOG", path.join("prompt.log"));
@@ -507,12 +509,14 @@ thala_ctl_m5 pair-run "$@""#;
         let script = &argv[image_at + 2];
         assert!(script.contains("scripts/gates.sh"), "{script}");
         assert!(script.contains(" merge "), "{script}");
+        assert!(!script.contains("git clone"), "{script}");
         for arg in argv {
             assert!(!arg.contains("push"), "argv 含 push：{arg}");
+            assert!(!arg.contains("https://github.com/"), "{arg}");
         }
-        assert!(
-            argv.iter()
-                .any(|arg| arg == "https://github.com/hamanpaul/paulsha-thala.git"),
+        assert_eq!(
+            &argv[image_at + 4..image_at + 6],
+            &["/scratch", "/scratch/repo"],
             "{argv:?}"
         );
         assert!(argv.iter().any(|arg| arg == &fixture.base), "{argv:?}");
@@ -953,7 +957,7 @@ exit 0
         fixture.assert_clean(&run);
     }
 
-    /// base_commit 的 tree 與 RC image 的 source tree 不符 → 容器內拒絕，不寫樣本。
+    /// 保留原驗收名稱；tree 不符改由 host prepare 回 3，完整入口回 REFUSED，不啟動容器。
     #[test]
     fn m5_pair_run_refuses_base_tree_mismatch_in_container() {
         let fixture = fixture();
@@ -967,15 +971,103 @@ exit 0
         );
         let next = git(&seed, fixture.path(), &["rev-parse", "HEAD"]);
         write_freeze(&fixture.evidence(), &next, &fixture.tree, "full");
+
+        // 單獨執行真正的 host prepare：tree 不符回 3，連 docker 的唯讀查詢也不得呼叫。
+        let prepared = Command::new("bash")
+            .args([
+                "-c",
+                r#"source "$1/m5-pair-run.sh"
+thala_ctl_m5_pair_run_prepare_source_repo "$2" "$3" "$4" "$5""#,
+                "prepare-mismatch",
+            ])
+            .arg(scripts_dir())
+            .arg(fixture.path().join("origin.git"))
+            .arg(fixture.path().join("prepare-repo"))
+            .args([&next, &fixture.tree])
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fixture.path().join("bin").display()),
+            )
+            .env("HOME", fixture.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("DOCKER_LOG", fixture.path().join("docker.log"))
+            .output()
+            .unwrap();
+        assert_eq!(prepared.status.code(), Some(3), "{prepared:?}");
+        assert!(fixture.docker_calls().is_empty());
+
+        // 完整入口先查 freeze/image/envelope；拒絕時只能有這些唯讀呼叫，不得 docker run。
         let run = fixture.run(CLAUDE_ARGS, &[]);
         assert_eq!(run.code, 3, "stdout={} stderr={}", run.stdout, run.stderr);
         assert!(first_line(&run).starts_with("REFUSED"), "{}", run.stdout);
-        assert_eq!(fixture.run_calls().len(), 1);
+        assert!(run
+            .stdout
+            .contains("base_commit 的 tree 與 RC image 的 source tree 不符"));
+        assert!(fixture.run_calls().is_empty());
         assert!(!fixture
             .evidence()
             .join(format!("control-group/{PAIR_NAME}.json"))
             .exists());
         fixture.assert_clean(&run);
+    }
+
+    /// 未設本機來源覆寫時，host git 仍收到固定的 GitHub URL；替身只記錄 argv，不連網。
+    #[test]
+    fn m5_pair_run_defaults_to_github_source_without_override() {
+        let fixture = fixture();
+        let git_log = fixture.path().join("git.log");
+        write_exe(
+            &fixture.path().join("bin/git"),
+            r#"#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["GIT_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+sys.exit(1)
+"#,
+        );
+        let output = Command::new("bash")
+            .args([
+                "-c",
+                r#"set -euo pipefail
+source "$1/m5-pair-run.sh"
+source_url="$(thala_ctl_m5_pair_run_source_url "$2")"
+thala_ctl_m5_pair_run_prepare_source_repo "$source_url" "$3" "$4" "$5""#,
+                "default-source",
+            ])
+            .arg(scripts_dir())
+            .arg(SOURCE_REPO)
+            .arg(fixture.path().join("prepare-repo"))
+            .args([&fixture.base, &fixture.tree])
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fixture.path().join("bin").display()),
+            )
+            .env("HOME", fixture.path())
+            .env("GIT_LOG", &git_log)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        let calls: Vec<Vec<String>> = fs::read_to_string(git_log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0],
+            vec![
+                "clone".to_owned(),
+                "--quiet".to_owned(),
+                "--no-checkout".to_owned(),
+                "--".to_owned(),
+                format!("https://github.com/{SOURCE_REPO}.git"),
+                fixture.path().join("prepare-repo").display().to_string(),
+            ]
+        );
+        assert!(fixture.docker_calls().is_empty());
     }
     /// C-04：first_review_passed 由參數明確給定，false 也照實寫入（不再固定 false）。
     #[test]

@@ -23,9 +23,18 @@ PY
 # 來源 URL：正式環境保留 https://github.com/<source_repo>.git；彩排可覆寫為本機 bare 替身。
 # 這個變數只影響 source URL，不影響 v7 command_map 的命令/旗標分類；它不是正式路由參數。
 thala_ctl_m5_pair_run_source_url() {
-  local source_repo="$1"
+  local source_repo="$1" source_path="${THALA_M5_PAIR_SOURCE_URL:-}"
   if [[ -n "${THALA_M5_PAIR_SOURCE_URL:-}" ]]; then
-    printf '%s\n' "$THALA_M5_PAIR_SOURCE_URL"
+    # 不回顯覆寫值，避免拒絕訊息洩漏憑證；只接受本機目錄或無 host 的 file:// URL。
+    case "$source_path" in
+      *@*) printf 'FAILED source 覆寫不得含認證資訊\n' >&2; return 4 ;;
+      file:///*) source_path="${source_path#file://}" ;;
+      *://*) printf 'FAILED source 覆寫只接受本機路徑或 file:// URL\n' >&2; return 4 ;;
+    esac
+    # 轉成絕對路徑，避免 git 把含冒號的相對路徑解釋為 SSH 或 remote helper。
+    source_path="$(cd -- "$source_path" 2>/dev/null && pwd -P)" \
+      || { printf 'FAILED source 覆寫不是本機目錄\n' >&2; return 4; }
+    printf '%s\n' "$source_path"
   else
     printf 'https://github.com/%s.git\n' "$source_repo"
   fi
@@ -598,6 +607,8 @@ thala_ctl_m5_pair_run() {
   mapfile -t frozen <<< "$frozen_out"
   ((${#frozen[@]} == 3)) || thala_ctl_failed "evidence 的 freeze.json 格式不符"
   local source_repo="${frozen[0]}" base_commit="${frozen[1]}" route="${frozen[2]}"
+  local source_url=""
+  source_url="$(thala_ctl_m5_pair_run_source_url "$source_repo")" || return 4
   thala_ctl_m5_pair_run_route_ok "$route" "$harness/$model" \
     || thala_ctl_refused "${harness}/${model} 不在凍結路由（${route}）的 builder 內"
 
@@ -673,7 +684,6 @@ PY_ENVELOPE
   load_milli="$(python3 -I -c 'import sys; print(min(round(float(sys.argv[1]) * 1000), 4294967295))' "$load")"
 
   # 2. host 端先以 host 的 git 設定與憑證從來源 repo 取出 base_commit，放進 scratch；容器只用 /scratch/repo。
-  local source_url="$(thala_ctl_m5_pair_run_source_url "$source_repo")"
   if thala_ctl_m5_pair_run_prepare_source_repo "$source_url" "$scratch/repo" "$base_commit" "$tree"; then
     :
   else

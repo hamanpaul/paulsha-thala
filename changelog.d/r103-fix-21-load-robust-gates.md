@@ -5,3 +5,4 @@
   - `m5_fault_gate_regressions.py`：逐測試分類，成功路徑的等待放寬為 12 秒，逾時路徑保留短期限並讓替身永不完成；整套 284 tests 由 228 秒變 233 秒。
   - `m5_egr_capture_*`：以條件等待取代固定 sleep。
   - 驗證：2 顆 CPU＋2 個空轉程序下 JPV8 5/5、fault-gate 整套 2/2 通過；變異（worker 永久佔住寫鎖）使 JPV8 卡住逾時。
+- JPV8 在首次取樣前及每個 script tick 後，以完成輪數與已提交失敗呼叫的遞增同步 worker；60 秒只防卡死，不以牆鐘判定取樣有效。

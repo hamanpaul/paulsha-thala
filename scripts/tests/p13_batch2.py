@@ -104,14 +104,18 @@ printf '{"type":"result","result":"%s","num_turns":1,"usage":{"input_tokens":10,
             subprocess.check_call(['git', 'clone', '--bare', str(repo), str(bare)])
             scratch = root / 'scratch'
             scratch.mkdir()
-            env = dict(os.environ, THALA_M5_PAIR_SOURCE_URL=str(bare))
-            prepared = subprocess.check_output(['bash', '-c', f'''
+            for override in (str(bare), bare.as_uri()):
+                with self.subTest(override=override):
+                    env = dict(os.environ, THALA_M5_PAIR_SOURCE_URL=override)
+                    prepared = subprocess.check_output(['bash', '-c', f'''
+set -e
+source "{CTL}/common.sh"
 source "{CTL}/m5-pair-run.sh"
-THALA_M5_PAIR_SOURCE_URL="$THALA_M5_PAIR_SOURCE_URL"
-thala_ctl_m5_pair_run_prepare_source_repo "$THALA_M5_PAIR_SOURCE_URL" "{scratch}/repo" "{base}" "{tree}"
+source_url="$(thala_ctl_m5_pair_run_source_url owner/repo)"
+thala_ctl_m5_pair_run_prepare_source_repo "$source_url" "{scratch}/repo" "{base}" "{tree}"
 git -C "{scratch}/repo" rev-parse HEAD
 '''], env=env, text=True)
-            self.assertEqual(prepared.strip(), base)
+                    self.assertEqual(prepared.strip(), base)
             script = subprocess.check_output(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; declare -f thala_ctl_m5_pair_run_container_script'], env=env, text=True)
             self.assertNotIn('git clone', script)
             self.assertNotIn('https://github.com', script)
@@ -125,6 +129,63 @@ THALA_M5_PAIR_SOURCE_URL="$THALA_M5_PAIR_SOURCE_URL"
 thala_ctl_m5_pair_run_prepare_source_repo "$THALA_M5_PAIR_SOURCE_URL" "{scratch}/repo-bad" "{base}" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 '''], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 3)
+
+    def test_pair_run_rejects_network_and_authenticated_source_overrides_before_git(self):
+        for override in (
+            'https://user:fixture-secret@example.invalid/repo.git',
+            'https://example.invalid/repo.git',
+            'ssh://example.invalid/repo.git',
+            'user@example.invalid:repo.git',
+            '/tmp/local@repo.git',
+            'file:///tmp/local@repo.git',
+            'file://example.invalid/repo.git',
+            'ext::fixture-command',
+        ):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
+                marker = Path(tmp, 'git-called')
+                result = subprocess.run(['bash', '-c', f'''
+source "{CTL}/common.sh"
+source "{CTL}/m5-pair-run.sh"
+git() {{ touch "{marker}"; return 99; }}
+source_url="$(thala_ctl_m5_pair_run_source_url owner/repo)" || exit $?
+thala_ctl_m5_pair_run_prepare_source_repo "$source_url" "{tmp}/repo" base tree
+'''], env=dict(os.environ, THALA_M5_PAIR_SOURCE_URL=override), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertIn('FAILED', result.stdout + result.stderr)
+                self.assertNotIn(override, result.stdout + result.stderr)
+                self.assertFalse(marker.exists(), 'rejected override must never reach git')
+
+    def test_pair_run_default_source_is_fixed_github_url(self):
+        env = dict(os.environ)
+        env.pop('THALA_M5_PAIR_SOURCE_URL', None)
+        result = subprocess.check_output(['bash', '-c', f'''
+source "{CTL}/m5-pair-run.sh"
+thala_ctl_m5_pair_run_source_url owner/repo
+'''], env=env, text=True)
+        self.assertEqual(result.strip(), 'https://github.com/owner/repo.git')
+
+    def test_pair_run_propagates_source_override_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp, 'git-called')
+            env = dict(os.environ, THALA_HOST_ROOT=tmp, THALA_M5_EVIDENCE_DIR=tmp,
+                       THALA_M5_ENVELOPE_REMAINING='2', THALA_M5_THALA_RESERVE='1',
+                       THALA_M5_CONTROL_RESERVE='1',
+                       THALA_M5_PAIR_SOURCE_URL='https://example.invalid/repo.git')
+            result = subprocess.run(['bash', '-c', f'''
+source "{CTL}/common.sh"
+source "{CTL}/m5-pair-run.sh"
+thala_ctl_require() {{ :; }}
+thala_ctl_exec_raw() {{
+  printf '%s\\n' 'freeze={"a" * 64} rc_build_id={"b" * 64} trial_branch=trial inject_branch=inject evidence_branch=evidence installed_unix=1'
+}}
+thala_ctl_m5_pair_run_freeze() {{ printf '%s\\n' owner/repo '{"c" * 40}' full; }}
+git() {{ touch "{marker}"; return 99; }}
+thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --reviewer claude/claude-sonnet-5-5
+'''], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn('FAILED source 覆寫', result.stdout + result.stderr)
+            self.assertNotIn(env['THALA_M5_PAIR_SOURCE_URL'], result.stdout + result.stderr)
+            self.assertFalse(marker.exists())
 
     def record(self, root, passed=True):
         out, evidence = root / 'out', root / 'evidence'

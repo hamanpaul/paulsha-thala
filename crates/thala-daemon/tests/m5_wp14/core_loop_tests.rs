@@ -303,6 +303,43 @@ fn core_arm() -> CoreArm {
     }
 }
 
+#[test]
+fn m5_tick_timing_discards_previous_slow_max_for_fast_and_empty_rounds() {
+    let mut arm = core_arm();
+    // 注入上一個慢輪的最大值，避免以 sleep 或牆鐘門檻製造慢輪；本輪仍走實際 Core tick。
+    let previous_slow_ms = u64::MAX;
+    let slowest_claim_ms = Cell::new(previous_slow_ms);
+    run_tick_with_timing(
+        &arm.connection,
+        &arm.config,
+        "m5-tick-timing",
+        JobIsolation::UidSeparated,
+        &mut arm.fixture.cli,
+        &mut arm.tips,
+        &slowest_claim_ms,
+    )
+    .unwrap();
+    assert!(
+        slowest_claim_ms.get() < previous_slow_ms,
+        "快輪不得沿用上一個慢輪的最大值"
+    );
+
+    // 空輪也必須清除非零的前輪值，而非只有處理 claim 時才覆寫。
+    slowest_claim_ms.set(previous_slow_ms);
+    let empty = thala_store::connection::open_in_memory().unwrap();
+    run_tick_with_timing(
+        &empty,
+        &arm.config,
+        "m5-tick-timing",
+        JobIsolation::UidSeparated,
+        &mut arm.fixture.cli,
+        &mut arm.tips,
+        &slowest_claim_ms,
+    )
+    .unwrap();
+    assert_eq!(slowest_claim_ms.get(), 0, "空輪沒有 claim 耗時");
+}
+
 /// 所有 open claim 的 job，以 job ref 對應 job 的派工欄位。
 fn dispatched_jobs(connection: &Connection) -> BTreeMap<String, serde_json::Value> {
     let mut jobs = BTreeMap::new();
@@ -893,6 +930,34 @@ impl StressWorker {
         self.stop.store(true, Ordering::Release);
         self.handle.join().expect("stress worker panicked")
     }
+
+    /// 只以完成輪數與已提交的失敗呼叫判斷進度；期限僅防止 worker 卡死。
+    fn wait_for_progress(
+        &self,
+        connection: &Connection,
+        fake: &FakeJudgmentPort,
+        previous: (u64, usize),
+    ) -> (u64, usize) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let rounds = self.rounds.load(Ordering::Acquire);
+            let calls = thala_store::facts::load_judgment_provider_calls(connection)
+                .expect("load committed worker calls");
+            if rounds > previous.0 && calls.len() > previous.1 && fake.call_count() >= 1 {
+                assert!(calls
+                    .iter()
+                    .all(|call| call.outcome == JudgmentCallOutcomeKind::Unavailable));
+                return (rounds, calls.len());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker 60 秒內未推進（previous={previous:?}、rounds={rounds}、committed={}、calls={}）",
+                calls.len(),
+                fake.call_count()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 /// worker 寫入的 shadow 列數：每輪一筆輸入、一筆呼叫與一筆收斂結果。
@@ -1128,7 +1193,8 @@ fn jpv8_core_half() {
     let mut baseline = core_arm();
     let mut loaded = core_arm();
 
-    let (_fake, worker) = StressWorker::start(&loaded.db, loaded.claim.claim.id.clone());
+    let (fake, worker) = StressWorker::start(&loaded.db, loaded.claim.claim.id.clone());
+    let mut progress = worker.wait_for_progress(&loaded.connection, &fake, (0, 0));
 
     // 1) 同一腳本逐 tick 交錯：派工序列（含派工所在 tick，即以 tick 計的派工延遲）與推導完全相同。
     let mut baseline_records = Vec::new();
@@ -1141,6 +1207,8 @@ fn jpv8_core_half() {
             loaded_records.push(script_tick(&mut loaded, index));
             baseline_records.push(script_tick(&mut baseline, index));
         }
+        // 每個腳本 tick 之間都必須有新的已提交失敗，不能等取樣結束才補跑 worker。
+        progress = worker.wait_for_progress(&loaded.connection, &fake, progress);
     }
     assert_script_dispatches(&baseline_records);
     assert_eq!(
@@ -1233,26 +1301,14 @@ fn jpv8_core_half() {
     }
 
     {
-        let fake = _fake;
         // worker 確實一直失敗並寫入；連續 5 次失敗的 doctor 只報一次；Core 的 store 不因此多出判斷。
-        // R103（#21）：cohort gate 不跑牆鐘段，第 1 段很快結束；以事件等待 worker 跑滿輪數與失敗次數，
-        // 60 秒上限只用來防卡死，不是判定條件（CPU 被搶時 worker 只是慢，不會因此判失敗）。
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while (worker.rounds.load(Ordering::Acquire) as usize) < SCRIPT_TICKS
-            || fake.call_count() <= 5
-        {
-            assert!(
-                Instant::now() < deadline,
-                "worker 60 秒內未跑滿 {SCRIPT_TICKS} 輪（rounds={}、calls={}）",
-                worker.rounds.load(Ordering::Acquire),
-                fake.call_count()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let rounds = worker.rounds.load(Ordering::Acquire);
         let doctors = worker.stop();
         assert!(
-            rounds as usize >= SCRIPT_TICKS && fake.call_count() > 5,
+            progress.0 > SCRIPT_TICKS as u64
+                && progress.1 > SCRIPT_TICKS
+                && rounds >= progress.0
+                && fake.call_count() > 5,
             "{rounds}"
         );
         assert_eq!(

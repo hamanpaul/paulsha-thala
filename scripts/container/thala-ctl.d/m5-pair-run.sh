@@ -1,7 +1,8 @@
 # M5 pair-run 對照臂主體（規格 §7.4 第 1～4 點；r7 m5-owner-42：對照臂做配對表中的相鄰 issue）。
-# 對照臂不經 Thala、不入 SQLite、不吃 UID 租約：一次性容器以 RC image id 起，只掛 scratch；容器內從凍結
-# base_commit clone、跑 subagent、跑 base 釘住的同一整合 gate、在 scratch clone 本機 merge。scratch clone
-# 不留 remote，對受管 repo 與 GitHub 零寫入。m5.sh 已分派到 thala_ctl_m5_pair_run（出關整合修正包 C-04）。
+# 對照臂不經 Thala、不入 SQLite、不吃 UID 租約：一次性容器以 RC image id 起，只掛 scratch；host 端
+# 先用既有 git 憑證把凍結 base_commit 取到 scratch，容器只用 /scratch/repo 跑 subagent、跑 base 釘住的
+# 同一整合 gate、在 scratch clone 本機 merge。scratch clone 不留 remote，對受管 repo 與 GitHub 零寫入。
+# m5.sh 已分派到 thala_ctl_m5_pair_run（出關整合修正包 C-04）。
 
 # F-BM6：純判定（同一包絡單位的剩餘、Thala 臂估計、對照臂估計）。
 # Python 整數避免 shell 有號加法溢位；不讀狀態、不呼叫 docker、不啟動任一臂。
@@ -17,6 +18,17 @@ if max(remaining, thala, control) > 2**64 - 1 or remaining < thala + control:
     print("REFUSED：包絡剩餘不足兩臂估計")
     sys.exit(3)
 PY
+}
+
+# 來源 URL：正式環境保留 https://github.com/<source_repo>.git；彩排可覆寫為本機 bare 替身。
+# 這個變數只影響 source URL，不影響 v7 command_map 的命令/旗標分類；它不是正式路由參數。
+thala_ctl_m5_pair_run_source_url() {
+  local source_repo="$1"
+  if [[ -n "${THALA_M5_PAIR_SOURCE_URL:-}" ]]; then
+    printf '%s\n' "$THALA_M5_PAIR_SOURCE_URL"
+  else
+    printf 'https://github.com/%s.git\n' "$source_repo"
+  fi
 }
 
 # 凍結路由的 builder（同 cli_m5::trial_preflight::route_roster）；pi 只有 Vertex 的 gemini-4-argon。
@@ -96,6 +108,19 @@ print(route)
 PY
 }
 
+# host 端把 base_commit 內容放進 scratch：用 host 的 git 設定與憑證 clone/fetch，不把 token 傳入容器或 argv。
+# 只在彩排時覆寫 THALA_M5_PAIR_SOURCE_URL；正式環境不得設。
+thala_ctl_m5_pair_run_prepare_source_repo() {
+  local source_url="$1" repo_dir="$2" base_commit="$3" tree="$4"
+  rm -rf -- "$repo_dir"
+  git clone --quiet --no-checkout -- "$source_url" "$repo_dir" || return 4
+  git -C "$repo_dir" fetch --quiet origin "$base_commit" || return 4
+  git -C "$repo_dir" checkout --quiet --detach "$base_commit" || return 4
+  [[ "$(git -C "$repo_dir" rev-parse "$base_commit^{tree}")" == "$tree" ]] || return 3
+  git -C "$repo_dir" remote remove origin || true
+  return 0
+}
+
 # gh issue view 的 JSON → subagent 的任務文字（只取 title、body）。
 thala_ctl_m5_pair_run_prompt() {
   python3 -I - "$@" <<'PY'
@@ -115,25 +140,25 @@ with open(dest, "w", encoding="utf-8") as handle:
 PY
 }
 
-# 容器內命令。參數：scratch、clone 來源、base、RC source tree、harness、model、merge strategy、
+# 容器內命令。參數：scratch、host 端已備妥的 repo 路徑、base、RC source tree、harness、model、merge strategy、
 # 映像內 harness 定義、harness 版本檔、pi provider。退出 3＝base 與 RC image 不符，4＝基礎設施失敗。
+# repo 已在 host 端以既有 git 憑證準備好，容器只使用 /scratch 內的工作樹，不再連 GitHub。
 thala_ctl_m5_pair_run_container_script() {
   cat <<'SH'
 set -euo pipefail
-scratch="$1" source_url="$2" base="$3" tree="$4" harness="$5" model="$6" strategy="$7"
+scratch="$1" repo="$2" base="$3" tree="$4" harness="$5" model="$6" strategy="$7"
 definition="$8" versions="$9" provider="${10}" reviewer_model="${11}"
-repo="$scratch/repo" out="$scratch/out"
+out="$scratch/out"
 export HOME="$scratch/home" GIT_TERMINAL_PROMPT=0
 export GIT_AUTHOR_NAME=thala-m5-control GIT_AUTHOR_EMAIL=m5-control@thala.invalid
 export GIT_COMMITTER_NAME=thala-m5-control GIT_COMMITTER_EMAIL=m5-control@thala.invalid
 mkdir -p "$out" "$scratch/skills"
 
-# 1. 從凍結 base_commit clone；base 的 tree 必須等於 RC image 的 source tree（同凍結 (i)）。
-git clone --quiet --no-checkout -- "$source_url" "$repo" || exit 4
+# 1. repo 已由 host 端準備好；base 的 tree 必須等於 RC image 的 source tree（同凍結 (i)）。
 git -C "$repo" checkout --quiet --detach "$base" || exit 4
 [[ "$(git -C "$repo" rev-parse "$base^{tree}")" == "$tree" ]] || exit 3
 # 不留 remote：scratch clone 無處可寫回，也不 fetch 回受管 repo。
-git -C "$repo" remote remove origin
+git -C "$repo" remote remove origin || true
 # 整合 gate 定義釘在 base；subagent 改工作分支上的副本不影響判定。
 git -C "$repo" show "$base:scripts/gates.sh" > "$scratch/gate.sh" || exit 4
 version="$(python3 -I - "$versions" "$harness" <<'PY'
@@ -472,6 +497,7 @@ thala_ctl_m5_pair_run() {
     case "$1" in
       -h | --help)
         printf 'OK m5 pair-run --issue N [--pair-of M] --harness H --model M --reviewer H/M [--merge-strategy merge_commit|squash|rebase]\n'
+        printf 'NOTE: THALA_M5_PAIR_SOURCE_URL 是彩排專用覆寫，正式環境不可設；它不影響 v7 command_map 的命令/旗標分類。\n'
         return 0
         ;;
       --issue | --pair-of | --harness | --model | --merge-strategy | --reviewer | --first-review-passed)
@@ -646,7 +672,19 @@ PY_ENVELOPE
   [[ "$load" =~ ^[0-9]+(\.[0-9]+)?$ ]] || thala_ctl_failed "讀不到 /proc/loadavg"
   load_milli="$(python3 -I -c 'import sys; print(min(round(float(sys.argv[1]) * 1000), 4294967295))' "$load")"
 
-  # 2. 一次性容器：只掛 scratch；不掛受管 repo、state 或其他 volume。
+  # 2. host 端先以 host 的 git 設定與憑證從來源 repo 取出 base_commit，放進 scratch；容器只用 /scratch/repo。
+  local source_url="$(thala_ctl_m5_pair_run_source_url "$source_repo")"
+  if thala_ctl_m5_pair_run_prepare_source_repo "$source_url" "$scratch/repo" "$base_commit" "$tree"; then
+    :
+  else
+    local prepare_rc=$?
+    case "$prepare_rc" in
+      3) thala_ctl_refused "base_commit 的 tree 與 RC image 的 source tree 不符" ;;
+      *) thala_ctl_failed "host 端取得 base_commit 失敗" ;;
+    esac
+  fi
+
+  # 3. 一次性容器：只掛 scratch；不掛受管 repo、state 或其他 volume。
   local provider=""
   [[ "$harness" != pi ]] || provider=google-vertex
   local -a run_args=(
@@ -669,7 +707,7 @@ PY_ENVELOPE
   fi
   run_args+=(
     "$image" -c "$(thala_ctl_m5_pair_run_container_script)" thala-m5-pair-run
-    /scratch "https://github.com/${source_repo}.git" "$base_commit" "$tree" "$harness" "$model" "$strategy"
+    /scratch /scratch/repo "$base_commit" "$tree" "$harness" "$model" "$strategy"
     "/usr/share/thala/harness/${harness}.json" /opt/thala/harness-versions.json "$provider" "${reviewer#*/}"
   )
   local started="" finished="" run_rc=0

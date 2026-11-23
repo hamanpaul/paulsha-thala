@@ -1,5 +1,6 @@
 """P13 host regressions; shell functions only, no Docker client or credentials."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -83,6 +84,47 @@ printf '{"type":"result","result":"%s","num_turns":1,"usage":{"input_tokens":10,
             self.assertTrue(review['passed'])
             self.assertEqual(review['candidate_commit'], review['reviewed_commit'])
             self.assertGreaterEqual(review['finished_unix'], review['started_unix'])
+
+    def test_pair_run_prepares_host_repo_and_rejects_tree_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / 'source'
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+            subprocess.check_call(['git', '-C', str(repo), 'init', '-q'])
+            subprocess.check_call(['git', '-C', str(repo), 'config', 'user.email', 'fixture@example.invalid'])
+            subprocess.check_call(['git', '-C', str(repo), 'config', 'user.name', 'fixture'])
+            (repo / 'README.md').write_text('base\n')
+            subprocess.check_call(['git', '-C', str(repo), 'add', 'README.md'])
+            subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'base'])
+            base = git('rev-parse', 'HEAD')
+            tree = git('rev-parse', 'HEAD^{tree}')
+            bare = root / 'source.git'
+            subprocess.check_call(['git', 'clone', '--bare', str(repo), str(bare)])
+            scratch = root / 'scratch'
+            scratch.mkdir()
+            env = dict(os.environ, THALA_M5_PAIR_SOURCE_URL=str(bare))
+            prepared = subprocess.check_output(['bash', '-c', f'''
+source "{CTL}/m5-pair-run.sh"
+THALA_M5_PAIR_SOURCE_URL="$THALA_M5_PAIR_SOURCE_URL"
+thala_ctl_m5_pair_run_prepare_source_repo "$THALA_M5_PAIR_SOURCE_URL" "{scratch}/repo" "{base}" "{tree}"
+git -C "{scratch}/repo" rev-parse HEAD
+'''], env=env, text=True)
+            self.assertEqual(prepared.strip(), base)
+            script = subprocess.check_output(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; declare -f thala_ctl_m5_pair_run_container_script'], env=env, text=True)
+            self.assertNotIn('git clone', script)
+            self.assertNotIn('https://github.com', script)
+            # R103-F5：容器內 scratch 掛在 /scratch，傳給容器腳本的 repo 必須是容器內路徑，不是 host 路徑
+            caller = subprocess.check_output(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; declare -f thala_ctl_m5_pair_run'], env=env, text=True)
+            self.assertIn('/scratch /scratch/repo "$base_commit"', caller)
+            self.assertNotIn('/scratch "$scratch/repo"', caller)
+            result = subprocess.run(['bash', '-c', f'''
+source "{CTL}/m5-pair-run.sh"
+THALA_M5_PAIR_SOURCE_URL="$THALA_M5_PAIR_SOURCE_URL"
+thala_ctl_m5_pair_run_prepare_source_repo "$THALA_M5_PAIR_SOURCE_URL" "{scratch}/repo-bad" "{base}" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+'''], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 3)
 
     def record(self, root, passed=True):
         out, evidence = root / 'out', root / 'evidence'

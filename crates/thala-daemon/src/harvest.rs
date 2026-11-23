@@ -852,13 +852,14 @@ fn builder_candidate_lineage(
         .ship_candidates
         .iter()
         .find(|ship| &ship.id == ship_candidate_id)?;
+    let parent = Some(ship.source.clone());
     if ship.conflict.is_some() {
         facts
             .candidates
             .iter()
             .any(|candidate| candidate.id == ship.source)
             .then(|| Lineage {
-                parent: Some(ship.source.clone()),
+                parent: parent.clone(),
                 origin: CandidateOrigin::ConflictResolution {
                     from: ship.source.clone(),
                     ship_candidate: ship.id.clone(),
@@ -866,7 +867,7 @@ fn builder_candidate_lineage(
             })
     } else {
         Some(Lineage {
-            parent: None,
+            parent,
             origin: CandidateOrigin::JobOutput(job.clone()),
         })
     }
@@ -7792,3 +7793,7 @@ pub(crate) use throttle::{
 
 #[cfg(all(test, unix))]
 pub(crate) use throttle::tests::{harvest_fixture, run_and_harvest_job, throttle_freeze};
+
+#[cfg(test)]
+#[path = "../tests/m5_r103_fix_lineage/harvest_lineage_tests.rs"]
+mod r103_lineage_tests;

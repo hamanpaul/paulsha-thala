@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- cohort gate 測試不再受主機 CPU 負載影響（#21）；integration 修補產生的候選可接續（R103-F3）；pair-run 由 host 端備妥私有 repo（R103-F5）；worktree 回收先輕量篩選、`slowest_claim_ms` 改為實際值（R103-TICK）。
+
 - JEV 判斷回覆在 proxy 事件寫入前完成時不再被誤判為格式錯誤（R103-JEV）。
 
 - 派工拒絕訊息寫明訂閱週額度低於保留門檻或並行 slot 已滿的實際數值（R102-F21）；git 歷史查詢逐筆容錯、診斷節流（R102-F20b）。

@@ -130,6 +130,25 @@ thala_ctl_m5_pair_run_prepare_source_repo() {
   return 0
 }
 
+# 一次性容器以 host uid 執行；正式 job 的 uid 都在 image 的 passwd 內，host uid 不在時，測試子行程在
+# 沒有 HOME 的環境下無法解析家目錄（R104-PE）。取 image 原檔，缺這個 uid／gid 才補一行，再唯讀掛入；
+# 檔案放在 scratch 之外，容器內的 subagent 改不到。
+thala_ctl_m5_pair_run_account_files() {
+  local image="$1" dir="$2" uid="" gid=""
+  uid="$(id -u)" gid="$(id -g)"
+  mkdir -p "$dir" || return 4
+  docker run --rm --network none --entrypoint cat "$image" /etc/passwd > "$dir/passwd" || return 4
+  docker run --rm --network none --entrypoint cat "$image" /etc/group > "$dir/group" || return 4
+  awk -F: -v id="$uid" '$3 == id { found = 1 } END { exit !found }' "$dir/passwd" \
+    || printf 'thala-m5-control:x:%s:%s:thala m5 control arm:/scratch/home:/bin/bash\n' "$uid" "$gid" >> "$dir/passwd" \
+    || return 4
+  awk -F: -v id="$gid" '$3 == id { found = 1 } END { exit !found }' "$dir/group" \
+    || printf 'thala-m5-control:x:%s:\n' "$gid" >> "$dir/group" \
+    || return 4
+  chmod 0644 "$dir/passwd" "$dir/group" || return 4
+  return 0
+}
+
 # gh issue view 的 JSON → subagent 的任務文字（只取 title、body）。
 thala_ctl_m5_pair_run_prompt() {
   python3 -I - "$@" <<'PY'
@@ -156,9 +175,25 @@ thala_ctl_m5_pair_run_container_script() {
   cat <<'SH'
 set -euo pipefail
 scratch="$1" repo="$2" base="$3" tree="$4" harness="$5" model="$6" strategy="$7"
-definition="$8" versions="$9" provider="${10}" reviewer_model="${11}"
+definition="$8" versions="$9" provider="${10}" reviewer_model="${11}" cargo_vendor="${12}"
 out="$scratch/out"
 export HOME="$scratch/home" GIT_TERMINAL_PROMPT=0
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+# Cargo 環境比照正式 job（wrapper 的 configure_cargo_vendor）：每次執行自己的 CARGO_HOME，只放指向
+# image vendor 目錄的離線設定。image 內的 /opt/rust/cargo 唯讀，不能當 CARGO_HOME（R104-PE）。
+[[ -d "$cargo_vendor" ]] || exit 4
+export CARGO_HOME="$scratch/cargo-home"
+mkdir -p "$CARGO_HOME"
+configure_cargo_vendor() {
+  python3 -I - "$CARGO_HOME/config.toml" "$cargo_vendor" <<'PY'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    handle.write('[source.crates-io]\nreplace-with = "thala-vendored"\n\n'
+                 '[source.thala-vendored]\ndirectory = ' + json.dumps(sys.argv[2], ensure_ascii=False) +
+                 '\n\n[net]\noffline = true\n')
+PY
+}
+configure_cargo_vendor || exit 4
 export GIT_AUTHOR_NAME=thala-m5-control GIT_AUTHOR_EMAIL=m5-control@thala.invalid
 export GIT_COMMITTER_NAME=thala-m5-control GIT_COMMITTER_EMAIL=m5-control@thala.invalid
 mkdir -p "$out" "$scratch/skills"
@@ -168,8 +203,27 @@ git -C "$repo" checkout --quiet --detach "$base" || exit 4
 [[ "$(git -C "$repo" rev-parse "$base^{tree}")" == "$tree" ]] || exit 3
 # 不留 remote：scratch clone 無處可寫回，也不 fetch 回受管 repo。
 git -C "$repo" remote remove origin || true
-# 整合 gate 定義釘在 base；subagent 改工作分支上的副本不影響判定。
-git -C "$repo" show "$base:scripts/gates.sh" > "$scratch/gate.sh" || exit 4
+# 整合 gate 定義在 builder 前從 base 讀入 shell 陣列；不把可執行內容寫進 scratch。
+# Python 在完成驗證前不輸出；git 或解析失敗一律退出 4。
+gate_definition="$(git --no-replace-objects -C "$repo" show "$base:.thala/gates/integration.json")" || exit 4
+mapfile -d '' -t gate_argv < <(
+  printf '%s' "$gate_definition" | python3 -I -c '
+import json, shlex, sys
+try:
+    data = json.load(sys.stdin)
+    if data["id"] != "integration" or data["required_environment"] != "runner=cargo-test":
+        sys.exit(4)
+    if not isinstance(data["how_to_execute"], str):
+        sys.exit(4)
+    argv = shlex.split(data["how_to_execute"])
+    if argv[:2] != ["cargo", "test"] or any("\0" in item for item in argv):
+        sys.exit(4)
+except (KeyError, TypeError, ValueError, AttributeError):
+    sys.exit(4)
+sys.stdout.write("\0".join(argv) + "\0")
+'
+)
+[[ "${#gate_argv[@]}" -ge 2 ]] || exit 4
 version="$(python3 -I - "$versions" "$harness" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
@@ -206,20 +260,24 @@ mode="${argv[0]}"
 argv=("${argv[@]:1}")
 harness_exit=0
 if [[ "$mode" == argv ]]; then
-  (cd "$repo" && "$harness" "${argv[@]}") < /dev/null > "$out/events.jsonl" 2> "$out/harness.stderr" || harness_exit=$?
+  (cd "$repo" && exec setsid "$harness" "${argv[@]}") < /dev/null > "$out/events.jsonl" 2> "$out/harness.stderr" &
 else
-  (cd "$repo" && "$harness" "${argv[@]}") < "$scratch/prompt.md" > "$out/events.jsonl" 2> "$out/harness.stderr" || harness_exit=$?
+  (cd "$repo" && exec setsid "$harness" "${argv[@]}") < "$scratch/prompt.md" > "$out/events.jsonl" 2> "$out/harness.stderr" &
 fi
+builder_pgid=$!
+wait "$builder_pgid" || harness_exit=$?
+# 只清除此 builder 的 process group；禁止波及 host 上其他 job。
+kill -KILL -- "-$builder_pgid" 2>/dev/null || true
 
 # 3. 整合 gate 與 4. scratch merge：以相同 strategy 合進停在 base 的 target，gate 不過就退回 base。
-git -C "$repo" add -A
-git -C "$repo" diff --cached --quiet || git -C "$repo" commit --quiet --no-verify -m "m5 control arm"
+git -c core.hooksPath=/dev/null -C "$repo" add -A
+git -c core.hooksPath=/dev/null -C "$repo" diff --cached --quiet || git -c core.hooksPath=/dev/null -C "$repo" commit --quiet --no-verify -m "m5 control arm"
 work="$(git -C "$repo" rev-parse HEAD)"
 changed=false mergeable=false gate=false merged=false lines=0 files=0
 if [[ "$work" != "$base" ]]; then
   changed=true
   # m5-size-1 的分層輸入：對照臂相對 base 的變更行數（新增＋刪除）與變更檔數；二進位檔只計檔數。
-  read -r lines files < <(git -C "$repo" diff --numstat "$base" "$work" | python3 -I -c '
+  read -r lines files < <(git -c core.hooksPath=/dev/null -C "$repo" diff --numstat "$base" "$work" | python3 -I -c '
 import sys
 lines = files = 0
 for row in sys.stdin:
@@ -230,25 +288,30 @@ for row in sys.stdin:
             lines += int(value)
 print(lines, files)
 ') || exit 4
-  git -C "$repo" checkout --quiet -B m5-control-target "$base"
+  git -c core.hooksPath=/dev/null -C "$repo" checkout --quiet -B m5-control-target "$base"
   case "$strategy" in
     merge_commit)
-      git -C "$repo" merge --quiet --no-ff --no-edit "$work" && mergeable=true
+      git -c core.hooksPath=/dev/null -C "$repo" merge --quiet --no-ff --no-edit "$work" && mergeable=true
       ;;
     squash)
-      git -C "$repo" merge --quiet --squash "$work" \
-        && git -C "$repo" commit --quiet --no-verify -m "m5 control arm (squash)" && mergeable=true
+      git -c core.hooksPath=/dev/null -C "$repo" merge --quiet --squash "$work" \
+        && git -c core.hooksPath=/dev/null -C "$repo" commit --quiet --no-verify -m "m5 control arm (squash)" && mergeable=true
       ;;
     rebase)
-      if git -C "$repo" rebase --quiet "$base" "$work"; then
+      if git -c core.hooksPath=/dev/null -C "$repo" rebase --quiet "$base" "$work"; then
         rebased="$(git -C "$repo" rev-parse HEAD)"
-        git -C "$repo" checkout --quiet -B m5-control-target "$base" \
-          && git -C "$repo" merge --quiet --ff-only "$rebased" && mergeable=true
+        git -c core.hooksPath=/dev/null -C "$repo" checkout --quiet -B m5-control-target "$base" \
+          && git -c core.hooksPath=/dev/null -C "$repo" merge --quiet --ff-only "$rebased" && mergeable=true
       fi
       ;;
   esac
   if [[ "$mergeable" == true ]]; then
-    if (cd "$repo" && bash "$scratch/gate.sh" "$repo" all) > "$out/gate.log" 2>&1; then
+    # builder 結束且殘留子行程已終止，才配置 gate 專用的新 Cargo home 與 target。
+    CARGO_HOME="$(mktemp -d "$scratch/gate-cargo-home.XXXXXX")" || exit 4
+    CARGO_TARGET_DIR="$(mktemp -d "$scratch/gate-target.XXXXXX")" || exit 4
+    export CARGO_HOME CARGO_TARGET_DIR
+    configure_cargo_vendor || exit 4
+    if (cd "$repo" && timeout 7200 "${gate_argv[@]}") > "$out/gate.log" 2>&1; then
       gate=true merged=true
     else
       : # Preserve the failed candidate and gate output for independent review.
@@ -261,7 +324,7 @@ fi
 candidate="$(git -C "$repo" rev-parse HEAD)"
 review_started="$(date +%s)"
 printf 'Review candidate %s against base %s. Do not modify files. Return only PASS or FAIL.\n' "$candidate" "$base" > "$scratch/review-prompt.md"
-git -C "$repo" diff "$base" HEAD >> "$scratch/review-prompt.md"
+git -c core.hooksPath=/dev/null -C "$repo" diff "$base" HEAD >> "$scratch/review-prompt.md"
 python3 -I - "$definition" claude "$reviewer_model" "$scratch/skills" "$provider" "$scratch/review-prompt.md" > "$scratch/argv" <<'PY' || exit 4
 import json, re, sys
 definition, harness, model, skills, provider, prompt_path = sys.argv[1:]
@@ -694,7 +757,9 @@ PY_ENVELOPE
     esac
   fi
 
-  # 3. 一次性容器：只掛 scratch；不掛受管 repo、state 或其他 volume。
+  # 3. 一次性容器：只掛 scratch（另唯讀掛帳號檔）；不掛受管 repo、state 或其他 volume。
+  thala_ctl_m5_pair_run_account_files "$image" "$work/etc" \
+    || thala_ctl_failed "無法由 RC image 取得帳號檔"
   local provider=""
   [[ "$harness" != pi ]] || provider=google-vertex
   local -a run_args=(
@@ -706,6 +771,8 @@ PY_ENVELOPE
     --cap-drop=ALL
     --security-opt no-new-privileges
     --mount "type=bind,src=${scratch},dst=/scratch"
+    --mount "type=bind,src=${work}/etc/passwd,dst=/etc/passwd,readonly"
+    --mount "type=bind,src=${work}/etc/group,dst=/etc/group,readonly"
     --workdir /scratch
   )
   if [[ -n "${THALA_DOCKER_NETWORK:-}" ]]; then
@@ -719,6 +786,7 @@ PY_ENVELOPE
     "$image" -c "$(thala_ctl_m5_pair_run_container_script)" thala-m5-pair-run
     /scratch /scratch/repo "$base_commit" "$tree" "$harness" "$model" "$strategy"
     "/usr/share/thala/harness/${harness}.json" /opt/thala/harness-versions.json "$provider" "${reviewer#*/}"
+    /opt/thala/cargo-vendor
   )
   local started="" finished="" run_rc=0
   started="$(date +%s)"

@@ -31,7 +31,7 @@ mod m5_pair_run_script {
     const HARNESS_VERSION: &str = "9.9.9-fixture";
 
     const DOCKER_STUB: &str = r#"#!/usr/bin/env python3
-import json, os, subprocess, sys
+import ctypes, json, os, subprocess, sys, threading
 args = sys.argv[1:]
 with open(os.environ["DOCKER_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
@@ -54,12 +54,23 @@ if sub == "image":
 if sub == "run":
     image = os.environ["THALA_M5_FROZEN_IMAGE"]
     index = args.index(image)
+    if "--entrypoint" in args[:index] and args[args.index("--entrypoint") + 1] == "cat":
+        # R104-PE：id 替身控制 host uid 是否已存在於 image。
+        files = {"/etc/passwd": "root:x:0:0:root:/root:/bin/bash\nthala-core:x:20000:20000::/nonexistent:/usr/sbin/nologin\n",
+                 "/etc/group": "root:x:0:\nthala-core:x:20000:\n"}
+        if args[index + 1:] and args[index + 1] in files:
+            sys.stdout.write(files[args[index + 1]])
+            sys.exit(0)
+        sys.exit(125)
     src = None
     for position, arg in enumerate(args[:index]):
         if arg == "--mount":
-            fields = dict(part.split("=", 1) for part in args[position + 1].split(","))
+            fields = dict(part.split("=", 1) if "=" in part else (part, "") for part in args[position + 1].split(","))
             if fields.get("dst") == "/scratch":
                 src = fields["src"]
+            elif fields.get("dst") in ("/etc/passwd", "/etc/group"):
+                with open(os.environ["DOCKER_LOG"] + "." + os.path.basename(fields["dst"]), "w") as copy:
+                    copy.write(json.dumps({"readonly": "readonly" in fields, "content": open(fields["src"]).read()}))
     if src is None or args[index + 1] != "-c":
         sys.exit(125)
     script = args[index + 2]
@@ -71,8 +82,36 @@ if sub == "run":
             arg = os.path.join(os.environ["FAKE_HARNESS_DIR"], os.path.basename(arg))
         elif arg == "/opt/thala/harness-versions.json":
             arg = os.environ["FAKE_VERSIONS"]
+        elif arg == "/opt/thala/cargo-vendor":
+            arg = os.environ["FAKE_CARGO_VENDOR"]
         rest.append(arg)
-    sys.exit(subprocess.run(["bash", "-c", script] + rest, cwd=src).returncode)
+    # Host 上沒有容器 init：用 subreaper 收割已知 fixture sleep，避免孤兒 zombie
+    # 讓 gate 的 kill(pid, 0) 誤判。只 wait 這個 pid，不掃描或終止其他行程。
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+        sys.exit(125)
+    stopped = threading.Event()
+    def reap_sleep():
+        while not stopped.wait(0.01):
+            try:
+                with open(os.environ["FAKE_PROMPT_LOG"] + ".child-pid") as handle:
+                    pid = int(handle.read())
+                os.waitpid(pid, os.WNOHANG)
+            except (OSError, ValueError):
+                pass
+    reaper = threading.Thread(target=reap_sleep)
+    reaper.start()
+    result = subprocess.run(["bash", "-c", script] + rest, cwd=src)
+    stopped.set()
+    reaper.join()
+    try:
+        with open(os.environ["FAKE_PROMPT_LOG"] + ".child-pid") as handle:
+            pid = int(handle.read())
+        if os.waitpid(pid, os.WNOHANG) == (0, 0):
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+    except (OSError, ValueError):
+        pass
+    sys.exit(result.returncode)
 sys.exit(1)
 "#;
 
@@ -85,7 +124,7 @@ fi
 exit 1
 "#;
 
-    // claude 的 stream-json：result 事件帶 usage。pass 做出 gate 要的檔；tamper 只改 gate 定義
+    // claude 的 stream-json：result 事件帶 usage。pass 做出 gate 要的檔；tamper 改 gate 定義與 Cargo config
     // 想讓自己過關。兩者都嘗試推送，必須因 scratch clone 沒有 remote 而失敗。
     const CLAUDE_STUB: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -96,10 +135,18 @@ fi
 cat > "${FAKE_PROMPT_LOG:?}"
 printf '%s\n' "$*" > "${FAKE_PROMPT_LOG}.argv"
 printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN:+token-env-set}" > "${FAKE_PROMPT_LOG}.env"
+{ printf '%s\n' "${CARGO_HOME:-unset}"; cat "${CARGO_HOME:-/nonexistent}/config.toml" 2>/dev/null || true; } > "${FAKE_PROMPT_LOG}.cargo"
+printf '%s\n' "${CARGO_INCREMENTAL:-unset}" "${CARGO_PROFILE_DEV_DEBUG:-unset}" "${CARGO_PROFILE_TEST_DEBUG:-unset}" > "${FAKE_PROMPT_LOG}.profiles"
+sleep 600 < /dev/null > /dev/null 2>&1 &
+printf '%s\n' "$!" > "${FAKE_PROMPT_LOG}.child-pid"
 printf '%s\n' '{"type":"system","subtype":"init","model":"claude-haiku-5-5"}'
 case "${FAKE_HARNESS_MODE:-pass}" in
   pass) printf 'done\n' > feature.txt ;;
-  tamper) printf '#!/usr/bin/env bash\nexit 0\n' > scripts/gates.sh; printf 'wrong\n' > other.txt ;;
+  tamper)
+    printf '{"id":"integration","required_environment":"runner=cargo-test","how_to_execute":"cargo test --tampered"}\n' > .thala/gates/integration.json
+    printf '\n[target.x86_64-unknown-linux-gnu]\nrunner = "/bin/true"\n' >> "$CARGO_HOME/config.toml"
+    printf 'wrong\n' > other.txt
+    ;;
 esac
 git add -A
 git commit -q -m "fixture control change"
@@ -109,8 +156,39 @@ fi
 printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2},"num_turns":1}'
 "#;
 
-    // base 上的整合 gate：要求 feature.txt；subagent 改工作分支上的副本不影響（gate 定義釘在 base）。
-    const GATE_SCRIPT: &str = "#!/usr/bin/env bash\nset -euo pipefail\n[[ \"${2:-}\" == all ]] || exit 2\ntest -f \"$1/feature.txt\"\n";
+    // 模擬 Cargo runner 被污染時的假綠；乾淨 config 必須真的檢查候選 feature.txt。
+    const CARGO_STUB: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+config = pathlib.Path(os.environ['CARGO_HOME'], 'config.toml').read_text()
+pid = int(pathlib.Path(os.environ['FAKE_PROMPT_LOG'] + '.child-pid').read_text())
+child_gone = False
+for _ in range(200):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        child_gone = True
+        break
+    time.sleep(0.01)
+record = dict(argv=sys.argv[1:], cargo_home=os.environ['CARGO_HOME'],
+              target=os.environ.get('CARGO_TARGET_DIR'), config=config, child_gone=child_gone,
+              profiles=[os.environ.get(key) for key in
+                        ('CARGO_INCREMENTAL', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG')])
+pathlib.Path(os.environ['FAKE_PROMPT_LOG'] + '.gate').write_text(json.dumps(record))
+assert child_gone, 'builder background child survived into gate'
+assert sys.argv[1] == 'test'
+sys.exit(0 if '--tampered' in sys.argv or 'runner = "/bin/true"' in config
+         or pathlib.Path('feature.txt').is_file() else 1)
+"#;
+
+    const ID_STUB: &str = r#"#!/bin/bash
+case "$1" in
+  -u) printf '%s\n' "${FAKE_UID:-31001}" ;;
+  -g) printf '%s\n' "${FAKE_GID:-31002}" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    const INTEGRATION_GATE: &str = include_str!("../../../.thala/gates/integration.json");
 
     struct Fixture {
         root: tempfile::TempDir,
@@ -171,6 +249,10 @@ printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7,"ca
     }
 
     fn fixture() -> Fixture {
+        fixture_with_gate(INTEGRATION_GATE)
+    }
+
+    fn fixture_with_gate(gate: &str) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         let bin = path.join("bin");
@@ -178,11 +260,13 @@ printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7,"ca
         write_exe(&bin.join("docker"), DOCKER_STUB);
         write_exe(&bin.join("gh"), GH_STUB);
         write_exe(&bin.join("claude"), CLAUDE_STUB);
+        write_exe(&bin.join("cargo"), CARGO_STUB);
+        write_exe(&bin.join("id"), ID_STUB);
 
         let seed = path.join("seed");
-        fs::create_dir_all(seed.join("scripts")).unwrap();
+        fs::create_dir_all(seed.join(".thala/gates")).unwrap();
         fs::write(seed.join("README.md"), "fixture\n").unwrap();
-        write_exe(&seed.join("scripts/gates.sh"), GATE_SCRIPT);
+        fs::write(seed.join(".thala/gates/integration.json"), gate).unwrap();
         git(&seed, path, &["init", "-q", "-b", "main"]);
         git(&seed, path, &["add", "-A"]);
         git(&seed, path, &["commit", "-q", "-m", "base"]);
@@ -201,7 +285,15 @@ printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7,"ca
             format!("{{\"claude\": \"{HARNESS_VERSION}\"}}\n"),
         )
         .unwrap();
+        fs::create_dir_all(path.join("cargo-vendor")).unwrap();
         Fixture { root, base, tree }
+    }
+
+    fn is_account_read(call: &[String]) -> bool {
+        call.first().map(String::as_str) == Some("run")
+            && call
+                .windows(2)
+                .any(|pair| pair[0] == "--entrypoint" && pair[1] == "cat")
     }
 
     fn write_freeze(evidence: &Path, base: &str, tree: &str, route: &str) {
@@ -283,6 +375,7 @@ thala_ctl_m5_pair_run "$@""#,
                 .env("THALA_M5_PAIR_SOURCE_URL", path.join("origin.git"))
                 .env("FAKE_HARNESS_DIR", harness_dir)
                 .env("FAKE_VERSIONS", path.join("versions.json"))
+                .env("FAKE_CARGO_VENDOR", path.join("cargo-vendor"))
                 .env("FAKE_PROMPT_LOG", path.join("prompt.log"));
             if evidence {
                 command.env("THALA_M5_EVIDENCE_DIR", self.evidence());
@@ -305,10 +398,19 @@ thala_ctl_m5_pair_run "$@""#,
                 .collect()
         }
 
+        /// 一次性容器的 `docker run`（不含 R104-PE 由 image 讀帳號檔的 `--entrypoint cat`）。
         fn run_calls(&self) -> Vec<Vec<String>> {
             self.docker_calls()
                 .into_iter()
                 .filter(|call| call.first().map(String::as_str) == Some("run"))
+                .filter(|call| !is_account_read(call))
+                .collect()
+        }
+
+        fn account_reads(&self) -> Vec<Vec<String>> {
+            self.docker_calls()
+                .into_iter()
+                .filter(|call| is_account_read(call))
                 .collect()
         }
 
@@ -330,6 +432,49 @@ thala_ctl_m5_pair_run "$@""#,
             )
             .unwrap();
             (sample, raw)
+        }
+
+        fn assert_gate_environment(&self) {
+            let builder = fs::read_to_string(self.path().join("prompt.log.cargo")).unwrap();
+            let (builder_home, config) = builder.split_once('\n').unwrap();
+            let gate: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(self.path().join("prompt.log.gate")).unwrap(),
+            )
+            .unwrap();
+            let scratch = Path::new(builder_home).parent().unwrap();
+            let gate_home = Path::new(gate["cargo_home"].as_str().unwrap());
+            let target = Path::new(gate["target"].as_str().unwrap());
+            assert_ne!(
+                gate_home,
+                Path::new(builder_home),
+                "gate 沿用 builder CARGO_HOME"
+            );
+            assert_eq!(gate_home.parent(), Some(scratch));
+            assert_eq!(target.parent(), Some(scratch));
+            assert_ne!(gate_home, target);
+            assert!(!target.starts_with(scratch.join("repo")));
+            assert_eq!(gate["config"], config);
+            assert_eq!(
+                config,
+                format!(
+                    "[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n",
+                    serde_json::to_string(&self.path().join("cargo-vendor")).unwrap()
+                )
+            );
+            assert_eq!(gate["profiles"], serde_json::json!(["0", "0", "0"]));
+            assert_eq!(
+                fs::read_to_string(self.path().join("prompt.log.profiles")).unwrap(),
+                "0\n0\n0\n"
+            );
+            assert_eq!(gate["child_gone"], true);
+            let definition: serde_json::Value = serde_json::from_str(INTEGRATION_GATE).unwrap();
+            let expected: Vec<_> = definition["how_to_execute"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .skip(1)
+                .collect();
+            assert_eq!(gate["argv"], serde_json::json!(expected));
         }
 
         /// 輸出不得含憑證值或任何絕對路徑（測試的 HOME、host root、evidence 都在 tempdir 下）。
@@ -478,11 +623,26 @@ thala_ctl_m5 pair-run "$@""#;
             .filter(|(_, arg)| arg.as_str() == "--mount")
             .map(|(index, _)| options[index + 1].clone())
             .collect();
-        assert_eq!(mounts.len(), 1, "{mounts:?}");
+        // 唯一可寫掛載是 scratch；另只有 R104-PE 的唯讀帳號檔，來源在 scratch 之外。
+        assert_eq!(mounts.len(), 3, "{mounts:?}");
         assert!(
             mounts[0].starts_with("type=bind,src=") && mounts[0].ends_with(",dst=/scratch"),
             "{mounts:?}"
         );
+        let scratch_src = mounts[0]
+            .strip_prefix("type=bind,src=")
+            .and_then(|rest| rest.strip_suffix(",dst=/scratch"))
+            .unwrap();
+        for (mount, dst) in mounts[1..].iter().zip(["/etc/passwd", "/etc/group"]) {
+            let src = mount
+                .strip_prefix("type=bind,src=")
+                .and_then(|rest| rest.strip_suffix(&format!(",dst={dst},readonly")))
+                .unwrap_or_else(|| panic!("{mounts:?}"));
+            assert!(
+                !src.starts_with(scratch_src),
+                "帳號檔不得在 scratch 內：{mounts:?}"
+            );
+        }
         for arg in options {
             assert!(
                 !matches!(
@@ -507,7 +667,9 @@ thala_ctl_m5 pair-run "$@""#;
         // 容器內命令：gate 與 scratch merge；任何地方都沒有推送。
         assert_eq!(argv[image_at + 1], "-c", "{argv:?}");
         let script = &argv[image_at + 2];
-        assert!(script.contains("scripts/gates.sh"), "{script}");
+        assert!(script.contains(".thala/gates/integration.json"), "{script}");
+        assert!(!script.contains("scripts/gates.sh"), "{script}");
+        assert!(!script.contains("gate.sh"), "{script}");
         assert!(script.contains(" merge "), "{script}");
         assert!(!script.contains("git clone"), "{script}");
         for arg in argv {
@@ -570,6 +732,7 @@ thala_ctl_m5 pair-run "$@""#;
         assert!(sample.integration_gate_passed);
         assert!(sample.mergeable);
         assert!(sample.scratch_merged);
+        fixture.assert_gate_environment();
         // C-04：token 與 requests 取自 raw 的 claude result 事件（規則同定稿的 parse_claude_stream_json）。
         assert_eq!(sample.usage_source, UsageSourceKind::HarnessEvents);
         assert_eq!(
@@ -627,6 +790,7 @@ thala_ctl_m5 pair-run "$@""#;
         assert!(sample.mergeable, "merge 本身乾淨");
         assert!(!sample.integration_gate_passed, "gate 定義釘在 base");
         assert!(!sample.scratch_merged, "gate 不過不得算 merge");
+        fixture.assert_gate_environment();
     }
 
     #[test]
@@ -1078,6 +1242,141 @@ thala_ctl_m5_pair_run_prepare_source_repo "$source_url" "$3" "$4" "$5""#,
         let (sample, _) = fixture.sample(PAIR_NAME);
         assert!(!sample.first_review_passed);
         assert_eq!(sample.reviewer.model, "claude-sonnet-5-5");
+    }
+
+    /// R104-PE：一次性容器的 Cargo 與帳號環境比照正式 job——CARGO_HOME 是本次 scratch 內、只含指向
+    /// image vendor 的離線設定（與 wrapper configure_cargo_vendor 逐字相同）；host uid 不在 image
+    /// passwd 時，由 image 原檔補一行並唯讀掛入 /etc/passwd、/etc/group。
+    #[test]
+    fn m5_pair_run_container_cargo_and_account_match_production_job() {
+        let fixture = fixture();
+        let run = fixture.run(CLAUDE_ARGS, &[]);
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        fixture.assert_clean(&run);
+
+        let cargo = fs::read_to_string(fixture.path().join("prompt.log.cargo")).unwrap();
+        let (home, config) = cargo.split_once('\n').unwrap();
+        assert!(home.ends_with("/scratch/cargo-home"), "{home}");
+        let vendor = fixture.path().join("cargo-vendor");
+        assert_eq!(
+            config,
+            format!(
+                "[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n",
+                serde_json::to_string(vendor.to_str().unwrap()).unwrap()
+            )
+        );
+
+        let reads = fixture.account_reads();
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        for (call, path) in reads.iter().zip(["/etc/passwd", "/etc/group"]) {
+            assert!(
+                call.windows(2)
+                    .any(|p| p[0] == "--network" && p[1] == "none"),
+                "{call:?}"
+            );
+            assert_eq!(
+                call[call.len() - 2..],
+                [RC_IMAGE.to_string(), path.to_string()]
+            );
+        }
+        let runs = fixture.run_calls();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        for dst in ["/etc/passwd", "/etc/group"] {
+            assert!(
+                runs[0]
+                    .windows(2)
+                    .any(|p| p[0] == "--mount" && p[1].ends_with(&format!(",dst={dst},readonly"))),
+                "{:?}",
+                runs[0]
+            );
+        }
+        let (uid, gid) = ("31001", "31002");
+        let passwd: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fixture.path().join("docker.log.passwd")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(passwd["readonly"], true);
+        let content = passwd["content"].as_str().unwrap();
+        assert!(
+            content.starts_with("root:x:0:0:root:/root:/bin/bash\n"),
+            "{content}"
+        );
+        assert!(
+            content.ends_with(&format!(
+                "thala-m5-control:x:{uid}:{gid}:thala m5 control arm:/scratch/home:/bin/bash\n"
+            )),
+            "{content}"
+        );
+        let group: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fixture.path().join("docker.log.group")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(group["readonly"], true);
+        assert!(
+            group["content"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("thala-m5-control:x:{gid}:\n")),
+            "{group}"
+        );
+    }
+
+    #[test]
+    fn m5_pair_run_existing_image_uid_gid_leave_account_files_unchanged() {
+        let fixture = fixture();
+        let run = fixture.run(CLAUDE_ARGS, &[("FAKE_UID", "0"), ("FAKE_GID", "0")]);
+        assert_eq!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        for (name, expected) in [
+            ("passwd", "root:x:0:0:root:/root:/bin/bash\nthala-core:x:20000:20000::/nonexistent:/usr/sbin/nologin\n"),
+            ("group", "root:x:0:\nthala-core:x:20000:\n"),
+        ] {
+            let record: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(fixture.path().join(format!("docker.log.{name}"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["content"], expected);
+            assert_eq!(record["readonly"], true);
+        }
+        fixture.assert_clean(&run);
+    }
+
+    #[test]
+    fn m5_pair_run_rejects_invalid_integration_gate_before_builder() {
+        for (field, value) in [
+            ("id", "unit"),
+            ("required_environment", "runner=shell"),
+            ("how_to_execute", "bash -c true"),
+            ("how_to_execute", "cargo check"),
+            ("how_to_execute", "cargo test 'unterminated"),
+            ("how_to_execute", ""),
+        ] {
+            let mut definition: serde_json::Value = serde_json::from_str(INTEGRATION_GATE).unwrap();
+            definition[field] = value.into();
+            let fixture = fixture_with_gate(&definition.to_string());
+            let run = fixture.run(CLAUDE_ARGS, &[]);
+            assert_eq!(
+                run.code, 4,
+                "{field}={value}: stdout={} stderr={}",
+                run.stdout, run.stderr
+            );
+            assert!(
+                !fixture.path().join("prompt.log").exists(),
+                "builder 已啟動"
+            );
+            fixture.assert_clean(&run);
+        }
+    }
+
+    /// R104-PE：image 沒有 vendor 目錄時不得退回唯讀或連網的 Cargo 設定；一次性容器以基礎設施失敗結束。
+    #[test]
+    fn m5_pair_run_fails_closed_without_image_cargo_vendor() {
+        let fixture = fixture();
+        fs::remove_dir(fixture.path().join("cargo-vendor")).unwrap();
+        let run = fixture.run(CLAUDE_ARGS, &[]);
+        assert_ne!(run.code, 0, "stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(first_line(&run).starts_with("FAILED"), "{}", run.stdout);
+        assert!(!fixture.path().join("prompt.log.cargo").exists());
+        fixture.assert_clean(&run);
     }
 
     const LONG_LIVED_TOKEN: &str = concat!("fixture-long-lived-", "token-value-0123456789");

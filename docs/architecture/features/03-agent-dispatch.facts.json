@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "03-agent-dispatch",
+    "order": 3,
+    "title": "Agent 選擇與派工",
+    "summary": "依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "定期探測容器內五家外部 CLI（claude、codex、copilot、pi、agy）可用模型與額度（DiscoveryPool）。",
+      "派工前檢查持久閘門（DispatchGateReason：Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable），launch_allowed 只阻擋未關閉的非 IntakeClosed 閘門。",
+      "依 builder／reviewer／adversary 角色與獨立性規則優先選用訂閱模型，耗盡時依授權進入 pi API fallback lane。"
+    ],
+    "excludes": [
+      "ReadyJob 寫入後由 daemon 租用 UID 並啟動 job-wrapper 的過程，另見 04 Job 執行與隔離。",
+      "五家外部 CLI 的 JSON 命令表結構與 stdin 呼叫細節，另見 11 外部整合。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "core-dispatcher",
+      "label": "Core 派工器",
+      "type": "backend",
+      "sublabel": "core_loop 派工流程",
+      "overview_component": "planning-next-step",
+      "responsibility": "在 Core loop 推導出需執行 stage 時，協調探測快照、閘門檢查與模型選型並發出派工寫入。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 233,
+          "end_line": 290,
+          "excerpt_sha256": "4797834f4e61e24e4ce52baa5d221713f2bacdf0360c93ad0650842f034739bb",
+          "claim": "service_due_discoveries 更新探測快照。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 1305,
+          "end_line": 1350,
+          "excerpt_sha256": "f4e090a39fedb6186f1e3fa6f220f52e818bc9905b1c5fa3a2aec03c088672f1",
+          "claim": "derive_core_step_with_gate 結合閘門狀態推導派工。"
+        }
+      ]
+    },
+    {
+      "id": "dispatch-gate",
+      "label": "派工閘門",
+      "type": "security",
+      "sublabel": "gates::dispatch_open",
+      "overview_component": "agent-dispatch",
+      "responsibility": "管理持久派工閘門（Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable）：launch_allowed 排除 IntakeClosed，其他未關閉閘門都會阻擋新 job 派發。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 11,
+          "end_line": 40,
+          "excerpt_sha256": "e35e66c3fda2826bf9bc47d6d4c9fd4b23f7469a2ea8af24f630751ef7dc2c4c",
+          "claim": "dispatch_open 查詢並判定派工閘門是否開啟。"
+        },
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 265,
+          "end_line": 290,
+          "excerpt_sha256": "944e214a1f4e4ba2d5eecb56e7aadf7791cf343f6d84e31365aad1de31bd1808",
+          "claim": "launch_allowed 判斷當前閘門集合是否允許啟動。"
+        }
+      ]
+    },
+    {
+      "id": "discovery-pool",
+      "label": "Harness 探測池",
+      "type": "backend",
+      "sublabel": "discovery::DiscoveryPool",
+      "overview_component": "agent-dispatch",
+      "responsibility": "在隔離暫存 HOME 下定期執行各家 CLI 免憑證或輕量探測指令，回報可用 profile 與訂閱額度狀態。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/discovery.rs",
+          "line": 84,
+          "end_line": 145,
+          "excerpt_sha256": "99bd89246294cd3eb6d8ff4c8ef00550ccd7de84900e7c9deb1c2faa5dff8f49",
+          "claim": "DiscoveryPool 排程並執行 harness 探測任務。"
+        },
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 61,
+          "end_line": 95,
+          "excerpt_sha256": "1e8f761692cff2a1806e935a5504c4e58f6ae3a83d0a78ee96320a8a7e1ebb33",
+          "claim": "HarnessAdapter 定義探測與啟動介面。"
+        }
+      ]
+    },
+    {
+      "id": "route-scheduler",
+      "label": "模型路由排程",
+      "type": "backend",
+      "sublabel": "authorize_and_schedule",
+      "overview_component": "agent-dispatch",
+      "responsibility": "根據 stage 角色、Authorization 授權清單與模型獨立性要求，執行訂閱優先選型與 pi API fallback 判定。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 151,
+          "end_line": 210,
+          "excerpt_sha256": "cadeec4e83810b9515b52da98a81f1488f2a2041841e76a6d46b3ef95a3951d4",
+          "claim": "authorize_and_schedule 執行授權核對與模型排程。"
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 352,
+          "end_line": 415,
+          "excerpt_sha256": "5bbf427a37b9413aa3b258b37187360e210a27dfd07da9a404947a1ddc99d74f",
+          "claim": "訂閱候選可用時優先選用，耗盡後才進 API lane。"
+        }
+      ]
+    },
+    {
+      "id": "budget-ledger",
+      "label": "額度與預留帳本",
+      "type": "database",
+      "sublabel": "budget::ledger_apply",
+      "overview_component": "state-audit",
+      "responsibility": "在 SQLite /state 維護各帳戶預算、並行 slot 使用數與未結束 job 的額度預留（Reservation），完工收割時結算實際用量。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/budget.rs",
+          "line": 206,
+          "end_line": 265,
+          "excerpt_sha256": "2e27556afaf83a250a3710fc63b035213677425859abf132d93e417e3285b220",
+          "claim": "ledger_apply 套用額度預留與結算分錄。"
+        },
+        {
+          "path": "crates/thala-domain/src/budget.rs",
+          "line": 338,
+          "end_line": 385,
+          "excerpt_sha256": "57cba5a20dd41f5240abdbf7d49a00bfd822848a4de515ad9d08bd8c2ba01232",
+          "claim": "sum_reservation 統計在途預留額度避免超發。"
+        },
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1340,
+          "end_line": 1390,
+          "excerpt_sha256": "4ce45b7392b30d04601c6a4faf9db3c67c84e160d3846e9c52807f5dd44fcd2e",
+          "claim": "load_slot_usage 讀取目前並行 slot 使用量。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-probe-harnesses",
+      "from": "core-dispatcher",
+      "to": "discovery-pool",
+      "label": "定期排程探測容器內 claude／codex／copilot／pi／agy 可用模型與額度",
+      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 244,
+          "end_line": 295,
+          "excerpt_sha256": "8a3b7691fbd541bd16252fee0ab6fbf29faa84cdd1bdae1309d4d4bf2d7b4ac6",
+          "claim": "定期觸發到期 harness 的探測工作。"
+        }
+      ]
+    },
+    {
+      "id": "s02-persist-discovery",
+      "from": "discovery-pool",
+      "to": "core-dispatcher",
+      "label": "回傳各家 CLI 健康狀態、profile 與訂閱剩餘額度快照",
+      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 306,
+          "end_line": 345,
+          "excerpt_sha256": "8144d3380360db4b7ba645e4953db9db1fb1b39935c450e69e59631639fe09b2",
+          "claim": "將探測結果持久化至 SQLite 供選型使用。"
+        }
+      ]
+    },
+    {
+      "id": "s03-query-gates",
+      "from": "core-dispatcher",
+      "to": "dispatch-gate",
+      "label": "查詢派工閘門狀態",
+      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 11,
+          "end_line": 35,
+          "excerpt_sha256": "b971bfbdee32ceebf9fcc8e70bc7b3fb868f9a916dd8009cab0508747b1d756c",
+          "claim": "查詢持久派工閘門狀態。"
+        }
+      ]
+    },
+    {
+      "id": "s04-gates-ok",
+      "from": "dispatch-gate",
+      "to": "core-dispatcher",
+      "label": "無未關閉的非 IntakeClosed 閘門時放行",
+      "phase": "1. 探測可用 Harness 與檢查派工閘門",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 283,
+          "end_line": 287,
+          "excerpt_sha256": "44f12a75e3c3a3f746b02182b7b4d280d29bb47dbaf9113f3558ebe2c5cb05b9",
+          "claim": "launch_allowed 排除 IntakeClosed，其餘未關閉閘門阻擋啟動。"
+        }
+      ]
+    },
+    {
+      "id": "s05-load-slots",
+      "from": "core-dispatcher",
+      "to": "budget-ledger",
+      "label": "載入目前執行中 slot 並行數、已預留額度與帳本餘額",
+      "phase": "2. 訂閱優先選型、並行上限與 API Fallback",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1340,
+          "end_line": 1390,
+          "excerpt_sha256": "4ce45b7392b30d04601c6a4faf9db3c67c84e160d3846e9c52807f5dd44fcd2e",
+          "claim": "載入各 provider 的並行 slot 使用現況。"
+        }
+      ]
+    },
+    {
+      "id": "s06-evaluate-route",
+      "from": "budget-ledger",
+      "to": "route-scheduler",
+      "label": "提供各 provider 並行水位與非當前 job 的預留總和",
+      "phase": "2. 訂閱優先選型、並行上限與 API Fallback",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/budget.rs",
+          "line": 338,
+          "end_line": 385,
+          "excerpt_sha256": "57cba5a20dd41f5240abdbf7d49a00bfd822848a4de515ad9d08bd8c2ba01232",
+          "claim": "計算在途預留總和並排除自身重複計數。"
+        }
+      ]
+    },
+    {
+      "id": "s07-select-model",
+      "from": "core-dispatcher",
+      "to": "route-scheduler",
+      "label": "依 stage 角色選型",
+      "phase": "2. 訂閱優先選型、並行上限與 API Fallback",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 352,
+          "end_line": 415,
+          "excerpt_sha256": "5bbf427a37b9413aa3b258b37187360e210a27dfd07da9a404947a1ddc99d74f",
+          "claim": "優先使用訂閱模型，耗盡且符合守衛條件時切換 API lane。"
+        }
+      ],
+      "note": "訂閱額度優先；當訂閱候選耗盡且授權允許時，才進入 pi API fallback lane 或請 owner 裁決"
+    },
+    {
+      "id": "s08-reserve-commit",
+      "from": "route-scheduler",
+      "to": "budget-ledger",
+      "label": "扣減預留額度（Reservation）並綁定選定的 harness／model",
+      "phase": "3. 寫入預留與產生 ReadyJob",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/budget.rs",
+          "line": 206,
+          "end_line": 265,
+          "excerpt_sha256": "2e27556afaf83a250a3710fc63b035213677425859abf132d93e417e3285b220",
+          "claim": "於帳本寫入預留分錄。"
+        }
+      ]
+    },
+    {
+      "id": "s09-ready-job",
+      "from": "budget-ledger",
+      "to": "core-dispatcher",
+      "label": "在 SQLite /state 寫入 Ready 狀態的 Job 紀錄等待 daemon 啟動",
+      "phase": "3. 寫入預留與產生 ReadyJob",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 1305,
+          "end_line": 1350,
+          "excerpt_sha256": "f4e090a39fedb6186f1e3fa6f220f52e818bc9905b1c5fa3a2aec03c088672f1",
+          "claim": "完成派工推導並落盤 ReadyJob。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "provider-quota-jitter",
+      "question": "外部訂閱服務（Claude／Codex／Copilot）的遠端配額重置時間可能隨供應商政策波動。",
+      "impact": "thala 透過週期性探測、429 節流圍欄（throttle fence）與預留帳本雙重保護避免連環派工失敗。"
+    }
+  ],
+  "conflicts": []
+}

@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜04 Job 執行與隔離",
+    "subtitle": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/04-job-isolation.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    }
+  },
+  "participants": [
+    {
+      "id": "daemon-launcher",
+      "type": "backend",
+      "label": "Daemon 啟動器",
+      "sublabel": "launch::launch_ready_jobs",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/launch.rs",
+          "line": 156,
+          "end_line": 210
+        },
+        {
+          "path": "crates/thala-daemon/src/launch.rs",
+          "line": 658,
+          "end_line": 725
+        }
+      ]
+    },
+    {
+      "id": "uid-pool",
+      "type": "security",
+      "label": "UID 租約池",
+      "sublabel": "uid_lease::lease_apply",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/uid_lease.rs",
+          "line": 48,
+          "end_line": 115
+        },
+        {
+          "path": "crates/thala-daemon/src/uid_lease.rs",
+          "line": 153,
+          "end_line": 210
+        },
+        {
+          "path": "crates/thala-store/migrations/0005_m4.sql",
+          "line": 62,
+          "end_line": 76
+        }
+      ]
+    },
+    {
+      "id": "cred-worktree",
+      "type": "security",
+      "label": "憑證與 Worktree",
+      "sublabel": "cred_grant＋worktree",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cred_grant.rs",
+          "line": 18,
+          "end_line": 75
+        },
+        {
+          "path": "crates/thala-daemon/src/cred_grant.rs",
+          "line": 83,
+          "end_line": 140
+        },
+        {
+          "path": "crates/thala-daemon/src/worktree.rs",
+          "line": 54,
+          "end_line": 110
+        }
+      ]
+    },
+    {
+      "id": "job-wrapper",
+      "type": "backend",
+      "label": "Job Wrapper",
+      "sublabel": "wrapper::run_wrapper",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 216,
+          "end_line": 252
+        },
+        {
+          "path": "crates/thala-daemon/src/wrapper.rs",
+          "line": 47,
+          "end_line": 115
+        },
+        {
+          "path": "crates/thala-daemon/src/platform/unix.rs",
+          "line": 453,
+          "end_line": 482
+        }
+      ]
+    },
+    {
+      "id": "sandbox-child",
+      "type": "external",
+      "label": "降權子行程",
+      "sublabel": "租用 UID 跑 CLI／Gate",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/platform/unix.rs",
+          "line": 42,
+          "end_line": 95
+        },
+        {
+          "path": "crates/thala-daemon/src/wrapper.rs",
+          "line": 1228,
+          "end_line": 1275
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "type": "database",
+      "label": "SQLite 狀態庫",
+      "sublabel": "租約、探針與回收紀錄",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/launch.rs",
+          "line": 1165,
+          "end_line": 1213
+        },
+        {
+          "path": "crates/thala-daemon/src/uid_lease.rs",
+          "line": 391,
+          "end_line": 445
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 376,
+      "label": "1. 租用獨立 UID 與準備隔離環境"
+    },
+    {
+      "from": 390,
+      "to": 628,
+      "label": "2. 沙箱降權執行與落盤 Terminal"
+    },
+    {
+      "from": 642,
+      "to": 764,
+      "label": "3. 程序樹清場、憑證撤銷與租約釋放"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-lease-uid",
+      "from": "daemon-launcher",
+      "to": "uid-pool",
+      "y": 176,
+      "label": "分配未占用的 persona 或測試 UID",
+      "variant": "default"
+    },
+    {
+      "id": "s02-prepare-wt-cred",
+      "from": "daemon-launcher",
+      "to": "cred-worktree",
+      "y": 234,
+      "label": "建立 /claim 下專屬 worktree 與私有物件目錄，並注入該 harness 所需憑證",
+      "variant": "default",
+      "note": "憑證僅寫入該 attempt 私有 HOME（0600），絕不授予 JEV 內部控制權限"
+    },
+    {
+      "id": "s03-run-probes",
+      "from": "daemon-launcher",
+      "to": "sqlite-store",
+      "y": 328,
+      "label": "啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）",
+      "variant": "default",
+      "note": "條件：若任一探針失敗，立即走 refuse_for_isolation 撤銷憑證並開閘停派"
+    },
+    {
+      "id": "s04-spawn-wrapper",
+      "from": "daemon-launcher",
+      "to": "job-wrapper",
+      "y": 406,
+      "label": "探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程",
+      "variant": "default"
+    },
+    {
+      "id": "s05-exec-sandbox",
+      "from": "job-wrapper",
+      "to": "sandbox-child",
+      "y": 464,
+      "label": "寫出 runtime.json 後切換至租用 UID／新 session，由 stdin 餵入 prompt",
+      "variant": "default"
+    },
+    {
+      "id": "s06-child-exit",
+      "from": "sandbox-child",
+      "to": "job-wrapper",
+      "y": 522,
+      "label": "子行程結束或超時後，wrapper 強制清掃同 session 殘留子孫行程",
+      "variant": "default"
+    },
+    {
+      "id": "s07-write-terminal",
+      "from": "job-wrapper",
+      "to": "cred-worktree",
+      "y": 580,
+      "label": "量測 worktree 變更摘要並原子寫入 terminal.json 供 harvest 收割",
+      "variant": "default"
+    },
+    {
+      "id": "s08-reap-and-revoke",
+      "from": "uid-pool",
+      "to": "cred-worktree",
+      "y": 658,
+      "label": "daemon 每輪 uid_lease::tick 確認該 UID 程序清零後，立即刪除注入的憑證檔",
+      "variant": "default"
+    },
+    {
+      "id": "s09-release-lease",
+      "from": "uid-pool",
+      "to": "sqlite-store",
+      "y": 716,
+      "label": "待 harvest 收割完成且憑證已撤銷，於 SQLite 釋放 UID 租約回池",
+      "variant": "default"
+    }
+  ]
+}

@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜05 審查與測試閘門",
+    "subtitle": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/05-review-gates.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    }
+  },
+  "participants": [
+    {
+      "id": "core-loop",
+      "type": "backend",
+      "label": "Core Loop",
+      "sublabel": "排程審查與測試閘門",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/gate.rs",
+          "line": 15,
+          "end_line": 75
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 377,
+          "end_line": 420
+        }
+      ]
+    },
+    {
+      "id": "gate-runner",
+      "type": "backend",
+      "label": "Gate Runner",
+      "sublabel": "gate_runner::run_gate",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/gate_runner.rs",
+          "line": 555,
+          "end_line": 625
+        },
+        {
+          "path": ".thala/gates/unit.json",
+          "line": 1,
+          "end_line": 14
+        },
+        {
+          "path": ".thala/gates/integration.json",
+          "line": 1,
+          "end_line": 15
+        }
+      ]
+    },
+    {
+      "id": "reviewer-agent",
+      "type": "external",
+      "label": "獨立審查 Agent",
+      "sublabel": "Review／Adversary 模型",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/authorization.rs",
+          "line": 66,
+          "end_line": 72
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 6157,
+          "end_line": 6189
+        }
+      ]
+    },
+    {
+      "id": "harvester",
+      "type": "backend",
+      "label": "成果收割器",
+      "sublabel": "harvest::harvest_job",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/harvest.rs",
+          "line": 48,
+          "end_line": 86
+        },
+        {
+          "path": "crates/thala-daemon/src/harvest.rs",
+          "line": 1388,
+          "end_line": 1445
+        }
+      ]
+    },
+    {
+      "id": "git-quarantine",
+      "type": "database",
+      "label": "Git 隔離匯入",
+      "sublabel": "objects_import 驗包",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/objects_import.rs",
+          "line": 48,
+          "end_line": 125
+        },
+        {
+          "path": "crates/thala-daemon/src/harvest.rs",
+          "line": 650,
+          "end_line": 710
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "type": "database",
+      "label": "SQLite 狀態庫",
+      "sublabel": "Evidence 與 Candidate",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/harvest.rs",
+          "line": 1698,
+          "end_line": 1755
+        },
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 573,
+          "end_line": 625
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 340,
+      "label": "1. 收割 Builder 產出與隔離匯入 Candidate"
+    },
+    {
+      "from": 354,
+      "to": 512,
+      "label": "2. 執行本地測試閘門（Unit／Integration／Hygiene）"
+    },
+    {
+      "from": 526,
+      "to": 742,
+      "label": "3. 獨立模型審查與對抗審查（Review／Adversary）"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-harvest-builder",
+      "from": "core-loop",
+      "to": "harvester",
+      "y": 176,
+      "label": "每輪 tick 掃描已寫出 terminal.json 的 builder attempt",
+      "variant": "default"
+    },
+    {
+      "id": "s02-import-objects",
+      "from": "harvester",
+      "to": "git-quarantine",
+      "y": 234,
+      "label": "檢驗 attempt 私有物件目錄（拒絕 symlink／alternates）並匯入 pack",
+      "variant": "default"
+    },
+    {
+      "id": "s03-record-candidate",
+      "from": "git-quarantine",
+      "to": "sqlite-store",
+      "y": 292,
+      "label": "建立 candidate ref 並寫入 Candidate",
+      "variant": "default"
+    },
+    {
+      "id": "s04-schedule-gates",
+      "from": "core-loop",
+      "to": "gate-runner",
+      "y": 370,
+      "label": "依 .thala/gates 契約啟動測試 UID",
+      "variant": "default",
+      "note": "同時檢查 gate_self_modification，防止候選版本竄改驗證門檻"
+    },
+    {
+      "id": "s05-gate-output",
+      "from": "gate-runner",
+      "to": "harvester",
+      "y": 464,
+      "label": "執行審查閘門與安全檢查",
+      "variant": "default"
+    },
+    {
+      "id": "s06-schedule-review",
+      "from": "core-loop",
+      "to": "reviewer-agent",
+      "y": 542,
+      "label": "依授權的獨立性要求排程 review／adversary",
+      "variant": "default",
+      "note": "條件：None 不檢查；DifferentAgentModel 比較 harness＋model；DifferentHarness 比較 harness"
+    },
+    {
+      "id": "s07-review-findings",
+      "from": "reviewer-agent",
+      "to": "harvester",
+      "y": 636,
+      "label": "回傳結構化審查意見、驗收標準核對結果與阻擋缺陷清單",
+      "variant": "default"
+    },
+    {
+      "id": "s08-save-evidence",
+      "from": "harvester",
+      "to": "sqlite-store",
+      "y": 694,
+      "label": "將通過或失敗的 Gate Evidence 寫入 /state，供 Core 決定重修或進入合併",
+      "variant": "default",
+      "note": "若測試或審查未通過，Core 自動派發修復 attempt；超過重試上限才升級請 owner 裁決"
+    }
+  ]
+}

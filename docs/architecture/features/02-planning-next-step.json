@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜02 規劃與下一步決策",
+    "subtitle": "Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導本輪可執行的動作，以及等待／阻擋狀態。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/02-planning-next-step.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    }
+  },
+  "participants": [
+    {
+      "id": "core-loop",
+      "type": "backend",
+      "label": "Core Loop",
+      "sublabel": "6 大 Workflow 驅動",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 357,
+          "end_line": 410
+        }
+      ]
+    },
+    {
+      "id": "facts-loader",
+      "type": "database",
+      "label": "SQLite /state",
+      "sublabel": "ClaimFacts 與寫入",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1203,
+          "end_line": 1262
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215
+        }
+      ]
+    },
+    {
+      "id": "child-splitter",
+      "type": "backend",
+      "label": "單拆分引擎",
+      "sublabel": "CreateChildClaim／FanIn",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 920,
+          "end_line": 926
+        }
+      ]
+    },
+    {
+      "id": "persona-skill",
+      "type": "backend",
+      "label": "Persona×Skill",
+      "sublabel": "角色與技能雜湊驗證",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/persona.rs",
+          "line": 3,
+          "end_line": 15
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 199,
+          "end_line": 218
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 410,
+          "end_line": 470
+        }
+      ]
+    },
+    {
+      "id": "next-step-engine",
+      "type": "backend",
+      "label": "NextStep 引擎",
+      "sublabel": "derive_next_step 純函數",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 1688,
+          "end_line": 1730
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 2097,
+          "end_line": 2113
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 318,
+      "label": "1. 每輪讀取事實快照與六大 Workflow 狀態"
+    },
+    {
+      "from": 332,
+      "to": 606,
+      "label": "2. 驗證 Persona × Skill 組合與推導下一步"
+    },
+    {
+      "from": 620,
+      "to": 778,
+      "label": "3. 單拆分（Child Claim）與狀態落盤"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-tick-start",
+      "from": "core-loop",
+      "to": "facts-loader",
+      "y": 176,
+      "label": "每輪 tick 對開放 claim 載入完整 ClaimFacts",
+      "variant": "default",
+      "note": "全自動迴圈：不保存跨輪記憶體狀態，每次皆從 SQLite 重建"
+    },
+    {
+      "id": "s02-return-facts",
+      "from": "facts-loader",
+      "to": "core-loop",
+      "y": 270,
+      "label": "回傳 ClaimFacts 與綁定的六大 Workflow",
+      "variant": "default",
+      "note": "含 Spec、Authorization、Workflow、Plan、子單、Evidence、Budget"
+    },
+    {
+      "id": "s03-check-plan",
+      "from": "core-loop",
+      "to": "persona-skill",
+      "y": 348,
+      "label": "驗證 Plan 與 required_skills",
+      "variant": "default"
+    },
+    {
+      "id": "s04-plan-verdict",
+      "from": "persona-skill",
+      "to": "next-step-engine",
+      "y": 406,
+      "label": "傳入已驗證的 Stage、Persona 與 Skill 契約",
+      "variant": "default",
+      "note": "條件：若高風險或複審退回，觸發 PlanReview 或升級請求"
+    },
+    {
+      "id": "s05-derive-call",
+      "from": "core-loop",
+      "to": "next-step-engine",
+      "y": 500,
+      "label": "呼叫 derive_next_step 推導行動",
+      "variant": "default"
+    },
+    {
+      "id": "s06-derive-result",
+      "from": "next-step-engine",
+      "to": "core-loop",
+      "y": 558,
+      "label": "回傳動作向量與等待／阻擋狀態",
+      "variant": "default",
+      "note": "NextAction：ReadyJob、Waiting、Blocked、CreateChildClaim、GitOperation、AskMainAgent"
+    },
+    {
+      "id": "s07-spawn-child",
+      "from": "core-loop",
+      "to": "child-splitter",
+      "y": 636,
+      "label": "若需拆單，建立 child claim 意圖",
+      "variant": "default",
+      "note": "條件：深度上限 1，子單繼承 lane 並自父 Budget 扣除 hold 預留"
+    },
+    {
+      "id": "s08-commit-step",
+      "from": "child-splitter",
+      "to": "facts-loader",
+      "y": 730,
+      "label": "交易寫入子單與父 hold 預留（子單完工後 FanIn 回父單）",
+      "variant": "default"
+    }
+  ]
+}

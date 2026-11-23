@@ -1,0 +1,353 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "11-external-integration",
+    "order": 11,
+    "title": "外部整合",
+    "summary": "以專屬 forge UID 唯讀同步 GitHub Forge 快照，並透過統一 JSON 命令表與轉接器收納 claude、codex、copilot、pi、agy 五家 Agent CLI。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "GitHub Forge 整合：daemon 以專屬 forge UID 排程呼叫 gh api 唯讀抓取 issue 快照、處理 HTTP 節流退避並寫入 Snapshot。",
+      "五家外部 Agent CLI 整合：透過容器內隨附的命令表（依目錄列舉 JSON 檔並反序列化）定義啟動模板、設定檔路徑與探測指令。",
+      "Wrapper 轉接器展開 argv 模板、剔除 JEV 內部控制環境變數、統一由 stdin 餵入 prompt 並將輸出收斂為 terminal.json。"
+    ],
+    "excludes": [
+      "選用哪一家 harness／model 的路由與額度預留規則，另見 03 Agent 選擇與派工。",
+      "租用 persona UID 與啟動前隔離探針的細節，另見 04 Job 執行與隔離。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "daemon-forge",
+      "label": "Forge 同步服務",
+      "type": "backend",
+      "sublabel": "github::tick_background",
+      "overview_component": "daemon-supervisor",
+      "responsibility": "daemon 背景服務：定期掃描待抓取或需刷新的 GitHub issue 請求，管理節流退避與快照寫入。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 319,
+          "end_line": 365,
+          "excerpt_sha256": "39613897e20a478309a64f741b341154f5bbfb58fbe9bd92a7df04b59c12ec35",
+          "claim": "tick_background 定期執行 GitHub 快照同步。"
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 564,
+          "end_line": 615,
+          "excerpt_sha256": "1136072483676d0cfec9430630f3c8e33465a13fc5e68c630a96dd89423578db",
+          "claim": "schedule_periodic_requests 排程需定期刷新的 issue。"
+        }
+      ]
+    },
+    {
+      "id": "gh-cli-runner",
+      "label": "GitHub Forge",
+      "type": "external",
+      "sublabel": "gh api 唯讀抓取",
+      "overview_component": "github-forge",
+      "responsibility": "在專屬 forge UID 下以唯讀 token 與超時限制執行 gh api，絕不與 job persona UID 共用權限。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 118,
+          "end_line": 175,
+          "excerpt_sha256": "bce65be2d7db57c3e395404ad4b0768ec666707d9898c6c7eb1e4be1be3c214c",
+          "claim": "command_for 與 output_with_timeout 以超時保護執行 gh api。"
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 1007,
+          "end_line": 1051,
+          "excerpt_sha256": "8038d395df956fa7f8461f11e5342e84bea4f5ca6850ee3812ebdffd897f3e47",
+          "claim": "endpoint_for 組裝唯讀 GitHub REST API 路徑。"
+        }
+      ]
+    },
+    {
+      "id": "harness-table",
+      "label": "Harness 命令表",
+      "type": "backend",
+      "sublabel": "5 家 JSON 契約載入",
+      "overview_component": "external-agents",
+      "responsibility": "載入並驗證容器內隨附的命令表（依目錄列舉 JSON 檔並反序列化），檢驗免憑證命令、設定檔相對路徑與 prompt 傳遞方式。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 96,
+          "end_line": 175,
+          "excerpt_sha256": "37cb30935738b4a491bb8108f2029767aa85f323991e6d181afd6642262a0bc7",
+          "claim": "HarnessCommandTable 載入並驗證五家 CLI 契約。"
+        },
+        {
+          "path": "crates/thala-daemon/harness/claude.json",
+          "line": 1,
+          "end_line": 32,
+          "excerpt_sha256": "3f89af8c4c71465ac16fa21c86ec9b10810898f13ba84fe838f3017a7ddc2341",
+          "claim": "claude.json 定義 Claude CLI 探測與啟動命令表。"
+        },
+        {
+          "path": "crates/thala-daemon/harness/codex.json",
+          "line": 1,
+          "end_line": 42,
+          "excerpt_sha256": "67745a2ebc478ae6da88c642be62f91f961b2315e699a98cf4fbbbfa1b5b1672",
+          "claim": "codex.json 定義 Codex CLI 探測與啟動命令表。"
+        }
+      ]
+    },
+    {
+      "id": "wrapper-adapter",
+      "label": "Wrapper 轉接器",
+      "type": "backend",
+      "sublabel": "展開 argv 與過濾環境",
+      "overview_component": "wrapper-sandbox",
+      "responsibility": "在 job-wrapper 內依選定模型展開 launch_argv、移除 JEV 與系統敏感環境變數，統一以 stdin 管線傳入 prompt。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 435,
+          "end_line": 505,
+          "excerpt_sha256": "09aa14b0beea319114fa0b00b5e3d979edc3b0b73ddb71fc9906f46d88230f26",
+          "claim": "expand_argv_templates 與 adapter_for 展開啟動參數。"
+        },
+        {
+          "path": "crates/thala-daemon/src/wrapper.rs",
+          "line": 776,
+          "end_line": 835,
+          "excerpt_sha256": "afe69ee76ccba7d7008e739053edd94fb82ff360a4cf6f41194c32458018089b",
+          "claim": "harness_shell_command 建立降權後的 CLI 執行命令。"
+        }
+      ]
+    },
+    {
+      "id": "agent-clis",
+      "label": "5 家 Agent CLI",
+      "type": "external",
+      "sublabel": "claude／codex／copilot 等",
+      "overview_component": "external-agents",
+      "responsibility": "容器內預先安裝的五家外部 AI Agent CLI 執行檔，在租用 persona UID 與 attempt worktree 下執行規劃、實作或審查任務。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/harness/copilot.json",
+          "line": 1,
+          "end_line": 24,
+          "excerpt_sha256": "5925e1bcb0dba9a849e246b919ba7c219bde8470b72f388b508d60b8a7ab2470",
+          "claim": "copilot.json 定義 GitHub Copilot CLI 契約。"
+        },
+        {
+          "path": "crates/thala-daemon/harness/pi.json",
+          "line": 1,
+          "end_line": 33,
+          "excerpt_sha256": "ec679eca2bb8376dd00db0558b98956278f579744b2ea4e3bb3aecc94ece453b",
+          "claim": "pi.json 定義 Pi CLI（含 API fallback lane）契約。"
+        },
+        {
+          "path": "crates/thala-daemon/harness/agy.json",
+          "line": 1,
+          "end_line": 32,
+          "excerpt_sha256": "3ede9b8567cc57df8e628b7d4a932fe544a4aa362aae600586ad6c5c632e6f91",
+          "claim": "agy.json 定義 Antigravity CLI 契約。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "label": "SQLite 狀態庫",
+      "type": "database",
+      "sublabel": "Snapshot 與 Doctor 紀錄",
+      "overview_component": "state-audit",
+      "responsibility": "儲存從 GitHub 抓回的不可變 Snapshot、節流狀態與各家 Agent CLI 的探測健康紀錄。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 915,
+          "end_line": 967,
+          "excerpt_sha256": "a0265d77f8580333b088f5c52dd480c81986cb214adf3315b6aa55ad5c3400ae",
+          "claim": "record_github_throttle 與 validated_snapshot 寫入狀態庫。"
+        },
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 510,
+          "end_line": 536,
+          "excerpt_sha256": "306e6104b63bae3e0e35b70632f3b9c4e3ed8494d04ec83b9ccd2d575cce5e68",
+          "claim": "load_snapshot 讀取已儲存的遠端 issue 快照。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-schedule-forge",
+      "from": "daemon-forge",
+      "to": "sqlite-store",
+      "label": "排程掃描待抓取或需定期刷新的 GitHub issue 與後續追蹤請求",
+      "phase": "1. GitHub Forge 唯讀同步與節流保護",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 564,
+          "end_line": 615,
+          "excerpt_sha256": "1136072483676d0cfec9430630f3c8e33465a13fc5e68c630a96dd89423578db",
+          "claim": "排程並讀取待處理的 GitHub 抓取請求。"
+        }
+      ]
+    },
+    {
+      "id": "s02-invoke-gh",
+      "from": "daemon-forge",
+      "to": "gh-cli-runner",
+      "label": "以專屬 forge UID 呼叫唯讀 gh api",
+      "phase": "1. GitHub Forge 唯讀同步與節流保護",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 118,
+          "end_line": 175,
+          "excerpt_sha256": "bce65be2d7db57c3e395404ad4b0768ec666707d9898c6c7eb1e4be1be3c214c",
+          "claim": "組裝並以超時保護執行唯讀 gh api。"
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 978,
+          "end_line": 1025,
+          "excerpt_sha256": "b5836f8bfc115cbd0b7eb20a5436b0f8cd224f7f5782ee92bf0fc9c2bd26ec53",
+          "claim": "讀取 forge 唯讀 token 並驗證 endpoint。"
+        }
+      ],
+      "note": "與 job persona UID 完全隔離，agent 沙箱無法直接存取 forge token"
+    },
+    {
+      "id": "s03-gh-response",
+      "from": "gh-cli-runner",
+      "to": "daemon-forge",
+      "label": "回傳 issue JSON（遇 429 則記錄節流退避）",
+      "phase": "1. GitHub Forge 唯讀同步與節流保護",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 915,
+          "end_line": 967,
+          "excerpt_sha256": "a0265d77f8580333b088f5c52dd480c81986cb214adf3315b6aa55ad5c3400ae",
+          "claim": "處理回傳結果或記錄 GitHub API 節流狀態。"
+        }
+      ]
+    },
+    {
+      "id": "s04-save-forge-snapshot",
+      "from": "daemon-forge",
+      "to": "sqlite-store",
+      "label": "驗證欄位完整性後寫入不可變 Snapshot 與 ForgeFetchRecord",
+      "phase": "1. GitHub Forge 唯讀同步與節流保護",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 793,
+          "end_line": 835,
+          "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
+          "claim": "將驗證通過的遠端快照寫入 SQLite。"
+        }
+      ]
+    },
+    {
+      "id": "s05-load-harness-json",
+      "from": "wrapper-adapter",
+      "to": "harness-table",
+      "label": "載入容器命令表並反序列化",
+      "phase": "2. 五家外部 Agent CLI 契約載入與統一呼叫",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 151,
+          "end_line": 220,
+          "excerpt_sha256": "73ff20cd832a92ef737ec0e53a36996aa16bffa9048f836edeaa897f60d6d937",
+          "claim": "載入並檢驗五家 harness JSON 命令表。"
+        },
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 327,
+          "end_line": 395,
+          "excerpt_sha256": "a9042811df51558d9f9007ab0933c80d707b9d320d81ce3ea522617cc8943879",
+          "claim": "驗證設定檔路徑安全性與環境變數指標。"
+        }
+      ]
+    },
+    {
+      "id": "s06-expand-argv",
+      "from": "harness-table",
+      "to": "wrapper-adapter",
+      "label": "依選定模型展開 launch_argv 模板、移除 JEV 敏感鍵並統一走 stdin 餵入 prompt",
+      "phase": "2. 五家外部 Agent CLI 契約載入與統一呼叫",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 435,
+          "end_line": 505,
+          "excerpt_sha256": "09aa14b0beea319114fa0b00b5e3d979edc3b0b73ddb71fc9906f46d88230f26",
+          "claim": "展開啟動參數模板並過濾敏感環境鍵。"
+        }
+      ]
+    },
+    {
+      "id": "s07-exec-agent-cli",
+      "from": "wrapper-adapter",
+      "to": "agent-clis",
+      "label": "在租用 persona UID 下啟動 claude／codex／copilot／pi／agy 執行任務",
+      "phase": "2. 五家外部 Agent CLI 契約載入與統一呼叫",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/wrapper.rs",
+          "line": 776,
+          "end_line": 835,
+          "excerpt_sha256": "afe69ee76ccba7d7008e739053edd94fb82ff360a4cf6f41194c32458018089b",
+          "claim": "在降權環境下啟動外部 CLI 並餵入 prompt。"
+        }
+      ]
+    },
+    {
+      "id": "s08-collect-agent-output",
+      "from": "agent-clis",
+      "to": "wrapper-adapter",
+      "label": "收集標準輸出、退出碼、token 用量與 worktree commit，封裝為統一 terminal.json",
+      "phase": "2. 五家外部 Agent CLI 契約載入與統一呼叫",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/agents/mod.rs",
+          "line": 530,
+          "end_line": 580,
+          "excerpt_sha256": "2d99fbef6e4bd0fba67f8302f5c721da186303bc970412066546cd6a5b8ab889",
+          "claim": "收集 CLI 輸出並轉換為統一格式供寫入 terminal.json。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "external-cli-version-bumps",
+      "question": "外部五家 CLI 的命令列旗標由 crates/thala-daemon/harness/*.json 契約鎖定，未在此靜態圖中展開各版本演進差異。",
+      "impact": "當容器映像更新外部 CLI 版本時，由對應 JSON 契約與 harness_table_free_commands_valid 測試確保相容。"
+    }
+  ],
+  "conflicts": []
+}

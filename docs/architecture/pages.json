@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "labels": {
+    "nav": "功能導覽",
+    "wheel": "滾輪縮放",
+    "alt_wheel": "Alt＋滾輪縮放",
+    "missing": "尚未提供"
+  },
+  "overview": {
+    "id": "overview",
+    "title": "架構總覽",
+    "nav": "總覽",
+    "path": "architecture.html"
+  },
+  "features": [
+    {
+      "id": "01-work-intake",
+      "order": 1,
+      "title": "工作受理",
+      "nav": "受理",
+      "continuations": []
+    },
+    {
+      "id": "02-planning-next-step",
+      "order": 2,
+      "title": "規劃與下一步決策",
+      "nav": "決策",
+      "continuations": []
+    },
+    {
+      "id": "03-agent-dispatch",
+      "order": 3,
+      "title": "Agent 選擇與派工",
+      "nav": "派工",
+      "continuations": []
+    },
+    {
+      "id": "04-job-isolation",
+      "order": 4,
+      "title": "Job 執行與隔離",
+      "nav": "隔離",
+      "continuations": []
+    },
+    {
+      "id": "05-review-gates",
+      "order": 5,
+      "title": "審查與測試閘門",
+      "nav": "審查",
+      "continuations": []
+    },
+    {
+      "id": "06-merge-ship",
+      "order": 6,
+      "title": "合併與出貨",
+      "nav": "合併",
+      "continuations": []
+    },
+    {
+      "id": "07-owner-intervention",
+      "order": 7,
+      "title": "Owner 介入與簽核",
+      "nav": "介入",
+      "continuations": []
+    },
+    {
+      "id": "08-m5-trial",
+      "order": 8,
+      "title": "量測與試跑（M5）",
+      "nav": "試跑",
+      "continuations": []
+    },
+    {
+      "id": "09-container-ops",
+      "order": 9,
+      "title": "容器營運與升級",
+      "nav": "營運",
+      "continuations": []
+    },
+    {
+      "id": "10-state-audit",
+      "order": 10,
+      "title": "狀態與稽核",
+      "nav": "狀態",
+      "continuations": []
+    },
+    {
+      "id": "11-external-integration",
+      "order": 11,
+      "title": "外部整合",
+      "nav": "外部",
+      "continuations": []
+    }
+  ]
+}

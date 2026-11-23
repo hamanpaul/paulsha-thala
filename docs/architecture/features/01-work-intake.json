@@ -165,7 +165,7 @@
       "y": 328,
       "label": "核對量測凍結與 issue 名冊",
       "variant": "default",
-      "note": "條件：M5 凍結期間，cohort 需符合 issue 名冊順序與目標分支；Coverage／FaultInjection 另依 lane 規則驗證"
+      "note": "條件：啟用量測凍結期間（評測選用），cohort 需符合 issue 名冊順序與目標分支；Coverage／FaultInjection 另依 lane 規則驗證"
     },
     {
       "id": "s04-begin-tx",

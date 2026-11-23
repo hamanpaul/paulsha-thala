@@ -2,8 +2,8 @@
   "schema_version": 1,
   "diagram_type": "sequence",
   "meta": {
-    "title": "thala｜08 量測與試跑（M5）",
-    "subtitle": "透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。",
+    "title": "thala｜08 量測與試跑（評測選用）",
+    "subtitle": "評測選用模式：透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/08-m5-trial.html",
     "quality_profile": "showcase",

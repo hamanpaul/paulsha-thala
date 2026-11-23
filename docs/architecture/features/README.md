@@ -19,7 +19,7 @@
 | 05 | `05-review-gates` | 審查與測試閘門 | 審查 | `docs/architecture/features/05-review-gates.html` | 收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地閘門，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。 |
 | 06 | `06-merge-ship` | 合併與出貨 | 合併 | `docs/architecture/features/06-merge-ship.html` | 集齊必備驗證的 Candidate 進入 FIFO MergeQueue，先形成 ShipCandidate，再檢查 FinalApproval；通過後於受管 /git 以 CAS 更新目標分支。 |
 | 07 | `07-owner-intervention` | Owner 介入與簽核 | 介入 | `docs/architecture/features/07-owner-intervention.html` | 涵蓋 Select、FinalApproval、ResolveBlocked、簽核（signoffs）與提問回答，明確區分自動流程與人工裁決並驗證無直接寫碼救援。 |
-| 08 | `08-m5-trial` | 量測與試跑（M5） | 試跑 | `docs/architecture/features/08-m5-trial.html` | 透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。 |
+| 08 | `08-m5-trial` | 量測與試跑（評測選用） | 試跑 | `docs/architecture/features/08-m5-trial.html` | 評測選用模式：透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。 |
 | 09 | `09-container-ops` | 容器營運與升級 | 營運 | `docs/architecture/features/09-container-ops.html` | 映像升級會停止、移除並重建容器，驗證失敗提示人工 rollback-image；容器內 release 晉升另有 Core 健康檢查與受條件限制的回退流程。 |
 | 10 | `10-state-audit` | 狀態與稽核 | 狀態 | `docs/architecture/features/10-state-audit.html` | 以 SQLite /state 作為全系統單一狀態權威，透過 WAL、FOREIGN KEY、只增不改觸發器、StateWitness 見證掃描與唯讀 Monitor 檢查資料一致性。 |
 | 11 | `11-external-integration` | 外部整合 | 外部 | `docs/architecture/features/11-external-integration.html` | 以專屬 forge UID 唯讀同步 GitHub Forge 快照，並透過統一 JSON 命令表與轉接器收納 claude、codex、copilot、pi、agy 五家 Agent CLI。 |

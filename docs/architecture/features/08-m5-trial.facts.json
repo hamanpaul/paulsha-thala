@@ -4,8 +4,8 @@
   "feature": {
     "id": "08-m5-trial",
     "order": 8,
-    "title": "量測與試跑（M5）",
-    "summary": "透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。"
+    "title": "量測與試跑（評測選用）",
+    "summary": "評測選用模式：透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
@@ -29,7 +29,7 @@
       "type": "frontend",
       "sublabel": "thala-ctl m5 指令群",
       "overview_component": "container-ops",
-      "responsibility": "宿主機側 M5 試跑驅動入口：協調凍結安裝、啟動宿主角本擷取外連封包，並在結束時執行定稿檢查。",
+      "responsibility": "宿主機側評測試跑驅動入口（評測選用）：協調凍結安裝、啟動宿主角本擷取外連封包，並在結束時執行定稿檢查。",
       "basis": "observed",
       "evidence": [
         {

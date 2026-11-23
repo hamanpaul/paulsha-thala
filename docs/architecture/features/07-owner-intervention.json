@@ -175,7 +175,7 @@
       "y": 270,
       "label": "經 thala-judgment-proxy 送四類決策點至 JEV 作 Shadow 旁路校正",
       "variant": "default",
-      "note": "M5 僅記稽核與校正數據，永不直接覆蓋 Core 或 Owner 權威"
+      "note": "目前 Shadow 旁路僅記稽核與校正數據，永不直接覆蓋 Core 或 Owner 權威"
     },
     {
       "id": "s02-notify-owner",

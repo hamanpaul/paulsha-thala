@@ -13,7 +13,7 @@
       "單拆分（Child Claim）：父單依 child_claim_allowance 拆出確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留），子單重進 Core 完工後 FanIn 匯聚",
       "Persona × Skill 組合：三大 Persona（Planner／Builder／Reviewer）搭配 SkillListSnapshot 雜湊驗證與物化，決定角色契約、prompt 與 UID 池分類",
       "資源調派與額度控管：訂閱優先選模、週／5h 額度與並行 slot 上限、Budget 預留帳本（含父對子 hold 與完工結算）、持久派工閘門與 pi API fallback",
-      "Decision 模型（Judgment 層）定位：覆蓋 10 個 JudgmentPoint，透過 judgment::promote 分三路（授權吻合→自動採納、4 點確定性規則→退回規則、其餘→AskMainAgent 問 Owner／Main Agent）；外部 JEV 經 thala-judgment-proxy（api.typesafe.ai:443）在 M5 僅作 Shadow 旁路校正，不直接當 authority"
+      "Decision 模型（Judgment 層）定位：覆蓋 10 個 JudgmentPoint，透過 judgment::promote 分三路（授權吻合→自動採納、4 點確定性規則→退回規則、其餘→AskMainAgent 問 Owner／Main Agent）；外部 JEV 經 thala-judgment-proxy（api.typesafe.ai:443）目前僅作 Shadow 旁路校正，不直接當 authority"
     ],
     "excludes": [
       "不發明原始碼不存在的內部別名（嚴守計畫 §21A P1 統一名詞）",
@@ -86,10 +86,10 @@
     },
     {
       "id": "container-ops",
-      "label": "容器營運與 M5（Host）",
+      "label": "容器營運（Host）",
       "type": "frontend",
-      "sublabel": "thala-ctl 升級／rollback／版本分離",
-      "responsibility": "宿主機營運與容器版本管理（thala-ctl）：管理映像 build、upgrade-image 與 rollback-image；`upgrade-image` 會停掉、移除並重建容器，若新映像驗證失敗則提示人工 `rollback-image`，而映像升級與容器內版本晉升是分開的操作。",
+      "sublabel": "thala-ctl 升級／rollback／評測",
+      "responsibility": "宿主機營運與容器版本管理（thala-ctl）：管理映像 build、upgrade-image 與 rollback-image，並提供評測選用的試跑與外連擷取腳本；`upgrade-image` 會停掉、移除並重建容器，若新映像驗證失敗則提示人工 `rollback-image`，而映像升級與容器內版本晉升是分開的操作。",
       "basis": "observed",
       "evidence": [
         {
@@ -117,10 +117,10 @@
     },
     {
       "id": "daemon-supervisor",
-      "label": "容器監督、重啟恢復與磁碟守衛",
+      "label": "Root 監督、重啟恢復與磁碟守衛",
       "type": "backend",
       "sublabel": "root 監督／重啟清場／排程維護",
-      "responsibility": "容器內 root 監督層：tini 下的 thala-init 以退避策略監督 thala-daemon；thala-daemon 負責啟動 thala-core、monitor 與 thala-judgment-proxy，執行週期性磁碟守衛、GitHub 快照同步、版本晉升（/releases/current）與重啟後舊租約清場。",
+      "responsibility": "單一容器 thala-runtime 內的 root 監督層：tini 下的 thala-init 以退避策略監督 thala-daemon；thala-daemon 負責啟動 thala-core、monitor 與 thala-judgment-proxy，執行週期性磁碟守衛、GitHub 快照同步、版本晉升（/releases/current）與重啟後舊租約清場。",
       "basis": "observed",
       "evidence": [
         {
@@ -268,7 +268,7 @@
       "label": "外部 JEV（Shadow 旁路）",
       "type": "external",
       "sublabel": "JEV 旁路校正（非權威）",
-      "responsibility": "外部 Decision 模型提供者（TypeSafe System One／JEV）：由 root daemon 啟動獨立 CONNECT 代理（thala-judgment-proxy，限連 api.typesafe.ai:443）與 shadow worker，對選模、規模預估、成本控制與能力證據作事後 Shadow 旁路呼叫與稽核校正；在 M5 只作稽核，永不直接成為 authority。",
+      "responsibility": "外部 Decision 模型提供者（TypeSafe System One／JEV）：由 root daemon 啟動獨立 CONNECT 代理（thala-judgment-proxy，限連 api.typesafe.ai:443）與 shadow worker，對選模、規模預估、成本控制與能力證據作事後 Shadow 旁路呼叫與稽核校正；目前僅作稽核，永不直接成為 authority。",
       "basis": "observed",
       "evidence": [
         {
@@ -334,10 +334,10 @@
     },
     {
       "id": "m5-envelope",
-      "label": "M5 量測凍結、試跑包絡與派工閘門",
+      "label": "派工閘門與量測凍結（評測選用）",
       "type": "security",
-      "sublabel": "量測凍結／採樣對帳／自動開閘",
-      "responsibility": "全域派工閘門與 M5 包絡守衛：維護持久 dispatch_gates（Drain、DiskCritical、ReleaseSwitch、IntakeClosed 等）與唯一 active 量測凍結，每輪取樣 /proc/net 並對帳外連與配對額度，異常或超限即自動關閘停止派工與啟動。",
+      "sublabel": "日常派工閘門｜評測選用：凍結、包絡與取樣",
+      "responsibility": "全域派工閘門與評測選用守衛：日常維護持久 dispatch_gates（Drain、DiskCritical、ReleaseSwitch、IntakeClosed 等）；僅於正式評測試跑時額外啟用唯一 active 量測凍結、/proc/net 外連取樣對帳與配對額度包絡守衛，異常或超限即自動開閘停止派工與啟動。",
       "basis": "observed",
       "evidence": [
         {
@@ -706,7 +706,7 @@
     {
       "id": "host-external",
       "kind": "region",
-      "label": "容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）",
+      "label": "容器外（Host 與外部服務）：User／Main Agent、JEV 旁路、GitHub 與宿主營運（thala-ctl＋ops.jsonl）",
       "wraps": [
         "container-ops",
         "github-forge",
@@ -722,7 +722,7 @@
           "line": 38,
           "end_line": 102,
           "excerpt_sha256": "b28e47494bd9ba8310119a0d303a799e06e8e79733608015f6d30255115bbf4d",
-          "claim": "宿主機 thala-ctl 管理容器生命週期與 M5 試跑。"
+          "claim": "宿主機 thala-ctl 管理容器生命週期與評測選用試跑腳本。"
         },
         {
           "path": "crates/thala-domain/src/judgment_provider.rs",
@@ -736,7 +736,7 @@
     {
       "id": "core-state-zone",
       "kind": "region",
-      "label": "容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）",
+      "label": "單一容器 thala-runtime 內部｜core UID 編排、Workflow、Decision 與狀態層（/state＋/git）",
       "wraps": [
         "agent-dispatch",
         "child-split",
@@ -769,7 +769,7 @@
     {
       "id": "daemon-root-zone",
       "kind": "security-group",
-      "label": "容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）",
+      "label": "單一容器 thala-runtime 內部｜root UID 監督、閘門與隔離啟動層",
       "wraps": [
         "daemon-supervisor",
         "job-isolation",
@@ -796,7 +796,7 @@
     {
       "id": "job-sandbox",
       "kind": "security-group",
-      "label": "容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）",
+      "label": "單一容器 thala-runtime 內部｜租用 Job UID 沙箱執行層",
       "wraps": [
         "external-agents",
         "review-gates",
@@ -1343,8 +1343,8 @@
       "impact": "圖中所有流程、邊界與 Decision 層定位均由原始碼佐證，不包含執行期實測數據。"
     },
     {
-      "id": "jev-shadow-only-in-m5",
-      "question": "M5 shadow worker 的回覆只供旁路稽核；部署中的 auto_adopt_judgment 授權內容未由本次靜態核對確認。",
+      "id": "jev-shadow-only",
+      "question": "shadow worker 的回覆只供旁路稽核；部署中的 auto_adopt_judgment 授權內容未由本次靜態核對確認。",
       "impact": "不得據此推定正式環境的採納狀態；一般 promote 仍依回覆與授權分流為 Adopted、Fallback 或 AskMainAgent。"
     }
   ],

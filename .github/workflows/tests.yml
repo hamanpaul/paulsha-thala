@@ -288,6 +288,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetch pinned architecture source revision
+        run: |
+          rev="$(python3 -c "import json; print(json.load(open('docs/architecture/facts.json'))['repository']['revision'])")"
+          git cat-file -e "${rev}^{commit}" 2>/dev/null || git fetch --depth=1 origin "$rev"
       - name: pytest（tests/）
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"

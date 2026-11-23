@@ -20,7 +20,7 @@
     ],
     "excludes": [
       "首次送件（thala submit）的收件與 lane 分流流程，另見 01 工作受理。",
-      "M5 試跑定稿報表如何彙總介入次數，另見 08 量測與試跑（M5）。"
+      "評測選用試跑定稿報表如何彙總介入次數，另見 08 量測與試跑（評測選用）。"
     ]
   },
   "participants": [
@@ -73,7 +73,7 @@
       "type": "external",
       "sublabel": "proxy 旁路校正",
       "overview_component": "jev-shadow-proxy",
-      "responsibility": "外部 Decision 模型提供者（TypeSafe System One／JEV）：經由 thala-judgment-proxy（限連 api.typesafe.ai:443）與 shadow worker 執行事後旁路校正與稽核，在 M5 永不直接成為 authority。",
+      "responsibility": "外部 Decision 模型提供者（TypeSafe System One／JEV）：經由 thala-judgment-proxy（限連 api.typesafe.ai:443）與 shadow worker 執行事後旁路校正與稽核，目前永不直接成為 authority。",
       "basis": "observed",
       "evidence": [
         {
@@ -249,7 +249,7 @@
           "claim": "獨立 CONNECT 代理限連 api.typesafe.ai:443。"
         }
       ],
-      "note": "M5 僅記稽核與校正數據，永不直接覆蓋 Core 或 Owner 權威"
+      "note": "目前 Shadow 旁路僅記稽核與校正數據，永不直接覆蓋 Core 或 Owner 權威"
     },
     {
       "id": "s02-notify-owner",
@@ -367,7 +367,7 @@
   "unknowns": [
     {
       "id": "judgment-proxy-shadow",
-      "question": "M5 另支援 judgment shadow 觀測模式（記錄自動代理建議以供比對），但不取代 owner 的實際最終裁決權。",
+      "question": "另支援 judgment shadow 觀測模式（記錄自動代理建議以供比對），但不取代 owner 的實際最終裁決權。",
       "impact": "所有影響出貨與授權邊界的裁決均以 SQLite 內的正式 Judgment 與 OwnerSignoffRecord 為準。"
     }
   ],

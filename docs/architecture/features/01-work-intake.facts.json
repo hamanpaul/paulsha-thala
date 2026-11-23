@@ -15,8 +15,8 @@
   "scope": {
     "includes": [
       "Owner 透過 thala submit 送入 spec、authorization、workflow 與 GitHub issue 綁定，或以 revise-spec／revise-authorization 修訂既有 claim。",
-      "量測凍結期間（M5）的 lane 分流（Cohort 是成員分類，LaneKind 只有 Coverage／FaultInjection），並核對目標分支白名單與 issue 名冊順序。",
-      "交易內由 submit_allowed 檢查 ReleaseSwitch 與 IntakeClosed；後者僅容許尚無 claim 時的 smoke 例外，M5 一般送件不使用此例外，並寫入 SQLite /state、背景抓取 GitHub issue 快照。"
+      "啟用量測凍結時（評測選用）的 lane 分流（Cohort 是成員分類，LaneKind 只有 Coverage／FaultInjection），並核對目標分支白名單與 issue 名冊順序。",
+      "交易內由 submit_allowed 檢查 ReleaseSwitch 與 IntakeClosed；後者僅容許尚無 claim 時的 smoke 例外，一般送件不使用此例外，並寫入 SQLite /state、背景抓取 GitHub issue 快照。"
     ],
     "excludes": [
       "送件落盤後的 Core loop 下一步推導與 stage 派工，另見 02 規劃與下一步決策。",
@@ -227,7 +227,7 @@
           "claim": "驗證量測凍結下的目標分支與名冊規則。"
         }
       ],
-      "condition": "M5 凍結期間，cohort 需符合 issue 名冊順序與目標分支；Coverage／FaultInjection 另依 lane 規則驗證"
+      "condition": "啟用量測凍結期間（評測選用），cohort 需符合 issue 名冊順序與目標分支；Coverage／FaultInjection 另依 lane 規則驗證"
     },
     {
       "id": "s04-begin-tx",

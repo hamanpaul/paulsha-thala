@@ -78,8 +78,8 @@
     {
       "id": "container-ops",
       "type": "frontend",
-      "label": "容器營運與 M5（Host）",
-      "sublabel": "thala-ctl 升級／rollback／版本分離",
+      "label": "容器營運（Host）",
+      "sublabel": "thala-ctl 升級／rollback／評測",
       "sources": [
         {
           "path": "scripts/container/thala-ctl",
@@ -109,7 +109,7 @@
     {
       "id": "daemon-supervisor",
       "type": "backend",
-      "label": "容器監督、重啟恢復與磁碟守衛",
+      "label": "Root 監督、重啟恢復與磁碟守衛",
       "sublabel": "root 監督／重啟清場／排程維護",
       "sources": [
         {
@@ -316,8 +316,8 @@
     {
       "id": "m5-envelope",
       "type": "security",
-      "label": "M5 量測凍結、試跑包絡與派工閘門",
-      "sublabel": "量測凍結／採樣對帳／自動開閘",
+      "label": "派工閘門與量測凍結（評測選用）",
+      "sublabel": "日常派工閘門｜評測選用：凍結、包絡與取樣",
       "sources": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
@@ -658,7 +658,7 @@
   "boundaries": [
     {
       "kind": "region",
-      "label": "容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）",
+      "label": "容器外（Host 與外部服務）：User／Main Agent、JEV 旁路、GitHub 與宿主營運（thala-ctl＋ops.jsonl）",
       "wraps": [
         "container-ops",
         "github-forge",
@@ -671,7 +671,7 @@
     },
     {
       "kind": "region",
-      "label": "容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）",
+      "label": "單一容器 thala-runtime 內部｜core UID 編排、Workflow、Decision 與狀態層（/state＋/git）",
       "wraps": [
         "agent-dispatch",
         "child-split",
@@ -687,7 +687,7 @@
     },
     {
       "kind": "security-group",
-      "label": "容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）",
+      "label": "單一容器 thala-runtime 內部｜root UID 監督、閘門與隔離啟動層",
       "wraps": [
         "daemon-supervisor",
         "job-isolation",
@@ -697,7 +697,7 @@
     },
     {
       "kind": "security-group",
-      "label": "容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）",
+      "label": "單一容器 thala-runtime 內部｜租用 Job UID 沙箱執行層",
       "wraps": [
         "external-agents",
         "review-gates",

@@ -49,8 +49,9 @@ thala_ctl_rollback_image old
             git('init', '-q')
             git('config', 'user.email', 'fixture@example.invalid')
             git('config', 'user.name', 'fixture')
-            (repo / 'scripts').mkdir()
-            (repo / 'scripts/gates.sh').write_text('exit 0\n')
+            (repo / '.thala/gates').mkdir(parents=True)
+            gate = CTL.parents[2] / '.thala/gates/integration.json'
+            (repo / '.thala/gates/integration.json').write_text(gate.read_text())
             git('add', '.')
             git('commit', '-qm', 'base')
             base, tree = git('rev-parse', 'HEAD'), git('rev-parse', 'HEAD^{tree}')
@@ -64,8 +65,9 @@ thala_ctl_rollback_image old
             executable = root / 'claude'
             executable.write_text('''#!/bin/bash
 if [[ "$1" == builder ]]; then
- echo changed > result.txt
- git add result.txt
+ echo changed > feature.txt
+ printf '%s\\n' "$CARGO_HOME" > "$HOME/builder-cargo-home"
+ git add feature.txt
  git commit -qm candidate
  result=BUILT
 else
@@ -74,12 +76,37 @@ fi
 printf '{"type":"result","result":"%s","num_turns":1,"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\\n' "$result"
 ''')
             executable.chmod(0o755)
+            cargo = root / 'cargo'
+            cargo.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+record = dict(argv=sys.argv[1:], cargo_home=os.environ['CARGO_HOME'],
+              target=os.environ['CARGO_TARGET_DIR'],
+              profiles=[os.environ.get(key) for key in
+                        ('CARGO_INCREMENTAL', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG')],
+              config=Path(os.environ['CARGO_HOME'], 'config.toml').read_text())
+Path(os.environ['HOME'], 'gate.json').write_text(json.dumps(record))
+sys.exit(0 if sys.argv[1] == 'test' and Path('feature.txt').is_file() else 1)
+''')
+            cargo.chmod(0o755)
             script = subprocess.check_output(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; thala_ctl_m5_pair_run_container_script'], text=True)
             import os
+            vendor = root / 'cargo-vendor'  # R104-PE：第 12 個參數是 image 的 Cargo vendor 目錄
+            vendor.mkdir()
             result = subprocess.run(['bash', '-c', script, 'fixture', str(scratch), str(repo), base, tree,
-                'claude', 'builder', 'merge_commit', str(definition), str(versions), '', 'reviewer'],
+                'claude', 'builder', 'merge_commit', str(definition), str(versions), '', 'reviewer', str(vendor)],
                 env=dict(os.environ, PATH=str(root) + ':/usr/bin:/bin'), capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads((scratch / 'home/gate.json').read_text())
+            self.assertEqual(record['argv'], json.loads(gate.read_text())['how_to_execute'].split()[1:])
+            self.assertEqual(record['profiles'], ['0', '0', '0'])
+            self.assertNotEqual(record['cargo_home'], (scratch / 'home/builder-cargo-home').read_text().strip())
+            self.assertEqual(Path(record['cargo_home']).parent, scratch)
+            self.assertEqual(Path(record['target']).parent, scratch)
+            self.assertFalse(Path(record['target']).is_relative_to(repo))
+            self.assertEqual(record['config'], f'[source.crates-io]\nreplace-with = "thala-vendored"\n\n[source.thala-vendored]\ndirectory = "{vendor}"\n\n[net]\noffline = true\n')
+            self.assertNotIn('scripts/gates.sh', script)
+            self.assertTrue(json.loads((scratch / 'out/result.json').read_text())['integration_gate_passed'])
             review = json.loads((scratch / 'out/review-result.json').read_text())
             self.assertTrue(review['passed'])
             self.assertEqual(review['candidate_commit'], review['reviewed_commit'])

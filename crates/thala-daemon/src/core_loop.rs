@@ -386,6 +386,7 @@ fn run_tick_with_timing(
     target_tips: &mut TargetTipWatch,
     slowest_claim_ms: &Cell<u64>,
 ) -> io::Result<()> {
+    slowest_claim_ms.set(0);
     let now = unix_now();
     // Elapsed cooling can cross the trial threshold without a new terminal.
     // Reconcile persisted history before processing any claim this tick.

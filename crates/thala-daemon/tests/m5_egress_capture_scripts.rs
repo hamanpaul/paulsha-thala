@@ -27,6 +27,17 @@ fn find_tool(tool: &str) -> Option<PathBuf> {
     None
 }
 
+fn wait_for(condition: impl Fn() -> bool, timeout: std::time::Duration, label: &str) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label}: condition did not become true before timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 struct StubEnv {
     _root_dir: tempfile::TempDir,
     bin_dir: PathBuf,
@@ -623,12 +634,11 @@ fn m5_egr_capture_filters_only_exact_known_stderr_lines() {
             .thala_host_root
             .join("audit/egress")
             .join(format!("{session}.jsonl.docker0.stderr"));
-        for _ in 0..20 {
-            if expected_complete || fs::metadata(&docker0_stderr).unwrap().len() > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        wait_for(
+            || expected_complete || fs::metadata(&docker0_stderr).unwrap().len() > 0,
+            std::time::Duration::from_secs(5),
+            &format!("{name}: stderr was not observed in time"),
+        );
         let out = env.run_ctl(&["m5", "egress-capture", "status"]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(

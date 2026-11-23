@@ -248,6 +248,35 @@ def review_page(browser, html: Path, output: Path, one_screen: bool, expected_it
     _settle(page)
     nav = _check_nav(page, html, expected_items)
     wheel = _check_wheel(page, nodes)
+    sticky_info = None
+    if not one_screen and ir.get("diagram_type") == "sequence":
+        page.evaluate("Archify.view.reset(); scrollTo(0, 0)")
+        page.wait_for_timeout(200)
+        at_top = page.evaluate("(() => { const el = document.getElementById('sw-seq-sticky'); return !!el && el.classList.contains('is-visible'); })()")
+        assert not at_top, "時序圖在頁頂時凍結表頭不應顯示"
+        page.evaluate("scrollTo(0, 450)")
+        page.wait_for_timeout(250)
+        sticky_info = page.evaluate("""(() => {
+          const bar = document.getElementById('sw-seq-sticky');
+          if (!bar || !bar.classList.contains('is-visible')) return {visible: false};
+          const barBox = bar.getBoundingClientRect();
+          const clones = [...bar.querySelectorAll('.sw-seq-node')];
+          const svg = document.querySelector('.diagram-container > svg');
+          const drifts = clones.map(c => {
+            const id = c.getAttribute('data-sw-sticky-target');
+            const real = svg.querySelector(`g[data-node-id="${id}"]`);
+            const cr = c.getBoundingClientRect(), rr = real.getBoundingClientRect();
+            return Math.abs((cr.left + cr.width / 2) - (rr.left + rr.width / 2));
+          });
+          return {visible: true, top: Math.round(barBox.top), height: Math.round(barBox.height),
+                  count: clones.length, max_x_drift_px: Math.round(Math.max(...drifts) * 100) / 100};
+        })()""")
+        assert sticky_info["visible"], ("時序圖捲下後凍結表頭未顯示", stem, sticky_info)
+        assert sticky_info["top"] == 0 and sticky_info["count"] == len(nodes), (stem, sticky_info)
+        assert sticky_info["max_x_drift_px"] <= 2.0, ("凍結表頭與生命線水平未對齊", stem, sticky_info)
+        page.screenshot(path=str(output / f"{stem}-sticky.png"), full_page=False)
+        page.evaluate("scrollTo(0, 0)")
+        page.wait_for_timeout(200)
     if one_screen:
         for identity in OVERVIEW_FOCUS:
             svg.locator(f'g[data-node-id="{identity}"]').click()
@@ -282,7 +311,7 @@ def review_page(browser, html: Path, output: Path, one_screen: bool, expected_it
             "nodes": len(nodes), "directional_svg_paths": len(edges), "viewports": measurements,
             "nav": {"items": nav["items"], "links": [x["raw"] for x in nav["links"]], "disabled": len(nav["disabled"]),
                     "current": nav["current"], "hint": nav["hint"]},
-            "wheel": wheel, "file_navigation_click": navigated, "browser_errors": errors, "http_requests": requests}
+            "wheel": wheel, "sticky_header": sticky_info, "file_navigation_click": navigated, "browser_errors": errors, "http_requests": requests}
 
 
 def review(html, output, all_pages=False):

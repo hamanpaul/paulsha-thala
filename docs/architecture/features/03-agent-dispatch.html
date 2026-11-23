@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=03-agent-dispatch original-sha256=70010f83fc18fa6e48a8b7067c86898b6532de4de58f0c411c6b48b41b0bed47 -->
+<!-- SW-OVERLAY:START viewer-overlay/3 page=03-agent-dispatch original-sha256=70010f83fc18fa6e48a8b7067c86898b6532de4de58f0c411c6b48b41b0bed47 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5099,9 +5099,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 #sw-overlay-nav .is-current{border-color:var(--arrow-emphasis,#34d399);color:var(--arrow-emphasis,#34d399);font-weight:700}
 #sw-overlay-nav .is-missing{opacity:.45;border-style:dashed;cursor:not-allowed}
 html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
-@media print{#sw-overlay-nav{display:none}}
+#sw-seq-sticky{position:fixed;top:0;left:0;z-index:6;display:none;overflow:hidden;pointer-events:none;background:var(--surface,var(--bg,#0f172a));border-bottom:1px solid var(--toolbar-border,rgba(148,163,184,.28));box-shadow:0 4px 14px rgba(0,0,0,.14)}
+#sw-seq-sticky.is-visible{display:block}
+#sw-seq-sticky .sw-seq-svg{position:absolute;top:0;display:block;overflow:visible;pointer-events:none}
+#sw-seq-sticky .sw-seq-node{pointer-events:auto;cursor:pointer}
+#sw-seq-sticky .sw-seq-node:hover rect:not(.c-mask){filter:brightness(1.06)}
+html[data-present="true"] #sw-seq-sticky,html[data-embed="true"] #sw-seq-sticky{display:none!important}
+@media print{#sw-overlay-nav,#sw-seq-sticky{display:none!important}}
 </style>
-<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="03 Agent 選擇與派工">03 派工</span></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試 gate">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="3"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-work-intake.html" title="01 工作受理">01 受理</a></li><li><a class="sw-ov-item" href="02-planning-next-step.html" title="02 規劃與下一步決策">02 決策</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="03 Agent 選擇與派工">03 派工</span></li><li><a class="sw-ov-item" href="04-job-isolation.html" title="04 Job 執行與隔離">04 隔離</a></li><li><a class="sw-ov-item" href="05-review-gates.html" title="05 審查與測試 gate">05 審查</a></li><li><a class="sw-ov-item" href="06-merge-ship.html" title="06 合併與出貨">06 合併</a></li><li><a class="sw-ov-item" href="07-owner-intervention.html" title="07 Owner 介入與簽核">07 介入</a></li><li><a class="sw-ov-item" href="08-m5-trial.html" title="08 量測與試跑（評測選用）">08 試跑</a></li><li><a class="sw-ov-item" href="09-container-ops.html" title="09 容器營運與升級">09 營運</a></li><li><a class="sw-ov-item" href="10-state-audit.html" title="10 狀態與稽核">10 狀態</a></li><li><a class="sw-ov-item" href="11-external-integration.html" title="11 外部整合">11 外部</a></li></ol></nav>
 <script id="sw-overlay-script">
 (function () {
   'use strict';
@@ -5246,7 +5252,114 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
       if (gap > 0) nav.style.marginTop = (8 + gap) + 'px';
     }
   }
-  function sync() { place(); syncHint(); }
+  function sync() { place(); syncHint(); updateSticky(); }
+  // 時序圖頂部參與者表頭凍結：僅在 sequence 圖且原表頭捲出視窗上緣時顯示，並與主 SVG 縮放／平移精準對齊。
+  var stickyBar = null, stickySvg = null, stickyBand = null, stickyRaf = 0;
+  function buildSticky() {
+    if (stickyBar) return true;
+    var svg = diagram();
+    if (!svg || svg.getAttribute('data-motion-choreography') !== 'sequence') return false;
+    var vb = svg.viewBox && svg.viewBox.baseVal;
+    if (!vb || vb.width <= 0 || vb.height <= 0) return false;
+    var heads = svg.querySelectorAll('g[data-node-id]');
+    if (heads.length < 2) return false;
+    var minY = Infinity, maxY = -Infinity;
+    for (var i = 0; i < heads.length; i++) {
+      var bb = heads[i].getBBox();
+      if (bb.height > 0) {
+        if (bb.y < minY) minY = bb.y;
+        if (bb.y + bb.height > maxY) maxY = bb.y + bb.height;
+      }
+    }
+    if (!isFinite(minY) || !isFinite(maxY)) return false;
+    var pad = 8;
+    var bandY = Math.max(vb.y, minY - pad);
+    var bandH = (maxY - minY) + pad * 2;
+    stickyBand = { x: vb.x, y: bandY, w: vb.width, h: bandH };
+    stickyBar = document.createElement('div');
+    stickyBar.id = 'sw-seq-sticky';
+    stickyBar.setAttribute('aria-hidden', 'true');
+    var ns = svg.namespaceURI;
+    stickySvg = document.createElementNS(ns, 'svg');
+    stickySvg.setAttribute('class', 'sw-seq-svg');
+    stickySvg.setAttribute('viewBox', vb.x + ' ' + bandY + ' ' + vb.width + ' ' + bandH);
+    stickySvg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    for (var j = 0; j < heads.length; j++) {
+      var orig = heads[j];
+      var nodeId = orig.getAttribute('data-node-id');
+      var clone = orig.cloneNode(true);
+      clone.removeAttribute('id');
+      clone.removeAttribute('data-node-id');
+      clone.removeAttribute('tabindex');
+      clone.removeAttribute('role');
+      clone.removeAttribute('aria-label');
+      clone.removeAttribute('aria-pressed');
+      clone.setAttribute('class', 'sw-seq-node');
+      clone.setAttribute('data-sw-sticky-target', nodeId || '');
+      var anims = clone.querySelectorAll('[data-animate]');
+      for (var k = 0; k < anims.length; k++) anims[k].removeAttribute('data-animate');
+      var ids = clone.querySelectorAll('[id]');
+      for (var m = 0; m < ids.length; m++) ids[m].removeAttribute('id');
+      (function (targetId) {
+        clone.addEventListener('click', function () {
+          var s = diagram();
+          var real = s && s.querySelector('g[data-node-id="' + targetId + '"]');
+          if (real) real.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        });
+      })(nodeId);
+      stickySvg.appendChild(clone);
+    }
+    stickyBar.appendChild(stickySvg);
+    document.body.appendChild(stickyBar);
+    return true;
+  }
+  function updateSticky() {
+    var root = document.documentElement;
+    if (root.getAttribute('data-present') === 'true' || root.getAttribute('data-embed') === 'true') {
+      if (stickyBar) stickyBar.classList.remove('is-visible');
+      return;
+    }
+    if (!buildSticky()) return;
+    var svg = diagram();
+    var box = document.querySelector('.diagram-container');
+    if (!svg || !box) { stickyBar.classList.remove('is-visible'); return; }
+    var heads = svg.querySelectorAll('g[data-node-id]');
+    var headTop = Infinity;
+    for (var i = 0; i < heads.length; i++) {
+      var r = heads[i].getBoundingClientRect();
+      if (r.height > 0 && r.top < headTop) headTop = r.top;
+    }
+    var svgRect = svg.getBoundingClientRect();
+    var boxRect = box.getBoundingClientRect();
+    var vb = svg.viewBox && svg.viewBox.baseVal;
+    if (!isFinite(headTop) || !vb || vb.width <= 0 || vb.height <= 0) {
+      stickyBar.classList.remove('is-visible');
+      return;
+    }
+    var scale = Math.min(svgRect.width / vb.width, svgRect.height / vb.height);
+    var renderW = vb.width * scale;
+    var renderH = stickyBand.h * scale;
+    var renderLeft = svgRect.left + (svgRect.width - renderW) / 2;
+    var show = headTop < 0 && svgRect.bottom > renderH + 40;
+    if (!show) {
+      stickyBar.classList.remove('is-visible');
+      return;
+    }
+    var clipLeft = Math.max(0, boxRect.left);
+    var clipRight = Math.min(window.innerWidth, boxRect.right);
+    var clipW = Math.max(0, clipRight - clipLeft);
+    stickyBar.style.left = clipLeft + 'px';
+    stickyBar.style.width = clipW + 'px';
+    stickyBar.style.height = Math.ceil(renderH) + 'px';
+    stickySvg.style.left = (renderLeft - clipLeft) + 'px';
+    stickySvg.style.width = renderW + 'px';
+    stickySvg.style.height = renderH + 'px';
+    stickyBar.classList.add('is-visible');
+  }
+  function scheduleSticky() {
+    if (stickyRaf) return;
+    stickyRaf = requestAnimationFrame(function () { stickyRaf = 0; updateSticky(); });
+  }
   // Archify 的 Reader 在 resize 後的下一個畫格才重排標題與工具列，故延到其後再量。
   var pending = 0;
   function schedule() {
@@ -5256,6 +5369,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     setTimeout(sync, 700);
   }
   document.addEventListener('wheel', onWheel, { passive: false });
+  window.addEventListener('scroll', scheduleSticky, { passive: true });
   window.addEventListener('resize', schedule);
   window.addEventListener('load', schedule);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
@@ -5269,6 +5383,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         var el = document.querySelector(sel);
         if (el) watch.observe(el);
       });
+      var svg = diagram();
+      if (svg && typeof MutationObserver === 'function') {
+        new MutationObserver(scheduleSticky).observe(svg, { attributes: true, attributeFilter: ['style', 'class'] });
+      }
     });
   }
   document.addEventListener('DOMContentLoaded', sync);

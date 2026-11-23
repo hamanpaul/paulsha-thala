@@ -120,29 +120,31 @@ def test_thala_feature_overview_follows_domain_and_boundary_contracts():
     # 11 個功能群皆在總覽節點中且每個節點皆有「功能名稱＋一句話作用說明（sublabel）」
     expected_nodes = {
         "work-intake",
-        "planning-next-step",
-        "agent-dispatch",
-        "job-isolation",
-        "wrapper-sandbox",
-        "review-gates",
-        "harvest",
-        "merge-ship",
-        "managed-repo",
         "owner-intervention",
-        "status-monitor",
-        "m5-host-trial",
-        "m5-envelope",
+        "jev-shadow-proxy",
+        "github-forge",
         "container-ops",
         "ops-audit",
-        "daemon-supervisor",
+        "planning-next-step",
+        "decision-judgment",
+        "child-split",
+        "persona-skill",
+        "agent-dispatch",
         "state-audit",
-        "github-forge",
+        "merge-ship",
+        "harvest",
+        "managed-repo",
+        "daemon-supervisor",
+        "m5-envelope",
+        "job-isolation",
+        "wrapper-sandbox",
         "external-agents",
+        "review-gates",
     }
     assert set(nodes) == expected_nodes
     for cid, node in nodes.items():
         assert node.get("sublabel") and len(node["sublabel"]) >= 8, cid
-    # 四個互斥的權限與環境邊界，涵蓋全部 19 個總覽節點
+    # 四個互斥的權限與環境邊界，涵蓋全部 21 個總覽節點
     bounds = {b["id"]: b for b in facts["boundaries"]}
     assert set(bounds) == {"host-external", "daemon-root-zone", "job-sandbox", "core-state-zone"}
     wrapped = [w for b in facts["boundaries"] for w in b["wraps"]]

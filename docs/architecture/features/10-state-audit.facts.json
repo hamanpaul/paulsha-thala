@@ -128,7 +128,7 @@
       "label": "Monitor／Doctor",
       "type": "backend",
       "sublabel": "唯讀快照與事件訂閱",
-      "overview_component": "status-monitor",
+      "overview_component": "state-audit",
       "responsibility": "以 open_read_only 唯讀連線提供一致性快照與增量事件流（events_after_snapshot），並彙整全系統健康診斷（doctor_view）。",
       "basis": "observed",
       "evidence": [

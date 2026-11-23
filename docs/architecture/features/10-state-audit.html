@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=10-state-audit original-sha256=bb1bd5cc188b93413e1cddf024c4516bbe8f4bc132d3d6cd306a1fbcc618f45e -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=10-state-audit original-sha256=cf5dfe746faae81638d276f4a5465b1ae759d20a3ce5f0a3033cb0154dba3a02 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5393,7 +5393,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 820" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 840" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜10 狀態與稽核</title>
         <desc id="archify-diagram-description">以 SQLite /state 作為全系統單一狀態權威，透過 WAL、FOREIGN KEY、只增不改觸發器、StateWitness 見證掃描與唯讀 Monitor 確保資料一致性。</desc>
         <!-- Definitions -->
@@ -5421,16 +5421,16 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <!-- Time Segments -->
         <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="296" width="824" height="148" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="296" width="824" height="158" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="458" width="824" height="264" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="468" width="824" height="274" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 129.5 142 L 129.5 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 300.25 142 L 300.25 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 471 142 L 471 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 641.75 142 L 641.75 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 812.5 142 L 812.5 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 129.5 142 L 129.5 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 300.25 142 L 300.25 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 471 142 L 471 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 641.75 142 L 641.75 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 812.5 142 L 812.5 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5462,43 +5462,43 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="sqlite-db" data-edge-to="writers" data-edge-label="回傳遞增序號（seq）與交易收據" data-edge-key="3" data-edge-id="s04-tx-committed">
-          <path data-composition-edge-from="sqlite-db" data-composition-edge-to="writers" data-composition-edge-id="s04-tx-committed" data-composition-points="464,396;136.5,396" d="M 464 396 L 136.5 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-db" data-composition-edge-to="writers" data-composition-edge-id="s04-tx-committed" data-composition-points="464,406;136.5,406" d="M 464 406 L 136.5 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="198.55" y="376" width="203.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="300.25" y="386" class="t-muted" font-size="11" text-anchor="middle">回傳遞增序號（seq）與交易收據</text>
+          <rect x="198.55" y="386" width="203.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="300.25" y="396" class="t-muted" font-size="11" text-anchor="middle">回傳遞增序號（seq）與交易收據</text>
         </g>
         </g>
 
         <g data-edge-from="witness-audit" data-edge-to="sqlite-db" data-edge-label="Core 週期執行 witness_scan_tick 比對狀態指紋與授權變更紀錄" data-edge-key="4" data-edge-id="s05-witness-scan">
-          <path data-composition-edge-from="witness-audit" data-composition-edge-to="sqlite-db" data-composition-edge-id="s05-witness-scan" data-composition-points="634.75,474;478,474" d="M 634.75 474 L 478 474" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="witness-audit" data-composition-edge-to="sqlite-db" data-composition-edge-id="s05-witness-scan" data-composition-points="634.75,484;478,484" d="M 634.75 484 L 478 484" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="358.975" y="454" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="556.375" y="464" class="t-muted" font-size="11" text-anchor="middle">Core 週期執行 witness_scan_tick 比對狀態指紋與授權變更紀錄</text>
+          <rect x="358.975" y="464" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="556.375" y="474" class="t-muted" font-size="11" text-anchor="middle">Core 週期執行 witness_scan_tick 比對狀態指紋與授權變更紀錄</text>
         </g>
-        <text data-detail="context" x="490" y="492" class="t-muted" font-size="7"><tspan x="490" dy="0">條件：若發現繞過受控交易的異常資</tspan><tspan x="490" dy="11">料庫異動，立即記錄</tspan><tspan x="490" dy="11">WitnessMismatch 並告警</tspan></text>
+        <text data-detail="context" x="490" y="502" class="t-muted" font-size="7"><tspan x="490" dy="0">條件：若發現繞過受控交易的異常資</tspan><tspan x="490" dy="11">料庫異動，立即記錄</tspan><tspan x="490" dy="11">WitnessMismatch 並告警</tspan></text>
         </g>
 
         <g data-edge-from="sqlite-db" data-edge-to="witness-audit" data-edge-label="確認狀態一致性與雜湊鏈連續無缺漏" data-edge-key="5" data-edge-id="s06-witness-verdict">
-          <path data-composition-edge-from="sqlite-db" data-composition-edge-to="witness-audit" data-composition-edge-id="s06-witness-verdict" data-composition-points="478,558;634.75,558" d="M 478 558 L 634.75 558" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-db" data-composition-edge-to="witness-audit" data-composition-edge-id="s06-witness-verdict" data-composition-points="478,578;634.75,578" d="M 478 578 L 634.75 578" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="444.775" y="538" width="223.2" height="18" rx="3" class="c-mask"/>
-          <text x="556.375" y="548" class="t-muted" font-size="11" text-anchor="middle">確認狀態一致性與雜湊鏈連續無缺漏</text>
+          <rect x="444.775" y="558" width="223.2" height="18" rx="3" class="c-mask"/>
+          <text x="556.375" y="568" class="t-muted" font-size="11" text-anchor="middle">確認狀態一致性與雜湊鏈連續無缺漏</text>
         </g>
         </g>
 
         <g data-edge-from="monitor-srv" data-edge-to="sqlite-db" data-edge-label="以 open_read_only 唯讀連線查詢快照、訂閱後續事件或彙整 doctor 診斷" data-edge-key="6" data-edge-id="s07-monitor-query">
-          <path data-composition-edge-from="monitor-srv" data-composition-edge-to="sqlite-db" data-composition-edge-id="s07-monitor-query" data-composition-points="805.5,616;478,616" d="M 805.5 616 L 478 616" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="monitor-srv" data-composition-edge-to="sqlite-db" data-composition-edge-id="s07-monitor-query" data-composition-points="805.5,636;478,636" d="M 805.5 636 L 478 636" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="417.95000000000005" y="596" width="447.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="641.75" y="606" class="t-muted" font-size="11" text-anchor="middle">以 open_read_only 唯讀連線查詢快照、訂閱後續事件或彙整 doctor 診斷</text>
+          <rect x="417.95000000000005" y="616" width="447.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="641.75" y="626" class="t-muted" font-size="11" text-anchor="middle">以 open_read_only 唯讀連線查詢快照、訂閱後續事件或彙整 doctor 診斷</text>
         </g>
         </g>
 
         <g data-edge-from="sqlite-db" data-edge-to="monitor-srv" data-edge-label="回傳一致性快照與健康診斷（即便 monitor 忙碌，CLI 亦可直接唯讀查詢 fallback）" data-edge-key="7" data-edge-id="s08-monitor-reply">
-          <path data-composition-edge-from="sqlite-db" data-composition-edge-to="monitor-srv" data-composition-edge-id="s08-monitor-reply" data-composition-points="478,674;805.5,674" d="M 478 674 L 805.5 674" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-db" data-composition-edge-to="monitor-srv" data-composition-edge-id="s08-monitor-reply" data-composition-points="478,694;805.5,694" d="M 478 694 L 805.5 694" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="384.95000000000005" y="654" width="513.5999999999999" height="18" rx="3" class="c-mask"/>
-          <text x="641.75" y="664" class="t-muted" font-size="11" text-anchor="middle">回傳一致性快照與健康診斷（即便 monitor 忙碌，CLI 亦可直接唯讀查詢 fallback）</text>
+          <rect x="384.95000000000005" y="674" width="513.5999999999999" height="18" rx="3" class="c-mask"/>
+          <text x="641.75" y="684" class="t-muted" font-size="11" text-anchor="middle">回傳一致性快照與健康診斷（即便 monitor 忙碌，CLI 亦可直接唯讀查詢 fallback）</text>
         </g>
         </g>
 
@@ -5508,12 +5508,12 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text x="62" y="199" class="t-muted" font-size="9" font-weight="600">1. 開啟連線、共享維護鎖與 Schema 遷移驗證</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="252" width="206.4" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="265" class="t-muted" font-size="9" font-weight="600">2. IMMEDIATE 交易寫入與不可變稽核軌跡</text>
+          <rect x="56" y="366" width="206.4" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="379" class="t-muted" font-size="9" font-weight="600">2. IMMEDIATE 交易寫入與不可變稽核軌跡</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="436" width="232.4" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="449" class="t-muted" font-size="9" font-weight="600">3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢</text>
+          <rect x="56" y="446" width="232.4" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="459" class="t-muted" font-size="9" font-weight="600">3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢</text>
         </g>
 
         <!-- Participants -->
@@ -5577,10 +5577,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="746" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="766" data-legend-width="93">
-            <path d="M 40 763 L 74 763" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="766" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="766" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="786" data-legend-width="93">
+            <path d="M 40 783 L 74 783" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="786" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

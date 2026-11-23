@@ -3,7 +3,7 @@
   "diagram_type": "sequence",
   "meta": {
     "title": "thala｜02 規劃與下一步決策",
-    "subtitle": "Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。",
+    "subtitle": "Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導唯一合法動作。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/02-planning-next-step.html",
     "quality_profile": "showcase",
@@ -18,12 +18,12 @@
       "id": "core-loop",
       "type": "backend",
       "label": "Core Loop",
-      "sublabel": "core_loop::run_tick",
+      "sublabel": "6 大 Workflow 驅動",
       "sources": [
         {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 59,
-          "end_line": 83
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
@@ -35,26 +35,54 @@
     {
       "id": "facts-loader",
       "type": "database",
-      "label": "Facts 載入器",
-      "sublabel": "store::facts 讀交易",
+      "label": "SQLite /state",
+      "sublabel": "ClaimFacts 與寫入",
       "sources": [
         {
           "path": "crates/thala-store/src/facts.rs",
           "line": 1203,
           "end_line": 1262
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215
         }
       ]
     },
     {
-      "id": "plan-validator",
+      "id": "child-splitter",
       "type": "backend",
-      "label": "計畫驗證器",
-      "sublabel": "plan::validate_plan",
+      "label": "單拆分引擎",
+      "sublabel": "CreateChildClaim／FanIn",
       "sources": [
         {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 920,
+          "end_line": 926
+        }
+      ]
+    },
+    {
+      "id": "persona-skill",
+      "type": "backend",
+      "label": "Persona×Skill",
+      "sublabel": "角色與技能雜湊驗證",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/persona.rs",
+          "line": 3,
+          "end_line": 15
+        },
+        {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 23,
-          "end_line": 65
+          "line": 199,
+          "end_line": 218
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
@@ -80,41 +108,23 @@
           "end_line": 2145
         }
       ]
-    },
-    {
-      "id": "state-writer",
-      "type": "database",
-      "label": "狀態寫入器",
-      "sublabel": "SQLite /state 寫交易",
-      "sources": [
-        {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 621,
-          "end_line": 686
-        },
-        {
-          "path": "crates/thala-store/src/write.rs",
-          "line": 185,
-          "end_line": 215
-        }
-      ]
     }
   ],
   "segments": [
     {
       "from": 160,
-      "to": 308,
-      "label": "1. 每輪讀取完整事實快照"
+      "to": 318,
+      "label": "1. 每輪讀取事實快照與六大 Workflow 狀態"
     },
     {
-      "from": 322,
-      "to": 586,
-      "label": "2. 驗證規劃與推導下一步"
+      "from": 332,
+      "to": 606,
+      "label": "2. 驗證 Persona × Skill 組合與推導下一步"
     },
     {
-      "from": 600,
-      "to": 722,
-      "label": "3. 落盤決策與推進狀態"
+      "from": 620,
+      "to": 778,
+      "label": "3. 單拆分（Child Claim）與狀態落盤"
     }
   ],
   "messages": [
@@ -123,33 +133,33 @@
       "from": "core-loop",
       "to": "facts-loader",
       "y": 176,
-      "label": "每輪 tick 對開啟中的 claim 啟動唯讀交易載入事實",
+      "label": "每輪 tick 對開放 claim 載入完整 ClaimFacts",
       "variant": "default",
-      "note": "全自動迴圈：Core loop 不保存跨 tick 記憶體狀態，每次皆從 SQLite 重建"
+      "note": "全自動迴圈：不保存跨輪記憶體狀態，每次皆從 SQLite 重建"
     },
     {
       "id": "s02-return-facts",
       "from": "facts-loader",
       "to": "core-loop",
-      "y": 260,
-      "label": "回傳完整 ClaimFacts 事實快照",
+      "y": 270,
+      "label": "回傳 ClaimFacts 與綁定的六大 Workflow",
       "variant": "default",
-      "note": "含 Spec、Authorization、Plan、Job、Evidence、Judgment、Budget"
+      "note": "含 Spec、Authorization、Workflow、Plan、子單、Evidence、Budget"
     },
     {
       "id": "s03-check-plan",
       "from": "core-loop",
-      "to": "plan-validator",
-      "y": 338,
-      "label": "檢查 planner 產出的 Plan 是否符合驗收標準與 gate 契約",
+      "to": "persona-skill",
+      "y": 348,
+      "label": "驗證 Plan 拓撲、三大 Persona 指派與 required_skills 雜湊",
       "variant": "default"
     },
     {
       "id": "s04-plan-verdict",
-      "from": "plan-validator",
+      "from": "persona-skill",
       "to": "next-step-engine",
-      "y": 396,
-      "label": "確認 Stage 拓撲、JEV 綁定與 PlanningRisk 等級",
+      "y": 406,
+      "label": "傳入已驗證的 Stage、Persona 與 Skill 契約",
       "variant": "default",
       "note": "條件：若高風險或複審退回，觸發 PlanReview 或升級請求"
     },
@@ -157,33 +167,34 @@
       "id": "s05-derive-call",
       "from": "core-loop",
       "to": "next-step-engine",
-      "y": 480,
-      "label": "呼叫純函數 derive_next_step(facts) 計算唯一合法動作",
+      "y": 500,
+      "label": "呼叫 derive_next_step(facts) 推導唯一合法 NextAction",
       "variant": "default"
     },
     {
       "id": "s06-derive-result",
       "from": "next-step-engine",
       "to": "core-loop",
-      "y": 538,
-      "label": "回傳 NextStep（派發 Stage／Gate、請求裁決、排入合併或完成）",
+      "y": 558,
+      "label": "回傳 ReadyJob／CreateChildClaim／GitOperation／AskMainAgent",
       "variant": "default",
-      "note": "當推導出需裁決點時暫停自動推進，等待 owner 以 thala decide 介入"
+      "note": "若推導出 AskMainAgent 則暫停自動推進，等待 owner 以 thala decide 裁決"
     },
     {
-      "id": "s07-apply-step",
+      "id": "s07-spawn-child",
       "from": "core-loop",
-      "to": "state-writer",
-      "y": 616,
-      "label": "在單一寫入交易內建立 ReadyJob、JudgmentRequest 或更新衍生檢視",
-      "variant": "default"
+      "to": "child-splitter",
+      "y": 636,
+      "label": "若 Workflow 需拆單，依 child_claim_allowance 產生子單意圖",
+      "variant": "default",
+      "note": "條件：深度上限 1，子單繼承 lane 並自父 Budget 扣除 hold 預留"
     },
     {
       "id": "s08-commit-step",
-      "from": "state-writer",
-      "to": "core-loop",
-      "y": 674,
-      "label": "提交交易並寫入不可變狀態序列，供下一輪 launch 或 monitor 讀取",
+      "from": "child-splitter",
+      "to": "facts-loader",
+      "y": 730,
+      "label": "交易寫入子單與父 hold 預留（子單完工後 FanIn 回父單）",
       "variant": "default"
     }
   ]

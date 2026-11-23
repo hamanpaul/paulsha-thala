@@ -44,11 +44,11 @@
     },
     {
       "id": "core-judgment",
-      "label": "判斷點引擎",
-      "type": "backend",
-      "sublabel": "judgment::JudgmentPoint",
-      "overview_component": "planning-next-step",
-      "responsibility": "在推導下一步時識別需人工裁決的 JudgmentPoint，開立 JudgmentRequest 並驗證回覆是否符合當前 authority_digest。",
+      "label": "Decision 判斷層",
+      "type": "security",
+      "sublabel": "10 點三路分流",
+      "overview_component": "decision-judgment",
+      "responsibility": "thala 的 Decision 模型層（JudgmentPoint 10 決策點）：由 judgment::promote 依 QualificationKey 分流為自動採納（Adopted）、4 點確定性規則退路（Fallback）或交給 Owner／Main Agent（AskMainAgent）。",
       "basis": "observed",
       "evidence": [
         {
@@ -56,14 +56,39 @@
           "line": 12,
           "end_line": 95,
           "excerpt_sha256": "9bd5bb2a0c92da611b92d07185006220d0a8250499e9fbc502e57afaf397bdd8",
-          "claim": "JudgmentPoint、JudgmentRequest 與 AskReason 定義。"
+          "claim": "JudgmentPoint 10 決策點、JudgmentRequest 與 AskReason 定義。"
         },
         {
           "path": "crates/thala-domain/src/judgment.rs",
           "line": 96,
-          "end_line": 155,
-          "excerpt_sha256": "055339483be443af4749abd4a13199d0be98ed3d4354175ef51d9a547508aada",
-          "claim": "promote 驗證裁決回覆與授權摘要一致性。"
+          "end_line": 128,
+          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
+          "claim": "promote 三路分流與 4 點確定性規則退路。"
+        }
+      ]
+    },
+    {
+      "id": "jev-shadow",
+      "label": "JEV Shadow 旁路",
+      "type": "external",
+      "sublabel": "proxy 旁路校正",
+      "overview_component": "jev-shadow-proxy",
+      "responsibility": "外部 Decision 模型提供者（TypeSafe System One／JEV）：經由 thala-judgment-proxy（限連 api.typesafe.ai:443）與 shadow worker 執行事後旁路校正與稽核，在 M5 永不直接成為 authority。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment_provider.rs",
+          "line": 16,
+          "end_line": 47,
+          "excerpt_sha256": "76b39ae3d77e6371de8f6d81c7569a15559e8840b7944ca95dd544936e7b6a2d",
+          "claim": "JudgmentProviderKind::Jev 與固定端點契約。"
+        },
+        {
+          "path": "crates/thala-daemon/src/shadow.rs",
+          "line": 1,
+          "end_line": 10,
+          "excerpt_sha256": "8c6ebd1f6889566ffc0862431e732cbabe67f4a97291722fd743739153a73156",
+          "claim": "shadow 旁路只作稽核，永不成為 authority。"
         }
       ]
     },
@@ -173,16 +198,16 @@
       "id": "s01-raise-judgment",
       "from": "core-judgment",
       "to": "sqlite-store",
-      "label": "遇到需裁決點（Select／ResolveBlocked／FinalApproval）時開立 JudgmentRequest",
-      "phase": "1. 自動流程觸發判斷點並等待 Owner",
+      "label": "遇 10 決策點時依 promote 分流：授權採納、4 點規則退路或 AskMainAgent",
+      "phase": "1. Decision 判斷層三路分流與 JEV 旁路校正",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-domain/src/judgment.rs",
-          "line": 12,
-          "end_line": 95,
-          "excerpt_sha256": "9bd5bb2a0c92da611b92d07185006220d0a8250499e9fbc502e57afaf397bdd8",
-          "claim": "開立 JudgmentRequest 並標明 AskReason。"
+          "line": 96,
+          "end_line": 128,
+          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
+          "claim": "promote 依 QualificationKey 與確定性規則表分三路。"
         },
         {
           "path": "crates/thala-store/src/write/m5.rs",
@@ -192,14 +217,39 @@
           "claim": "record_approval_wait 與 start_suspension 記錄等待區間。"
         }
       ],
-      "note": "同時啟動 ApprovalWait 或 Suspension 計時，將等待 owner 的時間與自動執行時間分離"
+      "note": "無確定性規則或未授權時開立 JudgmentRequest 並記錄 ApprovalWait 等待計時"
+    },
+    {
+      "id": "s01b-jev-shadow",
+      "from": "core-judgment",
+      "to": "jev-shadow",
+      "label": "經 thala-judgment-proxy 送四類決策點至 JEV 作 Shadow 旁路校正",
+      "phase": "1. Decision 判斷層三路分流與 JEV 旁路校正",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/shadow.rs",
+          "line": 1,
+          "end_line": 10,
+          "excerpt_sha256": "8c6ebd1f6889566ffc0862431e732cbabe67f4a97291722fd743739153a73156",
+          "claim": "shadow 旁路只作稽核，永不成為 authority。"
+        },
+        {
+          "path": "crates/thala-daemon/src/bin/thala-judgment-proxy.rs",
+          "line": 1,
+          "end_line": 16,
+          "excerpt_sha256": "40975e627bf168067a2327f97aa8bdf0c773ec5046cb3cf8b2201ff89689f82d",
+          "claim": "獨立 CONNECT 代理限連 api.typesafe.ai:443。"
+        }
+      ],
+      "note": "M5 僅記稽核與校正數據，永不直接覆蓋 Core 或 Owner 權威"
     },
     {
       "id": "s02-notify-owner",
       "from": "sqlite-store",
       "to": "owner-operator",
       "label": "透過 thala status／inspect 呈現待回答問題、候選方案與卡關原因",
-      "phase": "1. 自動流程觸發判斷點並等待 Owner",
+      "phase": "1. Decision 判斷層三路分流與 JEV 旁路校正",
       "basis": "observed",
       "evidence": [
         {

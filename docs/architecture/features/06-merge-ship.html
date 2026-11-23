@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=06-merge-ship original-sha256=458b285967bde4916843193c1e2cdbbc9263a41ce973f1e06a973ba5661e474a -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=06-merge-ship original-sha256=c3662fc7d9eb8c9c7f5377f8d248f144723011af9314fd645d7e2cd02f888660 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5393,7 +5393,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 762" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 782" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜06 合併與出貨</title>
         <desc id="archify-diagram-description">集齊必備驗證的 Candidate 進入 FIFO MergeQueue，經 FinalApproval 產生 ShipCandidate，於受管 /git 儲存庫原子更新目標分支與 ship ref。</desc>
         <!-- Definitions -->
@@ -5421,17 +5421,17 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <!-- Time Segments -->
         <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="296" width="824" height="148" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="296" width="824" height="158" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="458" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="468" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 116.5 142 L 116.5 666" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 258.3 142 L 258.3 666" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 400.1 142 L 400.1 666" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 541.9000000000001 142 L 541.9000000000001 666" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 683.7 142 L 683.7 666" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 825.5 142 L 825.5 666" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 116.5 142 L 116.5 686" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 258.3 142 L 258.3 686" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 400.1 142 L 400.1 686" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 541.9000000000001 142 L 541.9000000000001 686" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 683.7 142 L 683.7 686" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 825.5 142 L 825.5 686" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5464,35 +5464,35 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="owner-approval" data-edge-to="sqlite-store" data-edge-label="寫入 FinalApproval 核准紀錄並於 /state 產生 ShipCandidate" data-edge-key="3" data-edge-id="s04-owner-approve">
-          <path data-composition-edge-from="owner-approval" data-composition-edge-to="sqlite-store" data-composition-edge-id="s04-owner-approve" data-composition-points="407.1,396;818.5,396" d="M 407.1 396 L 818.5 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="owner-approval" data-composition-edge-to="sqlite-store" data-composition-edge-id="s04-owner-approve" data-composition-points="407.1,406;818.5,406" d="M 407.1 406 L 818.5 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="418.69999999999993" y="376" width="388.2" height="18" rx="3" class="c-mask"/>
-          <text x="612.8" y="386" class="t-muted" font-size="11" text-anchor="middle">寫入 FinalApproval 核准紀錄並於 /state 產生 ShipCandidate</text>
+          <rect x="418.69999999999993" y="386" width="388.2" height="18" rx="3" class="c-mask"/>
+          <text x="612.8" y="396" class="t-muted" font-size="11" text-anchor="middle">寫入 FinalApproval 核准紀錄並於 /state 產生 ShipCandidate</text>
         </g>
         </g>
 
         <g data-edge-from="core-loop" data-edge-to="git-ops-runner" data-edge-label="建立具備 ExpectedResult（預期 parent 與 tree）的 GitOperation" data-edge-key="4" data-edge-id="s05-dispatch-git-op">
-          <path data-composition-edge-from="core-loop" data-composition-edge-to="git-ops-runner" data-composition-edge-id="s05-dispatch-git-op" data-composition-points="123.5,474;534.9000000000001,474" d="M 123.5 474 L 534.9000000000001 474" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="core-loop" data-composition-edge-to="git-ops-runner" data-composition-edge-id="s05-dispatch-git-op" data-composition-points="123.5,484;534.9000000000001,484" d="M 123.5 484 L 534.9000000000001 484" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="121.90000000000006" y="454" width="414.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="464" class="t-muted" font-size="11" text-anchor="middle">建立具備 ExpectedResult（預期 parent 與 tree）的 GitOperation</text>
+          <rect x="121.90000000000006" y="464" width="414.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="474" class="t-muted" font-size="11" text-anchor="middle">建立具備 ExpectedResult（預期 parent 與 tree）的 GitOperation</text>
         </g>
         </g>
 
         <g data-edge-from="git-ops-runner" data-edge-to="managed-git" data-edge-label="在受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支" data-edge-key="5" data-edge-id="s06-cas-update-ref">
-          <path data-composition-edge-from="git-ops-runner" data-composition-edge-to="managed-git" data-composition-edge-id="s06-cas-update-ref" data-composition-points="548.9000000000001,532;676.7,532" d="M 548.9000000000001 532 L 676.7 532" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="git-ops-runner" data-composition-edge-to="managed-git" data-composition-edge-id="s06-cas-update-ref" data-composition-points="548.9000000000001,542;676.7,542" d="M 548.9000000000001 542 L 676.7 542" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="389.0000000000001" y="512" width="447.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="612.8000000000001" y="522" class="t-muted" font-size="11" text-anchor="middle">在受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支</text>
+          <rect x="389.0000000000001" y="522" width="447.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="612.8000000000001" y="532" class="t-muted" font-size="11" text-anchor="middle">在受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支</text>
         </g>
-        <text data-detail="context" x="560.9000000000001" y="550" class="t-muted" font-size="7"><tspan x="560.9000000000001" dy="0">若中途崩潰重啟，reconcile_</tspan><tspan x="560.9000000000001" dy="11">merge 會比對祖先與 tree</tspan><tspan x="560.9000000000001" dy="11">自動恢復而不重複合併</tspan></text>
+        <text data-detail="context" x="560.9000000000001" y="560" class="t-muted" font-size="7"><tspan x="560.9000000000001" dy="0">若中途崩潰重啟，reconcile_</tspan><tspan x="560.9000000000001" dy="11">merge 會比對祖先與 tree</tspan><tspan x="560.9000000000001" dy="11">自動恢復而不重複合併</tspan></text>
         </g>
 
         <g data-edge-from="managed-git" data-edge-to="sqlite-store" data-edge-label="落盤 MergeReceipt 並完成出列" data-edge-key="6" data-edge-id="s07-record-receipt">
-          <path data-composition-edge-from="managed-git" data-composition-edge-to="sqlite-store" data-composition-edge-id="s07-record-receipt" data-composition-points="690.7,616;818.5,616" d="M 690.7 616 L 818.5 616" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="managed-git" data-composition-edge-to="sqlite-store" data-composition-edge-id="s07-record-receipt" data-composition-points="690.7,636;818.5,636" d="M 690.7 636 L 818.5 636" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="656.2" y="596" width="196.79999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="754.6" y="606" class="t-muted" font-size="11" text-anchor="middle">落盤 MergeReceipt 並完成出列</text>
+          <rect x="656.2" y="616" width="196.79999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="754.6" y="626" class="t-muted" font-size="11" text-anchor="middle">落盤 MergeReceipt 並完成出列</text>
         </g>
         </g>
 
@@ -5506,8 +5506,8 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text x="62" y="379" class="t-muted" font-size="9" font-weight="600">2. 最終簽核（FinalApproval）與建立 ShipCandidate</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="484" width="185.6" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="497" class="t-muted" font-size="9" font-weight="600">3. 受管 /git 原子合併、對帳與出貨</text>
+          <rect x="56" y="494" width="185.6" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="507" class="t-muted" font-size="9" font-weight="600">3. 受管 /git 原子合併、對帳與出貨</text>
         </g>
 
         <!-- Participants -->
@@ -5587,10 +5587,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="688" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="708" data-legend-width="93">
-            <path d="M 40 705 L 74 705" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="708" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="708" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="728" data-legend-width="93">
+            <path d="M 40 725 L 74 725" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="728" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

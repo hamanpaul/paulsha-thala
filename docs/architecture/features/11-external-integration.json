@@ -136,12 +136,12 @@
   "segments": [
     {
       "from": 160,
-      "to": 424,
+      "to": 434,
       "label": "1. GitHub Forge 唯讀同步與節流保護"
     },
     {
-      "from": 438,
-      "to": 676,
+      "from": 448,
+      "to": 686,
       "label": "2. 五家外部 Agent CLI 契約載入與統一呼叫"
     }
   ],
@@ -167,7 +167,7 @@
       "id": "s03-gh-response",
       "from": "gh-cli-runner",
       "to": "daemon-forge",
-      "y": 318,
+      "y": 328,
       "label": "回傳 issue JSON（遇 429 則記錄節流退避）",
       "variant": "default"
     },
@@ -175,7 +175,7 @@
       "id": "s04-save-forge-snapshot",
       "from": "daemon-forge",
       "to": "sqlite-store",
-      "y": 376,
+      "y": 386,
       "label": "驗證欄位完整性後寫入不可變 Snapshot 與 ForgeFetchRecord",
       "variant": "default"
     },
@@ -183,7 +183,7 @@
       "id": "s05-load-harness-json",
       "from": "wrapper-adapter",
       "to": "harness-table",
-      "y": 454,
+      "y": 464,
       "label": "載入內嵌的 harness/*.json 命令表，驗證設定檔路徑與免憑證探測指令",
       "variant": "default"
     },
@@ -191,7 +191,7 @@
       "id": "s06-expand-argv",
       "from": "harness-table",
       "to": "wrapper-adapter",
-      "y": 512,
+      "y": 522,
       "label": "依選定模型展開 launch_argv 模板、移除 JEV 敏感鍵並統一走 stdin 餵入 prompt",
       "variant": "default"
     },
@@ -199,7 +199,7 @@
       "id": "s07-exec-agent-cli",
       "from": "wrapper-adapter",
       "to": "agent-clis",
-      "y": 570,
+      "y": 580,
       "label": "在租用 persona UID 下啟動 claude／codex／copilot／pi／agy 執行任務",
       "variant": "default"
     },
@@ -207,7 +207,7 @@
       "id": "s08-collect-agent-output",
       "from": "agent-clis",
       "to": "wrapper-adapter",
-      "y": 628,
+      "y": 638,
       "label": "收集標準輸出、退出碼、token 用量與 worktree commit，封裝為統一 terminal.json",
       "variant": "default"
     }

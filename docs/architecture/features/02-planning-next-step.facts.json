@@ -5,7 +5,7 @@
     "id": "02-planning-next-step",
     "order": 2,
     "title": "規劃與下一步決策",
-    "summary": "Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。"
+    "summary": "Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導唯一合法動作。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
@@ -14,9 +14,9 @@
   "diagram_type": "sequence",
   "scope": {
     "includes": [
-      "thala-core 主迴圈每輪（run_tick）從 /state 讀取每張開放 claim 的完整事實快照（ClaimFacts）。",
-      "驗證 planner 產出的 Plan 是否涵蓋所有驗收標準、綁定合法的 GatePin 並評估 PlanningRisk。",
-      "呼叫 thala-domain::next_step::derive_next_step 純函數推導下一步（派發 job、請求 owner 裁決、排入合併佇列或完成）。"
+      "thala-core 每輪（run_tick）從 /state 載入完整 ClaimFacts，依綁定的六大 WorkflowKind（SatisfyUntilDone、ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament）推導下一步。",
+      "單拆分（CreateChildClaim）：依父授權 child_claim_allowance 拆出確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留），完工後以 FanIn 匯聚。",
+      "Persona × Skill 組合：驗證 Plan 的 Stage 拓撲、三大 Persona（Planner／Builder／Reviewer）與 resolve_required_skills 技能雜湊，決定派發 ReadyJob、拆單、合併或 AskMainAgent。"
     ],
     "excludes": [
       "選定具體外部 harness／model 與扣減預留額度的細節，另見 03 Agent 選擇與派工。",
@@ -28,17 +28,17 @@
       "id": "core-loop",
       "label": "Core Loop",
       "type": "backend",
-      "sublabel": "core_loop::run_tick",
+      "sublabel": "6 大 Workflow 驅動",
       "overview_component": "planning-next-step",
-      "responsibility": "thala-core 決策主迴圈：持有 core.lock，每輪對所有開放 claim 依序執行事實載入、推導與狀態落盤。",
+      "responsibility": "thala-core 決策主迴圈：持有 core.lock，每輪對所有開放 claim 依六大 WorkflowKind 執行事實載入、純函數推導與分派動作。",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 59,
-          "end_line": 83,
-          "excerpt_sha256": "96b586189530163a326980a0f59682f7e84b1bffe4e4f8b8550eda1288d29320",
-          "claim": "run_core 初始化 core.lock 與寫入連線。"
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32,
+          "excerpt_sha256": "fcdce5cd50321d95781ba7874471d2c353d2363a37965d7d2af97355ff2a4a5c",
+          "claim": "WorkflowKind 列舉六大內建 workflow。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
@@ -51,11 +51,11 @@
     },
     {
       "id": "facts-loader",
-      "label": "Facts 載入器",
+      "label": "SQLite /state",
       "type": "database",
-      "sublabel": "store::facts 讀交易",
+      "sublabel": "ClaimFacts 與寫入",
       "overview_component": "state-audit",
-      "responsibility": "在單一唯讀交易內從 SQLite 讀取 Spec、Authorization、Plan、Job、Evidence、Judgment、Budget 組裝為 ClaimFacts。",
+      "responsibility": "在單一讀交易內組裝完整 ClaimFacts，並於決策完成後原子落盤子單、Skill 快照、ReadyJob 或 JudgmentRequest。",
       "basis": "observed",
       "evidence": [
         {
@@ -64,24 +64,63 @@
           "end_line": 1262,
           "excerpt_sha256": "4b9989bae722f2927cbcbc87a5776af63446e05bbc21e3a7faa93623d7eae401",
           "claim": "load_claim_facts 組裝單一 claim 的完整事實結構。"
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215,
+          "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
+          "claim": "DispatchOutcome 記錄派工交易結果。"
         }
       ]
     },
     {
-      "id": "plan-validator",
-      "label": "計畫驗證器",
+      "id": "child-splitter",
+      "label": "單拆分引擎",
       "type": "backend",
-      "sublabel": "plan::validate_plan",
-      "overview_component": "planning-next-step",
-      "responsibility": "驗證 planner 產出的 Plan 結構：檢查 Stage 拓撲、AcceptanceCriterion 覆蓋、GatePin 一致性與 PlanningRisk。",
+      "sublabel": "CreateChildClaim／FanIn",
+      "overview_component": "child-split",
+      "responsibility": "檢查父授權 child_claim_allowance 與深度上限（1），以父額度 hold 預留產生子單 <parent>+<name>，並在子單完工後透過 FanIn／ChildOutput 匯聚。",
       "basis": "observed",
       "evidence": [
         {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55,
+          "excerpt_sha256": "aa4f0e86900b2a9f22f275693400ba0d66f1228335a4f60c4351dd8833a027a9",
+          "claim": "ChildClaimAllowanceRecord 與 ChildClaimIntent 定義拆單授權與意圖。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 920,
+          "end_line": 926,
+          "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
+          "claim": "Core 執行 NextAction::CreateChildClaim 派發子單。"
+        }
+      ]
+    },
+    {
+      "id": "persona-skill",
+      "label": "Persona×Skill",
+      "type": "backend",
+      "sublabel": "角色與技能雜湊驗證",
+      "overview_component": "persona-skill",
+      "responsibility": "驗證 Plan 的 Stage 拓撲、三大 Persona（Planner／Builder／Reviewer）角色指派，以及透過 resolve_required_skills 核對 SkillListSnapshot 雜湊。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/persona.rs",
+          "line": 3,
+          "end_line": 15,
+          "excerpt_sha256": "be33883dfb899aa3d084e81417d9def0049af5c37032d51b8b7b354e474d60fe",
+          "claim": "Persona 定義 Planner、Builder、Reviewer 三大角色。"
+        },
+        {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 23,
-          "end_line": 65,
-          "excerpt_sha256": "92fb16e4b0a9d1f960bc3b44fc4866b98209633b0d82b4fbd561fa0777f4b032",
-          "claim": "Plan 與 Stage 結構定義。"
+          "line": 199,
+          "end_line": 218,
+          "excerpt_sha256": "cdeb2ae824f5a35f3fd2adf75240a585fc0566e72971ac59a7517864ed9c746a",
+          "claim": "resolve_required_skills 驗證並解析必備技能雜湊。"
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
@@ -98,7 +137,7 @@
       "type": "backend",
       "sublabel": "derive_next_step 純函數",
       "overview_component": "planning-next-step",
-      "responsibility": "無副作用的領域決策核心：根據 ClaimFacts 推導唯一合法的 NextStep，決定自動派工或暫停等待 owner 介入。",
+      "responsibility": "無副作用的領域決策核心：依 Workflow 狀態與 ClaimFacts 推導唯一合法 NextAction（ReadyJob／CreateChildClaim／GitOperation／AskMainAgent）。",
       "basis": "observed",
       "evidence": [
         {
@@ -106,7 +145,7 @@
           "line": 1721,
           "end_line": 1765,
           "excerpt_sha256": "57ab23a8b5f8909d9a27ea809bb642d37bb2672d0b6fcd29b9ca17a30670fdcb",
-          "claim": "derive_next_step 純函數入口。"
+          "claim": "derive_next_step 與 NextAction 純函數入口。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
@@ -116,31 +155,6 @@
           "claim": "NextStep 列舉推導出的下一步動作。"
         }
       ]
-    },
-    {
-      "id": "state-writer",
-      "label": "狀態寫入器",
-      "type": "database",
-      "sublabel": "SQLite /state 寫交易",
-      "overview_component": "state-audit",
-      "responsibility": "將推導出的 ReadyJob、JudgmentRequest、衍生檢視或完成狀態在單一寫入交易內落盤至 SQLite /state。",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 621,
-          "end_line": 686,
-          "excerpt_sha256": "2fca6606d3b42805662d9f6c3f2b79c230307bae299e2828d64c9dcfd4ff12f4",
-          "claim": "process_claim 執行推導並將結果寫入 store。"
-        },
-        {
-          "path": "crates/thala-store/src/write.rs",
-          "line": 185,
-          "end_line": 215,
-          "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
-          "claim": "DispatchOutcome 記錄派工交易結果。"
-        }
-      ]
     }
   ],
   "steps": [
@@ -148,8 +162,8 @@
       "id": "s01-tick-start",
       "from": "core-loop",
       "to": "facts-loader",
-      "label": "每輪 tick 對開啟中的 claim 啟動唯讀交易載入事實",
-      "phase": "1. 每輪讀取完整事實快照",
+      "label": "每輪 tick 對開放 claim 載入完整 ClaimFacts",
+      "phase": "1. 每輪讀取事實快照與六大 Workflow 狀態",
       "basis": "observed",
       "evidence": [
         {
@@ -160,14 +174,14 @@
           "claim": "每輪 tick 載入開放中的 claim。"
         }
       ],
-      "note": "全自動迴圈：Core loop 不保存跨 tick 記憶體狀態，每次皆從 SQLite 重建"
+      "note": "全自動迴圈：不保存跨輪記憶體狀態，每次皆從 SQLite 重建"
     },
     {
       "id": "s02-return-facts",
       "from": "facts-loader",
       "to": "core-loop",
-      "label": "回傳完整 ClaimFacts 事實快照",
-      "phase": "1. 每輪讀取完整事實快照",
+      "label": "回傳 ClaimFacts 與綁定的六大 Workflow",
+      "phase": "1. 每輪讀取事實快照與六大 Workflow 狀態",
       "basis": "observed",
       "evidence": [
         {
@@ -178,39 +192,46 @@
           "claim": "回傳組裝完成的 ClaimFacts。"
         }
       ],
-      "note": "含 Spec、Authorization、Plan、Job、Evidence、Judgment、Budget"
+      "note": "含 Spec、Authorization、Workflow、Plan、子單、Evidence、Budget"
     },
     {
       "id": "s03-check-plan",
       "from": "core-loop",
-      "to": "plan-validator",
-      "label": "檢查 planner 產出的 Plan 是否符合驗收標準與 gate 契約",
-      "phase": "2. 驗證規劃與推導下一步",
+      "to": "persona-skill",
+      "label": "驗證 Plan 拓撲、三大 Persona 指派與 required_skills 雜湊",
+      "phase": "2. 驗證 Persona × Skill 組合與推導下一步",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 221,
-          "end_line": 275,
-          "excerpt_sha256": "dd6468fbccdb9f83f63bdabb3a695f5cfa1a416c17b01c7180878f5319c59467",
-          "claim": "validate_plan_against_gates 核對計畫與 gate 定義。"
-        }
-      ]
-    },
-    {
-      "id": "s04-plan-verdict",
-      "from": "plan-validator",
-      "to": "next-step-engine",
-      "label": "確認 Stage 拓撲、JEV 綁定與 PlanningRisk 等級",
-      "phase": "2. 驗證規劃與推導下一步",
-      "basis": "observed",
-      "evidence": [
+          "line": 199,
+          "end_line": 218,
+          "excerpt_sha256": "cdeb2ae824f5a35f3fd2adf75240a585fc0566e72971ac59a7517864ed9c746a",
+          "claim": "依 SkillListSnapshot 驗證必備技能有效且雜湊吻合。"
+        },
         {
           "path": "crates/thala-domain/src/plan.rs",
           "line": 410,
           "end_line": 470,
           "excerpt_sha256": "afd486d454ae75eb192c3005bbec193841264d08ccc679fd78e2de3745d4cfae",
-          "claim": "傳回計畫驗證結果與風險等級。"
+          "claim": "檢驗計畫完整性、GatePin 與 PlanningRisk。"
+        }
+      ]
+    },
+    {
+      "id": "s04-plan-verdict",
+      "from": "persona-skill",
+      "to": "next-step-engine",
+      "label": "傳入已驗證的 Stage、Persona 與 Skill 契約",
+      "phase": "2. 驗證 Persona × Skill 組合與推導下一步",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 33,
+          "end_line": 59,
+          "excerpt_sha256": "4215856b9c74fd7ec3a0e2b88dd057363f28ba1a77c7cdd7ec37a239646f9ba0",
+          "claim": "ProducerRole 綁定 Persona 與輸出型別。"
         }
       ],
       "condition": "若高風險或複審退回，觸發 PlanReview 或升級請求"
@@ -219,8 +240,8 @@
       "id": "s05-derive-call",
       "from": "core-loop",
       "to": "next-step-engine",
-      "label": "呼叫純函數 derive_next_step(facts) 計算唯一合法動作",
-      "phase": "2. 驗證規劃與推導下一步",
+      "label": "呼叫 derive_next_step(facts) 推導唯一合法 NextAction",
+      "phase": "2. 驗證 Persona × Skill 組合與推導下一步",
       "basis": "observed",
       "evidence": [
         {
@@ -236,8 +257,8 @@
       "id": "s06-derive-result",
       "from": "next-step-engine",
       "to": "core-loop",
-      "label": "回傳 NextStep（派發 Stage／Gate、請求裁決、排入合併或完成）",
-      "phase": "2. 驗證規劃與推導下一步",
+      "label": "回傳 ReadyJob／CreateChildClaim／GitOperation／AskMainAgent",
+      "phase": "2. 驗證 Persona × Skill 組合與推導下一步",
       "basis": "observed",
       "evidence": [
         {
@@ -248,39 +269,40 @@
           "claim": "回傳 NextStep 與等待條件。"
         }
       ],
-      "note": "當推導出需裁決點時暫停自動推進，等待 owner 以 thala decide 介入"
+      "note": "若推導出 AskMainAgent 則暫停自動推進，等待 owner 以 thala decide 裁決"
     },
     {
-      "id": "s07-apply-step",
+      "id": "s07-spawn-child",
       "from": "core-loop",
-      "to": "state-writer",
-      "label": "在單一寫入交易內建立 ReadyJob、JudgmentRequest 或更新衍生檢視",
-      "phase": "3. 落盤決策與推進狀態",
+      "to": "child-splitter",
+      "label": "若 Workflow 需拆單，依 child_claim_allowance 產生子單意圖",
+      "phase": "3. 單拆分（Child Claim）與狀態落盤",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 621,
-          "end_line": 686,
-          "excerpt_sha256": "2fca6606d3b42805662d9f6c3f2b79c230307bae299e2828d64c9dcfd4ff12f4",
-          "claim": "依推導結果執行對應資料庫寫入。"
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55,
+          "excerpt_sha256": "aa4f0e86900b2a9f22f275693400ba0d66f1228335a4f60c4351dd8833a027a9",
+          "claim": "檢查父授權額度與產生確定性子單 <parent>+<name>。"
         }
-      ]
+      ],
+      "condition": "深度上限 1，子單繼承 lane 並自父 Budget 扣除 hold 預留"
     },
     {
       "id": "s08-commit-step",
-      "from": "state-writer",
-      "to": "core-loop",
-      "label": "提交交易並寫入不可變狀態序列，供下一輪 launch 或 monitor 讀取",
-      "phase": "3. 落盤決策與推進狀態",
+      "from": "child-splitter",
+      "to": "facts-loader",
+      "label": "交易寫入子單與父 hold 預留（子單完工後 FanIn 回父單）",
+      "phase": "3. 單拆分（Child Claim）與狀態落盤",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-store/src/write.rs",
-          "line": 185,
-          "end_line": 215,
-          "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
-          "claim": "完成派工或狀態轉移交易。"
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 75,
+          "end_line": 104,
+          "excerpt_sha256": "acf06af52c496b15f1c36e46d84958b7b7282c1f82e042b3c214a1d5e8b09980",
+          "claim": "落盤 ChildClaimSpawnRecord 與父 hold reservation。"
         }
       ]
     }
@@ -288,8 +310,8 @@
   "unknowns": [
     {
       "id": "branching-combinatorics",
-      "question": "derive_next_step 內部包含語意修復、衝突重同步與多輪複審等細部狀態分支，本頁僅抽取主幹決策契約。",
-      "impact": "細部錯誤復原分支均遵循相同的「讀 ClaimFacts → 純函數推導 → 單一交易落盤」模式。"
+      "question": "derive_next_step 內部包含語意修復、衝突重同步與多輪複審等細部狀態分支，本頁呈現六大 Workflow、拆單與 Persona×Skill 的主幹決策契約。",
+      "impact": "所有子單建立後同樣進入 SQLite /state 並由同一套 Core loop 推進，完工後以 FanIn 匯聚。"
     }
   ],
   "conflicts": []

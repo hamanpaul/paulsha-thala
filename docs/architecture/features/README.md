@@ -13,7 +13,7 @@
 | 序號 | 頁面 ID | 標題 | 導覽短名 | HTML | 摘要 |
 | --- | --- | --- | --- | --- | --- |
 | 01 | `01-work-intake` | 工作受理 | 受理 | `docs/architecture/features/01-work-intake.html` | Owner 送入 claim／issue、檢查收件開關（submit_allowed）與量測凍結名冊，將工作分流至對應 lane 並落盤於 SQLite /state。 |
-| 02 | `02-planning-next-step` | 規劃與下一步決策 | 決策 | `docs/architecture/features/02-planning-next-step.html` | Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。 |
+| 02 | `02-planning-next-step` | 規劃與下一步決策 | 決策 | `docs/architecture/features/02-planning-next-step.html` | Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導唯一合法動作。 |
 | 03 | `03-agent-dispatch` | Agent 選擇與派工 | 派工 | `docs/architecture/features/03-agent-dispatch.html` | 依 stage 角色與模型獨立性規則選用 harness／model，檢查持久派工閘門、訂閱額度預留與並行上限，必要時切換 API fallback。 |
 | 04 | `04-job-isolation` | Job 執行與隔離 | 隔離 | `docs/architecture/features/04-job-isolation.html` | 為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。 |
 | 05 | `05-review-gates` | 審查與測試閘門 | 審查 | `docs/architecture/features/05-review-gates.html` | 收割 builder commit 建立 Candidate，透過無憑證測試 UID 執行 unit／integration／hygiene 閘門，並以獨立模型執行 review 與對抗審查。 |

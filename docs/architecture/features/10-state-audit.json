@@ -118,12 +118,12 @@
     },
     {
       "from": 296,
-      "to": 444,
+      "to": 454,
       "label": "2. IMMEDIATE 交易寫入與不可變稽核軌跡"
     },
     {
-      "from": 458,
-      "to": 722,
+      "from": 468,
+      "to": 742,
       "label": "3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢"
     }
   ],
@@ -157,7 +157,7 @@
       "id": "s04-tx-committed",
       "from": "sqlite-db",
       "to": "writers",
-      "y": 396,
+      "y": 406,
       "label": "回傳遞增序號（seq）與交易收據",
       "variant": "default"
     },
@@ -165,7 +165,7 @@
       "id": "s05-witness-scan",
       "from": "witness-audit",
       "to": "sqlite-db",
-      "y": 474,
+      "y": 484,
       "label": "Core 週期執行 witness_scan_tick 比對狀態指紋與授權變更紀錄",
       "variant": "default",
       "note": "條件：若發現繞過受控交易的異常資料庫異動，立即記錄 WitnessMismatch 並告警"
@@ -174,7 +174,7 @@
       "id": "s06-witness-verdict",
       "from": "sqlite-db",
       "to": "witness-audit",
-      "y": 558,
+      "y": 578,
       "label": "確認狀態一致性與雜湊鏈連續無缺漏",
       "variant": "default"
     },
@@ -182,7 +182,7 @@
       "id": "s07-monitor-query",
       "from": "monitor-srv",
       "to": "sqlite-db",
-      "y": 616,
+      "y": 636,
       "label": "以 open_read_only 唯讀連線查詢快照、訂閱後續事件或彙整 doctor 診斷",
       "variant": "default"
     },
@@ -190,7 +190,7 @@
       "id": "s08-monitor-reply",
       "from": "sqlite-db",
       "to": "monitor-srv",
-      "y": 674,
+      "y": 694,
       "label": "回傳一致性快照與健康診斷（即便 monitor 忙碌，CLI 亦可直接唯讀查詢 fallback）",
       "variant": "default"
     }

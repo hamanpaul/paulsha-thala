@@ -131,17 +131,17 @@
   "segments": [
     {
       "from": 160,
-      "to": 366,
+      "to": 376,
       "label": "1. 容器變更前寫入雜湊鏈與 Drain 排空"
     },
     {
-      "from": 380,
-      "to": 586,
+      "from": 390,
+      "to": 606,
       "label": "2. 容器啟動、監督退避與崩潰後重啟恢復"
     },
     {
-      "from": 600,
-      "to": 722,
+      "from": 620,
+      "to": 742,
       "label": "3. 執行期磁碟守衛與晉升健康確認"
     }
   ],
@@ -159,7 +159,7 @@
       "id": "s02-drain-backup",
       "from": "operator-ctl",
       "to": "release-mgr",
-      "y": 260,
+      "y": 270,
       "label": "開啟 ReleaseSwitch／Drain 閘門停止新派工，等待連線排空並備份 SQLite",
       "variant": "default"
     },
@@ -167,7 +167,7 @@
       "id": "s03-switch-image",
       "from": "release-mgr",
       "to": "thala-init",
-      "y": 318,
+      "y": 328,
       "label": "切換 /releases/current 或由 thala-ctl 以六項最小 capability 重建容器",
       "variant": "default"
     },
@@ -175,7 +175,7 @@
       "id": "s04-spawn-daemon",
       "from": "thala-init",
       "to": "thala-daemon",
-      "y": 396,
+      "y": 406,
       "label": "tini 下的 thala-init 解析執行檔路徑、產生 runtime_instance_id 並啟動 daemon",
       "variant": "default",
       "note": "條件：若 daemon 異常退出，依退避策略重啟；短時間連續崩潰達上限則標為 unhealthy 並停機"
@@ -184,7 +184,7 @@
       "id": "s05-validate-volumes",
       "from": "thala-daemon",
       "to": "sqlite-store",
-      "y": 480,
+      "y": 500,
       "label": "核對四個 volume 綁定與 schema 相容",
       "variant": "default"
     },
@@ -192,7 +192,7 @@
       "id": "s06-recover-leases",
       "from": "thala-daemon",
       "to": "sqlite-store",
-      "y": 538,
+      "y": 558,
       "label": "清掃舊實例殘留 job 並重開派工閘門",
       "variant": "default"
     },
@@ -200,7 +200,7 @@
       "id": "s07-disk-guard",
       "from": "thala-daemon",
       "to": "sqlite-store",
-      "y": 616,
+      "y": 636,
       "label": "週期檢查磁碟水位與回收建置快取；若空間不足自動開閘停派",
       "variant": "default"
     },
@@ -208,7 +208,7 @@
       "id": "s08-confirm-health",
       "from": "thala-daemon",
       "to": "thala-init",
-      "y": 674,
+      "y": 694,
       "label": "寫出 daemon_ready 與 init health 狀態，若新版本驗證失敗則自動回退上一版並還原 DB",
       "variant": "default"
     }

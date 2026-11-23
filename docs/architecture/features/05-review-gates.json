@@ -136,12 +136,12 @@
     },
     {
       "from": 354,
-      "to": 502,
+      "to": 512,
       "label": "2. 執行本地測試閘門（Unit／Integration／Hygiene）"
     },
     {
-      "from": 516,
-      "to": 722,
+      "from": 526,
+      "to": 742,
       "label": "3. 獨立模型審查與對抗審查（Review／Adversary）"
     }
   ],
@@ -183,7 +183,7 @@
       "id": "s05-gate-output",
       "from": "gate-runner",
       "to": "harvester",
-      "y": 454,
+      "y": 464,
       "label": "在 candidate worktree 執行 cargo test／hygiene 並收割測試輸出與基準比對",
       "variant": "default"
     },
@@ -191,7 +191,7 @@
       "id": "s06-schedule-review",
       "from": "core-loop",
       "to": "reviewer-agent",
-      "y": 532,
+      "y": 542,
       "label": "強制選用與 builder 不同家族或等級的 reviewer／adversary 模型審查",
       "variant": "default",
       "note": "條件：自動檢驗 IndependenceRequirement，禁止同模型自我審查放行"
@@ -200,7 +200,7 @@
       "id": "s07-review-findings",
       "from": "reviewer-agent",
       "to": "harvester",
-      "y": 616,
+      "y": 636,
       "label": "回傳結構化審查意見、驗收標準核對結果與阻擋缺陷清單",
       "variant": "default"
     },
@@ -208,7 +208,7 @@
       "id": "s08-save-evidence",
       "from": "harvester",
       "to": "sqlite-store",
-      "y": 674,
+      "y": 694,
       "label": "將通過或失敗的 Gate Evidence 寫入 /state，供 Core 決定重修或進入合併",
       "variant": "default",
       "note": "若測試或審查未通過，Core 自動派發修復 attempt；超過重試上限才升級請 owner 裁決"

@@ -6,57 +6,90 @@
     "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
   },
   "scope": {
-    "name": "thala 功能架構總覽：以 11 項核心功能呈現從 owner 送件、Core 自動決策與派工、UID 沙箱隔離執行、審查與測試閘門、合併出貨，到 M5 試跑包絡、容器營運與單一狀態權威（SQLite /state）的完整閉環",
+    "name": "thala 功能架構總覽：從 User／Main Agent 派出一張單（1）出發，完整串聯六大 Workflow 展開（2）、單拆分（2a）、Decision 判斷層與 JEV 旁路（2b）、Persona×Skill 組合（3）、資源調派與額度控管（4）、UID 沙箱隔離執行（5）、收割審查與結算（6）到合併出貨（7）",
     "includes": [
-      "一句话定位：thala 是替工程團隊與儲存庫 owner 自動編排 AI agents 完成「規劃→實作→獨立審查→測試閘門→合併出貨」的單一容器工作編排核心，把能自動推進的步驟交給狀態機與隔離沙箱，把需要人類裁決的關鍵點（選方案、解卡、最終簽核）收斂為明確的 owner 介入介面",
-      "11 項核心功能（對應上方導覽列 01～11 功能頁）：工作受理、規劃與下一步決策、Agent 選擇與派工、Job 執行與隔離、審查與測試閘門、合併與出貨、Owner 介入與簽核、量測與試跑（M5）、容器營運與升級、狀態與稽核、外部整合",
-      "四個權限與環境邊界：容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）、容器內監督與隔離層（root）、容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）、容器內 Core 決策與狀態權威層（core UID）",
-      "自動推進與 Owner 介入的分界：Core loop、模型路由、沙箱執行、測試閘門與收割皆全自動執行；唯有送件／修訂規格、回答 Select／ResolveBlocked／FinalApproval 裁決、安裝 M5 量測凍結與發起容器升級時需 owner 介入"
+      "派單主線（1→7）：清楚標示 User／Main Agent 透過 thala submit 送單後，經 Core 推導、拆單、角色技能組裝、資源額度調派、沙箱隔離執行、收割審查到合併出貨的完整生命週期",
+      "六大 Workflow（WorkflowKind）：SatisfyUntilDone、ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament",
+      "單拆分（Child Claim）：父單依 child_claim_allowance 拆出確定性子單 <parent>+<name>（深度上限 1、父 Budget hold 預留），子單重進 Core 完工後 FanIn 匯聚",
+      "Persona × Skill 組合：三大 Persona（Planner／Builder／Reviewer）搭配 SkillListSnapshot 雜湊驗證與物化，決定角色契約、prompt 與 UID 池分類",
+      "資源調派與額度控管：訂閱優先選模、週／5h 額度與並行 slot 上限、Budget 預留帳本（含父對子 hold 與完工結算）、持久派工閘門與 pi API fallback",
+      "Decision 模型（Judgment 層）定位：覆蓋 10 個 JudgmentPoint，透過 judgment::promote 分三路（授權吻合→自動採納、4 點確定性規則→退回規則、其餘→AskMainAgent 問 Owner／Main Agent）；外部 JEV 經 thala-judgment-proxy（api.typesafe.ai:443）在 M5 僅作 Shadow 旁路校正，不直接當 authority"
     ],
     "excludes": [
-      "不建立原始碼中不存在的內部別名（嚴格遵守計畫 §21A P1 統一名詞：Claim、Spec、AcceptanceCriterion、Plan、Stage、Gate、Evidence、Candidate、Job、Budget、Preparation、Judgment、NextStep、Authorization、Snapshot、ShipCandidate、GitOperation）",
-      "個別功能內部的逐步呼叫序列、條件分支與欄位契約放在 01～11 各功能頁，不在總覽圖展開",
-      "本次僅作靜態原始碼事實萃取與架構圖重建，未執行 docker、thala、thala-ctl 或 cargo test"
+      "不發明原始碼不存在的內部別名（嚴守計畫 §21A P1 統一名詞）",
+      "各功能的逐步序列與細部錯誤分支放在上方 01～11 功能頁",
+      "本次僅依固定 revision（7d6012ba）靜態原始碼重建，未執行 docker、thala、thala-ctl 或 cargo test"
     ]
   },
   "components": [
     {
       "id": "agent-dispatch",
-      "label": "3 Agent 選擇與派工",
+      "label": "4 資源調派與額度控管",
       "type": "backend",
-      "sublabel": "依 stage 選模型、控額度預留與並行上限",
-      "responsibility": "Agent 選型、額度帳本與派工閘門：派工前檢查持久閘門（dispatch_gates）、provider 並行 slot 水位與預留額度（Reservation），依 stage 角色與模型獨立性規則優先選用訂閱模型，耗盡時受控切換 pi API fallback。",
+      "sublabel": "訂閱優先選模、週／5h 額度與 slot 預留、Budget 帳本與 pi API fallback",
+      "responsibility": "資源調派與額度控管層：依 Persona、授權模型清單與審查獨立性規則選模；即時檢查訂閱週／5h 額度視窗（SubscriptionAvailability）、並行 slot 上限（SubscriptionReservation）與 Budget 預留帳本（含父單對子單的 hold 預留），採訂閱優先策略，全部訂閱耗盡且預算允許時才切入 pi API fallback，最後寫出 ReadyJob。",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/gates.rs",
-          "line": 17,
-          "end_line": 38,
-          "excerpt_sha256": "3b11e3b83ac14bae88332a6b5f32fa48415350032328c9f17262cf1c4ce0ce2c",
-          "claim": "dispatch_open 檢查所有持久派工閘門狀態。"
+          "path": "crates/thala-domain/src/resource.rs",
+          "line": 10,
+          "end_line": 88,
+          "excerpt_sha256": "efa9a94cd526325319767784f98c3fa05e9d2c53eab52adcd88d08efd8875f9e",
+          "claim": "SubscriptionAvailability、並行 slot 上限與 10% 週額度預留保護。"
         },
         {
-          "path": "crates/thala-daemon/src/discovery.rs",
-          "line": 2259,
-          "end_line": 2292,
-          "excerpt_sha256": "4b21dbf9e3a46d66f450ea016d22b76bea55e756bab78663c2c8152292f068d2",
-          "claim": "整合各家 harness 探測結果供派工選型。"
+          "path": "crates/thala-domain/src/budget.rs",
+          "line": 206,
+          "end_line": 265,
+          "excerpt_sha256": "2e27556afaf83a250a3710fc63b035213677425859abf132d93e417e3285b220",
+          "claim": "ledger_apply 管理 Budget 預留、結算與父對子 hold 額度。"
         },
         {
-          "path": "crates/thala-domain/src/release.rs",
-          "line": 263,
-          "end_line": 293,
-          "excerpt_sha256": "372b3a30480997204060cfb85f4c72e72dfdf5d50b4c2c6c55062540fccfb365",
-          "claim": "定義 DispatchGateReason 與 launch_allowed 判定邏輯。"
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 352,
+          "end_line": 405,
+          "excerpt_sha256": "58865a2c05303aa16858d7943ffd19f423247eaf8a1e032ebccfb877ce22412d",
+          "claim": "訂閱候選優先，全部耗盡且符合守衛才進入 pi API fallback。"
+        }
+      ]
+    },
+    {
+      "id": "child-split",
+      "label": "2a 單拆分（Child Claim）",
+      "type": "backend",
+      "sublabel": "拆 <parent>+<name>（深度≤1、父 hold）完工 FanIn",
+      "responsibility": "父單拆子單與匯聚機制：當 Workflow 宣告 children（如 ClassifyChildren、MultiProducerIntegrate）且父授權提供 child_claim_allowance 時，Core 推導 CreateChildClaim 產生確定性 ID <parent>+<name>（深度上限 1），從父 Budget 扣除 hold 預留；子單寫回 /state 獨立跑完後，透過 FanIn／ChildOutput 匯聚回父單整合。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55,
+          "excerpt_sha256": "aa4f0e86900b2a9f22f275693400ba0d66f1228335a4f60c4351dd8833a027a9",
+          "claim": "ChildClaimAllowanceRecord 與 ChildClaimIntent 定義拆單額度與意圖。"
+        },
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 75,
+          "end_line": 104,
+          "excerpt_sha256": "acf06af52c496b15f1c36e46d84958b7b7282c1f82e042b3c214a1d5e8b09980",
+          "claim": "ChildClaimSpawnRecord（父 hold 預留）與深度上限 CHILD_CLAIM_MAX_DEPTH=1。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 920,
+          "end_line": 926,
+          "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
+          "claim": "Core 執行 NextAction::CreateChildClaim 派發子單建立。"
         }
       ]
     },
     {
       "id": "container-ops",
-      "label": "9 容器營運與升級",
+      "label": "容器營運與 M5（Host）",
       "type": "frontend",
-      "sublabel": "thala-ctl 管理映像建置、升級退版與容器啟停",
-      "responsibility": "宿主機營運入口 thala-ctl：負責建置與驗證容器映像、以最小 capability 啟動 thala-runtime 容器、執行 upgrade-image 與 rollback-image，並在變更前觸發 drain 與稽核紀錄。",
+      "sublabel": "thala-ctl 升級、外連擷取與定稿",
+      "responsibility": "宿主機營運與 M5 試跑工具鏈（thala-ctl）：管理映像 build／upgrade-image／rollback-image 與容器啟停，並在試跑期間驅動 conntrack＋tshark 外連擷取鏈與 m5-finalize 定稿報告。",
       "basis": "observed",
       "evidence": [
         {
@@ -64,14 +97,7 @@
           "line": 38,
           "end_line": 102,
           "excerpt_sha256": "b28e47494bd9ba8310119a0d303a799e06e8e79733608015f6d30255115bbf4d",
-          "claim": "thala-ctl 提供 build、up、down、upgrade-image、rollback-image、m5 等子命令。"
-        },
-        {
-          "path": "scripts/container/thala-ctl.d/common.sh",
-          "line": 137,
-          "end_line": 179,
-          "excerpt_sha256": "d5a3d5b1157990460337ec60fb1210e50551d52bb6d8416706b73db15806746f",
-          "claim": "docker run 參數鎖定 capability 與四個持久化 volume。"
+          "claim": "thala-ctl 提供容器營運與 m5 試跑子命令。"
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
@@ -79,15 +105,22 @@
           "end_line": 111,
           "excerpt_sha256": "305e8e5c88910c413e2cbaf2f015abc0ba265f1d80040efbf7cee1c94b579cb2",
           "claim": "upgrade-image 先 drain 與備份再切換容器映像。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/capture-chain.py",
+          "line": 56,
+          "end_line": 99,
+          "excerpt_sha256": "8180611b17f2de3fe3a309bb742061621b1d1ddf34ac3928868ddad3500109f2",
+          "claim": "capture-chain.py 擷取宿主外連事件並維護雜湊鏈。"
         }
       ]
     },
     {
       "id": "daemon-supervisor",
-      "label": "9 容器內監督與重啟恢復",
+      "label": "容器監督、重啟恢復與磁碟守衛",
       "type": "backend",
-      "sublabel": "thala-init 與 thala-daemon 負責程序監督、重啟清場、磁碟守衛與啟動 job",
-      "responsibility": "容器內監督層：tini 下的 thala-init 以退避策略監督 thala-daemon 並維護健康狀態；thala-daemon（root）負責啟動 thala-core 與 monitor、執行週期性磁碟守衛、GitHub 快照排程與重啟後殘留租約清場。",
+      "sublabel": "thala-init＋thala-daemon（root）：監督 Core／proxy、重啟清場與排程維護",
+      "responsibility": "容器內 root 監督層：tini 下的 thala-init 以退避策略監督 thala-daemon；thala-daemon 負責啟動 thala-core、monitor 與 thala-judgment-proxy，執行週期性磁碟守衛、GitHub 快照同步、版本晉升（/releases/current）與重啟後舊租約清場。",
       "basis": "observed",
       "evidence": [
         {
@@ -95,30 +128,61 @@
           "line": 227,
           "end_line": 272,
           "excerpt_sha256": "4579c285e3c98b76912430dd11bd65337c90c9f5813dd4541970e27c3e8f6121",
-          "claim": "thala-init 監督子行程並在異常退出時退避重啟。"
+          "claim": "thala-init 監督 daemon 並處理退避重啟。"
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 151,
-          "end_line": 188,
-          "excerpt_sha256": "ac96b84e47d5f74129cab2fdad9c3891592150fc90b9dffc3f05684facc33bc0",
-          "claim": "thala-daemon 入口區分 daemon 監督模式與 job-wrapper 模式。"
+          "line": 469,
+          "end_line": 508,
+          "excerpt_sha256": "c1e41c1432c228a7df130711ea8709b89e102acd1ea487b303b98f58ed29ecb5",
+          "claim": "daemon 啟動 judgment proxy、shadow worker 與 monitor。"
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
           "line": 567,
           "end_line": 583,
           "excerpt_sha256": "4e834a7eb8f194fa3ffa6d66d80bd1cf893bfb377857f0a34ae4b81b737bf64e",
-          "claim": "daemon 主迴圈執行週期維護、release tick 與 job 啟動。"
+          "claim": "daemon 主迴圈執行維護排程、release tick 與啟動 job。"
+        }
+      ]
+    },
+    {
+      "id": "decision-judgment",
+      "label": "2b Decision 模型（Judgment 層）",
+      "type": "security",
+      "sublabel": "10 決策點：授權採納／4 點規則退路／問 Owner",
+      "responsibility": "thala 的決策判斷層（JudgmentPoint 10 個決策點：收件、任務分類、規模預估、選模、審查／失敗分類、PR 阻擋、成本控制、能力證據、衝突範圍）：由 judgment::promote 嚴格分流——回覆的 QualificationKey 符合授權才自動採納（Adopted）；未授權或不可用時，4 個確定性點退回規則（Fallback），其餘則發出 AskMainAgent 交由 Owner／Main Agent 裁決。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 10,
+          "end_line": 24,
+          "excerpt_sha256": "452bcdf0a25517ad4bd8ea68669539955a783152edb2e30e593edcd95ac027d6",
+          "claim": "JudgmentPoint 定義全系統 10 個決策點。"
+        },
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 128,
+          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
+          "claim": "promote 三路分流（Adopted／Fallback／AskMainAgent）與 4 點確定性規則。"
+        },
+        {
+          "path": "crates/thala-domain/src/judgment_provider.rs",
+          "line": 116,
+          "end_line": 141,
+          "excerpt_sha256": "2e9de890898aa9e3f753bef055e9fa0a3850ef5b13094f0742358b251416f926",
+          "claim": "定義送往外部 provider 的四類結構化決策點外送契約。"
         }
       ]
     },
     {
       "id": "external-agents",
-      "label": "11 外部 Agent CLI 整合",
+      "label": "5 家 Agent CLI",
       "type": "external",
-      "sublabel": "收納 claude／codex／copilot／pi／agy",
-      "responsibility": "透過內嵌的 harness/*.json 契約表與統一轉接器收納 claude、codex、copilot、pi、agy 五家外部 AI agent CLI，統一由 stdin 餵入 prompt、過濾敏感環境變數並收集輸出與用量。",
+      "sublabel": "claude／codex／copilot／pi／agy",
+      "responsibility": "透過內嵌 harness/*.json 契約表收納的五家外部 AI Agent CLI（claude、codex、copilot、pi、agy），在租用 persona UID 下由 stdin 接收 prompt 並在隔離 worktree 內執行規劃、實作或審查。",
       "basis": "observed",
       "evidence": [
         {
@@ -126,30 +190,30 @@
           "line": 23,
           "end_line": 31,
           "excerpt_sha256": "0ac2e399e10a1be649c3a698b04f49ba183a965ac13d1cc07bc4104462241cec",
-          "claim": "claude harness 啟動參數與設定檔契約。"
+          "claim": "claude harness 啟動參數契約。"
         },
         {
           "path": "crates/thala-daemon/src/agents/mod.rs",
           "line": 488,
           "end_line": 504,
           "excerpt_sha256": "4371104cb58cb531d5cb4a50f0f5a26801b5591ba77ec232a134bea9b1a6db0b",
-          "claim": "adapter_for 依 harness 名稱載入對應命令表轉接器。"
+          "claim": "adapter_for 載入對應外部 CLI 轉接器。"
         },
         {
-          "path": "crates/thala-daemon/src/discovery.rs",
-          "line": 2259,
-          "end_line": 2292,
-          "excerpt_sha256": "4b21dbf9e3a46d66f450ea016d22b76bea55e756bab78663c2c8152292f068d2",
-          "claim": "探測並解析各家外部 CLI 的可用模型與額度。"
+          "path": "crates/thala-daemon/src/platform/unix.rs",
+          "line": 287,
+          "end_line": 307,
+          "excerpt_sha256": "246a663f2fbb48ab9a5f236eba50e0d6e805339a076bfaad47b1b553945b8984",
+          "claim": "apply_container_job_credentials 降權至租用 persona UID。"
         }
       ]
     },
     {
       "id": "github-forge",
-      "label": "11 GitHub Forge 同步",
+      "label": "GitHub Forge",
       "type": "external",
-      "sublabel": "以專屬 forge UID 呼叫 gh api 抓遠端快照",
-      "responsibility": "以專屬 forge UID 執行 gh api 唯讀抓取遠端 GitHub issue 與 PR 快照，與 job persona UID 完全隔離，並具備 HTTP 節流退避與快照欄位驗證。",
+      "sublabel": "forge UID 唯讀抓快照",
+      "responsibility": "遠端 GitHub 平台：由 daemon 背景排程切換至專屬 forge UID 呼叫 gh api 唯讀抓取 issue 與 PR 快照，含 HTTP 429 節流退避，與 job persona UID 完全隔離。",
       "basis": "observed",
       "evidence": [
         {
@@ -157,7 +221,7 @@
           "line": 118,
           "end_line": 145,
           "excerpt_sha256": "7cb231f6c7ed836818b9789b56947473f140c2d561a97e2064afc32fc528629e",
-          "claim": "command_for 組裝唯讀 gh api 呼叫參數與環境。"
+          "claim": "command_for 組裝唯讀 gh api 呼叫。"
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
@@ -170,10 +234,10 @@
     },
     {
       "id": "harvest",
-      "label": "工作成果收割",
+      "label": "6 成果收割、獨立審查與額度結算",
       "type": "backend",
-      "sublabel": "讀 terminal.json 轉成 evidence 與 candidate",
-      "responsibility": "成果收割器（harvest）：每輪掃描已寫出 terminal.json 的 job attempt，驗證並從私有物件目錄隔離匯入 git commit 建立 candidate ref，解析規劃、審查與 gate 測試輸出並落盤為 Evidence。",
+      "sublabel": "讀 terminal.json 隔離匯入 Candidate、收測試／獨立審查 Evidence、結算 Budget",
+      "responsibility": "成果收割器（harvest）：讀取 job 寫出的 terminal.json，由 objects_import 隔離檢驗私有物件目錄並匯入 /git 建立 Candidate，收割本地測試閘門與獨立模型審查（IndependenceRequirement）產出的 Evidence，並於 Budget 帳本結算實際額度（未通過則回步驟 2 自動派修）。",
       "basis": "observed",
       "evidence": [
         {
@@ -181,30 +245,61 @@
           "line": 48,
           "end_line": 84,
           "excerpt_sha256": "261a5da2a115fb6865c983f5924ee39178bc59af74f98f8422ea161a714e6bb7",
-          "claim": "harvest_ready_jobs 每輪掃描並收割已結束的 job attempt。"
+          "claim": "harvest_ready_jobs 每輪掃描並收割已結束的 attempt。"
         },
         {
-          "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 152,
-          "end_line": 180,
-          "excerpt_sha256": "c1c90909e065f86298075199508f2161616052b4c965ca4098276b1c1e1918fd",
-          "claim": "harvest_job 讀取 terminal.json 與驗證基準一致性。"
+          "path": "crates/thala-daemon/src/objects_import.rs",
+          "line": 48,
+          "end_line": 115,
+          "excerpt_sha256": "069fde51642ca633d6a1b3840f3ba1b51af5ab5f33c06c1fecbd8be77aaaba27",
+          "claim": "import_attempt 隔離檢驗私有物件目錄後匯入 pack。"
         },
         {
-          "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 540,
-          "end_line": 574,
-          "excerpt_sha256": "3b2f8c97339b40220ad30cb4f384bbe27ebac5092338b4d41a07b80c553637a9",
-          "claim": "檢驗並匯入 builder commit 產生新 Candidate。"
+          "path": "crates/thala-domain/src/authorization.rs",
+          "line": 68,
+          "end_line": 105,
+          "excerpt_sha256": "570f134ecb16933761c280ebff853c5994642b0ba9131d640a309918e97b3c89",
+          "claim": "IndependenceRequirement 強制審查與實作模型獨立。"
+        }
+      ]
+    },
+    {
+      "id": "jev-shadow-proxy",
+      "label": "外部 JEV（Shadow 旁路）",
+      "type": "external",
+      "sublabel": "api.typesafe.ai:443｜僅作旁路校正非權威",
+      "responsibility": "外部 Decision 模型提供者（TypeSafe System One／JEV）：由 root daemon 啟動獨立 CONNECT 代理（thala-judgment-proxy，限連 api.typesafe.ai:443）與 shadow worker，對選模、規模預估、成本控制與能力證據作事後 Shadow 旁路呼叫與稽核校正；在 M5 只作稽核，永不直接成為 authority。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment_provider.rs",
+          "line": 16,
+          "end_line": 47,
+          "excerpt_sha256": "76b39ae3d77e6371de8f6d81c7569a15559e8840b7944ca95dd544936e7b6a2d",
+          "claim": "JudgmentProviderKind::Jev 與寫死的端點 api.typesafe.ai:443 契約。"
+        },
+        {
+          "path": "crates/thala-daemon/src/shadow.rs",
+          "line": 1,
+          "end_line": 10,
+          "excerpt_sha256": "8c6ebd1f6889566ffc0862431e732cbabe67f4a97291722fd743739153a73156",
+          "claim": "shadow 旁路判斷只作稽核，永不成為 authority。"
+        },
+        {
+          "path": "crates/thala-daemon/src/bin/thala-judgment-proxy.rs",
+          "line": 1,
+          "end_line": 16,
+          "excerpt_sha256": "40975e627bf168067a2327f97aa8bdf0c773ec5046cb3cf8b2201ff89689f82d",
+          "claim": "thala-judgment-proxy 作為容器內限連 JEV 的 CONNECT 代理。"
         }
       ]
     },
     {
       "id": "job-isolation",
-      "label": "4 Job 執行與隔離",
+      "label": "5 隔離啟動（UID 池＋憑證＋探針）",
       "type": "security",
-      "sublabel": "配置獨立 persona UID、執行 6 項隔離探針、注入短效憑證並在結束時撤銷",
-      "responsibility": "Job 啟動與權限隔離機制：從 UID 池租用獨立 persona UID（或無網路 candidate_test UID），建立隔離 worktree，複製短效憑證至私有 HOME（0600），執行啟動前隔離探針，並於程序樹清零後撤銷憑證與釋放租約。",
+      "sublabel": "依 Persona 租獨立 UID（測試走無網路池）、建 worktree、注入短效憑證、跑隔離探針",
+      "responsibility": "Job 隔離啟動層（launch）：從 SQLite 領取 ReadyJob，依 Persona 分配專屬 UID 池（planner／builder／reviewer，測試閘門強制走無憑證 candidate_test 池），建立隔離 worktree、物化短效憑證與 skills，通過啟動前隔離探針後才啟動 wrapper，結束後撤銷憑證並回收 UID 租約。",
       "basis": "observed",
       "evidence": [
         {
@@ -212,145 +307,114 @@
           "line": 255,
           "end_line": 296,
           "excerpt_sha256": "db2a18af2e3ced2584df69ac9ab48c293bba6a7735e80b5e1334d1a0e09f1fcb",
-          "claim": "launch_ready_jobs 掃描 Ready job 並執行隔離啟動流程。"
+          "claim": "launch_ready_jobs 領取 ReadyJob 執行隔離啟動。"
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 85,
+          "line": 48,
           "end_line": 102,
-          "excerpt_sha256": "5eb06b116f1215b8cf4ac73f69e628b5e71a4ab73e8ee876a1dca89d021aa7a0",
-          "claim": "lease_apply 設定租用 UID 的目錄擁有權與隔離權限。"
+          "excerpt_sha256": "1d37830a807a4d1e2b5d4dc02d2c4f23ed97002fa3e8fb8968748785174478b1",
+          "claim": "lease_apply 依 Persona 池分配獨立 UID 並鎖定目錄擁有權。"
         },
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
           "line": 18,
           "end_line": 49,
           "excerpt_sha256": "2ff34e80c7bd02194ca52474e3d05a79cf4e61382cd71dac380facb96d55ee22",
-          "claim": "materialize 將目標 harness 憑證複製至 attempt 私有 HOME。"
+          "claim": "materialize 僅注入目標 harness 短效憑證（嚴禁 JEV 憑證外流）。"
         }
       ]
     },
     {
       "id": "m5-envelope",
-      "label": "8 量測凍結與試跑包絡",
+      "label": "M5 量測凍結、試跑包絡與派工閘門",
       "type": "security",
-      "sublabel": "強制唯一 active 凍結、取樣外連並在超限時停派",
-      "responsibility": "容器內 M5 量測凍結與包絡守衛：強制全系統唯一 active 量測凍結（MeasurementFreezeRecord），每輪取樣 /proc/net 並對帳宿主外連擷取鏈，監控各帳戶用量與對照組保留額度，超限時自動開啟 IntakeClosed 與 Drain 閘門。",
+      "sublabel": "唯一 active 凍結、/proc/net 取樣對帳、超限自動開閘（Drain／IntakeClosed）",
+      "responsibility": "全域派工閘門與 M5 包絡守衛：維護持久 dispatch_gates（Drain、DiskCritical、ReleaseSwitch、IntakeClosed 等）與唯一 active 量測凍結，每輪取樣 /proc/net 並對帳外連與配對額度，異常或超限即自動關閘停止派工與啟動。",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/cli_m5/trial_freeze.rs",
-          "line": 84,
-          "end_line": 133,
-          "excerpt_sha256": "f5261f0bdb4c716526dd7af4d709f6f59d9b1d1b8982a1f40bb14443b585256b",
-          "claim": "install 驗證 preflight 證據與名冊後安裝唯一量測凍結。"
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 11,
+          "end_line": 38,
+          "excerpt_sha256": "a21c8089dc63b55434afbbe5ca1baea52d88e88ef7f64fd22c222a47ec1735b9",
+          "claim": "dispatch_open 與 launch 閘門檢查。"
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
           "line": 570,
           "end_line": 622,
           "excerpt_sha256": "f497e31ec6502a683c86f5dd55b9160093526611495f55eea91061a249060d0d",
-          "claim": "observe_frozen 計算試跑包絡水位並在超限時關閉收件與派工閘門。"
+          "claim": "observe_frozen 在試跑包絡超限時開閘停派。"
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
           "line": 75,
           "end_line": 105,
           "excerpt_sha256": "a1179318f98027325d0e138d303755d3e32c7da38ff98e616988550d42efffb2",
-          "claim": "sample_once 取樣容器內 /proc/net 連線供外連白名單核對。"
-        }
-      ]
-    },
-    {
-      "id": "m5-host-trial",
-      "label": "8 量測與試跑（Host）",
-      "type": "security",
-      "sublabel": "試跑驅動、外連擷取（tshark）與報表定稿",
-      "responsibility": "宿主機側 M5 量測與試跑工具鏈：驅動 conntrack 與 tshark 外連封包擷取雜湊鏈（capture-chain.py），並於試跑結束時執行 m5-finalize.py 驗證完整性與產出定稿報告。",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "scripts/container/thala-ctl",
-          "line": 75,
-          "end_line": 89,
-          "excerpt_sha256": "c55fafe63b46cbf276c8d50254b3d90219e08b27e24772af4922944872085d30",
-          "claim": "thala-ctl m5 子命令分派試跑與擷取控制。"
-        },
-        {
-          "path": "scripts/container/thala-ctl.d/capture-chain.py",
-          "line": 56,
-          "end_line": 99,
-          "excerpt_sha256": "8180611b17f2de3fe3a309bb742061621b1d1ddf34ac3928868ddad3500109f2",
-          "claim": "capture-chain.py 擷取容器外連事件並維護雜湊鏈。"
-        },
-        {
-          "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 25,
-          "end_line": 99,
-          "excerpt_sha256": "f1b47c83542bd991cf11e3a4d0032f98987188465f4db5cd6031dad939f06634",
-          "claim": "m5-finalize.py 對帳試跑證據並觸發定稿報表。"
+          "claim": "sample_once 取樣容器內 /proc/net 連線。"
         }
       ]
     },
     {
       "id": "managed-repo",
-      "label": "6 受管 Git 儲存庫與 Worktree",
+      "label": "受管 Git 儲存庫與隔離 Worktree（/git＋/claim）",
       "type": "database",
-      "sublabel": "管理 /git 裸倉庫、candidate／ship ref 與 /claim 隔離 worktree",
-      "responsibility": "受管 Git 儲存層：/git 裸倉庫集中保存共享物件、candidate refs、refs/thala/ship/* 與目標分支；/claim 為每 attempt 建立帶私有物件目錄的隔離 worktree，匯入時嚴格阻擋 symlink 與非法 alternate。",
+      "sublabel": "/git 裸倉庫存 candidate／refs/thala/ship/* 與目標分支｜/claim 供每 attempt 獨立 worktree 與私有物件目錄",
+      "responsibility": "受管 Git 儲存層：/git 裸倉庫保存共享物件、candidate refs、refs/thala/ship/* 與受管目標分支；/claim 為每個 job attempt 配置帶私有物件目錄的隔離 git worktree，全面阻擋外部 GIT_* 環境變數污染。",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/objects_import.rs",
-          "line": 104,
-          "end_line": 125,
-          "excerpt_sha256": "5ebf5afa260d2a0663a8d36fe232857d11921652c19a2dc96733fc93d4dfe49e",
-          "claim": "import_attempt 驗證私有物件目錄並將 pack 匯入 /git。"
-        },
-        {
           "path": "crates/thala-daemon/src/worktree.rs",
-          "line": 206,
-          "end_line": 218,
-          "excerpt_sha256": "1c4465c8ada548c089268b0b27426b2cdf995467fff8a290384c337425132ab7",
-          "claim": "以隔離環境變數執行 git worktree add 建立 attempt 工作樹。"
+          "line": 54,
+          "end_line": 110,
+          "excerpt_sha256": "b403a449eef83b1df91c38aacbeff6731f21a247712ffce1d19bb4c9f056368f",
+          "claim": "ensure_worktree_created 建立隔離 attempt worktree。"
         },
         {
           "path": "crates/thala-git/src/git_env.rs",
           "line": 33,
           "end_line": 77,
           "excerpt_sha256": "021c55ee81c4a27d956b7b3a0924ecef4ac89f989bd0c0d4ce83d780a9f51c13",
-          "claim": "isolated_git_command 清除外部 GIT_* 變數並鎖定安全 hooks。"
+          "claim": "isolated_git_command 清除繼承環境並鎖定安全 hooks。"
+        },
+        {
+          "path": "crates/thala-daemon/src/objects_import.rs",
+          "line": 104,
+          "end_line": 125,
+          "excerpt_sha256": "5ebf5afa260d2a0663a8d36fe232857d11921652c19a2dc96733fc93d4dfe49e",
+          "claim": "驗證私有物件目錄並安全匯入受管 /git。"
         }
       ]
     },
     {
       "id": "merge-ship",
-      "label": "6 合併與出貨",
+      "label": "7 合併佇列、最終簽核與出貨",
       "type": "backend",
-      "sublabel": "排入 merge queue、驗 FinalApproval 並出貨",
-      "responsibility": "合併佇列與出貨執行器：當 Candidate 通過所有必備 Gate 後排入 FIFO MergeQueue，首位就緒並取得 FinalApproval（或依授權自動放行）後產生 ShipCandidate，透過 GitOperation 原子更新目標分支與 ship ref。",
+      "sublabel": "集齊 Gate 進 FIFO MergeQueue、FinalApproval 建 ShipCandidate、CAS 合併出貨",
+      "responsibility": "合併佇列與出貨執行器：當 Candidate 通過所有必備 Gate 與獨立審查後排入目標分支 FIFO MergeQueue，首位就緒並取得 FinalApproval（或依授權自動放行）後建立 ShipCandidate，透過具 ExpectedResult 與 reconcile_merge 對帳的 GitOperation 原子更新目標分支與 refs/thala/ship/*。",
       "basis": "observed",
       "evidence": [
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 15,
+          "end_line": 78,
+          "excerpt_sha256": "ee7476810eb071340243b07a9f14dd97b242d6313a48f1693edd9ec3fefbe923",
+          "claim": "MergeQueue 以 FIFO 與冪等規則管理待合併 claim。"
+        },
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 153,
+          "end_line": 210,
+          "excerpt_sha256": "1548fc801ddfbf517417f4d86d67f051289722c9326cb6d7b3b0c3b61dc70479",
+          "claim": "reconcile_merge 確保崩潰重啟後合併對帳不重複執行。"
+        },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
           "line": 2247,
           "end_line": 2296,
           "excerpt_sha256": "017a2ba52bd7936bf4abc4c343bf7829bcfada5ffe30cfcc6bcb77838e0a6d90",
-          "claim": "執行並對帳受管儲存庫的 GitOperation 合併與出貨。"
-        },
-        {
-          "path": "crates/thala-domain/src/git_operation.rs",
-          "line": 10,
-          "end_line": 20,
-          "excerpt_sha256": "201b9ee926bef029ef2e1423eb9be0429ff4543863f9df4ea32dfc2daabd493c",
-          "claim": "定義 GitOperationKind（Merge、Resync、Archive）。"
-        },
-        {
-          "path": "crates/thala-domain/src/merge_queue.rs",
-          "line": 6,
-          "end_line": 75,
-          "excerpt_sha256": "c893cbe557f4714d27fb7bc83f3aaa2079892450c075e43c87f6488c31aaccd4",
-          "claim": "MergeQueue 以 FIFO 與冪等規則管理待合併 claim。"
+          "claim": "執行受管 /git 合併出貨並落盤 MergeReceipt。"
         }
       ]
     },
@@ -358,101 +422,125 @@
       "id": "ops-audit",
       "label": "操作稽核雜湊鏈",
       "type": "database",
-      "sublabel": "ops.jsonl 記容器變更與 owner 介入收據",
-      "responsibility": "容器外與狀態庫共用的不可竄改操作稽核雜湊鏈（ops.jsonl）：記錄每次容器變更命令與 owner 強制介入收據（OpsChainReceipt），供容器內對帳與 M5 報表檢驗。",
+      "sublabel": "ops.jsonl 收據鏈",
+      "responsibility": "不可竄改操作稽核雜湊鏈（ops.jsonl）：記錄宿主機每次容器變更命令與 owner 強制介入收據（OpsChainReceipt），與容器內 SQLite 交叉對帳。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-domain/src/intervention.rs",
-          "line": 15,
-          "end_line": 72,
-          "excerpt_sha256": "cea307111da8258a282064a00fad53008071d588998b84bcea30ce9a5250c3ac",
-          "claim": "定義 InterventionKind 與 InterventionRecord 結構。"
-        },
-        {
-          "path": "crates/thala-store/src/write/m5.rs",
-          "line": 1343,
-          "end_line": 1373,
-          "excerpt_sha256": "e0d5542de24aa3ddb5615d5449d0614204ac87e316b790ed22463c1d8171ddb5",
-          "claim": "將容器外操作稽核鏈收據同步寫入 SQLite。"
+          "line": 178,
+          "end_line": 222,
+          "excerpt_sha256": "53f2e448593ff46fe37a1afa8b027a68ab37c8ee8ca2c9a85c0e02448f5c7d38",
+          "claim": "定義 OperatorActionRecord 與 OpsChainReceipt。"
         },
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
           "line": 296,
           "end_line": 320,
           "excerpt_sha256": "592242be0513b7ab431b28071ad3a1b71d5e08e03310399cd64dde8d8425ade3",
-          "claim": "ops-log.sh 以雜湊鏈格式追加記錄每次變更命令。"
+          "claim": "ops_log_append 以雜湊鏈格式寫入變更紀錄。"
         }
       ]
     },
     {
       "id": "owner-intervention",
-      "label": "7 Owner 介入與簽核",
+      "label": "Owner 裁決與簽核",
       "type": "frontend",
-      "sublabel": "回答提問、選方案、FinalApproval 與解卡",
-      "responsibility": "Owner 介入與裁決入口：透過 thala decide 回答規劃與選型提問（Select）、核准最終出貨（FinalApproval）、解除卡關（ResolveBlocked）或修訂規格與授權，同時記錄介入分類與禁止直接寫碼救援。",
+      "sublabel": "thala decide：選方案、解卡與 FinalApproval",
+      "responsibility": "Owner／Main Agent 介入介面：當 Core 遇到無確定性規則或未授權自動採納的判斷點發出 AskMainAgent 時，透過 thala decide 回答方案選擇（Select）、解除卡關（ResolveBlocked）或核准最終出貨（FinalApproval），並綁定當前 authority_digest。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 210,
-          "end_line": 275,
-          "excerpt_sha256": "655dc6be3d751d288c24d360ad3dc5aa79df8b1e30a566479cdf3f11f64d59df",
-          "claim": "CLI 定義 decide 等操作者裁決命令與錯誤處理。"
+          "line": 959,
+          "end_line": 1004,
+          "excerpt_sha256": "bed194933e70457031325b7181cbfab34cb54a7b7f922d4bf125cdf5551de18d",
+          "claim": "cli::decide 提交操作者裁決與簽核。"
         },
         {
           "path": "crates/thala-domain/src/judgment.rs",
-          "line": 10,
-          "end_line": 62,
-          "excerpt_sha256": "f56c9b865d9a88a7124105648936b2e612fd362065114083724d929f8bddf419",
-          "claim": "定義 JudgmentPoint、JudgmentRequest 與裁決輸入結構。"
+          "line": 90,
+          "end_line": 118,
+          "excerpt_sha256": "b64d1c13577a27d185366121e5de777c11f30e4775991c41c376e74c3bef3a13",
+          "claim": "未授權或無確定性規則時走 AskMainAgent 等待人工裁決。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
           "line": 793,
           "end_line": 803,
           "excerpt_sha256": "ded3eb0e9d06260d26649496e594f3d2c3caf79ebbf33c96530481580d2f658c",
-          "claim": "在交易內驗證並寫入操作者裁決與簽核紀錄。"
+          "claim": "在交易內落盤裁決回覆與簽核紀錄。"
+        }
+      ]
+    },
+    {
+      "id": "persona-skill",
+      "label": "3 Persona × Skill 組合",
+      "type": "backend",
+      "sublabel": "Planner／Builder／Reviewer＋Skill 雜湊物化",
+      "responsibility": "角色與技能組合層：Workflow 與 Plan 為每個 Stage 指定三大 Persona（Planner、Builder、Reviewer）與 required_skills；skills.rs 掃描並產出帶雜湊的 SkillListSnapshot，由 resolve_required_skills 驗證有效技能並於啟動時物化至隔離工作目錄，決定該 job 的角色契約、prompt 與 UID 池分類。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/persona.rs",
+          "line": 3,
+          "end_line": 15,
+          "excerpt_sha256": "be33883dfb899aa3d084e81417d9def0049af5c37032d51b8b7b354e474d60fe",
+          "claim": "Persona 定義 Planner、Builder、Reviewer 三大角色。"
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 199,
+          "end_line": 218,
+          "excerpt_sha256": "cdeb2ae824f5a35f3fd2adf75240a585fc0566e72971ac59a7517864ed9c746a",
+          "claim": "resolve_required_skills 依 SkillListSnapshot 驗證並解析必備技能雜湊。"
+        },
+        {
+          "path": "crates/thala-daemon/src/skills.rs",
+          "line": 42,
+          "end_line": 75,
+          "excerpt_sha256": "9c90d72e6bf8be6067b099f9a45ca5aef770cf4e0490d41ca724654c23e434d7",
+          "claim": "scan_skill_root 掃描技能目錄建立不可變快照與快取。"
         }
       ]
     },
     {
       "id": "planning-next-step",
-      "label": "2 規劃與下一步決策（Core Loop）",
+      "label": "2 Core 決策與六大 Workflow（Core Loop）",
       "type": "backend",
-      "sublabel": "每輪從 ClaimFacts 純函數推導 NextStep：決定規劃、實作、審查、合併或等待 owner 介入",
-      "responsibility": "thala-core 決策主迴圈（core UID）：不保存跨 tick 記憶體狀態，每輪從 SQLite 載入 ClaimFacts，呼叫 thala-domain 的純函數 derive_next_step 推導唯一合法下一步（派發規劃／實作／審查／測試 job、排入合併佇列或請求 owner 裁決）。",
+      "sublabel": "依 6 大 workflow（Satisfy／Classify／Multi／CrossVal／GenSelect／Tournament）純函數推導下一步",
+      "responsibility": "thala-core 決策中樞（core UID）：每輪從 /state 載入 ClaimFacts，依綁定的六大 WorkflowKind（SatisfyUntilDone、ClassifyChildren、MultiProducerIntegrate、CrossValidation、GenerateSelect、CompareTournament）呼叫純函數 derive_next_step，推導唯一合法動作：派發 ReadyJob、拆子單（CreateChildClaim）、執行 GitOperation 或問人（AskMainAgent）。",
       "basis": "observed",
       "evidence": [
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32,
+          "excerpt_sha256": "fcdce5cd50321d95781ba7874471d2c353d2363a37965d7d2af97355ff2a4a5c",
+          "claim": "WorkflowKind 列舉六大內建 workflow 與 Workflow 結構。"
+        },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
           "line": 59,
           "end_line": 83,
           "excerpt_sha256": "96b586189530163a326980a0f59682f7e84b1bffe4e4f8b8550eda1288d29320",
-          "claim": "run_core 取得 core.lock 並啟動決策主迴圈。"
+          "claim": "run_core 啟動決策主迴圈，不保存跨輪記憶體狀態。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
           "line": 1721,
-          "end_line": 1730,
-          "excerpt_sha256": "2bc7ebdf9a2bd3c37315e555ed551d261e0238819cdcbb93d35df1be8ca6b859",
-          "claim": "derive_next_step 純函數從 ClaimFacts 推導下一步。"
-        },
-        {
-          "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2097,
-          "end_line": 2113,
-          "excerpt_sha256": "dfc2263bf0741ad27e8ad85e9ac2e62716f30235b3992c42c20e8ef2549d90ef",
-          "claim": "NextStep 列舉所有合法推導結果與等待條件。"
+          "end_line": 1735,
+          "excerpt_sha256": "209409be403bff34f2c27723b7a1817f990ad5fb3605914986b5d92e353d6f00",
+          "claim": "derive_next_step 與 NextAction 推導唯一合法下一步。"
         }
       ]
     },
     {
       "id": "review-gates",
-      "label": "5 審查與測試閘門",
+      "label": "本地測試閘門",
       "type": "backend",
-      "sublabel": "以無網路無憑證測試 UID 跑 .thala/gates",
-      "responsibility": "執行 .thala/gates/*.json 定義的本地測試閘門（unit、integration、hygiene），一律在無憑證的 candidate_test UID 與隔離 worktree 下執行，並搭配獨立模型審查（review、adversary）阻擋自我放行。",
+      "sublabel": "無網路測試 UID 跑 .thala/gates",
+      "responsibility": "在無憑證 candidate_test UID 與隔離 worktree 下執行 .thala/gates/*.json 定義的單元、整合與衛生測試閘門（unit／integration／hygiene），並防範候選版本自修改閘門契約。",
       "basis": "observed",
       "evidence": [
         {
@@ -460,30 +548,30 @@
           "line": 1,
           "end_line": 15,
           "excerpt_sha256": "ca18bc114df8f91810c74a1beea120202b8e1ce8956b79ab49c0b205a754faa6",
-          "claim": "integration gate 定義測試命令與必備環境。"
+          "claim": "integration gate 測試契約。"
         },
         {
           "path": "crates/thala-daemon/src/gate_runner.rs",
           "line": 584,
           "end_line": 625,
           "excerpt_sha256": "479093d3be7ba967af062d58eeba868aeda48f7d9e330dcec37ff7370baf3be3",
-          "claim": "run_gate_inner 在隔離 worktree 內執行 gate 驗證並收集結果。"
+          "claim": "run_gate_inner 在隔離 worktree 執行本地測試。"
         },
         {
-          "path": "crates/thala-daemon/src/launch.rs",
-          "line": 2079,
-          "end_line": 2112,
-          "excerpt_sha256": "d541bff3f1f6f57016b48774ea2634687541b9792ae2f1be25e9ff41e5fd35fd",
-          "claim": "gate_launch_kind 為測試閘門配置專屬無憑證執行環境。"
+          "path": "crates/thala-domain/src/gate.rs",
+          "line": 73,
+          "end_line": 125,
+          "excerpt_sha256": "7811501960685c169fb46ea9089f77ac3192725a82aa11ad222e707be8ada61c",
+          "claim": "gate_self_modification 防止候選版本竄改測試門檻。"
         }
       ]
     },
     {
       "id": "state-audit",
-      "label": "10 狀態與稽核（SQLite /state）",
+      "label": "SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor）",
       "type": "database",
-      "sublabel": "單一狀態權威：WAL＋IMMEDIATE 交易寫入、載入 ClaimFacts 與只增不改稽核事件",
-      "responsibility": "全系統唯一狀態權威（/state SQLite）：採 WAL 模式、FOREIGN KEY 約束與不可變觸發器；所有寫入皆走 IMMEDIATE 交易並附帶變更見證（StateWitness），每輪提供完整 ClaimFacts 供 Core 純函數推導。",
+      "sublabel": "WAL＋IMMEDIATE 交易＋不可變事件＋StateWitness 見證｜存 Claim／Plan／Budget／ReadyJob／Evidence／Judgment",
+      "responsibility": "全系統唯一狀態權威（/state SQLite）：採 WAL 模式、FOREIGN KEY 約束與只增不改觸發器，保存 Claim、子單、Plan、Skill 快照、Budget 帳本、ReadyJob、Evidence 與 Judgment；Core 週期執行 StateWitness 見證掃描，Monitor 與 Doctor 則以唯讀連線提供即時進度與診斷。",
       "basis": "observed",
       "evidence": [
         {
@@ -498,47 +586,23 @@
           "line": 1240,
           "end_line": 1262,
           "excerpt_sha256": "03ea4b9a20001c97f63ed2392a16074fe8dcb26bdb18f80871362c4a640ba22e",
-          "claim": "load_claim_facts 在單一讀取交易內組裝完整 ClaimFacts。"
-        },
-        {
-          "path": "crates/thala-store/src/schema.rs",
-          "line": 6,
-          "end_line": 55,
-          "excerpt_sha256": "1d2b27d57f858e5d72789ae38c9f690af65ce8b42fbffc17f923b4daa3d6e88c",
-          "claim": "SQLite schema 定義核心狀態表與只增不改約束。"
-        }
-      ]
-    },
-    {
-      "id": "status-monitor",
-      "label": "狀態監看與診斷",
-      "type": "backend",
-      "sublabel": "status／inspect／doctor 唯讀查詢",
-      "responsibility": "唯讀狀態監看服務：在 daemon 內提供 snapshot＋增量事件訂閱（thala status／inspect／doctor），當 monitor 忙碌或維護時 CLI 自動退回直接以唯讀連線查詢 SQLite。",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 490,
-          "end_line": 508,
-          "excerpt_sha256": "3788a6f5af88f18e0acd94d8d746e138d1354c2960f134c4d95a66f287588633",
-          "claim": "daemon 啟動內建唯讀 monitor 服務執行緒。"
+          "claim": "load_claim_facts 在單一讀交易組裝完整 ClaimFacts。"
         },
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
           "line": 235,
           "end_line": 248,
           "excerpt_sha256": "4ab3a82d688604ff42302dad4a4e16c81f8c8f2a8a0e1428fed34e80799266b9",
-          "claim": "serve_connection 處理狀態查詢與事件串流訂閱。"
+          "claim": "monitor 以唯讀連線提供狀態快照與增量事件。"
         }
       ]
     },
     {
       "id": "work-intake",
-      "label": "1 工作受理",
+      "label": "1 派單受理（User／Agent）",
       "type": "frontend",
-      "sublabel": "收 claim／issue、驗收件開關與 lane",
-      "responsibility": "工作受理入口（thala submit）：解析 owner 送入的 spec、authorization、workflow 與 GitHub issue 綁定，核對收件閘門（submit_allowed）與 M5 量測凍結名冊後，於單一交易寫入新 claim 並分流至對應 lane。",
+      "sublabel": "thala submit 選 6 大 workflow 送單",
+      "responsibility": "工作派單入口（thala submit）：User 或 Main Agent 送出 Spec（含驗收標準與 jev_fields）、Authorization 與選定六大 Workflow 之一，核對收件開關（submit_allowed）與量測凍結名冊後寫入 /state 建立 Claim。",
       "basis": "observed",
       "evidence": [
         {
@@ -550,26 +614,26 @@
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 85,
-          "end_line": 134,
-          "excerpt_sha256": "29b15d523bd54528e1e3c34491a924c565cd354240252bf59ecf1f72ca4f520e",
-          "claim": "Cli Commands 列舉 submit、revise-spec 等受理子命令。"
+          "line": 684,
+          "end_line": 747,
+          "excerpt_sha256": "39581dcb404652fb0895e6d5cb16eee9ac7fffaed664eca565f8e0dd72c1b47c",
+          "claim": "cli::submit 解析 spec、authorization 與 workflow 並寫入新 claim。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
           "line": 534,
-          "end_line": 538,
-          "excerpt_sha256": "0b95775ed545cf5119bd798a2b5a16769a40a404c4bac55049a5d73afd99c483",
-          "claim": "寫入交易內檢查收件與派工閘門是否開啟。"
+          "end_line": 560,
+          "excerpt_sha256": "401b5be982e52190d115feb2fecc21c57baea7e055e65df3663b26bd7978c4e3",
+          "claim": "交易內檢查 submit_allowed 收件開關後落盤。"
         }
       ]
     },
     {
       "id": "wrapper-sandbox",
-      "label": "4 沙箱 Wrapper 執行",
+      "label": "5b 沙箱 Wrapper 執行（降權子行程）",
       "type": "backend",
-      "sublabel": "每 attempt 獨立子行程：寫 runtime.json、降權至租用 UID 跑任務、結束寫 terminal.json",
-      "responsibility": "每個 job attempt 對應一個獨立 job-wrapper 子行程：驗證啟動環境、寫出 runtime.json、將子行程降權至租用的 UID 與新 session 執行，結束或超時後強制清掃同 session 殘留子孫行程並原子寫出 terminal.json。",
+      "sublabel": "每 attempt 獨立子行程：寫 runtime.json、降權跑任務、清殘留程序、寫 terminal.json",
+      "responsibility": "單一 attempt 執行沙箱（job-wrapper）：驗證環境後寫出 runtime.json，將子行程降權至租用的 UID 與新 session 執行，結束或超時後強制清掃同 session 殘留子孫行程並原子寫出 terminal.json。",
       "basis": "observed",
       "evidence": [
         {
@@ -577,21 +641,21 @@
           "line": 216,
           "end_line": 252,
           "excerpt_sha256": "41d3b88a2f2d4473a19a11a79410e98f7edb3b1c819ddc857532959269df0efc",
-          "claim": "run_wrapper_command 啟動單一 attempt 的 wrapper 流程。"
+          "claim": "run_wrapper_command 啟動獨立 job-wrapper 子行程。"
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
           "line": 199,
           "end_line": 234,
           "excerpt_sha256": "5bd97eb8ab9fb9fe3cda3a5b2271523aad8e42a334d8e7b69f278754856dbc05",
-          "claim": "run_wrapper 寫出 runtime.json 並管理降權子行程生命週期。"
+          "claim": "run_wrapper 管理降權子行程生命週期。"
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
           "line": 308,
           "end_line": 343,
           "excerpt_sha256": "7ba8f0ae39f157625a7e82fc549a16ea0210fb259a2016048dc3f362a62ed4e1",
-          "claim": "子行程結束後量測 worktree 並寫出 terminal.json。"
+          "claim": "子行程結束後量測變更並原子寫出 terminal.json。"
         }
       ]
     }
@@ -600,12 +664,14 @@
     {
       "id": "host-external",
       "kind": "region",
-      "label": "容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）",
+      "label": "容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）",
       "wraps": [
         "container-ops",
         "github-forge",
-        "m5-host-trial",
-        "ops-audit"
+        "jev-shadow-proxy",
+        "ops-audit",
+        "owner-intervention",
+        "work-intake"
       ],
       "basis": "observed",
       "evidence": [
@@ -614,24 +680,58 @@
           "line": 38,
           "end_line": 102,
           "excerpt_sha256": "b28e47494bd9ba8310119a0d303a799e06e8e79733608015f6d30255115bbf4d",
-          "claim": "thala-ctl 在宿主機執行容器生命週期與 M5 外部控制。"
+          "claim": "宿主機 thala-ctl 管理容器生命週期與 M5 試跑。"
         },
         {
-          "path": "scripts/container/thala-ctl.d/ops-log.sh",
-          "line": 296,
-          "end_line": 320,
-          "excerpt_sha256": "592242be0513b7ab431b28071ad3a1b71d5e08e03310399cd64dde8d8425ade3",
-          "claim": "宿主機維護 ops.jsonl 操作稽核雜湊鏈。"
+          "path": "crates/thala-domain/src/judgment_provider.rs",
+          "line": 22,
+          "end_line": 26,
+          "excerpt_sha256": "f58e5c4ad8ba1e0a1b012438a98ef8d3d40671ddc43358296b72b172c2157451",
+          "claim": "外部 JEV 固定端點 api.typesafe.ai:443。"
+        }
+      ]
+    },
+    {
+      "id": "core-state-zone",
+      "kind": "region",
+      "label": "容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）",
+      "wraps": [
+        "agent-dispatch",
+        "child-split",
+        "decision-judgment",
+        "harvest",
+        "managed-repo",
+        "merge-ship",
+        "persona-skill",
+        "planning-next-step",
+        "state-audit"
+      ],
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 2766,
+          "end_line": 2794,
+          "excerpt_sha256": "4f908417cea8a52398baa2bcffabcba5229642860b0e5dfbb8522f0e276d5ac0",
+          "claim": "daemon 以 core_uid 啟動 thala-core 編排主行程。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 59,
+          "end_line": 83,
+          "excerpt_sha256": "96b586189530163a326980a0f59682f7e84b1bffe4e4f8b8550eda1288d29320",
+          "claim": "thala-core 持有 core.lock 並以 SQLite /state 為單一狀態權威。"
         }
       ]
     },
     {
       "id": "daemon-root-zone",
       "kind": "security-group",
-      "label": "容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）",
+      "label": "容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）",
       "wraps": [
         "daemon-supervisor",
-        "job-isolation"
+        "job-isolation",
+        "m5-envelope"
       ],
       "basis": "observed",
       "evidence": [
@@ -647,14 +747,14 @@
           "line": 1411,
           "end_line": 1425,
           "excerpt_sha256": "bd17cdbd5347b79f8a049f13d1962610b1b12ce360cc298681f254b93bae06c0",
-          "claim": "thala-daemon 以 root 權限管理 UID 分離與租約池。"
+          "claim": "root daemon 管理 UID 分離與租約池。"
         }
       ]
     },
     {
       "id": "job-sandbox",
       "kind": "security-group",
-      "label": "容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）",
+      "label": "容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）",
       "wraps": [
         "external-agents",
         "review-gates",
@@ -667,58 +767,40 @@
           "line": 287,
           "end_line": 307,
           "excerpt_sha256": "246a663f2fbb48ab9a5f236eba50e0d6e805339a076bfaad47b1b553945b8984",
-          "claim": "apply_container_job_credentials 將子行程降權至租用 UID。"
+          "claim": "將子行程降權至租用的獨立 UID。"
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
           "line": 940,
           "end_line": 954,
           "excerpt_sha256": "e304809783e5e15317dbe4878c3b1794a665cf4ad3fa0d1b46e9c5630406ee90",
-          "claim": "job-wrapper 在獨立 session 與租用 UID 下啟動 agent 或 gate。"
-        }
-      ]
-    },
-    {
-      "id": "core-state-zone",
-      "kind": "region",
-      "label": "容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）",
-      "wraps": [
-        "agent-dispatch",
-        "harvest",
-        "m5-envelope",
-        "managed-repo",
-        "merge-ship",
-        "owner-intervention",
-        "planning-next-step",
-        "state-audit",
-        "status-monitor",
-        "work-intake"
-      ],
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 2766,
-          "end_line": 2794,
-          "excerpt_sha256": "4f908417cea8a52398baa2bcffabcba5229642860b0e5dfbb8522f0e276d5ac0",
-          "claim": "daemon 以 core_uid 啟動 thala-core 決策行程。"
-        },
-        {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 59,
-          "end_line": 83,
-          "excerpt_sha256": "96b586189530163a326980a0f59682f7e84b1bffe4e4f8b8550eda1288d29320",
-          "claim": "thala-core 持有 core.lock 並透過 SQLite /state 推進所有 claim。"
+          "claim": "job-wrapper 在獨立 session 下執行 agent CLI 或 gate。"
         }
       ]
     }
   ],
   "relations": [
     {
-      "id": "audit-to-intervene",
+      "id": "agents-to-repo",
+      "from": "external-agents",
+      "to": "managed-repo",
+      "label": "改 worktree",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/worktree.rs",
+          "line": 206,
+          "end_line": 218,
+          "excerpt_sha256": "1c4465c8ada548c089268b0b27426b2cdf995467fff8a290384c337425132ab7",
+          "claim": "agent CLI 在隔離 /claim worktree 內產生 commit。"
+        }
+      ]
+    },
+    {
+      "id": "audit-to-daemon",
       "from": "ops-audit",
-      "to": "owner-intervention",
-      "label": "核對 ops 收據與介入",
+      "to": "daemon-supervisor",
+      "label": "對帳 ops 收據",
       "variant": "dashed",
       "basis": "observed",
       "evidence": [
@@ -727,82 +809,75 @@
           "line": 1343,
           "end_line": 1373,
           "excerpt_sha256": "e0d5542de24aa3ddb5615d5449d0614204ac87e316b790ed22463c1d8171ddb5",
-          "claim": "匯入並核對 ops.jsonl 雜湊鏈收據與介入紀錄。"
+          "claim": "將 ops.jsonl 雜湊鏈收據同步對帳進容器狀態。"
         }
       ]
     },
     {
-      "id": "core-to-dispatch",
+      "id": "core-to-judgment",
       "from": "planning-next-step",
-      "to": "agent-dispatch",
-      "label": "選型與查派工閘門",
+      "to": "decision-judgment",
+      "label": "10 決策點",
+      "variant": "security",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 128,
+          "excerpt_sha256": "1259fbd6da7467b9eaf6d6cca3a8240118dc1e2b991be7eb222f00b5a775dc84",
+          "claim": "Core 推導透過 judgment::promote 判定採納、規則退路或問人。"
+        }
+      ]
+    },
+    {
+      "id": "core-to-owner",
+      "from": "planning-next-step",
+      "to": "owner-intervention",
+      "label": "AskMainAgent ↔ thala decide",
+      "variant": "emphasis",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 1723,
+          "end_line": 1732,
+          "excerpt_sha256": "e1716f2642f6722837df473f548f7c5bd66ed7047d08df5dc777776292324762",
+          "claim": "需要人工決策時推導 AskMainAgent 等待 thala decide。"
+        }
+      ]
+    },
+    {
+      "id": "core-to-persona",
+      "from": "planning-next-step",
+      "to": "persona-skill",
+      "label": "3. 指派 Persona 與 required_skills",
+      "variant": "emphasis",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 33,
+          "end_line": 41,
+          "excerpt_sha256": "0c243098ffab85e52eb9f4d1bd8cab3b4bb5f84f033e79deb4a96de980765af8",
+          "claim": "Workflow ProducerRole 為每個 stage 指定 Persona 與輸出。"
+        }
+      ]
+    },
+    {
+      "id": "core-to-split",
+      "from": "planning-next-step",
+      "to": "child-split",
+      "label": "2a. CreateChildClaim 拆單／FanIn",
       "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 148,
-          "end_line": 178,
-          "excerpt_sha256": "0a94b0b48ccdde163ca4fc5f34fe39fce24e1fee47d304170eda5c17eb7c3479",
-          "claim": "派工前檢查持久閘門、額度預留與模型路由。"
-        }
-      ]
-    },
-    {
-      "id": "core-to-harvest",
-      "from": "planning-next-step",
-      "to": "harvest",
-      "label": "每輪收割已結束 job",
-      "variant": "emphasis",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 48,
-          "end_line": 84,
-          "excerpt_sha256": "261a5da2a115fb6865c983f5924ee39178bc59af74f98f8422ea161a714e6bb7",
-          "claim": "Core loop 每輪觸發 harvest 收割已完成的工作。"
-        }
-      ]
-    },
-    {
-      "id": "core-to-merge",
-      "from": "planning-next-step",
-      "to": "merge-ship",
-      "label": "排入合併佇列與出貨",
-      "variant": "emphasis",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 2247,
-          "end_line": 2296,
-          "excerpt_sha256": "017a2ba52bd7936bf4abc4c343bf7829bcfada5ffe30cfcc6bcb77838e0a6d90",
-          "claim": "Core loop 推進 MergeQueue 並執行合併與出貨 Git 操作。"
-        }
-      ]
-    },
-    {
-      "id": "core-to-state",
-      "from": "planning-next-step",
-      "to": "state-audit",
-      "label": "讀 ClaimFacts／寫入決策與派工",
-      "variant": "emphasis",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-store/src/facts.rs",
-          "line": 1240,
-          "end_line": 1262,
-          "excerpt_sha256": "03ea4b9a20001c97f63ed2392a16074fe8dcb26bdb18f80871362c4a640ba22e",
-          "claim": "每輪從 SQLite 讀取完整 ClaimFacts。"
-        },
-        {
-          "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 639,
-          "end_line": 686,
-          "excerpt_sha256": "c621f7bd6a71abeefcf36a27fc709e7ea356804ca0c34f3f3adfd1ffadb2484e",
-          "claim": "將推導出的下一步決策與 ReadyJob 寫回 SQLite。"
+          "line": 920,
+          "end_line": 926,
+          "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
+          "claim": "推導 CreateChildClaim 拆出子單並於完工後 FanIn 匯聚。"
         }
       ]
     },
@@ -810,7 +885,7 @@
       "id": "ctl-to-audit",
       "from": "container-ops",
       "to": "ops-audit",
-      "label": "變更先記雜湊鏈",
+      "label": "變更先記鏈",
       "basis": "observed",
       "evidence": [
         {
@@ -818,15 +893,15 @@
           "line": 296,
           "end_line": 320,
           "excerpt_sha256": "592242be0513b7ab431b28071ad3a1b71d5e08e03310399cd64dde8d8425ade3",
-          "claim": "變更容器狀態前先寫入 ops.jsonl 雜湊鏈。"
+          "claim": "容器變更命令執行前先寫入 ops.jsonl 雜湊鏈。"
         }
       ]
     },
     {
-      "id": "ctl-to-init",
+      "id": "ctl-to-daemon",
       "from": "container-ops",
       "to": "daemon-supervisor",
-      "label": "建置／升級／啟停容器",
+      "label": "升級／退版／啟停容器",
       "basis": "observed",
       "evidence": [
         {
@@ -834,7 +909,23 @@
           "line": 137,
           "end_line": 179,
           "excerpt_sha256": "d5a3d5b1157990460337ec60fb1210e50551d52bb6d8416706b73db15806746f",
-          "claim": "thala-ctl 啟動容器並交由 tini 與 thala-init 監督。"
+          "claim": "thala-ctl 啟動容器交由 tini 與 thala-init 監督。"
+        }
+      ]
+    },
+    {
+      "id": "daemon-to-envelope",
+      "from": "daemon-supervisor",
+      "to": "m5-envelope",
+      "label": "週期取樣、磁碟與閘門對帳",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
+          "line": 259,
+          "end_line": 277,
+          "excerpt_sha256": "082261619226118f5542f3db0e0b60c9d60f21993c2b71ad1c79246c55383bed",
+          "claim": "daemon 週期觀測包絡與同步持久閘門狀態。"
         }
       ]
     },
@@ -842,7 +933,7 @@
       "id": "daemon-to-github",
       "from": "daemon-supervisor",
       "to": "github-forge",
-      "label": "排程抓 issue／PR 快照",
+      "label": "排程抓 issue 快照",
       "variant": "dashed",
       "basis": "observed",
       "evidence": [
@@ -851,57 +942,75 @@
           "line": 118,
           "end_line": 145,
           "excerpt_sha256": "7cb231f6c7ed836818b9789b56947473f140c2d561a97e2064afc32fc528629e",
-          "claim": "daemon 背景排程以 forge UID 抓取遠端 GitHub 快照。"
+          "claim": "daemon 背景排程呼叫 gh api 抓遠端 issue 快照。"
         }
       ]
     },
     {
-      "id": "daemon-to-isolation",
-      "from": "daemon-supervisor",
-      "to": "job-isolation",
-      "label": "每輪啟動 Ready job 與回收租約",
+      "id": "dispatch-to-state",
+      "from": "agent-dispatch",
+      "to": "state-audit",
+      "label": "4. 扣預留額度寫 ReadyJob",
       "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 711,
-          "end_line": 726,
-          "excerpt_sha256": "50154f0d68b512362c2a75e5047c37eca40355404b14bb8f02f35219d5da5d4b",
-          "claim": "daemon 每輪呼叫 launch 啟動 Ready job 並執行租約回收。"
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 205,
+          "excerpt_sha256": "5020ffee271d9d8f53b1616c232528ecdbd20da2ec24b943471d031d828d7149",
+          "claim": "單一交易扣減預留並寫入 Ready 狀態 Job。"
         }
       ]
     },
     {
-      "id": "dispatch-to-envelope",
-      "from": "agent-dispatch",
-      "to": "m5-envelope",
-      "label": "查凍結／超限開閘門停派",
+      "id": "envelope-to-dispatch",
+      "from": "m5-envelope",
+      "to": "agent-dispatch",
+      "label": "閘門停派",
       "variant": "security",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 570,
-          "end_line": 622,
-          "excerpt_sha256": "f497e31ec6502a683c86f5dd55b9160093526611495f55eea91061a249060d0d",
-          "claim": "試跑包絡超限時開啟 IntakeClosed 與 Drain 閘門阻擋派工。"
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 17,
+          "end_line": 38,
+          "excerpt_sha256": "3b11e3b83ac14bae88332a6b5f32fa48415350032328c9f17262cf1c4ce0ce2c",
+          "claim": "任一持久閘門開啟即阻擋新 job 派工。"
         }
       ]
     },
     {
-      "id": "gates-to-repo",
-      "from": "review-gates",
-      "to": "managed-repo",
-      "label": "在隔離 worktree 跑驗證",
+      "id": "envelope-to-isolation",
+      "from": "m5-envelope",
+      "to": "job-isolation",
+      "label": "閘門放行才准啟動 job",
+      "variant": "security",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/worktree.rs",
-          "line": 206,
-          "end_line": 218,
-          "excerpt_sha256": "1c4465c8ada548c089268b0b27426b2cdf995467fff8a290384c337425132ab7",
-          "claim": "gate runner 在該 attempt 的隔離 worktree 內執行驗證。"
+          "path": "crates/thala-store/src/write.rs",
+          "line": 534,
+          "end_line": 539,
+          "excerpt_sha256": "cff8be5a6f7810a85e0fde04a952b340c4f8300fef530f4cd974719854cc8cb4",
+          "claim": "launch 交易內核對 launch_gate_open_tx 才允許啟動。"
+        }
+      ]
+    },
+    {
+      "id": "harvest-to-merge",
+      "from": "harvest",
+      "to": "merge-ship",
+      "label": "7. Gate 全過",
+      "variant": "emphasis",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 36,
+          "end_line": 78,
+          "excerpt_sha256": "87154f3ebe7d46837e3d4626bada066cac900727f33b0de86c436743cff2b577",
+          "claim": "候選版本通過所有必備 Gate 後排入 FIFO MergeQueue。"
         }
       ]
     },
@@ -909,65 +1018,49 @@
       "id": "harvest-to-repo",
       "from": "harvest",
       "to": "managed-repo",
-      "label": "匯入 commit 與建 candidate",
+      "label": "驗包匯入 Candidate",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/objects_import.rs",
+          "line": 48,
+          "end_line": 115,
+          "excerpt_sha256": "069fde51642ca633d6a1b3840f3ba1b51af5ab5f33c06c1fecbd8be77aaaba27",
+          "claim": "檢驗私有物件目錄並匯入 /git 建立 candidate ref。"
+        }
+      ]
+    },
+    {
+      "id": "harvest-to-state",
+      "from": "harvest",
+      "to": "state-audit",
+      "label": "寫 Candidate／Evidence／結算 Budget",
+      "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 540,
-          "end_line": 574,
-          "excerpt_sha256": "3b2f8c97339b40220ad30cb4f384bbe27ebac5092338b4d41a07b80c553637a9",
-          "claim": "從 attempt 私有物件目錄匯入 pack 並建立 candidate ref。"
+          "line": 48,
+          "end_line": 84,
+          "excerpt_sha256": "261a5da2a115fb6865c983f5924ee39178bc59af74f98f8422ea161a714e6bb7",
+          "claim": "收割完成後寫回證據並於帳本結算實際額度。"
         }
       ]
     },
     {
-      "id": "intake-to-state",
+      "id": "intake-to-core",
       "from": "work-intake",
-      "to": "state-audit",
-      "label": "交易寫入新 claim",
+      "to": "planning-next-step",
+      "label": "1. submit 送單寫入 /state 觸發推導",
       "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-store/src/write.rs",
-          "line": 534,
-          "end_line": 538,
-          "excerpt_sha256": "0b95775ed545cf5119bd798a2b5a16769a40a404c4bac55049a5d73afd99c483",
-          "claim": "submit 在交易內檢查收件開關後寫入新 claim。"
-        }
-      ]
-    },
-    {
-      "id": "intervene-to-state",
-      "from": "owner-intervention",
-      "to": "state-audit",
-      "label": "寫入回答與簽核",
-      "variant": "emphasis",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-store/src/write.rs",
-          "line": 793,
-          "end_line": 803,
-          "excerpt_sha256": "ded3eb0e9d06260d26649496e594f3d2c3caf79ebbf33c96530481580d2f658c",
-          "claim": "thala decide 將裁決、簽核與介入紀錄寫入 SQLite。"
-        }
-      ]
-    },
-    {
-      "id": "isolation-to-state",
-      "from": "job-isolation",
-      "to": "state-audit",
-      "label": "租約＋探針狀態",
-      "basis": "observed",
-      "evidence": [
-        {
-          "path": "crates/thala-daemon/src/launch.rs",
-          "line": 1165,
-          "end_line": 1213,
-          "excerpt_sha256": "dd9c7e2fed58c262bc3ae19686aaaa9aa129b4c51ca7e61e3d4623538b082a57",
-          "claim": "寫入 UID 租約、隔離探針結果與 Launched 狀態轉移。"
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 684,
+          "end_line": 747,
+          "excerpt_sha256": "39581dcb404652fb0895e6d5cb16eee9ac7fffaed664eca565f8e0dd72c1b47c",
+          "claim": "submit 建立新 Claim 與綁定 workflow，由 Core 接手推導。"
         }
       ]
     },
@@ -975,7 +1068,7 @@
       "id": "isolation-to-wrapper",
       "from": "job-isolation",
       "to": "wrapper-sandbox",
-      "label": "探針通過後啟動 job-wrapper",
+      "label": "5b. 探針通過啟動 job-wrapper",
       "variant": "emphasis",
       "basis": "observed",
       "evidence": [
@@ -984,7 +1077,41 @@
           "line": 216,
           "end_line": 252,
           "excerpt_sha256": "41d3b88a2f2d4473a19a11a79410e98f7edb3b1c819ddc857532959269df0efc",
-          "claim": "launch 探針通過後 re-exec 啟動獨立 job-wrapper 子行程。"
+          "claim": "隔離探針通過後 re-exec 啟動獨立 job-wrapper。"
+        }
+      ]
+    },
+    {
+      "id": "judgment-to-dispatch",
+      "from": "decision-judgment",
+      "to": "agent-dispatch",
+      "label": "選模／成本決策與規則退路",
+      "variant": "security",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 120,
+          "end_line": 128,
+          "excerpt_sha256": "31d4a24e09b8ce44edbf44bb789f5149f97263ec02c292fac1412fd78b022fda",
+          "claim": "選模決策點具備確定性規則退路供資源調派使用。"
+        }
+      ]
+    },
+    {
+      "id": "judgment-to-jev",
+      "from": "decision-judgment",
+      "to": "jev-shadow-proxy",
+      "label": "經 proxy 送 Shadow 旁路校正",
+      "variant": "dashed",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/shadow.rs",
+          "line": 1,
+          "end_line": 10,
+          "excerpt_sha256": "8c6ebd1f6889566ffc0862431e732cbabe67f4a97291722fd743739153a73156",
+          "claim": "shadow 旁路將四類決策點送往 JEV 稽核，不作 authority。"
         }
       ]
     },
@@ -1006,36 +1133,85 @@
       ]
     },
     {
-      "id": "monitor-to-state",
-      "from": "status-monitor",
+      "id": "merge-to-state",
+      "from": "merge-ship",
       "to": "state-audit",
-      "label": "唯讀查詢進度",
-      "variant": "dashed",
+      "label": "寫 MergeReceipt 結案",
+      "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
-          "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 235,
-          "end_line": 248,
-          "excerpt_sha256": "4ab3a82d688604ff42302dad4a4e16c81f8c8f2a8a0e1428fed34e80799266b9",
-          "claim": "monitor 以唯讀連線查詢 SQLite 快照與增量事件。"
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 2247,
+          "end_line": 2296,
+          "excerpt_sha256": "017a2ba52bd7936bf4abc4c343bf7829bcfada5ffe30cfcc6bcb77838e0a6d90",
+          "claim": "合併完成後落盤 MergeReceipt 並關閉 claim。"
         }
       ]
     },
     {
-      "id": "trial-to-intake",
-      "from": "m5-host-trial",
-      "to": "work-intake",
-      "label": "安裝凍結／注入對照試跑",
-      "variant": "dashed",
+      "id": "persona-to-dispatch",
+      "from": "persona-skill",
+      "to": "agent-dispatch",
+      "label": "角色技能契約",
+      "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
-          "path": "scripts/container/thala-ctl",
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 199,
+          "end_line": 218,
+          "excerpt_sha256": "cdeb2ae824f5a35f3fd2adf75240a585fc0566e72971ac59a7517864ed9c746a",
+          "claim": "驗證後的 Persona 與 Skill 契約交由派工選模。"
+        }
+      ]
+    },
+    {
+      "id": "persona-to-state",
+      "from": "persona-skill",
+      "to": "state-audit",
+      "label": "存 SkillListSnapshot",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 537,
+          "end_line": 570,
+          "excerpt_sha256": "dfef897dbca5a066757a9f68d1429619876e6642c9e55336144f655022264143",
+          "claim": "將技能列表快照與雜湊持久化於 SQLite。"
+        }
+      ]
+    },
+    {
+      "id": "split-to-state",
+      "from": "child-split",
+      "to": "state-audit",
+      "label": "寫入子單與父 hold 預留",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
           "line": 75,
-          "end_line": 89,
-          "excerpt_sha256": "c55fafe63b46cbf276c8d50254b3d90219e08b27e24772af4922944872085d30",
-          "claim": "thala-ctl m5 驅動量測凍結安裝與試跑送件。"
+          "end_line": 91,
+          "excerpt_sha256": "d84ce9e9dea1a4736a2ef8165f15ea375ae22f740f27deb76fca07750adf6003",
+          "claim": "將子單與父 Budget hold 預留原子寫入 SQLite。"
+        }
+      ]
+    },
+    {
+      "id": "state-to-isolation",
+      "from": "state-audit",
+      "to": "job-isolation",
+      "label": "5. 領 ReadyJob",
+      "variant": "emphasis",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/launch.rs",
+          "line": 255,
+          "end_line": 296,
+          "excerpt_sha256": "db2a18af2e3ced2584df69ac9ab48c293bba6a7735e80b5e1334d1a0e09f1fcb",
+          "claim": "daemon 從 /state 領取 ReadyJob 執行隔離啟動。"
         }
       ]
     },
@@ -1052,7 +1228,7 @@
           "line": 1052,
           "end_line": 1083,
           "excerpt_sha256": "a9c9be04d298917601c05a8bde553856e3da105b2caf7ed508aff9f539f60426",
-          "claim": "降權至租用 persona UID 並由 stdin 傳遞 prompt 啟動 CLI。"
+          "claim": "降權至租用 persona UID 並由 stdin 傳入 prompt。"
         }
       ]
     },
@@ -1060,7 +1236,7 @@
       "id": "wrapper-to-gates",
       "from": "wrapper-sandbox",
       "to": "review-gates",
-      "label": "local/gate：跑測試閘門",
+      "label": "local/gate 跑驗證",
       "basis": "observed",
       "evidence": [
         {
@@ -1068,7 +1244,7 @@
           "line": 584,
           "end_line": 625,
           "excerpt_sha256": "479093d3be7ba967af062d58eeba868aeda48f7d9e330dcec37ff7370baf3be3",
-          "claim": "在無網路 candidate_test UID 下執行 .thala/gates 測試。"
+          "claim": "以無網路測試 UID 執行本地測試閘門。"
         }
       ]
     },
@@ -1076,7 +1252,8 @@
       "id": "wrapper-to-harvest",
       "from": "wrapper-sandbox",
       "to": "harvest",
-      "label": "產出 terminal.json 供收割",
+      "label": "6. terminal",
+      "variant": "emphasis",
       "basis": "observed",
       "evidence": [
         {
@@ -1084,7 +1261,7 @@
           "line": 308,
           "end_line": 343,
           "excerpt_sha256": "7ba8f0ae39f157625a7e82fc549a16ea0210fb259a2016048dc3f362a62ed4e1",
-          "claim": "wrapper 結束時寫出 terminal.json 供 harvest 收割。"
+          "claim": "wrapper 結束寫出 terminal.json 供 harvest 收割。"
         }
       ]
     }
@@ -1092,13 +1269,13 @@
   "unknowns": [
     {
       "id": "static-inspection-only",
-      "question": "本次重建依規範僅讀取固定 revision（7d6012ba）原始碼，未實際啟動 thala-runtime 容器、daemon 或跑真實 agent CLI。",
-      "impact": "圖中所有功能流程與邊界均由原始碼與測試契約佐證，但不包含執行期延遲、吞吐量或外部 API 實測數據。"
+      "question": "本次重建依規範僅讀取固定 revision（7d6012ba）原始碼，未實際啟動 thala-runtime 容器、daemon 或外部 agent CLI。",
+      "impact": "圖中所有流程、邊界與 Decision 層定位均由原始碼佐證，不包含執行期實測數據。"
     },
     {
-      "id": "windows-runtime-parity",
-      "question": "Windows 平台目前透過 platform 抽象層維持雙平台編譯契約（x86_64-pc-windows-gnu），未在 Windows 實機驗證容器化隔離與 conntrack 外連擷取。",
-      "impact": "UID 池降權、/proc/net 取樣與 tshark／conntrack 外連擷取僅適用於 Linux 容器與宿主環境。"
+      "id": "jev-shadow-only-in-m5",
+      "question": "外部 JEV（TypeSafe System One）在 M5 階段以 Shadow 旁路執行稽核與校正，尚未在生產預設授權中開啟 auto_adopt_judgment。",
+      "impact": "所有決策點目前仍以 4 點確定性規則退路或 AskMainAgent（Owner／Main Agent thala decide）作為最終權威。"
     }
   ],
   "conflicts": []

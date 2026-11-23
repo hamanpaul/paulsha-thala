@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=08-m5-trial original-sha256=c41a24257cff165a329a9032475aae943a63e2889b929040b2790f51adccfd91 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=08-m5-trial original-sha256=794ae416fb8dc2f43f44bef566e8046ad3d3fc1f18691bfd01b3514092d741c7 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5393,7 +5393,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 878" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 898" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜08 量測與試跑（M5）</title>
         <desc id="archify-diagram-description">透過唯一 active 量測凍結、試跑包絡守衛、/proc/net＋tshark 外連擷取鏈、pair-run 對照組與 finalize 定稿，確保試跑數據不可竄改。</desc>
         <!-- Definitions -->
@@ -5419,19 +5419,19 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Time Segments -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="380" width="824" height="180" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="390" width="824" height="180" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="574" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="584" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 116.5 142 L 116.5 782" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 258.3 142 L 258.3 782" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 400.1 142 L 400.1 782" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 541.9000000000001 142 L 541.9000000000001 782" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 683.7 142 L 683.7 782" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 825.5 142 L 825.5 782" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 116.5 142 L 116.5 802" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 258.3 142 L 258.3 802" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 400.1 142 L 400.1 802" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 541.9000000000001 142 L 541.9000000000001 802" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 683.7 142 L 683.7 802" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 825.5 142 L 825.5 802" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5447,69 +5447,69 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="freeze-cli" data-edge-to="sqlite-store" data-edge-label="於 SQLite 寫入唯一 active MeasurementFreezeRecord 與對照組（pair-run）樣本" data-edge-key="1" data-edge-id="s02-persist-freeze">
-          <path data-composition-edge-from="freeze-cli" data-composition-edge-to="sqlite-store" data-composition-edge-id="s02-persist-freeze" data-composition-points="265.3,260;818.5,260" d="M 265.3 260 L 818.5 260" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="freeze-cli" data-composition-edge-to="sqlite-store" data-composition-edge-id="s02-persist-freeze" data-composition-points="265.3,270;818.5,270" d="M 265.3 270 L 818.5 270" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="291.7" y="240" width="500.4" height="18" rx="3" class="c-mask"/>
-          <text x="541.9" y="250" class="t-muted" font-size="11" text-anchor="middle">於 SQLite 寫入唯一 active MeasurementFreezeRecord 與對照組（pair-run）樣本</text>
+          <rect x="291.7" y="250" width="500.4" height="18" rx="3" class="c-mask"/>
+          <text x="541.9" y="260" class="t-muted" font-size="11" text-anchor="middle">於 SQLite 寫入唯一 active MeasurementFreezeRecord 與對照組（pair-run）樣本</text>
         </g>
         </g>
 
         <g data-edge-from="sqlite-store" data-edge-to="freeze-cli" data-edge-label="開啟量測 lane，後續 submit 與派工皆受此 freeze_digest 約束" data-edge-key="2" data-edge-id="s03-freeze-ok">
-          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="freeze-cli" data-composition-edge-id="s03-freeze-ok" data-composition-points="818.5,318;265.3,318" d="M 818.5 318 L 265.3 318" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="freeze-cli" data-composition-edge-id="s03-freeze-ok" data-composition-points="818.5,328;265.3,328" d="M 818.5 328 L 265.3 328" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="344.5" y="298" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="541.9" y="308" class="t-muted" font-size="11" text-anchor="middle">開啟量測 lane，後續 submit 與派工皆受此 freeze_digest 約束</text>
+          <rect x="344.5" y="308" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="541.9" y="318" class="t-muted" font-size="11" text-anchor="middle">開啟量測 lane，後續 submit 與派工皆受此 freeze_digest 約束</text>
         </g>
         </g>
 
         <g data-edge-from="host-m5-ctl" data-edge-to="egress-sampler" data-edge-label="宿主機啟動 conntrack＋tshark 外連擷取鏈，容器內每 tick 取樣 /proc/net" data-edge-key="3" data-edge-id="s04-capture-egress">
-          <path data-composition-edge-from="host-m5-ctl" data-composition-edge-to="egress-sampler" data-composition-edge-id="s04-capture-egress" data-composition-points="123.5,396;534.9000000000001,396" d="M 123.5 396 L 534.9000000000001 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="host-m5-ctl" data-composition-edge-to="egress-sampler" data-composition-edge-id="s04-capture-egress" data-composition-points="123.5,406;534.9000000000001,406" d="M 123.5 406 L 534.9000000000001 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="95.50000000000006" y="376" width="467.4" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="386" class="t-muted" font-size="11" text-anchor="middle">宿主機啟動 conntrack＋tshark 外連擷取鏈，容器內每 tick 取樣 /proc/net</text>
+          <rect x="95.50000000000006" y="386" width="467.4" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="396" class="t-muted" font-size="11" text-anchor="middle">宿主機啟動 conntrack＋tshark 外連擷取鏈，容器內每 tick 取樣 /proc/net</text>
         </g>
         </g>
 
         <g data-edge-from="egress-sampler" data-edge-to="sqlite-store" data-edge-label="比對容器外擷取雜湊鏈與白名單主機，偵測未授權外連或擷取中斷" data-edge-key="4" data-edge-id="s05-verify-egress">
-          <path data-composition-edge-from="egress-sampler" data-composition-edge-to="sqlite-store" data-composition-edge-id="s05-verify-egress" data-composition-points="548.9000000000001,454;818.5,454" d="M 548.9000000000001 454 L 818.5 454" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="egress-sampler" data-composition-edge-to="sqlite-store" data-composition-edge-id="s05-verify-egress" data-composition-points="548.9000000000001,464;818.5,464" d="M 548.9000000000001 464 L 818.5 464" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="486.30000000000007" y="434" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="683.7" y="444" class="t-muted" font-size="11" text-anchor="middle">比對容器外擷取雜湊鏈與白名單主機，偵測未授權外連或擷取中斷</text>
+          <rect x="486.30000000000007" y="444" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="683.7" y="454" class="t-muted" font-size="11" text-anchor="middle">比對容器外擷取雜湊鏈與白名單主機，偵測未授權外連或擷取中斷</text>
         </g>
         </g>
 
         <g data-edge-from="envelope-monitor" data-edge-to="sqlite-store" data-edge-label="每輪計算各帳戶用量與對照組保留額度（paired_reserve_units）" data-edge-key="5" data-edge-id="s06-observe-envelope">
-          <path data-composition-edge-from="envelope-monitor" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-observe-envelope" data-composition-points="407.1,512;818.5,512" d="M 407.1 512 L 818.5 512" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="envelope-monitor" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-observe-envelope" data-composition-points="407.1,522;818.5,522" d="M 407.1 522 L 818.5 522" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="415.4" y="492" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="612.8" y="502" class="t-muted" font-size="11" text-anchor="middle">每輪計算各帳戶用量與對照組保留額度（paired_reserve_units）</text>
+          <rect x="415.4" y="502" width="394.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="612.8" y="512" class="t-muted" font-size="11" text-anchor="middle">每輪計算各帳戶用量與對照組保留額度（paired_reserve_units）</text>
         </g>
-        <rect data-detail="context" data-graph-role="message-note-background" x="417.1" y="519.6" width="113.2" height="49.39999999999998" rx="2" class="c-mask" pointer-events="none"/>
-        <text data-detail="context" x="419.1" y="530" class="t-muted" font-size="7"><tspan x="419.1" dy="0">條件：若超過試跑包絡上限或</tspan><tspan x="419.1" dy="11">擷取鏈斷裂，自動開啟</tspan><tspan x="419.1" dy="11">IntakeClosed＋Drain</tspan><tspan x="419.1" dy="11">閘門並暫停計時</tspan></text>
+        <rect data-detail="context" data-graph-role="message-note-background" x="417.1" y="529.6" width="113.2" height="49.39999999999998" rx="2" class="c-mask" pointer-events="none"/>
+        <text data-detail="context" x="419.1" y="540" class="t-muted" font-size="7"><tspan x="419.1" dy="0">條件：若超過試跑包絡上限或</tspan><tspan x="419.1" dy="11">擷取鏈斷裂，自動開啟</tspan><tspan x="419.1" dy="11">IntakeClosed＋Drain</tspan><tspan x="419.1" dy="11">閘門並暫停計時</tspan></text>
         </g>
 
         <g data-edge-from="host-m5-ctl" data-edge-to="report-engine" data-edge-label="執行 thala-ctl m5 finalize 觸發最終對帳與報表產生" data-edge-key="6" data-edge-id="s07-run-finalize">
-          <path data-composition-edge-from="host-m5-ctl" data-composition-edge-to="report-engine" data-composition-edge-id="s07-run-finalize" data-composition-points="123.5,590;676.7,590" d="M 123.5 590 L 676.7 590" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="host-m5-ctl" data-composition-edge-to="report-engine" data-composition-edge-id="s07-run-finalize" data-composition-points="123.5,600;676.7,600" d="M 123.5 600 L 676.7 600" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="232.40000000000003" y="570" width="335.4" height="18" rx="3" class="c-mask"/>
-          <text x="400.1" y="580" class="t-muted" font-size="11" text-anchor="middle">執行 thala-ctl m5 finalize 觸發最終對帳與報表產生</text>
+          <rect x="232.40000000000003" y="580" width="335.4" height="18" rx="3" class="c-mask"/>
+          <text x="400.1" y="590" class="t-muted" font-size="11" text-anchor="middle">執行 thala-ctl m5 finalize 觸發最終對帳與報表產生</text>
         </g>
         </g>
 
         <g data-edge-from="report-engine" data-edge-to="sqlite-store" data-edge-label="讀取 Cohort 成果、介入與外連結論" data-edge-key="7" data-edge-id="s08-read-final-facts">
-          <path data-composition-edge-from="report-engine" data-composition-edge-to="sqlite-store" data-composition-edge-id="s08-read-final-facts" data-composition-points="690.7,648;818.5,648" d="M 690.7 648 L 818.5 648" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="report-engine" data-composition-edge-to="sqlite-store" data-composition-edge-id="s08-read-final-facts" data-composition-points="690.7,658;818.5,658" d="M 690.7 658 L 818.5 658" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="643" y="628" width="223.2" height="18" rx="3" class="c-mask"/>
-          <text x="754.6" y="638" class="t-muted" font-size="11" text-anchor="middle">讀取 Cohort 成果、介入與外連結論</text>
+          <rect x="643" y="638" width="223.2" height="18" rx="3" class="c-mask"/>
+          <text x="754.6" y="648" class="t-muted" font-size="11" text-anchor="middle">讀取 Cohort 成果、介入與外連結論</text>
         </g>
-        <text data-detail="context" x="702.7" y="666" class="t-muted" font-size="7"><tspan x="702.7" dy="0">定稿報表不提供任何手動排除</tspan><tspan x="702.7" dy="11">樣本參數（x2_report_has_</tspan><tspan x="702.7" dy="11">no_exclusion_parameter）</tspan></text>
+        <text data-detail="context" x="702.7" y="676" class="t-muted" font-size="7"><tspan x="702.7" dy="0">定稿報表不提供任何手動排除</tspan><tspan x="702.7" dy="11">樣本參數（x2_report_has_</tspan><tspan x="702.7" dy="11">no_exclusion_parameter）</tspan></text>
         </g>
 
         <g data-edge-from="report-engine" data-edge-to="host-m5-ctl" data-edge-label="輸出含雜湊簽章的 M5 定稿報告與稽核證據包" data-edge-key="8" data-edge-id="s09-emit-bundle">
-          <path data-composition-edge-from="report-engine" data-composition-edge-to="host-m5-ctl" data-composition-edge-id="s09-emit-bundle" data-composition-points="676.7,732;123.5,732" d="M 676.7 732 L 123.5 732" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="report-engine" data-composition-edge-to="host-m5-ctl" data-composition-edge-id="s09-emit-bundle" data-composition-points="676.7,752;123.5,752" d="M 676.7 752 L 123.5 752" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="262.1" y="712" width="276" height="18" rx="3" class="c-mask"/>
-          <text x="400.1" y="722" class="t-muted" font-size="11" text-anchor="middle">輸出含雜湊簽章的 M5 定稿報告與稽核證據包</text>
+          <rect x="262.1" y="732" width="276" height="18" rx="3" class="c-mask"/>
+          <text x="400.1" y="742" class="t-muted" font-size="11" text-anchor="middle">輸出含雜湊簽章的 M5 定稿報告與稽核證據包</text>
         </g>
         </g>
 
@@ -5519,12 +5519,12 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text x="62" y="243" class="t-muted" font-size="9" font-weight="600">1. 安裝唯一 Active 量測凍結與對照基準</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="406" width="185.6" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="419" class="t-muted" font-size="9" font-weight="600">2. 試跑期間包絡監看與外連封包擷取</text>
+          <rect x="56" y="416" width="185.6" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="429" class="t-muted" font-size="9" font-weight="600">2. 試跑期間包絡監看與外連封包擷取</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="552" width="164.8" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="565" class="t-muted" font-size="9" font-weight="600">3. 試跑完成與不可竄改報表定稿</text>
+          <rect x="56" y="562" width="164.8" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="575" class="t-muted" font-size="9" font-weight="600">3. 試跑完成與不可竄改報表定稿</text>
         </g>
 
         <!-- Participants -->
@@ -5603,10 +5603,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="804" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="824" data-legend-width="93">
-            <path d="M 40 821 L 74 821" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="824" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="824" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="844" data-legend-width="93">
+            <path d="M 40 841 L 74 841" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="844" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

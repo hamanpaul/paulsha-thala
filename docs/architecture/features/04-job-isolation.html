@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=04-job-isolation original-sha256=b8b1a86aa94c39a9872627b9beae8ceb23f774ec41e630cab79f0deb07014874 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=04-job-isolation original-sha256=e9fb51cab2038180577012e4c3d6491f676485b55ed680ca99a9f0b31197c9ab -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5393,7 +5393,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 852" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 862" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜04 Job 執行與隔離</title>
         <desc id="archify-diagram-description">為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離探針後以 job-wrapper 降權執行，結束後清場並撤銷憑證。</desc>
         <!-- Definitions -->
@@ -5419,19 +5419,19 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Time Segments -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="380" width="824" height="238" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="390" width="824" height="238" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="632" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="642" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 116.5 142 L 116.5 756" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 258.3 142 L 258.3 756" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 400.1 142 L 400.1 756" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 541.9000000000001 142 L 541.9000000000001 756" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 683.7 142 L 683.7 756" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 825.5 142 L 825.5 756" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 116.5 142 L 116.5 766" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 258.3 142 L 258.3 766" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 400.1 142 L 400.1 766" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 541.9000000000001 142 L 541.9000000000001 766" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 683.7 142 L 683.7 766" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 825.5 142 L 825.5 766" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5455,59 +5455,59 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="daemon-launcher" data-edge-to="sqlite-store" data-edge-label="啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）" data-edge-key="2" data-edge-id="s03-run-probes">
-          <path data-composition-edge-from="daemon-launcher" data-composition-edge-to="sqlite-store" data-composition-edge-id="s03-run-probes" data-composition-points="123.5,318;818.5,318" d="M 123.5 318 L 818.5 318" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="daemon-launcher" data-composition-edge-to="sqlite-store" data-composition-edge-id="s03-run-probes" data-composition-points="123.5,328;818.5,328" d="M 123.5 328 L 818.5 328" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="227.4" y="298" width="487.2" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="308" class="t-muted" font-size="11" text-anchor="middle">啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）</text>
+          <rect x="227.4" y="308" width="487.2" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="318" class="t-muted" font-size="11" text-anchor="middle">啟動前執行隔離探針（驗證 /state、/git、其他 UID 目錄與環境變數不可越權）</text>
         </g>
-        <text data-detail="context" x="135.5" y="336" class="t-muted" font-size="7"><tspan x="135.5" dy="0">條件：若任一探針失敗，立即</tspan><tspan x="135.5" dy="11">走 refuse_for_isolation</tspan><tspan x="135.5" dy="11">撤銷憑證並開閘停派</tspan></text>
+        <text data-detail="context" x="135.5" y="346" class="t-muted" font-size="7"><tspan x="135.5" dy="0">條件：若任一探針失敗，立即</tspan><tspan x="135.5" dy="11">走 refuse_for_isolation</tspan><tspan x="135.5" dy="11">撤銷憑證並開閘停派</tspan></text>
         </g>
 
         <g data-edge-from="daemon-launcher" data-edge-to="job-wrapper" data-edge-label="探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程" data-edge-key="3" data-edge-id="s04-spawn-wrapper">
-          <path data-composition-edge-from="daemon-launcher" data-composition-edge-to="job-wrapper" data-composition-edge-id="s04-spawn-wrapper" data-composition-points="123.5,396;534.9000000000001,396" d="M 123.5 396 L 534.9000000000001 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="daemon-launcher" data-composition-edge-to="job-wrapper" data-composition-edge-id="s04-spawn-wrapper" data-composition-points="123.5,406;534.9000000000001,406" d="M 123.5 406 L 534.9000000000001 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="92.20000000000005" y="376" width="474" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="386" class="t-muted" font-size="11" text-anchor="middle">探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程</text>
+          <rect x="92.20000000000005" y="386" width="474" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="396" class="t-muted" font-size="11" text-anchor="middle">探針通過後於 SQLite 記為 Launched，re-exec 啟動獨立 job-wrapper 子行程</text>
         </g>
         </g>
 
         <g data-edge-from="job-wrapper" data-edge-to="sandbox-child" data-edge-label="寫出 runtime.json 後切換至租用 UID／新 session，由 stdin 餵入 prompt" data-edge-key="4" data-edge-id="s05-exec-sandbox">
-          <path data-composition-edge-from="job-wrapper" data-composition-edge-to="sandbox-child" data-composition-edge-id="s05-exec-sandbox" data-composition-points="548.9000000000001,454;676.7,454" d="M 548.9000000000001 454 L 676.7 454" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="job-wrapper" data-composition-edge-to="sandbox-child" data-composition-edge-id="s05-exec-sandbox" data-composition-points="548.9000000000001,464;676.7,464" d="M 548.9000000000001 464 L 676.7 464" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="382.4000000000001" y="434" width="460.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="612.8000000000001" y="444" class="t-muted" font-size="11" text-anchor="middle">寫出 runtime.json 後切換至租用 UID／新 session，由 stdin 餵入 prompt</text>
+          <rect x="382.4000000000001" y="444" width="460.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="612.8000000000001" y="454" class="t-muted" font-size="11" text-anchor="middle">寫出 runtime.json 後切換至租用 UID／新 session，由 stdin 餵入 prompt</text>
         </g>
         </g>
 
         <g data-edge-from="sandbox-child" data-edge-to="job-wrapper" data-edge-label="子行程結束或超時後，wrapper 強制清掃同 session 殘留子孫行程" data-edge-key="5" data-edge-id="s06-child-exit">
-          <path data-composition-edge-from="sandbox-child" data-composition-edge-to="job-wrapper" data-composition-edge-id="s06-child-exit" data-composition-points="676.7,512;548.9000000000001,512" d="M 676.7 512 L 548.9000000000001 512" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sandbox-child" data-composition-edge-to="job-wrapper" data-composition-edge-id="s06-child-exit" data-composition-points="676.7,522;548.9000000000001,522" d="M 676.7 522 L 548.9000000000001 522" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="412.1000000000001" y="492" width="401.4" height="18" rx="3" class="c-mask"/>
-          <text x="612.8000000000001" y="502" class="t-muted" font-size="11" text-anchor="middle">子行程結束或超時後，wrapper 強制清掃同 session 殘留子孫行程</text>
+          <rect x="412.1000000000001" y="502" width="401.4" height="18" rx="3" class="c-mask"/>
+          <text x="612.8000000000001" y="512" class="t-muted" font-size="11" text-anchor="middle">子行程結束或超時後，wrapper 強制清掃同 session 殘留子孫行程</text>
         </g>
         </g>
 
         <g data-edge-from="job-wrapper" data-edge-to="cred-worktree" data-edge-label="量測 worktree 變更摘要並原子寫入 terminal.json 供 harvest 收割" data-edge-key="6" data-edge-id="s07-write-terminal">
-          <path data-composition-edge-from="job-wrapper" data-composition-edge-to="cred-worktree" data-composition-edge-id="s07-write-terminal" data-composition-points="534.9000000000001,570;407.1,570" d="M 534.9000000000001 570 L 407.1 570" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="job-wrapper" data-composition-edge-to="cred-worktree" data-composition-edge-id="s07-write-terminal" data-composition-points="534.9000000000001,580;407.1,580" d="M 534.9000000000001 580 L 407.1 580" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="260.4000000000001" y="550" width="421.2" height="18" rx="3" class="c-mask"/>
-          <text x="471.0000000000001" y="560" class="t-muted" font-size="11" text-anchor="middle">量測 worktree 變更摘要並原子寫入 terminal.json 供 harvest 收割</text>
+          <rect x="260.4000000000001" y="560" width="421.2" height="18" rx="3" class="c-mask"/>
+          <text x="471.0000000000001" y="570" class="t-muted" font-size="11" text-anchor="middle">量測 worktree 變更摘要並原子寫入 terminal.json 供 harvest 收割</text>
         </g>
         </g>
 
         <g data-edge-from="uid-pool" data-edge-to="cred-worktree" data-edge-label="daemon 每輪 uid_lease::tick 確認該 UID 程序清零後，立即刪除注入的憑證檔" data-edge-key="7" data-edge-id="s08-reap-and-revoke">
-          <path data-composition-edge-from="uid-pool" data-composition-edge-to="cred-worktree" data-composition-edge-id="s08-reap-and-revoke" data-composition-points="265.3,648;393.1,648" d="M 265.3 648 L 393.1 648" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="uid-pool" data-composition-edge-to="cred-worktree" data-composition-edge-id="s08-reap-and-revoke" data-composition-points="265.3,658;393.1,658" d="M 265.3 658 L 393.1 658" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="88.90000000000006" y="628" width="480.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="638" class="t-muted" font-size="11" text-anchor="middle">daemon 每輪 uid_lease::tick 確認該 UID 程序清零後，立即刪除注入的憑證檔</text>
+          <rect x="88.90000000000006" y="638" width="480.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="648" class="t-muted" font-size="11" text-anchor="middle">daemon 每輪 uid_lease::tick 確認該 UID 程序清零後，立即刪除注入的憑證檔</text>
         </g>
         </g>
 
         <g data-edge-from="uid-pool" data-edge-to="sqlite-store" data-edge-label="待 harvest 收割完成且憑證已撤銷，於 SQLite 釋放 UID 租約回池" data-edge-key="8" data-edge-id="s09-release-lease">
-          <path data-composition-edge-from="uid-pool" data-composition-edge-to="sqlite-store" data-composition-edge-id="s09-release-lease" data-composition-points="265.3,706;818.5,706" d="M 265.3 706 L 818.5 706" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="uid-pool" data-composition-edge-to="sqlite-store" data-composition-edge-id="s09-release-lease" data-composition-points="265.3,716;818.5,716" d="M 265.3 716 L 818.5 716" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="337.9" y="686" width="408" height="18" rx="3" class="c-mask"/>
-          <text x="541.9" y="696" class="t-muted" font-size="11" text-anchor="middle">待 harvest 收割完成且憑證已撤銷，於 SQLite 釋放 UID 租約回池</text>
+          <rect x="337.9" y="696" width="408" height="18" rx="3" class="c-mask"/>
+          <text x="541.9" y="706" class="t-muted" font-size="11" text-anchor="middle">待 harvest 收割完成且憑證已撤銷，於 SQLite 釋放 UID 租約回池</text>
         </g>
         </g>
 
@@ -5517,12 +5517,12 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text x="62" y="199" class="t-muted" font-size="9" font-weight="600">1. 租用獨立 UID 與準備隔離環境</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="406" width="170" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="419" class="t-muted" font-size="9" font-weight="600">2. 沙箱降權執行與落盤 Terminal</text>
+          <rect x="56" y="416" width="170" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="429" class="t-muted" font-size="9" font-weight="600">2. 沙箱降權執行與落盤 Terminal</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="658" width="185.6" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="671" class="t-muted" font-size="9" font-weight="600">3. 程序樹清場、憑證撤銷與租約釋放</text>
+          <rect x="56" y="668" width="185.6" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="681" class="t-muted" font-size="9" font-weight="600">3. 程序樹清場、憑證撤銷與租約釋放</text>
         </g>
 
         <!-- Participants -->
@@ -5598,10 +5598,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="778" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="798" data-legend-width="93">
-            <path d="M 40 795 L 74 795" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="798" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="788" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="808" data-legend-width="93">
+            <path d="M 40 805 L 74 805" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="808" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

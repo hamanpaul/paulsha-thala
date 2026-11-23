@@ -126,17 +126,17 @@
   "segments": [
     {
       "from": 160,
-      "to": 366,
+      "to": 376,
       "label": "1. Owner 送件與規格解析"
     },
     {
-      "from": 380,
-      "to": 618,
+      "from": 390,
+      "to": 628,
       "label": "2. 收件開關檢查與交易寫入"
     },
     {
-      "from": 632,
-      "to": 838,
+      "from": 642,
+      "to": 858,
       "label": "3. 背景同步 GitHub Issue 快照"
     }
   ],
@@ -154,7 +154,7 @@
       "id": "s02-check-placement",
       "from": "submit-handler",
       "to": "freeze-lane",
-      "y": 260,
+      "y": 270,
       "label": "解析 issue 綁定與量測 lane（Cohort／Dogfood／Shadow）",
       "variant": "default"
     },
@@ -162,7 +162,7 @@
       "id": "s03-validate-m5",
       "from": "freeze-lane",
       "to": "submit-handler",
-      "y": 318,
+      "y": 328,
       "label": "核對 active 量測凍結、目標分支白名單與 issue 名冊順序",
       "variant": "default",
       "note": "條件：若處於 M5 量測凍結期間，禁止 built-in smoke 且強制對齊名冊"
@@ -171,7 +171,7 @@
       "id": "s04-begin-tx",
       "from": "submit-handler",
       "to": "sqlite-store",
-      "y": 396,
+      "y": 406,
       "label": "開啟 IMMEDIATE 寫入交易準備落盤",
       "variant": "default"
     },
@@ -179,7 +179,7 @@
       "id": "s05-check-gate",
       "from": "sqlite-store",
       "to": "intake-gates",
-      "y": 454,
+      "y": 464,
       "label": "交易內檢查 ReleaseSwitch 與 IntakeClosed 等持久閘門",
       "variant": "default"
     },
@@ -187,7 +187,7 @@
       "id": "s06-gate-verdict",
       "from": "intake-gates",
       "to": "sqlite-store",
-      "y": 512,
+      "y": 522,
       "label": "確認 submit_allowed 放行（若關閘則拒絕送件）",
       "variant": "default"
     },
@@ -195,7 +195,7 @@
       "id": "s07-persist-claim",
       "from": "sqlite-store",
       "to": "submit-handler",
-      "y": 570,
+      "y": 580,
       "label": "寫入 claims、specs、authorizations、claim_clock 與待抓 issue 請求",
       "variant": "default",
       "note": "產出持久化於 /state SQLite，計算 authority_digest 鎖定規格與授權版本"
@@ -204,7 +204,7 @@
       "id": "s08-fetch-issue",
       "from": "sqlite-store",
       "to": "github-forge",
-      "y": 648,
+      "y": 658,
       "label": "背景讀取待抓請求並呼叫 gh api",
       "variant": "default",
       "note": "條件：自動背景執行，無須 owner 等待"
@@ -213,7 +213,7 @@
       "id": "s09-save-snapshot",
       "from": "github-forge",
       "to": "sqlite-store",
-      "y": 732,
+      "y": 752,
       "label": "驗證並寫入遠端 issue Snapshot",
       "variant": "default"
     },
@@ -221,7 +221,7 @@
       "id": "s10-return-receipt",
       "from": "submit-handler",
       "to": "owner-cli",
-      "y": 790,
+      "y": 810,
       "label": "回傳新 claim ID、lane 分流結果與初始狀態",
       "variant": "default"
     }

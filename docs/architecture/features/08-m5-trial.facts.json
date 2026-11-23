@@ -28,7 +28,7 @@
       "label": "Host 試跑工具",
       "type": "frontend",
       "sublabel": "thala-ctl m5 指令群",
-      "overview_component": "m5-host-trial",
+      "overview_component": "container-ops",
       "responsibility": "宿主機側 M5 試跑驅動入口：協調凍結安裝、啟動宿主角本擷取外連封包，並在結束時執行定稿檢查。",
       "basis": "observed",
       "evidence": [
@@ -103,7 +103,7 @@
       "label": "外連取樣與擷取",
       "type": "security",
       "sublabel": "/proc/net＋tshark 鏈",
-      "overview_component": "m5-host-trial",
+      "overview_component": "container-ops",
       "responsibility": "宿主機以 conntrack＋tshark 記錄外連封包雜湊鏈（capture-chain.py），容器內每 tick 取樣 /proc/net 並交叉核對白名單主機與擷取連續性。",
       "basis": "observed",
       "evidence": [
@@ -135,7 +135,7 @@
       "label": "報表定稿器",
       "type": "backend",
       "sublabel": "cli_m5::report::run",
-      "overview_component": "m5-host-trial",
+      "overview_component": "container-ops",
       "responsibility": "彙總 Cohort 完成率、耗時、介入次數、標準化成本、對照組比較與外連稽核結論，產出不可篩選樣本的定稿報告。",
       "basis": "observed",
       "evidence": [

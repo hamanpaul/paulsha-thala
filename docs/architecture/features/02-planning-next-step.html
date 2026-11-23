@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=02-planning-next-step original-sha256=167ec61d38534d7d2cba9e7eb925a7f0dc8aa85dcba15007108904ce336cbaa6 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=02-planning-next-step original-sha256=2f58822bd386c514721060f8bc8dffd5d6f5b867d1e2309482e6a58938b3d5e9 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5385,17 +5385,17 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <div class="pulse-dot"></div>
         <h1>thala｜02 規劃與下一步決策</h1>
       </div>
-      <p class="subtitle">Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。</p>
+      <p class="subtitle">Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導唯一合法動作。</p>
     </div>
 
-    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":9,"nodes":{"core-loop":[{"path":"crates/thala-daemon/src/core_loop.rs","line":59,"endLine":83,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L59-L83"},{"path":"crates/thala-daemon/src/core_loop.rs","line":357,"endLine":410,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L357-L410"}],"facts-loader":[{"path":"crates/thala-store/src/facts.rs","line":1203,"endLine":1262,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/facts.rs#L1203-L1262"}],"plan-validator":[{"path":"crates/thala-domain/src/plan.rs","line":23,"endLine":65,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/plan.rs#L23-L65"},{"path":"crates/thala-domain/src/plan.rs","line":410,"endLine":470,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/plan.rs#L410-L470"}],"next-step-engine":[{"path":"crates/thala-domain/src/next_step.rs","line":1721,"endLine":1765,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L1721-L1765"},{"path":"crates/thala-domain/src/next_step.rs","line":2097,"endLine":2145,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L2097-L2145"}],"state-writer":[{"path":"crates/thala-daemon/src/core_loop.rs","line":621,"endLine":686,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L621-L686"},{"path":"crates/thala-store/src/write.rs","line":185,"endLine":215,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write.rs#L185-L215"}]}}</script>
+    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":11,"nodes":{"core-loop":[{"path":"crates/thala-domain/src/workflow.rs","line":10,"endLine":32,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/workflow.rs#L10-L32"},{"path":"crates/thala-daemon/src/core_loop.rs","line":357,"endLine":410,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L357-L410"}],"facts-loader":[{"path":"crates/thala-store/src/facts.rs","line":1203,"endLine":1262,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/facts.rs#L1203-L1262"},{"path":"crates/thala-store/src/write.rs","line":185,"endLine":215,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write.rs#L185-L215"}],"child-splitter":[{"path":"crates/thala-domain/src/child_claim.rs","line":19,"endLine":55,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/child_claim.rs#L19-L55"},{"path":"crates/thala-daemon/src/core_loop.rs","line":920,"endLine":926,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L920-L926"}],"persona-skill":[{"path":"crates/thala-domain/src/persona.rs","line":3,"endLine":15,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/persona.rs#L3-L15"},{"path":"crates/thala-domain/src/plan.rs","line":199,"endLine":218,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/plan.rs#L199-L218"},{"path":"crates/thala-domain/src/plan.rs","line":410,"endLine":470,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/plan.rs#L410-L470"}],"next-step-engine":[{"path":"crates/thala-domain/src/next_step.rs","line":1721,"endLine":1765,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L1721-L1765"},{"path":"crates/thala-domain/src/next_step.rs","line":2097,"endLine":2145,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L2097-L2145"}]}}</script>
     <script id="archify-i18n-data" type="application/json">{"locale":"zh-TW","messages":{"viewer.kind.frontend":"前端","viewer.kind.backend":"後端","viewer.kind.database":"資料庫","viewer.kind.cloud":"雲端服務","viewer.kind.security":"安全","viewer.kind.messagebus":"訊息匯流排","viewer.kind.external":"外部系統","viewer.kind.neutral":"中性","viewer.kind.node":"節點","viewer.kind.start":"開始","viewer.kind.active":"進行中","viewer.kind.waiting":"等待","viewer.kind.decision":"決策","viewer.kind.success":"成功","viewer.kind.failure":"失敗","viewer.toolbar.actions":"圖表操作","viewer.theme.toggle.title":"切換主題（T）","viewer.theme.toggle":"切換顏色主題","viewer.theme.dark":"深色","viewer.theme.light":"淺色","viewer.preset.choose.title":"選擇視覺風格（S 輪流切換）","viewer.preset.choose":"選擇視覺風格","viewer.preset.style":"風格","viewer.preset.menu":"視覺風格","viewer.preset.identity":"視覺識別","viewer.preset.cycles":"輪流切換","viewer.preset.classic":"經典","viewer.preset.classic.short":"經典","viewer.preset.classic.hint":"穩定的技術預設風格","viewer.preset.flow":"訊號流","viewer.preset.flow.short":"流動","viewer.preset.flow.hint":"突出動態流向","viewer.preset.blueprint":"藍圖","viewer.preset.blueprint.hint":"工程評審","viewer.preset.editorial":"編輯風格","viewer.preset.editorial.hint":"適合發布與上線說明","viewer.preset.badge.signalFlow":"訊號流","viewer.preset.badge.blueprint":"藍圖 / 修訂 01","viewer.preset.badge.editorial":"編輯風格 / 現場筆記","viewer.preset.badge.editorialPlate":"ARCHIFY / 圖版 04","viewer.preset.current":"目前視覺風格：{style}。選擇視覺風格","viewer.motion.live":"動態","viewer.motion.still":"靜態","viewer.motion.pause":"暫停動畫","viewer.motion.resume":"恢復動畫","viewer.motion.reduced":"已依「減少動態效果」設定暫停動畫","viewer.motion.hidden":"頁面隱藏時已暫停動畫","viewer.motion.yielding":"暫停動畫；目前讓給{owner}","viewer.motion.yielding.title":"動態預覽已開啟 · 目前讓給{owner}","viewer.owner.route":"路徑探測","viewer.owner.lens":"語意透鏡","viewer.owner.relationship":"關係預覽","viewer.owner.intent":"意圖追蹤","viewer.owner.focus":"語意聚焦","viewer.owner.legend":"圖例預覽","viewer.owner.reader":"讀者互動","viewer.present.enter":"進入簡報模式","viewer.present.enter.title":"簡報模式（F）","viewer.present.exit":"離開簡報模式","viewer.present.exit.title":"離開簡報模式（F 或 Escape）","viewer.present.present":"簡報","viewer.present.exit.label":"離開","viewer.export.button":"匯出","viewer.export.button.title":"匯出圖表（E）","viewer.export.diagram":"匯出圖表","viewer.export.menu":"匯出","viewer.export.subtitle":"方便攜帶、乾淨的輸出","viewer.export.share":"分享","viewer.export.shareCard":"分享卡片","viewer.export.routeShareCard":"路徑分享卡片","viewer.export.reachShareCard":"可達範圍分享卡片","viewer.export.copyDiagram":"複製圖表","viewer.export.clipboardPng":"複製 PNG 到剪貼簿","viewer.export.raster":"點陣圖","viewer.export.image":"圖片","viewer.export.lossless":"無損圖片","viewer.export.compact":"壓縮圖片","viewer.export.modern":"新式圖片格式","viewer.export.vectorMotion":"向量與動畫","viewer.export.vectorMotion.heading":"向量與動畫","viewer.export.editable":"可編輯向量圖","viewer.export.svg.auto":"SVG · 自動","viewer.export.svg.auto.hint":"跟隨頁面主題","viewer.export.svg.light":"SVG · 淺色","viewer.export.svg.light.hint":"一律淺色","viewer.export.svg.dark":"SVG · 深色","viewer.export.svg.dark.hint":"一律深色","viewer.export.motion6s":"6 秒動畫","viewer.export.unsupported":"目前瀏覽器不支援","viewer.export.clipboardUnsupported":"目前瀏覽器不支援寫入圖片剪貼簿","viewer.export.clipboardUnsupported.short":"此瀏覽器不支援寫入圖片剪貼簿。","viewer.export.motionUnavailable":"目前瀏覽器無法錄製動畫","viewer.export.webmUnavailable":"目前瀏覽器不支援 WebM","viewer.export.failed":"匯出失敗：{message}","viewer.export.unknownVariant":"未知的分享卡片類型：{variant}","viewer.export.routeRequired":"請先追蹤路徑，再匯出路徑分享卡片","viewer.export.reachRequired":"請先追蹤圖中的可達範圍，再匯出可達範圍分享卡片","viewer.export.unknown":"未知錯誤","viewer.export.routeFailed":"路徑分享卡片匯出失敗：{message}","viewer.export.reachFailed":"可達範圍分享卡片匯出失敗：{message}","viewer.export.copyFailed":"複製失敗：{message}","viewer.export.copiedPng":"已將 PNG 複製到剪貼簿","viewer.export.downloadedRoute":"已下載路徑分享卡片","viewer.export.downloadedReach":"已下載可達範圍分享卡片","viewer.export.downloadedWebm":"已下載 WebM","viewer.export.recording":"正在錄製 6 秒動畫…","viewer.export.card.routeSummary.one":"路徑：{source} → {target} · {count} 步","viewer.export.card.routeSummary.other":"路徑：{source} → {target} · {count} 步","viewer.export.card.reachSummary":"從{origin}開始的{direction} · {nodes} · {links} · 最多 {hops}","viewer.export.card.node.one":"{count} 個節點","viewer.export.card.node.other":"{count} 個節點","viewer.export.card.link.one":"{count} 條連線","viewer.export.card.link.other":"{count} 條連線","viewer.export.card.hop.one":"{count} 跳","viewer.export.card.hop.other":"{count} 跳","viewer.export.card.routeBadge":"ARCHIFY · 路徑 · {hops}","viewer.export.card.reachBadge":"ARCHIFY · {direction}可達範圍","viewer.export.direction.upstream":"上游","viewer.export.direction.downstream":"下游","viewer.export.error.canvasUnavailable":"無法為{label}使用畫布","viewer.export.error.contextUnavailable":"無法為{label}建立 2D 繪圖環境","viewer.export.error.toBlobUnavailable":"{label}無法使用 canvas.toBlob","viewer.export.error.toBlobNull":"{label}的 canvas.toBlob 未回傳資料","viewer.export.error.variantsCombined":"無法同時組合多種分享卡片類型","viewer.export.error.viewerState":"分享卡片匯出後無法移除暫時的檢視器狀態","viewer.export.error.routeState":"路徑卡片匯出無法安全保留已解析路徑","viewer.export.error.reachState":"可達範圍卡片匯出時無法安全保留圖中的可達範圍","viewer.export.error.webmRequirements":"WebM 動畫匯出需要追蹤動畫及瀏覽器 MediaRecorder 支援","viewer.export.error.mediaRecorder":"MediaRecorder 錄製失敗","viewer.export.error.emptyWebm":"MediaRecorder 產生了空的 WebM","viewer.export.error.webmBackground":"無法為 WebM 匯出載入 SVG 背景","viewer.guide.title":"探索這個系統","viewer.focus.selectedNodes":"已選擇 {count} 個節點","viewer.guide.eyebrow":"圖表指南","viewer.guide.close":"關閉圖表指南","viewer.guide.inspecting":"正在檢查編譯後的語意","viewer.guide.actions":"圖表探索操作","viewer.guide.find":"尋找任意節點","viewer.guide.find.hint":"搜尋標籤、職責、類型和穩定 ID。","viewer.guide.route":"追蹤路徑","viewer.guide.route.aria":"追蹤有向路徑","viewer.guide.route.hint":"查看兩個語意節點如何依圖中方向相連。","viewer.guide.map":"檢視完整系統","viewer.guide.map.hint":"開啟語意雷達，顯示即時可視範圍與穩定的節點位置。","viewer.guide.lens":"比較語意類型","viewer.guide.lens.hint":"統計各角色、顯示其流量，並比較圖中的直接連線。","viewer.guide.present":"進入簡報模式","viewer.guide.present.hint":"讓即時圖占滿畫面，不影響匯出結果。","viewer.guide.shortcuts":"其他鍵盤快速鍵","viewer.guide.shortcut.export":"匯出","viewer.guide.shortcut.theme":"主題","viewer.guide.shortcut.style":"風格","viewer.guide.shortcut.reset":"重設","viewer.guide.shortcut.zoomIn":"放大","viewer.guide.shortcut.zoomOut":"縮小","viewer.guide.shortcut.close":"關閉","viewer.guide.credit":"覺得好用？在 GitHub 給 Archify 點個 Star","viewer.guide.star":"Star","viewer.guide.facts":"{nodes} · {relationships}","viewer.guide.fact.node.one":"{count} 個語意節點","viewer.guide.fact.node.other":"{count} 個語意節點","viewer.guide.fact.relationship.one":"{count} 條關係","viewer.guide.fact.relationship.other":"{count} 條關係","viewer.guide.open":"開啟圖表指南","viewer.finder.title":"尋找節點","viewer.finder.close":"關閉節點尋找器","viewer.finder.placeholder":"搜尋標籤或 ID","viewer.finder.search":"搜尋圖表節點","viewer.finder.results":"圖表節點","viewer.finder.empty":"沒有符合的節點","viewer.finder.result.focus":"聚焦{label}","viewer.finder.result.routeStart":"選擇{label}作為路徑起點","viewer.finder.result.routeTarget":"選擇{label}作為路徑終點，{links}","viewer.finder.status.empty":"沒有符合的節點","viewer.finder.status.count.one":"{count} 個符合的節點","viewer.finder.status.count.other":"{count} 個符合的節點","viewer.finder.noun.nodes":"個節點","viewer.finder.link.one":"{count} 條連線","viewer.finder.link.other":"{count} 條連線","viewer.finder.result.focus.one":"聚焦{label}，{count} 條相關連線","viewer.finder.result.focus.other":"聚焦{label}，{count} 條相關連線","viewer.finder.status.filtered":"{visible}/{available} {noun}","viewer.finder.status.all":"{available} {noun}","viewer.passport.eyebrow":"語意護照","viewer.passport.metadata":"節點後設資料","viewer.passport.evidence":"已驗證的原始碼證據","viewer.passport.verified":"已驗證來源","viewer.passport.verificationScope":"已依固定版本驗證本機 Git，未檢查遠端存取權限。","viewer.passport.reach":"圖中可達範圍","viewer.passport.reach.trace":"追蹤圖中可達範圍","viewer.passport.upstream":"上游","viewer.passport.downstream":"下游","viewer.passport.upstream.trace":"追蹤上游可達範圍","viewer.passport.downstream.trace":"追蹤下游可達範圍","viewer.passport.close":"關閉語意護照","viewer.passport.move":"移動語意護照。可拖曳、用方向鍵移動，或按 Home 回到自動位置。","viewer.passport.copy":"複製連結","viewer.passport.copy.focus":"複製聚焦節點的連結","viewer.passport.relations":"關係","viewer.passport.relations.show":"顯示相連的關係","viewer.passport.relations.hide":"隱藏相連的關係","viewer.passport.relations.list":"相連的關係","viewer.passport.copyRelation":"複製關係","viewer.passport.copyNode":"複製節點","viewer.passport.copyPinned":"複製固定關係的連結","viewer.passport.copySource":"複製來源節點的連結","viewer.passport.copy.focused.success":"已複製聚焦節點連結","viewer.passport.copy.pinned.success":"已複製固定關係連結","viewer.passport.copy.focused.failed":"無法複製聚焦節點連結","viewer.passport.copy.pinned.failed":"無法複製固定關係連結","viewer.passport.relationship.none":"沒有相連的關係","viewer.passport.relationship.count.one":"{count} 條關係","viewer.passport.relationship.count.other":"{count} 條關係","viewer.passport.relationship.show.one":"顯示 {count} 條相連的關係","viewer.passport.relationship.show.other":"顯示 {count} 條相連的關係","viewer.passport.relationship.summary":"{out} 條出向 · {in} 條入向{loops}","viewer.passport.relationship.loops":" · {count} 條自環","viewer.passport.relationship.explorer":"直接關係瀏覽","viewer.passport.relationship.help":"使用方向鍵瀏覽關係。按 Enter 或空格鍵固定詳細資訊；按 Escape 清除。","viewer.passport.relationship.loopsBack":"回到自身","viewer.passport.relationship.connectsTo":"連到","viewer.passport.relationship.connectsFrom":"來自","viewer.passport.relationship.pinned":"已固定關係 · {from} → {to} · {label}","viewer.passport.relationship.inspect":"檢查第 {index}/{total} 條關係：{from} 到 {to}，{label}。按 Enter 檢視詳細資訊。","viewer.passport.relationship.group.out":"出向","viewer.passport.relationship.group.in":"入向","viewer.passport.relationship.group.loop":"自環","viewer.passport.relationship.row":"{group}：{relationship}，{neighbor}","viewer.passport.relationship.direction.out":"出 →","viewer.passport.relationship.direction.in":"← 入","viewer.passport.relationship.direction.loop":"自環","viewer.passport.sourceCount.one":"{count} 個已驗證來源引用","viewer.passport.sourceCount.other":"{count} 個已驗證來源引用","viewer.passport.repository.open":"開啟已驗證的儲存庫版本 {revision}","viewer.passport.source.open":"開啟版本 {revision} 中已驗證的來源 {path}","viewer.passport.source.openLink":"開啟 ↗","viewer.passport.reach.upstream.one":"追蹤 {count} 個上游節點","viewer.passport.reach.upstream.other":"追蹤 {count} 個上游節點","viewer.passport.reach.downstream.one":"追蹤 {count} 個下游節點","viewer.passport.reach.downstream.other":"追蹤 {count} 個下游節點","viewer.passport.reach.noUpstream":"沒有上游節點","viewer.passport.reach.noDownstream":"沒有下游節點","viewer.passport.reach.status":"{direction} · {nodes} 個節點 · {links} 條連線 · 最多 {hops} 跳","viewer.route.eyebrow":"路徑","viewer.route.start":"點選路徑的起點","viewer.route.start.find":"尋找起點","viewer.route.start.find.aria":"尋找路徑起點","viewer.route.copy":"複製連結","viewer.route.copy.aria":"複製已追蹤路徑的連結","viewer.route.clear":"清除","viewer.route.clear.aria":"清除路徑探測","viewer.route.traced":"路徑","viewer.route.pickTwo":"在圖上點兩個節點","viewer.route.pickOne":"在圖上點一個節點","viewer.route.controls":"路徑旅程控制","viewer.route.previous":"上一個路徑位置","viewer.route.play":"播放路徑旅程","viewer.route.pause":"暫停路徑旅程","viewer.route.replay":"重播路徑旅程","viewer.route.next":"下一個路徑位置","viewer.route.journey":"旅程","viewer.route.pause.label":"暫停","viewer.route.replay.label":"重播","viewer.route.overview":"總覽","viewer.route.overview.aria":"顯示完整路徑總覽","viewer.route.instructions":"先點起點，再點終點，沿箭頭方向找路。","viewer.route.destination":"從{label}出發，走到哪裡？","viewer.route.destination.find":"尋找目標","viewer.route.destination.find.aria":"尋找可達的路徑目標","viewer.route.differentDestination":"選擇其他目標","viewer.route.distinct":"請選兩個不同的節點。","viewer.route.unreachable":"走不到{label}","viewer.route.unreachable.detail":"沿箭頭方向，從{source}走不到{target}。請選一個標示出來的節點。","viewer.route.start.instructions":"接著選終點，能走到的節點會亮起。","viewer.route.copy.success":"已複製路徑連結","viewer.route.copy.failed":"無法複製路徑連結","viewer.route.position":"路徑位置 {index}/{total}：{label}","viewer.route.step":"第 {index}/{total} 步 · {phase} · {label}","viewer.route.motionRequired":"自動旅程需要動態模式","viewer.route.trigger.clear":"清除已追蹤路徑","viewer.route.overview.status":"{nodes} · {hops} · 最短路徑","viewer.route.overview.node.one":"{count} 個節點","viewer.route.overview.node.other":"{count} 個節點","viewer.route.overview.hop.one":"{count} 步","viewer.route.overview.hop.other":"{count} 步","viewer.route.phase.playing":"播放中","viewer.route.phase.complete":"已完成","viewer.route.phase.inspecting":"檢查中","viewer.route.destination.count.one":"已標示出 {count} 個能走到的節點，點一下。","viewer.route.destination.count.other":"已標示出 {count} 個能走到的節點，點其中一個。","viewer.route.noOutgoing":"這個節點沒有向外的箭頭。清除後換一個起點。","viewer.route.result.title":"{source} 到 {target}","viewer.route.finder.source.title":"選擇路徑起點","viewer.route.finder.source.placeholder":"搜尋路徑來源","viewer.route.finder.source.empty":"沒有符合的路徑來源","viewer.route.finder.source.results":"可作為路徑起點的節點","viewer.route.finder.source.noun":"個路徑來源","viewer.route.finder.source.badge":"起點","viewer.route.finder.target.title":"從{label}出發的目標","viewer.route.finder.target.placeholder":"搜尋可達目標","viewer.route.finder.target.empty":"沒有符合的可達目標","viewer.route.finder.target.results":"可達路徑目標","viewer.route.finder.target.noun":"個可達目標","viewer.route.hop.one":"{count} 跳","viewer.route.hop.other":"{count} 跳","viewer.lens.eyebrow":"語意透鏡","viewer.lens.title":"比較系統角色","viewer.lens.close":"關閉語意透鏡","viewer.lens.instruction":"最多選兩種語意類型。選一種會顯示它實際的流量；選兩種只比較兩者之間的直接關係。","viewer.lens.kinds":"語意類型","viewer.lens.choose":"選擇一種類型，檢查它的節點和相連的關係。","viewer.lens.copy":"複製語意透鏡連結","viewer.lens.clear":"清除語意透鏡","viewer.lens.open":"開啟語意透鏡","viewer.lens.openActive":"開啟目前語意透鏡","viewer.lens.legend":"語意圖例","viewer.lens.legend.inspect.one":"檢查{label}，{count} 個節點","viewer.lens.legend.inspect.other":"檢查{label}，{count} 個節點","viewer.lens.kind.count.one":"{label}，{count} 個節點","viewer.lens.kind.count.other":"{label}，{count} 個節點","viewer.lens.compare.one":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.compare.other":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.single":"{nodes} · {relationships} · 已連線節點保持可見","viewer.lens.node.one":"{count} 個{label}節點","viewer.lens.node.other":"{count} 個{label}節點","viewer.lens.relationship.one":"{count} 條相連關係","viewer.lens.relationship.other":"{count} 條相連關係","viewer.radar.title":"語意雷達","viewer.radar.building":"正在建立總覽","viewer.radar.openFull":"開啟完整語意雷達","viewer.radar.open":"開啟雷達","viewer.radar.close":"關閉語意雷達","viewer.radar.surface":"圖的總覽。點選節點以聚焦，或用方向鍵平移。","viewer.radar.click":"點選節點","viewer.radar.drag":"拖曳平移","viewer.radar.space":"語意雷達需要更多空間。","viewer.radar.nodes":"語意圖表雷達節點","viewer.radar.focus":"從語意雷達聚焦{label}","viewer.radar.status":"{count} 個節點 · {viewport}","viewer.radar.fullMap":"{count} 個節點 · 完整地圖","viewer.radar.compacted":"已縮小雷達，避免擋住語意護照或地圖控制項。","viewer.radar.cancelWaiting":"取消等待空間的語意雷達","viewer.radar.needsSpace":"語意雷達需要更多可見空間","viewer.radar.viewport.full":"完整地圖","viewer.radar.viewport.width":"寬度 {percent}%","viewer.radar.viewport.scale":"可視範圍 {percent}%","viewer.nav.controls":"圖表檢視控制","viewer.nav.route":"追蹤有向路徑","viewer.nav.route.title":"追蹤路徑（R）","viewer.nav.route.short":"路徑","viewer.nav.radar":"開啟語意雷達","viewer.nav.radar.title":"語意雷達（M）","viewer.nav.radar.short":"地圖","viewer.nav.lens":"開啟語意透鏡","viewer.nav.lens.title":"語意透鏡（L）","viewer.nav.lens.short":"透鏡","viewer.nav.find":"尋找節點","viewer.nav.find.title":"尋找節點（/）","viewer.outline.title":"節點索引","viewer.rail.show":"要點與索引","viewer.rail.controls":"側欄","viewer.rail.collapse":"收起側欄","viewer.rail.bottom":"移到圖下方","viewer.rail.right":"移到圖右側","viewer.nav.guide":"開啟圖表指南","viewer.nav.guide.title":"圖表指南（?）","viewer.nav.zoomOut":"縮小","viewer.nav.zoomOut.title":"縮小（-）","viewer.nav.reset":"重設圖表檢視","viewer.nav.reset.title":"重設檢視（0）","viewer.nav.read":"閱讀","viewer.nav.zoomIn":"放大","viewer.nav.zoomIn.title":"放大（+）","viewer.nav.camera":"{hint}。重設圖表檢視","viewer.nav.camera.title":"{semantic}{hint} · 重設檢視（0）","viewer.nav.camera.semantic":"語意鏡頭已開啟 · ","viewer.nav.level.map":"概覽","viewer.nav.level.read":"閱讀","viewer.nav.level.full":"完整","viewer.nav.level.auto":"自動","viewer.nav.detail.map":"放大以顯示關係標籤和節點脈絡","viewer.nav.detail.read":"再放大以顯示標記和註解","viewer.nav.detail.full":"完整細節","viewer.intent.summary":"{label}。{out} 條出向，{in} 條入向{loops}。共 {total} 條連線。按 Enter 檢視詳細資訊。","viewer.intent.loops":"，{count} 條自環","viewer.common.copied":"已複製","viewer.common.copyFailed":"複製失敗","viewer.common.copyLink":"複製連結","viewer.common.clear":"清除","viewer.common.close":"關閉"}}</script>
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 820" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 876" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜02 規劃與下一步決策</title>
-        <desc id="archify-diagram-description">Core loop 每輪從 SQLite 讀取完整 ClaimFacts，驗證 Plan 與風險等級，由純函數 derive_next_step 推導唯一合法下一步。</desc>
+        <desc id="archify-diagram-description">Core loop 每輪讀 ClaimFacts，依六大 Workflow 展開階段、拆子單（Child Claim）、綁定 Persona×Skill，並由 derive_next_step 推導唯一合法動作。</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5419,169 +5419,169 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Time Segments -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="148" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="158" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="322" width="824" height="264" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="332" width="824" height="274" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="600" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="620" width="824" height="158" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 129.5 142 L 129.5 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 300.25 142 L 300.25 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 471 142 L 471 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 641.75 142 L 641.75 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 812.5 142 L 812.5 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 129.5 142 L 129.5 780" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 300.25 142 L 300.25 780" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 471 142 L 471 780" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 641.75 142 L 641.75 780" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 812.5 142 L 812.5 780" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
 
         <!-- Messages -->
-        <g data-edge-from="core-loop" data-edge-to="facts-loader" data-edge-label="每輪 tick 對開啟中的 claim 啟動唯讀交易載入事實" data-edge-key="0" data-edge-id="s01-tick-start">
+        <g data-edge-from="core-loop" data-edge-to="facts-loader" data-edge-label="每輪 tick 對開放 claim 載入完整 ClaimFacts" data-edge-key="0" data-edge-id="s01-tick-start">
           <path data-composition-edge-from="core-loop" data-composition-edge-to="facts-loader" data-composition-edge-id="s01-tick-start" data-composition-points="136.5,176;293.25,176" d="M 136.5 176 L 293.25 176" class="a-default" data-animate="edge" style="--step:0" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="53.775000000000006" y="156" width="322.2" height="18" rx="3" class="c-mask"/>
-          <text x="214.875" y="166" class="t-muted" font-size="11" text-anchor="middle">每輪 tick 對開啟中的 claim 啟動唯讀交易載入事實</text>
+          <rect x="70.275" y="156" width="289.2" height="18" rx="3" class="c-mask"/>
+          <text x="214.875" y="166" class="t-muted" font-size="11" text-anchor="middle">每輪 tick 對開放 claim 載入完整 ClaimFacts</text>
         </g>
-        <text data-detail="context" x="148.5" y="194" class="t-muted" font-size="7"><tspan x="148.5" dy="0">全自動迴圈：Core loop 不保存跨</tspan><tspan x="148.5" dy="11">tick 記憶體狀態，每次皆從 SQLite</tspan><tspan x="148.5" dy="11">重建</tspan></text>
-        </g>
-
-        <g data-edge-from="facts-loader" data-edge-to="core-loop" data-edge-label="回傳完整 ClaimFacts 事實快照" data-edge-key="1" data-edge-id="s02-return-facts">
-          <path data-composition-edge-from="facts-loader" data-composition-edge-to="core-loop" data-composition-edge-id="s02-return-facts" data-composition-points="293.25,260;136.5,260" d="M 293.25 260 L 136.5 260" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-        <g data-detail="context">
-          <rect x="116.47500000000001" y="240" width="196.79999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="214.875" y="250" class="t-muted" font-size="11" text-anchor="middle">回傳完整 ClaimFacts 事實快照</text>
-        </g>
-        <text data-detail="context" x="148.5" y="278" class="t-muted" font-size="7"><tspan x="148.5" dy="0">含</tspan><tspan x="148.5" dy="11">Spec、Authorization、Plan、Job、E</tspan><tspan x="148.5" dy="11">vidence、Judgment、Budget</tspan></text>
+        <text data-detail="context" x="148.5" y="194" class="t-muted" font-size="7"><tspan x="148.5" dy="0">全自動迴圈：不保存跨輪記憶體狀態</tspan><tspan x="148.5" dy="11">，每次皆從 SQLite 重建</tspan></text>
         </g>
 
-        <g data-edge-from="core-loop" data-edge-to="plan-validator" data-edge-label="檢查 planner 產出的 Plan 是否符合驗收標準與 gate 契約" data-edge-key="2" data-edge-id="s03-check-plan">
-          <path data-composition-edge-from="core-loop" data-composition-edge-to="plan-validator" data-composition-edge-id="s03-check-plan" data-composition-points="136.5,338;464,338" d="M 136.5 338 L 464 338" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="facts-loader" data-edge-to="core-loop" data-edge-label="回傳 ClaimFacts 與綁定的六大 Workflow" data-edge-key="1" data-edge-id="s02-return-facts">
+          <path data-composition-edge-from="facts-loader" data-composition-edge-to="core-loop" data-composition-edge-id="s02-return-facts" data-composition-points="293.25,270;136.5,270" d="M 293.25 270 L 136.5 270" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="119.35000000000002" y="318" width="361.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="300.25" y="328" class="t-muted" font-size="11" text-anchor="middle">檢查 planner 產出的 Plan 是否符合驗收標準與 gate 契約</text>
+          <rect x="86.775" y="250" width="256.2" height="18" rx="3" class="c-mask"/>
+          <text x="214.875" y="260" class="t-muted" font-size="11" text-anchor="middle">回傳 ClaimFacts 與綁定的六大 Workflow</text>
         </g>
+        <text data-detail="context" x="148.5" y="288" class="t-muted" font-size="7"><tspan x="148.5" dy="0">含</tspan><tspan x="148.5" dy="11">Spec、Authorization、Workflow、Pl</tspan><tspan x="148.5" dy="11">an、子單、Evidence、Budget</tspan></text>
         </g>
 
-        <g data-edge-from="plan-validator" data-edge-to="next-step-engine" data-edge-label="確認 Stage 拓撲、JEV 綁定與 PlanningRisk 等級" data-edge-key="3" data-edge-id="s04-plan-verdict">
-          <path data-composition-edge-from="plan-validator" data-composition-edge-to="next-step-engine" data-composition-edge-id="s04-plan-verdict" data-composition-points="478,396;634.75,396" d="M 478 396 L 634.75 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="core-loop" data-edge-to="persona-skill" data-edge-label="驗證 Plan 拓撲、三大 Persona 指派與 required_skills 雜湊" data-edge-key="2" data-edge-id="s03-check-plan">
+          <path data-composition-edge-from="core-loop" data-composition-edge-to="persona-skill" data-composition-edge-id="s03-check-plan" data-composition-points="136.5,348;634.75,348" d="M 136.5 348 L 634.75 348" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="401.875" y="376" width="309" height="18" rx="3" class="c-mask"/>
-          <text x="556.375" y="386" class="t-muted" font-size="11" text-anchor="middle">確認 Stage 拓撲、JEV 綁定與 PlanningRisk 等級</text>
-        </g>
-        <text data-detail="context" x="490" y="414" class="t-muted" font-size="7"><tspan x="490" dy="0">條件：若高風險或複審退回，觸發</tspan><tspan x="490" dy="11">PlanReview 或升級請求</tspan></text>
-        </g>
-
-        <g data-edge-from="core-loop" data-edge-to="next-step-engine" data-edge-label="呼叫純函數 derive_next_step(facts) 計算唯一合法動作" data-edge-key="4" data-edge-id="s05-derive-call">
-          <path data-composition-edge-from="core-loop" data-composition-edge-to="next-step-engine" data-composition-edge-id="s05-derive-call" data-composition-points="136.5,480;634.75,480" d="M 136.5 480 L 634.75 480" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-        <g data-detail="context">
-          <rect x="211.32500000000002" y="460" width="348.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="385.625" y="470" class="t-muted" font-size="11" text-anchor="middle">呼叫純函數 derive_next_step(facts) 計算唯一合法動作</text>
+          <rect x="194.82500000000002" y="328" width="381.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="385.625" y="338" class="t-muted" font-size="11" text-anchor="middle">驗證 Plan 拓撲、三大 Persona 指派與 required_skills 雜湊</text>
         </g>
         </g>
 
-        <g data-edge-from="next-step-engine" data-edge-to="core-loop" data-edge-label="回傳 NextStep（派發 Stage／Gate、請求裁決、排入合併或完成）" data-edge-key="5" data-edge-id="s06-derive-result">
-          <path data-composition-edge-from="next-step-engine" data-composition-edge-to="core-loop" data-composition-edge-id="s06-derive-result" data-composition-points="634.75,538;136.5,538" d="M 634.75 538 L 136.5 538" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="persona-skill" data-edge-to="next-step-engine" data-edge-label="傳入已驗證的 Stage、Persona 與 Skill 契約" data-edge-key="3" data-edge-id="s04-plan-verdict">
+          <path data-composition-edge-from="persona-skill" data-composition-edge-to="next-step-engine" data-composition-edge-id="s04-plan-verdict" data-composition-points="648.75,406;805.5,406" d="M 648.75 406 L 805.5 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="184.925" y="518" width="401.4" height="18" rx="3" class="c-mask"/>
-          <text x="385.625" y="528" class="t-muted" font-size="11" text-anchor="middle">回傳 NextStep（派發 Stage／Gate、請求裁決、排入合併或完成）</text>
+          <rect x="585.825" y="386" width="282.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="727.125" y="396" class="t-muted" font-size="11" text-anchor="middle">傳入已驗證的 Stage、Persona 與 Skill 契約</text>
         </g>
-        <text data-detail="context" x="148.5" y="556" class="t-muted" font-size="7"><tspan x="148.5" dy="0">當推導出需裁決點時暫停自動推進，</tspan><tspan x="148.5" dy="11">等待 owner 以 thala decide 介入</tspan></text>
+        <text data-detail="context" x="660.75" y="424" class="t-muted" font-size="7"><tspan x="660.75" dy="0">條件：若高風險或複審退回，觸發</tspan><tspan x="660.75" dy="11">PlanReview 或升級請求</tspan></text>
         </g>
 
-        <g data-edge-from="core-loop" data-edge-to="state-writer" data-edge-label="在單一寫入交易內建立 ReadyJob、JudgmentRequest 或更新衍生檢視" data-edge-key="6" data-edge-id="s07-apply-step">
-          <path data-composition-edge-from="core-loop" data-composition-edge-to="state-writer" data-composition-edge-id="s07-apply-step" data-composition-points="136.5,616;805.5,616" d="M 136.5 616 L 805.5 616" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="core-loop" data-edge-to="next-step-engine" data-edge-label="呼叫 derive_next_step(facts) 推導唯一合法 NextAction" data-edge-key="4" data-edge-id="s05-derive-call">
+          <path data-composition-edge-from="core-loop" data-composition-edge-to="next-step-engine" data-composition-edge-id="s05-derive-call" data-composition-points="136.5,500;805.5,500" d="M 136.5 500 L 805.5 500" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="263.70000000000005" y="596" width="414.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="606" class="t-muted" font-size="11" text-anchor="middle">在單一寫入交易內建立 ReadyJob、JudgmentRequest 或更新衍生檢視</text>
+          <rect x="293.4" y="480" width="355.2" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="490" class="t-muted" font-size="11" text-anchor="middle">呼叫 derive_next_step(facts) 推導唯一合法 NextAction</text>
         </g>
         </g>
 
-        <g data-edge-from="state-writer" data-edge-to="core-loop" data-edge-label="提交交易並寫入不可變狀態序列，供下一輪 launch 或 monitor 讀取" data-edge-key="7" data-edge-id="s08-commit-step">
-          <path data-composition-edge-from="state-writer" data-composition-edge-to="core-loop" data-composition-edge-id="s08-commit-step" data-composition-points="805.5,674;136.5,674" d="M 805.5 674 L 136.5 674" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="next-step-engine" data-edge-to="core-loop" data-edge-label="回傳 ReadyJob／CreateChildClaim／GitOperation／AskMainAgent" data-edge-key="5" data-edge-id="s06-derive-result">
+          <path data-composition-edge-from="next-step-engine" data-composition-edge-to="core-loop" data-composition-edge-id="s06-derive-result" data-composition-points="805.5,558;136.5,558" d="M 805.5 558 L 136.5 558" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="263.70000000000005" y="654" width="414.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="664" class="t-muted" font-size="11" text-anchor="middle">提交交易並寫入不可變狀態序列，供下一輪 launch 或 monitor 讀取</text>
+          <rect x="270.3" y="538" width="401.4" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="548" class="t-muted" font-size="11" text-anchor="middle">回傳 ReadyJob／CreateChildClaim／GitOperation／AskMainAgent</text>
+        </g>
+        <text data-detail="context" x="148.5" y="576" class="t-muted" font-size="7"><tspan x="148.5" dy="0">若推導出 AskMainAgent</tspan><tspan x="148.5" dy="11">則暫停自動推進，等待 owner 以</tspan><tspan x="148.5" dy="11">thala decide 裁決</tspan></text>
+        </g>
+
+        <g data-edge-from="core-loop" data-edge-to="child-splitter" data-edge-label="若 Workflow 需拆單，依 child_claim_allowance 產生子單意圖" data-edge-key="6" data-edge-id="s07-spawn-child">
+          <path data-composition-edge-from="core-loop" data-composition-edge-to="child-splitter" data-composition-edge-id="s07-spawn-child" data-composition-points="136.5,636;464,636" d="M 136.5 636 L 464 636" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-detail="context">
+          <rect x="106.15" y="616" width="388.2" height="18" rx="3" class="c-mask"/>
+          <text x="300.25" y="626" class="t-muted" font-size="11" text-anchor="middle">若 Workflow 需拆單，依 child_claim_allowance 產生子單意圖</text>
+        </g>
+        <text data-detail="context" x="148.5" y="654" class="t-muted" font-size="7"><tspan x="148.5" dy="0">條件：深度上限 1，子單繼承 lane</tspan><tspan x="148.5" dy="11">並自父 Budget 扣除 hold 預留</tspan></text>
+        </g>
+
+        <g data-edge-from="child-splitter" data-edge-to="facts-loader" data-edge-label="交易寫入子單與父 hold 預留（子單完工後 FanIn 回父單）" data-edge-key="7" data-edge-id="s08-commit-step">
+          <path data-composition-edge-from="child-splitter" data-composition-edge-to="facts-loader" data-composition-edge-id="s08-commit-step" data-composition-points="464,730;307.25,730" d="M 464 730 L 307.25 730" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-detail="context">
+          <rect x="204.72500000000002" y="710" width="361.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="385.625" y="720" class="t-muted" font-size="11" text-anchor="middle">交易寫入子單與父 hold 預留（子單完工後 FanIn 回父單）</text>
         </g>
         </g>
 
         <!-- Segment Labels -->
         <g data-graph-role="segment-label" data-segment-id="0">
-          <rect x="56" y="116" width="133.60000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="129" class="t-muted" font-size="9" font-weight="600">1. 每輪讀取完整事實快照</text>
+          <rect x="56" y="230" width="216.8" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="243" class="t-muted" font-size="9" font-weight="600">1. 每輪讀取事實快照與六大 Workflow 狀態</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="348" width="133.60000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="361" class="t-muted" font-size="9" font-weight="600">2. 驗證規劃與推導下一步</text>
+          <rect x="56" y="358" width="222" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="371" class="t-muted" font-size="9" font-weight="600">2. 驗證 Persona × Skill 組合與推導下一步</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="578" width="123.2" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="591" class="t-muted" font-size="9" font-weight="600">3. 落盤決策與推進狀態</text>
+          <rect x="56" y="690" width="190.8" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="703" class="t-muted" font-size="9" font-weight="600">3. 單拆分（Child Claim）與狀態落盤</text>
         </g>
 
         <!-- Participants -->
-        <g id="node-core-loop" data-node-id="core-loop" data-node-label="Core Loop" tabindex="0" role="button" aria-label="聚焦Core Loop，core_loop::run_tick, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="core_loop::run_tick" data-node-context="循序圖參與者">
-          <title>Core Loop · core_loop::run_tick · 循序圖參與者</title>
+        <g id="node-core-loop" data-node-id="core-loop" data-node-label="Core Loop" tabindex="0" role="button" aria-label="聚焦Core Loop，6 大 Workflow 驅動, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="6 大 Workflow 驅動" data-node-context="循序圖參與者">
+          <title>Core Loop · 6 大 Workflow 驅動 · 循序圖參與者</title>
           <rect x="62" y="72" width="135" height="60" rx="6" class="c-mask"/>
           <rect x="62" y="72" width="135" height="60" rx="6" class="c-backend" data-animate="node" style="--step:0" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(68 78) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
           <text data-node-label="" data-detail-anchor="" x="129.5" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Core Loop</text>
-          <text data-detail="context" x="129.5" y="122" class="t-muted" font-size="7" text-anchor="middle">core_loop::run_tick</text>
+          <text data-detail="context" x="129.5" y="122" class="t-muted" font-size="7" text-anchor="middle">6 大 Workflow 驅動</text>
         </g>
 
-        <g id="node-facts-loader" data-node-id="facts-loader" data-node-label="Facts 載入器" tabindex="0" role="button" aria-label="聚焦Facts 載入器，store::facts 讀交易, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="store::facts 讀交易" data-node-context="循序圖參與者">
-          <title>Facts 載入器 · store::facts 讀交易 · 循序圖參與者</title>
+        <g id="node-facts-loader" data-node-id="facts-loader" data-node-label="SQLite /state" tabindex="0" role="button" aria-label="聚焦SQLite /state，ClaimFacts 與寫入, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="ClaimFacts 與寫入" data-node-context="循序圖參與者">
+          <title>SQLite /state · ClaimFacts 與寫入 · 循序圖參與者</title>
           <rect x="232.75" y="72" width="135" height="60" rx="6" class="c-mask"/>
           <rect x="232.75" y="72" width="135" height="60" rx="6" class="c-database" data-animate="node" style="--step:1" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(238.75 78) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="300.25" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Facts 載入器</text>
-          <text data-detail="context" x="300.25" y="122" class="t-muted" font-size="7" text-anchor="middle">store::facts 讀交易</text>
+          <text data-node-label="" data-detail-anchor="" x="300.25" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">SQLite /state</text>
+          <text data-detail="context" x="300.25" y="122" class="t-muted" font-size="7" text-anchor="middle">ClaimFacts 與寫入</text>
         </g>
 
-        <g id="node-plan-validator" data-node-id="plan-validator" data-node-label="計畫驗證器" tabindex="0" role="button" aria-label="聚焦計畫驗證器，plan::validate_plan, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="plan::validate_plan" data-node-context="循序圖參與者">
-          <title>計畫驗證器 · plan::validate_plan · 循序圖參與者</title>
+        <g id="node-child-splitter" data-node-id="child-splitter" data-node-label="單拆分引擎" tabindex="0" role="button" aria-label="聚焦單拆分引擎，CreateChildClaim／FanIn, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="CreateChildClaim／FanIn" data-node-context="循序圖參與者">
+          <title>單拆分引擎 · CreateChildClaim／FanIn · 循序圖參與者</title>
           <rect x="403.5" y="72" width="135" height="60" rx="6" class="c-mask"/>
           <rect x="403.5" y="72" width="135" height="60" rx="6" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(409.5 78) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="471" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">計畫驗證器</text>
-          <text data-detail="context" x="471" y="122" class="t-muted" font-size="7" text-anchor="middle">plan::validate_plan</text>
+          <text data-node-label="" data-detail-anchor="" x="471" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">單拆分引擎</text>
+          <text data-detail="context" x="471" y="122" class="t-muted" font-size="7" text-anchor="middle">CreateChildClaim／FanIn</text>
         </g>
 
-        <g id="node-next-step-engine" data-node-id="next-step-engine" data-node-label="NextStep 引擎" tabindex="0" role="button" aria-label="聚焦NextStep 引擎，derive_next_step 純函數, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="derive_next_step 純函數" data-node-context="循序圖參與者">
-          <title>NextStep 引擎 · derive_next_step 純函數 · 循序圖參與者</title>
+        <g id="node-persona-skill" data-node-id="persona-skill" data-node-label="Persona×Skill" tabindex="0" role="button" aria-label="聚焦Persona×Skill，角色與技能雜湊驗證, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="角色與技能雜湊驗證" data-node-context="循序圖參與者">
+          <title>Persona×Skill · 角色與技能雜湊驗證 · 循序圖參與者</title>
           <rect x="574.25" y="72" width="135" height="60" rx="6" class="c-mask"/>
           <rect x="574.25" y="72" width="135" height="60" rx="6" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(580.25 78) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="641.75" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">NextStep 引擎</text>
-          <text data-detail="context" x="641.75" y="122" class="t-muted" font-size="7" text-anchor="middle">derive_next_step 純函數</text>
+          <text data-node-label="" data-detail-anchor="" x="641.75" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Persona×Skill</text>
+          <text data-detail="context" x="641.75" y="122" class="t-muted" font-size="7" text-anchor="middle">角色與技能雜湊驗證</text>
         </g>
 
-        <g id="node-state-writer" data-node-id="state-writer" data-node-label="狀態寫入器" tabindex="0" role="button" aria-label="聚焦狀態寫入器，SQLite /state 寫交易, 循序圖參與者" aria-pressed="false" data-node-kind="database" data-node-sublabel="SQLite /state 寫交易" data-node-context="循序圖參與者">
-          <title>狀態寫入器 · SQLite /state 寫交易 · 循序圖參與者</title>
+        <g id="node-next-step-engine" data-node-id="next-step-engine" data-node-label="NextStep 引擎" tabindex="0" role="button" aria-label="聚焦NextStep 引擎，derive_next_step 純函數, 循序圖參與者" aria-pressed="false" data-node-kind="backend" data-node-sublabel="derive_next_step 純函數" data-node-context="循序圖參與者">
+          <title>NextStep 引擎 · derive_next_step 純函數 · 循序圖參與者</title>
           <rect x="745" y="72" width="135" height="60" rx="6" class="c-mask"/>
-          <rect x="745" y="72" width="135" height="60" rx="6" class="c-database" data-animate="node" style="--step:4" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(751 78) scale(0.6875)">
-            <ellipse cx="8" cy="4" rx="5" ry="2"/>
-            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          <rect x="745" y="72" width="135" height="60" rx="6" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(751 78) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="812.5" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">狀態寫入器</text>
-          <text data-detail="context" x="812.5" y="122" class="t-muted" font-size="7" text-anchor="middle">SQLite /state 寫交易</text>
+          <text data-node-label="" data-detail-anchor="" x="812.5" y="108" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">NextStep 引擎</text>
+          <text data-detail="context" x="812.5" y="122" class="t-muted" font-size="7" text-anchor="middle">derive_next_step 純函數</text>
         </g>
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="746" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="766" data-legend-width="93">
-            <path d="M 40 763 L 74 763" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="766" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="802" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="822" data-legend-width="93">
+            <path d="M 40 819 L 74 819" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="822" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="generator" content="archify 3.2.0">
   <meta name="archify-reader-contract" content="declared-wide-v1">
-  <title>thala 功能架構總覽｜工作受理、自動決策、隔離執行與 Owner 介入</title>
+  <title>thala 功能架構總覽｜派單主線、Workflow 與決策調派</title>
   <script>
     // Resolve the theme before first paint so light-preference users don't
     // see a dark flash. The toolbar script below re-applies with UI state.
@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=overview original-sha256=8323ecbc08c9c2639b8e3ecbc186f82272b995c694659a0c6ed0d502f2e00fac -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=overview original-sha256=1b5c694c2f68294c35a52c0159882337db9af54c234d8210f49c24ed28fe9a3c -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5383,17 +5383,17 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
            data-preset-badge-blueprint="藍圖 / 修訂 01"
            data-preset-badge-editorial="編輯風格 / 現場筆記">
         <div class="pulse-dot"></div>
-        <h1>thala 功能架構總覽｜工作受理、自動決策、隔離執行與 Owner 介入</h1>
+        <h1>thala 功能架構總覽｜派單主線、Workflow 與決策調派</h1>
       </div>
     </div>
 
-    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":55,"nodes":{"agent-dispatch":[{"path":"crates/thala-daemon/src/gates.rs","line":17,"endLine":38,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/gates.rs#L17-L38"},{"path":"crates/thala-daemon/src/discovery.rs","line":2259,"endLine":2292,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/discovery.rs#L2259-L2292"},{"path":"crates/thala-domain/src/release.rs","line":263,"endLine":293,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/release.rs#L263-L293"}],"container-ops":[{"path":"scripts/container/thala-ctl","line":38,"endLine":102,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl#L38-L102"},{"path":"scripts/container/thala-ctl.d/common.sh","line":137,"endLine":179,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/common.sh#L137-L179"},{"path":"scripts/container/thala-ctl.d/upgrade-image.sh","line":74,"endLine":111,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/upgrade-image.sh#L74-L111"}],"daemon-supervisor":[{"path":"crates/thala-init/src/main.rs","line":227,"endLine":272,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-init/src/main.rs#L227-L272"},{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":151,"endLine":188,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L151-L188"},{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":567,"endLine":583,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L567-L583"}],"external-agents":[{"path":"crates/thala-daemon/harness/claude.json","line":23,"endLine":31,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/harness/claude.json#L23-L31"},{"path":"crates/thala-daemon/src/agents/mod.rs","line":488,"endLine":504,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/agents/mod.rs#L488-L504"},{"path":"crates/thala-daemon/src/discovery.rs","line":2259,"endLine":2292,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/discovery.rs#L2259-L2292"}],"github-forge":[{"path":"crates/thala-daemon/src/github.rs","line":118,"endLine":145,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/github.rs#L118-L145"},{"path":"crates/thala-daemon/src/github.rs","line":1007,"endLine":1051,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/github.rs#L1007-L1051"}],"harvest":[{"path":"crates/thala-daemon/src/harvest.rs","line":48,"endLine":84,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L48-L84"},{"path":"crates/thala-daemon/src/harvest.rs","line":152,"endLine":180,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L152-L180"},{"path":"crates/thala-daemon/src/harvest.rs","line":540,"endLine":574,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L540-L574"}],"job-isolation":[{"path":"crates/thala-daemon/src/launch.rs","line":255,"endLine":296,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/launch.rs#L255-L296"},{"path":"crates/thala-daemon/src/uid_lease.rs","line":85,"endLine":102,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/uid_lease.rs#L85-L102"},{"path":"crates/thala-daemon/src/cred_grant.rs","line":18,"endLine":49,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cred_grant.rs#L18-L49"}],"m5-envelope":[{"path":"crates/thala-daemon/src/cli_m5/trial_freeze.rs","line":84,"endLine":133,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli_m5/trial_freeze.rs#L84-L133"},{"path":"crates/thala-daemon/src/cli_m5/trial_envelope.rs","line":570,"endLine":622,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli_m5/trial_envelope.rs#L570-L622"},{"path":"crates/thala-daemon/src/trial_sampler.rs","line":75,"endLine":105,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/trial_sampler.rs#L75-L105"}],"m5-host-trial":[{"path":"scripts/container/thala-ctl","line":75,"endLine":89,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl#L75-L89"},{"path":"scripts/container/thala-ctl.d/capture-chain.py","line":56,"endLine":99,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/capture-chain.py#L56-L99"},{"path":"scripts/container/thala-ctl.d/m5-finalize.py","line":25,"endLine":99,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/m5-finalize.py#L25-L99"}],"managed-repo":[{"path":"crates/thala-daemon/src/objects_import.rs","line":104,"endLine":125,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/objects_import.rs#L104-L125"},{"path":"crates/thala-daemon/src/worktree.rs","line":206,"endLine":218,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/worktree.rs#L206-L218"},{"path":"crates/thala-git/src/git_env.rs","line":33,"endLine":77,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-git/src/git_env.rs#L33-L77"}],"merge-ship":[{"path":"crates/thala-daemon/src/core_loop.rs","line":2247,"endLine":2296,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L2247-L2296"},{"path":"crates/thala-domain/src/git_operation.rs","line":10,"endLine":20,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/git_operation.rs#L10-L20"},{"path":"crates/thala-domain/src/merge_queue.rs","line":6,"endLine":75,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/merge_queue.rs#L6-L75"}],"ops-audit":[{"path":"crates/thala-domain/src/intervention.rs","line":15,"endLine":72,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/intervention.rs#L15-L72"},{"path":"crates/thala-store/src/write/m5.rs","line":1343,"endLine":1373,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write/m5.rs#L1343-L1373"},{"path":"scripts/container/thala-ctl.d/ops-log.sh","line":296,"endLine":320,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/ops-log.sh#L296-L320"}],"owner-intervention":[{"path":"crates/thala-daemon/src/cli.rs","line":210,"endLine":275,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli.rs#L210-L275"},{"path":"crates/thala-domain/src/judgment.rs","line":10,"endLine":62,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/judgment.rs#L10-L62"},{"path":"crates/thala-store/src/write.rs","line":793,"endLine":803,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write.rs#L793-L803"}],"planning-next-step":[{"path":"crates/thala-daemon/src/core_loop.rs","line":59,"endLine":83,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L59-L83"},{"path":"crates/thala-domain/src/next_step.rs","line":1721,"endLine":1730,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L1721-L1730"},{"path":"crates/thala-domain/src/next_step.rs","line":2097,"endLine":2113,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L2097-L2113"}],"review-gates":[{"path":".thala/gates/integration.json","line":1,"endLine":15,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/.thala/gates/integration.json#L1-L15"},{"path":"crates/thala-daemon/src/gate_runner.rs","line":584,"endLine":625,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/gate_runner.rs#L584-L625"},{"path":"crates/thala-daemon/src/launch.rs","line":2079,"endLine":2112,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/launch.rs#L2079-L2112"}],"state-audit":[{"path":"crates/thala-store/src/connection.rs","line":218,"endLine":265,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/connection.rs#L218-L265"},{"path":"crates/thala-store/src/facts.rs","line":1240,"endLine":1262,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/facts.rs#L1240-L1262"},{"path":"crates/thala-store/src/schema.rs","line":6,"endLine":55,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/schema.rs#L6-L55"}],"status-monitor":[{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":490,"endLine":508,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L490-L508"},{"path":"crates/thala-daemon/src/monitor/server.rs","line":235,"endLine":248,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/monitor/server.rs#L235-L248"}],"work-intake":[{"path":"crates/thala-daemon/src/bin/thala.rs","line":3,"endLine":28,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala.rs#L3-L28"},{"path":"crates/thala-daemon/src/cli.rs","line":85,"endLine":134,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli.rs#L85-L134"},{"path":"crates/thala-store/src/write.rs","line":534,"endLine":538,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write.rs#L534-L538"}],"wrapper-sandbox":[{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":216,"endLine":252,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L216-L252"},{"path":"crates/thala-daemon/src/wrapper.rs","line":199,"endLine":234,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/wrapper.rs#L199-L234"},{"path":"crates/thala-daemon/src/wrapper.rs","line":308,"endLine":343,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/wrapper.rs#L308-L343"}]}}</script>
+    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/paulsha-thala","revision":"7d6012bad65f7b051d3d4280ade2e2cbc18da084","shortRevision":"7d6012b","label":"hamanpaul/paulsha-thala","href":"https://github.com/hamanpaul/paulsha-thala/tree/7d6012bad65f7b051d3d4280ade2e2cbc18da084"},"referenceCount":61,"nodes":{"agent-dispatch":[{"path":"crates/thala-domain/src/resource.rs","line":10,"endLine":88,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/resource.rs#L10-L88"},{"path":"crates/thala-domain/src/budget.rs","line":206,"endLine":265,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/budget.rs#L206-L265"},{"path":"crates/thala-domain/src/next_step.rs","line":352,"endLine":405,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L352-L405"}],"child-split":[{"path":"crates/thala-domain/src/child_claim.rs","line":19,"endLine":55,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/child_claim.rs#L19-L55"},{"path":"crates/thala-domain/src/child_claim.rs","line":75,"endLine":104,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/child_claim.rs#L75-L104"},{"path":"crates/thala-daemon/src/core_loop.rs","line":920,"endLine":926,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L920-L926"}],"container-ops":[{"path":"scripts/container/thala-ctl","line":38,"endLine":102,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl#L38-L102"},{"path":"scripts/container/thala-ctl.d/upgrade-image.sh","line":74,"endLine":111,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/upgrade-image.sh#L74-L111"},{"path":"scripts/container/thala-ctl.d/capture-chain.py","line":56,"endLine":99,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/capture-chain.py#L56-L99"}],"daemon-supervisor":[{"path":"crates/thala-init/src/main.rs","line":227,"endLine":272,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-init/src/main.rs#L227-L272"},{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":469,"endLine":508,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L469-L508"},{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":567,"endLine":583,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L567-L583"}],"decision-judgment":[{"path":"crates/thala-domain/src/judgment.rs","line":10,"endLine":24,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/judgment.rs#L10-L24"},{"path":"crates/thala-domain/src/judgment.rs","line":96,"endLine":128,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/judgment.rs#L96-L128"},{"path":"crates/thala-domain/src/judgment_provider.rs","line":116,"endLine":141,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/judgment_provider.rs#L116-L141"}],"external-agents":[{"path":"crates/thala-daemon/harness/claude.json","line":23,"endLine":31,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/harness/claude.json#L23-L31"},{"path":"crates/thala-daemon/src/agents/mod.rs","line":488,"endLine":504,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/agents/mod.rs#L488-L504"},{"path":"crates/thala-daemon/src/platform/unix.rs","line":287,"endLine":307,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/platform/unix.rs#L287-L307"}],"github-forge":[{"path":"crates/thala-daemon/src/github.rs","line":118,"endLine":145,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/github.rs#L118-L145"},{"path":"crates/thala-daemon/src/github.rs","line":1007,"endLine":1051,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/github.rs#L1007-L1051"}],"harvest":[{"path":"crates/thala-daemon/src/harvest.rs","line":48,"endLine":84,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/harvest.rs#L48-L84"},{"path":"crates/thala-daemon/src/objects_import.rs","line":48,"endLine":115,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/objects_import.rs#L48-L115"},{"path":"crates/thala-domain/src/authorization.rs","line":68,"endLine":105,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/authorization.rs#L68-L105"}],"jev-shadow-proxy":[{"path":"crates/thala-domain/src/judgment_provider.rs","line":16,"endLine":47,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/judgment_provider.rs#L16-L47"},{"path":"crates/thala-daemon/src/shadow.rs","line":1,"endLine":10,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/shadow.rs#L1-L10"},{"path":"crates/thala-daemon/src/bin/thala-judgment-proxy.rs","line":1,"endLine":16,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-judgment-proxy.rs#L1-L16"}],"job-isolation":[{"path":"crates/thala-daemon/src/launch.rs","line":255,"endLine":296,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/launch.rs#L255-L296"},{"path":"crates/thala-daemon/src/uid_lease.rs","line":48,"endLine":102,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/uid_lease.rs#L48-L102"},{"path":"crates/thala-daemon/src/cred_grant.rs","line":18,"endLine":49,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cred_grant.rs#L18-L49"}],"m5-envelope":[{"path":"crates/thala-daemon/src/gates.rs","line":11,"endLine":38,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/gates.rs#L11-L38"},{"path":"crates/thala-daemon/src/cli_m5/trial_envelope.rs","line":570,"endLine":622,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli_m5/trial_envelope.rs#L570-L622"},{"path":"crates/thala-daemon/src/trial_sampler.rs","line":75,"endLine":105,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/trial_sampler.rs#L75-L105"}],"managed-repo":[{"path":"crates/thala-daemon/src/worktree.rs","line":54,"endLine":110,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/worktree.rs#L54-L110"},{"path":"crates/thala-git/src/git_env.rs","line":33,"endLine":77,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-git/src/git_env.rs#L33-L77"},{"path":"crates/thala-daemon/src/objects_import.rs","line":104,"endLine":125,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/objects_import.rs#L104-L125"}],"merge-ship":[{"path":"crates/thala-domain/src/merge_queue.rs","line":15,"endLine":78,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/merge_queue.rs#L15-L78"},{"path":"crates/thala-domain/src/git_operation.rs","line":153,"endLine":210,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/git_operation.rs#L153-L210"},{"path":"crates/thala-daemon/src/core_loop.rs","line":2247,"endLine":2296,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L2247-L2296"}],"ops-audit":[{"path":"crates/thala-domain/src/intervention.rs","line":178,"endLine":222,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/intervention.rs#L178-L222"},{"path":"scripts/container/thala-ctl.d/ops-log.sh","line":296,"endLine":320,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/scripts/container/thala-ctl.d/ops-log.sh#L296-L320"}],"owner-intervention":[{"path":"crates/thala-daemon/src/cli.rs","line":959,"endLine":1004,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli.rs#L959-L1004"},{"path":"crates/thala-domain/src/judgment.rs","line":90,"endLine":118,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/judgment.rs#L90-L118"},{"path":"crates/thala-store/src/write.rs","line":793,"endLine":803,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write.rs#L793-L803"}],"persona-skill":[{"path":"crates/thala-domain/src/persona.rs","line":3,"endLine":15,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/persona.rs#L3-L15"},{"path":"crates/thala-domain/src/plan.rs","line":199,"endLine":218,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/plan.rs#L199-L218"},{"path":"crates/thala-daemon/src/skills.rs","line":42,"endLine":75,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/skills.rs#L42-L75"}],"planning-next-step":[{"path":"crates/thala-domain/src/workflow.rs","line":10,"endLine":32,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/workflow.rs#L10-L32"},{"path":"crates/thala-daemon/src/core_loop.rs","line":59,"endLine":83,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/core_loop.rs#L59-L83"},{"path":"crates/thala-domain/src/next_step.rs","line":1721,"endLine":1735,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/next_step.rs#L1721-L1735"}],"review-gates":[{"path":".thala/gates/integration.json","line":1,"endLine":15,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/.thala/gates/integration.json#L1-L15"},{"path":"crates/thala-daemon/src/gate_runner.rs","line":584,"endLine":625,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/gate_runner.rs#L584-L625"},{"path":"crates/thala-domain/src/gate.rs","line":73,"endLine":125,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-domain/src/gate.rs#L73-L125"}],"state-audit":[{"path":"crates/thala-store/src/connection.rs","line":218,"endLine":265,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/connection.rs#L218-L265"},{"path":"crates/thala-store/src/facts.rs","line":1240,"endLine":1262,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/facts.rs#L1240-L1262"},{"path":"crates/thala-daemon/src/monitor/server.rs","line":235,"endLine":248,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/monitor/server.rs#L235-L248"}],"work-intake":[{"path":"crates/thala-daemon/src/bin/thala.rs","line":3,"endLine":28,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala.rs#L3-L28"},{"path":"crates/thala-daemon/src/cli.rs","line":684,"endLine":747,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/cli.rs#L684-L747"},{"path":"crates/thala-store/src/write.rs","line":534,"endLine":560,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-store/src/write.rs#L534-L560"}],"wrapper-sandbox":[{"path":"crates/thala-daemon/src/bin/thala-daemon.rs","line":216,"endLine":252,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/bin/thala-daemon.rs#L216-L252"},{"path":"crates/thala-daemon/src/wrapper.rs","line":199,"endLine":234,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/wrapper.rs#L199-L234"},{"path":"crates/thala-daemon/src/wrapper.rs","line":308,"endLine":343,"href":"https://github.com/hamanpaul/paulsha-thala/blob/7d6012bad65f7b051d3d4280ade2e2cbc18da084/crates/thala-daemon/src/wrapper.rs#L308-L343"}]}}</script>
     <script id="archify-i18n-data" type="application/json">{"locale":"zh-TW","messages":{"viewer.kind.frontend":"前端","viewer.kind.backend":"後端","viewer.kind.database":"資料庫","viewer.kind.cloud":"雲端服務","viewer.kind.security":"安全","viewer.kind.messagebus":"訊息匯流排","viewer.kind.external":"外部系統","viewer.kind.neutral":"中性","viewer.kind.node":"節點","viewer.kind.start":"開始","viewer.kind.active":"進行中","viewer.kind.waiting":"等待","viewer.kind.decision":"決策","viewer.kind.success":"成功","viewer.kind.failure":"失敗","viewer.toolbar.actions":"圖表操作","viewer.theme.toggle.title":"切換主題（T）","viewer.theme.toggle":"切換顏色主題","viewer.theme.dark":"深色","viewer.theme.light":"淺色","viewer.preset.choose.title":"選擇視覺風格（S 輪流切換）","viewer.preset.choose":"選擇視覺風格","viewer.preset.style":"風格","viewer.preset.menu":"視覺風格","viewer.preset.identity":"視覺識別","viewer.preset.cycles":"輪流切換","viewer.preset.classic":"經典","viewer.preset.classic.short":"經典","viewer.preset.classic.hint":"穩定的技術預設風格","viewer.preset.flow":"訊號流","viewer.preset.flow.short":"流動","viewer.preset.flow.hint":"突出動態流向","viewer.preset.blueprint":"藍圖","viewer.preset.blueprint.hint":"工程評審","viewer.preset.editorial":"編輯風格","viewer.preset.editorial.hint":"適合發布與上線說明","viewer.preset.badge.signalFlow":"訊號流","viewer.preset.badge.blueprint":"藍圖 / 修訂 01","viewer.preset.badge.editorial":"編輯風格 / 現場筆記","viewer.preset.badge.editorialPlate":"ARCHIFY / 圖版 04","viewer.preset.current":"目前視覺風格：{style}。選擇視覺風格","viewer.motion.live":"動態","viewer.motion.still":"靜態","viewer.motion.pause":"暫停動畫","viewer.motion.resume":"恢復動畫","viewer.motion.reduced":"已依「減少動態效果」設定暫停動畫","viewer.motion.hidden":"頁面隱藏時已暫停動畫","viewer.motion.yielding":"暫停動畫；目前讓給{owner}","viewer.motion.yielding.title":"動態預覽已開啟 · 目前讓給{owner}","viewer.owner.route":"路徑探測","viewer.owner.lens":"語意透鏡","viewer.owner.relationship":"關係預覽","viewer.owner.intent":"意圖追蹤","viewer.owner.focus":"語意聚焦","viewer.owner.legend":"圖例預覽","viewer.owner.reader":"讀者互動","viewer.present.enter":"進入簡報模式","viewer.present.enter.title":"簡報模式（F）","viewer.present.exit":"離開簡報模式","viewer.present.exit.title":"離開簡報模式（F 或 Escape）","viewer.present.present":"簡報","viewer.present.exit.label":"離開","viewer.export.button":"匯出","viewer.export.button.title":"匯出圖表（E）","viewer.export.diagram":"匯出圖表","viewer.export.menu":"匯出","viewer.export.subtitle":"方便攜帶、乾淨的輸出","viewer.export.share":"分享","viewer.export.shareCard":"分享卡片","viewer.export.routeShareCard":"路徑分享卡片","viewer.export.reachShareCard":"可達範圍分享卡片","viewer.export.copyDiagram":"複製圖表","viewer.export.clipboardPng":"複製 PNG 到剪貼簿","viewer.export.raster":"點陣圖","viewer.export.image":"圖片","viewer.export.lossless":"無損圖片","viewer.export.compact":"壓縮圖片","viewer.export.modern":"新式圖片格式","viewer.export.vectorMotion":"向量與動畫","viewer.export.vectorMotion.heading":"向量與動畫","viewer.export.editable":"可編輯向量圖","viewer.export.svg.auto":"SVG · 自動","viewer.export.svg.auto.hint":"跟隨頁面主題","viewer.export.svg.light":"SVG · 淺色","viewer.export.svg.light.hint":"一律淺色","viewer.export.svg.dark":"SVG · 深色","viewer.export.svg.dark.hint":"一律深色","viewer.export.motion6s":"6 秒動畫","viewer.export.unsupported":"目前瀏覽器不支援","viewer.export.clipboardUnsupported":"目前瀏覽器不支援寫入圖片剪貼簿","viewer.export.clipboardUnsupported.short":"此瀏覽器不支援寫入圖片剪貼簿。","viewer.export.motionUnavailable":"目前瀏覽器無法錄製動畫","viewer.export.webmUnavailable":"目前瀏覽器不支援 WebM","viewer.export.failed":"匯出失敗：{message}","viewer.export.unknownVariant":"未知的分享卡片類型：{variant}","viewer.export.routeRequired":"請先追蹤路徑，再匯出路徑分享卡片","viewer.export.reachRequired":"請先追蹤圖中的可達範圍，再匯出可達範圍分享卡片","viewer.export.unknown":"未知錯誤","viewer.export.routeFailed":"路徑分享卡片匯出失敗：{message}","viewer.export.reachFailed":"可達範圍分享卡片匯出失敗：{message}","viewer.export.copyFailed":"複製失敗：{message}","viewer.export.copiedPng":"已將 PNG 複製到剪貼簿","viewer.export.downloadedRoute":"已下載路徑分享卡片","viewer.export.downloadedReach":"已下載可達範圍分享卡片","viewer.export.downloadedWebm":"已下載 WebM","viewer.export.recording":"正在錄製 6 秒動畫…","viewer.export.card.routeSummary.one":"路徑：{source} → {target} · {count} 步","viewer.export.card.routeSummary.other":"路徑：{source} → {target} · {count} 步","viewer.export.card.reachSummary":"從{origin}開始的{direction} · {nodes} · {links} · 最多 {hops}","viewer.export.card.node.one":"{count} 個節點","viewer.export.card.node.other":"{count} 個節點","viewer.export.card.link.one":"{count} 條連線","viewer.export.card.link.other":"{count} 條連線","viewer.export.card.hop.one":"{count} 跳","viewer.export.card.hop.other":"{count} 跳","viewer.export.card.routeBadge":"ARCHIFY · 路徑 · {hops}","viewer.export.card.reachBadge":"ARCHIFY · {direction}可達範圍","viewer.export.direction.upstream":"上游","viewer.export.direction.downstream":"下游","viewer.export.error.canvasUnavailable":"無法為{label}使用畫布","viewer.export.error.contextUnavailable":"無法為{label}建立 2D 繪圖環境","viewer.export.error.toBlobUnavailable":"{label}無法使用 canvas.toBlob","viewer.export.error.toBlobNull":"{label}的 canvas.toBlob 未回傳資料","viewer.export.error.variantsCombined":"無法同時組合多種分享卡片類型","viewer.export.error.viewerState":"分享卡片匯出後無法移除暫時的檢視器狀態","viewer.export.error.routeState":"路徑卡片匯出無法安全保留已解析路徑","viewer.export.error.reachState":"可達範圍卡片匯出時無法安全保留圖中的可達範圍","viewer.export.error.webmRequirements":"WebM 動畫匯出需要追蹤動畫及瀏覽器 MediaRecorder 支援","viewer.export.error.mediaRecorder":"MediaRecorder 錄製失敗","viewer.export.error.emptyWebm":"MediaRecorder 產生了空的 WebM","viewer.export.error.webmBackground":"無法為 WebM 匯出載入 SVG 背景","viewer.guide.title":"探索這個系統","viewer.focus.selectedNodes":"已選擇 {count} 個節點","viewer.guide.eyebrow":"圖表指南","viewer.guide.close":"關閉圖表指南","viewer.guide.inspecting":"正在檢查編譯後的語意","viewer.guide.actions":"圖表探索操作","viewer.guide.find":"尋找任意節點","viewer.guide.find.hint":"搜尋標籤、職責、類型和穩定 ID。","viewer.guide.route":"追蹤路徑","viewer.guide.route.aria":"追蹤有向路徑","viewer.guide.route.hint":"查看兩個語意節點如何依圖中方向相連。","viewer.guide.map":"檢視完整系統","viewer.guide.map.hint":"開啟語意雷達，顯示即時可視範圍與穩定的節點位置。","viewer.guide.lens":"比較語意類型","viewer.guide.lens.hint":"統計各角色、顯示其流量，並比較圖中的直接連線。","viewer.guide.present":"進入簡報模式","viewer.guide.present.hint":"讓即時圖占滿畫面，不影響匯出結果。","viewer.guide.shortcuts":"其他鍵盤快速鍵","viewer.guide.shortcut.export":"匯出","viewer.guide.shortcut.theme":"主題","viewer.guide.shortcut.style":"風格","viewer.guide.shortcut.reset":"重設","viewer.guide.shortcut.zoomIn":"放大","viewer.guide.shortcut.zoomOut":"縮小","viewer.guide.shortcut.close":"關閉","viewer.guide.credit":"覺得好用？在 GitHub 給 Archify 點個 Star","viewer.guide.star":"Star","viewer.guide.facts":"{nodes} · {relationships}","viewer.guide.fact.node.one":"{count} 個語意節點","viewer.guide.fact.node.other":"{count} 個語意節點","viewer.guide.fact.relationship.one":"{count} 條關係","viewer.guide.fact.relationship.other":"{count} 條關係","viewer.guide.open":"開啟圖表指南","viewer.finder.title":"尋找節點","viewer.finder.close":"關閉節點尋找器","viewer.finder.placeholder":"搜尋標籤或 ID","viewer.finder.search":"搜尋圖表節點","viewer.finder.results":"圖表節點","viewer.finder.empty":"沒有符合的節點","viewer.finder.result.focus":"聚焦{label}","viewer.finder.result.routeStart":"選擇{label}作為路徑起點","viewer.finder.result.routeTarget":"選擇{label}作為路徑終點，{links}","viewer.finder.status.empty":"沒有符合的節點","viewer.finder.status.count.one":"{count} 個符合的節點","viewer.finder.status.count.other":"{count} 個符合的節點","viewer.finder.noun.nodes":"個節點","viewer.finder.link.one":"{count} 條連線","viewer.finder.link.other":"{count} 條連線","viewer.finder.result.focus.one":"聚焦{label}，{count} 條相關連線","viewer.finder.result.focus.other":"聚焦{label}，{count} 條相關連線","viewer.finder.status.filtered":"{visible}/{available} {noun}","viewer.finder.status.all":"{available} {noun}","viewer.passport.eyebrow":"語意護照","viewer.passport.metadata":"節點後設資料","viewer.passport.evidence":"已驗證的原始碼證據","viewer.passport.verified":"已驗證來源","viewer.passport.verificationScope":"已依固定版本驗證本機 Git，未檢查遠端存取權限。","viewer.passport.reach":"圖中可達範圍","viewer.passport.reach.trace":"追蹤圖中可達範圍","viewer.passport.upstream":"上游","viewer.passport.downstream":"下游","viewer.passport.upstream.trace":"追蹤上游可達範圍","viewer.passport.downstream.trace":"追蹤下游可達範圍","viewer.passport.close":"關閉語意護照","viewer.passport.move":"移動語意護照。可拖曳、用方向鍵移動，或按 Home 回到自動位置。","viewer.passport.copy":"複製連結","viewer.passport.copy.focus":"複製聚焦節點的連結","viewer.passport.relations":"關係","viewer.passport.relations.show":"顯示相連的關係","viewer.passport.relations.hide":"隱藏相連的關係","viewer.passport.relations.list":"相連的關係","viewer.passport.copyRelation":"複製關係","viewer.passport.copyNode":"複製節點","viewer.passport.copyPinned":"複製固定關係的連結","viewer.passport.copySource":"複製來源節點的連結","viewer.passport.copy.focused.success":"已複製聚焦節點連結","viewer.passport.copy.pinned.success":"已複製固定關係連結","viewer.passport.copy.focused.failed":"無法複製聚焦節點連結","viewer.passport.copy.pinned.failed":"無法複製固定關係連結","viewer.passport.relationship.none":"沒有相連的關係","viewer.passport.relationship.count.one":"{count} 條關係","viewer.passport.relationship.count.other":"{count} 條關係","viewer.passport.relationship.show.one":"顯示 {count} 條相連的關係","viewer.passport.relationship.show.other":"顯示 {count} 條相連的關係","viewer.passport.relationship.summary":"{out} 條出向 · {in} 條入向{loops}","viewer.passport.relationship.loops":" · {count} 條自環","viewer.passport.relationship.explorer":"直接關係瀏覽","viewer.passport.relationship.help":"使用方向鍵瀏覽關係。按 Enter 或空格鍵固定詳細資訊；按 Escape 清除。","viewer.passport.relationship.loopsBack":"回到自身","viewer.passport.relationship.connectsTo":"連到","viewer.passport.relationship.connectsFrom":"來自","viewer.passport.relationship.pinned":"已固定關係 · {from} → {to} · {label}","viewer.passport.relationship.inspect":"檢查第 {index}/{total} 條關係：{from} 到 {to}，{label}。按 Enter 檢視詳細資訊。","viewer.passport.relationship.group.out":"出向","viewer.passport.relationship.group.in":"入向","viewer.passport.relationship.group.loop":"自環","viewer.passport.relationship.row":"{group}：{relationship}，{neighbor}","viewer.passport.relationship.direction.out":"出 →","viewer.passport.relationship.direction.in":"← 入","viewer.passport.relationship.direction.loop":"自環","viewer.passport.sourceCount.one":"{count} 個已驗證來源引用","viewer.passport.sourceCount.other":"{count} 個已驗證來源引用","viewer.passport.repository.open":"開啟已驗證的儲存庫版本 {revision}","viewer.passport.source.open":"開啟版本 {revision} 中已驗證的來源 {path}","viewer.passport.source.openLink":"開啟 ↗","viewer.passport.reach.upstream.one":"追蹤 {count} 個上游節點","viewer.passport.reach.upstream.other":"追蹤 {count} 個上游節點","viewer.passport.reach.downstream.one":"追蹤 {count} 個下游節點","viewer.passport.reach.downstream.other":"追蹤 {count} 個下游節點","viewer.passport.reach.noUpstream":"沒有上游節點","viewer.passport.reach.noDownstream":"沒有下游節點","viewer.passport.reach.status":"{direction} · {nodes} 個節點 · {links} 條連線 · 最多 {hops} 跳","viewer.route.eyebrow":"路徑","viewer.route.start":"點選路徑的起點","viewer.route.start.find":"尋找起點","viewer.route.start.find.aria":"尋找路徑起點","viewer.route.copy":"複製連結","viewer.route.copy.aria":"複製已追蹤路徑的連結","viewer.route.clear":"清除","viewer.route.clear.aria":"清除路徑探測","viewer.route.traced":"路徑","viewer.route.pickTwo":"在圖上點兩個節點","viewer.route.pickOne":"在圖上點一個節點","viewer.route.controls":"路徑旅程控制","viewer.route.previous":"上一個路徑位置","viewer.route.play":"播放路徑旅程","viewer.route.pause":"暫停路徑旅程","viewer.route.replay":"重播路徑旅程","viewer.route.next":"下一個路徑位置","viewer.route.journey":"旅程","viewer.route.pause.label":"暫停","viewer.route.replay.label":"重播","viewer.route.overview":"總覽","viewer.route.overview.aria":"顯示完整路徑總覽","viewer.route.instructions":"先點起點，再點終點，沿箭頭方向找路。","viewer.route.destination":"從{label}出發，走到哪裡？","viewer.route.destination.find":"尋找目標","viewer.route.destination.find.aria":"尋找可達的路徑目標","viewer.route.differentDestination":"選擇其他目標","viewer.route.distinct":"請選兩個不同的節點。","viewer.route.unreachable":"走不到{label}","viewer.route.unreachable.detail":"沿箭頭方向，從{source}走不到{target}。請選一個標示出來的節點。","viewer.route.start.instructions":"接著選終點，能走到的節點會亮起。","viewer.route.copy.success":"已複製路徑連結","viewer.route.copy.failed":"無法複製路徑連結","viewer.route.position":"路徑位置 {index}/{total}：{label}","viewer.route.step":"第 {index}/{total} 步 · {phase} · {label}","viewer.route.motionRequired":"自動旅程需要動態模式","viewer.route.trigger.clear":"清除已追蹤路徑","viewer.route.overview.status":"{nodes} · {hops} · 最短路徑","viewer.route.overview.node.one":"{count} 個節點","viewer.route.overview.node.other":"{count} 個節點","viewer.route.overview.hop.one":"{count} 步","viewer.route.overview.hop.other":"{count} 步","viewer.route.phase.playing":"播放中","viewer.route.phase.complete":"已完成","viewer.route.phase.inspecting":"檢查中","viewer.route.destination.count.one":"已標示出 {count} 個能走到的節點，點一下。","viewer.route.destination.count.other":"已標示出 {count} 個能走到的節點，點其中一個。","viewer.route.noOutgoing":"這個節點沒有向外的箭頭。清除後換一個起點。","viewer.route.result.title":"{source} 到 {target}","viewer.route.finder.source.title":"選擇路徑起點","viewer.route.finder.source.placeholder":"搜尋路徑來源","viewer.route.finder.source.empty":"沒有符合的路徑來源","viewer.route.finder.source.results":"可作為路徑起點的節點","viewer.route.finder.source.noun":"個路徑來源","viewer.route.finder.source.badge":"起點","viewer.route.finder.target.title":"從{label}出發的目標","viewer.route.finder.target.placeholder":"搜尋可達目標","viewer.route.finder.target.empty":"沒有符合的可達目標","viewer.route.finder.target.results":"可達路徑目標","viewer.route.finder.target.noun":"個可達目標","viewer.route.hop.one":"{count} 跳","viewer.route.hop.other":"{count} 跳","viewer.lens.eyebrow":"語意透鏡","viewer.lens.title":"比較系統角色","viewer.lens.close":"關閉語意透鏡","viewer.lens.instruction":"最多選兩種語意類型。選一種會顯示它實際的流量；選兩種只比較兩者之間的直接關係。","viewer.lens.kinds":"語意類型","viewer.lens.choose":"選擇一種類型，檢查它的節點和相連的關係。","viewer.lens.copy":"複製語意透鏡連結","viewer.lens.clear":"清除語意透鏡","viewer.lens.open":"開啟語意透鏡","viewer.lens.openActive":"開啟目前語意透鏡","viewer.lens.legend":"語意圖例","viewer.lens.legend.inspect.one":"檢查{label}，{count} 個節點","viewer.lens.legend.inspect.other":"檢查{label}，{count} 個節點","viewer.lens.kind.count.one":"{label}，{count} 個節點","viewer.lens.kind.count.other":"{label}，{count} 個節點","viewer.lens.compare.one":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.compare.other":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.single":"{nodes} · {relationships} · 已連線節點保持可見","viewer.lens.node.one":"{count} 個{label}節點","viewer.lens.node.other":"{count} 個{label}節點","viewer.lens.relationship.one":"{count} 條相連關係","viewer.lens.relationship.other":"{count} 條相連關係","viewer.radar.title":"語意雷達","viewer.radar.building":"正在建立總覽","viewer.radar.openFull":"開啟完整語意雷達","viewer.radar.open":"開啟雷達","viewer.radar.close":"關閉語意雷達","viewer.radar.surface":"圖的總覽。點選節點以聚焦，或用方向鍵平移。","viewer.radar.click":"點選節點","viewer.radar.drag":"拖曳平移","viewer.radar.space":"語意雷達需要更多空間。","viewer.radar.nodes":"語意圖表雷達節點","viewer.radar.focus":"從語意雷達聚焦{label}","viewer.radar.status":"{count} 個節點 · {viewport}","viewer.radar.fullMap":"{count} 個節點 · 完整地圖","viewer.radar.compacted":"已縮小雷達，避免擋住語意護照或地圖控制項。","viewer.radar.cancelWaiting":"取消等待空間的語意雷達","viewer.radar.needsSpace":"語意雷達需要更多可見空間","viewer.radar.viewport.full":"完整地圖","viewer.radar.viewport.width":"寬度 {percent}%","viewer.radar.viewport.scale":"可視範圍 {percent}%","viewer.nav.controls":"圖表檢視控制","viewer.nav.route":"追蹤有向路徑","viewer.nav.route.title":"追蹤路徑（R）","viewer.nav.route.short":"路徑","viewer.nav.radar":"開啟語意雷達","viewer.nav.radar.title":"語意雷達（M）","viewer.nav.radar.short":"地圖","viewer.nav.lens":"開啟語意透鏡","viewer.nav.lens.title":"語意透鏡（L）","viewer.nav.lens.short":"透鏡","viewer.nav.find":"尋找節點","viewer.nav.find.title":"尋找節點（/）","viewer.outline.title":"節點索引","viewer.rail.show":"要點與索引","viewer.rail.controls":"側欄","viewer.rail.collapse":"收起側欄","viewer.rail.bottom":"移到圖下方","viewer.rail.right":"移到圖右側","viewer.nav.guide":"開啟圖表指南","viewer.nav.guide.title":"圖表指南（?）","viewer.nav.zoomOut":"縮小","viewer.nav.zoomOut.title":"縮小（-）","viewer.nav.reset":"重設圖表檢視","viewer.nav.reset.title":"重設檢視（0）","viewer.nav.read":"閱讀","viewer.nav.zoomIn":"放大","viewer.nav.zoomIn.title":"放大（+）","viewer.nav.camera":"{hint}。重設圖表檢視","viewer.nav.camera.title":"{semantic}{hint} · 重設檢視（0）","viewer.nav.camera.semantic":"語意鏡頭已開啟 · ","viewer.nav.level.map":"概覽","viewer.nav.level.read":"閱讀","viewer.nav.level.full":"完整","viewer.nav.level.auto":"自動","viewer.nav.detail.map":"放大以顯示關係標籤和節點脈絡","viewer.nav.detail.read":"再放大以顯示標記和註解","viewer.nav.detail.full":"完整細節","viewer.intent.summary":"{label}。{out} 條出向，{in} 條入向{loops}。共 {total} 條連線。按 Enter 檢視詳細資訊。","viewer.intent.loops":"，{count} 條自環","viewer.common.copied":"已複製","viewer.common.copyFailed":"複製失敗","viewer.common.copyLink":"複製連結","viewer.common.clear":"清除","viewer.common.close":"關閉"}}</script>
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 1764 730" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
-        <title id="archify-diagram-title">thala 功能架構總覽｜工作受理、自動決策、隔離執行與 Owner 介入</title>
+      <svg viewBox="0 0 1789 738" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
+        <title id="archify-diagram-title">thala 功能架構總覽｜派單主線、Workflow 與決策調派</title>
         <desc id="archify-diagram-description">由 Archify 產生的架構圖。</desc>
         <!-- Definitions -->
         <defs>
@@ -5439,464 +5439,543 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Boundaries (behind everything) -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）" x="56" y="13" width="1668" height="101" rx="12" class="c-region" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" x="26" y="13" width="1718" height="99" rx="12" class="c-region" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="security-group" data-composition-frame-id="1" data-composition-frame-label="容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）" x="56" y="129" width="678" height="205" rx="8" class="c-security-group" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="1" data-composition-frame-label="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" x="26" y="129" width="1068" height="541" rx="12" class="c-region" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="security-group" data-composition-frame-id="2" data-composition-frame-label="容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" x="56" y="353" width="678" height="205" rx="8" class="c-security-group" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="security-group" data-composition-frame-id="2" data-composition-frame-label="容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）" x="1176.4935243870968" y="129" width="572.0129512258064" height="325" rx="8" class="c-security-group" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="3" data-composition-frame-label="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" x="846" y="129" width="878" height="533" rx="12" class="c-region" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="security-group" data-composition-frame-id="3" data-composition-frame-label="容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" x="1181" y="465" width="563" height="205" rx="8" class="c-security-group" stroke-width="1"/>
 
         <!-- Connection paths (before components for correct z-order) -->
         <g data-graph-role="automatic-crossover" style="--step:0">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1020 94 L 1020 156" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="ops-audit" data-edge-to="owner-intervention" data-edge-label="核對 ops 收據與介入" data-edge-key="0" data-edge-id="audit-to-intervene" data-composition-points="1020,94;1020,156" data-composition-crossover="halo" data-composition-independent="true" d="M 1020 94 L 1020 156" class="a-dashed" data-animate="edge" style="--step:0" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1195 623 L 1080 623" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="external-agents" data-edge-to="managed-repo" data-edge-label="改 worktree" data-edge-key="0" data-edge-id="agents-to-repo" data-composition-points="1195,623;1080,623" data-composition-crossover="halo" data-composition-independent="true" d="M 1195 623 L 1080 623" class="a-default" data-animate="edge" style="--step:0" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1446 434 L 1446 484" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="planning-next-step" data-edge-to="agent-dispatch" data-edge-label="選型與查派工閘門" data-edge-key="1" data-edge-id="core-to-dispatch" data-composition-points="1446,434;1446,484" data-composition-crossover="halo" data-composition-independent="true" d="M 1446 434 L 1446 484" class="a-emphasis" data-animate="edge" style="--step:1" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1662.5 92 L 1662.5 156" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ops-audit" data-edge-to="daemon-supervisor" data-edge-label="對帳 ops 收據" data-edge-key="1" data-edge-id="audit-to-daemon" data-composition-points="1662.5,92;1662.5,156" data-composition-crossover="halo" data-composition-independent="true" d="M 1662.5 92 L 1662.5 156" class="a-dashed" data-animate="edge" style="--step:1" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1109 434 L 1109 484" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="planning-next-step" data-edge-to="harvest" data-edge-label="每輪收割已結束 job" data-edge-key="2" data-edge-id="core-to-harvest" data-composition-points="1109,434;1109,484" data-composition-crossover="halo" data-composition-independent="true" d="M 1109 434 L 1109 484" class="a-emphasis" data-animate="edge" style="--step:2" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 650 184 L 760 184" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="planning-next-step" data-edge-to="decision-judgment" data-edge-label="10 決策點" data-edge-key="2" data-edge-id="core-to-judgment" data-composition-points="650,184;760,184" data-composition-crossover="halo" data-composition-independent="true" d="M 650 184 L 760 184" class="a-security" data-animate="edge" style="--step:2" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1254.9 434 L 1254.9 484" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="planning-next-step" data-edge-to="merge-ship" data-edge-label="排入合併佇列與出貨" data-edge-key="3" data-edge-id="core-to-merge" data-composition-points="1254.9,434;1254.9,484" data-composition-crossover="halo" data-composition-independent="true" d="M 1254.9 434 L 1254.9 484" class="a-emphasis" data-animate="edge" style="--step:3" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 361 156 L 361 92" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="planning-next-step" data-edge-to="owner-intervention" data-edge-label="AskMainAgent ↔ thala decide" data-edge-key="3" data-edge-id="core-to-owner" data-composition-points="361,156;361,92" data-composition-crossover="halo" data-composition-independent="true" d="M 361 156 L 361 92" class="a-emphasis" data-animate="edge" style="--step:3" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:4">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1285 380 L 1285 314" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="planning-next-step" data-edge-to="state-audit" data-edge-label="讀 ClaimFacts／寫入決策與派工" data-edge-key="4" data-edge-id="core-to-state" data-composition-points="1285,380;1285,314" data-composition-crossover="halo" data-composition-independent="true" d="M 1285 380 L 1285 314" class="a-emphasis" data-animate="edge" style="--step:4" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 354.1 212 L 354.1 268" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="planning-next-step" data-edge-to="persona-skill" data-edge-label="3. 指派 Persona 與 required_skills" data-edge-key="4" data-edge-id="core-to-persona" data-composition-points="354.1,212;354.1,268" data-composition-crossover="halo" data-composition-independent="true" d="M 354.1 212 L 354.1 268" class="a-emphasis" data-animate="edge" style="--step:4" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:5">
-          <path data-graph-role="automatic-crossover-underlay" d="M 720 67 L 860 67" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="container-ops" data-edge-to="ops-audit" data-edge-label="變更先記雜湊鏈" data-edge-key="5" data-edge-id="ctl-to-audit" data-composition-points="720,67;860,67" data-composition-crossover="halo" data-composition-independent="true" d="M 720 67 L 860 67" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 289 212 L 289 268" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="planning-next-step" data-edge-to="child-split" data-edge-label="2a. CreateChildClaim 拆單／FanIn" data-edge-key="5" data-edge-id="core-to-split" data-composition-points="289,212;289,268" data-composition-crossover="halo" data-composition-independent="true" d="M 289 212 L 289 268" class="a-emphasis" data-animate="edge" style="--step:5" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:6">
-          <path data-graph-role="automatic-crossover-underlay" d="M 560 94 L 560 156" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="container-ops" data-edge-to="daemon-supervisor" data-edge-label="建置／升級／啟停容器" data-edge-key="6" data-edge-id="ctl-to-init" data-composition-points="560,94;560,156" data-composition-crossover="halo" data-composition-independent="true" d="M 560 94 L 560 156" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1505 66 L 1595 66" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="container-ops" data-edge-to="ops-audit" data-edge-label="變更先記鏈" data-edge-key="6" data-edge-id="ctl-to-audit" data-composition-points="1505,66;1595,66" data-composition-crossover="halo" data-composition-independent="true" d="M 1505 66 L 1595 66" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:7">
-          <path data-graph-role="automatic-crossover-underlay" d="M 354 156 L 354 94" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="daemon-supervisor" data-edge-to="github-forge" data-edge-label="排程抓 issue／PR 快照" data-edge-key="7" data-edge-id="daemon-to-github" data-composition-points="354,156;354,94" data-composition-crossover="halo" data-composition-independent="true" d="M 354 156 L 354 94" class="a-dashed" data-animate="edge" style="--step:7" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1407.5 92 L 1407.5 116 Q 1407.5 124 1415.5 124 L 1454.5 124 Q 1462.5 124 1462.5 132 L 1462.5 156" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="container-ops" data-edge-to="daemon-supervisor" data-edge-label="升級／退版／啟停容器" data-edge-key="7" data-edge-id="ctl-to-daemon" data-composition-points="1407.5,92;1407.5,124;1462.5,124;1462.5,156" data-composition-crossover="halo" data-composition-independent="true" d="M 1407.5 92 L 1407.5 116 Q 1407.5 124 1415.5 124 L 1454.5 124 Q 1462.5 124 1462.5 132 L 1462.5 156" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:8">
-          <path data-graph-role="automatic-crossover-underlay" d="M 395 210 L 395 260" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="daemon-supervisor" data-edge-to="job-isolation" data-edge-label="每輪啟動 Ready job 與回收租約" data-edge-key="8" data-edge-id="daemon-to-isolation" data-composition-points="395,210;395,260" data-composition-crossover="halo" data-composition-independent="true" d="M 395 210 L 395 260" class="a-emphasis" data-animate="edge" style="--step:8" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1462.5 212 L 1462.5 268" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="daemon-supervisor" data-edge-to="m5-envelope" data-edge-label="週期取樣、磁碟與閘門對帳" data-edge-key="8" data-edge-id="daemon-to-envelope" data-composition-points="1462.5,212;1462.5,268" data-composition-crossover="halo" data-composition-independent="true" d="M 1462.5 212 L 1462.5 268" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:9">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1570 538 L 1570 588" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="agent-dispatch" data-edge-to="m5-envelope" data-edge-label="查凍結／超限開閘門停派" data-edge-key="9" data-edge-id="dispatch-to-envelope" data-composition-points="1570,538;1570,588" data-composition-crossover="halo" data-composition-independent="true" d="M 1570 538 L 1570 588" class="a-security" data-animate="edge" style="--step:9" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1279 156 L 1279 92" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="daemon-supervisor" data-edge-to="github-forge" data-edge-label="排程抓 issue 快照" data-edge-key="9" data-edge-id="daemon-to-github" data-composition-points="1279,156;1279,92" data-composition-crossover="halo" data-composition-independent="true" d="M 1279 156 L 1279 92" class="a-dashed" data-animate="edge" style="--step:9" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:10">
-          <path data-graph-role="automatic-crossover-underlay" d="M 562.5 538 L 562.5 607 Q 562.5 615 570.5 615 L 860 615" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="review-gates" data-edge-to="managed-repo" data-edge-label="在隔離 worktree 跑驗證" data-edge-key="10" data-edge-id="gates-to-repo" data-composition-points="562.5,538;562.5,615;860,615" data-composition-crossover="halo" data-composition-independent="true" d="M 562.5 538 L 562.5 607 Q 562.5 615 570.5 615 L 860 615" class="a-default" data-animate="edge" style="--step:10" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 887.5 324 L 887.5 380" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="agent-dispatch" data-edge-to="state-audit" data-edge-label="4. 扣預留額度寫 ReadyJob" data-edge-key="10" data-edge-id="dispatch-to-state" data-composition-points="887.5,324;887.5,380" data-composition-crossover="halo" data-composition-independent="true" d="M 887.5 324 L 887.5 380" class="a-emphasis" data-animate="edge" style="--step:10" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:11">
-          <path data-graph-role="automatic-crossover-underlay" d="M 992.5 538 L 992.5 588" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="harvest" data-edge-to="managed-repo" data-edge-label="匯入 commit 與建 candidate" data-edge-key="11" data-edge-id="harvest-to-repo" data-composition-points="992.5,538;992.5,588" data-composition-crossover="halo" data-composition-independent="true" d="M 992.5 538 L 992.5 588" class="a-default" data-animate="edge" style="--step:11" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1195 296 L 1080 296" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="m5-envelope" data-edge-to="agent-dispatch" data-edge-label="閘門停派" data-edge-key="11" data-edge-id="envelope-to-dispatch" data-composition-points="1195,296;1080,296" data-composition-crossover="halo" data-composition-independent="true" d="M 1195 296 L 1080 296" class="a-security" data-animate="edge" style="--step:11" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:12">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1552.5 210 L 1552.5 260" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="work-intake" data-edge-to="state-audit" data-edge-label="交易寫入新 claim" data-edge-key="12" data-edge-id="intake-to-state" data-composition-points="1552.5,210;1552.5,260" data-composition-crossover="halo" data-composition-independent="true" d="M 1552.5 210 L 1552.5 260" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1462.5 324 L 1462.5 380" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="m5-envelope" data-edge-to="job-isolation" data-edge-label="閘門放行才准啟動 job" data-edge-key="12" data-edge-id="envelope-to-isolation" data-composition-points="1462.5,324;1462.5,380" data-composition-crossover="halo" data-composition-independent="true" d="M 1462.5 324 L 1462.5 380" class="a-security" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:13">
-          <path data-graph-role="automatic-crossover-underlay" d="M 997.5 210 L 997.5 260" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="owner-intervention" data-edge-to="state-audit" data-edge-label="寫入回答與簽核" data-edge-key="13" data-edge-id="intervene-to-state" data-composition-points="997.5,210;997.5,260" data-composition-crossover="halo" data-composition-independent="true" d="M 997.5 210 L 997.5 260" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 600 519 L 480 519" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="harvest" data-edge-to="merge-ship" data-edge-label="7. Gate 全過" data-edge-key="13" data-edge-id="harvest-to-merge" data-composition-points="600,519;480,519" data-composition-crossover="halo" data-composition-independent="true" d="M 600 519 L 480 519" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:14">
-          <path data-graph-role="automatic-crossover-underlay" d="M 720 287 L 860 287" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="job-isolation" data-edge-to="state-audit" data-edge-label="租約＋探針狀態" data-edge-key="14" data-edge-id="isolation-to-state" data-composition-points="720,287;860,287" data-composition-crossover="halo" data-composition-independent="true" d="M 720 287 L 860 287" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 840 546 L 840 596" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="harvest" data-edge-to="managed-repo" data-edge-label="驗包匯入 Candidate" data-edge-key="14" data-edge-id="harvest-to-repo" data-composition-points="840,546;840,596" data-composition-crossover="halo" data-composition-independent="true" d="M 840 546 L 840 596" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:15">
-          <path data-graph-role="automatic-crossover-underlay" d="M 395 314 L 395 380" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="job-isolation" data-edge-to="wrapper-sandbox" data-edge-label="探針通過後啟動 job-wrapper" data-edge-key="15" data-edge-id="isolation-to-wrapper" data-composition-points="395,314;395,380" data-composition-crossover="halo" data-composition-independent="true" d="M 395 314 L 395 380" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 840 492 L 840 434" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="harvest" data-edge-to="state-audit" data-edge-label="寫 Candidate／Evidence／結算 Budget" data-edge-key="15" data-edge-id="harvest-to-state" data-composition-points="840,492;840,434" data-composition-crossover="halo" data-composition-independent="true" d="M 840 492 L 840 434" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:16">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1277.5 538 L 1277.5 588" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="merge-ship" data-edge-to="managed-repo" data-edge-label="寫 ship ref 與 CAS 目標分支" data-edge-key="16" data-edge-id="merge-to-repo" data-composition-points="1277.5,538;1277.5,588" data-composition-crossover="halo" data-composition-independent="true" d="M 1277.5 538 L 1277.5 588" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 182.5 92 L 182.5 156" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="work-intake" data-edge-to="planning-next-step" data-edge-label="1. submit 送單寫入 /state 觸發推導" data-edge-key="16" data-edge-id="intake-to-core" data-composition-points="182.5,92;182.5,156" data-composition-crossover="halo" data-composition-independent="true" d="M 182.5 92 L 182.5 156" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:17">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1255.95 210 L 1255.95 260" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="status-monitor" data-edge-to="state-audit" data-edge-label="唯讀查詢進度" data-edge-key="17" data-edge-id="monitor-to-state" data-composition-points="1255.95,210;1255.95,260" data-composition-crossover="halo" data-composition-independent="true" d="M 1255.95 210 L 1255.95 260" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1462.5 434 L 1462.5 492" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="job-isolation" data-edge-to="wrapper-sandbox" data-edge-label="5b. 探針通過啟動 job-wrapper" data-edge-key="17" data-edge-id="isolation-to-wrapper" data-composition-points="1462.5,434;1462.5,492" data-composition-crossover="halo" data-composition-independent="true" d="M 1462.5 434 L 1462.5 492" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:18">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1545 94 L 1545 156" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="m5-host-trial" data-edge-to="work-intake" data-edge-label="安裝凍結／注入對照試跑" data-edge-key="18" data-edge-id="trial-to-intake" data-composition-points="1545,94;1545,156" data-composition-crossover="halo" data-composition-independent="true" d="M 1545 94 L 1545 156" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 920 212 L 920 268" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="decision-judgment" data-edge-to="agent-dispatch" data-edge-label="選模／成本決策與規則退路" data-edge-key="18" data-edge-id="judgment-to-dispatch" data-composition-points="920,212;920,268" data-composition-crossover="halo" data-composition-independent="true" d="M 920 212 L 920 268" class="a-security" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:19">
-          <path data-graph-role="automatic-crossover-underlay" d="M 369 434 L 369 484" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="wrapper-sandbox" data-edge-to="external-agents" data-edge-label="降權由 stdin 餵 prompt" data-edge-key="19" data-edge-id="wrapper-to-agents" data-composition-points="369,434;369,484" data-composition-crossover="halo" data-composition-independent="true" d="M 369 434 L 369 484" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 920 156 L 920 92" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="decision-judgment" data-edge-to="jev-shadow-proxy" data-edge-label="經 proxy 送 Shadow 旁路校正" data-edge-key="19" data-edge-id="judgment-to-jev" data-composition-points="920,156;920,92" data-composition-crossover="halo" data-composition-independent="true" d="M 920 156 L 920 92" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:20">
-          <path data-graph-role="automatic-crossover-underlay" d="M 421 434 L 421 484" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="wrapper-sandbox" data-edge-to="review-gates" data-edge-label="local/gate：跑測試閘門" data-edge-key="20" data-edge-id="wrapper-to-gates" data-composition-points="421,434;421,484" data-composition-crossover="halo" data-composition-independent="true" d="M 421 434 L 421 484" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 260 546 L 260 596" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="merge-ship" data-edge-to="managed-repo" data-edge-label="寫 ship ref 與 CAS 目標分支" data-edge-key="20" data-edge-id="merge-to-repo" data-composition-points="260,546;260,596" data-composition-crossover="halo" data-composition-independent="true" d="M 260 546 L 260 596" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:21">
-          <path data-graph-role="automatic-crossover-underlay" d="M 720 407 L 782 407 Q 790 407 790 415 L 790 503 Q 790 511 798 511 L 860 511" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="wrapper-sandbox" data-edge-to="harvest" data-edge-label="產出 terminal.json 供收割" data-edge-key="21" data-edge-id="wrapper-to-harvest" data-composition-points="720,407;790,407;790,511;860,511" data-composition-crossover="halo" data-composition-independent="true" d="M 720 407 L 782 407 Q 790 407 790 415 L 790 503 Q 790 511 798 511 L 860 511" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 260 492 L 260 434" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="merge-ship" data-edge-to="state-audit" data-edge-label="寫 MergeReceipt 結案" data-edge-key="21" data-edge-id="merge-to-state" data-composition-points="260,492;260,434" data-composition-crossover="halo" data-composition-independent="true" d="M 260 492 L 260 434" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:22">
+          <path data-graph-role="automatic-crossover-underlay" d="M 580 296 L 695 296" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="persona-skill" data-edge-to="agent-dispatch" data-edge-label="角色技能契約" data-edge-key="22" data-edge-id="persona-to-dispatch" data-composition-points="580,296;695,296" data-composition-crossover="halo" data-composition-independent="true" d="M 580 296 L 695 296" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:23">
+          <path data-graph-role="automatic-crossover-underlay" d="M 452.5 324 L 452.5 380" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="persona-skill" data-edge-to="state-audit" data-edge-label="存 SkillListSnapshot" data-edge-key="23" data-edge-id="persona-to-state" data-composition-points="452.5,324;452.5,380" data-composition-crossover="halo" data-composition-independent="true" d="M 452.5 324 L 452.5 380" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:24">
+          <path data-graph-role="automatic-crossover-underlay" d="M 172.5 324 L 172.5 380" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="child-split" data-edge-to="state-audit" data-edge-label="寫入子單與父 hold 預留" data-edge-key="24" data-edge-id="split-to-state" data-composition-points="172.5,324;172.5,380" data-composition-crossover="halo" data-composition-independent="true" d="M 172.5 324 L 172.5 380" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:25">
+          <path data-graph-role="automatic-crossover-underlay" d="M 1080 407 L 1195 407" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="state-audit" data-edge-to="job-isolation" data-edge-label="5. 領 ReadyJob" data-edge-key="25" data-edge-id="state-to-isolation" data-composition-points="1080,407;1195,407" data-composition-crossover="halo" data-composition-independent="true" d="M 1080 407 L 1195 407" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:26">
+          <path data-graph-role="automatic-crossover-underlay" d="M 1439 546 L 1439 596" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="wrapper-sandbox" data-edge-to="external-agents" data-edge-label="降權由 stdin 餵 prompt" data-edge-key="26" data-edge-id="wrapper-to-agents" data-composition-points="1439,546;1439,596" data-composition-crossover="halo" data-composition-independent="true" d="M 1439 546 L 1439 596" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:27">
+          <path data-graph-role="automatic-crossover-underlay" d="M 1486 546 L 1486 596" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="wrapper-sandbox" data-edge-to="review-gates" data-edge-label="local/gate 跑驗證" data-edge-key="27" data-edge-id="wrapper-to-gates" data-composition-points="1486,546;1486,596" data-composition-crossover="halo" data-composition-independent="true" d="M 1486 546 L 1486 596" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:28">
+          <path data-graph-role="automatic-crossover-underlay" d="M 1195 519 L 1080 519" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="wrapper-sandbox" data-edge-to="harvest" data-edge-label="6. terminal" data-edge-key="28" data-edge-id="wrapper-to-harvest" data-composition-points="1195,519;1080,519" data-composition-crossover="halo" data-composition-independent="true" d="M 1195 519 L 1080 519" class="a-emphasis" data-animate="edge" style="--step:12" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
 
         <!-- Components -->
-        <g id="node-agent-dispatch" data-node-id="agent-dispatch" data-node-label="3 Agent 選擇與派工" tabindex="0" role="button" aria-label="聚焦3 Agent 選擇與派工，依 stage 選模型、控額度預留與並行上限, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="依 stage 選模型、控額度預留與並行上限" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>3 Agent 選擇與派工 · 依 stage 選模型、控額度預留與並行上限 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="1430" y="484" width="280" height="54" rx="8" class="c-mask"/>
-          <rect x="1430" y="484" width="280" height="54" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1436 490) scale(0.6875)">
+        <g id="node-agent-dispatch" data-node-id="agent-dispatch" data-node-label="4 資源調派與額度控管" tabindex="0" role="button" aria-label="聚焦4 資源調派與額度控管，訂閱優先選模、週／5h 額度與 slot 預留、Budget 帳本與 pi API fallback, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="訂閱優先選模、週／5h 額度與 slot 預留、Budget 帳本與 pi API fallback" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>4 資源調派與額度控管 · 訂閱優先選模、週／5h 額度與 slot 預留、Budget 帳本與 pi API fallback · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="695" y="268" width="385" height="56" rx="8" class="c-mask"/>
+          <rect x="695" y="268" width="385" height="56" rx="8" class="c-backend" data-animate="node" style="--step:10" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(701 274) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1570" y="509" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">3 Agent 選擇與派工</text>
-        <text data-detail="context" x="1570" y="525" class="t-muted" font-size="9" text-anchor="middle">依 stage 選模型、控額度預留與並行上限</text>
+          <text data-node-label="" data-detail-anchor="" x="887.5" y="294" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">4 資源調派與額度控管</text>
+        <text data-detail="context" x="887.5" y="310" class="t-muted" font-size="9" text-anchor="middle">訂閱優先選模、週／5h 額度與 slot 預留、Budget 帳本與 pi API fallback</text>
         </g>
 
-        <g id="node-container-ops" data-node-id="container-ops" data-node-label="9 容器營運與升級" tabindex="0" role="button" aria-label="聚焦9 容器營運與升級，thala-ctl 管理映像建置、升級退版與容器啟停, 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="thala-ctl 管理映像建置、升級退版與容器啟停" data-node-context="容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）">
-          <title>9 容器營運與升級 · thala-ctl 管理映像建置、升級退版與容器啟停 · 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）</title>
-          <rect x="400" y="40" width="320" height="54" rx="8" class="c-mask"/>
-          <rect x="400" y="40" width="320" height="54" rx="8" class="c-frontend" data-animate="node" style="--step:5" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(406 46) scale(0.6875)">
+        <g id="node-child-split" data-node-id="child-split" data-node-label="2a 單拆分（Child Claim）" tabindex="0" role="button" aria-label="聚焦2a 單拆分（Child Claim），拆 &lt;parent&gt;+&lt;name&gt;（深度≤1、父 hold）完工 FanIn, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="拆 &lt;parent&gt;+&lt;name&gt;（深度≤1、父 hold）完工 FanIn" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>2a 單拆分（Child Claim） · 拆 &lt;parent&gt;+&lt;name&gt;（深度≤1、父 hold）完工 FanIn · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="40" y="268" width="265" height="56" rx="8" class="c-mask"/>
+          <rect x="40" y="268" width="265" height="56" rx="8" class="c-backend" data-animate="node" style="--step:6" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(46 274) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="172.5" y="294" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">2a 單拆分（Child Claim）</text>
+        <text data-detail="context" x="172.5" y="310" class="t-muted" font-size="9" text-anchor="middle">拆 &lt;parent&gt;+&lt;name&gt;（深度≤1、父 hold）完工 FanIn</text>
+        </g>
+
+        <g id="node-container-ops" data-node-id="container-ops" data-node-label="容器營運與 M5（Host）" tabindex="0" role="button" aria-label="聚焦容器營運與 M5（Host），thala-ctl 升級、外連擷取與定稿, 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="thala-ctl 升級、外連擷取與定稿" data-node-context="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <title>容器營運與 M5（Host） · thala-ctl 升級、外連擷取與定稿 · 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</title>
+          <rect x="1310" y="40" width="195" height="52" rx="8" class="c-mask"/>
+          <rect x="1310" y="40" width="195" height="52" rx="8" class="c-frontend" data-animate="node" style="--step:6" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(1316 46) scale(0.6875)">
             <rect x="2" y="3" width="12" height="10" rx="2"/>
             <path d="M2 6.5h12"/>
             <circle cx="4.1" cy="4.8" r=".7" class="sigil-fill"/>
             <circle cx="6.3" cy="4.8" r=".7" class="sigil-fill"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="560" y="65" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">9 容器營運與升級</text>
-        <text data-detail="context" x="560" y="81" class="t-muted" font-size="9" text-anchor="middle">thala-ctl 管理映像建置、升級退版與容器啟停</text>
+          <text data-node-label="" data-detail-anchor="" x="1407.5" y="64" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">容器營運與 M5（Host）</text>
+        <text data-detail="context" x="1407.5" y="80" class="t-muted" font-size="9" text-anchor="middle">thala-ctl 升級、外連擷取與定稿</text>
         </g>
 
-        <g id="node-daemon-supervisor" data-node-id="daemon-supervisor" data-node-label="9 容器內監督與重啟恢復" tabindex="0" role="button" aria-label="聚焦9 容器內監督與重啟恢復，thala-init 與 thala-daemon 負責程序監督、重啟清場、磁碟守衛與啟動 job, 容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="thala-init 與 thala-daemon 負責程序監督、重啟清場、磁碟守衛與啟動 job" data-node-context="容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）">
-          <title>9 容器內監督與重啟恢復 · thala-init 與 thala-daemon 負責程序監督、重啟清場、磁碟守衛與啟動 job · 容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）</title>
-          <rect x="70" y="156" width="650" height="54" rx="8" class="c-mask"/>
-          <rect x="70" y="156" width="650" height="54" rx="8" class="c-backend" data-animate="node" style="--step:7" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(76 162) scale(0.6875)">
+        <g id="node-daemon-supervisor" data-node-id="daemon-supervisor" data-node-label="容器監督、重啟恢復與磁碟守衛" tabindex="0" role="button" aria-label="聚焦容器監督、重啟恢復與磁碟守衛，thala-init＋thala-daemon（root）：監督 Core／proxy、重啟清場與排程維護, 容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="thala-init＋thala-daemon（root）：監督 Core／proxy、重啟清場與排程維護" data-node-context="容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）">
+          <title>容器監督、重啟恢復與磁碟守衛 · thala-init＋thala-daemon（root）：監督 Core／proxy、重啟清場與排程維護 · 容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）</title>
+          <rect x="1195" y="156" width="535" height="56" rx="8" class="c-mask"/>
+          <rect x="1195" y="156" width="535" height="56" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1201 162) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="395" y="181" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">9 容器內監督與重啟恢復</text>
-        <text data-detail="context" x="395" y="197" class="t-muted" font-size="9" text-anchor="middle">thala-init 與 thala-daemon 負責程序監督、重啟清場、磁碟守衛與啟動 job</text>
+          <text data-node-label="" data-detail-anchor="" x="1462.5" y="182" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">容器監督、重啟恢復與磁碟守衛</text>
+        <text data-detail="context" x="1462.5" y="198" class="t-muted" font-size="9" text-anchor="middle">thala-init＋thala-daemon（root）：監督 Core／proxy、重啟清場與排程維護</text>
         </g>
 
-        <g id="node-external-agents" data-node-id="external-agents" data-node-label="11 外部 Agent CLI 整合" tabindex="0" role="button" aria-label="聚焦11 外部 Agent CLI 整合，收納 claude／codex／copilot／pi／agy, 容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" aria-pressed="false" data-node-kind="external" data-node-sublabel="收納 claude／codex／copilot／pi／agy" data-node-context="容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
-          <title>11 外部 Agent CLI 整合 · 收納 claude／codex／copilot／pi／agy · 容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</title>
-          <rect x="70" y="484" width="315" height="54" rx="8" class="c-mask"/>
-          <rect x="70" y="484" width="315" height="54" rx="8" class="c-external" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(76 490) scale(0.6875)">
+        <g id="node-decision-judgment" data-node-id="decision-judgment" data-node-label="2b Decision 模型（Judgment 層）" tabindex="0" role="button" aria-label="聚焦2b Decision 模型（Judgment 層），10 決策點：授權採納／4 點規則退路／問 Owner, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="security" data-node-sublabel="10 決策點：授權採納／4 點規則退路／問 Owner" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>2b Decision 模型（Judgment 層） · 10 決策點：授權採納／4 點規則退路／問 Owner · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="760" y="156" width="320" height="56" rx="8" class="c-mask"/>
+          <rect x="760" y="156" width="320" height="56" rx="8" class="c-security" data-animate="node" style="--step:3" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(766 162) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="920" y="182" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">2b Decision 模型（Judgment 層）</text>
+        <text data-detail="context" x="920" y="198" class="t-muted" font-size="9" text-anchor="middle">10 決策點：授權採納／4 點規則退路／問 Owner</text>
+        </g>
+
+        <g id="node-external-agents" data-node-id="external-agents" data-node-label="5 家 Agent CLI" tabindex="0" role="button" aria-label="聚焦5 家 Agent CLI，claude／codex／copilot／pi／agy, 容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" aria-pressed="false" data-node-kind="external" data-node-sublabel="claude／codex／copilot／pi／agy" data-node-context="容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
+          <title>5 家 Agent CLI · claude／codex／copilot／pi／agy · 容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</title>
+          <rect x="1195" y="596" width="260" height="54" rx="8" class="c-mask"/>
+          <rect x="1195" y="596" width="260" height="54" rx="8" class="c-external" data-animate="node" style="--step:0" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(1201 602) scale(0.6875)">
             <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
             <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="227.5" y="509" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">11 外部 Agent CLI 整合</text>
-        <text data-detail="context" x="227.5" y="525" class="t-muted" font-size="9" text-anchor="middle">收納 claude／codex／copilot／pi／agy</text>
+          <text data-node-label="" data-detail-anchor="" x="1325" y="621" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">5 家 Agent CLI</text>
+        <text data-detail="context" x="1325" y="637" class="t-muted" font-size="9" text-anchor="middle">claude／codex／copilot／pi／agy</text>
         </g>
 
-        <g id="node-github-forge" data-node-id="github-forge" data-node-label="11 GitHub Forge 同步" tabindex="0" role="button" aria-label="聚焦11 GitHub Forge 同步，以專屬 forge UID 呼叫 gh api 抓遠端快照, 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）" aria-pressed="false" data-node-kind="external" data-node-sublabel="以專屬 forge UID 呼叫 gh api 抓遠端快照" data-node-context="容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）">
-          <title>11 GitHub Forge 同步 · 以專屬 forge UID 呼叫 gh api 抓遠端快照 · 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）</title>
-          <rect x="70" y="40" width="300" height="54" rx="8" class="c-mask"/>
-          <rect x="70" y="40" width="300" height="54" rx="8" class="c-external" data-animate="node" style="--step:8" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(76 46) scale(0.6875)">
+        <g id="node-github-forge" data-node-id="github-forge" data-node-label="GitHub Forge" tabindex="0" role="button" aria-label="聚焦GitHub Forge，forge UID 唯讀抓快照, 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" aria-pressed="false" data-node-kind="external" data-node-sublabel="forge UID 唯讀抓快照" data-node-context="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <title>GitHub Forge · forge UID 唯讀抓快照 · 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</title>
+          <rect x="1100" y="40" width="195" height="52" rx="8" class="c-mask"/>
+          <rect x="1100" y="40" width="195" height="52" rx="8" class="c-external" data-animate="node" style="--step:10" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(1106 46) scale(0.6875)">
             <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
             <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="220" y="65" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">11 GitHub Forge 同步</text>
-        <text data-detail="context" x="220" y="81" class="t-muted" font-size="9" text-anchor="middle">以專屬 forge UID 呼叫 gh api 抓遠端快照</text>
+          <text data-node-label="" data-detail-anchor="" x="1197.5" y="64" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">GitHub Forge</text>
+        <text data-detail="context" x="1197.5" y="80" class="t-muted" font-size="9" text-anchor="middle">forge UID 唯讀抓快照</text>
         </g>
 
-        <g id="node-harvest" data-node-id="harvest" data-node-label="工作成果收割" tabindex="0" role="button" aria-label="聚焦工作成果收割，讀 terminal.json 轉成 evidence 與 candidate, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="讀 terminal.json 轉成 evidence 與 candidate" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>工作成果收割 · 讀 terminal.json 轉成 evidence 與 candidate · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="860" y="484" width="265" height="54" rx="8" class="c-mask"/>
-          <rect x="860" y="484" width="265" height="54" rx="8" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(866 490) scale(0.6875)">
+        <g id="node-harvest" data-node-id="harvest" data-node-label="6 成果收割、獨立審查與額度結算" tabindex="0" role="button" aria-label="聚焦6 成果收割、獨立審查與額度結算，讀 terminal.json 隔離匯入 Candidate、收測試／獨立審查 Evidence、結算 Budget, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="讀 terminal.json 隔離匯入 Candidate、收測試／獨立審查 Evidence、結算 Budget" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>6 成果收割、獨立審查與額度結算 · 讀 terminal.json 隔離匯入 Candidate、收測試／獨立審查 Evidence、結算 Budget · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="600" y="492" width="480" height="54" rx="8" class="c-mask"/>
+          <rect x="600" y="492" width="480" height="54" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(606 498) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="992.5" y="509" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">工作成果收割</text>
-        <text data-detail="context" x="992.5" y="525" class="t-muted" font-size="9" text-anchor="middle">讀 terminal.json 轉成 evidence 與 candidate</text>
+          <text data-node-label="" data-detail-anchor="" x="840" y="517" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">6 成果收割、獨立審查與額度結算</text>
+        <text data-detail="context" x="840" y="533" class="t-muted" font-size="9" text-anchor="middle">讀 terminal.json 隔離匯入 Candidate、收測試／獨立審查 Evidence、結算 Budget</text>
         </g>
 
-        <g id="node-job-isolation" data-node-id="job-isolation" data-node-label="4 Job 執行與隔離" tabindex="0" role="button" aria-label="聚焦4 Job 執行與隔離，配置獨立 persona UID、執行 6 項隔離探針、注入短效憑證並在結束時撤銷, 容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）" aria-pressed="false" data-node-kind="security" data-node-sublabel="配置獨立 persona UID、執行 6 項隔離探針、注入短效憑證並在結束時撤銷" data-node-context="容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）">
-          <title>4 Job 執行與隔離 · 配置獨立 persona UID、執行 6 項隔離探針、注入短效憑證並在結束時撤銷 · 容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）</title>
-          <rect x="70" y="260" width="650" height="54" rx="8" class="c-mask"/>
-          <rect x="70" y="260" width="650" height="54" rx="8" class="c-security" data-animate="node" style="--step:9" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(76 266) scale(0.6875)">
+        <g id="node-jev-shadow-proxy" data-node-id="jev-shadow-proxy" data-node-label="外部 JEV（Shadow 旁路）" tabindex="0" role="button" aria-label="聚焦外部 JEV（Shadow 旁路），api.typesafe.ai:443｜僅作旁路校正非權威, 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" aria-pressed="false" data-node-kind="external" data-node-sublabel="api.typesafe.ai:443｜僅作旁路校正非權威" data-node-context="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <title>外部 JEV（Shadow 旁路） · api.typesafe.ai:443｜僅作旁路校正非權威 · 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</title>
+          <rect x="760" y="40" width="320" height="52" rx="8" class="c-mask"/>
+          <rect x="760" y="40" width="320" height="52" rx="8" class="c-external" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(766 46) scale(0.6875)">
+            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
+            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="920" y="64" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">外部 JEV（Shadow 旁路）</text>
+        <text data-detail="context" x="920" y="80" class="t-muted" font-size="9" text-anchor="middle">api.typesafe.ai:443｜僅作旁路校正非權威</text>
+        </g>
+
+        <g id="node-job-isolation" data-node-id="job-isolation" data-node-label="5 隔離啟動（UID 池＋憑證＋探針）" tabindex="0" role="button" aria-label="聚焦5 隔離啟動（UID 池＋憑證＋探針），依 Persona 租獨立 UID（測試走無網路池）、建 worktree、注入短效憑證、跑隔離探針, 容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）" aria-pressed="false" data-node-kind="security" data-node-sublabel="依 Persona 租獨立 UID（測試走無網路池）、建 worktree、注入短效憑證、跑隔離探針" data-node-context="容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）">
+          <title>5 隔離啟動（UID 池＋憑證＋探針） · 依 Persona 租獨立 UID（測試走無網路池）、建 worktree、注入短效憑證、跑隔離探針 · 容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）</title>
+          <rect x="1195" y="380" width="535" height="54" rx="8" class="c-mask"/>
+          <rect x="1195" y="380" width="535" height="54" rx="8" class="c-security" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(1201 386) scale(0.6875)">
             <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
             <path d="m5.8 8 1.5 1.5 3-3"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="395" y="285" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">4 Job 執行與隔離</text>
-        <text data-detail="context" x="395" y="301" class="t-muted" font-size="9" text-anchor="middle">配置獨立 persona UID、執行 6 項隔離探針、注入短效憑證並在結束時撤銷</text>
+          <text data-node-label="" data-detail-anchor="" x="1462.5" y="405" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">5 隔離啟動（UID 池＋憑證＋探針）</text>
+        <text data-detail="context" x="1462.5" y="421" class="t-muted" font-size="9" text-anchor="middle">依 Persona 租獨立 UID（測試走無網路池）、建 worktree、注入短效憑證、跑隔離探針</text>
         </g>
 
-        <g id="node-m5-envelope" data-node-id="m5-envelope" data-node-label="8 量測凍結與試跑包絡" tabindex="0" role="button" aria-label="聚焦8 量測凍結與試跑包絡，強制唯一 active 凍結、取樣外連並在超限時停派, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="security" data-node-sublabel="強制唯一 active 凍結、取樣外連並在超限時停派" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>8 量測凍結與試跑包絡 · 強制唯一 active 凍結、取樣外連並在超限時停派 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="1430" y="588" width="280" height="54" rx="8" class="c-mask"/>
-          <rect x="1430" y="588" width="280" height="54" rx="8" class="c-security" data-animate="node" style="--step:10" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(1436 594) scale(0.6875)">
+        <g id="node-m5-envelope" data-node-id="m5-envelope" data-node-label="M5 量測凍結、試跑包絡與派工閘門" tabindex="0" role="button" aria-label="聚焦M5 量測凍結、試跑包絡與派工閘門，唯一 active 凍結、/proc/net 取樣對帳、超限自動開閘（Drain／IntakeClosed）, 容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）" aria-pressed="false" data-node-kind="security" data-node-sublabel="唯一 active 凍結、/proc/net 取樣對帳、超限自動開閘（Drain／IntakeClosed）" data-node-context="容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）">
+          <title>M5 量測凍結、試跑包絡與派工閘門 · 唯一 active 凍結、/proc/net 取樣對帳、超限自動開閘（Drain／IntakeClosed） · 容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）</title>
+          <rect x="1195" y="268" width="535" height="56" rx="8" class="c-mask"/>
+          <rect x="1195" y="268" width="535" height="56" rx="8" class="c-security" data-animate="node" style="--step:9" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(1201 274) scale(0.6875)">
             <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
             <path d="m5.8 8 1.5 1.5 3-3"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1570" y="613" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">8 量測凍結與試跑包絡</text>
-        <text data-detail="context" x="1570" y="629" class="t-muted" font-size="9" text-anchor="middle">強制唯一 active 凍結、取樣外連並在超限時停派</text>
+          <text data-node-label="" data-detail-anchor="" x="1462.5" y="294" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">M5 量測凍結、試跑包絡與派工閘門</text>
+        <text data-detail="context" x="1462.5" y="310" class="t-muted" font-size="9" text-anchor="middle">唯一 active 凍結、/proc/net 取樣對帳、超限自動開閘（Drain／IntakeClosed）</text>
         </g>
 
-        <g id="node-m5-host-trial" data-node-id="m5-host-trial" data-node-label="8 量測與試跑（Host）" tabindex="0" role="button" aria-label="聚焦8 量測與試跑（Host），試跑驅動、外連擷取（tshark）與報表定稿, 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）" aria-pressed="false" data-node-kind="security" data-node-sublabel="試跑驅動、外連擷取（tshark）與報表定稿" data-node-context="容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）">
-          <title>8 量測與試跑（Host） · 試跑驅動、外連擷取（tshark）與報表定稿 · 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）</title>
-          <rect x="1380" y="40" width="330" height="54" rx="8" class="c-mask"/>
-          <rect x="1380" y="40" width="330" height="54" rx="8" class="c-security" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(1386 46) scale(0.6875)">
-            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
-            <path d="m5.8 8 1.5 1.5 3-3"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="1545" y="65" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">8 量測與試跑（Host）</text>
-        <text data-detail="context" x="1545" y="81" class="t-muted" font-size="9" text-anchor="middle">試跑驅動、外連擷取（tshark）與報表定稿</text>
-        </g>
-
-        <g id="node-managed-repo" data-node-id="managed-repo" data-node-label="6 受管 Git 儲存庫與 Worktree" tabindex="0" role="button" aria-label="聚焦6 受管 Git 儲存庫與 Worktree，管理 /git 裸倉庫、candidate／ship ref 與 /claim 隔離 worktree, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="database" data-node-sublabel="管理 /git 裸倉庫、candidate／ship ref 與 /claim 隔離 worktree" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>6 受管 Git 儲存庫與 Worktree · 管理 /git 裸倉庫、candidate／ship ref 與 /claim 隔離 worktree · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="860" y="588" width="550" height="54" rx="8" class="c-mask"/>
-          <rect x="860" y="588" width="550" height="54" rx="8" class="c-database" data-animate="node" style="--step:11" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(866 594) scale(0.6875)">
+        <g id="node-managed-repo" data-node-id="managed-repo" data-node-label="受管 Git 儲存庫與隔離 Worktree（/git＋/claim）" tabindex="0" role="button" aria-label="聚焦受管 Git 儲存庫與隔離 Worktree（/git＋/claim），/git 裸倉庫存 candidate／refs/thala/ship/* 與目標分支｜/claim 供每 attempt 獨立 worktree 與私有物件目錄, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="database" data-node-sublabel="/git 裸倉庫存 candidate／refs/thala/ship/* 與目標分支｜/claim 供每 attempt 獨立 worktree 與私有物件目錄" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>受管 Git 儲存庫與隔離 Worktree（/git＋/claim） · /git 裸倉庫存 candidate／refs/thala/ship/* 與目標分支｜/claim 供每 attempt 獨立 worktree 與私有物件目錄 · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="40" y="596" width="1040" height="54" rx="8" class="c-mask"/>
+          <rect x="40" y="596" width="1040" height="54" rx="8" class="c-database" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(46 602) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1135" y="613" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">6 受管 Git 儲存庫與 Worktree</text>
-        <text data-detail="context" x="1135" y="629" class="t-muted" font-size="9" text-anchor="middle">管理 /git 裸倉庫、candidate／ship ref 與 /claim 隔離 worktree</text>
+          <text data-node-label="" data-detail-anchor="" x="560" y="621" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">受管 Git 儲存庫與隔離 Worktree（/git＋/claim）</text>
+        <text data-detail="context" x="560" y="637" class="t-muted" font-size="9" text-anchor="middle">/git 裸倉庫存 candidate／refs/thala/ship/* 與目標分支｜/claim 供每 attempt 獨立 worktree 與私有物件目錄</text>
         </g>
 
-        <g id="node-merge-ship" data-node-id="merge-ship" data-node-label="6 合併與出貨" tabindex="0" role="button" aria-label="聚焦6 合併與出貨，排入 merge queue、驗 FinalApproval 並出貨, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="排入 merge queue、驗 FinalApproval 並出貨" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>6 合併與出貨 · 排入 merge queue、驗 FinalApproval 並出貨 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="1145" y="484" width="265" height="54" rx="8" class="c-mask"/>
-          <rect x="1145" y="484" width="265" height="54" rx="8" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1151 490) scale(0.6875)">
+        <g id="node-merge-ship" data-node-id="merge-ship" data-node-label="7 合併佇列、最終簽核與出貨" tabindex="0" role="button" aria-label="聚焦7 合併佇列、最終簽核與出貨，集齊 Gate 進 FIFO MergeQueue、FinalApproval 建 ShipCandidate、CAS 合併出貨, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="集齊 Gate 進 FIFO MergeQueue、FinalApproval 建 ShipCandidate、CAS 合併出貨" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>7 合併佇列、最終簽核與出貨 · 集齊 Gate 進 FIFO MergeQueue、FinalApproval 建 ShipCandidate、CAS 合併出貨 · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="40" y="492" width="440" height="54" rx="8" class="c-mask"/>
+          <rect x="40" y="492" width="440" height="54" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(46 498) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1277.5" y="509" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">6 合併與出貨</text>
-        <text data-detail="context" x="1277.5" y="525" class="t-muted" font-size="9" text-anchor="middle">排入 merge queue、驗 FinalApproval 並出貨</text>
+          <text data-node-label="" data-detail-anchor="" x="260" y="517" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">7 合併佇列、最終簽核與出貨</text>
+        <text data-detail="context" x="260" y="533" class="t-muted" font-size="9" text-anchor="middle">集齊 Gate 進 FIFO MergeQueue、FinalApproval 建 ShipCandidate、CAS 合併出貨</text>
         </g>
 
-        <g id="node-ops-audit" data-node-id="ops-audit" data-node-label="操作稽核雜湊鏈" tabindex="0" role="button" aria-label="聚焦操作稽核雜湊鏈，ops.jsonl 記容器變更與 owner 介入收據, 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）" aria-pressed="false" data-node-kind="database" data-node-sublabel="ops.jsonl 記容器變更與 owner 介入收據" data-node-context="容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）">
-          <title>操作稽核雜湊鏈 · ops.jsonl 記容器變更與 owner 介入收據 · 容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）</title>
-          <rect x="860" y="40" width="320" height="54" rx="8" class="c-mask"/>
-          <rect x="860" y="40" width="320" height="54" rx="8" class="c-database" data-animate="node" style="--step:0" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(866 46) scale(0.6875)">
+        <g id="node-ops-audit" data-node-id="ops-audit" data-node-label="操作稽核雜湊鏈" tabindex="0" role="button" aria-label="聚焦操作稽核雜湊鏈，ops.jsonl 收據鏈, 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" aria-pressed="false" data-node-kind="database" data-node-sublabel="ops.jsonl 收據鏈" data-node-context="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <title>操作稽核雜湊鏈 · ops.jsonl 收據鏈 · 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</title>
+          <rect x="1595" y="40" width="135" height="52" rx="8" class="c-mask"/>
+          <rect x="1595" y="40" width="135" height="52" rx="8" class="c-database" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(1601 46) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1020" y="65" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">操作稽核雜湊鏈</text>
-        <text data-detail="context" x="1020" y="81" class="t-muted" font-size="9" text-anchor="middle">ops.jsonl 記容器變更與 owner 介入收據</text>
+          <text data-node-label="" data-detail-anchor="" x="1662.5" y="64" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">操作稽核雜湊鏈</text>
+        <text data-detail="context" x="1662.5" y="80" class="t-muted" font-size="9" text-anchor="middle">ops.jsonl 收據鏈</text>
         </g>
 
-        <g id="node-owner-intervention" data-node-id="owner-intervention" data-node-label="7 Owner 介入與簽核" tabindex="0" role="button" aria-label="聚焦7 Owner 介入與簽核，回答提問、選方案、FinalApproval 與解卡, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="回答提問、選方案、FinalApproval 與解卡" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>7 Owner 介入與簽核 · 回答提問、選方案、FinalApproval 與解卡 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="860" y="156" width="275" height="54" rx="8" class="c-mask"/>
-          <rect x="860" y="156" width="275" height="54" rx="8" class="c-frontend" data-animate="node" style="--step:1" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(866 162) scale(0.6875)">
+        <g id="node-owner-intervention" data-node-id="owner-intervention" data-node-label="Owner 裁決與簽核" tabindex="0" role="button" aria-label="聚焦Owner 裁決與簽核，thala decide：選方案、解卡與 FinalApproval, 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="thala decide：選方案、解卡與 FinalApproval" data-node-context="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <title>Owner 裁決與簽核 · thala decide：選方案、解卡與 FinalApproval · 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</title>
+          <rect x="345" y="40" width="305" height="52" rx="8" class="c-mask"/>
+          <rect x="345" y="40" width="305" height="52" rx="8" class="c-frontend" data-animate="node" style="--step:4" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(351 46) scale(0.6875)">
             <rect x="2" y="3" width="12" height="10" rx="2"/>
             <path d="M2 6.5h12"/>
             <circle cx="4.1" cy="4.8" r=".7" class="sigil-fill"/>
             <circle cx="6.3" cy="4.8" r=".7" class="sigil-fill"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="997.5" y="181" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">7 Owner 介入與簽核</text>
-        <text data-detail="context" x="997.5" y="197" class="t-muted" font-size="9" text-anchor="middle">回答提問、選方案、FinalApproval 與解卡</text>
+          <text data-node-label="" data-detail-anchor="" x="497.5" y="64" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Owner 裁決與簽核</text>
+        <text data-detail="context" x="497.5" y="80" class="t-muted" font-size="9" text-anchor="middle">thala decide：選方案、解卡與 FinalApproval</text>
         </g>
 
-        <g id="node-planning-next-step" data-node-id="planning-next-step" data-node-label="2 規劃與下一步決策（Core Loop）" tabindex="0" role="button" aria-label="聚焦2 規劃與下一步決策（Core Loop），每輪從 ClaimFacts 純函數推導 NextStep：決定規劃、實作、審查、合併或等待 owner 介入, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="每輪從 ClaimFacts 純函數推導 NextStep：決定規劃、實作、審查、合併或等待 owner 介入" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>2 規劃與下一步決策（Core Loop） · 每輪從 ClaimFacts 純函數推導 NextStep：決定規劃、實作、審查、合併或等待 owner 介入 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="860" y="380" width="850" height="54" rx="8" class="c-mask"/>
-          <rect x="860" y="380" width="850" height="54" rx="8" class="c-backend" data-animate="node" style="--step:1" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(866 386) scale(0.6875)">
+        <g id="node-persona-skill" data-node-id="persona-skill" data-node-label="3 Persona × Skill 組合" tabindex="0" role="button" aria-label="聚焦3 Persona × Skill 組合，Planner／Builder／Reviewer＋Skill 雜湊物化, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="Planner／Builder／Reviewer＋Skill 雜湊物化" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>3 Persona × Skill 組合 · Planner／Builder／Reviewer＋Skill 雜湊物化 · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="325" y="268" width="255" height="56" rx="8" class="c-mask"/>
+          <rect x="325" y="268" width="255" height="56" rx="8" class="c-backend" data-animate="node" style="--step:5" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(331 274) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1285" y="405" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">2 規劃與下一步決策（Core Loop）</text>
-        <text data-detail="context" x="1285" y="421" class="t-muted" font-size="9" text-anchor="middle">每輪從 ClaimFacts 純函數推導 NextStep：決定規劃、實作、審查、合併或等待 owner 介入</text>
+          <text data-node-label="" data-detail-anchor="" x="452.5" y="294" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">3 Persona × Skill 組合</text>
+        <text data-detail="context" x="452.5" y="310" class="t-muted" font-size="9" text-anchor="middle">Planner／Builder／Reviewer＋Skill 雜湊物化</text>
         </g>
 
-        <g id="node-review-gates" data-node-id="review-gates" data-node-label="5 審查與測試閘門" tabindex="0" role="button" aria-label="聚焦5 審查與測試閘門，以無網路無憑證測試 UID 跑 .thala/gates, 容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="以無網路無憑證測試 UID 跑 .thala/gates" data-node-context="容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
-          <title>5 審查與測試閘門 · 以無網路無憑證測試 UID 跑 .thala/gates · 容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</title>
-          <rect x="405" y="484" width="315" height="54" rx="8" class="c-mask"/>
-          <rect x="405" y="484" width="315" height="54" rx="8" class="c-backend" data-animate="node" style="--step:10" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(411 490) scale(0.6875)">
+        <g id="node-planning-next-step" data-node-id="planning-next-step" data-node-label="2 Core 決策與六大 Workflow（Core Loop）" tabindex="0" role="button" aria-label="聚焦2 Core 決策與六大 Workflow（Core Loop），依 6 大 workflow（Satisfy／Classify／Multi／CrossVal／GenSelect／Tournament）純函數推導下一步, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="依 6 大 workflow（Satisfy／Classify／Multi／CrossVal／GenSelect／Tournament）純函數推導下一步" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>2 Core 決策與六大 Workflow（Core Loop） · 依 6 大 workflow（Satisfy／Classify／Multi／CrossVal／GenSelect／Tournament）純函數推導下一步 · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="40" y="156" width="610" height="56" rx="8" class="c-mask"/>
+          <rect x="40" y="156" width="610" height="56" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(46 162) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="562.5" y="509" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">5 審查與測試閘門</text>
-        <text data-detail="context" x="562.5" y="525" class="t-muted" font-size="9" text-anchor="middle">以無網路無憑證測試 UID 跑 .thala/gates</text>
+          <text data-node-label="" data-detail-anchor="" x="345" y="182" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">2 Core 決策與六大 Workflow（Core Loop）</text>
+        <text data-detail="context" x="345" y="198" class="t-muted" font-size="9" text-anchor="middle">依 6 大 workflow（Satisfy／Classify／Multi／CrossVal／GenSelect／Tournament）純函數推導下一步</text>
         </g>
 
-        <g id="node-state-audit" data-node-id="state-audit" data-node-label="10 狀態與稽核（SQLite /state）" tabindex="0" role="button" aria-label="聚焦10 狀態與稽核（SQLite /state），單一狀態權威：WAL＋IMMEDIATE 交易寫入、載入 ClaimFacts 與只增不改稽核事件, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="database" data-node-sublabel="單一狀態權威：WAL＋IMMEDIATE 交易寫入、載入 ClaimFacts 與只增不改稽核事件" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>10 狀態與稽核（SQLite /state） · 單一狀態權威：WAL＋IMMEDIATE 交易寫入、載入 ClaimFacts 與只增不改稽核事件 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="860" y="260" width="850" height="54" rx="8" class="c-mask"/>
-          <rect x="860" y="260" width="850" height="54" rx="8" class="c-database" data-animate="node" style="--step:5" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(866 266) scale(0.6875)">
+        <g id="node-review-gates" data-node-id="review-gates" data-node-label="本地測試閘門" tabindex="0" role="button" aria-label="聚焦本地測試閘門，無網路測試 UID 跑 .thala/gates, 容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="無網路測試 UID 跑 .thala/gates" data-node-context="容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
+          <title>本地測試閘門 · 無網路測試 UID 跑 .thala/gates · 容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</title>
+          <rect x="1470" y="596" width="260" height="54" rx="8" class="c-mask"/>
+          <rect x="1470" y="596" width="260" height="54" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1476 602) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="1600" y="621" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">本地測試閘門</text>
+        <text data-detail="context" x="1600" y="637" class="t-muted" font-size="9" text-anchor="middle">無網路測試 UID 跑 .thala/gates</text>
+        </g>
+
+        <g id="node-state-audit" data-node-id="state-audit" data-node-label="SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor）" tabindex="0" role="button" aria-label="聚焦SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor），WAL＋IMMEDIATE 交易＋不可變事件＋StateWitness 見證｜存 Claim／Plan／Budget／ReadyJob／Evidence／Judgment, 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）" aria-pressed="false" data-node-kind="database" data-node-sublabel="WAL＋IMMEDIATE 交易＋不可變事件＋StateWitness 見證｜存 Claim／Plan／Budget／ReadyJob／Evidence／Judgment" data-node-context="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <title>SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor） · WAL＋IMMEDIATE 交易＋不可變事件＋StateWitness 見證｜存 Claim／Plan／Budget／ReadyJob／Evidence／Judgment · 容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</title>
+          <rect x="40" y="380" width="1040" height="54" rx="8" class="c-mask"/>
+          <rect x="40" y="380" width="1040" height="54" rx="8" class="c-database" data-animate="node" style="--step:11" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(46 386) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1285" y="285" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">10 狀態與稽核（SQLite /state）</text>
-        <text data-detail="context" x="1285" y="301" class="t-muted" font-size="9" text-anchor="middle">單一狀態權威：WAL＋IMMEDIATE 交易寫入、載入 ClaimFacts 與只增不改稽核事件</text>
+          <text data-node-label="" data-detail-anchor="" x="560" y="405" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor）</text>
+        <text data-detail="context" x="560" y="421" class="t-muted" font-size="9" text-anchor="middle">WAL＋IMMEDIATE 交易＋不可變事件＋StateWitness 見證｜存 Claim／Plan／Budget／ReadyJob／Evidence／Judgment</text>
         </g>
 
-        <g id="node-status-monitor" data-node-id="status-monitor" data-node-label="狀態監看與診斷" tabindex="0" role="button" aria-label="聚焦狀態監看與診斷，status／inspect／doctor 唯讀查詢, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="status／inspect／doctor 唯讀查詢" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>狀態監看與診斷 · status／inspect／doctor 唯讀查詢 · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="1150" y="156" width="230" height="54" rx="8" class="c-mask"/>
-          <rect x="1150" y="156" width="230" height="54" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1156 162) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="1265" y="181" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">狀態監看與診斷</text>
-        <text data-detail="context" x="1265" y="197" class="t-muted" font-size="9" text-anchor="middle">status／inspect／doctor 唯讀查詢</text>
-        </g>
-
-        <g id="node-work-intake" data-node-id="work-intake" data-node-label="1 工作受理" tabindex="0" role="button" aria-label="聚焦1 工作受理，收 claim／issue、驗收件開關與 lane, 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="收 claim／issue、驗收件開關與 lane" data-node-context="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <title>1 工作受理 · 收 claim／issue、驗收件開關與 lane · 容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</title>
-          <rect x="1395" y="156" width="315" height="54" rx="8" class="c-mask"/>
-          <rect x="1395" y="156" width="315" height="54" rx="8" class="c-frontend" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(1401 162) scale(0.6875)">
+        <g id="node-work-intake" data-node-id="work-intake" data-node-label="1 派單受理（User／Agent）" tabindex="0" role="button" aria-label="聚焦1 派單受理（User／Agent），thala submit 選 6 大 workflow 送單, 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="thala submit 選 6 大 workflow 送單" data-node-context="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <title>1 派單受理（User／Agent） · thala submit 選 6 大 workflow 送單 · 容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</title>
+          <rect x="40" y="40" width="285" height="52" rx="8" class="c-mask"/>
+          <rect x="40" y="40" width="285" height="52" rx="8" class="c-frontend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(46 46) scale(0.6875)">
             <rect x="2" y="3" width="12" height="10" rx="2"/>
             <path d="M2 6.5h12"/>
             <circle cx="4.1" cy="4.8" r=".7" class="sigil-fill"/>
             <circle cx="6.3" cy="4.8" r=".7" class="sigil-fill"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1552.5" y="181" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">1 工作受理</text>
-        <text data-detail="context" x="1552.5" y="197" class="t-muted" font-size="9" text-anchor="middle">收 claim／issue、驗收件開關與 lane</text>
+          <text data-node-label="" data-detail-anchor="" x="182.5" y="64" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">1 派單受理（User／Agent）</text>
+        <text data-detail="context" x="182.5" y="80" class="t-muted" font-size="9" text-anchor="middle">thala submit 選 6 大 workflow 送單</text>
         </g>
 
-        <g id="node-wrapper-sandbox" data-node-id="wrapper-sandbox" data-node-label="4 沙箱 Wrapper 執行" tabindex="0" role="button" aria-label="聚焦4 沙箱 Wrapper 執行，每 attempt 獨立子行程：寫 runtime.json、降權至租用 UID 跑任務、結束寫 terminal.json, 容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="每 attempt 獨立子行程：寫 runtime.json、降權至租用 UID 跑任務、結束寫 terminal.json" data-node-context="容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
-          <title>4 沙箱 Wrapper 執行 · 每 attempt 獨立子行程：寫 runtime.json、降權至租用 UID 跑任務、結束寫 terminal.json · 容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</title>
-          <rect x="70" y="380" width="650" height="54" rx="8" class="c-mask"/>
-          <rect x="70" y="380" width="650" height="54" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(76 386) scale(0.6875)">
+        <g id="node-wrapper-sandbox" data-node-id="wrapper-sandbox" data-node-label="5b 沙箱 Wrapper 執行（降權子行程）" tabindex="0" role="button" aria-label="聚焦5b 沙箱 Wrapper 執行（降權子行程），每 attempt 獨立子行程：寫 runtime.json、降權跑任務、清殘留程序、寫 terminal.json, 容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）" aria-pressed="false" data-node-kind="backend" data-node-sublabel="每 attempt 獨立子行程：寫 runtime.json、降權跑任務、清殘留程序、寫 terminal.json" data-node-context="容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
+          <title>5b 沙箱 Wrapper 執行（降權子行程） · 每 attempt 獨立子行程：寫 runtime.json、降權跑任務、清殘留程序、寫 terminal.json · 容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</title>
+          <rect x="1195" y="492" width="535" height="54" rx="8" class="c-mask"/>
+          <rect x="1195" y="492" width="535" height="54" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1201 498) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="395" y="405" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">4 沙箱 Wrapper 執行</text>
-        <text data-detail="context" x="395" y="421" class="t-muted" font-size="9" text-anchor="middle">每 attempt 獨立子行程：寫 runtime.json、降權至租用 UID 跑任務、結束寫 terminal.json</text>
+          <text data-node-label="" data-detail-anchor="" x="1462.5" y="517" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">5b 沙箱 Wrapper 執行（降權子行程）</text>
+        <text data-detail="context" x="1462.5" y="533" class="t-muted" font-size="9" text-anchor="middle">每 attempt 獨立子行程：寫 runtime.json、降權跑任務、清殘留程序、寫 terminal.json</text>
         </g>
 
         <!-- Connection labels -->
-        <g data-detail="context" data-edge-from="ops-audit" data-edge-to="owner-intervention" data-edge-label="核對 ops 收據與介入" data-edge-key="0" data-edge-id="audit-to-intervene">
-          <rect x="912.8" y="102.5" width="101.2" height="14" rx="3" class="c-mask"/>
-          <text x="963.4" y="112.5" class="t-edge-dashed" font-size="8" text-anchor="middle">核對 ops 收據與介入</text>
+        <g data-detail="context" data-edge-from="external-agents" data-edge-to="managed-repo" data-edge-label="改 worktree" data-edge-key="0" data-edge-id="agents-to-repo">
+          <rect x="1106.1" y="603" width="62.8" height="14" rx="3" class="c-mask"/>
+          <text x="1137.5" y="613" class="t-edge-default" font-size="8" text-anchor="middle">改 worktree</text>
         </g>
-        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="agent-dispatch" data-edge-label="選型與查派工閘門" data-edge-key="1" data-edge-id="core-to-dispatch">
-          <rect x="1353.1999999999998" y="452" width="86.8" height="14" rx="3" class="c-mask"/>
-          <text x="1396.6" y="462" class="t-edge-emphasis" font-size="8" text-anchor="middle">選型與查派工閘門</text>
+        <g data-detail="context" data-edge-from="ops-audit" data-edge-to="daemon-supervisor" data-edge-label="對帳 ops 收據" data-edge-key="1" data-edge-id="audit-to-daemon">
+          <rect x="1584.1" y="117" width="72.4" height="14" rx="3" class="c-mask"/>
+          <text x="1620.3" y="127" class="t-edge-dashed" font-size="8" text-anchor="middle">對帳 ops 收據</text>
         </g>
-        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="harvest" data-edge-label="每輪收割已結束 job" data-edge-key="2" data-edge-id="core-to-harvest">
-          <rect x="1006.5999999999999" y="452" width="96.39999999999999" height="14" rx="3" class="c-mask"/>
-          <text x="1054.8" y="462" class="t-edge-emphasis" font-size="8" text-anchor="middle">每輪收割已結束 job</text>
+        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="decision-judgment" data-edge-label="10 決策點" data-edge-key="2" data-edge-id="core-to-judgment">
+          <rect x="678.4" y="164" width="53.199999999999996" height="14" rx="3" class="c-mask"/>
+          <text x="705" y="174" class="t-edge-security" font-size="8" text-anchor="middle">10 決策點</text>
         </g>
-        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="merge-ship" data-edge-label="排入合併佇列與出貨" data-edge-key="3" data-edge-id="core-to-merge">
-          <rect x="1152.5" y="452" width="96.39999999999999" height="14" rx="3" class="c-mask"/>
-          <text x="1200.7" y="462" class="t-edge-emphasis" font-size="8" text-anchor="middle">排入合併佇列與出貨</text>
+        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="owner-intervention" data-edge-label="AskMainAgent ↔ thala decide" data-edge-key="3" data-edge-id="core-to-owner">
+          <rect x="215.39999999999998" y="117" width="139.6" height="14" rx="3" class="c-mask"/>
+          <text x="285.2" y="127" class="t-edge-emphasis" font-size="8" text-anchor="middle">AskMainAgent ↔ thala decide</text>
         </g>
-        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="state-audit" data-edge-label="讀 ClaimFacts／寫入決策與派工" data-edge-key="4" data-edge-id="core-to-state">
-          <rect x="1210.4" y="360" width="149.2" height="14" rx="3" class="c-mask"/>
-          <text x="1285" y="370" class="t-edge-emphasis" font-size="8" text-anchor="middle">讀 ClaimFacts／寫入決策與派工</text>
+        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="persona-skill" data-edge-label="3. 指派 Persona 與 required_skills" data-edge-key="4" data-edge-id="core-to-persona">
+          <rect x="360.1" y="233" width="173.2" height="14" rx="3" class="c-mask"/>
+          <text x="446.70000000000005" y="243" class="t-edge-emphasis" font-size="8" text-anchor="middle">3. 指派 Persona 與 required_skills</text>
         </g>
-        <g data-detail="context" data-edge-from="container-ops" data-edge-to="ops-audit" data-edge-label="變更先記雜湊鏈" data-edge-key="5" data-edge-id="ctl-to-audit">
-          <rect x="751.4" y="47" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="790" y="57" class="t-edge-default" font-size="8" text-anchor="middle">變更先記雜湊鏈</text>
+        <g data-detail="context" data-edge-from="planning-next-step" data-edge-to="child-split" data-edge-label="2a. CreateChildClaim 拆單／FanIn" data-edge-key="5" data-edge-id="core-to-split">
+          <rect x="119.39999999999999" y="233" width="163.6" height="14" rx="3" class="c-mask"/>
+          <text x="201.2" y="243" class="t-edge-emphasis" font-size="8" text-anchor="middle">2a. CreateChildClaim 拆單／FanIn</text>
         </g>
-        <g data-detail="context" data-edge-from="container-ops" data-edge-to="daemon-supervisor" data-edge-label="建置／升級／啟停容器" data-edge-key="6" data-edge-id="ctl-to-init">
-          <rect x="566" y="118" width="106" height="14" rx="3" class="c-mask"/>
-          <text x="619" y="128" class="t-edge-default" font-size="8" text-anchor="middle">建置／升級／啟停容器</text>
+        <g data-detail="context" data-edge-from="container-ops" data-edge-to="ops-audit" data-edge-label="變更先記鏈" data-edge-key="6" data-edge-id="ctl-to-audit">
+          <rect x="1521" y="46" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="1550" y="56" class="t-edge-default" font-size="8" text-anchor="middle">變更先記鏈</text>
         </g>
-        <g data-detail="context" data-edge-from="daemon-supervisor" data-edge-to="github-forge" data-edge-label="排程抓 issue／PR 快照" data-edge-key="7" data-edge-id="daemon-to-github">
-          <rect x="237.20000000000002" y="102.5" width="110.8" height="14" rx="3" class="c-mask"/>
-          <text x="292.6" y="112.5" class="t-edge-dashed" font-size="8" text-anchor="middle">排程抓 issue／PR 快照</text>
+        <g data-detail="context" data-edge-from="container-ops" data-edge-to="daemon-supervisor" data-edge-label="升級／退版／啟停容器" data-edge-key="7" data-edge-id="ctl-to-daemon">
+          <rect x="1382" y="104" width="106" height="14" rx="3" class="c-mask"/>
+          <text x="1435" y="114" class="t-edge-default" font-size="8" text-anchor="middle">升級／退版／啟停容器</text>
         </g>
-        <g data-detail="context" data-edge-from="daemon-supervisor" data-edge-to="job-isolation" data-edge-label="每輪啟動 Ready job 與回收租約" data-edge-key="8" data-edge-id="daemon-to-isolation">
-          <rect x="239.79999999999998" y="228" width="149.2" height="14" rx="3" class="c-mask"/>
-          <text x="314.4" y="238" class="t-edge-emphasis" font-size="8" text-anchor="middle">每輪啟動 Ready job 與回收租約</text>
+        <g data-detail="context" data-edge-from="daemon-supervisor" data-edge-to="m5-envelope" data-edge-label="週期取樣、磁碟與閘門對帳" data-edge-key="8" data-edge-id="daemon-to-envelope">
+          <rect x="1331.3000000000002" y="233" width="125.19999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="1393.9" y="243" class="t-edge-default" font-size="8" text-anchor="middle">週期取樣、磁碟與閘門對帳</text>
         </g>
-        <g data-detail="context" data-edge-from="agent-dispatch" data-edge-to="m5-envelope" data-edge-label="查凍結／超限開閘門停派" data-edge-key="9" data-edge-id="dispatch-to-envelope">
-          <rect x="1448.4" y="556" width="115.6" height="14" rx="3" class="c-mask"/>
-          <text x="1506.2" y="566" class="t-edge-security" font-size="8" text-anchor="middle">查凍結／超限開閘門停派</text>
+        <g data-detail="context" data-edge-from="daemon-supervisor" data-edge-to="github-forge" data-edge-label="排程抓 issue 快照" data-edge-key="9" data-edge-id="daemon-to-github">
+          <rect x="1181.4" y="117" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="1227.2" y="127" class="t-edge-dashed" font-size="8" text-anchor="middle">排程抓 issue 快照</text>
         </g>
-        <g data-detail="context" data-edge-from="review-gates" data-edge-to="managed-repo" data-edge-label="在隔離 worktree 跑驗證" data-edge-key="10" data-edge-id="gates-to-repo">
-          <rect x="653.45" y="595" width="115.6" height="14" rx="3" class="c-mask"/>
-          <text x="711.25" y="605" class="t-edge-default" font-size="8" text-anchor="middle">在隔離 worktree 跑驗證</text>
+        <g data-detail="context" data-edge-from="agent-dispatch" data-edge-to="state-audit" data-edge-label="4. 扣預留額度寫 ReadyJob" data-edge-key="10" data-edge-id="dispatch-to-state">
+          <rect x="756.3" y="345" width="125.19999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="818.9" y="355" class="t-edge-emphasis" font-size="8" text-anchor="middle">4. 扣預留額度寫 ReadyJob</text>
         </g>
-        <g data-detail="context" data-edge-from="harvest" data-edge-to="managed-repo" data-edge-label="匯入 commit 與建 candidate" data-edge-key="11" data-edge-id="harvest-to-repo">
-          <rect x="851.7" y="556" width="134.8" height="14" rx="3" class="c-mask"/>
-          <text x="919.1" y="566" class="t-edge-default" font-size="8" text-anchor="middle">匯入 commit 與建 candidate</text>
+        <g data-detail="context" data-edge-from="m5-envelope" data-edge-to="agent-dispatch" data-edge-label="閘門停派" data-edge-key="11" data-edge-id="envelope-to-dispatch">
+          <rect x="1113.3" y="276" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="1137.5" y="286" class="t-edge-security" font-size="8" text-anchor="middle">閘門停派</text>
         </g>
-        <g data-detail="context" data-edge-from="work-intake" data-edge-to="state-audit" data-edge-label="交易寫入新 claim" data-edge-key="12" data-edge-id="intake-to-state">
-          <rect x="1459.6999999999998" y="228" width="86.8" height="14" rx="3" class="c-mask"/>
-          <text x="1503.1" y="238" class="t-edge-emphasis" font-size="8" text-anchor="middle">交易寫入新 claim</text>
+        <g data-detail="context" data-edge-from="m5-envelope" data-edge-to="job-isolation" data-edge-label="閘門放行才准啟動 job" data-edge-key="12" data-edge-id="envelope-to-isolation">
+          <rect x="1350.5" y="345" width="106" height="14" rx="3" class="c-mask"/>
+          <text x="1403.5" y="355" class="t-edge-security" font-size="8" text-anchor="middle">閘門放行才准啟動 job</text>
         </g>
-        <g data-detail="context" data-edge-from="owner-intervention" data-edge-to="state-audit" data-edge-label="寫入回答與簽核" data-edge-key="13" data-edge-id="intervene-to-state">
-          <rect x="914.3" y="228" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="952.9" y="238" class="t-edge-emphasis" font-size="8" text-anchor="middle">寫入回答與簽核</text>
+        <g data-detail="context" data-edge-from="harvest" data-edge-to="merge-ship" data-edge-label="7. Gate 全過" data-edge-key="13" data-edge-id="harvest-to-merge">
+          <rect x="506.2" y="499" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="540" y="509" class="t-edge-emphasis" font-size="8" text-anchor="middle">7. Gate 全過</text>
         </g>
-        <g data-detail="context" data-edge-from="job-isolation" data-edge-to="state-audit" data-edge-label="租約＋探針狀態" data-edge-key="14" data-edge-id="isolation-to-state">
-          <rect x="751.4" y="267" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="790" y="277" class="t-edge-default" font-size="8" text-anchor="middle">租約＋探針狀態</text>
+        <g data-detail="context" data-edge-from="harvest" data-edge-to="managed-repo" data-edge-label="驗包匯入 Candidate" data-edge-key="14" data-edge-id="harvest-to-repo">
+          <rect x="737.5999999999999" y="564" width="96.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="785.8" y="574" class="t-edge-default" font-size="8" text-anchor="middle">驗包匯入 Candidate</text>
         </g>
-        <g data-detail="context" data-edge-from="job-isolation" data-edge-to="wrapper-sandbox" data-edge-label="探針通過後啟動 job-wrapper" data-edge-key="15" data-edge-id="isolation-to-wrapper">
-          <rect x="254.20000000000002" y="340" width="134.8" height="14" rx="3" class="c-mask"/>
-          <text x="321.6" y="350" class="t-edge-emphasis" font-size="8" text-anchor="middle">探針通過後啟動 job-wrapper</text>
+        <g data-detail="context" data-edge-from="harvest" data-edge-to="state-audit" data-edge-label="寫 Candidate／Evidence／結算 Budget" data-edge-key="15" data-edge-id="harvest-to-state">
+          <rect x="751" y="472" width="178" height="14" rx="3" class="c-mask"/>
+          <text x="840" y="482" class="t-edge-emphasis" font-size="8" text-anchor="middle">寫 Candidate／Evidence／結算 Budget</text>
         </g>
-        <g data-detail="context" data-edge-from="merge-ship" data-edge-to="managed-repo" data-edge-label="寫 ship ref 與 CAS 目標分支" data-edge-key="16" data-edge-id="merge-to-repo">
-          <rect x="1131.9" y="556" width="139.6" height="14" rx="3" class="c-mask"/>
-          <text x="1201.7" y="566" class="t-edge-emphasis" font-size="8" text-anchor="middle">寫 ship ref 與 CAS 目標分支</text>
+        <g data-detail="context" data-edge-from="work-intake" data-edge-to="planning-next-step" data-edge-label="1. submit 送單寫入 /state 觸發推導" data-edge-key="16" data-edge-id="intake-to-core">
+          <rect x="3.3000000000000114" y="117" width="173.2" height="14" rx="3" class="c-mask"/>
+          <text x="89.9" y="127" class="t-edge-emphasis" font-size="8" text-anchor="middle">1. submit 送單寫入 /state 觸發推導</text>
         </g>
-        <g data-detail="context" data-edge-from="status-monitor" data-edge-to="state-audit" data-edge-label="唯讀查詢進度" data-edge-key="17" data-edge-id="monitor-to-state">
-          <rect x="1182.3500000000001" y="228" width="67.6" height="14" rx="3" class="c-mask"/>
-          <text x="1216.15" y="238" class="t-edge-dashed" font-size="8" text-anchor="middle">唯讀查詢進度</text>
+        <g data-detail="context" data-edge-from="job-isolation" data-edge-to="wrapper-sandbox" data-edge-label="5b. 探針通過啟動 job-wrapper" data-edge-key="17" data-edge-id="isolation-to-wrapper">
+          <rect x="1312.1" y="441.5" width="144.4" height="14" rx="3" class="c-mask"/>
+          <text x="1384.3" y="451.5" class="t-edge-emphasis" font-size="8" text-anchor="middle">5b. 探針通過啟動 job-wrapper</text>
         </g>
-        <g data-detail="context" data-edge-from="m5-host-trial" data-edge-to="work-intake" data-edge-label="安裝凍結／注入對照試跑" data-edge-key="18" data-edge-id="trial-to-intake">
-          <rect x="1551" y="118" width="115.6" height="14" rx="3" class="c-mask"/>
-          <text x="1608.8" y="128" class="t-edge-dashed" font-size="8" text-anchor="middle">安裝凍結／注入對照試跑</text>
+        <g data-detail="context" data-edge-from="decision-judgment" data-edge-to="agent-dispatch" data-edge-label="選模／成本決策與規則退路" data-edge-key="18" data-edge-id="judgment-to-dispatch">
+          <rect x="788.8" y="233" width="125.19999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="851.4" y="243" class="t-edge-security" font-size="8" text-anchor="middle">選模／成本決策與規則退路</text>
         </g>
-        <g data-detail="context" data-edge-from="wrapper-sandbox" data-edge-to="external-agents" data-edge-label="降權由 stdin 餵 prompt" data-edge-key="19" data-edge-id="wrapper-to-agents">
-          <rect x="247.39999999999998" y="452" width="115.6" height="14" rx="3" class="c-mask"/>
-          <text x="305.2" y="462" class="t-edge-emphasis" font-size="8" text-anchor="middle">降權由 stdin 餵 prompt</text>
+        <g data-detail="context" data-edge-from="decision-judgment" data-edge-to="jev-shadow-proxy" data-edge-label="經 proxy 送 Shadow 旁路校正" data-edge-key="19" data-edge-id="judgment-to-jev">
+          <rect x="850.2" y="136" width="139.6" height="14" rx="3" class="c-mask"/>
+          <text x="920" y="146" class="t-edge-dashed" font-size="8" text-anchor="middle">經 proxy 送 Shadow 旁路校正</text>
         </g>
-        <g data-detail="context" data-edge-from="wrapper-sandbox" data-edge-to="review-gates" data-edge-label="local/gate：跑測試閘門" data-edge-key="20" data-edge-id="wrapper-to-gates">
-          <rect x="427" y="452" width="115.6" height="14" rx="3" class="c-mask"/>
-          <text x="484.8" y="462" class="t-edge-default" font-size="8" text-anchor="middle">local/gate：跑測試閘門</text>
+        <g data-detail="context" data-edge-from="merge-ship" data-edge-to="managed-repo" data-edge-label="寫 ship ref 與 CAS 目標分支" data-edge-key="20" data-edge-id="merge-to-repo">
+          <rect x="114.39999999999999" y="564" width="139.6" height="14" rx="3" class="c-mask"/>
+          <text x="184.2" y="574" class="t-edge-emphasis" font-size="8" text-anchor="middle">寫 ship ref 與 CAS 目標分支</text>
         </g>
-        <g data-detail="context" data-edge-from="wrapper-sandbox" data-edge-to="harvest" data-edge-label="產出 terminal.json 供收割" data-edge-key="21" data-edge-id="wrapper-to-harvest">
-          <rect x="725" y="439" width="130" height="14" rx="3" class="c-mask"/>
-          <text x="790" y="449" class="t-edge-default" font-size="8" text-anchor="middle">產出 terminal.json 供收割</text>
+        <g data-detail="context" data-edge-from="merge-ship" data-edge-to="state-audit" data-edge-label="寫 MergeReceipt 結案" data-edge-key="21" data-edge-id="merge-to-state">
+          <rect x="207" y="472" width="106" height="14" rx="3" class="c-mask"/>
+          <text x="260" y="482" class="t-edge-emphasis" font-size="8" text-anchor="middle">寫 MergeReceipt 結案</text>
+        </g>
+        <g data-detail="context" data-edge-from="persona-skill" data-edge-to="agent-dispatch" data-edge-label="角色技能契約" data-edge-key="22" data-edge-id="persona-to-dispatch">
+          <rect x="603.7" y="276" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="637.5" y="286" class="t-edge-emphasis" font-size="8" text-anchor="middle">角色技能契約</text>
+        </g>
+        <g data-detail="context" data-edge-from="persona-skill" data-edge-to="state-audit" data-edge-label="存 SkillListSnapshot" data-edge-key="23" data-edge-id="persona-to-state">
+          <rect x="340.5" y="345" width="106" height="14" rx="3" class="c-mask"/>
+          <text x="393.5" y="355" class="t-edge-default" font-size="8" text-anchor="middle">存 SkillListSnapshot</text>
+        </g>
+        <g data-detail="context" data-edge-from="child-split" data-edge-to="state-audit" data-edge-label="寫入子單與父 hold 預留" data-edge-key="24" data-edge-id="split-to-state">
+          <rect x="50.900000000000006" y="345" width="115.6" height="14" rx="3" class="c-mask"/>
+          <text x="108.7" y="355" class="t-edge-default" font-size="8" text-anchor="middle">寫入子單與父 hold 預留</text>
+        </g>
+        <g data-detail="context" data-edge-from="state-audit" data-edge-to="job-isolation" data-edge-label="5. 領 ReadyJob" data-edge-key="25" data-edge-id="state-to-isolation">
+          <rect x="1098.9" y="387" width="77.2" height="14" rx="3" class="c-mask"/>
+          <text x="1137.5" y="397" class="t-edge-emphasis" font-size="8" text-anchor="middle">5. 領 ReadyJob</text>
+        </g>
+        <g data-detail="context" data-edge-from="wrapper-sandbox" data-edge-to="external-agents" data-edge-label="降權由 stdin 餵 prompt" data-edge-key="26" data-edge-id="wrapper-to-agents">
+          <rect x="1317.4" y="564" width="115.6" height="14" rx="3" class="c-mask"/>
+          <text x="1375.2" y="574" class="t-edge-emphasis" font-size="8" text-anchor="middle">降權由 stdin 餵 prompt</text>
+        </g>
+        <g data-detail="context" data-edge-from="wrapper-sandbox" data-edge-to="review-gates" data-edge-label="local/gate 跑驗證" data-edge-key="27" data-edge-id="wrapper-to-gates">
+          <rect x="1492" y="564" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="1537.8" y="574" class="t-edge-default" font-size="8" text-anchor="middle">local/gate 跑驗證</text>
+        </g>
+        <g data-detail="context" data-edge-from="wrapper-sandbox" data-edge-to="harvest" data-edge-label="6. terminal" data-edge-key="28" data-edge-id="wrapper-to-harvest">
+          <rect x="1106.1" y="499" width="62.8" height="14" rx="3" class="c-mask"/>
+          <text x="1137.5" y="509" class="t-edge-emphasis" font-size="8" text-anchor="middle">6. terminal</text>
         </g>
 
         <!-- Boundary labels (foreground masks keep routes out of titles) -->
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）">
-          <rect data-graph-role="structural-frame-label-mask" x="60" y="17" width="453.84520029032257" height="19" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="64" y="32.38064616129032" class="t-cloud" font-size="11.380646161290322" font-weight="600">容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）</text>
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）">
+          <rect data-graph-role="structural-frame-label-mask" x="30" y="17" width="654.0400558" height="19" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="34" y="32.54193648387097" class="t-cloud" font-size="11.541936483870968" font-weight="600">容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）</text>
         </g>
 
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="security-group" data-composition-frame-label="容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）">
-          <rect data-graph-role="structural-frame-label-mask" x="60" y="133" width="487.98713877419345" height="19" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="64" y="148.38064616129031" class="t-security" font-size="11.380646161290322" font-weight="600">容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）</text>
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="region" data-composition-frame-label="容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）">
+          <rect data-graph-role="structural-frame-label-mask" x="30" y="133" width="626.3394082387096" height="19" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="34" y="148.54193648387096" class="t-cloud" font-size="11.541936483870968" font-weight="600">容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）</text>
         </g>
 
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="2" data-composition-frame-kind="security-group" data-composition-frame-label="容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
-          <rect data-graph-role="structural-frame-label-mask" x="60" y="357" width="433.36003719999997" height="19" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="64" y="372.3806461612903" class="t-security" font-size="11.380646161290322" font-weight="600">容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</text>
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="2" data-composition-frame-kind="security-group" data-composition-frame-label="容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）">
+          <rect data-graph-role="structural-frame-label-mask" x="1180.4935243870968" y="133" width="564.0129512258064" height="19" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="1184.4935243870968" y="148.54193648387096" class="t-security" font-size="11.541936483870968" font-weight="600">容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）</text>
         </g>
 
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="3" data-composition-frame-kind="region" data-composition-frame-label="容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）">
-          <rect data-graph-role="structural-frame-label-mask" x="850" y="133" width="576.756178832258" height="19" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="854" y="148.38064616129031" class="t-cloud" font-size="11.380646161290322" font-weight="600">容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）</text>
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="3" data-composition-frame-kind="security-group" data-composition-frame-label="容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）">
+          <rect data-graph-role="structural-frame-label-mask" x="1185" y="469" width="467.06068476129036" height="19" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="1189" y="484.541936483871" class="t-security" font-size="11.541936483870968" font-weight="600">容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）</text>
         </g>
 
         <!-- Legend -->
         <g data-legend="" data-legend-bridge="">
-          <text x="40" y="694" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="frontend" data-legend-kind="frontend" data-legend-label="前端" data-legend-x="40" data-legend-baseline="714" data-legend-width="68">
-            <rect x="40" y="705" width="16" height="10" rx="2.5" class="c-frontend" stroke-width="1"/>
-            <text x="62" y="714" class="t-muted" font-size="10" font-weight="500">前端</text>
+          <text x="40" y="702" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="frontend" data-legend-kind="frontend" data-legend-label="前端" data-legend-x="40" data-legend-baseline="722" data-legend-width="68">
+            <rect x="40" y="713" width="16" height="10" rx="2.5" class="c-frontend" stroke-width="1"/>
+            <text x="62" y="722" class="t-muted" font-size="10" font-weight="500">前端</text>
           </g>
-          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="後端" data-legend-x="130" data-legend-baseline="714" data-legend-width="68">
-            <rect x="130" y="705" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
-            <text x="152" y="714" class="t-muted" font-size="10" font-weight="500">後端</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="後端" data-legend-x="130" data-legend-baseline="722" data-legend-width="68">
+            <rect x="130" y="713" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="152" y="722" class="t-muted" font-size="10" font-weight="500">後端</text>
           </g>
-          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="資料庫" data-legend-x="220" data-legend-baseline="714" data-legend-width="81">
-            <rect x="220" y="705" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
-            <text x="242" y="714" class="t-muted" font-size="10" font-weight="500">資料庫</text>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="資料庫" data-legend-x="220" data-legend-baseline="722" data-legend-width="81">
+            <rect x="220" y="713" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="242" y="722" class="t-muted" font-size="10" font-weight="500">資料庫</text>
           </g>
-          <g data-legend-semantic-kind="security" data-legend-kind="security" data-legend-label="安全" data-legend-x="323" data-legend-baseline="714" data-legend-width="68">
-            <rect x="323" y="705" width="16" height="10" rx="2.5" class="c-security" stroke-width="1"/>
-            <text x="345" y="714" class="t-muted" font-size="10" font-weight="500">安全</text>
+          <g data-legend-semantic-kind="security" data-legend-kind="security" data-legend-label="安全" data-legend-x="323" data-legend-baseline="722" data-legend-width="68">
+            <rect x="323" y="713" width="16" height="10" rx="2.5" class="c-security" stroke-width="1"/>
+            <text x="345" y="722" class="t-muted" font-size="10" font-weight="500">安全</text>
           </g>
-          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="外部系統" data-legend-x="413" data-legend-baseline="714" data-legend-width="93">
-            <rect x="413" y="705" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
-            <text x="435" y="714" class="t-muted" font-size="10" font-weight="500">外部系統</text>
+          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="外部系統" data-legend-x="413" data-legend-baseline="722" data-legend-width="93">
+            <rect x="413" y="713" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
+            <text x="435" y="722" class="t-muted" font-size="10" font-weight="500">外部系統</text>
           </g>
         </g>
       </svg>

@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=09-container-ops original-sha256=63f60d93bb303fb0e5bebdd29eaa64051f231d050b7f5c2d9fb629ab5ad96883 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=09-container-ops original-sha256=b7ed951929d9ee066566e2220360d8819f72439ff2ab6b3ceec650bd831edbac -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5393,7 +5393,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 820" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 840" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜09 容器營運與升級</title>
         <desc id="archify-diagram-description">透過 thala-ctl 執行 build／upgrade-image／rollback-image，配合 drain 排空、SQLite 備份還原、thala-init 退避重啟與磁碟守衛確保營運不中斷。</desc>
         <!-- Definitions -->
@@ -5419,19 +5419,19 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Time Segments -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="380" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="390" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="600" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="620" width="824" height="122" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 116.5 142 L 116.5 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 258.3 142 L 258.3 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 400.1 142 L 400.1 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 541.9000000000001 142 L 541.9000000000001 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 683.7 142 L 683.7 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 825.5 142 L 825.5 724" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 116.5 142 L 116.5 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 258.3 142 L 258.3 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 400.1 142 L 400.1 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 541.9000000000001 142 L 541.9000000000001 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 683.7 142 L 683.7 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 825.5 142 L 825.5 744" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5447,74 +5447,74 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="operator-ctl" data-edge-to="release-mgr" data-edge-label="開啟 ReleaseSwitch／Drain 閘門停止新派工，等待連線排空並備份 SQLite" data-edge-key="1" data-edge-id="s02-drain-backup">
-          <path data-composition-edge-from="operator-ctl" data-composition-edge-to="release-mgr" data-composition-edge-id="s02-drain-backup" data-composition-points="123.5,260;676.7,260" d="M 123.5 260 L 676.7 260" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="operator-ctl" data-composition-edge-to="release-mgr" data-composition-edge-id="s02-drain-backup" data-composition-points="123.5,270;676.7,270" d="M 123.5 270 L 676.7 270" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="173.00000000000003" y="240" width="454.2" height="18" rx="3" class="c-mask"/>
-          <text x="400.1" y="250" class="t-muted" font-size="11" text-anchor="middle">開啟 ReleaseSwitch／Drain 閘門停止新派工，等待連線排空並備份 SQLite</text>
+          <rect x="173.00000000000003" y="250" width="454.2" height="18" rx="3" class="c-mask"/>
+          <text x="400.1" y="260" class="t-muted" font-size="11" text-anchor="middle">開啟 ReleaseSwitch／Drain 閘門停止新派工，等待連線排空並備份 SQLite</text>
         </g>
         </g>
 
         <g data-edge-from="release-mgr" data-edge-to="thala-init" data-edge-label="切換 /releases/current 或由 thala-ctl 以六項最小 capability 重建容器" data-edge-key="2" data-edge-id="s03-switch-image">
-          <path data-composition-edge-from="release-mgr" data-composition-edge-to="thala-init" data-composition-edge-id="s03-switch-image" data-composition-points="676.7,318;407.1,318" d="M 676.7 318 L 407.1 318" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="release-mgr" data-composition-edge-to="thala-init" data-composition-edge-id="s03-switch-image" data-composition-points="676.7,328;407.1,328" d="M 676.7 328 L 407.1 328" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="311.5000000000001" y="298" width="460.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="541.9000000000001" y="308" class="t-muted" font-size="11" text-anchor="middle">切換 /releases/current 或由 thala-ctl 以六項最小 capability 重建容器</text>
+          <rect x="311.5000000000001" y="308" width="460.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="541.9000000000001" y="318" class="t-muted" font-size="11" text-anchor="middle">切換 /releases/current 或由 thala-ctl 以六項最小 capability 重建容器</text>
         </g>
         </g>
 
         <g data-edge-from="thala-init" data-edge-to="thala-daemon" data-edge-label="tini 下的 thala-init 解析執行檔路徑、產生 runtime_instance_id 並啟動 daemon" data-edge-key="3" data-edge-id="s04-spawn-daemon">
-          <path data-composition-edge-from="thala-init" data-composition-edge-to="thala-daemon" data-composition-edge-id="s04-spawn-daemon" data-composition-points="407.1,396;534.9000000000001,396" d="M 407.1 396 L 534.9000000000001 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="thala-init" data-composition-edge-to="thala-daemon" data-composition-edge-id="s04-spawn-daemon" data-composition-points="407.1,406;534.9000000000001,406" d="M 407.1 406 L 534.9000000000001 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="217.50000000000006" y="376" width="507" height="18" rx="3" class="c-mask"/>
-          <text x="471.00000000000006" y="386" class="t-muted" font-size="11" text-anchor="middle">tini 下的 thala-init 解析執行檔路徑、產生 runtime_instance_id 並啟動 daemon</text>
+          <rect x="217.50000000000006" y="386" width="507" height="18" rx="3" class="c-mask"/>
+          <text x="471.00000000000006" y="396" class="t-muted" font-size="11" text-anchor="middle">tini 下的 thala-init 解析執行檔路徑、產生 runtime_instance_id 並啟動 daemon</text>
         </g>
-        <text data-detail="context" x="419.1" y="414" class="t-muted" font-size="7"><tspan x="419.1" dy="0">條件：若 daemon</tspan><tspan x="419.1" dy="11">異常退出，依退避策略重啟；</tspan><tspan x="419.1" dy="11">短時間連續崩潰達上限則標為</tspan><tspan x="419.1" dy="11">unhealthy 並停機</tspan></text>
+        <text data-detail="context" x="419.1" y="424" class="t-muted" font-size="7"><tspan x="419.1" dy="0">條件：若 daemon</tspan><tspan x="419.1" dy="11">異常退出，依退避策略重啟；</tspan><tspan x="419.1" dy="11">短時間連續崩潰達上限則標為</tspan><tspan x="419.1" dy="11">unhealthy 並停機</tspan></text>
         </g>
 
         <g data-edge-from="thala-daemon" data-edge-to="sqlite-store" data-edge-label="核對四個 volume 綁定與 schema 相容" data-edge-key="4" data-edge-id="s05-validate-volumes">
-          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s05-validate-volumes" data-composition-points="548.9000000000001,480;818.5,480" d="M 548.9000000000001 480 L 818.5 480" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s05-validate-volumes" data-composition-points="548.9000000000001,500;818.5,500" d="M 548.9000000000001 500 L 818.5 500" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="565.5" y="460" width="236.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="683.7" y="470" class="t-muted" font-size="11" text-anchor="middle">核對四個 volume 綁定與 schema 相容</text>
+          <rect x="565.5" y="480" width="236.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="683.7" y="490" class="t-muted" font-size="11" text-anchor="middle">核對四個 volume 綁定與 schema 相容</text>
         </g>
         </g>
 
         <g data-edge-from="thala-daemon" data-edge-to="sqlite-store" data-edge-label="清掃舊實例殘留 job 並重開派工閘門" data-edge-key="5" data-edge-id="s06-recover-leases">
-          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-recover-leases" data-composition-points="548.9000000000001,538;818.5,538" d="M 548.9000000000001 538 L 818.5 538" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-recover-leases" data-composition-points="548.9000000000001,558;818.5,558" d="M 548.9000000000001 558 L 818.5 558" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="568.8000000000001" y="518" width="229.79999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="683.7" y="528" class="t-muted" font-size="11" text-anchor="middle">清掃舊實例殘留 job 並重開派工閘門</text>
+          <rect x="568.8000000000001" y="538" width="229.79999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="683.7" y="548" class="t-muted" font-size="11" text-anchor="middle">清掃舊實例殘留 job 並重開派工閘門</text>
         </g>
         </g>
 
         <g data-edge-from="thala-daemon" data-edge-to="sqlite-store" data-edge-label="週期檢查磁碟水位與回收建置快取；若空間不足自動開閘停派" data-edge-key="6" data-edge-id="s07-disk-guard">
-          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s07-disk-guard" data-composition-points="548.9000000000001,616;818.5,616" d="M 548.9000000000001 616 L 818.5 616" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="sqlite-store" data-composition-edge-id="s07-disk-guard" data-composition-points="548.9000000000001,636;818.5,636" d="M 548.9000000000001 636 L 818.5 636" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="499.50000000000006" y="596" width="368.4" height="18" rx="3" class="c-mask"/>
-          <text x="683.7" y="606" class="t-muted" font-size="11" text-anchor="middle">週期檢查磁碟水位與回收建置快取；若空間不足自動開閘停派</text>
+          <rect x="499.50000000000006" y="616" width="368.4" height="18" rx="3" class="c-mask"/>
+          <text x="683.7" y="626" class="t-muted" font-size="11" text-anchor="middle">週期檢查磁碟水位與回收建置快取；若空間不足自動開閘停派</text>
         </g>
         </g>
 
         <g data-edge-from="thala-daemon" data-edge-to="thala-init" data-edge-label="寫出 daemon_ready 與 init health 狀態，若新版本驗證失敗則自動回退上一版並還原 DB" data-edge-key="7" data-edge-id="s08-confirm-health">
-          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="thala-init" data-composition-edge-id="s08-confirm-health" data-composition-points="534.9000000000001,674;407.1,674" d="M 534.9000000000001 674 L 407.1 674" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="thala-daemon" data-composition-edge-to="thala-init" data-composition-edge-id="s08-confirm-health" data-composition-points="534.9000000000001,694;407.1,694" d="M 534.9000000000001 694 L 407.1 694" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="201.00000000000006" y="654" width="540" height="18" rx="3" class="c-mask"/>
-          <text x="471.00000000000006" y="664" class="t-muted" font-size="11" text-anchor="middle">寫出 daemon_ready 與 init health 狀態，若新版本驗證失敗則自動回退上一版並還原 DB</text>
+          <rect x="201.00000000000006" y="674" width="540" height="18" rx="3" class="c-mask"/>
+          <text x="471.00000000000006" y="684" class="t-muted" font-size="11" text-anchor="middle">寫出 daemon_ready 與 init health 狀態，若新版本驗證失敗則自動回退上一版並還原 DB</text>
         </g>
         </g>
 
         <!-- Segment Labels -->
         <g data-graph-role="segment-label" data-segment-id="0">
-          <rect x="56" y="116" width="201.20000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="129" class="t-muted" font-size="9" font-weight="600">1. 容器變更前寫入雜湊鏈與 Drain 排空</text>
+          <rect x="56" y="230" width="201.20000000000002" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="243" class="t-muted" font-size="9" font-weight="600">1. 容器變更前寫入雜湊鏈與 Drain 排空</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="406" width="206.4" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="419" class="t-muted" font-size="9" font-weight="600">2. 容器啟動、監督退避與崩潰後重啟恢復</text>
+          <rect x="56" y="416" width="206.4" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="429" class="t-muted" font-size="9" font-weight="600">2. 容器啟動、監督退避與崩潰後重啟恢復</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="578" width="175.20000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="591" class="t-muted" font-size="9" font-weight="600">3. 執行期磁碟守衛與晉升健康確認</text>
+          <rect x="56" y="598" width="175.20000000000002" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="611" class="t-muted" font-size="9" font-weight="600">3. 執行期磁碟守衛與晉升健康確認</text>
         </g>
 
         <!-- Participants -->
@@ -5591,10 +5591,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="746" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="766" data-legend-width="93">
-            <path d="M 40 763 L 74 763" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="766" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="766" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="786" data-legend-width="93">
+            <path d="M 40 783 L 74 783" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="786" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

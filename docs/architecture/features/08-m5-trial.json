@@ -126,17 +126,17 @@
   "segments": [
     {
       "from": 160,
-      "to": 366,
+      "to": 376,
       "label": "1. 安裝唯一 Active 量測凍結與對照基準"
     },
     {
-      "from": 380,
-      "to": 560,
+      "from": 390,
+      "to": 570,
       "label": "2. 試跑期間包絡監看與外連封包擷取"
     },
     {
-      "from": 574,
-      "to": 780,
+      "from": 584,
+      "to": 800,
       "label": "3. 試跑完成與不可竄改報表定稿"
     }
   ],
@@ -154,7 +154,7 @@
       "id": "s02-persist-freeze",
       "from": "freeze-cli",
       "to": "sqlite-store",
-      "y": 260,
+      "y": 270,
       "label": "於 SQLite 寫入唯一 active MeasurementFreezeRecord 與對照組（pair-run）樣本",
       "variant": "default"
     },
@@ -162,7 +162,7 @@
       "id": "s03-freeze-ok",
       "from": "sqlite-store",
       "to": "freeze-cli",
-      "y": 318,
+      "y": 328,
       "label": "開啟量測 lane，後續 submit 與派工皆受此 freeze_digest 約束",
       "variant": "default"
     },
@@ -170,7 +170,7 @@
       "id": "s04-capture-egress",
       "from": "host-m5-ctl",
       "to": "egress-sampler",
-      "y": 396,
+      "y": 406,
       "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，容器內每 tick 取樣 /proc/net",
       "variant": "default"
     },
@@ -178,7 +178,7 @@
       "id": "s05-verify-egress",
       "from": "egress-sampler",
       "to": "sqlite-store",
-      "y": 454,
+      "y": 464,
       "label": "比對容器外擷取雜湊鏈與白名單主機，偵測未授權外連或擷取中斷",
       "variant": "default"
     },
@@ -186,7 +186,7 @@
       "id": "s06-observe-envelope",
       "from": "envelope-monitor",
       "to": "sqlite-store",
-      "y": 512,
+      "y": 522,
       "label": "每輪計算各帳戶用量與對照組保留額度（paired_reserve_units）",
       "variant": "default",
       "note": "條件：若超過試跑包絡上限或擷取鏈斷裂，自動開啟 IntakeClosed＋Drain 閘門並暫停計時"
@@ -195,7 +195,7 @@
       "id": "s07-run-finalize",
       "from": "host-m5-ctl",
       "to": "report-engine",
-      "y": 590,
+      "y": 600,
       "label": "執行 thala-ctl m5 finalize 觸發最終對帳與報表產生",
       "variant": "default"
     },
@@ -203,7 +203,7 @@
       "id": "s08-read-final-facts",
       "from": "report-engine",
       "to": "sqlite-store",
-      "y": 648,
+      "y": 658,
       "label": "讀取 Cohort 成果、介入與外連結論",
       "variant": "default",
       "note": "定稿報表不提供任何手動排除樣本參數（x2_report_has_no_exclusion_parameter）"
@@ -212,7 +212,7 @@
       "id": "s09-emit-bundle",
       "from": "report-engine",
       "to": "host-m5-ctl",
-      "y": 732,
+      "y": 752,
       "label": "輸出含雜湊簽章的 M5 定稿報告與稽核證據包",
       "variant": "default"
     }

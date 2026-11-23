@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=01-work-intake original-sha256=d5cdd33c76ef5c08023b6f9cf8645da2f61f70569d91b084508f0de99684d940 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=01-work-intake original-sha256=551154db9d1ea08cb173a6b62b92855a3abd862403d15a5f5919f34d20ad2242 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5393,7 +5393,7 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 936" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 956" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">thala｜01 工作受理</title>
         <desc id="archify-diagram-description">Owner 送入 claim／issue、檢查收件開關（submit_allowed）與量測凍結名冊，將工作分流至對應 lane 並落盤於 SQLite /state。</desc>
         <!-- Definitions -->
@@ -5419,19 +5419,19 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Time Segments -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="380" width="824" height="238" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="390" width="824" height="238" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="632" width="824" height="206" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="642" width="824" height="216" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 116.5 142 L 116.5 840" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 258.3 142 L 258.3 840" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 400.1 142 L 400.1 840" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 541.9000000000001 142 L 541.9000000000001 840" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 683.7 142 L 683.7 840" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 825.5 142 L 825.5 840" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 116.5 142 L 116.5 860" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 258.3 142 L 258.3 860" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 400.1 142 L 400.1 860" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 541.9000000000001 142 L 541.9000000000001 860" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 683.7 142 L 683.7 860" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 825.5 142 L 825.5 860" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5447,93 +5447,93 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="submit-handler" data-edge-to="freeze-lane" data-edge-label="解析 issue 綁定與量測 lane（Cohort／Dogfood／Shadow）" data-edge-key="1" data-edge-id="s02-check-placement">
-          <path data-composition-edge-from="submit-handler" data-composition-edge-to="freeze-lane" data-composition-edge-id="s02-check-placement" data-composition-points="265.3,260;393.1,260" d="M 265.3 260 L 393.1 260" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="submit-handler" data-composition-edge-to="freeze-lane" data-composition-edge-id="s02-check-placement" data-composition-points="265.3,270;393.1,270" d="M 265.3 270 L 393.1 270" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="148.30000000000007" y="240" width="361.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="250" class="t-muted" font-size="11" text-anchor="middle">解析 issue 綁定與量測 lane（Cohort／Dogfood／Shadow）</text>
+          <rect x="148.30000000000007" y="250" width="361.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="260" class="t-muted" font-size="11" text-anchor="middle">解析 issue 綁定與量測 lane（Cohort／Dogfood／Shadow）</text>
         </g>
         </g>
 
         <g data-edge-from="freeze-lane" data-edge-to="submit-handler" data-edge-label="核對 active 量測凍結、目標分支白名單與 issue 名冊順序" data-edge-key="2" data-edge-id="s03-validate-m5">
-          <path data-composition-edge-from="freeze-lane" data-composition-edge-to="submit-handler" data-composition-edge-id="s03-validate-m5" data-composition-points="393.1,318;265.3,318" d="M 393.1 318 L 265.3 318" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="freeze-lane" data-composition-edge-to="submit-handler" data-composition-edge-id="s03-validate-m5" data-composition-points="393.1,328;265.3,328" d="M 393.1 328 L 265.3 328" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="148.30000000000007" y="298" width="361.79999999999995" height="18" rx="3" class="c-mask"/>
-          <text x="329.20000000000005" y="308" class="t-muted" font-size="11" text-anchor="middle">核對 active 量測凍結、目標分支白名單與 issue 名冊順序</text>
+          <rect x="148.30000000000007" y="308" width="361.79999999999995" height="18" rx="3" class="c-mask"/>
+          <text x="329.20000000000005" y="318" class="t-muted" font-size="11" text-anchor="middle">核對 active 量測凍結、目標分支白名單與 issue 名冊順序</text>
         </g>
-        <text data-detail="context" x="277.3" y="336" class="t-muted" font-size="7"><tspan x="277.3" dy="0">條件：若處於 M5 量測凍結</tspan><tspan x="277.3" dy="11">期間，禁止 built-in smoke</tspan><tspan x="277.3" dy="11">且強制對齊名冊</tspan></text>
+        <text data-detail="context" x="277.3" y="346" class="t-muted" font-size="7"><tspan x="277.3" dy="0">條件：若處於 M5 量測凍結</tspan><tspan x="277.3" dy="11">期間，禁止 built-in smoke</tspan><tspan x="277.3" dy="11">且強制對齊名冊</tspan></text>
         </g>
 
         <g data-edge-from="submit-handler" data-edge-to="sqlite-store" data-edge-label="開啟 IMMEDIATE 寫入交易準備落盤" data-edge-key="3" data-edge-id="s04-begin-tx">
-          <path data-composition-edge-from="submit-handler" data-composition-edge-to="sqlite-store" data-composition-edge-id="s04-begin-tx" data-composition-points="265.3,396;676.7,396" d="M 265.3 396 L 676.7 396" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="submit-handler" data-composition-edge-to="sqlite-store" data-composition-edge-id="s04-begin-tx" data-composition-points="265.3,406;676.7,406" d="M 265.3 406 L 676.7 406" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="362.7" y="376" width="216.6" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="386" class="t-muted" font-size="11" text-anchor="middle">開啟 IMMEDIATE 寫入交易準備落盤</text>
+          <rect x="362.7" y="386" width="216.6" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="396" class="t-muted" font-size="11" text-anchor="middle">開啟 IMMEDIATE 寫入交易準備落盤</text>
         </g>
         </g>
 
         <g data-edge-from="sqlite-store" data-edge-to="intake-gates" data-edge-label="交易內檢查 ReleaseSwitch 與 IntakeClosed 等持久閘門" data-edge-key="4" data-edge-id="s05-check-gate">
-          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="intake-gates" data-composition-edge-id="s05-check-gate" data-composition-points="676.7,454;548.9000000000001,454" d="M 676.7 454 L 548.9000000000001 454" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="intake-gates" data-composition-edge-id="s05-check-gate" data-composition-points="676.7,464;548.9000000000001,464" d="M 676.7 464 L 548.9000000000001 464" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="438.5000000000001" y="434" width="348.59999999999997" height="18" rx="3" class="c-mask"/>
-          <text x="612.8000000000001" y="444" class="t-muted" font-size="11" text-anchor="middle">交易內檢查 ReleaseSwitch 與 IntakeClosed 等持久閘門</text>
+          <rect x="438.5000000000001" y="444" width="348.59999999999997" height="18" rx="3" class="c-mask"/>
+          <text x="612.8000000000001" y="454" class="t-muted" font-size="11" text-anchor="middle">交易內檢查 ReleaseSwitch 與 IntakeClosed 等持久閘門</text>
         </g>
         </g>
 
         <g data-edge-from="intake-gates" data-edge-to="sqlite-store" data-edge-label="確認 submit_allowed 放行（若關閘則拒絕送件）" data-edge-key="5" data-edge-id="s06-gate-verdict">
-          <path data-composition-edge-from="intake-gates" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-gate-verdict" data-composition-points="548.9000000000001,512;676.7,512" d="M 548.9000000000001 512 L 676.7 512" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="intake-gates" data-composition-edge-to="sqlite-store" data-composition-edge-id="s06-gate-verdict" data-composition-points="548.9000000000001,522;676.7,522" d="M 548.9000000000001 522 L 676.7 522" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="461.6000000000001" y="492" width="302.4" height="18" rx="3" class="c-mask"/>
-          <text x="612.8000000000001" y="502" class="t-muted" font-size="11" text-anchor="middle">確認 submit_allowed 放行（若關閘則拒絕送件）</text>
+          <rect x="461.6000000000001" y="502" width="302.4" height="18" rx="3" class="c-mask"/>
+          <text x="612.8000000000001" y="512" class="t-muted" font-size="11" text-anchor="middle">確認 submit_allowed 放行（若關閘則拒絕送件）</text>
         </g>
         </g>
 
         <g data-edge-from="sqlite-store" data-edge-to="submit-handler" data-edge-label="寫入 claims、specs、authorizations、claim_clock 與待抓 issue 請求" data-edge-key="6" data-edge-id="s07-persist-claim">
-          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="submit-handler" data-composition-edge-id="s07-persist-claim" data-composition-points="676.7,570;265.3,570" d="M 676.7 570 L 265.3 570" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="submit-handler" data-composition-edge-id="s07-persist-claim" data-composition-points="676.7,580;265.3,580" d="M 676.7 580 L 265.3 580" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="250.5" y="550" width="441" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="560" class="t-muted" font-size="11" text-anchor="middle">寫入 claims、specs、authorizations、claim_clock 與待抓 issue 請求</text>
+          <rect x="250.5" y="560" width="441" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="570" class="t-muted" font-size="11" text-anchor="middle">寫入 claims、specs、authorizations、claim_clock 與待抓 issue 請求</text>
         </g>
-        <rect data-detail="context" data-graph-role="message-note-background" x="275.3" y="577.6" width="83.8" height="49.39999999999998" rx="2" class="c-mask" pointer-events="none"/>
-        <text data-detail="context" x="277.3" y="588" class="t-muted" font-size="7"><tspan x="277.3" dy="0">產出持久化於 /state</tspan><tspan x="277.3" dy="11">SQLite，計算</tspan><tspan x="277.3" dy="11">authority_digest</tspan><tspan x="277.3" dy="11">鎖定規格與授權版本</tspan></text>
+        <rect data-detail="context" data-graph-role="message-note-background" x="275.3" y="587.6" width="83.8" height="49.39999999999998" rx="2" class="c-mask" pointer-events="none"/>
+        <text data-detail="context" x="277.3" y="598" class="t-muted" font-size="7"><tspan x="277.3" dy="0">產出持久化於 /state</tspan><tspan x="277.3" dy="11">SQLite，計算</tspan><tspan x="277.3" dy="11">authority_digest</tspan><tspan x="277.3" dy="11">鎖定規格與授權版本</tspan></text>
         </g>
 
         <g data-edge-from="sqlite-store" data-edge-to="github-forge" data-edge-label="背景讀取待抓請求並呼叫 gh api" data-edge-key="7" data-edge-id="s08-fetch-issue">
-          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="github-forge" data-composition-edge-id="s08-fetch-issue" data-composition-points="690.7,648;818.5,648" d="M 690.7 648 L 818.5 648" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="sqlite-store" data-composition-edge-to="github-forge" data-composition-edge-id="s08-fetch-issue" data-composition-points="690.7,658;818.5,658" d="M 690.7 658 L 818.5 658" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="652.9000000000001" y="628" width="203.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="754.6000000000001" y="638" class="t-muted" font-size="11" text-anchor="middle">背景讀取待抓請求並呼叫 gh api</text>
+          <rect x="652.9000000000001" y="638" width="203.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="754.6000000000001" y="648" class="t-muted" font-size="11" text-anchor="middle">背景讀取待抓請求並呼叫 gh api</text>
         </g>
-        <text data-detail="context" x="702.7" y="666" class="t-muted" font-size="7"><tspan x="702.7" dy="0">條件：自動背景執行，無須</tspan><tspan x="702.7" dy="11">owner 等待</tspan></text>
+        <text data-detail="context" x="702.7" y="676" class="t-muted" font-size="7"><tspan x="702.7" dy="0">條件：自動背景執行，無須</tspan><tspan x="702.7" dy="11">owner 等待</tspan></text>
         </g>
 
         <g data-edge-from="github-forge" data-edge-to="sqlite-store" data-edge-label="驗證並寫入遠端 issue Snapshot" data-edge-key="8" data-edge-id="s09-save-snapshot">
-          <path data-composition-edge-from="github-forge" data-composition-edge-to="sqlite-store" data-composition-edge-id="s09-save-snapshot" data-composition-points="818.5,732;690.7,732" d="M 818.5 732 L 690.7 732" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="github-forge" data-composition-edge-to="sqlite-store" data-composition-edge-id="s09-save-snapshot" data-composition-points="818.5,752;690.7,752" d="M 818.5 752 L 690.7 752" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="652.9000000000001" y="712" width="203.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="754.6000000000001" y="722" class="t-muted" font-size="11" text-anchor="middle">驗證並寫入遠端 issue Snapshot</text>
+          <rect x="652.9000000000001" y="732" width="203.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="754.6000000000001" y="742" class="t-muted" font-size="11" text-anchor="middle">驗證並寫入遠端 issue Snapshot</text>
         </g>
         </g>
 
         <g data-edge-from="submit-handler" data-edge-to="owner-cli" data-edge-label="回傳新 claim ID、lane 分流結果與初始狀態" data-edge-key="9" data-edge-id="s10-return-receipt">
-          <path data-composition-edge-from="submit-handler" data-composition-edge-to="owner-cli" data-composition-edge-id="s10-return-receipt" data-composition-points="251.3,790;123.5,790" d="M 251.3 790 L 123.5 790" class="a-default" data-animate="edge" style="--step:9" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="submit-handler" data-composition-edge-to="owner-cli" data-composition-edge-id="s10-return-receipt" data-composition-points="251.3,810;123.5,810" d="M 251.3 810 L 123.5 810" class="a-default" data-animate="edge" style="--step:9" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="49.400000000000006" y="770" width="276" height="18" rx="3" class="c-mask"/>
-          <text x="187.4" y="780" class="t-muted" font-size="11" text-anchor="middle">回傳新 claim ID、lane 分流結果與初始狀態</text>
+          <rect x="49.400000000000006" y="790" width="276" height="18" rx="3" class="c-mask"/>
+          <text x="187.4" y="800" class="t-muted" font-size="11" text-anchor="middle">回傳新 claim ID、lane 分流結果與初始狀態</text>
         </g>
         </g>
 
         <!-- Segment Labels -->
         <g data-graph-role="segment-label" data-segment-id="0">
-          <rect x="56" y="116" width="133.60000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="129" class="t-muted" font-size="9" font-weight="600">1. Owner 送件與規格解析</text>
+          <rect x="56" y="230" width="133.60000000000002" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="243" class="t-muted" font-size="9" font-weight="600">1. Owner 送件與規格解析</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="358" width="144" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="371" class="t-muted" font-size="9" font-weight="600">2. 收件開關檢查與交易寫入</text>
+          <rect x="56" y="368" width="144" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="381" class="t-muted" font-size="9" font-weight="600">2. 收件開關檢查與交易寫入</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="610" width="164.8" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="623" class="t-muted" font-size="9" font-weight="600">3. 背景同步 GitHub Issue 快照</text>
+          <rect x="56" y="620" width="164.8" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="633" class="t-muted" font-size="9" font-weight="600">3. 背景同步 GitHub Issue 快照</text>
         </g>
 
         <!-- Participants -->
@@ -5612,10 +5612,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="862" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="882" data-legend-width="93">
-            <path d="M 40 879 L 74 879" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="882" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="882" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="902" data-legend-width="93">
+            <path d="M 40 899 L 74 899" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="902" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

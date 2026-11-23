@@ -131,12 +131,12 @@
     },
     {
       "from": 296,
-      "to": 444,
+      "to": 454,
       "label": "2. 最終簽核（FinalApproval）與建立 ShipCandidate"
     },
     {
-      "from": 458,
-      "to": 664,
+      "from": 468,
+      "to": 684,
       "label": "3. 受管 /git 原子合併、對帳與出貨"
     }
   ],
@@ -171,7 +171,7 @@
       "id": "s04-owner-approve",
       "from": "owner-approval",
       "to": "sqlite-store",
-      "y": 396,
+      "y": 406,
       "label": "寫入 FinalApproval 核准紀錄並於 /state 產生 ShipCandidate",
       "variant": "default"
     },
@@ -179,7 +179,7 @@
       "id": "s05-dispatch-git-op",
       "from": "core-loop",
       "to": "git-ops-runner",
-      "y": 474,
+      "y": 484,
       "label": "建立具備 ExpectedResult（預期 parent 與 tree）的 GitOperation",
       "variant": "default"
     },
@@ -187,7 +187,7 @@
       "id": "s06-cas-update-ref",
       "from": "git-ops-runner",
       "to": "managed-git",
-      "y": 532,
+      "y": 542,
       "label": "在受管 /git 裸倉庫寫入 refs/thala/ship/* 並以 CAS 原子更新目標分支",
       "variant": "default",
       "note": "若中途崩潰重啟，reconcile_merge 會比對祖先與 tree 自動恢復而不重複合併"
@@ -196,7 +196,7 @@
       "id": "s07-record-receipt",
       "from": "managed-git",
       "to": "sqlite-store",
-      "y": 616,
+      "y": 636,
       "label": "落盤 MergeReceipt 並完成出列",
       "variant": "default"
     }

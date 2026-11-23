@@ -2,7 +2,7 @@
   "schema_version": 1,
   "diagram_type": "architecture",
   "meta": {
-    "title": "thala 功能架構總覽｜工作受理、自動決策、隔離執行與 Owner 介入",
+    "title": "thala 功能架構總覽｜派單主線、Workflow 與決策調派",
     "locale": "zh-TW",
     "output": "docs/architecture/architecture.html",
     "quality_profile": "showcase",
@@ -16,39 +16,70 @@
     {
       "id": "agent-dispatch",
       "type": "backend",
-      "label": "3 Agent 選擇與派工",
-      "sublabel": "依 stage 選模型、控額度預留與並行上限",
+      "label": "4 資源調派與額度控管",
+      "sublabel": "訂閱優先選模、週／5h 額度與 slot 預留、Budget 帳本與 pi API fallback",
       "sources": [
         {
-          "path": "crates/thala-daemon/src/gates.rs",
-          "line": 17,
-          "end_line": 38
+          "path": "crates/thala-domain/src/resource.rs",
+          "line": 10,
+          "end_line": 88
         },
         {
-          "path": "crates/thala-daemon/src/discovery.rs",
-          "line": 2259,
-          "end_line": 2292
+          "path": "crates/thala-domain/src/budget.rs",
+          "line": 206,
+          "end_line": 265
         },
         {
-          "path": "crates/thala-domain/src/release.rs",
-          "line": 263,
-          "end_line": 293
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 352,
+          "end_line": 405
         }
       ],
       "pos": [
-        1430,
-        484
+        695,
+        268
       ],
       "size": [
-        280,
-        54
+        385,
+        56
+      ]
+    },
+    {
+      "id": "child-split",
+      "type": "backend",
+      "label": "2a 單拆分（Child Claim）",
+      "sublabel": "拆 <parent>+<name>（深度≤1、父 hold）完工 FanIn",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55
+        },
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 75,
+          "end_line": 104
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 920,
+          "end_line": 926
+        }
+      ],
+      "pos": [
+        40,
+        268
+      ],
+      "size": [
+        265,
+        56
       ]
     },
     {
       "id": "container-ops",
       "type": "frontend",
-      "label": "9 容器營運與升級",
-      "sublabel": "thala-ctl 管理映像建置、升級退版與容器啟停",
+      "label": "容器營運與 M5（Host）",
+      "sublabel": "thala-ctl 升級、外連擷取與定稿",
       "sources": [
         {
           "path": "scripts/container/thala-ctl",
@@ -56,30 +87,30 @@
           "end_line": 102
         },
         {
-          "path": "scripts/container/thala-ctl.d/common.sh",
-          "line": 137,
-          "end_line": 179
-        },
-        {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
           "line": 74,
           "end_line": 111
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/capture-chain.py",
+          "line": 56,
+          "end_line": 99
         }
       ],
       "pos": [
-        400,
+        1310,
         40
       ],
       "size": [
-        320,
-        54
+        195,
+        52
       ]
     },
     {
       "id": "daemon-supervisor",
       "type": "backend",
-      "label": "9 容器內監督與重啟恢復",
-      "sublabel": "thala-init 與 thala-daemon 負責程序監督、重啟清場、磁碟守衛與啟動 job",
+      "label": "容器監督、重啟恢復與磁碟守衛",
+      "sublabel": "thala-init＋thala-daemon（root）：監督 Core／proxy、重啟清場與排程維護",
       "sources": [
         {
           "path": "crates/thala-init/src/main.rs",
@@ -88,8 +119,8 @@
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 151,
-          "end_line": 188
+          "line": 469,
+          "end_line": 508
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
@@ -98,19 +129,50 @@
         }
       ],
       "pos": [
-        70,
+        1195,
         156
       ],
       "size": [
-        650,
-        54
+        535,
+        56
+      ]
+    },
+    {
+      "id": "decision-judgment",
+      "type": "security",
+      "label": "2b Decision 模型（Judgment 層）",
+      "sublabel": "10 決策點：授權採納／4 點規則退路／問 Owner",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 10,
+          "end_line": 24
+        },
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 128
+        },
+        {
+          "path": "crates/thala-domain/src/judgment_provider.rs",
+          "line": 116,
+          "end_line": 141
+        }
+      ],
+      "pos": [
+        760,
+        156
+      ],
+      "size": [
+        320,
+        56
       ]
     },
     {
       "id": "external-agents",
       "type": "external",
-      "label": "11 外部 Agent CLI 整合",
-      "sublabel": "收納 claude／codex／copilot／pi／agy",
+      "label": "5 家 Agent CLI",
+      "sublabel": "claude／codex／copilot／pi／agy",
       "sources": [
         {
           "path": "crates/thala-daemon/harness/claude.json",
@@ -123,25 +185,25 @@
           "end_line": 504
         },
         {
-          "path": "crates/thala-daemon/src/discovery.rs",
-          "line": 2259,
-          "end_line": 2292
+          "path": "crates/thala-daemon/src/platform/unix.rs",
+          "line": 287,
+          "end_line": 307
         }
       ],
       "pos": [
-        70,
-        484
+        1195,
+        596
       ],
       "size": [
-        315,
+        260,
         54
       ]
     },
     {
       "id": "github-forge",
       "type": "external",
-      "label": "11 GitHub Forge 同步",
-      "sublabel": "以專屬 forge UID 呼叫 gh api 抓遠端快照",
+      "label": "GitHub Forge",
+      "sublabel": "forge UID 唯讀抓快照",
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
@@ -155,19 +217,19 @@
         }
       ],
       "pos": [
-        70,
+        1100,
         40
       ],
       "size": [
-        300,
-        54
+        195,
+        52
       ]
     },
     {
       "id": "harvest",
       "type": "backend",
-      "label": "工作成果收割",
-      "sublabel": "讀 terminal.json 轉成 evidence 與 candidate",
+      "label": "6 成果收割、獨立審查與額度結算",
+      "sublabel": "讀 terminal.json 隔離匯入 Candidate、收測試／獨立審查 Evidence、結算 Budget",
       "sources": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
@@ -175,30 +237,61 @@
           "end_line": 84
         },
         {
-          "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 152,
-          "end_line": 180
+          "path": "crates/thala-daemon/src/objects_import.rs",
+          "line": 48,
+          "end_line": 115
         },
         {
-          "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 540,
-          "end_line": 574
+          "path": "crates/thala-domain/src/authorization.rs",
+          "line": 68,
+          "end_line": 105
         }
       ],
       "pos": [
-        860,
-        484
+        600,
+        492
       ],
       "size": [
-        265,
+        480,
         54
+      ]
+    },
+    {
+      "id": "jev-shadow-proxy",
+      "type": "external",
+      "label": "外部 JEV（Shadow 旁路）",
+      "sublabel": "api.typesafe.ai:443｜僅作旁路校正非權威",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/judgment_provider.rs",
+          "line": 16,
+          "end_line": 47
+        },
+        {
+          "path": "crates/thala-daemon/src/shadow.rs",
+          "line": 1,
+          "end_line": 10
+        },
+        {
+          "path": "crates/thala-daemon/src/bin/thala-judgment-proxy.rs",
+          "line": 1,
+          "end_line": 16
+        }
+      ],
+      "pos": [
+        760,
+        40
+      ],
+      "size": [
+        320,
+        52
       ]
     },
     {
       "id": "job-isolation",
       "type": "security",
-      "label": "4 Job 執行與隔離",
-      "sublabel": "配置獨立 persona UID、執行 6 項隔離探針、注入短效憑證並在結束時撤銷",
+      "label": "5 隔離啟動（UID 池＋憑證＋探針）",
+      "sublabel": "依 Persona 租獨立 UID（測試走無網路池）、建 worktree、注入短效憑證、跑隔離探針",
       "sources": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
@@ -207,7 +300,7 @@
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 85,
+          "line": 48,
           "end_line": 102
         },
         {
@@ -217,24 +310,24 @@
         }
       ],
       "pos": [
-        70,
-        260
+        1195,
+        380
       ],
       "size": [
-        650,
+        535,
         54
       ]
     },
     {
       "id": "m5-envelope",
       "type": "security",
-      "label": "8 量測凍結與試跑包絡",
-      "sublabel": "強制唯一 active 凍結、取樣外連並在超限時停派",
+      "label": "M5 量測凍結、試跑包絡與派工閘門",
+      "sublabel": "唯一 active 凍結、/proc/net 取樣對帳、超限自動開閘（Drain／IntakeClosed）",
       "sources": [
         {
-          "path": "crates/thala-daemon/src/cli_m5/trial_freeze.rs",
-          "line": 84,
-          "end_line": 133
+          "path": "crates/thala-daemon/src/gates.rs",
+          "line": 11,
+          "end_line": 38
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
@@ -248,104 +341,73 @@
         }
       ],
       "pos": [
-        1430,
-        588
+        1195,
+        268
       ],
       "size": [
-        280,
-        54
-      ]
-    },
-    {
-      "id": "m5-host-trial",
-      "type": "security",
-      "label": "8 量測與試跑（Host）",
-      "sublabel": "試跑驅動、外連擷取（tshark）與報表定稿",
-      "sources": [
-        {
-          "path": "scripts/container/thala-ctl",
-          "line": 75,
-          "end_line": 89
-        },
-        {
-          "path": "scripts/container/thala-ctl.d/capture-chain.py",
-          "line": 56,
-          "end_line": 99
-        },
-        {
-          "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 25,
-          "end_line": 99
-        }
-      ],
-      "pos": [
-        1380,
-        40
-      ],
-      "size": [
-        330,
-        54
+        535,
+        56
       ]
     },
     {
       "id": "managed-repo",
       "type": "database",
-      "label": "6 受管 Git 儲存庫與 Worktree",
-      "sublabel": "管理 /git 裸倉庫、candidate／ship ref 與 /claim 隔離 worktree",
+      "label": "受管 Git 儲存庫與隔離 Worktree（/git＋/claim）",
+      "sublabel": "/git 裸倉庫存 candidate／refs/thala/ship/* 與目標分支｜/claim 供每 attempt 獨立 worktree 與私有物件目錄",
       "sources": [
         {
-          "path": "crates/thala-daemon/src/objects_import.rs",
-          "line": 104,
-          "end_line": 125
-        },
-        {
           "path": "crates/thala-daemon/src/worktree.rs",
-          "line": 206,
-          "end_line": 218
+          "line": 54,
+          "end_line": 110
         },
         {
           "path": "crates/thala-git/src/git_env.rs",
           "line": 33,
           "end_line": 77
+        },
+        {
+          "path": "crates/thala-daemon/src/objects_import.rs",
+          "line": 104,
+          "end_line": 125
         }
       ],
       "pos": [
-        860,
-        588
+        40,
+        596
       ],
       "size": [
-        550,
+        1040,
         54
       ]
     },
     {
       "id": "merge-ship",
       "type": "backend",
-      "label": "6 合併與出貨",
-      "sublabel": "排入 merge queue、驗 FinalApproval 並出貨",
+      "label": "7 合併佇列、最終簽核與出貨",
+      "sublabel": "集齊 Gate 進 FIFO MergeQueue、FinalApproval 建 ShipCandidate、CAS 合併出貨",
       "sources": [
+        {
+          "path": "crates/thala-domain/src/merge_queue.rs",
+          "line": 15,
+          "end_line": 78
+        },
+        {
+          "path": "crates/thala-domain/src/git_operation.rs",
+          "line": 153,
+          "end_line": 210
+        },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
           "line": 2247,
           "end_line": 2296
-        },
-        {
-          "path": "crates/thala-domain/src/git_operation.rs",
-          "line": 10,
-          "end_line": 20
-        },
-        {
-          "path": "crates/thala-domain/src/merge_queue.rs",
-          "line": 6,
-          "end_line": 75
         }
       ],
       "pos": [
-        1145,
-        484
+        40,
+        492
       ],
       "size": [
-        265,
+        440,
         54
       ]
     },
@@ -353,17 +415,12 @@
       "id": "ops-audit",
       "type": "database",
       "label": "操作稽核雜湊鏈",
-      "sublabel": "ops.jsonl 記容器變更與 owner 介入收據",
+      "sublabel": "ops.jsonl 收據鏈",
       "sources": [
         {
           "path": "crates/thala-domain/src/intervention.rs",
-          "line": 15,
-          "end_line": 72
-        },
-        {
-          "path": "crates/thala-store/src/write/m5.rs",
-          "line": 1343,
-          "end_line": 1373
+          "line": 178,
+          "end_line": 222
         },
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
@@ -372,29 +429,29 @@
         }
       ],
       "pos": [
-        860,
+        1595,
         40
       ],
       "size": [
-        320,
-        54
+        135,
+        52
       ]
     },
     {
       "id": "owner-intervention",
       "type": "frontend",
-      "label": "7 Owner 介入與簽核",
-      "sublabel": "回答提問、選方案、FinalApproval 與解卡",
+      "label": "Owner 裁決與簽核",
+      "sublabel": "thala decide：選方案、解卡與 FinalApproval",
       "sources": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 210,
-          "end_line": 275
+          "line": 959,
+          "end_line": 1004
         },
         {
           "path": "crates/thala-domain/src/judgment.rs",
-          "line": 10,
-          "end_line": 62
+          "line": 90,
+          "end_line": 118
         },
         {
           "path": "crates/thala-store/src/write.rs",
@@ -403,20 +460,56 @@
         }
       ],
       "pos": [
-        860,
-        156
+        345,
+        40
       ],
       "size": [
-        275,
-        54
+        305,
+        52
+      ]
+    },
+    {
+      "id": "persona-skill",
+      "type": "backend",
+      "label": "3 Persona × Skill 組合",
+      "sublabel": "Planner／Builder／Reviewer＋Skill 雜湊物化",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/persona.rs",
+          "line": 3,
+          "end_line": 15
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 199,
+          "end_line": 218
+        },
+        {
+          "path": "crates/thala-daemon/src/skills.rs",
+          "line": 42,
+          "end_line": 75
+        }
+      ],
+      "pos": [
+        325,
+        268
+      ],
+      "size": [
+        255,
+        56
       ]
     },
     {
       "id": "planning-next-step",
       "type": "backend",
-      "label": "2 規劃與下一步決策（Core Loop）",
-      "sublabel": "每輪從 ClaimFacts 純函數推導 NextStep：決定規劃、實作、審查、合併或等待 owner 介入",
+      "label": "2 Core 決策與六大 Workflow（Core Loop）",
+      "sublabel": "依 6 大 workflow（Satisfy／Classify／Multi／CrossVal／GenSelect／Tournament）純函數推導下一步",
       "sources": [
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32
+        },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
           "line": 59,
@@ -425,28 +518,23 @@
         {
           "path": "crates/thala-domain/src/next_step.rs",
           "line": 1721,
-          "end_line": 1730
-        },
-        {
-          "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2097,
-          "end_line": 2113
+          "end_line": 1735
         }
       ],
       "pos": [
-        860,
-        380
+        40,
+        156
       ],
       "size": [
-        850,
-        54
+        610,
+        56
       ]
     },
     {
       "id": "review-gates",
       "type": "backend",
-      "label": "5 審查與測試閘門",
-      "sublabel": "以無網路無憑證測試 UID 跑 .thala/gates",
+      "label": "本地測試閘門",
+      "sublabel": "無網路測試 UID 跑 .thala/gates",
       "sources": [
         {
           "path": ".thala/gates/integration.json",
@@ -459,25 +547,25 @@
           "end_line": 625
         },
         {
-          "path": "crates/thala-daemon/src/launch.rs",
-          "line": 2079,
-          "end_line": 2112
+          "path": "crates/thala-domain/src/gate.rs",
+          "line": 73,
+          "end_line": 125
         }
       ],
       "pos": [
-        405,
-        484
+        1470,
+        596
       ],
       "size": [
-        315,
+        260,
         54
       ]
     },
     {
       "id": "state-audit",
       "type": "database",
-      "label": "10 狀態與稽核（SQLite /state）",
-      "sublabel": "單一狀態權威：WAL＋IMMEDIATE 交易寫入、載入 ClaimFacts 與只增不改稽核事件",
+      "label": "SQLite /state 單一狀態權威與稽核（含 Monitor／Doctor）",
+      "sublabel": "WAL＋IMMEDIATE 交易＋不可變事件＋StateWitness 見證｜存 Claim／Plan／Budget／ReadyJob／Evidence／Judgment",
       "sources": [
         {
           "path": "crates/thala-store/src/connection.rs",
@@ -490,51 +578,25 @@
           "end_line": 1262
         },
         {
-          "path": "crates/thala-store/src/schema.rs",
-          "line": 6,
-          "end_line": 55
-        }
-      ],
-      "pos": [
-        860,
-        260
-      ],
-      "size": [
-        850,
-        54
-      ]
-    },
-    {
-      "id": "status-monitor",
-      "type": "backend",
-      "label": "狀態監看與診斷",
-      "sublabel": "status／inspect／doctor 唯讀查詢",
-      "sources": [
-        {
-          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 490,
-          "end_line": 508
-        },
-        {
           "path": "crates/thala-daemon/src/monitor/server.rs",
           "line": 235,
           "end_line": 248
         }
       ],
       "pos": [
-        1150,
-        156
+        40,
+        380
       ],
       "size": [
-        230,
+        1040,
         54
       ]
     },
     {
       "id": "work-intake",
       "type": "frontend",
-      "label": "1 工作受理",
-      "sublabel": "收 claim／issue、驗收件開關與 lane",
+      "label": "1 派單受理（User／Agent）",
+      "sublabel": "thala submit 選 6 大 workflow 送單",
       "sources": [
         {
           "path": "crates/thala-daemon/src/bin/thala.rs",
@@ -543,29 +605,29 @@
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 85,
-          "end_line": 134
+          "line": 684,
+          "end_line": 747
         },
         {
           "path": "crates/thala-store/src/write.rs",
           "line": 534,
-          "end_line": 538
+          "end_line": 560
         }
       ],
       "pos": [
-        1395,
-        156
+        40,
+        40
       ],
       "size": [
-        315,
-        54
+        285,
+        52
       ]
     },
     {
       "id": "wrapper-sandbox",
       "type": "backend",
-      "label": "4 沙箱 Wrapper 執行",
-      "sublabel": "每 attempt 獨立子行程：寫 runtime.json、降權至租用 UID 跑任務、結束寫 terminal.json",
+      "label": "5b 沙箱 Wrapper 執行（降權子行程）",
+      "sublabel": "每 attempt 獨立子行程：寫 runtime.json、降權跑任務、清殘留程序、寫 terminal.json",
       "sources": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
@@ -584,11 +646,11 @@
         }
       ],
       "pos": [
-        70,
-        380
+        1195,
+        492
       ],
       "size": [
-        650,
+        535,
         54
       ]
     }
@@ -596,111 +658,129 @@
   "boundaries": [
     {
       "kind": "region",
-      "label": "容器外宿主機與外部服務（Host thala-ctl＋ops.jsonl＋GitHub Forge）",
+      "label": "容器外：User／Main Agent 入口、外部服務（JEV 旁路／GitHub）與宿主營運（thala-ctl＋ops.jsonl）",
       "wraps": [
         "container-ops",
         "github-forge",
-        "m5-host-trial",
-        "ops-audit"
+        "jev-shadow-proxy",
+        "ops-audit",
+        "owner-intervention",
+        "work-intake"
+      ],
+      "pad": 14
+    },
+    {
+      "kind": "region",
+      "label": "容器內 Core 編排、Workflow、Decision 層、資源額度與單一狀態權威（core UID：/state＋/git）",
+      "wraps": [
+        "agent-dispatch",
+        "child-split",
+        "decision-judgment",
+        "harvest",
+        "managed-repo",
+        "merge-ship",
+        "persona-skill",
+        "planning-next-step",
+        "state-audit"
       ],
       "pad": 14
     },
     {
       "kind": "security-group",
-      "label": "容器內監督與隔離層（root：thala-init → thala-daemon → UID 租約與探針）",
+      "label": "容器內監督、閘門與隔離啟動層（root：thala-init → thala-daemon → UID 租約與探針）",
       "wraps": [
         "daemon-supervisor",
-        "job-isolation"
+        "job-isolation",
+        "m5-envelope"
       ],
       "pad": 14
     },
     {
       "kind": "security-group",
-      "label": "容器內 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）",
+      "label": "容器內租用 Job UID 沙箱執行層（每 attempt 獨立 persona／gate UID）",
       "wraps": [
         "external-agents",
         "review-gates",
         "wrapper-sandbox"
       ],
       "pad": 14
-    },
-    {
-      "kind": "region",
-      "label": "容器內 Core 決策與狀態權威層（core UID：thala CLI＋SQLite /state＋Core loop＋/git）",
-      "wraps": [
-        "agent-dispatch",
-        "harvest",
-        "m5-envelope",
-        "managed-repo",
-        "merge-ship",
-        "owner-intervention",
-        "planning-next-step",
-        "state-audit",
-        "status-monitor",
-        "work-intake"
-      ],
-      "pad": 14
     }
   ],
   "connections": [
     {
-      "id": "audit-to-intervene",
+      "id": "agents-to-repo",
+      "from": "external-agents",
+      "to": "managed-repo",
+      "label": "改 worktree",
+      "fromSide": "left",
+      "toSide": "right"
+    },
+    {
+      "id": "audit-to-daemon",
       "from": "ops-audit",
-      "to": "owner-intervention",
-      "label": "核對 ops 收據與介入",
+      "to": "daemon-supervisor",
+      "label": "對帳 ops 收據",
       "variant": "dashed",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "id": "core-to-dispatch",
+      "id": "core-to-judgment",
       "from": "planning-next-step",
-      "to": "agent-dispatch",
-      "label": "選型與查派工閘門",
-      "variant": "emphasis",
-      "fromSide": "bottom",
-      "toSide": "top"
+      "to": "decision-judgment",
+      "label": "10 決策點",
+      "variant": "security",
+      "fromSide": "right",
+      "toSide": "left"
     },
     {
-      "id": "core-to-harvest",
+      "id": "core-to-owner",
       "from": "planning-next-step",
-      "to": "harvest",
-      "label": "每輪收割已結束 job",
-      "variant": "emphasis",
-      "fromSide": "bottom",
-      "toSide": "top"
-    },
-    {
-      "id": "core-to-merge",
-      "from": "planning-next-step",
-      "to": "merge-ship",
-      "label": "排入合併佇列與出貨",
-      "variant": "emphasis",
-      "fromSide": "bottom",
-      "toSide": "top"
-    },
-    {
-      "id": "core-to-state",
-      "from": "planning-next-step",
-      "to": "state-audit",
-      "label": "讀 ClaimFacts／寫入決策與派工",
+      "to": "owner-intervention",
+      "label": "AskMainAgent ↔ thala decide",
       "variant": "emphasis",
       "fromSide": "top",
       "toSide": "bottom"
     },
     {
+      "id": "core-to-persona",
+      "from": "planning-next-step",
+      "to": "persona-skill",
+      "label": "3. 指派 Persona 與 required_skills",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "core-to-split",
+      "from": "planning-next-step",
+      "to": "child-split",
+      "label": "2a. CreateChildClaim 拆單／FanIn",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
       "id": "ctl-to-audit",
       "from": "container-ops",
       "to": "ops-audit",
-      "label": "變更先記雜湊鏈",
+      "label": "變更先記鏈",
       "fromSide": "right",
       "toSide": "left"
     },
     {
-      "id": "ctl-to-init",
+      "id": "ctl-to-daemon",
       "from": "container-ops",
       "to": "daemon-supervisor",
-      "label": "建置／升級／啟停容器",
+      "label": "升級／退版／啟停容器",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "daemon-to-envelope",
+      "from": "daemon-supervisor",
+      "to": "m5-envelope",
+      "label": "週期取樣、磁碟與閘門對帳",
       "fromSide": "bottom",
       "toSide": "top"
     },
@@ -708,79 +788,99 @@
       "id": "daemon-to-github",
       "from": "daemon-supervisor",
       "to": "github-forge",
-      "label": "排程抓 issue／PR 快照",
+      "label": "排程抓 issue 快照",
       "variant": "dashed",
       "fromSide": "top",
       "toSide": "bottom"
     },
     {
-      "id": "daemon-to-isolation",
-      "from": "daemon-supervisor",
-      "to": "job-isolation",
-      "label": "每輪啟動 Ready job 與回收租約",
+      "id": "dispatch-to-state",
+      "from": "agent-dispatch",
+      "to": "state-audit",
+      "label": "4. 扣預留額度寫 ReadyJob",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "id": "dispatch-to-envelope",
-      "from": "agent-dispatch",
-      "to": "m5-envelope",
-      "label": "查凍結／超限開閘門停派",
+      "id": "envelope-to-dispatch",
+      "from": "m5-envelope",
+      "to": "agent-dispatch",
+      "label": "閘門停派",
+      "variant": "security",
+      "fromSide": "left",
+      "toSide": "right"
+    },
+    {
+      "id": "envelope-to-isolation",
+      "from": "m5-envelope",
+      "to": "job-isolation",
+      "label": "閘門放行才准啟動 job",
       "variant": "security",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "id": "gates-to-repo",
-      "from": "review-gates",
-      "to": "managed-repo",
-      "label": "在隔離 worktree 跑驗證",
-      "fromSide": "bottom",
-      "toSide": "left"
+      "id": "harvest-to-merge",
+      "from": "harvest",
+      "to": "merge-ship",
+      "label": "7. Gate 全過",
+      "variant": "emphasis",
+      "fromSide": "left",
+      "toSide": "right"
     },
     {
       "id": "harvest-to-repo",
       "from": "harvest",
       "to": "managed-repo",
-      "label": "匯入 commit 與建 candidate",
+      "label": "驗包匯入 Candidate",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "id": "intake-to-state",
+      "id": "harvest-to-state",
+      "from": "harvest",
+      "to": "state-audit",
+      "label": "寫 Candidate／Evidence／結算 Budget",
+      "variant": "emphasis",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "intake-to-core",
       "from": "work-intake",
-      "to": "state-audit",
-      "label": "交易寫入新 claim",
+      "to": "planning-next-step",
+      "label": "1. submit 送單寫入 /state 觸發推導",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"
-    },
-    {
-      "id": "intervene-to-state",
-      "from": "owner-intervention",
-      "to": "state-audit",
-      "label": "寫入回答與簽核",
-      "variant": "emphasis",
-      "fromSide": "bottom",
-      "toSide": "top"
-    },
-    {
-      "id": "isolation-to-state",
-      "from": "job-isolation",
-      "to": "state-audit",
-      "label": "租約＋探針狀態",
-      "fromSide": "right",
-      "toSide": "left"
     },
     {
       "id": "isolation-to-wrapper",
       "from": "job-isolation",
       "to": "wrapper-sandbox",
-      "label": "探針通過後啟動 job-wrapper",
+      "label": "5b. 探針通過啟動 job-wrapper",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"
+    },
+    {
+      "id": "judgment-to-dispatch",
+      "from": "decision-judgment",
+      "to": "agent-dispatch",
+      "label": "選模／成本決策與規則退路",
+      "variant": "security",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "judgment-to-jev",
+      "from": "decision-judgment",
+      "to": "jev-shadow-proxy",
+      "label": "經 proxy 送 Shadow 旁路校正",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom"
     },
     {
       "id": "merge-to-repo",
@@ -792,22 +892,47 @@
       "toSide": "top"
     },
     {
-      "id": "monitor-to-state",
-      "from": "status-monitor",
+      "id": "merge-to-state",
+      "from": "merge-ship",
       "to": "state-audit",
-      "label": "唯讀查詢進度",
-      "variant": "dashed",
+      "label": "寫 MergeReceipt 結案",
+      "variant": "emphasis",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "persona-to-dispatch",
+      "from": "persona-skill",
+      "to": "agent-dispatch",
+      "label": "角色技能契約",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "id": "persona-to-state",
+      "from": "persona-skill",
+      "to": "state-audit",
+      "label": "存 SkillListSnapshot",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "id": "trial-to-intake",
-      "from": "m5-host-trial",
-      "to": "work-intake",
-      "label": "安裝凍結／注入對照試跑",
-      "variant": "dashed",
+      "id": "split-to-state",
+      "from": "child-split",
+      "to": "state-audit",
+      "label": "寫入子單與父 hold 預留",
       "fromSide": "bottom",
       "toSide": "top"
+    },
+    {
+      "id": "state-to-isolation",
+      "from": "state-audit",
+      "to": "job-isolation",
+      "label": "5. 領 ReadyJob",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "left"
     },
     {
       "id": "wrapper-to-agents",
@@ -822,7 +947,7 @@
       "id": "wrapper-to-gates",
       "from": "wrapper-sandbox",
       "to": "review-gates",
-      "label": "local/gate：跑測試閘門",
+      "label": "local/gate 跑驗證",
       "fromSide": "bottom",
       "toSide": "top"
     },
@@ -830,9 +955,10 @@
       "id": "wrapper-to-harvest",
       "from": "wrapper-sandbox",
       "to": "harvest",
-      "label": "產出 terminal.json 供收割",
-      "fromSide": "right",
-      "toSide": "left"
+      "label": "6. terminal",
+      "variant": "emphasis",
+      "fromSide": "left",
+      "toSide": "right"
     }
   ],
   "cards": []

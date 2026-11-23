@@ -11,6 +11,22 @@
 
 ---
 
+## 一張單（Claim）派進去後怎麼走？（總覽主線 `1 → 7` 與核心定位）
+
+總覽圖（[architecture.html](architecture.html)）沿著編號 **`1 → 7`** 呈現一張工作單（`Claim`）從派單到出貨的完整閉環，並明確標出六大核心機制在 `thala` 中的位置與作用：
+
+1. **派單受理（`1 派單受理`）**：User 或 Main Agent 透過 `thala submit` 送入 `Spec`（含驗收標準與 `jev_fields`）、`Authorization` 與選定的 **六大 Workflow 之一**，檢驗收件開關（`submit_allowed`）與 M5 量測凍結名冊後寫入 SQLite `/state`。
+2. **Core 決策與六大 Workflow（`2 Core 決策與六大 Workflow`）**：`thala-core` 每輪從 `/state` 載入完整 `ClaimFacts`，由純函數 `derive_next_step` 依綁定的六大 `WorkflowKind`（`SatisfyUntilDone`、`ClassifyChildren`、`MultiProducerIntegrate`、`CrossValidation`、`GenerateSelect`、`CompareTournament`）展開階段，輸出四種合法動作：`ReadyJob`、`CreateChildClaim`、`GitOperation` 或 `AskMainAgent`。
+   - **單拆分（`2a 單拆分`）**：當 Workflow 宣告 `children` 且父授權允許 `child_claim_allowance` 時，推導 `CreateChildClaim` 產生確定性 ID `<parent>+<name>`（深度上限 `CHILD_CLAIM_MAX_DEPTH = 1`），自父 `Budget` 扣除 `hold` 預留；子單寫回 `/state` 獨立跑完後，透過 `FanIn`／`ChildOutput` 匯聚回父單整合。
+   - **Decision 模型（`2b Decision 模型（Judgment 層）`＋`外部 JEV（Shadow 旁路）`）**：覆蓋全系統 **10 個 `JudgmentPoint`**（收件、任務分類、規模預估、選模、審查／失敗分類、PR 阻擋、成本控制、能力證據、衝突範圍）。經 `judgment::promote` 嚴格分三路：① 回覆的 `QualificationKey` 與 `Authorization.auto_adopt_judgment` 吻合 → **`Adopted`（自動採納）**；② 4 個確定性決策點（任務分類、選模、審查分類、失敗分類）→ **`Fallback`（確定性規則退路）**；③ 無確定性規則或未授權 → **`AskMainAgent`（停下問 Owner／Main Agent，由 `thala decide` 裁決）**。外部 **JEV（TypeSafe System One）** 由 root daemon 啟動獨立 CONNECT 代理 `thala-judgment-proxy`（限連 `api.typesafe.ai:443`）在 M5 僅走 **Shadow 旁路** 稽核與校正，**永不直接成為 authority**。
+3. **Persona × Skill 組合（`3 Persona × Skill 組合`）**：Workflow 與 Plan 為每個 stage 指派三大 `Persona`（`Planner`、`Builder`、`Reviewer`）與 `required_skills`；`skills.rs` 掃描技能目錄產生 `SkillListSnapshot`（內容雜湊 `list_digest`），由 `resolve_required_skills` 驗雜湊並於啟動時物化至隔離工作區，決定角色契約、prompt 與 UID 池分類。
+4. **資源調派與額度控管（`4 資源調派與額度控管`）**：依 `Persona`、授權模型清單與審查獨立性（`IndependenceRequirement`），檢查持久派工閘門（`dispatch_gates`）、各訂閱的週／5 小時視窗與並行 slot 上限（`SubscriptionAvailability`／`SubscriptionReservation`，週額度保留 10% 安全緩衝）以及 `Budget` 預留帳本（含父對子 `hold`）。**訂閱優先**，全部訂閱候選耗盡且授權與預算允許時才切入 `pi` API fallback，扣減預留後寫入 `ReadyJob`。
+5. **隔離啟動與沙箱執行（`5 隔離啟動` → `5b 沙箱 Wrapper`）**：root `thala-daemon` 核對閘門放行後領取 `ReadyJob`，依 `Persona` 從專屬 UID 池（`planner`／`builder`／`reviewer`，本地測試強制走無憑證 `candidate_test` 池）租用獨立 UID，建立 `/claim` 隔離 worktree、物化短效憑證與 skills，通過啟動前隔離探針後啟動 `job-wrapper` 降權跑 5 家 Agent CLI（`claude`／`codex`／`copilot`／`pi`／`agy`）或 `.thala/gates` 測試，結束寫出 `terminal.json`、清殘留程序、撤銷憑證並釋放 UID 租約。
+6. **成果收割、獨立審查與額度結算（`6 成果收割`）**：`harvest` 讀取 `terminal.json`、經 `objects_import` 隔離驗包匯入 `/git` 建 `Candidate`、收割測試與獨立模型審查 `Evidence` 並於 `Budget` 帳本結算實際用量；未通過則回到步驟 2 自動派修。
+7. **合併佇列、最終簽核與出貨（`7 合併與出貨`）**：集齊必備 Gate 後進入目標分支 FIFO `MergeQueue`，首位就緒後依授權請 Owner 簽核 `FinalApproval`（或自動核准）建立 `ShipCandidate`，透過帶 `reconcile_merge` 冪等對帳的 `GitOperation` 在受管 `/git` 寫入 `refs/thala/ship/*` 並以 CAS 更新目標分支結案。
+
+---
+
 ## 自動執行 vs Owner 介入對照表
 
 | 功能頁 | 誰觸發 | 自動執行的步驟 | 需要 Owner 介入的時機 | 產出與儲存位置 |
@@ -34,7 +50,7 @@
 | 檔案 | 角色 |
 | --- | --- |
 | `docs/architecture/pages.json` | 總覽與 11 張功能頁的導覽清單（標題、短標籤、路徑、一句話摘要） |
-| `docs/architecture/facts.json` | 架構總覽的事實層（19 個功能元件、4 個權限邊界、22 條關係與原始碼 SHA-256 錨點） |
+| `docs/architecture/facts.json` | 架構總覽的事實層（21 個功能與決策節點、4 個權限邊界、29 條關係與原始碼 SHA-256 錨點） |
 | `docs/architecture/architecture.json` | 架構總覽的 Archify `architecture` IR |
 | `docs/architecture/architecture.html` | 架構總覽交付 HTML（Archify 原版輸出＋功能導覽列與事實檢視抽屜 overlay） |
 | `docs/architecture/features/README.md` | 功能頁索引、閱讀指南與建模規範 |

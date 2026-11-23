@@ -1,2 +1,3 @@
 - 修正 `thala-ctl m5 pair-run`：在 host 端以既有 git 憑證／credential helper 取出凍結 `base_commit`，並支援彩排專用 `THALA_M5_PAIR_SOURCE_URL` 覆寫到本機 bare repo；容器只讀 `/scratch/repo`，不再在容器內用 `git clone` 連 GitHub 私有 repo。保留 tree 不符時的 `exit 3` / `REFUSED` 檢查。
 - 來源覆寫限本機路徑或本機 `file://` URL；含 `@` 或網路 URL 時以 FAILED 拒絕且不呼叫 git、不回顯來源，未設覆寫仍使用固定 GitHub URL 與 host credential helper。
+- 更新 M5 pair-run Rust 夾具以本機 bare repo 供 host 準備 scratch，驗證 tree 不符時 host REFUSED 且不啟動容器，並以 git 替身驗證未設來源覆寫時的 GitHub URL，全程不連網。

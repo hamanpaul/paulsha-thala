@@ -1,0 +1,365 @@
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+struct StepTiming {
+    total_ns: u128,
+    calls: usize,
+}
+
+fn record_timing(stats: &mut BTreeMap<String, StepTiming>, name: &str, elapsed: Duration) {
+    let entry = stats.entry(name.to_owned()).or_default();
+    entry.total_ns += elapsed.as_nanos();
+    entry.calls += 1;
+}
+
+fn time_step<T, F>(stats: &mut BTreeMap<String, StepTiming>, name: &str, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let start = Instant::now();
+    let value = f();
+    record_timing(stats, name, start.elapsed());
+    value
+}
+
+fn explain_query(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap_or_else(|error| panic!("EXPLAIN QUERY PLAN failed for {sql}: {error}"));
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap_or_else(|error| panic!("query_map on EXPLAIN failed: {error}"));
+    let mut plan = Vec::new();
+    for row in rows {
+        plan.push(row.unwrap_or_else(|error| panic!("row decode failed: {error}")));
+    }
+    plan
+}
+
+fn raw_count<P>(conn: &Connection, sql: &str, params: P) -> usize
+where
+    P: rusqlite::Params,
+{
+    let mut statement = conn
+        .prepare(sql)
+        .unwrap_or_else(|error| panic!("prepare {sql} failed: {error}"));
+    let count: i64 = statement
+        .query_row(params, |row| row.get(0))
+        .unwrap_or_else(|error| panic!("query {sql} failed: {error}"));
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+fn scan_snapshot_ids(conn: &Connection) -> usize {
+    let mut statement = conn
+        .prepare(
+            "SELECT s.snapshot_id FROM snapshots s
+             WHERE NOT EXISTS (
+               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+             )
+             ORDER BY s.observed_seq, s.snapshot_id",
+        )
+        .unwrap();
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    ids.len()
+}
+
+fn scan_runtime_discovery_ids(conn: &Connection) -> usize {
+    let mut statement = conn
+        .prepare(
+            "SELECT s.snapshot_id FROM snapshots s
+             WHERE s.kind = 'agent_capability' AND NOT EXISTS (
+               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+             )
+             ORDER BY s.observed_seq, s.snapshot_id",
+        )
+        .unwrap();
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    ids.len()
+}
+
+fn scan_runtime_subscription_ids(conn: &Connection) -> usize {
+    let mut statement = conn
+        .prepare(
+            "SELECT s.snapshot_id FROM snapshots s
+             WHERE s.kind = 'quota' AND NOT EXISTS (
+               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+             )
+             ORDER BY s.observed_seq, s.snapshot_id",
+        )
+        .unwrap();
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    ids.len()
+}
+
+#[ignore]
+#[test]
+fn prod_snapshot_tick_load_path_benchmark() {
+    let source_db = std::env::var("THALA_PROD_SNAPSHOT_DB").unwrap_or_else(|_| {
+        "/srv/thala-e/rehearsal/cargo-targets/r103-fix-tick/prod-snapshot.db".to_owned()
+    });
+    let copy_db = std::env::var("THALA_PROD_SNAPSHOT_COPY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let src = Path::new(&source_db);
+            let stem = src
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("prod-snapshot");
+            let mut copy = src.to_path_buf();
+            copy.set_file_name(format!("{stem}-bench.db"));
+            copy
+        });
+    if !copy_db.exists() {
+        fs::copy(&source_db, &copy_db).unwrap_or_else(|error| {
+            panic!("copy {source_db} -> {} failed: {error}", copy_db.display());
+        });
+    }
+
+    let connection = thala_store::connection::open_read_only(&copy_db)
+        .unwrap_or_else(|error| panic!("open read-only {} failed: {error}", copy_db.display()));
+    let runtime_now = std::env::var("THALA_PROD_TICK_NOW")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1_700_000_000);
+
+    let replay_count = std::env::var("THALA_PROD_TICK_REPLAY_COUNT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(25);
+
+    let open_claims = thala_store::facts::load_open_claims(&connection)
+        .unwrap_or_else(|error| panic!("load_open_claims failed: {error}"));
+
+    let mut total_ns: u128 = 0;
+    let mut first_claim_facts = Vec::new();
+    let mut step_stats: BTreeMap<String, StepTiming> = BTreeMap::new();
+
+    for replay in 0..replay_count {
+        let mut per_replay: BTreeMap<String, StepTiming> = BTreeMap::new();
+        for claim in &open_claims {
+            let facts = time_step(&mut per_replay, "load_claim_facts_with_runtime", || {
+                thala_store::facts::load_claim_facts_with_runtime(
+                    &connection,
+                    &claim.id,
+                    "bench-runtime",
+                    runtime_now,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "load_claim_facts_with_runtime failed for {}: {error}",
+                        claim.id
+                    )
+                })
+            });
+            if replay == 0 {
+                first_claim_facts.push((claim.id.clone(), facts.clone()));
+            }
+            total_ns += time_step(&mut per_replay, "load_claim_facts_roundtrip", || {
+                let start = Instant::now();
+                let roundtrip = thala_store::facts::load_claim_facts_with_runtime(
+                    &connection,
+                    &claim.id,
+                    "bench-runtime",
+                    runtime_now,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("claim-fact roundtrip failed for {}: {error}", claim.id)
+                });
+                assert_eq!(facts, roundtrip, "claim-facts should be deterministic");
+                assert_eq!(
+                    facts.resources.subscriptions, roundtrip.resources.subscriptions,
+                    "runtime subscriptions should be deterministic"
+                );
+                start.elapsed()
+            })
+            .as_nanos();
+
+            let _ = time_step(&mut per_replay, "snapshots_scan", || {
+                let start = Instant::now();
+                let count = scan_snapshot_ids(&connection);
+                debug_assert!(count > 0);
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "runtime_discovery_scan", || {
+                let start = Instant::now();
+                let count = scan_runtime_discovery_ids(&connection);
+                debug_assert!(count > 0);
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "runtime_subscription_scan", || {
+                let start = Instant::now();
+                let count = scan_runtime_subscription_ids(&connection);
+                debug_assert!(count > 0);
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "jobs_query", || {
+                let start = Instant::now();
+                let _ = raw_count(
+                    &connection,
+                    "SELECT count(*) FROM jobs WHERE claim_id = ?1",
+                    [claim.id.as_ref()],
+                );
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "job_results_query", || {
+                let start = Instant::now();
+                let _ = raw_count(
+                    &connection,
+                    "SELECT count(*) FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt WHERE j.claim_id = ?1",
+                    [claim.id.as_ref()],
+                );
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "evidence_query", || {
+                let start = Instant::now();
+                let _ = raw_count(
+                    &connection,
+                    "SELECT count(*) FROM evidence WHERE claim_id = ?1",
+                    [claim.id.as_ref()],
+                );
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "candidates_query", || {
+                let start = Instant::now();
+                let _ = raw_count(
+                    &connection,
+                    "SELECT count(*) FROM candidates WHERE claim_id = ?1",
+                    [claim.id.as_ref()],
+                );
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "budgets_query", || {
+                let start = Instant::now();
+                let _ = raw_count(
+                    &connection,
+                    "SELECT count(*) FROM budgets WHERE claim_id = ?1",
+                    [claim.id.as_ref()],
+                );
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "ledger_query", || {
+                let start = Instant::now();
+                let _ = raw_count(
+                    &connection,
+                    "SELECT count(*) FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api'",
+                    [claim.id.as_ref()],
+                );
+                start.elapsed()
+            });
+            let _ = time_step(&mut per_replay, "slot_usage_query", || {
+                let start = Instant::now();
+                let _ = thala_store::facts::load_slot_usage(&connection).unwrap_or_else(|error| {
+                    panic!("load_slot_usage failed on replay {replay}: {error}")
+                });
+                start.elapsed()
+            });
+        }
+
+        let runtime_discoveries = time_step(&mut per_replay, "runtime_discoveries_total", || {
+            thala_store::facts::load_runtime_agent_observations(&connection).unwrap_or_else(
+                |error| {
+                    panic!("load_runtime_agent_observations failed on replay {replay}: {error}")
+                },
+            )
+        });
+        let first = runtime_discoveries.clone();
+        let second = time_step(&mut per_replay, "runtime_discoveries_roundtrip", || {
+            thala_store::facts::load_runtime_agent_observations(&connection).unwrap_or_else(
+                |error| panic!("runtime-discovery roundtrip failed on replay {replay}: {error}"),
+            )
+        });
+        assert_eq!(first, second, "runtime discovery should be deterministic");
+
+        let _ = time_step(&mut per_replay, "slot_usage_total", || {
+            let start = Instant::now();
+            let _ = thala_store::facts::load_slot_usage(&connection).unwrap_or_else(|error| {
+                panic!("load_slot_usage failed on replay {replay}: {error}")
+            });
+            start.elapsed()
+        });
+
+        for (name, timing) in &per_replay {
+            let entry = step_stats.entry(name.clone()).or_default();
+            entry.total_ns += timing.total_ns;
+            entry.calls += timing.calls;
+        }
+    }
+
+    for (claim_id, facts) in first_claim_facts {
+        let roundtrip = thala_store::facts::load_claim_facts_with_runtime(
+            &connection,
+            &claim_id,
+            "bench-runtime",
+            runtime_now,
+        )
+        .unwrap_or_else(|error| {
+            panic!("final claim-fact roundtrip failed for {claim_id}: {error}")
+        });
+        assert_eq!(
+            facts, roundtrip,
+            "final claim-fact reproduction should be deterministic"
+        );
+    }
+
+    let total_ms = total_ns as f64 / 1_000_000.0;
+    let mut ordered_steps: Vec<_> = step_stats
+        .iter()
+        .map(|(name, timing)| {
+            (
+                name.clone(),
+                timing.total_ns as f64 / 1_000_000.0,
+                timing.calls,
+            )
+        })
+        .collect();
+    ordered_steps.sort_by(|left, right| right.1.partial_cmp(&left.1).unwrap());
+    let top_steps = ordered_steps
+        .into_iter()
+        .take(10)
+        .map(|(name, total_ms, calls)| {
+            format!("{{\"name\":{name:?},\"total_ms\":{total_ms},\"calls\":{calls}}}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let query_plans = {
+        let latest = explain_query(
+            &connection,
+            "SELECT snapshot_id, kind, body_json FROM snapshots s WHERE NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id) ORDER BY observed_seq, snapshot_id",
+        );
+        let agent = explain_query(
+            &connection,
+            "SELECT s.snapshot_id FROM snapshots s WHERE s.kind = 'agent_capability' AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id) ORDER BY s.observed_seq, s.snapshot_id",
+        );
+        let quota = explain_query(
+            &connection,
+            "SELECT s.snapshot_id FROM snapshots s WHERE s.kind = 'quota' AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id) ORDER BY s.observed_seq, s.snapshot_id",
+        );
+        format!(
+            "{{\"latest_snapshots\":{latest:?},\"agent_capability\":{agent:?},\"quota\":{quota:?}}}"
+        )
+    };
+
+    println!(
+        "{{\"db\":{:?},\"copy_db\":{:?},\"replays\":{replay_count},\"open_claims\":{},\"total_ms\":{total_ms},\"top_steps\":[{top_steps}],\"query_plans\":{query_plans}}}",
+        source_db,
+        copy_db,
+        open_claims.len(),
+    );
+}

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -133,6 +134,7 @@ fn run_loop(
     let state_dir = PathBuf::from(&config.paths.state_dir);
     let tick_path = state_dir.join("core-tick.json");
     let mut slow_tick_streak = 0_u32;
+    let slowest_claim_ms = Cell::new(0_u64);
     let mut previous_data_version = data_version(&connection)?;
     let mut immediate_rounds = 0_u8;
     let mut discovery_work = CoreDiscoveryWork::default();
@@ -164,13 +166,14 @@ fn run_loop(
         periodic_skill_scan::tick(&connection, &config, unix_now())?;
         m5_trial_sampler_tick(&connection, &config, unix_now());
         witness_scan_tick(&connection, &mut witness_pacer);
-        let tick = run_tick(
+        let tick = run_tick_with_timing(
             &connection,
             &config,
             &runtime_instance_id,
             isolation,
             &mut git,
             &mut target_tips,
+            &slowest_claim_ms,
         );
         storage_fault_wiring::observe_tick(&tick, &config);
         if let Err(error) = tick {
@@ -181,7 +184,7 @@ fn run_loop(
         let slot_usage = thala_store::facts::load_slot_usage(&connection).map_err(store_error)?;
         let stats = TickStatsView {
             last_tick_ms: duration_millis(elapsed),
-            slowest_claim_ms: 0,
+            slowest_claim_ms: slowest_claim_ms.get(),
             open_claims: u32::try_from(
                 thala_store::facts::load_open_claims(&connection)
                     .map_err(store_error)?
@@ -354,6 +357,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn run_tick(
     connection: &Connection,
     config: &DaemonConfig,
@@ -361,6 +365,26 @@ fn run_tick(
     isolation: JobIsolation,
     git: &mut GitCli,
     target_tips: &mut TargetTipWatch,
+) -> io::Result<()> {
+    run_tick_with_timing(
+        connection,
+        config,
+        runtime_instance_id,
+        isolation,
+        git,
+        target_tips,
+        &Cell::new(0),
+    )
+}
+
+fn run_tick_with_timing(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    isolation: JobIsolation,
+    git: &mut GitCli,
+    target_tips: &mut TargetTipWatch,
+    slowest_claim_ms: &Cell<u64>,
 ) -> io::Result<()> {
     let now = unix_now();
     // Elapsed cooling can cross the trial threshold without a new terminal.
@@ -376,6 +400,7 @@ fn run_tick(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
+        let claim_started = Instant::now();
         if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
             eprintln!(
                 "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
@@ -403,6 +428,8 @@ fn run_tick(
             // A malformed claim must not stop other claims from progressing this tick.
             eprintln!("Core could not reconcile claim {}: {error}", claim.id);
         }
+        let claim_elapsed_ms = duration_millis(claim_started.elapsed());
+        slowest_claim_ms.set(slowest_claim_ms.get().max(claim_elapsed_ms));
     }
     if stop_requested(&config.paths.state_dir) {
         return Ok(());
@@ -5090,6 +5117,100 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_prefilter_keeps_managed_deleted_branch_worktrees() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS worktrees; DROP TABLE IF EXISTS jobs; DROP TABLE IF EXISTS claims; CREATE TABLE claims (claim_id TEXT PRIMARY KEY); CREATE TABLE jobs (job_id TEXT NOT NULL, attempt INTEGER NOT NULL, claim_id TEXT NOT NULL, PRIMARY KEY (job_id, attempt), FOREIGN KEY (claim_id) REFERENCES claims(claim_id)); CREATE TABLE worktrees (worktree_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, attempt INTEGER NOT NULL, claim_id TEXT NOT NULL, path TEXT NOT NULL, branch TEXT, created_seq INTEGER NOT NULL, deleted_seq INTEGER, FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt), FOREIGN KEY (claim_id) REFERENCES claims(claim_id));",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO claims (claim_id) VALUES (?1), (?2), (?3), (?4)",
+                rusqlite::params![
+                    "claim-managed",
+                    "claim-ignored",
+                    "claim-managed-2",
+                    "claim-missing-branch"
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (job_id, attempt, claim_id) VALUES (?1, ?2, ?3), (?4, ?5, ?6), (?7, ?8, ?9), (?10, ?11, ?12)",
+                rusqlite::params![
+                    "job-managed",
+                    1,
+                    "claim-managed",
+                    "job-ignored",
+                    2,
+                    "claim-ignored",
+                    "job-managed-2",
+                    3,
+                    "claim-managed-2",
+                    "job-missing-branch",
+                    4,
+                    "claim-missing-branch",
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees (worktree_id, job_id, attempt, claim_id, path, branch, created_seq, deleted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8), (?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16), (?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24), (?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
+                rusqlite::params![
+                    "wt-managed",
+                    "job-managed",
+                    1,
+                    "claim-managed",
+                    "/worktrees/managed",
+                    "thala/claim-managed/feature",
+                    10,
+                    100,
+                    "wt-ignored",
+                    "job-ignored",
+                    2,
+                    "claim-ignored",
+                    "/worktrees/ignored",
+                    "other/claim-ignored",
+                    11,
+                    101,
+                    "wt-managed-2",
+                    "job-managed-2",
+                    3,
+                    "claim-managed-2",
+                    "/worktrees/managed-2",
+                    "thala/claim-managed-2/feature",
+                    12,
+                    102,
+                    "wt-missing-branch",
+                    "job-missing-branch",
+                    4,
+                    "claim-missing-branch",
+                    "/worktrees/missing-branch",
+                    None::<String>,
+                    13,
+                    103,
+                ],
+            )
+            .unwrap();
+
+        let actual: Vec<String> = connection
+            .prepare(
+                "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(
+            actual,
+            vec!["claim-managed".to_owned(), "claim-managed-2".to_owned()]
+        );
+    }
+
+    #[test]
     fn s12a_core_without_repo_id_reads_target_tip() {
         let (mut fixture, connection, facts, _) = m4_ship_fixture();
         let mut config = m4_fixture_config(&fixture, &facts);
@@ -9262,7 +9383,9 @@ mod cleanup {
     ) -> io::Result<()> {
         let claims = {
             let mut statement = connection
-                .prepare("SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL ORDER BY claim_id")
+                .prepare(
+                    "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
+                )
                 .map_err(|error| io::Error::other(error.to_string()))?;
             let rows = statement
                 .query_map([], |row| row.get::<_, String>(0))

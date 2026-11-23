@@ -34,12 +34,17 @@ TEST_IMAGE_ID = "sha256:" + "b" * 64
 INJ13 = "F-INJ-13 m5_inj13_status_doctor_degrade_read_only_when_core_absent"
 CLAIM_TEMPLATE = Path(__file__).with_name("fixtures") / "m5-fault-gate" / "inject-claim.json"
 
+# Guard successful multi-process handshakes generously. Only fixtures that can
+# never satisfy the awaited condition opt into the short timeout below.
+SUCCESS_TIMEOUT_S = 12.0
+TIMEOUT_PATH_S = 0.05
+
 # Fake docker: state lives in a directory baked in at generation time, because
 # the host passes docker only a filtered environment (wp14.py convention).
 # Responses come from spec.json by verb or by fixture mode (the argument after
 # `-c <source>`); a list answers successive calls and repeats its last entry.
 FAKE_DOCKER = r'''#!/usr/bin/env python3
-import base64, json, os, pathlib, sys, time
+import base64, json, os, pathlib, sys, threading, time
 STATE = pathlib.Path(@STATE@)
 args = sys.argv[1:]
 with (STATE / "calls.jsonl").open("a") as log:
@@ -62,6 +67,8 @@ def respond(key):
         entry = entry[min(index, len(entry) - 1)]
     return entry
 def finish(entry):
+    if entry.get("block"):
+        threading.Event().wait()  # Never succeeds; the caller must time out and kill us.
     time.sleep(entry.get("sleep", 0))
     if "stdout_b64" in entry:
         sys.stdout.buffer.write(base64.b64decode(entry["stdout_b64"]))
@@ -661,7 +668,10 @@ class TrialDriverTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("m5_trial_driver", DRIVER)
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
-        self.module.PRECONDITION_TIMEOUT_S = 0.05
+        # Success-path checks must tolerate queue pressure; only the explicit
+        # timeout tests keep sub-second budgets.
+        self.module.PRECONDITION_TIMEOUT_S = SUCCESS_TIMEOUT_S
+        self.module.CONVERGENCE_TIMEOUT_S = SUCCESS_TIMEOUT_S
         self.module.POLL_INTERVAL_S = 0.01
 
     @staticmethod
@@ -753,6 +763,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertIn("fail", record["exit_gate"])
 
     def test_inj12_precondition_not_met_never_injects(self):
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         injected = []
         claim = self.arrange("INJ-01", fake=False)
         with self.scenario(lambda status: False, lambda ctl: injected.append(1)):
@@ -781,6 +792,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertIs(record["precondition_met"], True)
         self.assertIsInstance(record["converged_unix"], int)
         self.reset()
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         with self.scenario(lambda status: False, lambda ctl: None):
             self.run_driver(["--mode", "fault", "--scenario", "INJ-01"])
         self.assertEqual(set(self.records()[0]), RECORD_KEYS)
@@ -911,6 +923,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(self.calls(), [STATUS])
 
     def test_inj01_is_not_gated_by_cohort_claims(self):
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         self.arrange("INJ-01", fake=True, claims=[claim_view("cohort-1")])
         rc, output = self.run_driver(["--mode", "fault", "--fake", "--scenario", "INJ-01"])
         self.assertEqual(rc, 3, output)
@@ -918,6 +931,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(self.calls()[0], FREEZE_STATUS)
 
     def test_fake_installs_test_freeze_opens_lane_and_submits_injection_claim(self):
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         claim = self.arrange("INJ-01", fake=True)
         self.answers[" ".join(STATUS)] = ok_json({"claims": [claim_view(claim, lane="lane-7", running=["j-plan"])],
                                                   "runtime": {"gates": []}, "degraded": False})
@@ -1073,6 +1087,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(self.calls(), [FREEZE_STATUS])
 
     def test_fake_intake_reopens_drain_through_cli_and_reads_back_both_gates(self):
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         self.arrange("INJ-01", fake=True)
         self.answers["__after_intake_open__"] = ok_json({"claims": [], "runtime": {"gates": [
             {"reason": "drain", "closed_seq": None}]}})
@@ -1272,7 +1287,7 @@ class FaultGateHostTests(unittest.TestCase):
         self.docker.spec["core-ready"] = {"rc": 3, "stdout": "WAIT F-INJ-13 core-ready Core 尚未啟動\n"}
         rc, stdout, stderr = self.run_host()
         self.assert_failed(rc, stdout)
-        self.assertIn("core-ready", stdout)
+        self.assertIn("core-ready 逾時", stdout)
         self.assertNotIn("pause", self.docker.steps())
         self.assertNotIn("inside", self.docker.steps())
         self.assertIn("logs", self.docker.steps())
@@ -1342,9 +1357,20 @@ class FaultGateHostTests(unittest.TestCase):
         self.assert_clean()
 
     def test_host_timeout_fails_and_removes_container(self):
-        self.module.CONTAINER_TIMEOUT_S = 0.5
-        self.docker.spec["inside"] = {"rc": 0, "sleep": 30, "stdout": INSIDE_OK}
-        rc, stdout, _ = self.run_host()
+        self.docker.spec["inside"] = {"block": True}
+        execute = self.module._Run.exec
+
+        def exec_with_inside_timeout(run, mode, *args, **kwargs):
+            # Pin/boot/prepare retain their normal guards; only the deliberately
+            # blocked inside command is subject to the timeout being tested.
+            if mode == "inside":
+                with patch.object(self.module, "CONTAINER_TIMEOUT_S", 0.5):
+                    return execute(run, mode, *args, **kwargs)
+            return execute(run, mode, *args, **kwargs)
+
+        with patch.object(self.module._Run, "exec", exec_with_inside_timeout):
+            rc, stdout, _ = self.run_host()
+        self.assertEqual(len(self.calls_for("inside")), 1)
         self.assert_failed(rc, stdout)
         self.assertIn("逾時", stdout)
         self.assertEqual(self.docker.steps()[-6:], ["rm -f"] * 2 + ["volume rm"] * 4)
@@ -1697,10 +1723,11 @@ class FaultGateInj12HostTests(unittest.TestCase):
                 ("submit refused", f"exec submit --file /etc/thala/m5-inject/{COHORT}.json",
                  {"rc": 3, "stdout": "REFUSED thala 命令拒絕\n  REFUSED\n"}),
                 ("never listed", "exec status --json",
-                 {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps({"claims": []}) + "\n"}),
+                 {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps({"claims": [], "runtime": {"gates": []}}) + "\n"}),
                 ("listed under a lane", "exec status --json",
                  {"rc": 0, "stdout": "OK thala 命令完成\n" + json.dumps(
-                     {"claims": [{"claim": COHORT, "closed": False, "lane": "lane-1"}]}) + "\n"}),
+                     {"claims": [{"claim": COHORT, "closed": False, "lane": "lane-1"}],
+                      "runtime": {"gates": []}}) + "\n"}),
                 ("status unreadable", "exec status --json", {"rc": 4, "stdout": "FAILED thala 或 Docker 命令失敗\n"})):
             with self.subTest(label):
                 original = self.ctl_spec[key]
@@ -1708,7 +1735,11 @@ class FaultGateInj12HostTests(unittest.TestCase):
                 rc, stdout, _ = self.run_host()
                 self.ctl_spec[key] = original
                 self.assert_failed(rc, stdout)
+                if label in ("never listed", "listed under a lane"):
+                    self.assertIn("cohort claim 未以 active", stdout)
                 self.assertEqual(self.logged("driver-calls.jsonl"), [])
+                self.assertEqual(self.docker.live(), {})
+                self.assertEqual(self.docker.volumes(), [])
 
     def test_inj12_image_and_source_tree_pins_fail_before_any_container(self):
         default = json.dumps(self.docker.spec["images"])
@@ -1877,7 +1908,7 @@ class FaultGateGcHostTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
         self.module.READY_POLL_S = 0
-        self.module.GC_WAIT_S = 0
+        self.module.GC_WAIT_S = SUCCESS_TIMEOUT_S
         self.module.REPO_ROOT = self.repo
         self.module.THALA_CTL = self.ctl
         self.arm("F-GC2")
@@ -2045,6 +2076,7 @@ class FaultGateGcHostTests(unittest.TestCase):
                                   name + "-material"])
 
     def test_builder_never_running_does_not_open_drain(self):
+        self.module.GC_WAIT_S = 0
         self.docker.spec["gc-jobs"] = {"stdout": "F-GC2 builders=0\nOK F-GC2 gc-jobs\n"}
         rc, stdout, _ = self.run_host()
         self.assertNotEqual(rc, 0, stdout)
@@ -2224,7 +2256,7 @@ class FaultGateContainerTests(unittest.TestCase):
             self.module, STATE_DIR=self.state, THALA=str(self.thala), CONFIG=str(self.root / "daemon.json"),
             RELEASE_CORE=self.release_core, FAKE_HARNESS=harness, VOLUME_ROOT=self.root,
             REPO=self.root / "git/repo", GIT=shutil.which("git"), CLI_USER=None, CLI_HOME=str(home),
-            PAUSE_TIMEOUT_S=2))
+            PAUSE_TIMEOUT_S=SUCCESS_TIMEOUT_S))
 
     @staticmethod
     def write_json(path, value):
@@ -2910,8 +2942,6 @@ sys.exit(value.get('rc', 0))
 
     def execute(self, scenario):
         (self.root / 'injection-spec.json').write_text(json.dumps(self.spec))
-        self.module.PRECONDITION_TIMEOUT_S = 0.02
-        self.module.CONVERGENCE_TIMEOUT_S = 0.02
         if scenario == 'INJ-08':
             commands = ('exec release install', 'exec release promote', 'exec release rollback')
             audit_rows = [
@@ -2929,25 +2959,23 @@ sys.exit(value.get('rc', 0))
                     f'exec intervene unclassified --classify op-release-{index} --claim {self.claim} '
                     f'--as manual_git_fix --reason WP18 B-3 hot upgrade fixture 已驗證的 {command}'
                 ] = ok_text('classified')
-            release_rows = [
-                {},
-                {'op-release-1': 'exec release install'},
-                {'op-release-1': 'exec release install'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
-                 'op-release-3': 'exec release rollback'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
-                 'op-release-3': 'exec release rollback'},
-                {'op-release-1': 'exec release install', 'op-release-2': 'exec release promote',
-                 'op-release-3': 'exec release rollback'},
-            ]
-            final_rows = release_rows[-1]
-            def host_ops():
-                return release_rows.pop(0) if release_rows else final_rows
-            with patch.object(self.module, '_host_operator_ops', side_effect=host_ops):
+            # Observe release operations when the fake CLI receives them, not
+            # after a fixed number of host readbacks. Timeout branches skip
+            # successful-flow reads before rollback.
+            owned_release_ops = {}
+            original = self.module._ctl
+
+            def record_release(ctl, *args):
+                result = original(ctl, *args)
+                command = ' '.join(args[:3])
+                if command in commands:
+                    index = commands.index(command) + 1
+                    owned_release_ops[f'op-release-{index}'] = command
+                return result
+
+            with patch.object(self.module, '_host_operator_ops',
+                              side_effect=lambda: dict(owned_release_ops)), \
+                 patch.object(self.module, '_ctl', side_effect=record_release):
                 return self.run_driver(['--mode', 'fault', '--fake', '--scenario', scenario])
         if scenario in ('INJ-06', 'INJ-07'):
             audit = self.host_root / 'audit' / 'ops.jsonl'
@@ -3031,8 +3059,10 @@ sys.exit(value.get('rc', 0))
                 self.setUp()
                 self.prepare(scenario)
                 mutation(self)
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc, output = self.execute(scenario)
                 self.assertEqual(rc, 4, output)
+                self.assertIn('本注入 claim 的 job 未通過收斂檢查', output)
                 self.assertIn('FAILED', output)
                 self.assertIn(DOCTOR, self.calls())
                 self.assertIsNone(self.records()[0]['converged_unix'])
@@ -3068,9 +3098,11 @@ sys.exit(value.get('rc', 0))
             with self.subTest(change=change):
                 self.setUp()
                 self.prepare('INJ-06')
+                self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
                 self.spec['readback'] = {'body': {'jobs': [dict(self.job, **change)]}}
                 rc, output = self.execute('INJ-06')
                 self.assertEqual(rc, 3, output)
+                self.assertIn('precondition 未滿足', output)
                 self.assertFalse(self.records()[0]['precondition_met'])
                 self.assertEqual(self.records()[0]['injected_unix'], 0)
                 self.assertNotIn('release', [row['argv'][-1] for row in self.docker_calls()])
@@ -3517,8 +3549,10 @@ sys.exit(value.get('rc', 0))
                 elif change == 'deleted': report['preserved'] = False
                 elif change == 'wrong-job': report['job'] = 'other@1'
                 self.final['logs'] = {'job-injected@1': 'M5 ' + scenario + ' ' + json.dumps(report)}
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc, output = self.execute(scenario)
                 self.assertEqual(rc, 4, output)
+                self.assertIn('本注入 claim 的 job 未通過收斂檢查', output)
                 self.assertIsNone(self.records()[0]['converged_unix'])
                 self.assertIn(DOCTOR, self.calls())
 
@@ -3541,9 +3575,11 @@ sys.exit(value.get('rc', 0))
                     if invalid == 'no-ready': ready['logs'] = {}
                     elif invalid == 'other-job': ready['jobs'][0]['claim_id'] = 'other'
                     else: ready['leases'][0]['pool'] = 'builder'
+                    self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
                     self.spec['readback'] = {'body': ready}
                     rc, output = self.execute(scenario)
                     self.assertEqual(rc, 3, output)
+                    self.assertIn('precondition 未滿足', output)
                     self.assertFalse(self.records()[0]['precondition_met'])
                     self.assertNotIn('release', [r['argv'][-1] for r in self.docker_calls()])
                     self.assertIn(DOCTOR, self.calls())
@@ -3578,6 +3614,7 @@ sys.exit(value.get('rc', 0))
                 self.setUp()
                 self.prepare_build_or_fence('INJ-08')
                 if failure == 'still-active':
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                     self.final['closed'] = False
                     self.final['jobs'][0].update(state='launched', terminal_collected=0)
                     self.spec['readback'][-1] = {'body': self.final}
@@ -4322,8 +4359,10 @@ class RecoveryDriverTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.setUp(); self.prepare('INJ-02')
                 self.final['jobs'][0][field] = changed
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc, output = self.execute('INJ-02')
                 self.assertEqual(rc, 4, output)
+                self.assertIn('本注入 claim 的 job／merge 未通過收斂檢查', output)
                 self.assertIsNone(self.records()[0]['converged_unix'])
 
     def test_merge_recovery_rejects_duplicate_intent_merge_and_wrong_receipt(self):
@@ -4337,8 +4376,10 @@ class RecoveryDriverTests(unittest.TestCase):
         for change in mutations:
             with self.subTest(change=change):
                 self.setUp(); self.prepare('INJ-03'); change(self.final)
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc, output = self.execute('INJ-03')
                 self.assertEqual(rc, 4, output)
+                self.assertIn('本注入 claim 的 job／merge 未通過收斂檢查', output)
                 self.assertIsNone(self.records()[0]['converged_unix'])
 
     def test_missing_preconditions_never_kill_or_restart(self):
@@ -4348,9 +4389,11 @@ class RecoveryDriverTests(unittest.TestCase):
                                  ('INJ-03', lambda d: d.update(cas=None))]:
             with self.subTest(scenario=scenario, change=change):
                 self.setUp(); self.prepare(scenario); change(self.ready)
+                self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
                 self.spec['readback'] = {'body':self.ready}
                 rc, output = self.execute(scenario)
                 self.assertEqual(rc, 3, output)
+                self.assertIn('precondition 未滿足', output)
                 self.assertFalse(self.records()[0]['precondition_met'])
                 self.assertFalse(any(c['argv'][0]=='kill' or c['argv'][-1]=='kill-daemon' for c in self.docker_calls()))
 
@@ -4519,6 +4562,7 @@ class CoreKillDriverTests(unittest.TestCase):
 
     def test_inj12_ci_release_without_builder_remains_not_counted_and_never_installs_shim(self):
         self.prepare_core()
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         self.spec['inspect']['body'][0]['Config']['Labels']['thala.flavor'] = 'ci-release'
         self.answers[' '.join(STATUS)] = ok_json({'claims':[claim_view(self.claim,lane='lane-7')]})
         rc, output = self.execute('INJ-01')
@@ -4544,9 +4588,11 @@ class CoreKillDriverTests(unittest.TestCase):
                        lambda d:d['jobs'][0].update(state='ready')):
             with self.subTest(change=change):
                 self.setUp(); self.prepare_core(); change(self.ready)
+                self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
                 self.spec['readback'] = {'body':self.ready}
                 rc, output = self.execute('INJ-01')
                 self.assertEqual(rc,3,output)
+                self.assertIn('precondition 未滿足', output)
                 self.assertEqual(self.records()[0]['injected_unix'],0)
                 self.assertFalse(any(c['argv'][-1]=='kill-core' for c in self.docker_calls()))
 
@@ -4561,6 +4607,7 @@ class CoreKillDriverTests(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change):
                 self.setUp(); self.prepare_core(); change(self.final)
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc, output = self.execute('INJ-01')
                 self.assertEqual(rc,4,output)
                 self.assertIsNone(self.records()[0]['converged_unix'])
@@ -4580,13 +4627,16 @@ class CoreKillDriverTests(unittest.TestCase):
                 self.assertFalse(any(c['argv'][-1]=='kill-core' for c in self.docker_calls()))
 
     def test_core_final_audit_and_own_settlement_are_both_required(self):
-        for change in (lambda s:s.final['ledger'].pop(2),
-                       lambda s:s.final['ledger'].append(dict(s.final['ledger'][2])),
-                       lambda s:s.final_audit.update(double_settled=['other-reservation']),
-                       lambda s:s.final_audit.update(open_total=10)):
-            with self.subTest(change=change):
+        for phase, change in (
+                ('settlement', lambda s:s.final['ledger'].pop(2)),
+                ('settlement', lambda s:s.final['ledger'].append(dict(s.final['ledger'][2]))),
+                ('audit', lambda s:s.final_audit.update(double_settled=['other-reservation'])),
+                ('audit', lambda s:s.final_audit.update(open_total=10))):
+            with self.subTest(phase=phase, change=change):
                 self.setUp(); self.prepare_core(); change(self)
                 self.answers['exec trial reservation audit'] = [ok_json([self.audit]), ok_json([self.final_audit])]
+                if phase == 'settlement':
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc, output = self.execute('INJ-01')
                 self.assertEqual(rc,4,output)
                 self.assertNotIn('OK INJ-',output)
@@ -4597,7 +4647,9 @@ class CoreKillDriverTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 self.setUp(); self.prepare_core()
                 if failure == 'kill': self.spec['kill-core'] = {'rc':1}
-                else: self.spec['readback'] = {'body':self.ready}
+                else:
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
+                    self.spec['readback'] = {'body':self.ready}
                 rc, output = self.execute('INJ-01')
                 self.assertEqual(rc,4,output)
                 self.assertNotIn('release',[c['argv'][-1] for c in self.docker_calls()])
@@ -4857,7 +4909,6 @@ class HotUpgradeDriverTests(unittest.TestCase):
 
     def execute_upgrade(self, *, rc_subset=0, empty=False):
         (self.root/'injection-spec.json').write_text(json.dumps(self.spec))
-        self.module.PRECONDITION_TIMEOUT_S = self.module.CONVERGENCE_TIMEOUT_S = .02
         self.rc_calls = []
         if rc_subset:
             import copy
@@ -4916,9 +4967,11 @@ class HotUpgradeDriverTests(unittest.TestCase):
                 elif mutation=='not_running': self.ready['members'][0]['jobs'][0]['state']='terminal'
                 elif mutation=='other_claim': self.ready['members'][0]['jobs'][0]['claim_id']='other'
                 else: self.ready['members'][0]['logs']={}
+                self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
                 self.spec['readback']=[{'body':self.ready}]
                 rc,output=self.execute_upgrade()
                 self.assertEqual(rc,3,output)
+                self.assertIn('precondition 未滿足', output)
                 self.assertFalse(any(c[:3]==['exec','release','promote'] for c in self.calls()))
                 self.assertTrue(all(not r['precondition_met'] and r['injected_unix']==0 for r in self.records()))
 
@@ -4934,6 +4987,8 @@ class HotUpgradeDriverTests(unittest.TestCase):
                 elif mutation=='nonce': job['nonce']='changed'
                 else: job[mutation]+=1
                 self.spec['readback']=self.spec['readback'][:2]+[{'body':self.healthy}]
+                if mutation == 'core':
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc,output=self.execute_upgrade()
                 self.assertEqual(rc,4,output)
                 self.assertEqual(self.rc_calls,[])
@@ -4962,8 +5017,10 @@ class HotUpgradeDriverTests(unittest.TestCase):
                 elif mutation=='history': member['results'][0]['acceptance']='history_only'
                 elif mutation=='missing': member['jobs']=[]
                 else: member['jobs'].append(dict(member['jobs'][0],job_id='retry'))
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc,output=self.execute_upgrade()
                 self.assertEqual(rc,4,output)
+                self.assertIn('本注入 claim 的 job 未正常收取', output)
                 self.assertFalse(any(c[:2]==['exec','cancel'] for c in self.calls()))
                 self.assertTrue(all(r['converged_unix'] is None for r in self.records()))
                 self.assertEqual({r['claim']:r['lost_jobs'] for r in self.records()},
@@ -5005,6 +5062,8 @@ class HotUpgradeDriverTests(unittest.TestCase):
                 elif mutation=='not_healthy': self.healthy['promotion']['state']='switched'
                 else: self.answers[' '.join(DOCTOR)][1]=refused('no')
                 self.spec['readback']=self.spec['readback'][:2]+[{'body':self.healthy}]
+                if mutation in ('open', 'no_pause', 'pending', 'not_healthy'):
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc,output=self.execute_upgrade(empty=True)
                 self.assertEqual(rc,4,output)
 
@@ -5587,13 +5646,17 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 if change=='profile': m['api'][0]['profile']='anthropic'
                 if change=='claim': m['jobs'][0]['claim_id']='other'
                 if change=='model': m['jobs'][0]['agent_model']='claude-haiku-5-5'
-                if change=='status': self.answers[' '.join(STATUS)][1]=ok_json({'claims':[]})
+                if change=='status':
+                    # Preserve the initial idle read, then never list either claim.
+                    self.answers[' '.join(STATUS)] = [ok_json({'claims':[]})]
                 if change=='ready': m['logs'].clear()
                 if change=='lane': m['lane']='another-lane'
                 if change=='target': m['target']='m5-trial'
+                self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
                 self.spec['readback']=[dict(body=self.before)]
                 rc,output=self.execute('INJ-05')
                 self.assertNotEqual(rc,0,output)
+                self.assertIn('precondition 未滿足', output)
                 self.assertNotIn('corrupt',[c['argv'][-1] for c in self.docker_calls()])
                 self.assertEqual(self.records()[0]['injected_unix'],0)
 
@@ -5612,9 +5675,14 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                 if change=='gate-claim': peer['evidence'][0]['claim_id']=self.claim
                 if change=='gate-job': peer['evidence'][0]['origin_job_id']='other'
                 if change=='marker': main['logs'].clear()
-                self.spec['readback'][-1] = {'body': json.loads(json.dumps(self.after))}
+                # Never advance through an unmutated finalized copy: every
+                # post-injection read must retain the counterexample.
+                self.spec['readback'] = [self.spec['readback'][0],
+                                         {'body': json.loads(json.dumps(self.after))}]
+                self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 rc,output=self.execute('INJ-05')
                 self.assertEqual(rc,4,output)
+                self.assertIn('provider 隔離或 job 收斂未通過', output)
                 self.assertNotIn('OK INJ-05',output)
                 operations=[c['argv'][-1] for c in self.docker_calls()]
                 self.assertIn('restore',operations)
@@ -5651,11 +5719,13 @@ class ProviderCorruptionDriverTests(unittest.TestCase):
                         'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
                     self.answers[' '.join(STATUS)]=self.answers[' '.join(STATUS)][:3]
                 elif mode=='uncollected':
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                     self.after['members'][0]['jobs'][0]['terminal_collected']=0
                     self.spec['readback'][-1] = {'body': json.loads(json.dumps(self.after))}
                 elif mode=='drain':
                     self.answers['exec drain --reason operator']={'rc':3,'stdout':'REFUSED thala 命令拒絕\n'}
                 else:
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                     self.answers[' '.join(DOCTOR)]=ok_json({'verdict':{'fail':{'reasons':['residual']}}})
                 rc,output=self.execute('INJ-05')
                 self.assertEqual(rc,4,output)
@@ -5977,8 +6047,12 @@ key = ' '.join(argv)"""))
         for phase in ('precondition','convergence','advance','seed'):
             with self.subTest(phase=phase):
                 self.setUp();self.prepare()
-                if phase=='precondition': self.ready['approvals']=[];self.spec['readback']=[{'body':self.ready}]
-                if phase=='convergence': self.final['target']=self.old
+                if phase=='precondition':
+                    self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
+                    self.ready['approvals']=[];self.spec['readback']=[{'body':self.ready}]
+                if phase=='convergence':
+                    self.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
+                    self.final['target']=self.old
                 # A commit absent from the temporary repo is a real script refusal.
                 if phase in ('advance','seed'): self.spec['commits' if phase=='advance' else 'seed']['body']['commit']='d'*40
                 rc,output=self.execute('INJ-09')
@@ -5995,9 +6069,11 @@ key = ' '.join(argv)"""))
     def test_target_without_a_job_to_watch_is_not_injected(self):
         self.prepare()
         self.ready['jobs']=[]
+        self.module.PRECONDITION_TIMEOUT_S = TIMEOUT_PATH_S
         self.spec['readback']=[{'body':self.ready}]
         rc,output=self.execute('INJ-09')
         self.assertEqual(rc,3,output)
+        self.assertIn('precondition 未滿足', output)
         self.assertFalse(self.records()[0]['precondition_met'])
         self.assertFalse(any(c[0]=='advance-target' and c[-1]==self.move for c in self.calls()))
 
@@ -7055,6 +7131,7 @@ class LostJobsMeasurementTests(unittest.TestCase):
         for scenario in self.SCENARIOS:
             with self.subTest(scenario=scenario):
                 test = self.scene(scenario)
+                test.module.CONVERGENCE_TIMEOUT_S = TIMEOUT_PATH_S
                 self.drop_row(scenario, test.spec['readback'][-1]['body'])
                 if scenario == 'INJ-05':
                     for response in test.spec['readback'][1:]:

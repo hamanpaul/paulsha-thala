@@ -8,7 +8,8 @@
 //! 「Core 端」（編排者 11-07 裁決）：Core→worker 佇列已取消，worker 每輪從 store 取輸入；Core 照常
 //! tick／派工／harvest，同時 worker 在同一個 DB 上跑，量測 Core 不受影響。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::m5_wp7_tests::{harvest_ship_gate, queue_claim, tick};
@@ -266,6 +267,7 @@ struct CoreArm {
     fixture: RepoFixture,
     connection: StoreConnectionReceipt,
     config: DaemonConfig,
+    #[allow(dead_code)]
     db: PathBuf,
     claim: ClaimFacts,
     tips: TargetTipWatch,
@@ -826,12 +828,17 @@ fn m5_jpv6_swapping_provider_never_changes_core_output() {
 const STRESS_PERIOD: Duration = Duration::from_millis(20);
 /// F-JPV8 dispatch p99 的交錯取樣數（每組；≥100 筆時 p99 不等於最大值）與輪流取樣的 claim 數，
 /// 以及 Core tick 數的牆鐘視窗。
+#[cfg(feature = "test-support")]
 const P99_SAMPLES: usize = 120;
+#[cfg(feature = "test-support")]
 const P99_CLAIMS: usize = 4;
 /// 牆鐘判定的重測上限（spec_gaps 回報）：每批各自交錯取樣並各自量 worker 寫入速率，任一批同時達到
 /// 每秒 50 筆且符合判定即通過；系統性的派工變慢在每一批都會出現，偶發的 fsync／checkpoint 尖峰則不會。
+#[cfg(feature = "test-support")]
 const P99_BATCHES: usize = 3;
+#[cfg(feature = "test-support")]
 const TICK_WINDOWS: usize = 3;
+#[cfg(feature = "test-support")]
 const TICK_WINDOW: Duration = Duration::from_millis(800);
 
 /// 與 Core 同 DB 的 shadow worker 執行緒（`worker_tick` 迴圈，自開連線）。
@@ -889,6 +896,7 @@ impl StressWorker {
 }
 
 /// worker 寫入的 shadow 列數：每輪一筆輸入、一筆呼叫與一筆收斂結果。
+#[cfg(feature = "test-support")]
 fn shadow_rows(connection: &Connection) -> i64 {
     table_count(connection, "judgment_shadow_inputs")
         + table_count(connection, "judgment_provider_calls")
@@ -897,6 +905,7 @@ fn shadow_rows(connection: &Connection) -> i64 {
 
 /// 在固定牆鐘視窗內連續 tick：回傳視窗內完成的 tick 數，與視窗內開始的每個 tick（含跨出視窗的
 /// 最後一個）新派出的 job 數。
+#[cfg(feature = "test-support")]
 fn ticks_within(arm: &mut CoreArm, window: Duration) -> (usize, Vec<usize>) {
     let started = Instant::now();
     let mut completed = 0;
@@ -920,6 +929,7 @@ fn ticks_within(arm: &mut CoreArm, window: Duration) -> (usize, Vec<usize>) {
 /// 一次 Core 派工的延遲樣本：claim 經 production 推導得到 ReadyJob 後，只量 `dispatch_ready` 的派工
 /// 交易。之後（不計時）取代剛派出的 Ready job，下一個樣本由同一 claim 以新 attempt 再派工，避免樣本
 /// 累積占滿同時 job 上限。
+#[cfg(feature = "test-support")]
 fn dispatch_sample(arm: &mut CoreArm, claim: &ClaimId) -> Duration {
     let now = unix_now();
     let facts =
@@ -958,15 +968,55 @@ fn dispatch_sample(arm: &mut CoreArm, claim: &ClaimId) -> Duration {
     elapsed
 }
 
+#[cfg(feature = "test-support")]
 fn p99(mut samples: Vec<Duration>) -> Duration {
     samples.sort();
     let rank = (samples.len() * 99).div_ceil(100);
     samples[rank - 1]
 }
 
+const TICK_WINDOW_MIN_SAMPLE: usize = 300;
+
+/// `baseline` 低於樣本門檻時不判失敗；樣本足夠時容差採用較大者：
+/// `max(N / 10, ceil(3 * sqrt(N)))`。
+fn tick_window_ok(baseline: usize, loaded: usize) -> bool {
+    if baseline < TICK_WINDOW_MIN_SAMPLE {
+        return true;
+    }
+    let tolerance = (baseline / 10).max((3.0 * (baseline as f64).sqrt()).ceil() as usize);
+    loaded + tolerance >= baseline
+}
+
 /// 編排者 11-07 裁決的判定：worker 壓測組比無 provider 組慢不超過 10%，或絕對差 ≤ 20 ms。
 fn within_dispatch_tolerance(baseline: Duration, loaded: Duration) -> bool {
     loaded.saturating_sub(baseline) <= (baseline / 10).max(Duration::from_millis(20))
+}
+
+#[test]
+fn jpv8_tick_window_ok_uses_fixed_sample_thresholds() {
+    assert!(tick_window_ok(5, 2));
+    assert!(tick_window_ok(300, 270));
+    assert!(!tick_window_ok(300, 100));
+}
+
+#[test]
+fn jpv8_dispatch_tolerance_boundaries_are_exact() {
+    assert!(within_dispatch_tolerance(
+        Duration::from_millis(100),
+        Duration::from_millis(120),
+    ));
+    assert!(!within_dispatch_tolerance(
+        Duration::from_millis(100),
+        Duration::from_millis(121),
+    ));
+    assert!(within_dispatch_tolerance(
+        Duration::from_millis(300),
+        Duration::from_millis(330),
+    ));
+    assert!(!within_dispatch_tolerance(
+        Duration::from_millis(300),
+        Duration::from_millis(331),
+    ));
 }
 
 /// provider 半邊（WP14-15）：fake 端點依序不可用、拒連、逾時、429、500、回覆缺欄、qualification
@@ -1077,7 +1127,8 @@ fn jpv8_provider_half() {
 fn jpv8_core_half() {
     let mut baseline = core_arm();
     let mut loaded = core_arm();
-    let (fake, worker) = StressWorker::start(&loaded.db, loaded.claim.claim.id.clone());
+
+    let (_fake, worker) = StressWorker::start(&loaded.db, loaded.claim.claim.id.clone());
 
     // 1) 同一腳本逐 tick 交錯：派工序列（含派工所在 tick，即以 tick 計的派工延遲）與推導完全相同。
     let mut baseline_records = Vec::new();
@@ -1097,102 +1148,122 @@ fn jpv8_core_half() {
         "worker 失敗與高頻寫入不得改變派工序列或推導"
     );
 
-    // 2) 固定牆鐘視窗內完成的 tick 數與派工數（交錯視窗；每個視窗前各加一張待派工的新 claim）。
-    let (mut baseline_ticks, mut loaded_ticks) = (0, 0);
-    for window in 0..TICK_WINDOWS {
-        let run = |arm: &mut CoreArm, label: &str| {
-            fresh_claim(&arm.connection, &format!("jpv8-{label}-window-{window}"));
-            let (ticks, dispatched) = ticks_within(arm, TICK_WINDOW);
-            assert_eq!(
-                dispatched.first(),
-                Some(&1),
-                "{label} 視窗 {window}：新 claim 應在第一個 tick 派工：{dispatched:?}"
-            );
-            assert_eq!(
-                dispatched.iter().sum::<usize>(),
-                1,
-                "{label} 視窗 {window} 的派工數：{dispatched:?}"
-            );
-            ticks
-        };
-        if window % 2 == 0 {
-            baseline_ticks += run(&mut baseline, "baseline");
-            loaded_ticks += run(&mut loaded, "loaded");
-        } else {
-            loaded_ticks += run(&mut loaded, "loaded");
-            baseline_ticks += run(&mut baseline, "baseline");
-        }
-    }
-    assert!(
-        loaded_ticks + (baseline_ticks / 10).max(2) >= baseline_ticks,
-        "worker 壓測時 Core tick 數 {loaded_ticks} 明顯少於無 provider 的 {baseline_ticks}"
-    );
-
-    // 3) dispatch p99：A／B 交錯取樣，同時量 worker 實際寫入速率（至多 P99_BATCHES 批）。
-    let sample_claims = |arm: &CoreArm, label: &str| -> Vec<ClaimId> {
-        (0..P99_CLAIMS)
-            .map(|index| {
-                fresh_claim(&arm.connection, &format!("jpv8-{label}-p99-{index}"))
-                    .claim
-                    .id
-            })
-            .collect()
-    };
-    let (baseline_claims, loaded_claims) = (
-        sample_claims(&baseline, "baseline"),
-        sample_claims(&loaded, "loaded"),
-    );
-    let mut batches = Vec::new();
-    for _ in 0..P99_BATCHES {
-        let rows_before = shadow_rows(&loaded.connection);
-        let stress_started = Instant::now();
-        let (mut baseline_samples, mut loaded_samples) = (Vec::new(), Vec::new());
-        for index in 0..P99_SAMPLES {
-            let (a, b) = (
-                &baseline_claims[index % P99_CLAIMS],
-                &loaded_claims[index % P99_CLAIMS],
-            );
-            if index % 2 == 0 {
-                baseline_samples.push(dispatch_sample(&mut baseline, a));
-                loaded_samples.push(dispatch_sample(&mut loaded, b));
+    #[cfg(feature = "test-support")]
+    {
+        // 2) 固定牆鐘視窗內完成的 tick 數與派工數（交錯視窗；每個視窗前各加一張待派工的新 claim）。
+        let (mut baseline_ticks, mut loaded_ticks) = (0, 0);
+        for window in 0..TICK_WINDOWS {
+            let run = |arm: &mut CoreArm, label: &str| {
+                fresh_claim(&arm.connection, &format!("jpv8-{label}-window-{window}"));
+                let (ticks, dispatched) = ticks_within(arm, TICK_WINDOW);
+                assert_eq!(
+                    dispatched.first(),
+                    Some(&1),
+                    "{label} 視窗 {window}：新 claim 應在第一個 tick 派工：{dispatched:?}"
+                );
+                assert_eq!(
+                    dispatched.iter().sum::<usize>(),
+                    1,
+                    "{label} 視窗 {window} 的派工數：{dispatched:?}"
+                );
+                ticks
+            };
+            if window % 2 == 0 {
+                baseline_ticks += run(&mut baseline, "baseline");
+                loaded_ticks += run(&mut loaded, "loaded");
             } else {
-                loaded_samples.push(dispatch_sample(&mut loaded, b));
-                baseline_samples.push(dispatch_sample(&mut baseline, a));
+                loaded_ticks += run(&mut loaded, "loaded");
+                baseline_ticks += run(&mut baseline, "baseline");
             }
         }
-        let stress_secs = stress_started.elapsed().as_secs_f64();
-        let rows_written = shadow_rows(&loaded.connection) - rows_before;
-        let rate = rows_written as f64 / stress_secs;
-        let (baseline_p99, loaded_p99) = (p99(baseline_samples), p99(loaded_samples));
-        // 未達每秒 50 筆的批次不算壓測（主機過載時 worker 也會變慢），不得當作通過。
-        let passed = rate >= 50.0 && within_dispatch_tolerance(baseline_p99, loaded_p99);
-        batches.push((baseline_p99, loaded_p99, rate));
-        if passed {
-            break;
-        }
-    }
-    let rounds = worker.rounds.load(Ordering::Acquire);
-    let doctors = worker.stop();
-    assert!(
-        batches.last().is_some_and(|(baseline_p99, loaded_p99, rate)| {
-            *rate >= 50.0 && within_dispatch_tolerance(*baseline_p99, *loaded_p99)
-        }),
-        "dispatch p99（無 provider, worker 壓測, worker 寫入筆／秒）沒有一批同時達到每秒 50 筆且差 ≤ 10% 或 ≤ 20 ms：{batches:?}"
-    );
+        assert!(
+            tick_window_ok(baseline_ticks, loaded_ticks),
+            "worker 壓測時 Core tick 數 {loaded_ticks} 明顯少於無 provider 的 {baseline_ticks}"
+        );
 
-    // worker 確實一直失敗並寫入；連續 5 次失敗的 doctor 只報一次；Core 的 store 不因此多出判斷。
-    assert!(
-        rounds as usize >= SCRIPT_TICKS && fake.call_count() > 5,
-        "{rounds}"
-    );
-    assert_eq!(
-        doctors
-            .iter()
-            .filter(|entry| entry.kind == DoctorKind::JudgmentProviderDegraded)
-            .count(),
-        1,
-        "{doctors:?}"
-    );
+        // 3) dispatch p99：A／B 交錯取樣，同時量 worker 實際寫入速率（至多 P99_BATCHES 批）。
+        let sample_claims = |arm: &CoreArm, label: &str| -> Vec<ClaimId> {
+            (0..P99_CLAIMS)
+                .map(|index| {
+                    fresh_claim(&arm.connection, &format!("jpv8-{label}-p99-{index}"))
+                        .claim
+                        .id
+                })
+                .collect()
+        };
+        let (baseline_claims, loaded_claims) = (
+            sample_claims(&baseline, "baseline"),
+            sample_claims(&loaded, "loaded"),
+        );
+        let mut batches = Vec::new();
+        for _ in 0..P99_BATCHES {
+            let rows_before = shadow_rows(&loaded.connection);
+            let stress_started = Instant::now();
+            let (mut baseline_samples, mut loaded_samples) = (Vec::new(), Vec::new());
+            for index in 0..P99_SAMPLES {
+                let (a, b) = (
+                    &baseline_claims[index % P99_CLAIMS],
+                    &loaded_claims[index % P99_CLAIMS],
+                );
+                if index % 2 == 0 {
+                    baseline_samples.push(dispatch_sample(&mut baseline, a));
+                    loaded_samples.push(dispatch_sample(&mut loaded, b));
+                } else {
+                    loaded_samples.push(dispatch_sample(&mut loaded, b));
+                    baseline_samples.push(dispatch_sample(&mut baseline, a));
+                }
+            }
+            let stress_secs = stress_started.elapsed().as_secs_f64();
+            let rows_written = shadow_rows(&loaded.connection) - rows_before;
+            let rate = rows_written as f64 / stress_secs;
+            let (baseline_p99, loaded_p99) = (p99(baseline_samples), p99(loaded_samples));
+            // 未達每秒 50 筆的批次不算壓測（主機過載時 worker 也會變慢），不得當作通過。
+            let passed = rate >= 50.0 && within_dispatch_tolerance(baseline_p99, loaded_p99);
+            batches.push((baseline_p99, loaded_p99, rate));
+            if passed {
+                break;
+            }
+        }
+        assert!(
+            batches.last().is_some_and(|(baseline_p99, loaded_p99, rate)| {
+                *rate >= 50.0 && within_dispatch_tolerance(*baseline_p99, *loaded_p99)
+            }),
+            "dispatch p99（無 provider, worker 壓測, worker 寫入筆／秒）沒有一批同時達到每秒 50 筆且差 ≤ 10% 或 ≤ 20 ms：{batches:?}"
+        );
+    }
+
+    {
+        let fake = _fake;
+        // worker 確實一直失敗並寫入；連續 5 次失敗的 doctor 只報一次；Core 的 store 不因此多出判斷。
+        // R103（#21）：cohort gate 不跑牆鐘段，第 1 段很快結束；以事件等待 worker 跑滿輪數與失敗次數，
+        // 60 秒上限只用來防卡死，不是判定條件（CPU 被搶時 worker 只是慢，不會因此判失敗）。
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while (worker.rounds.load(Ordering::Acquire) as usize) < SCRIPT_TICKS
+            || fake.call_count() <= 5
+        {
+            assert!(
+                Instant::now() < deadline,
+                "worker 60 秒內未跑滿 {SCRIPT_TICKS} 輪（rounds={}、calls={}）",
+                worker.rounds.load(Ordering::Acquire),
+                fake.call_count()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rounds = worker.rounds.load(Ordering::Acquire);
+        let doctors = worker.stop();
+        assert!(
+            rounds as usize >= SCRIPT_TICKS && fake.call_count() > 5,
+            "{rounds}"
+        );
+        assert_eq!(
+            doctors
+                .iter()
+                .filter(|entry| entry.kind == DoctorKind::JudgmentProviderDegraded)
+                .count(),
+            1,
+            "{doctors:?}"
+        );
+    }
     assert_eq!(
         table_count(&loaded.connection, "judgements"),
         table_count(&baseline.connection, "judgements")

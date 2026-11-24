@@ -8,7 +8,13 @@ thala_ctl_disk_guard_check() {
   done < <(thala_ctl_disk_paths)
   local -a frees=()
   for path in "${paths[@]+"${paths[@]}"}"; do
-    free="$(thala_disk_free_bytes "$path")"
+    if ! free="$(thala_disk_free_bytes "$path" 2>&1)"; then
+      if thala_ctl_container_running; then
+        thala_ctl_exec_raw drain --reason host-disk >/dev/null || true
+      fi
+      printf '%s\n' "$free"
+      return 4
+    fi
     frees+=("$free")
     if (( free < critical )); then
       low=1
@@ -22,7 +28,8 @@ thala_ctl_disk_guard_check() {
     if thala_ctl_container_running; then
       thala_ctl_exec_raw drain --reason host-disk >/dev/null || true
     fi
-    thala_ctl_refused "host 磁碟低於門檻"
+    printf 'REFUSED host 磁碟低於門檻\n'
+    return 3
   fi
   if (( recovered )) && (( ${#paths[@]} > 0 )) && thala_ctl_container_running; then
     local status_out="" status=0
@@ -36,9 +43,13 @@ if start < 0:
 data = json.loads(raw[start:])
 raise SystemExit(0 if any(g.get("reason") == "host_disk_low" and g.get("closed_seq") is None for g in data.get("gates", [])) else 1)
 '; then
-      thala_ctl_exec_raw drain --reopen --reason host-disk >/dev/null || thala_ctl_failed "無法關閉 HostDiskLow"
+      if ! thala_ctl_exec_raw drain --reopen --reason host-disk >/dev/null; then
+        printf 'FAILED 無法關閉 HostDiskLow\n'
+        return 4
+      fi
     fi
   fi
+  return 0
 }
 
 thala_ctl_disk_guard() {
@@ -49,6 +60,11 @@ thala_ctl_disk_guard() {
   if (($# > 0)); then
     thala_ctl_usage "disk-guard 不接受參數"
   fi
-  thala_ctl_disk_guard_check
+  if thala_ctl_disk_guard_check; then
+    :
+  else
+    local status=$?
+    return "$status"
+  fi
   thala_ctl_ok "host 磁碟高於門檻"
 }

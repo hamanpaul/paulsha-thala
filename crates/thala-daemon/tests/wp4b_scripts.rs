@@ -913,11 +913,22 @@ fn s17f_5_host_disk_guard_opens_and_closes_host_disk_gate() {
 fn s17f_5_host_disk_guard_unknown_path_fails_before_low_watermark() {
     let run = run_real_df(&[], &["disk-guard"]);
     assert_verdict(&run, 4, "FAILED");
-    let missing = run.stdout.lines().next().unwrap_or("").strip_prefix("FAILED 無法取得路徑可用空間：").unwrap();
+    let missing = run
+        .stdout
+        .lines()
+        .next()
+        .unwrap_or("")
+        .strip_prefix("FAILED 無法取得路徑可用空間：")
+        .unwrap();
     assert!(missing.starts_with("/"), "{}", run.stdout);
     assert!(run.log.contains("drain --reason host-disk"), "{}", run.log);
     assert!(!run.log.contains("drain --reopen"), "{}", run.log);
-    assert_eq!(first_line(&run.stdout), format!("FAILED 無法取得路徑可用空間：{missing}"), "{}", run.stdout);
+    assert_eq!(
+        first_line(&run.stdout),
+        format!("FAILED 無法取得路徑可用空間：{missing}"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -928,7 +939,10 @@ fn s17f_5_host_disk_guard_unknown_path_keeps_gate_closed() {
     let missing = ok.join("missing-path");
     let run = run_real_df(
         &[
-            ("THALA_HOST_DISK_PATHS", &format!("{} {}", missing.display(), ok.display())),
+            (
+                "THALA_HOST_DISK_PATHS",
+                &format!("{} {}", missing.display(), ok.display()),
+            ),
             ("THALA_HOST_DISK_CRITICAL_GIB", "0"),
             ("THALA_HOST_DISK_HYSTERESIS_GIB", "0"),
             (
@@ -957,7 +971,10 @@ fn s17f_5_ctl_doctor_unknown_path_lists_all_paths() {
     let missing = ok.join("missing-path");
     let run = run_real_df(
         &[
-            ("THALA_HOST_DISK_PATHS", &format!("{} {}", missing.display(), ok.display())),
+            (
+                "THALA_HOST_DISK_PATHS",
+                &format!("{} {}", missing.display(), ok.display()),
+            ),
             ("THALA_HOST_DISK_CRITICAL_GIB", "0"),
             ("THALA_HOST_DISK_HYSTERESIS_GIB", "0"),
             (
@@ -976,8 +993,16 @@ fn s17f_5_ctl_doctor_unknown_path_lists_all_paths() {
         run.stdout
     );
     assert!(lines.len() >= 3, "{}", run.stdout);
-    assert!(lines[1].contains(&format!("path={} avail=unknown", missing.display())), "{}", run.stdout);
-    assert!(lines[2].contains(&format!("path={} avail=", ok.display())), "{}", run.stdout);
+    assert!(
+        lines[1].contains(&format!("path={} avail=unknown", missing.display())),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        lines[2].contains(&format!("path={} avail=", ok.display())),
+        "{}",
+        run.stdout
+    );
     assert!(!lines[2].contains("avail=unknown"), "{}", run.stdout);
 }
 

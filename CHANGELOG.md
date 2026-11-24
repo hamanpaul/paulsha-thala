@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- `thala-ctl disk-guard` 與 `doctor` 在任一路徑量測失敗時，會先輸出 `FAILED 無法取得路徑可用空間：<path>`（退出碼 4）並保留逐路徑清單；量不到的路徑視為低於門檻、開啟 `HostDiskLow`，且不再被外層 `set -e` 吞掉（host-disk-unknown-path）。
+
 - `thala-ctl restore-backup` 首行結論改寫入 stdout，非法檔名、容器執行中、缺 `THALA_IMAGE`、還原失敗四案各自顯示具體結論與退出碼（2／3／3／4），不再只顯示通用結論（restore-backup-verdict）。
 
 - pair-run 彩排夾具不再受外層 harness 的共享 object 目錄影響；`THALA_M5_PAIR_SOURCE_URL` 指向含 `@` 的既存本機目錄時接受，非目錄值仍拒絕認證資訊（pair-run-source-fixture）。

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- image-builtin 升級的 promotion 不再把 `from` 記成與 `to` 相同：`from` 依序取 symlink 指向且不等於 `to` 的 release，否則取 DB 推導的 current（同樣不等於 `to`），兩者都不成立時為 `None`；`Promote` 請求的 `from` 行為不變（image-builtin-promotion-from）。
+
 - CLI 設定載入失敗時，首行與退出碼 4 不變，第二行新增 `診斷：` 分類（讀取／解析／驗證），不輸出設定內容或 OS 錯誤全文（config-load-diagnostic）。
 
 - `thala-ctl disk-guard` 與 `doctor` 在任一路徑量測失敗時，會先輸出 `FAILED 無法取得路徑可用空間：<path>`（退出碼 4）並保留逐路徑清單；量不到的路徑視為低於門檻、開啟 `HostDiskLow`，且不再被外層 `set -e` 吞掉（host-disk-unknown-path）。

@@ -392,30 +392,44 @@ fn run_tick_with_timing(
     // Reconcile persisted history before processing any claim this tick.
     crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
-    // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
-    // set bounded by open claims and lets a reopened-then-unreadable claim print again.
-    target_tips
-        .unreadable
-        .retain(|id| open_claims.iter().any(|claim| &claim.id == id));
+    // A claim that closed no longer needs its unreadable-tip or deduped status state; dropping it
+    // here keeps the set bounded by open claims and lets a reopened claim emit again.
+    target_tips.retain_open_claims(&open_claims);
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
         let claim_started = Instant::now();
         if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
-            eprintln!(
+            let message = format!(
                 "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
                 claim.id, claim.repo, config.repo_id
             );
+            if target_tips.should_print_message(&claim.id, ClaimLogKind::RepoMismatch, &message) {
+                eprintln!("{message}");
+            }
             continue;
         }
+        target_tips.clear_message(&claim.id, ClaimLogKind::RepoMismatch);
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
         // so facts and launch read the tip as of this tick.
         if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {
             eprintln!("目標分支 tip 同步失敗，claim {}：{error}", claim.id);
         }
-        if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
-            eprintln!("gate bootstrap failed for {}: {error}", claim.id);
+        match bootstrap_gates(connection, git, &claim.id) {
+            Ok(()) => {
+                target_tips.clear_message(&claim.id, ClaimLogKind::GateBootstrapFailed);
+            }
+            Err(error) => {
+                let message = format!("gate bootstrap failed for {}: {error}", claim.id);
+                if target_tips.should_print_message(
+                    &claim.id,
+                    ClaimLogKind::GateBootstrapFailed,
+                    &message,
+                ) {
+                    eprintln!("{message}");
+                }
+            }
         }
         if let Err(error) = process_claim(
             connection,
@@ -3428,11 +3442,60 @@ fn bootstrap_gates(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum ClaimLogKind {
+    RepoMismatch,
+    GateBootstrapFailed,
+}
+
 /// Remembers, per claim, whether the last tick could not read the target-branch tip. The
 /// diagnostic is printed when that state changes, not on every tick.
 #[derive(Default)]
 struct TargetTipWatch {
     unreadable: BTreeSet<thala_domain::ids::ClaimId>,
+    claim_messages: BTreeMap<thala_domain::ids::ClaimId, BTreeMap<ClaimLogKind, String>>,
+}
+
+impl TargetTipWatch {
+    fn retain_open_claims(&mut self, open_claims: &[thala_domain::claim::Claim]) {
+        self.unreadable
+            .retain(|id| open_claims.iter().any(|claim| &claim.id == id));
+        self.claim_messages
+            .retain(|id, _| open_claims.iter().any(|claim| &claim.id == id));
+    }
+
+    fn should_print_message(
+        &mut self,
+        claim: &thala_domain::ids::ClaimId,
+        kind: ClaimLogKind,
+        message: &str,
+    ) -> bool {
+        let state = self.claim_messages.entry(claim.clone()).or_default();
+        match state.get(&kind) {
+            Some(previous) if previous == message => false,
+            Some(_) | None => {
+                state.insert(kind, message.to_owned());
+                true
+            }
+        }
+    }
+
+    fn clear_message(&mut self, claim: &thala_domain::ids::ClaimId, kind: ClaimLogKind) {
+        if let Some(claim_state) = self.claim_messages.get_mut(claim) {
+            claim_state.remove(&kind);
+            if claim_state.is_empty() {
+                self.claim_messages.remove(claim);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn claim_message_state(
+        &self,
+        claim: &thala_domain::ids::ClaimId,
+    ) -> Option<&BTreeMap<ClaimLogKind, String>> {
+        self.claim_messages.get(claim)
+    }
 }
 
 /// Keeps the claim's `GitTargetTip` snapshot equal to the live tip of its (repo, branch) every tick
@@ -3646,6 +3709,7 @@ mod tests {
     use thala_domain::job::InputManifest;
     use thala_domain::next_step::ReadyJob;
     use thala_domain::persona::Persona;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
     pub(super) fn m4_ship_fixture() -> (
         thala_git::fixture::RepoFixture,
@@ -5250,6 +5314,257 @@ mod tests {
         .unwrap();
         let stored = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
         assert_eq!(stored.merge_queue.current_tip, before);
+    }
+
+    #[test]
+    fn s12a_repo_mismatch_dedupe_state_is_per_claim_and_content() {
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let claim = facts.claim.id.clone();
+        let mut config = m4_fixture_config(&fixture, &facts);
+        config.repo_id = "wrong-repo".into();
+        let mut tips = TargetTipWatch::default();
+        for _ in 0..5 {
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+        }
+        let state = tips.claim_message_state(&claim).unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(
+            state.get(&ClaimLogKind::RepoMismatch),
+            Some(&format!(
+                "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
+                claim, facts.claim.repo, config.repo_id
+            ))
+        );
+        let before_jobs = connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = ?1",
+                [claim.as_ref()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        let before_view = thala_store::facts::load_derived_view(&connection, &claim).unwrap();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM jobs WHERE claim_id = ?1",
+                    [claim.as_ref()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            before_jobs
+        );
+        assert_eq!(
+            thala_store::facts::load_derived_view(&connection, &claim).unwrap(),
+            before_view
+        );
+
+        config.repo_id = "another-wrong-repo".into();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        let state = tips.claim_message_state(&claim).unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(
+            state.get(&ClaimLogKind::RepoMismatch),
+            Some(&format!(
+                "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
+                claim, facts.claim.repo, config.repo_id
+            ))
+        );
+
+        config.repo_id = facts.claim.repo.to_string();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        assert!(tips.claim_message_state(&claim).is_none());
+
+        config.repo_id = "final-wrong-repo".into();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        assert_eq!(
+            tips.claim_message_state(&claim)
+                .unwrap()
+                .get(&ClaimLogKind::RepoMismatch),
+            Some(&format!(
+                "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
+                claim, facts.claim.repo, config.repo_id
+            ))
+        );
+    }
+
+    #[test]
+    fn s12a_gate_bootstrap_failure_dedupe_state_is_per_claim_and_recovery() {
+        let (mut fixture, _, _, _) = m4_ship_fixture();
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let mut facts = ClaimFactsBuilder::new("bootstrap-dedupe").build();
+        facts.claim.target_branch = BranchName::from("missing-branch");
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let claim = facts.claim.id.clone();
+        let config = m4_fixture_config(&fixture, &facts);
+        let mut tips = TargetTipWatch::default();
+        for _ in 0..5 {
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+        }
+        assert_eq!(tips.unreadable.len(), 1);
+        assert!(tips.unreadable.contains(&claim));
+        let state = tips.claim_message_state(&claim).unwrap();
+        assert_eq!(state.len(), 1);
+        assert!(state.contains_key(&ClaimLogKind::GateBootstrapFailed));
+
+        let head = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+        fixture.branch("missing-branch", &head);
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        assert!(tips.claim_message_state(&claim).is_none());
+
+        fixture
+            .cli
+            .run_with_timeout(
+                ["update-ref", "-d", "refs/heads/missing-branch"],
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        let state = tips.claim_message_state(&claim).unwrap();
+        assert_eq!(state.len(), 1);
+        assert!(state.contains_key(&ClaimLogKind::GateBootstrapFailed));
+    }
+
+    #[test]
+    fn s12a_message_dedupe_predicate_tracks_keyed_content_and_clears() {
+        let claim = ClaimId::from("dedupe-claim");
+        let mut tips = TargetTipWatch::default();
+        let repo_message =
+            "claim dedupe-claim 的 repo repo 與 daemon 的 repo id wrong-repo 不符，略過處理";
+        assert!(tips.should_print_message(&claim, ClaimLogKind::RepoMismatch, repo_message));
+        for _ in 0..5 {
+            assert!(!tips.should_print_message(&claim, ClaimLogKind::RepoMismatch, repo_message));
+        }
+        assert!(tips.should_print_message(
+            &claim,
+            ClaimLogKind::RepoMismatch,
+            "claim dedupe-claim 的 repo repo 與 daemon 的 repo id newer-repo 不符，略過處理",
+        ));
+        tips.clear_message(&claim, ClaimLogKind::RepoMismatch);
+        assert!(tips.should_print_message(&claim, ClaimLogKind::RepoMismatch, repo_message));
+
+        let gate_message = "gate bootstrap failed for dedupe-claim: missing branch";
+        assert!(tips.should_print_message(&claim, ClaimLogKind::GateBootstrapFailed, gate_message));
+        for _ in 0..4 {
+            assert!(!tips.should_print_message(
+                &claim,
+                ClaimLogKind::GateBootstrapFailed,
+                gate_message,
+            ));
+        }
+        assert!(tips.should_print_message(
+            &claim,
+            ClaimLogKind::GateBootstrapFailed,
+            "gate bootstrap failed for dedupe-claim: missing branch on a new target",
+        ));
+    }
+
+    #[test]
+    fn s12a_close_claim_clears_dedupe_state() {
+        use thala_domain::closure::Closure;
+        use thala_domain::ids::{DecisionId, NonEmptyString};
+
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let claim = facts.claim.id.clone();
+        let mut config = m4_fixture_config(&fixture, &facts);
+        config.repo_id = "wrong-repo".into();
+        let mut tips = TargetTipWatch::default();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        assert!(tips.claim_message_state(&claim).is_some());
+
+        thala_store::write::close_claim(
+            &connection,
+            &claim,
+            &Closure::Reject {
+                reason: NonEmptyString::new("closed for dedupe reset").unwrap(),
+                decided_by: DecisionId::from("owner"),
+            },
+            100,
+            0,
+        )
+        .unwrap();
+        run_tick(
+            &connection,
+            &config,
+            "runtime",
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut tips,
+        )
+        .unwrap();
+        assert!(tips.claim_message_state(&claim).is_none());
     }
 
     pub(super) fn m4_approve_ship(connection: &Connection, facts: &ClaimFacts) -> ClaimFacts {

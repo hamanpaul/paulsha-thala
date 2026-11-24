@@ -53,6 +53,9 @@ COLLECTION_MARGIN_SECS = 120
 COLLECTION_WAIT_SECS = PLANNER_JOB_TIMEOUT_SECS + COLLECTION_MARGIN_SECS
 CONFIG = '/etc/thala/daemon.json'
 PROBE = '/wp14c/wp14c_probe.py'
+# Upper bound for the host output bytes piped into the scan-final container.
+# Shared with the probe (contract.SCAN_FINAL_STDIN_MAX); over the limit is fail-closed.
+SCAN_FINAL_STDIN_MAX = 32 * 1024 * 1024
 
 
 def mount_dst(spec):
@@ -486,12 +489,14 @@ class Driver:
         self.observed_jobs, self.observed_records = [], {}
         self.evidence = {'prod': {}, 'fixtures': [], 'errors': []}
 
-    def run(self, args, *, env=None, timeout=120, check=True, step=None):
+    def run(self, args, *, env=None, timeout=120, check=True, step=None, stdin=None):
         step_name = step or getattr(self, 'step', 'driver')
         subcmd = extract_subcommand(args)
+        # Explicit payload only: without stdin the child inherits nothing from this process's input.
+        piped = {} if stdin is None else {'input': stdin}
         try:
             result = subprocess.run([str(a) for a in args], env=env or self.env,
-                                    capture_output=True, timeout=timeout)
+                                    capture_output=True, timeout=timeout, **piped)
         except subprocess.TimeoutExpired as error:
             for raw in (error.stdout, error.stderr):
                 if raw:
@@ -510,7 +515,7 @@ class Driver:
     def dock(self, *args, **kwargs):
         return self.run(['docker', *args], **kwargs)
 
-    def once_argv(self, *args, mounts=()):
+    def once_argv(self, *args, mounts=(), interactive=False):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
         mounts_list = list(mounts)
@@ -523,14 +528,15 @@ class Driver:
             '--mount', f'type=bind,src={self.root / "docker/tests"},dst=/wp14c,readonly'
         ]
         all_mounts = deduplicate_mounts(base, mounts_list)
-        return ['docker', 'run', '--rm', '--name', name, '--network', 'none',
+        stdin_flag = ['-i'] if interactive else []
+        return ['docker', 'run', '--rm', *stdin_flag, '--name', name, '--network', 'none',
                 *self.security(), '--env', 'PYTHONDONTWRITEBYTECODE=1',
                 '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
                 *all_mounts, '--entrypoint', args[0], self.image, *args[1:]]
 
-    def once(self, *args, mounts=(), **kwargs):
-        argv = self.once_argv(*args, mounts=mounts)
-        return self.run(argv, **kwargs)
+    def once(self, *args, mounts=(), stdin=None, **kwargs):
+        argv = self.once_argv(*args, mounts=mounts, interactive=stdin is not None)
+        return self.run(argv, stdin=stdin, **kwargs)
 
     @staticmethod
     def security():
@@ -819,7 +825,10 @@ class Driver:
             self.running = False
         if self.volumes:
             try:
-                scanned = json.loads(self.once('python3', PROBE, 'scan-final', mounts=self.mounts).stdout)
+                # Host bytes gathered so far go to the container; the probe bounds the read.
+                payload = b''.join(self.outputs)[:SCAN_FINAL_STDIN_MAX + 1]
+                scanned = json.loads(self.once('python3', PROBE, 'scan-final', mounts=self.mounts,
+                                               stdin=payload).stdout)
                 self.note_scan(scanned)
                 self.scan_complete = True
             except Exception as e:

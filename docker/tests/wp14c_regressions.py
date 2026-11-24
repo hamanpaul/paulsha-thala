@@ -1813,5 +1813,156 @@ class RealHarnessTests(unittest.TestCase):
                 m._HOST_VALUES[:] = []
 
 
+    def _scan_driver(self, m):
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], None)
+        driver.image = 'sha256:synthetic'
+        driver.volumes = [driver.prefix + '-state']
+        driver.mounts = ['--mount', f'type=volume,src={driver.volumes[0]},dst=/state']
+        return driver
+
+    def _close_with_probe_scan_final(self, m, driver, seen, expected_input, compare_error=None):
+        """Run close() with the real probe scan-final behind the docker boundary.
+
+        The boundary checks the argv shape and forwards the stdin bytes to probe
+        main(['scan-final']); it returns the probe's own printed JSON.
+        """
+        import wp14c_probe
+        out, err = io.StringIO(), io.StringIO()
+
+        def docker_boundary(argv, **kwargs):
+            self.assertEqual(argv[0], 'docker')
+            if argv[1] == 'run' and '--rm' in argv:
+                self.assertLess(argv.index('-i'), argv.index('--entrypoint'))
+                self.assertEqual(argv[-2:], [m.PROBE, 'scan-final'])
+                self.assertEqual(kwargs['input'], expected_input)
+                probe_out = io.StringIO()
+                stdin = io.TextIOWrapper(io.BytesIO(kwargs['input']))
+                with patch.object(sys, 'stdin', stdin), contextlib.redirect_stdout(probe_out):
+                    wp14c_probe.main(['scan-final'])
+                return subprocess.CompletedProcess(argv, 0, probe_out.getvalue().encode(), b'')
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        compare = (patch.object(wp14c_probe, 'compare_host_output', side_effect=compare_error)
+                   if compare_error else contextlib.nullcontext())
+        with patch.object(m.subprocess, 'run', side_effect=docker_boundary), \
+                patch.object(wp14c_probe, 'SEEN_VALUES', seen), \
+                patch.object(wp14c_probe, 'scan', return_value={'scan_clean': True}), \
+                patch.object(wp14c_probe, 'credential_values', return_value=[b'synthetic-cred-0123456']), \
+                patch.object(wp14c_probe, 'job_home_values', return_value=[]), \
+                compare, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            driver.close()
+        return out.getvalue(), err.getvalue()
+
+    def _assert_no_value_disclosed(self, driver, values, *texts):
+        evidence = dict(driver.evidence, output_scan_hits=driver.scan_hits)
+        rendered = [json.dumps(driver.scan_hits, sort_keys=True), json.dumps(evidence, sort_keys=True)]
+        for value in values:
+            for text in (*texts, *rendered):
+                self.assertNotIn(value, text)
+                self.assertNotIn(value[:8], text)
+
+    def test_scan_final_refreshed_value_only_in_seen_file_leaks(self):
+        m = self.driver()
+        import wp14c_probe
+        refreshed = 'refreshed-seen-only-synthetic-0011'
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            seen.write_bytes(refreshed.encode().hex().encode() + b'\n')
+            driver = self._scan_driver(m)
+            try:
+                outputs = [b'ok line\n', ('failed with ' + refreshed + '\n').encode()]
+                driver.outputs.extend(outputs)
+                stdout, stderr = self._close_with_probe_scan_final(m, driver, seen, b''.join(outputs))
+                self.assertTrue(driver.scan_complete)
+                self.assertTrue(driver.leaked)
+                self.assertEqual([(h['path'], h['kind'], h['labels']) for h in driver.scan_hits],
+                                 [('<host-output>', 'value', [])])
+                self._assert_no_value_disclosed(driver, [refreshed], stdout, stderr)
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+
+    def test_scan_final_without_seen_or_job_values_is_clean(self):
+        m = self.driver()
+        refreshed = 'refreshed-absent-synthetic-0012'
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            seen.write_bytes(b'')
+            driver = self._scan_driver(m)
+            try:
+                outputs = [b'clean output\n', b'', b'more clean output\n']
+                driver.outputs.extend(outputs)
+                stdout, stderr = self._close_with_probe_scan_final(m, driver, seen, b''.join(outputs))
+                self.assertTrue(driver.scan_complete)
+                self.assertFalse(driver.leaked)
+                self.assertEqual(driver.scan_hits, [])
+                self._assert_no_value_disclosed(driver, [refreshed], stdout, stderr)
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+
+    def test_scan_final_host_bytes_over_limit_are_incomplete_and_fail_closed(self):
+        m = self.driver()
+        import wp14c_probe
+        limit = m.SCAN_FINAL_STDIN_MAX
+        self.assertEqual(limit, wp14c_probe.contract.SCAN_FINAL_STDIN_MAX)
+        over = 'overflow-value-synthetic-0013'
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            seen.write_bytes(b'')
+            driver = self._scan_driver(m)
+            try:
+                driver.outputs.append(b'x' * limit + b'\n' + over.encode())
+                expected = b''.join(driver.outputs)[:limit + 1]
+                stdout, stderr = self._close_with_probe_scan_final(m, driver, seen, expected)
+                self.assertTrue(driver.scan_complete)
+                self.assertTrue(driver.leaked)
+                self.assertEqual(driver.scan_hits, [{'path': '<host-output>', 'kind': 'incomplete',
+                                                     'labels': [], 'error': 'read:stdin_limit'}])
+                self._assert_no_value_disclosed(driver, [over], stdout, stderr)
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+
+    def test_scan_final_host_compare_exception_is_incomplete_without_text(self):
+        m = self.driver()
+        refreshed = 'refreshed-compare-raise-synthetic-0014'
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            seen.write_bytes(refreshed.encode().hex().encode() + b'\n')
+            driver = self._scan_driver(m)
+            try:
+                outputs = [('raise with ' + refreshed).encode()]
+                driver.outputs.extend(outputs)
+                failure = RuntimeError('synthetic compare failure ' + refreshed)
+                stdout, stderr = self._close_with_probe_scan_final(
+                    m, driver, seen, b''.join(outputs), compare_error=failure)
+                self.assertTrue(driver.scan_complete)
+                self.assertTrue(driver.leaked)
+                self.assertEqual(driver.scan_hits, [{'path': '<host-output>', 'kind': 'incomplete',
+                                                     'labels': [], 'error': 'read:host_compare'}])
+                self._assert_no_value_disclosed(driver, [refreshed], stdout, stderr, 'synthetic compare')
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+
+    def test_probe_scan_final_empty_stdin_keeps_output_unchanged(self):
+        self.driver()
+        import wp14c_probe
+        output = io.StringIO()
+        with patch.object(wp14c_probe, 'scan', return_value={'scan_clean': True}), \
+                patch.object(wp14c_probe, 'credential_values', return_value=[]), \
+                patch.object(wp14c_probe, 'load_seen_values', return_value=[]), \
+                patch.object(wp14c_probe, 'job_home_values', return_value=[]), \
+                patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b''))), \
+                contextlib.redirect_stdout(output):
+            wp14c_probe.main(['scan-final'])
+        self.assertEqual(json.loads(output.getvalue()), {'scan_clean': True})
+
+
 if __name__ == '__main__':
     unittest.main()

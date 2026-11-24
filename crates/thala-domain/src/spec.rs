@@ -268,6 +268,38 @@ mod tests {
     }
 
     #[test]
+    fn spec_validate_accepts_cross_criterion_then_mapping() {
+        let mut ac1 = criterion("AC-1");
+        ac1.gherkin.push(GherkinScenario {
+            title: "scenario".to_owned(),
+            given: Vec::new(),
+            when: Vec::new(),
+            then: vec![(
+                "result appears".to_owned(),
+                AcceptanceCriterionId("AC-2".to_owned()),
+            )],
+        });
+        let ac2 = criterion("AC-2");
+
+        assert_eq!(spec(vec![ac1.clone(), ac2.clone()]).validate(), Ok(()));
+        assert_eq!(spec(vec![ac2.clone(), ac1.clone()]).validate(), Ok(()));
+
+        let mut unmapped = ac1;
+        unmapped.gherkin[0].then = vec![(
+            "result appears".to_owned(),
+            AcceptanceCriterionId("AC-3".to_owned()),
+        )];
+
+        assert_eq!(
+            spec(vec![unmapped, ac2]).validate(),
+            Err(vec![SpecError::GherkinThenUnmapped {
+                criterion: AcceptanceCriterionId("AC-1".to_owned()),
+                then: "result appears".to_owned(),
+            }])
+        );
+    }
+
+    #[test]
     fn jev_completeness_reports_missing_fields_and_complete_state() {
         let missing = spec(Vec::new()).jev_fields.completeness();
         assert_eq!(

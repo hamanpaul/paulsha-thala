@@ -89,5 +89,12 @@
     "subject_ref": "coverage-s9",
     "note": "T1 v6 coverage lane：依 owner R98（RC 8ca66d9 不變，v6 只修正 rc_subset 清單）重新凍結後開啟；coverage lane 上限為 8（owner R68，凍結 lane_caps.coverage=8；fault_injection 14 不變）；根 claim 為 v6 範本的 t1-coverage-s9-review-v5、t1-coverage-copilot-v5、t1-coverage-argon-v5（v6 沿用 v5 定稿範本的 id，v5 期間從未送出），依 R70 可用於構成 X4 並行視窗，重送需新 id 範本，合計不超過 8；不計入 cohort 成績。so-1～so-12 原列保留不動（owner R77）。",
     "signed_date": "2026-11-20"
+  },
+  {
+    "signoff_id": "so-14",
+    "subject": "lane_open",
+    "subject_ref": "coverage-s9",
+    "note": "T1 v7 coverage lane 核准；RC、完整 freeze_digest 依本次 owner 親簽 commit；根 claim 為 t1-coverage-s9-review-v7、t1-coverage-copilot-v7、t1-coverage-argon-v7；coverage 上限 8，不計入 cohort；so-1～so-13 沿用 owner 已 commit 版本。",
+    "signed_date": "2026-11-21"
   }
 ]

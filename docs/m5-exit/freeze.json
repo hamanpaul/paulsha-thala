@@ -1,14 +1,14 @@
 {
-  "freeze_digest": "1d9bc9f43deda920353747350ebe595eef5bb64efe39f08df00730c38d203e92",
+  "freeze_digest": "3f9b111ecc094af9cdc854463624280a703753d8525cfb330d2326596b3beacd",
   "schema_version": 1,
   "source_repo": "hamanpaul/paulsha-thala",
-  "rc_build_id": "97d9065e1329c92f19dd5a21486f5249354d2b58aef71809aaefb5cdc1290ee2",
+  "rc_build_id": "c989ee6411bbc6eb6afc2e859887b7697de689da2b9451fe75a0eafe054d93ad",
   "target_repo": "hamanpaul/paulsha-thala",
   "trial_branch": "m5-trial",
   "inject_branch": "m5-inject",
   "evidence_branch": "m5-evidence",
-  "base_commit": "8ca66d97517c8e7fb3c032756ef5169718c7721f",
-  "issue_registry_digest": "b27bbf9a54d8f38eebe94e42ee960ec62810e481de61f5bfa57bbaf1b70cff2f",
+  "base_commit": "3f074cedf59f43f958c06974676523bca9f94df1",
+  "issue_registry_digest": "caa5f5e2722a55c6b9aebb78488507cbcdb6f1c7af823393828781a70238c46e",
   "taxonomy_revision": "m5-taxonomy-1",
   "counted_kinds": [
     "manual_retry",
@@ -331,6 +331,42 @@
       "kinds": [
         "manual_git_fix"
       ]
+    },
+    {
+      "command": "rollback-image",
+      "flag_names": [],
+      "kinds": [
+        "manual_git_fix"
+      ]
+    },
+    {
+      "command": "m5 finalize",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "m5 rc-subset",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec refresh",
+      "flag_names": [
+        "--forge"
+      ],
+      "kinds": []
+    },
+    {
+      "command": "exec refresh",
+      "flag_names": [],
+      "kinds": [
+        "manual_retry"
+      ]
+    },
+    {
+      "command": "m5 egress-capture chain-resume",
+      "flag_names": [],
+      "kinds": []
     }
   ],
   "envelope": {

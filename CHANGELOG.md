@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- `thala-ctl restore-backup` 首行結論改寫入 stdout，非法檔名、容器執行中、缺 `THALA_IMAGE`、還原失敗四案各自顯示具體結論與退出碼（2／3／3／4），不再只顯示通用結論（restore-backup-verdict）。
+
 - cohort gate 測試不再受主機 CPU 負載影響（#21）；integration 修補產生的候選可接續（R103-F3）；pair-run 由 host 端備妥私有 repo（R103-F5），一次性容器補齊帳號與三個 Cargo profile 值，builder 前將 base integration.json 驗證為記憶體 argv，移除 gate.sh；builder 以 setsid／wait 啟動並清除該 process group，後續 git 禁用 hooks，gate 使用新建的獨立 Cargo home／target 與正式 wrapper 相同的 vendor config，直接執行同一 integration gate（timeout 7200 秒、out/gate.log）；仍同 uid／同容器，git config filter 等為已知限制，不宣稱完全防篡改（R104-PE）；worktree 回收先輕量篩選、`slowest_claim_ms` 改為實際值（R103-TICK）。
 
 - JEV 判斷回覆在 proxy 事件寫入前完成時不再被誤判為格式錯誤（R103-JEV）。

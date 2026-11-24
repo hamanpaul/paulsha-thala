@@ -355,6 +355,93 @@ fn s17c_ctl_first_line_verdict_and_exit_codes() {
     assert!(timeout.stdout.contains("逾時"), "{}", timeout.stdout);
 }
 
+// AC-1：restore-backup 四案經 thala-ctl 的首行結論與退出碼；內層輸出縮排接在結論之後。
+const RESTORE_DOCKER_STUB: &str = r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOCKER_LOG:?}"
+case "${1:-}" in
+  inspect) printf '%s\n' "${DOCKER_RUNNING:-false}" ;;
+  run) echo 'inner restore output'; exit "${DOCKER_RUN_RC:-0}" ;;
+  *) exit 99 ;;
+esac
+"#;
+
+fn restore_backup_run(args: &[&str], extra: &[(&str, &str)], image: Option<&str>) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("docker");
+    fs::write(&stub, RESTORE_DOCKER_STUB).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = dir.path().join("host");
+    fs::create_dir_all(&host).unwrap();
+    let log = dir.path().join("docker.log");
+    let mut command = Command::new("bash");
+    command
+        .arg(ctl_path())
+        .arg("restore-backup")
+        .args(args)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
+        .env("THALA_HOST_ROOT", &host)
+        .env("THALA_CONTAINER", "thala-runtime")
+        .env("DOCKER_LOG", &log);
+    if let Some(image) = image {
+        command.env("THALA_IMAGE", image);
+    }
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    Run {
+        code: output.status.code().unwrap_or(99),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        log: fs::read_to_string(&log).unwrap_or_default(),
+    }
+}
+
+#[test]
+fn s17c_restore_backup_first_line_conclusion_per_case() {
+    let image = Some("thala-test:local");
+    let illegal = restore_backup_run(&["../bad"], &[], image);
+    assert_verdict(&illegal, 2, "FAILED");
+    assert!(
+        first_line(&illegal.stdout).contains("備份必須是"),
+        "{}",
+        illegal.stdout
+    );
+
+    let running = restore_backup_run(&["fixture.sqlite"], &[("DOCKER_RUNNING", "true")], image);
+    assert_verdict(&running, 3, "REFUSED");
+    assert!(
+        first_line(&running.stdout).contains("容器仍在執行"),
+        "{}",
+        running.stdout
+    );
+
+    let no_image = restore_backup_run(&["fixture.sqlite"], &[], None);
+    assert_verdict(&no_image, 3, "REFUSED");
+    assert!(
+        first_line(&no_image.stdout).contains("缺少 THALA_IMAGE"),
+        "{}",
+        no_image.stdout
+    );
+
+    let failed = restore_backup_run(&["fixture.sqlite"], &[("DOCKER_RUN_RC", "1")], image);
+    assert_verdict(&failed, 4, "FAILED");
+    assert!(
+        first_line(&failed.stdout).contains("備份還原失敗"),
+        "{}",
+        failed.stdout
+    );
+    assert!(
+        failed.stdout.contains("\n  inner restore output"),
+        "{}",
+        failed.stdout
+    );
+}
+
 // F-IMG7 的 host 腳本半邊：探測回報可連時，未 ack 拒絕，ack 後放行。
 #[test]
 fn s17c_6_preflight_docker_tcp_reachable_refuses_unless_acknowledged() {

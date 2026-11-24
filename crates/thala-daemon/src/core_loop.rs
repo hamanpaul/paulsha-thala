@@ -3454,6 +3454,8 @@ enum ClaimLogKind {
 struct TargetTipWatch {
     unreadable: BTreeSet<thala_domain::ids::ClaimId>,
     claim_messages: BTreeMap<thala_domain::ids::ClaimId, BTreeMap<ClaimLogKind, String>>,
+    #[cfg(test)]
+    printed_messages: Vec<(thala_domain::ids::ClaimId, ClaimLogKind, String)>,
 }
 
 impl TargetTipWatch {
@@ -3475,6 +3477,9 @@ impl TargetTipWatch {
             Some(previous) if previous == message => false,
             Some(_) | None => {
                 state.insert(kind, message.to_owned());
+                #[cfg(test)]
+                self.printed_messages
+                    .push((claim.clone(), kind, message.to_owned()));
                 true
             }
         }
@@ -3487,6 +3492,14 @@ impl TargetTipWatch {
                 self.claim_messages.remove(claim);
             }
         }
+    }
+
+    #[cfg(test)]
+    fn print_count(&self, claim: &thala_domain::ids::ClaimId, kind: ClaimLogKind) -> usize {
+        self.printed_messages
+            .iter()
+            .filter(|(id, message_kind, _)| id == claim && *message_kind == kind)
+            .count()
     }
 
     #[cfg(test)]
@@ -5334,6 +5347,7 @@ mod tests {
             )
             .unwrap();
         }
+        assert_eq!(tips.print_count(&claim, ClaimLogKind::RepoMismatch), 1);
         let state = tips.claim_message_state(&claim).unwrap();
         assert_eq!(state.len(), 1);
         assert_eq!(
@@ -5385,6 +5399,7 @@ mod tests {
             &mut tips,
         )
         .unwrap();
+        assert_eq!(tips.print_count(&claim, ClaimLogKind::RepoMismatch), 2);
         let state = tips.claim_message_state(&claim).unwrap();
         assert_eq!(state.len(), 1);
         assert_eq!(
@@ -5417,6 +5432,7 @@ mod tests {
             &mut tips,
         )
         .unwrap();
+        assert_eq!(tips.print_count(&claim, ClaimLogKind::RepoMismatch), 3);
         assert_eq!(
             tips.claim_message_state(&claim)
                 .unwrap()
@@ -5451,6 +5467,10 @@ mod tests {
         }
         assert_eq!(tips.unreadable.len(), 1);
         assert!(tips.unreadable.contains(&claim));
+        assert_eq!(
+            tips.print_count(&claim, ClaimLogKind::GateBootstrapFailed),
+            1
+        );
         let state = tips.claim_message_state(&claim).unwrap();
         assert_eq!(state.len(), 1);
         assert!(state.contains_key(&ClaimLogKind::GateBootstrapFailed));
@@ -5484,6 +5504,10 @@ mod tests {
             &mut tips,
         )
         .unwrap();
+        assert_eq!(
+            tips.print_count(&claim, ClaimLogKind::GateBootstrapFailed),
+            2
+        );
         let state = tips.claim_message_state(&claim).unwrap();
         assert_eq!(state.len(), 1);
         assert!(state.contains_key(&ClaimLogKind::GateBootstrapFailed));

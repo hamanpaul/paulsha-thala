@@ -1,0 +1,1 @@
+- CLI 設定載入失敗時，首行「設定檔無法讀取或內容無效」與退出碼 4 不變，第二行新增 `診斷：` 分類：讀取失敗印 io::ErrorKind 名稱（例如 `NotFound`），JSON 語法損壞或型別不符印 `line <N> column <M>`，驗證失敗印 `validate()` 原訊息（例如 `repo_dir must not be empty`）；診斷不輸出設定內容或 OS 錯誤全文（config-load-diagnostic）。

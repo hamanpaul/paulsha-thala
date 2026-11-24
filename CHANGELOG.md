@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- CLI 設定載入失敗時，首行與退出碼 4 不變，第二行新增 `診斷：` 分類（讀取／解析／驗證），不輸出設定內容或 OS 錯誤全文（config-load-diagnostic）。
+
 - `thala-ctl disk-guard` 與 `doctor` 在任一路徑量測失敗時，會先輸出 `FAILED 無法取得路徑可用空間：<path>`（退出碼 4）並保留逐路徑清單；量不到的路徑視為低於門檻、開啟 `HostDiskLow`，且不再被外層 `set -e` 吞掉（host-disk-unknown-path）。
 
 - `thala-ctl restore-backup` 首行結論改寫入 stdout，非法檔名、容器執行中、缺 `THALA_IMAGE`、還原失敗四案各自顯示具體結論與退出碼（2／3／3／4），不再只顯示通用結論（restore-backup-verdict）。

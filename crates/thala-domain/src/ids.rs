@@ -826,6 +826,26 @@ mod tests {
     }
 
     #[test]
+    fn non_empty_string_unicode_whitespace_and_preservation() {
+        for ws in ["\u{3000}", "\u{00A0}", " \t\u{3000}\u{00A0}\r\n"] {
+            assert_eq!(NonEmptyString::new(ws), Err(DomainError::EmptyString));
+            let json = serde_json::to_string(ws).unwrap();
+            assert!(serde_json::from_str::<NonEmptyString>(&json).is_err());
+        }
+
+        let raw = " \u{3000}有效原因\u{00A0}\n ";
+        let val = NonEmptyString::new(raw).unwrap();
+        assert_eq!(val.as_str(), raw);
+        assert_eq!(val.to_string(), raw);
+
+        let serialized = serde_json::to_string(&val).unwrap();
+        let deserialized: NonEmptyString = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, val);
+        assert_eq!(deserialized.as_str(), raw);
+        assert_eq!(deserialized.to_string(), raw);
+    }
+
+    #[test]
     fn domain_error_display_uses_unified_domain_names() {
         assert_eq!(
             DomainError::DuplicateAgentModel.to_string(),

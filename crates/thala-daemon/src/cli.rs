@@ -2590,51 +2590,44 @@ mod read_json_file_input_tests {
         std::os::unix::fs::symlink(&fifo, fifo_link.as_path()).unwrap();
 
         let device = PathBuf::from("/dev/null");
-        let command_cases = vec![
-            vec![
-                OsString::from("submit"),
-                OsString::from("--file"),
-                fifo.as_os_str().to_owned(),
-            ],
-            vec![
-                OsString::from("submit"),
-                OsString::from("--revise-spec"),
-                OsString::from("claim-1"),
-                OsString::from("--file"),
-                fifo.as_os_str().to_owned(),
-            ],
-            vec![
-                OsString::from("submit"),
-                OsString::from("--revise-authorization"),
-                OsString::from("claim-1"),
-                OsString::from("--file"),
-                fifo.as_os_str().to_owned(),
-            ],
-            vec![
-                OsString::from("decide"),
-                OsString::from("--claim"),
-                OsString::from("claim-1"),
-                OsString::from("--question"),
-                OsString::from("0"),
-                OsString::from("--answer"),
-                fifo.as_os_str().to_owned(),
-            ],
-            vec![
-                OsString::from("submit"),
-                OsString::from("--file"),
-                device.as_os_str().to_owned(),
-            ],
-            vec![
-                OsString::from("submit"),
-                OsString::from("--file"),
-                fifo_link.as_os_str().to_owned(),
-            ],
-        ];
+        let reject_paths = vec![fifo.clone(), device.clone(), fifo_link.clone()];
 
-        for mut args in command_cases {
-            args.insert(0, OsString::from("--config"));
-            args.insert(1, config_path.as_os_str().to_owned());
-            run_cli_assert_rejected(&config_path, args, &state_db);
+        for path in reject_paths {
+            for command in [
+                vec![
+                    OsString::from("submit"),
+                    OsString::from("--file"),
+                    path.as_os_str().to_owned(),
+                ],
+                vec![
+                    OsString::from("submit"),
+                    OsString::from("--revise-spec"),
+                    OsString::from("claim-1"),
+                    OsString::from("--file"),
+                    path.as_os_str().to_owned(),
+                ],
+                vec![
+                    OsString::from("submit"),
+                    OsString::from("--revise-authorization"),
+                    OsString::from("claim-1"),
+                    OsString::from("--file"),
+                    path.as_os_str().to_owned(),
+                ],
+                vec![
+                    OsString::from("decide"),
+                    OsString::from("--claim"),
+                    OsString::from("claim-1"),
+                    OsString::from("--question"),
+                    OsString::from("0"),
+                    OsString::from("--answer"),
+                    path.as_os_str().to_owned(),
+                ],
+            ] {
+                let mut args = command;
+                args.insert(0, OsString::from("--config"));
+                args.insert(1, config_path.as_os_str().to_owned());
+                run_cli_assert_rejected(&config_path, args, &state_db);
+            }
         }
     }
 

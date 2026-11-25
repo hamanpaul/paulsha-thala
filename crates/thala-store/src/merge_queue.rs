@@ -135,6 +135,10 @@ pub fn load_closed_claims(
 
 /// Remove persisted legacy queue entries for closed claims through the queue reducer.
 pub fn reconcile_closed_claims(connection: &Connection) -> Result<(), StoreError> {
+    // 每輪 tick 都會呼叫：沒有殘留時只做一次唯讀查詢，不取寫鎖。
+    if load_closed_claims(connection)?.is_empty() {
+        return Ok(());
+    }
     crate::write::with_immediate_retry(connection, |tx| {
         for (key, claim) in load_closed_claims(tx)? {
             let event = MergeQueueEvent::ClaimClosed(claim.clone());

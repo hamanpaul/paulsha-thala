@@ -659,6 +659,7 @@ class Finalize(unittest.TestCase):
             for key, value in (('user.name', 'owner'), ('user.email', 'owner@example.invalid')):
                 subprocess.check_call(['git', '-C', str(source), 'config', key, value])
             (source / 'signoffs.json').write_text('[]')
+            (source / 'freeze.json').write_text(json.dumps({'trial_branch': 'fixture-trial'}))
             subprocess.check_call(['git', '-C', str(source), 'add', '.'])
             subprocess.check_call(['git', '-C', str(source), 'commit', '-qm', 'owner'])
             Path(str(source) + '.private-raw').mkdir()
@@ -715,6 +716,10 @@ class Finalize(unittest.TestCase):
         for mode, script, extra in commands:
             self.assertIn('--host-egress "$4"', script, mode)
             self.assertTrue(extra and extra[0].endswith('/host-egress'), (mode, extra))
+            # (m)：finalize 必須帶 bypass 稽核與凍結的 trial 分支；draft 不帶。
+            self.assertEqual(list(extra[1:]), ['fixture-trial'], (mode, extra))
+            self.assertIn('--bypass-audit --target-ref "$5"', script)
+            self.assertIn('if [ "$2" = --finalize ]', script)
 
     def test_pending_chain_blocks_finalization(self):
         with self.assertRaises(ValueError):

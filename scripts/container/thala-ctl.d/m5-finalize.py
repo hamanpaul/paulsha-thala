@@ -85,14 +85,21 @@ def main():
             push(container, ops, remote, 'ops.jsonl')
             push(container, Path(os.environ['THALA_HOST_ROOT']) / 'audit/egress', remote, 'host-egress')
             run('docker', 'exec', container, 'chown', '-R', 'thala-core:thala-core', remote)
+            # report --finalize refuses without a Clean bypass verdict ((m) bypass=None); the audit
+            # target is the frozen trial branch.
+            trial = json.loads((source / 'freeze.json').read_text())['trial_branch']
+            if not isinstance(trial, str) or not trial or any(c.isspace() for c in trial):
+                raise ValueError('invalid trial branch')
             for mode in ('--evidence-draft', '--finalize'):
                 # The CLI is the image's `thala` on PATH (same as thala-ctl exec); /releases/current
                 # only carries the promoted thala-core.
                 # Host capture (every session plus its chain records) is staged with the evidence,
                 # never mounted permanently. Both modes read the same fixed evidence set.
                 run('docker', 'exec', '--user', 'thala-core', '-e', 'THALA_CONFIG=/etc/thala/daemon.json', container, 'bash', '-c',
-                    'cd "$1"; thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" < "$3"',
-                    'm5-finalize', remote_out, mode, remote + '/ops.jsonl', remote + '/host-egress')
+                    'cd "$1"; if [ "$2" = --finalize ]; then '
+                    'thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" --bypass-audit --target-ref "$5" < "$3"; else '
+                    'thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" < "$3"; fi',
+                    'm5-finalize', remote_out, mode, remote + '/ops.jsonl', remote + '/host-egress', trial)
             result = Path(tmp) / 'result'
             pull(container, remote_out, result)
             if (result / '.git').is_dir():

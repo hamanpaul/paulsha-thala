@@ -285,6 +285,7 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
             git('config', 'user.name', 'owner-fixture')
             git('config', 'user.email', 'owner@example.invalid')
             (source / 'signoffs.json').write_text('[]')
+            (source / 'freeze.json').write_text(json.dumps({'trial_branch': 'fixture-trial'}))
             git('add', '.')
             git('commit', '-qm', 'owner-signoffs')
             owner_head = git('rev-parse', 'HEAD')

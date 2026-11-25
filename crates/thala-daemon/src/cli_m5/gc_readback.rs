@@ -71,6 +71,13 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                     detail: error.to_string(),
                 })?;
             }
+            // gc 以 root 的 umask 建立 pack、info 等檔（實測 0440／0640）；共用物件必須是 0444／0755，
+            // 否則 daemon 的啟動檢查拒絕啟動、job 也讀不到 pack。無論成敗，結束後一併還原。
+            #[cfg(unix)]
+            restore_object_modes(&git_dir.join("objects")).map_err(|error| CliError::IoAt {
+                stage: "還原 GC 後物件檔權限",
+                detail: error.to_string(),
+            })?;
             result
         },
     )
@@ -82,6 +89,36 @@ fn owner_of(path: &Path) -> Option<(u32, u32)> {
     std::fs::symlink_metadata(path)
         .ok()
         .map(|metadata| (metadata.uid(), metadata.gid()))
+}
+
+/// 遞迴把共用物件樹還原成啟動檢查要求的權限：一般檔 0444、目錄 0755（與 `layout` 的共用物件檢查一致）。
+/// 不跟隨 symlink，不動非一般檔；競爭消失的項目略過。
+#[cfg(unix)]
+fn restore_object_modes(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let expected = if metadata.is_dir() {
+        0o755
+    } else if metadata.is_file() {
+        0o444
+    } else {
+        return Ok(());
+    };
+    if metadata.permissions().mode() & 0o7777 != expected {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(expected))?;
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            match restore_object_modes(&entry?.path()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 遞迴把擁有者不符的項目交給 `chown`；不跟隨 symlink，競爭消失的項目略過。
@@ -786,6 +823,58 @@ mod tests {
         assert!(touched.contains(&temp.path().to_path_buf()));
         assert!(touched.contains(&logs.join("main")));
         assert!(!touched.contains(&logs.join("link")));
+    }
+
+    /// M5 v8：gc 以 root 的 umask 重寫 pack、info 檔後（正式環境實測 0440／0640），daemon 的啟動檢查
+    /// 要求共用物件一律 0444／0755；GC 讀回結束時必須還原，否則 daemon 無法再啟動。
+    #[cfg(unix)]
+    #[test]
+    fn m5_v8_gc_readback_restores_shared_object_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let objects = temp.path().join("objects");
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        for directory in ["pack", "info", "ab"] {
+            std::fs::create_dir_all(objects.join(directory)).unwrap();
+        }
+        let files = [
+            ("pack/pack-1.pack", 0o440),
+            ("pack/pack-1.idx", 0o440),
+            ("pack/pack-1.rev", 0o440),
+            ("info/packs", 0o640),
+            ("info/commit-graph", 0o644),
+            ("ab/cdef", 0o444),
+        ];
+        for (name, bits) in files {
+            let path = objects.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).unwrap();
+        }
+        std::fs::set_permissions(objects.join("info"), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        // symlink 不跟隨：目標在物件樹之外，權限不得被改。
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&outside, objects.join("pack/link")).unwrap();
+
+        restore_object_modes(&objects).unwrap();
+
+        for (name, _) in files {
+            assert_eq!(mode(&objects.join(name)), 0o444, "{name}");
+        }
+        for directory in ["", "pack", "info", "ab"] {
+            assert_eq!(mode(&objects.join(directory)), 0o755, "{directory}");
+        }
+        assert_eq!(mode(&outside), 0o600, "symlink 目標不得被改");
+        // 不存在的物件樹不是錯誤（例如尚未初始化的 repo）。
+        restore_object_modes(&temp.path().join("missing")).unwrap();
     }
 
     #[test]

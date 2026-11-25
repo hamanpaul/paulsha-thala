@@ -1186,7 +1186,7 @@ class C6Tests(unittest.TestCase):
 class UpgradeTests(unittest.TestCase):
     # Removing --resume-fresh (or the original installer label) breaks a real
     # thala-ctl up parser after the old container has already been removed.
-    def run_upgrade(self, fail_doctor=False, bad_labels=False, freeze='unknown'):
+    def run_upgrade(self, fail_doctor=False, bad_labels=False, freeze='unknown', normalize_fail=False):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix='thala-wp14-upgrade-') as directory:
             work = Path(directory)
@@ -1251,6 +1251,8 @@ image)
     echo '{"org.opencontainers.image.revision":"0123456789012345678901234567890123456789","thala.daemon-protocol":"1","thala.schema-range":"5..=5","thala.monitor-wire":"2","thala.flavor":"ci-release"}'
   fi;;
 run) echo '{"codex":"fixture-1","claude":"fixture-1"}';;
+exec)
+  if [[ "$*" == *'/git/repo/.git/objects'* && "$NORMALIZE_FAIL" == 1 ]]; then echo 'chmod: Operation not permitted'; exit 1; fi;;
 inspect)
   [[ "$*" == *--format* ]] || exit 1
   if [[ "$*" == *installer-run* ]]; then echo wp14-owner; else echo thala-ci-old; fi;;
@@ -1265,7 +1267,8 @@ esac
                      'THALA_CTL': str(ctl), 'THALA_HOST_ROOT': str(work / 'host'),
                      'THALA_CONTAINER': 'thala-wp14-upgrade', 'REPO': str(root),
                      'TRACE': str(trace), 'FAIL_DOCTOR': str(int(fail_doctor)),
-                     'BAD_LABELS': str(int(bad_labels)), 'FREEZE_STATUS': freeze})
+                     'BAD_LABELS': str(int(bad_labels)), 'FREEZE_STATUS': freeze,
+                     'NORMALIZE_FAIL': str(int(normalize_fail))})
             return result, trace.read_text().splitlines()
 
     def test_s17c_10_image_upgrade_full_flow_reuses_label_and_checks_doctor(self):
@@ -1313,6 +1316,21 @@ esac
         self.assertIn('無法確認試跑凍結狀態', result.stdout)
         self.assertNotIn('m5 rc-subset', trace)
         self.assertNotIn('exec drain --reopen', trace)
+
+    def test_m5_v8_image_upgrade_normalizes_shared_object_modes_before_stop(self):
+        # gc-readback 留下的 pack／info 檔權限會讓新容器的 daemon 拒絕啟動；停止舊容器前必須先正規化。
+        result, trace = self.run_upgrade()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        normalize = next(i for i, value in enumerate(trace)
+                         if value.startswith('docker exec --user thala-core ') and '/git/repo/.git/objects' in value)
+        stop = next(i for i, value in enumerate(trace) if value.startswith('docker stop '))
+        self.assertLess(normalize, stop)
+        self.assertIn('chmod 0444', trace[normalize])
+        # 正規化失敗：不得停止容器。
+        result, trace = self.run_upgrade(normalize_fail=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('無法正規化受管 repo 的物件檔權限', result.stdout)
+        self.assertFalse(any(value.startswith('docker stop ') for value in trace), trace)
 
     def test_m5_v8_image_upgrade_refuses_before_stop_when_freeze_status_fails(self):
         result, trace = self.run_upgrade(freeze='fail')

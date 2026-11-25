@@ -81,6 +81,12 @@ PY_VERSIONS
     # 停止任何東西之前先確認：session 仍完整、已排空（active job＝0）。
     output=$(thala_ctl_egress_chain_precheck "$ctl" "$capture_session") || { rc=$?; printf '%s\n' "$output"; return "$rc"; }
   fi
+  # v8：先前版本的 `m5 gc-readback` 以 root 執行 git gc 後只還原擁有者，pack 與 info 檔留下 0440／0640；
+  # daemon 的啟動檢查要求共用物件一律 0444／0755，新容器會拒絕啟動（正式資料複本實測）。停止舊容器前先
+  # 以 Core 身分正規化受管 repo 的物件檔權限（只動 Core 自己擁有的檔案與目錄；沒有偏差時不做任何事）。
+  output=$(docker exec --user thala-core "${THALA_CONTAINER:-thala-runtime}" sh -c \
+    'd=/git/repo/.git/objects; [ -d "$d" ] || exit 0; find "$d" -type f ! -perm 0444 -exec chmod 0444 {} + && find "$d" -type d ! -perm 0755 -exec chmod 0755 {} +' 2>&1) \
+    || { thala_ctl_image_result 4 '無法正規化受管 repo 的物件檔權限；未停止容器' "$output"; return 4; }
   backup="image-upgrade-$(date -u +%Y%m%dT%H%M%S)-${RANDOM}.sqlite"
   output=$(docker exec --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json \
     "${THALA_CONTAINER:-thala-runtime}" /releases/current/thala-core --backup-to "/state/backups/$backup" 2>&1) || { thala_ctl_image_result 4 '升級前備份失敗；未停止容器' "$output"; return 4; }

@@ -86,10 +86,12 @@ def main():
             push(container, Path(os.environ['THALA_HOST_ROOT']) / 'audit/egress', remote, 'host-egress')
             run('docker', 'exec', container, 'chown', '-R', 'thala-core:thala-core', remote)
             for mode in ('--evidence-draft', '--finalize'):
+                # The CLI is the image's `thala` on PATH (same as thala-ctl exec); /releases/current
+                # only carries the promoted thala-core.
                 # Host capture (every session plus its chain records) is staged with the evidence,
                 # never mounted permanently. Both modes read the same fixed evidence set.
                 run('docker', 'exec', '--user', 'thala-core', '-e', 'THALA_CONFIG=/etc/thala/daemon.json', container, 'bash', '-c',
-                    'cd "$1"; /releases/current/thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" < "$3"',
+                    'cd "$1"; thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" < "$3"',
                     'm5-finalize', remote_out, mode, remote + '/ops.jsonl', remote + '/host-egress')
             result = Path(tmp) / 'result'
             pull(container, remote_out, result)

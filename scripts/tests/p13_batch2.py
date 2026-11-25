@@ -311,6 +311,8 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
                     return subprocess.CompletedProcess(args, 0, stdout=str(remote) + '\n')
                 elif 'm5-finalize' in args:
                     index = args.index('m5-finalize')
+                    # /releases/current 只放晉升的 thala-core；CLI 必須用 image PATH 上的 thala。
+                    self.assertNotIn('/releases/current/thala ', ' '.join(args))
                     out, mode = Path(args[index+1]), args[index+2]
                     history = subprocess.check_output(['git', '-C', str(out), 'rev-parse', 'HEAD'], text=True).strip()
                     self.assertEqual(history, owner_head)

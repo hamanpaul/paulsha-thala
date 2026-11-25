@@ -72,7 +72,7 @@ pub(super) fn queue_claim_files(
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the one Resync fixture variant explicit at its call site.
-fn queue_claim_files_with_resync(
+pub(super) fn queue_claim_files_with_resync(
     fixture: &mut RepoFixture,
     connection: &Connection,
     name: &str,
@@ -81,6 +81,31 @@ fn queue_claim_files_with_resync(
     ship: bool,
     approved: bool,
     allow_resync: bool,
+) -> ClaimFacts {
+    queue_claim_files_with_resync_and_configure(
+        fixture,
+        connection,
+        name,
+        base,
+        files,
+        ship,
+        approved,
+        allow_resync,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Keep every fixture input explicit at the call site.
+pub(super) fn queue_claim_files_with_resync_and_configure(
+    fixture: &mut RepoFixture,
+    connection: &Connection,
+    name: &str,
+    base: &CommitId,
+    files: &[(&str, &[u8])],
+    ship: bool,
+    approved: bool,
+    allow_resync: bool,
+    configure: impl FnOnce(&mut ClaimFacts),
 ) -> ClaimFacts {
     fixture
         .cli
@@ -264,6 +289,7 @@ fn queue_claim_files_with_resync(
             seq: Seq(facts.observed_seq.0 + 11),
         });
     }
+    configure(&mut facts);
     write_claim_facts_fixture(connection, &facts).unwrap();
     thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap()
 }
@@ -1982,9 +2008,35 @@ mod reviewer_launch {
     }
 }
 
+/// 收取 gate job 的 Fail evidence（terminal 退出碼 1，同 production `harvest::build_evidence`）。
+#[cfg(all(unix, feature = "test-support"))]
+pub(super) fn harvest_gate_fail(connection: &Connection, claim: &ClaimFacts, job: &Job) {
+    let facts = load(connection, claim);
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == job.stage)
+        .unwrap();
+    let gate = stage
+        .outputs
+        .iter()
+        .find_map(|output| match output {
+            thala_domain::plan::StageOutput::Evidence { gate } => {
+                facts.gates.iter().find(|definition| &definition.id == gate)
+            }
+            _ => None,
+        })
+        .expect("gate stage");
+    let evidence = production_gate_evidence(&facts, job, gate, 1);
+    harvest_job(connection, claim, job, None, Some(evidence));
+}
+
 /// 收取 gate 或 reviewer job 的 Pass evidence：gate job 直接由 production `harvest::build_evidence` 組，
 /// reviewer job 依其形狀組。
-fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
+pub(super) fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
     let facts = load(connection, claim);
     let stage = facts
         .plan

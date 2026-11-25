@@ -33,6 +33,10 @@ pub struct ClaimFacts {
     pub authorization_latest_version: u32,
     #[serde(default)]
     pub latest_authorization: Option<Authorization>,
+    /// 最新授權版本寫入時的 store sequence；只有最新版本高於 claim 綁定版本（owner 修訂過）才有值。
+    /// 用來界定「最新生效授權之後」的嘗試（例如衝突修補 builder 的無變更計數）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_latest_seq: Option<Seq>,
     pub plan: Option<Plan>,
     pub workflow: Workflow,
     pub gates: Vec<Gate>,
@@ -278,6 +282,7 @@ pub(crate) mod tests {
             },
             authorization_latest_version: 1,
             latest_authorization: None,
+            authorization_latest_seq: None,
             plan: None,
             workflow,
             gates: Vec::new(),

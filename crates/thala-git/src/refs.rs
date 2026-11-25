@@ -192,6 +192,44 @@ impl GitCli {
         .is_ok_and(|output| output.status.success())
     }
 
+    /// Ancestor check that separates "definitely not an ancestor" from "the query failed".
+    /// Exit 0 is `Ok(true)`, exit 1 is `Ok(false)`; any other exit status (for example 128 for a
+    /// missing object or read error), a signal termination, or a timeout is `Err` carrying the
+    /// exit status and the first stderr line. `commit_is_ancestor` keeps its lossy behavior.
+    pub fn commit_is_ancestor_checked(
+        &self,
+        ancestor: &CommitId,
+        descendant: &CommitId,
+        timeout: std::time::Duration,
+    ) -> Result<bool, GitCliError> {
+        let output = self.run_with_timeout_env(
+            [
+                std::ffi::OsString::from("merge-base"),
+                std::ffi::OsString::from("--is-ancestor"),
+                ancestor.as_ref().into(),
+                descendant.as_ref().into(),
+            ],
+            timeout,
+            &[],
+            false,
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(GitCliError::Command {
+                command: "merge-base --is-ancestor".into(),
+                stderr: format!(
+                    "exit status {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                ),
+            }),
+        }
+    }
+
     /// Ancestor check with object-directory environment and a deadline.
     /// Timeout is `Err`. A completed non-zero status is `Ok(false)`.
     pub fn commit_is_ancestor_with_context(

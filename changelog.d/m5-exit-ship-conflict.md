@@ -1,0 +1,1 @@
+- fix(m5): 衝突修補 candidate 的 touched_paths 與 changed-crates 範圍改以 expected_target 為比較基準、新受阻狀態（衝突後 builder 無變更）不提供無效的 ResolveBlocked 回答且計數只算最新授權版本之後、衝突檔名以 JSON 轉義放進 prompt 的不可信資料區塊。

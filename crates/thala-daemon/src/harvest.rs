@@ -807,7 +807,9 @@ fn builder_candidate_at_harvest(
             return Ok((None, None));
         }
     }
-    let touched_paths = git.touched_paths(head, base).map_err(git_io)?;
+    let comparison_base =
+        repair_comparison_base(git, facts, &lineage.origin, head).unwrap_or_else(|| base.clone());
+    let touched_paths = git.touched_paths(head, &comparison_base).map_err(git_io)?;
     let reference = format!("refs/heads/{branch}");
     if !ensure_builder_branch_ref(git, &reference, head)? {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
@@ -835,6 +837,27 @@ fn builder_candidate_at_harvest(
         Some(accepted),
     );
     Ok((Some(candidate), Some(touched_paths)))
+}
+
+/// 衝突修補 candidate 的檢查範圍比較基準（touched_paths、changed-crates）。
+/// 修補 builder 依指示把 target tip 合併進工作分支；若 ship candidate 的 expected_target commit 是
+/// `head` 的祖先，這張 claim 自己的變更就是「target → 解完衝突後」的差異，繼承自 target 的內容
+/// 不算進來。其他情況回傳 `None`，由呼叫端維持原 base。lineage 與 candidate 的 base 契約不變。
+pub(crate) fn repair_comparison_base(
+    git: &thala_git::cli::GitCli,
+    facts: &thala_domain::facts::ClaimFacts,
+    origin: &CandidateOrigin,
+    head: &thala_domain::ids::CommitId,
+) -> Option<thala_domain::ids::CommitId> {
+    let CandidateOrigin::ConflictResolution { ship_candidate, .. } = origin else {
+        return None;
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| &ship.id == ship_candidate && ship.claim == facts.claim.id)?;
+    let target = &ship.expected_target.commit;
+    git.commit_is_ancestor(target, head).then(|| target.clone())
 }
 
 fn builder_candidate_lineage(

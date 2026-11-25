@@ -878,6 +878,9 @@ fn question_is_offered(question: &Question) -> bool {
         Question::ResolveBlocked(
             BlockedReason::RetryExhausted(_) | BlockedReason::AdversarialReviewExhausted { .. }
         )
+    ) && !matches!(
+        question,
+        Question::ResolveBlocked(reason) if next_step::is_conflict_builder_unchanged_block(reason)
     )
 }
 
@@ -891,6 +894,13 @@ fn question_label(question: &Question) -> String {
             "目前受阻：對抗審查已達 {rounds} 輪上限；輪數不會減少，回答無法解除。\
              可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 adversarial_review_limit 後重新評估"
         ),
+        Question::ResolveBlocked(reason) if next_step::is_conflict_builder_unchanged_block(reason) => {
+            format!(
+                "目前受阻：{}；回答無法解除。\
+                 可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權後重新評估",
+                blocked_label(reason)
+            )
+        }
         Question::ApproveSpecChange { .. } => "請主 agent 核准 spec 變更".into(),
         Question::ResolveBlocked(reason) => {
             format!("請主 agent 處理阻塞：{}", blocked_label(reason))

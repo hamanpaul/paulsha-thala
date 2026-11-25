@@ -82,6 +82,31 @@ pub(super) fn queue_claim_files_with_resync(
     approved: bool,
     allow_resync: bool,
 ) -> ClaimFacts {
+    queue_claim_files_with_resync_and_configure(
+        fixture,
+        connection,
+        name,
+        base,
+        files,
+        ship,
+        approved,
+        allow_resync,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Keep every fixture input explicit at the call site.
+pub(super) fn queue_claim_files_with_resync_and_configure(
+    fixture: &mut RepoFixture,
+    connection: &Connection,
+    name: &str,
+    base: &CommitId,
+    files: &[(&str, &[u8])],
+    ship: bool,
+    approved: bool,
+    allow_resync: bool,
+    configure: impl FnOnce(&mut ClaimFacts),
+) -> ClaimFacts {
     fixture
         .cli
         .run_with_timeout(
@@ -264,6 +289,7 @@ pub(super) fn queue_claim_files_with_resync(
             seq: Seq(facts.observed_seq.0 + 11),
         });
     }
+    configure(&mut facts);
     write_claim_facts_fixture(connection, &facts).unwrap();
     thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap()
 }

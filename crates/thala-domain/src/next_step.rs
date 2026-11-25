@@ -1808,6 +1808,19 @@ pub enum BlockedReason {
 pub(crate) const CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON: &str =
     "與 target 衝突、builder 未產生變更";
 
+/// 「衝突後 builder 未產生變更」的受阻原因：比照 `RetryExhausted`，嘗試次數只在授權版本變更時歸零，
+/// 回答 Approve 不會改變推導結果，所以不提供 `ResolveBlocked` 回答。
+pub(crate) fn is_conflict_builder_unchanged_block(reason: &BlockedReason) -> bool {
+    matches!(
+        reason,
+        BlockedReason::NoLegalPath { diagnostics }
+            if diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                Diagnostic::ResourcePolicy(text) if text == CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON
+            ))
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Question {
@@ -5034,11 +5047,17 @@ fn conflict_builder_unchanged_attempts(
     if builder.persona != Persona::Builder {
         return None;
     }
+    // 只算最新生效授權版本之後的嘗試：owner 以 revise-authorization 提交新版後歸零、可再試
+    // （與重試上限取最新授權同一時點：最新版本高於 claim 綁定版本即生效）。
+    let authorization_floor = facts.authorization_latest_seq;
     let mut attempts = BTreeSet::new();
     for decision in &facts.decisions {
         let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind else {
             continue;
         };
+        if authorization_floor.is_some_and(|floor| decision.seq <= floor) {
+            continue;
+        }
         let Some(record) = facts.jobs.iter().find(|record| &record.r#ref == job) else {
             continue;
         };

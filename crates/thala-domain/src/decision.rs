@@ -236,6 +236,11 @@ pub fn decision_for_answer(
                 ),
                 AnswerRecord::Approve,
             ) => Err(AnswerError::AnswerNotApplicable),
+            (Q::ResolveBlocked(reason), AnswerRecord::Approve)
+                if crate::next_step::is_conflict_builder_unchanged_block(reason) =>
+            {
+                Err(AnswerError::AnswerNotApplicable)
+            }
             (Q::ResolveBlocked(reason), AnswerRecord::Approve) => {
                 Ok(DecisionKind::BlockedResolved {
                     reason_resolved: blocked_reason_resolution(reason),

@@ -2329,6 +2329,20 @@ pub(crate) fn load_claim_facts_without_child_outputs(
                 Ok((latest, None))
             }
         })?;
+    let authorization_latest_seq = if authorization_latest_version > authorization.version {
+        connection
+            .query_row(
+                "SELECT created_seq FROM authorization WHERE claim_id = ?1 AND version = ?2",
+                params![id.as_ref(), authorization_latest_version],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|seq| u64::try_from(seq).map(Seq))
+            .transpose()
+            .map_err(|_| StoreError::InvalidData("authorization created_seq 超出範圍".into()))?
+    } else {
+        None
+    };
     let (spec_latest_version, latest_spec) = connection
         .query_row(
             "SELECT max(version) FROM specs WHERE spec_id = ?1",
@@ -2424,6 +2438,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
         latest_spec,
         authorization_latest_version,
         latest_authorization,
+        authorization_latest_seq,
         authorization,
         plan,
         workflow,

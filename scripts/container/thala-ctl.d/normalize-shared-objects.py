@@ -7,7 +7,10 @@ script to `python3 -I -` inside the still-running container as the Core user, be
 
 The repository path comes from the daemon configuration named by THALA_CONFIG; a configuration that
 cannot be read, or has no absolute `repo_dir`, is a failure (the caller must not stop the container).
-Symlinks are neither followed nor changed. Exit status 0 prints `normalized=<count>`.
+Symlinks are neither followed nor changed; the check and the chmod are separate steps, which is
+acceptable because only the Core user can write below the shared objects. Exit status 0 prints
+`normalized=<count>`. The caller copies this file into the container and verifies its checksum
+before running it, so a shortened copy cannot pass as a successful run.
 """
 import json
 import os
@@ -30,10 +33,14 @@ def repository_objects():
 
 
 def normalize(objects):
-    """Return (changed, failures); `failures` lists paths whose mode could not be corrected."""
+    """Return (changed, failures); `failures` lists every path that could not be read or corrected.
+
+    A directory that cannot be listed is a failure too: skipping its subtree would report success
+    while objects below it still have the wrong mode.
+    """
     changed, failures = 0, []
 
-    def correct(path):
+    def visit(path):
         nonlocal changed
         try:
             mode = os.lstat(path).st_mode
@@ -46,15 +53,19 @@ def normalize(objects):
             if stat.S_IMODE(mode) != expected:
                 os.chmod(path, expected)
                 changed += 1
+            if stat.S_ISDIR(mode):
+                with os.scandir(path) as entries:
+                    names = sorted(entry.name for entry in entries)
         except FileNotFoundError:
-            pass
+            return  # removed while scanning; nothing left to correct
         except OSError:
             failures.append(path)
+            return
+        if stat.S_ISDIR(mode):
+            for name in names:
+                visit(os.path.join(path, name))
 
-    correct(objects)
-    for root, directories, files in os.walk(objects, followlinks=False):
-        for name in directories + files:
-            correct(os.path.join(root, name))
+    visit(objects)
     return changed, failures
 
 
@@ -69,7 +80,7 @@ def main():
         raise SystemExit('the shared objects path is not a directory')
     changed, failures = normalize(objects)
     if failures:
-        raise SystemExit(f'cannot correct {len(failures)} shared object(s), first: {failures[0]} '
+        raise SystemExit(f'cannot read or correct {len(failures)} shared object(s), first: {failures[0]} '
                          '(not owned by the Core user?)')
     print(f'normalized={changed}')
     return 0

@@ -12,6 +12,19 @@ from unittest import mock
 
 CTL = Path(__file__).resolve().parents[1] / 'container/thala-ctl.d'
 SCRIPT = CTL / 'normalize-shared-objects.py'
+# 經由正式的輔助函式執行（common.sh 的 thala_ctl_normalize_shared_objects）。docker 替身丟掉 exec 的選項與容器名稱，
+# 在本機執行其後的命令（stdin 照樣接上）；THALA_CONFIG 由測試環境提供。{stdin} 用來模擬輸入被截斷。
+HELPER = r'''
+source "{ctl}/common.sh"
+docker() {{
+  echo "docker $*" >> "{calls}"
+  shift
+  while [[ "$1" == -* ]]; do case "$1" in --user|-e) shift 2;; *) shift;; esac; done
+  shift
+  {stdin} "$@"
+}}
+thala_ctl_normalize_shared_objects
+'''
 
 
 def mode(path):
@@ -29,11 +42,10 @@ class NormalizeSharedObjects(unittest.TestCase):
         self.config = self.root / 'daemon.json'
         self.config.write_text(json.dumps({'repo_dir': str(self.repo), 'repo_id': 'owner/name'}))
 
-    def run_script(self, config=None):
-        # 與正式呼叫相同：腳本經 stdin 交給 python3 -I -。
-        with SCRIPT.open('rb') as source:
-            return subprocess.run([sys.executable, '-I', '-'], stdin=source, capture_output=True, text=True,
-                                  env=dict(os.environ, THALA_CONFIG=str(config or self.config)), timeout=60)
+    def run_script(self, config=None, stdin='', environment=None):
+        body = HELPER.format(ctl=CTL, calls=self.root / 'calls', stdin=stdin)
+        environment = environment if environment is not None else dict(os.environ, THALA_CONFIG=str(config or self.config))
+        return subprocess.run(['bash', '-c', body], capture_output=True, text=True, env=environment, timeout=60)
 
     def seed(self):
         files = {'pack/pack-1.pack': 0o440, 'pack/pack-1.idx': 0o440, 'pack/pack-1.rev': 0o440,
@@ -84,10 +96,7 @@ class NormalizeSharedObjects(unittest.TestCase):
             self.assertEqual(result.stdout, '', label)
             self.assertEqual(mode(self.objects / 'info/packs'), 0o640, f'{label}: 不得猜測路徑去修改')
         environment = {key: value for key, value in os.environ.items() if key != 'THALA_CONFIG'}
-        with SCRIPT.open('rb') as source:
-            result = subprocess.run([sys.executable, '-I', '-'], stdin=source, capture_output=True, text=True,
-                                    env=environment, timeout=60)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(self.run_script(environment=environment).returncode, 0)
 
     def test_objects_path_that_is_not_a_directory_is_refused(self):
         self.objects.parent.mkdir(parents=True)
@@ -95,6 +104,43 @@ class NormalizeSharedObjects(unittest.TestCase):
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('not a directory', result.stderr)
+
+    def test_truncated_or_empty_input_is_not_a_successful_run(self):
+        # 合法的 python 前綴（函式都定義了、但沒有執行）或空輸入，直接交給 python 會以 0 結束而什麼都沒做；
+        # 輔助函式先核對雜湊，這些情況必須回非 0，物件檔維持原狀。
+        self.seed()
+        text = SCRIPT.read_text()
+        cut = len(text[:text.index("if __name__ == '__main__':")].encode())
+        self.assertEqual(subprocess.run([sys.executable, '-I', '-'], input=text[:cut], capture_output=True, text=True,
+                                        env=dict(os.environ, THALA_CONFIG=str(self.config))).returncode, 0, '前提：前綴本身是合法的 python')
+        for label, stdin in (('prefix', f'head -c {cut} |'), ('empty', ': |'), ('garbage-appended', '{ cat; echo "# x"; } |')):
+            result = self.run_script(stdin=stdin)
+            self.assertNotEqual(result.returncode, 0, label)
+            self.assertNotIn('normalized=', result.stdout, label)
+            self.assertEqual(mode(self.objects / 'info/packs'), 0o640, label)
+        # 呼叫形式：以 Core 身分、帶 daemon 設定路徑、附上腳本的 SHA-256。
+        call = (self.root / 'calls').read_text().splitlines()[0]
+        self.assertTrue(call.startswith('docker exec -i --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json thala-runtime sh -c '), call)
+        self.assertRegex(call, r' thala-normalize [0-9a-f]{64}$')
+        self.assertEqual(list(Path('/tmp').glob('thala-normalize.*')), [], '暫存檔必須清除')
+
+    def test_a_directory_that_cannot_be_listed_is_a_failure(self):
+        self.seed()
+        spec = importlib.util.spec_from_file_location('normalize_shared_objects_scan', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        real = os.scandir
+
+        def scandir(path):
+            if str(path).endswith('/pack'):
+                raise PermissionError(13, 'Permission denied')
+            return real(path)
+        with mock.patch.object(module.os, 'scandir', scandir):
+            changed, failures = module.normalize(str(self.objects))
+        self.assertEqual(failures, [str(self.objects / 'pack')], '列不出內容的目錄必須回報，不能當成沒有偏差')
+        self.assertEqual(mode(self.objects / 'pack/pack-1.pack'), 0o440)
+        self.assertEqual(mode(self.objects / 'info/packs'), 0o444, '其餘子樹照常修正')
+        self.assertEqual(changed, 3)  # info 目錄、info/packs、info/commit-graph
 
     def test_reports_objects_it_cannot_correct(self):
         self.seed()
@@ -115,7 +161,7 @@ class NormalizeSharedObjects(unittest.TestCase):
                 (self.objects / 'pack/pack-1.pack').chmod(0o440)
                 with self.assertRaises(SystemExit) as raised:
                     module.main()
-        self.assertIn('cannot correct 1 shared object(s)', str(raised.exception))
+        self.assertIn('cannot read or correct 1 shared object(s)', str(raised.exception))
         self.assertIn('info/packs', str(raised.exception))
 
 

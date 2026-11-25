@@ -1168,6 +1168,44 @@ exit 0
         }
     }
 
+    /// 放寬只限「絕對路徑的既存目錄」。相對路徑即使剛好有同名目錄，含 `@` 仍當成認證資訊拒絕；
+    /// 絕對路徑的既存目錄若不是 repo，失敗訊息也不得帶出路徑（git 的錯誤輸出不回顯）。
+    #[test]
+    fn m5_v8_pair_run_source_override_does_not_leak_through_existing_directories() {
+        let secret = concat!("ghp_", "fakefakefakefakefakefake0106");
+        let name = format!("builder:{secret}@example.invalid:repo");
+
+        // 相對路徑、同名目錄存在（腳本的工作目錄就是夾具根目錄）。
+        let relative = fixture();
+        fs::create_dir_all(relative.path().join(&name)).unwrap();
+        let run = relative.run(CLAUDE_ARGS, &[("THALA_M5_PAIR_SOURCE_URL", &name)]);
+        let output = format!("{}{}", run.stdout, run.stderr);
+        assert_ne!(run.code, 0, "{output}");
+        assert!(
+            output.contains("FAILED source 覆寫不得含認證資訊"),
+            "{output}"
+        );
+        assert!(!output.contains(secret), "{output}");
+        assert!(relative.run_calls().is_empty());
+
+        // 絕對路徑、目錄存在但不是 repo：通過形式檢查，clone 失敗；輸出不得含該路徑或其中的字樣。
+        let absolute = fixture();
+        let directory = absolute.path().join(&name);
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.display().to_string();
+        let run = absolute.run(CLAUDE_ARGS, &[("THALA_M5_PAIR_SOURCE_URL", &source)]);
+        let output = format!("{}{}", run.stdout, run.stderr);
+        assert_ne!(run.code, 0, "{output}");
+        assert!(output.contains("host 端取得 base_commit 失敗"), "{output}");
+        assert!(
+            !output.contains(secret),
+            "git 的錯誤輸出不得回顯來源: {output}"
+        );
+        assert!(!output.contains("example.invalid"), "{output}");
+        assert!(absolute.run_calls().is_empty());
+        absolute.assert_clean(&run);
+    }
+
     /// 同一配對已有樣本 → REFUSED，不覆寫、不重跑（不得挑選）。
     #[test]
     fn m5_pair_run_refuses_existing_sample() {

@@ -26,10 +26,11 @@ thala_ctl_m5_pair_run_source_url() {
   local source_repo="$1" source_path="${THALA_M5_PAIR_SOURCE_URL:-}"
   if [[ -n "${THALA_M5_PAIR_SOURCE_URL:-}" ]]; then
     # 不回顯覆寫值，避免拒絕訊息洩漏憑證；只接受本機目錄或無 host 的 file:// URL。
-    # 無 host 的 file:// URL 先還原成本機路徑。既存本機目錄直接接受：路徑本身可含 @（Thala job 的暫存目錄
-    # 就是 …/j-<id>@<attempt>/tmp，gate 在其下執行本檔的測試）；不是既存目錄的值才檢查 URL 形式。
+    # 無 host 的 file:// URL 先還原成本機路徑。以絕對路徑指定的既存目錄直接接受：路徑本身可含 @（Thala job 的
+    # 暫存目錄就是 …/j-<id>@<attempt>/tmp，gate 在其下執行本檔的測試）。其餘的值（含相對路徑）照舊檢查 URL 形式，
+    # 所以 `user:token@host:path` 這類值即使剛好有同名目錄也會被拒絕。
     case "$source_path" in file:///*) source_path="${source_path#file://}" ;; esac
-    if [[ ! -d "$source_path" ]]; then
+    if [[ "$source_path" != /* || ! -d "$source_path" ]]; then
       case "$source_path" in
         *@*) printf 'FAILED source 覆寫不得含認證資訊\n' >&2; return 4 ;;
         *://*) printf 'FAILED source 覆寫只接受本機路徑或 file:// URL\n' >&2; return 4 ;;
@@ -126,9 +127,16 @@ PY
 thala_ctl_m5_pair_run_prepare_source_repo() {
   local source_url="$1" repo_dir="$2" base_commit="$3" tree="$4"
   rm -rf -- "$repo_dir"
-  git clone --quiet --no-checkout -- "$source_url" "$repo_dir" || return 4
-  git -C "$repo_dir" fetch --quiet origin "$base_commit" || return 4
-  git -C "$repo_dir" checkout --quiet --detach "$base_commit" || return 4
+  if [[ -n "${THALA_M5_PAIR_SOURCE_URL:-}" ]]; then
+    # 覆寫來源時不回顯 git 的錯誤輸出：訊息會帶出覆寫的路徑（呼叫端只印固定的失敗結論）。
+    git clone --quiet --no-checkout -- "$source_url" "$repo_dir" 2>/dev/null || return 4
+    git -C "$repo_dir" fetch --quiet origin "$base_commit" 2>/dev/null || return 4
+    git -C "$repo_dir" checkout --quiet --detach "$base_commit" 2>/dev/null || return 4
+  else
+    git clone --quiet --no-checkout -- "$source_url" "$repo_dir" || return 4
+    git -C "$repo_dir" fetch --quiet origin "$base_commit" || return 4
+    git -C "$repo_dir" checkout --quiet --detach "$base_commit" || return 4
+  fi
   [[ "$(git -C "$repo_dir" rev-parse "$base_commit^{tree}")" == "$tree" ]] || return 3
   git -C "$repo_dir" remote remove origin || true
   return 0

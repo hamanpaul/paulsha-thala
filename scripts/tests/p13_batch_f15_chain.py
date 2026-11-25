@@ -292,19 +292,20 @@ class Chain(HostCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls().splitlines()
         normalize = next(i for i, value in enumerate(calls)
-                         if value.startswith('docker exec -i --user thala-core ') and value.endswith(' python3 -I -'))
+                         if value.startswith('docker exec -i --user thala-core ') and ' thala-normalize ' in value)
         self.assertIn(' -e THALA_CONFIG=/etc/thala/daemon.json ', calls[normalize])
+        self.assertRegex(calls[normalize], r' thala-normalize [0-9a-f]{64}$')
         self.assertLess(normalize, next(i for i, value in enumerate(calls) if value.startswith('docker stop ')))
 
     def test_m5_v8_rollback_normalize_failure_does_not_stop_the_container(self):
         (self.root / 'ct/fixture/image').write_text('new\n')
         (self.root / 'rb-init').touch()
         result = self.bash('rollback-image.sh',
-                           'thala_ctl_normalize_shared_objects() { echo "cannot correct 1 shared object(s)"; return 1; }\n'
+                           'thala_ctl_normalize_shared_objects() { echo "cannot read or correct 1 shared object(s)"; return 1; }\n'
                            'thala_ctl_rollback_image old --accept-loss')
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertIn('無法正規化受管 repo 的共用物件權限', result.stdout)
-        self.assertIn('cannot correct 1 shared object(s)', result.stdout)
+        self.assertIn('cannot read or correct 1 shared object(s)', result.stdout)
         self.assertNotIn('docker stop ', self.calls())
         self.assertFalse((self.root / 'audit/image-op-pending.json').exists())
 

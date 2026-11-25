@@ -91,9 +91,7 @@ fn restore_after_gc(
 ) -> Result<(), CliError> {
     let owner = match original_owner {
         Some((uid, gid)) => restore_owner(git_dir, uid, gid, &mut |path| {
-            chown(path, uid, gid).map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-            })
+            chown(path, uid, gid).map_err(|error| at_path(path, error))
         }),
         None => Ok(()),
     };
@@ -108,6 +106,12 @@ fn restore_after_gc(
     })
 }
 
+/// 在 io 錯誤前加上發生錯誤的路徑（保留 kind，呼叫端仍可判斷 NotFound）。
+#[cfg(unix)]
+fn at_path(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 /// 遞迴把共用物件樹還原成啟動檢查要求的權限：一般檔 0444、目錄 0755（與 `layout` 的共用物件檢查一致）。
 /// 不跟隨 symlink，不動非一般檔；競爭消失的項目略過。
 #[cfg(unix)]
@@ -115,7 +119,7 @@ fn restore_object_modes(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
+        other => other.map_err(|error| at_path(path, error))?,
     };
     let expected = if metadata.is_dir() {
         0o755
@@ -125,13 +129,13 @@ fn restore_object_modes(path: &Path) -> io::Result<()> {
         return Ok(());
     };
     if metadata.permissions().mode() & 0o7777 != expected {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(expected)).map_err(
-            |error| io::Error::new(error.kind(), format!("{}: {error}", path.display())),
-        )?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(expected))
+            .map_err(|error| at_path(path, error))?;
     }
     if metadata.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            match restore_object_modes(&entry?.path()) {
+        for entry in std::fs::read_dir(path).map_err(|error| at_path(path, error))? {
+            let entry = entry.map_err(|error| at_path(path, error))?;
+            match restore_object_modes(&entry.path()) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 other => other?,
             }
@@ -149,7 +153,7 @@ fn restore_owner(
     chown: &mut impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| at_path(path, error))?;
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
@@ -157,8 +161,9 @@ fn restore_owner(
         chown(path)?;
     }
     if metadata.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            match restore_owner(&entry?.path(), uid, gid, chown) {
+        for entry in std::fs::read_dir(path).map_err(|error| at_path(path, error))? {
+            let entry = entry.map_err(|error| at_path(path, error))?;
+            match restore_owner(&entry.path(), uid, gid, chown) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 other => other?,
             }
@@ -894,6 +899,27 @@ mod tests {
         assert_eq!(mode(&outside), 0o600, "symlink 目標不得被改");
         // 不存在的物件樹不是錯誤（例如尚未初始化的 repo）。
         restore_object_modes(&temp.path().join("missing")).unwrap();
+    }
+
+    /// 遍歷本身的錯誤（讀不到 metadata、列不出目錄）也要帶路徑；「不存在」仍視為已消失而略過。
+    #[cfg(unix)]
+    #[test]
+    fn m5_v8_gc_readback_traversal_errors_carry_the_path() {
+        let error = at_path(
+            Path::new("/objects/ab"),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().starts_with("/objects/ab: "), "{error}");
+        // 路徑中間是一般檔：symlink_metadata 回 NotADirectory，不是 NotFound，必須回報並帶路徑。
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let below = file.join("child");
+        let error = restore_object_modes(&below).unwrap_err();
+        assert!(error.to_string().contains("file/child"), "{error}");
+        let error = restore_owner(&below, 0, 0, &mut |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("file/child"), "{error}");
     }
 
     /// 擁有者還原失敗時，物件檔權限仍要還原（兩項各自嘗試）；回報的錯誤是擁有者那一項並帶路徑。

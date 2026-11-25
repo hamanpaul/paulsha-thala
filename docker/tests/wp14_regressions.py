@@ -1252,7 +1252,7 @@ image)
   fi;;
 run) echo '{"codex":"fixture-1","claude":"fixture-1"}';;
 exec)
-  if [[ "$*" == *' python3 -I -' && "$NORMALIZE_FAIL" == 1 ]]; then echo 'cannot correct 1 shared object(s)'; exit 1; fi;;
+  if [[ "$*" == *' thala-normalize '* && "$NORMALIZE_FAIL" == 1 ]]; then echo 'cannot read or correct 1 shared object(s)'; exit 1; fi;;
 inspect)
   [[ "$*" == *--format* ]] || exit 1
   if [[ "$*" == *installer-run* ]]; then echo wp14-owner; else echo thala-ci-old; fi;;
@@ -1319,19 +1319,21 @@ esac
 
     def test_m5_v8_image_upgrade_normalizes_shared_object_modes_before_stop(self):
         # gc-readback 留下的 pack／info 檔權限會讓新容器的 daemon 拒絕啟動；停止舊容器前必須先正規化。
-        # repo 路徑由容器內的 daemon 設定決定（THALA_CONFIG），腳本經 stdin 交給容器內的 python3。
+        # repo 路徑由容器內的 daemon 設定決定（THALA_CONFIG）；腳本經 stdin 寫入容器暫存檔，核對 SHA-256 後才執行。
         result, trace = self.run_upgrade()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         normalize = next(i for i, value in enumerate(trace)
-                         if value.startswith('docker exec -i --user thala-core ') and value.endswith(' python3 -I -'))
+                         if value.startswith('docker exec -i --user thala-core ') and ' thala-normalize ' in value)
         stop = next(i for i, value in enumerate(trace) if value.startswith('docker stop '))
         self.assertLess(normalize, stop)
         self.assertIn(' -e THALA_CONFIG=/etc/thala/daemon.json ', trace[normalize])
+        self.assertIn('sha256sum -c --status', trace[normalize])
+        self.assertRegex(trace[normalize], r' thala-normalize [0-9a-f]{64}$')
         # 正規化失敗：不得停止容器。
         result, trace = self.run_upgrade(normalize_fail=True)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('無法正規化受管 repo 的共用物件權限', result.stdout)
-        self.assertIn('cannot correct 1 shared object(s)', result.stdout)
+        self.assertIn('cannot read or correct 1 shared object(s)', result.stdout)
         self.assertFalse(any(value.startswith('docker stop ') for value in trace), trace)
 
     def test_m5_v8_image_upgrade_refuses_before_stop_when_freeze_status_fails(self):

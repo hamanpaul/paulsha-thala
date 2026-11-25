@@ -28,11 +28,17 @@ thala_ctl_trial_freeze_absent() {
 # v8：受管 repo 的共用物件（<repo_dir>/.git/objects）必須是一般檔 0444、目錄 0755，否則 daemon 的啟動檢查
 # 拒絕啟動。舊版 `m5 gc-readback` 以 root 執行 git gc 後只還原擁有者，會留下 0440／0640。替換容器
 # （upgrade-image／rollback-image）之前，在仍在執行的容器內以 Core 身分正規化；repo 路徑取自 daemon 設定。
-# 失敗時回非 0，呼叫端不得停止容器。
+# 腳本經 stdin 寫入容器內的暫存檔，核對 SHA-256 後才執行：輸入被截斷或為空時雜湊不符，不會被當成成功。
+# 任何失敗都回非 0，呼叫端不得停止容器。
 thala_ctl_normalize_shared_objects() {
+  local script sum
+  script="$(dirname "${BASH_SOURCE[0]}")/normalize-shared-objects.py"
+  sum="$(sha256sum < "$script" | cut -d' ' -f1)" && [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 4
+  # shellcheck disable=SC2016
   docker exec -i --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json \
-    "${THALA_CONTAINER:-thala-runtime}" python3 -I - \
-    < "$(dirname "${BASH_SOURCE[0]}")/normalize-shared-objects.py"
+    "${THALA_CONTAINER:-thala-runtime}" sh -c \
+    'set -eu; f=$(mktemp /tmp/thala-normalize.XXXXXXXX); trap '"'"'rm -f "$f"'"'"' EXIT; cat > "$f"; printf "%s  %s\n" "$1" "$f" | sha256sum -c --status; python3 -I "$f"' \
+    thala-normalize "$sum" < "$script"
 }
 
 thala_ctl_load_env() {

@@ -185,24 +185,6 @@ thala_ctl_egress_capture_check_tools() {
 }
 
 # 啟動失敗時清掉已拉起的行程與尚未交付的 jsonl。
-# conntrack 1.4.8 的 --buffer-size 設到的不是接收事件的那個 netlink socket（M5 v8 實測：事件 socket 仍是
-# net.core.rmem_default，約 208 KB，數百筆事件就滿；溢位即 ENOBUFS、整段證據無效）。socket 的接收緩衝
-# 在建立當下取 rmem_default，所以 start 以全主機鎖暫時調高它、啟動 conntrack、確認它的 netlink socket
-# 已建立後立即還原。這個函式判斷是否已有 NETLINK_NETFILTER socket 屬於 $1 的後代行程。
-thala_ctl_egress_netfilter_socket_owned() {
-  local ancestor="$1" portid pid depth
-  while read -r portid; do
-    pid="$portid"
-    depth=0
-    while [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && "$depth" -lt 8 ]]; do
-      [[ "$pid" == "$ancestor" ]] && return 0
-      pid="$(sed -n 's/^.*) [A-Za-z] \([0-9][0-9]*\) .*$/\1/p' "/proc/$pid/stat" 2>/dev/null || true)"
-      depth=$((depth + 1))
-    done
-  done < <(awk '$2 == 12 && $3 ~ /^[0-9]+$/ { print $3 }' /proc/net/netlink 2>/dev/null || true)
-  return 1
-}
-
 thala_ctl_egress_capture_abort() {
   local jsonl="$1"
   shift
@@ -304,6 +286,7 @@ root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
 capture_line = b"Capturing on " + bytes([39]) + b"docker0" + bytes([39])
 conntrack_prefix = b"conntrack v1.4.8 (conntrack-tools): "
 conntrack_suffix = b" flow events have been shown."
+buffer_notice = re.compile(rb"NOTICE: Netlink socket buffer size has been set to [0-9]+ bytes\.")
 # tshark 啟動時會列舉 extcap 擴充介面；主機上有 adb（Android 模擬器或裝置）時，androiddump 等輔助程式會在
 # stderr 印一行自己的警告。這些輔助程式與 docker0 的擷取無關，警告行列為已知資訊行；錯誤等級仍視為無效。
 extcap_prefix = b" ** ("
@@ -318,6 +301,7 @@ pending_since = None
 
 def benign(line):
     return (line in fixed_benign_lines
+            or buffer_notice.fullmatch(line) is not None
             or extcap_notice.fullmatch(line) is not None
             or (line.startswith(conntrack_prefix)
                 and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
@@ -514,53 +498,14 @@ thala_ctl_egress_capture_start() {
   local pid=""
 
   # conntrack 只輸出原始方向來源為目標容器的 flow（解碼端本來就只保留這些）：全主機事件經 python 解碼會
-  # 形成背壓，conntrack 來不及讀 netlink，緩衝溢位（ENOBUFS）即遺失事件、整段證據無效（M5 T1 v7 實測）。
-  # 事件 socket 的緩衝另以「啟動瞬間暫時調高 net.core.rmem_default」加大（見上方函式說明）。
-  local rmem_target=67108864 rmem_old="" rmem_raised=0 rmem_wait=0 rmem_lock_fd=""
-  exec {rmem_lock_fd}>/tmp/thala-egress-rmem.lock
-  flock "$rmem_lock_fd"
-  rmem_old="$(sysctl -n net.core.rmem_default 2>/dev/null || true)"
-  if [[ ! "$rmem_old" =~ ^[0-9]+$ ]]; then
-    exec {rmem_lock_fd}>&-
-    thala_ctl_egress_capture_abort "$jsonl_file"
-    thala_ctl_failed "無法讀取 net.core.rmem_default；無法保證 conntrack 事件緩衝，拒絕啟動擷取"
-  fi
-  if ((rmem_old < rmem_target)); then
-    if ! sudo -n sysctl -q -w "net.core.rmem_default=$rmem_target" >/dev/null 2>&1; then
-      exec {rmem_lock_fd}>&-
-      thala_ctl_egress_capture_abort "$jsonl_file"
-      thala_ctl_failed "無法調高 net.core.rmem_default（conntrack 事件緩衝）；拒絕啟動擷取"
-    fi
-    rmem_raised=1
-  fi
-  thala_ctl_egress_capture_restore_rmem() {
-    ((rmem_raised == 0)) || sudo -n sysctl -q -w "net.core.rmem_default=$rmem_old" >/dev/null 2>&1
-  }
+  # 形成背壓，netlink 緩衝溢位（ENOBUFS）即遺失事件、整段證據無效（M5 T1 v7 實測）。另加大 netlink 緩衝。
 
   if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" conntrack "$session" conntrack "$container_addr" \
-    sudo -n conntrack -E -e NEW,DESTROY -o timestamp --orig-src "$container_addr")"; then
-    thala_ctl_egress_capture_restore_rmem || printf '無法還原 net.core.rmem_default=%s，請手動還原\n' "$rmem_old" >&2
-    exec {rmem_lock_fd}>&-
+    sudo -n conntrack -E -e NEW,DESTROY -o timestamp --orig-src "$container_addr" --buffer-size 67108864)"; then
     thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
     thala_ctl_failed "無法啟動 conntrack 擷取"
   fi
   started_pids+=("$pid")
-  # 等 conntrack 的 netlink socket 出現（最多 5 秒）；事件 socket 緊接在第一個 socket 之後建立。
-  while ((rmem_wait < 50)) && ! thala_ctl_egress_netfilter_socket_owned "$pid"; do
-    sleep 0.1
-    rmem_wait=$((rmem_wait + 1))
-  done
-  sleep 0.2
-  if ! thala_ctl_egress_capture_restore_rmem; then
-    exec {rmem_lock_fd}>&-
-    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
-    thala_ctl_failed "無法還原 net.core.rmem_default=$rmem_old；請手動執行 sudo sysctl -w net.core.rmem_default=$rmem_old"
-  fi
-  exec {rmem_lock_fd}>&-
-  if ((rmem_wait >= 50)); then
-    thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
-    thala_ctl_failed "conntrack 未在 5 秒內建立 netlink socket；無法保證事件緩衝，拒絕啟動擷取"
-  fi
 
   if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" docker0 "$session" tshark "$container_addr" \
     sudo -n tshark -i docker0 -f "$docker0_bpf" "${fields[@]}")"; then

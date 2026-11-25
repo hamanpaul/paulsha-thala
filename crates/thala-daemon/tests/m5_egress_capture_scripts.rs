@@ -127,23 +127,6 @@ exit 1
 "#,
         );
 
-        // net.core.rmem_default 的讀寫替身：值存在檔案裡，寫入可由環境注入失敗。
-        create_executable(
-            &bin_dir.join("sysctl"),
-            r#"#!/usr/bin/env bash
-printf 'tool %s %s\n' "$0" "$*" >>"$THALA_EGRESS_STUB_LOG"
-state="$(dirname "$0")/../sysctl-rmem-default"
-[[ -f "$state" ]] || echo "${THALA_EGRESS_STUB_RMEM_DEFAULT:-212992}" >"$state"
-case "$*" in
-  "-n net.core.rmem_default") cat "$state" ;;
-  "-q -w net.core.rmem_default="*)
-    [[ "${THALA_EGRESS_STUB_SYSCTL_FAIL:-0}" != 1 ]] || exit 1
-    echo "${3#net.core.rmem_default=}" >"$state" ;;
-  *) exit 2 ;;
-esac
-"#,
-        );
-
         let conntrack_stub = bin_dir.join("conntrack");
         create_executable(
             &conntrack_stub,
@@ -158,13 +141,7 @@ fi
 if [[ -n "${THALA_EGRESS_STUB_CONNTRACK_STDERR:-}" ]]; then
   printf '%s\n' "$THALA_EGRESS_STUB_CONNTRACK_STDERR" >&2
 fi
-exec python3 -c 'import os, signal, socket, time
-_netlink = []
-if os.environ.get("THALA_EGRESS_STUB_CONNTRACK_NO_NETLINK") != "1":
-    for _ in range(2):
-        _sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)
-        _sock.bind((0, 0))
-        _netlink.append(_sock)
+exec python3 -c 'import os, signal, time
 def stop(*_):
     line = os.environ.get("THALA_EGRESS_STUB_CONNTRACK_STOP_LINE", "conntrack v1.4.8 (conntrack-tools): 4 flow events have been shown.")
     os.write(2, (line + "\n").encode())
@@ -313,27 +290,14 @@ fn assert_capture_argv(log: &str) {
         }),
         "conntrack 必須以 sudo -n -E -e NEW,DESTROY 啟動: {log}"
     );
-    // M5 v8：只輸出目標容器來源的 flow；事件 socket 的緩衝以啟動瞬間暫時調高 rmem_default 加大
-    // （conntrack 1.4.8 的 --buffer-size 設到的不是事件 socket，不得再依賴它）。
+    // M5 v8：只輸出目標容器來源的 flow 並加大 netlink 緩衝，避免全主機事件造成 ENOBUFS。
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains(" conntrack ") && line.contains("--orig-src ")),
-        "conntrack 必須帶 --orig-src <容器位址>: {log}"
-    );
-    assert!(
-        !lines.iter().any(|line| line.contains("--buffer-size")),
-        "不得依賴無效的 --buffer-size: {log}"
-    );
-    let position = |needle: &str| lines.iter().position(|line| line.contains(needle));
-    let raised = position("sysctl -q -w net.core.rmem_default=67108864")
-        .unwrap_or_else(|| panic!("啟動 conntrack 前必須調高 rmem_default: {log}"));
-    let spawned = position("conntrack -E").unwrap_or_else(|| panic!("conntrack 未啟動: {log}"));
-    let restored = position("sysctl -q -w net.core.rmem_default=212992")
-        .unwrap_or_else(|| panic!("啟動後必須還原 rmem_default: {log}"));
-    assert!(
-        raised < spawned && spawned < restored,
-        "順序必須是 調高 → 啟動 conntrack → 還原: {log}"
+        lines.iter().any(|line| {
+            line.contains(" conntrack ")
+                && line.contains("--orig-src ")
+                && line.contains("--buffer-size 67108864")
+        }),
+        "conntrack 必須帶 --orig-src <容器位址> 與 --buffer-size: {log}"
     );
     assert!(
         lines.iter().any(|line| {
@@ -358,8 +322,6 @@ fn assert_capture_argv(log: &str) {
     assert!(
         lines
             .iter()
-            // sysctl 的 -w 是「寫入設定值」，不是擷取工具的 payload 旗標。
-            .filter(|line| !line.contains("sysctl "))
             .all(|line| !line.contains("-i any") && !argv_has_payload_flag(line)),
         "不得使用 -i any 或會把 payload 寫進紀錄的旗標: {log}"
     );
@@ -635,64 +597,6 @@ fn m5_egr_capture_lifecycle_start_stop_status_stub() {
         stdout_stop_idem.starts_with("OK"),
         "stop must be idempotent: {stdout_stop_idem}"
     );
-}
-
-/// M5 v8：無法調高 rmem_default 時拒絕啟動，不得以小緩衝開始擷取。
-#[test]
-fn m5_v8_capture_refuses_start_when_rmem_default_cannot_be_raised() {
-    let env = StubEnv::new();
-    let out = env.run_ctl_env(
-        &["m5", "egress-capture", "start"],
-        &[("THALA_EGRESS_STUB_SYSCTL_FAIL", "1")],
-    );
-    assert_ne!(out.status.code(), Some(0), "{out:?}");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(text.contains("net.core.rmem_default"), "{text}");
-    let log = fs::read_to_string(&env.stub_log).unwrap();
-    assert!(!log.contains("conntrack -E"), "不得啟動 conntrack: {log}");
-    assert!(
-        !env.thala_host_root.join("audit/egress/.state").exists(),
-        "不得留下執行中的 session"
-    );
-}
-
-/// M5 v8：conntrack 沒有在期限內建立 netlink socket 時拒絕啟動，並還原 rmem_default。
-#[test]
-fn m5_v8_capture_refuses_start_without_netlink_socket_and_restores_rmem_default() {
-    let env = StubEnv::new();
-    let out = env.run_ctl_env(
-        &["m5", "egress-capture", "start"],
-        &[("THALA_EGRESS_STUB_CONNTRACK_NO_NETLINK", "1")],
-    );
-    assert_ne!(out.status.code(), Some(0), "{out:?}");
-    let log = fs::read_to_string(&env.stub_log).unwrap();
-    let position = |needle: &str| log.lines().position(|line| line.contains(needle));
-    let raised = position("sysctl -q -w net.core.rmem_default=67108864").expect("raised");
-    let restored = position("sysctl -q -w net.core.rmem_default=212992").expect("restored");
-    assert!(raised < restored, "{log}");
-    assert!(
-        !env.thala_host_root.join("audit/egress/.state").exists(),
-        "不得留下執行中的 session"
-    );
-}
-
-/// M5 v8：rmem_default 本來就夠大時不動它。
-#[test]
-fn m5_v8_capture_leaves_large_rmem_default_untouched() {
-    let env = StubEnv::new();
-    let out = env.run_ctl_env(
-        &["m5", "egress-capture", "start"],
-        &[("THALA_EGRESS_STUB_RMEM_DEFAULT", "134217728")],
-    );
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let log = fs::read_to_string(&env.stub_log).unwrap();
-    assert!(!log.contains("sysctl -q -w"), "{log}");
-    let stop = env.run_ctl(&["m5", "egress-capture", "stop"]);
-    assert_eq!(stop.status.code(), Some(0), "{stop:?}");
 }
 
 #[test]
@@ -1100,10 +1004,6 @@ fn m5_egr8_capture_pipeline_failure_survives_stop_stub() {
             &format!(
                 r#"#!/usr/bin/env bash
 if [[ "$*" == *--version* ]]; then echo '{tool} test'; exit 0; fi
-# 真的 conntrack 啟動時會建立 netfilter 的 netlink socket；start 以此判斷可以還原 rmem_default。
-if [[ '{tool}' == conntrack ]]; then
-  python3 -c 'import os, socket, time; p = os.getppid(); s = [socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12) for _ in range(2)]; [x.bind((0, 0)) for x in s]; exec("while os.getppid() == p: time.sleep(0.2)")' &
-fi
 trap 'exit 0' TERM INT
 while [[ ! -f '{}' ]]; do sleep 0.01; done
 if [[ '{}' == true ]]; then
@@ -1648,9 +1548,6 @@ fn m5_egr8_start_streams_schema_timestamps_sni_and_dns_stub() {
                 r#"#!/usr/bin/env bash
 printf 'tool %s %s\n' "$0" "$*" >>"$THALA_EGRESS_STUB_LOG"
 if [[ "$*" == *"--version"* ]]; then echo '{tool} test-version'; exit 0; fi
-if [[ '{tool}' == conntrack ]]; then
-  python3 -c 'import os, socket, time; p = os.getppid(); s = [socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12) for _ in range(2)]; [x.bind((0, 0)) for x in s]; exec("while os.getppid() == p: time.sleep(0.2)")' &
-fi
 trap 'exit 0' TERM INT
 while [[ ! -f "$THALA_EGRESS_FIXTURE/go" ]]; do sleep 0.01; done
 echo 'capture diagnostic, never JSON or payload' >&2

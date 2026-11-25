@@ -850,7 +850,17 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
         BlockedReason::MergeResultMismatch(_) => "merge 結果與預期不符".into(),
         BlockedReason::RequiredSkillInvalid { name } => format!("必要 skill {name} 無效"),
         BlockedReason::RequiredSkillMissing { name } => format!("缺少必要 skill {name}"),
-        BlockedReason::NoLegalPath { .. } => "目前找不到合法的下一步".into(),
+        BlockedReason::NoLegalPath { diagnostics } => diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                next_step::Diagnostic::ResourcePolicy(reason)
+                    if reason == next_step::CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "目前找不到合法的下一步".into()),
         BlockedReason::ChildClaim { name, .. } => format!("子 claim {name} 無法建立或未完成"),
         BlockedReason::IsolationIncident { job, kind } => format!(
             "job {}@{} 有未裁決的隔離事故（{kind}），等 owner 裁決",

@@ -10979,6 +10979,10 @@ mod m5_concurrency {
 #[path = "../tests/m5_wp7/core_loop_tests.rs"]
 mod m5_wp7_tests;
 
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "../tests/m5_v8/ship_conflict.rs"]
+mod m5_v8_ship_conflict_tests;
+
 pub mod m5_child_claims {
     use std::collections::BTreeSet;
     use std::io;

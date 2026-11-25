@@ -2769,7 +2769,8 @@ pub fn load_queue_telemetry_for_freeze(
     let scope = format!(
         "{}, decisions AS (SELECT d.* FROM main.decisions d JOIN claims c USING(claim_id)),
         candidates AS (SELECT x.* FROM main.candidates x JOIN claims c USING(claim_id)),
-        git_operations AS (SELECT g.* FROM main.git_operations g JOIN claims c USING(claim_id)) ",
+        git_operations AS (SELECT g.* FROM main.git_operations g JOIN claims c USING(claim_id)),
+        ship_candidates AS (SELECT s.* FROM main.ship_candidates s JOIN claims c USING(claim_id)) ",
         super::measurement_scope_cte(freeze).trim_end()
     );
     load_queue_telemetry_with_scope(connection, &scope)
@@ -2816,9 +2817,8 @@ fn load_queue_telemetry_with_scope(
                    GROUP BY d.claim_id)",
             )?,
             conflict_flows: count(
-                "SELECT count(*) FROM candidates x JOIN claims c ON c.claim_id = x.claim_id
-                 WHERE c.repo = ?1 AND c.target_branch = ?2
-                   AND json_extract(x.lineage_json, '$.origin.kind') = 'conflict_resolution'",
+                "SELECT count(*) FROM ship_candidates s JOIN claims c ON c.claim_id = s.claim_id
+                 WHERE c.repo = ?1 AND c.target_branch = ?2 AND s.conflict_json IS NOT NULL",
             )?,
             max_queue_wait_secs: None,
             repo: repo.clone(),

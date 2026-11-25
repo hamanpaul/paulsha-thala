@@ -1805,6 +1805,9 @@ pub enum BlockedReason {
     },
 }
 
+pub(crate) const CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON: &str =
+    "與 target 衝突、builder 未產生變更";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Question {
@@ -3830,11 +3833,22 @@ fn resync_required(
         .candidates
         .iter()
         .find(|candidate| &candidate.id == current_source)?;
-    let CandidateIdentity::Git { base, .. } = &candidate.identity else {
+    let CandidateIdentity::Git { tree, base, .. } = &candidate.identity else {
         return None;
     };
     if base == &tip.commit {
         return None;
+    }
+    if let CandidateOrigin::ConflictResolution { ship_candidate, .. } = &candidate.lineage.origin {
+        if facts.ship_candidates.iter().any(|ship| {
+            &ship.id == ship_candidate
+                && ship.claim == facts.claim.id
+                && &ship.expected_target == tip
+                && ship.conflict.is_some()
+                && preview.result_tree == *tree
+        }) {
+            return None;
+        }
     }
     // §6.5 (d)／§13.8 wp5-dev-08：授權不含 Resync 是「不產生 Resync」的前置條件，不是 Blocked——
     // 走 M1 既有路徑（ship candidate 在新 tip 重建、integration 重跑、review 依 surface 沿用）。
@@ -5000,6 +5014,47 @@ fn budget_ledger_for_stage_dispatch(
         .collect()
 }
 
+fn conflict_builder_unchanged_attempts(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    stage: &StageId,
+    input: &StageInput,
+) -> Option<u32> {
+    if !matches!(input, StageInput::ShipCandidate)
+        || !reconciled
+            .active_ship
+            .as_ref()
+            .is_some_and(|ship| ship.conflict.is_some())
+    {
+        return None;
+    }
+    let ship = reconciled.active_ship.as_ref()?;
+    let builder = plan_review::stage_definition(facts, stage)
+        .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+    if builder.persona != Persona::Builder {
+        return None;
+    }
+    let mut attempts = BTreeSet::new();
+    for decision in &facts.decisions {
+        let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind else {
+            continue;
+        };
+        let Some(record) = facts.jobs.iter().find(|record| &record.r#ref == job) else {
+            continue;
+        };
+        if record.stage != *stage
+            || record.input.ship_candidate_input.as_ref() != Some(&ship.id)
+            || !facts.pending_results.iter().any(|result| {
+                &result.binding.job == job && matches!(result.outcome, JobOutcome::Completed { .. })
+            })
+        {
+            continue;
+        }
+        attempts.insert(job.clone());
+    }
+    Some(u32::try_from(attempts.len()).unwrap_or(u32::MAX))
+}
+
 pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -5055,9 +5110,24 @@ pub(crate) fn apply_authorization(
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
-                if reconciled.retry_counts.get(&stage).copied().unwrap_or(0)
-                    >= facts.authorization.retry_limit
+                let retry_exhausted = reconciled.retry_counts.get(&stage).copied().unwrap_or(0)
+                    >= facts.authorization.retry_limit;
+                let conflict_unchanged =
+                    conflict_builder_unchanged_attempts(facts, reconciled, &stage, &input);
+                if conflict_unchanged
+                    .is_some_and(|count| count >= 2 || (count > 0 && retry_exhausted))
                 {
+                    removed.push((
+                        producer,
+                        BlockedReason::NoLegalPath {
+                            diagnostics: vec![Diagnostic::ResourcePolicy(
+                                CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON.into(),
+                            )],
+                        },
+                    ));
+                    continue;
+                }
+                if retry_exhausted {
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }

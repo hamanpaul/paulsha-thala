@@ -72,7 +72,7 @@ pub(super) fn queue_claim_files(
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the one Resync fixture variant explicit at its call site.
-fn queue_claim_files_with_resync(
+pub(super) fn queue_claim_files_with_resync(
     fixture: &mut RepoFixture,
     connection: &Connection,
     name: &str,
@@ -1984,7 +1984,7 @@ mod reviewer_launch {
 
 /// 收取 gate 或 reviewer job 的 Pass evidence：gate job 直接由 production `harvest::build_evidence` 組，
 /// reviewer job 依其形狀組。
-fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
+pub(super) fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {
     let facts = load(connection, claim);
     let stage = facts
         .plan

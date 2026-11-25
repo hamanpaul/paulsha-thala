@@ -1,0 +1,807 @@
+use super::m5_wp7_tests::{
+    harvest_pass, queue_claim_files, queue_claim_files_with_resync, request_merge, tick,
+};
+use super::tests::m4_fixture_config;
+use super::*;
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+use thala_domain::candidate::{
+    AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+};
+use thala_domain::decision::{AnswerRecord, Decision, DecisionKind, DecisionOrigin};
+use thala_domain::git_operation::GitOperationResult;
+use thala_domain::ids::{CommitId, DecisionId, NonEmptyString, Seq};
+use thala_domain::job::{Job, JobState, LaunchRecord, ProcessFacts, RuntimeRecord};
+use thala_domain::plan::StageOutput;
+use thala_git::fixture::RepoFixture;
+
+use crate::platform::ProcessTreePort;
+
+const CLAIM_A: &str = "m5-v8-ship-a";
+const CLAIM_B: &str = "m5-v8-ship-b";
+
+struct ConflictFixture {
+    repo: RepoFixture,
+    connection: Connection,
+    config: DaemonConfig,
+    tips: TargetTipWatch,
+    claim: ClaimFacts,
+    ship: ShipCandidate,
+    target: CommitId,
+}
+
+fn load(connection: &Connection, claim: &ClaimFacts) -> ClaimFacts {
+    thala_store::facts::load_claim_facts(connection, &claim.claim.id).unwrap()
+}
+
+fn current_ready_job(facts: &ClaimFacts, stage: &str) -> Job {
+    facts
+        .jobs
+        .iter()
+        .find(|job| {
+            job.current && job.stage.as_ref() == stage && matches!(job.state, JobState::Ready)
+        })
+        .unwrap_or_else(|| panic!("missing Ready {stage} job: {facts:#?}"))
+        .clone()
+}
+
+fn main_tip(repo: &RepoFixture) -> CommitId {
+    repo.cli
+        .resolve_ref("refs/heads/main")
+        .unwrap()
+        .expect("main exists")
+}
+
+fn setup_conflict() -> ConflictFixture {
+    let mut repo = RepoFixture::init(false);
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    let initial = main_tip(&repo);
+    repo.cli
+        .run_with_timeout(
+            ["checkout", "--detach", "-f", initial.as_ref()],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let base = repo.commit_file("CHANGELOG.md", b"one\nbase\nthree\n", "m5-v8 shared base");
+    repo.branch("main", &base);
+
+    let a = queue_claim_files(
+        &mut repo,
+        &connection,
+        CLAIM_A,
+        &base,
+        &[("CHANGELOG.md", b"one\nfrom-a\nthree\n")],
+        true,
+        true,
+    );
+    let claim = queue_claim_files_with_resync(
+        &mut repo,
+        &connection,
+        CLAIM_B,
+        &base,
+        &[
+            ("m5-v8-only.txt", b"only in b\n"),
+            ("CHANGELOG.md", b"one\nfrom-b\nthree\n"),
+        ],
+        false,
+        true,
+        true,
+    );
+    request_merge(&connection, &a);
+
+    let mut config = m4_fixture_config(&repo, &a);
+    config.same_uid_execution_enabled = true;
+    config
+        .inherited_env
+        .insert("PATH".into(), "/usr/bin:/bin".into());
+    std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+    std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+    let mut tips = TargetTipWatch::default();
+    for _ in 0..6 {
+        tick(&connection, &config, &mut repo, &mut tips);
+    }
+
+    let facts = load(&connection, &claim);
+    let target = main_tip(&repo);
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|candidate| {
+            candidate.expected_target.commit == target && candidate.conflict.is_some()
+        })
+        .unwrap_or_else(|| panic!("B did not form a conflicting ship: {facts:#?}"))
+        .clone();
+    let conflict_files = ship
+        .conflict
+        .as_ref()
+        .expect("conflicting ship")
+        .hunks
+        .iter()
+        .map(|hunk| hunk.file.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        conflict_files,
+        std::collections::BTreeSet::from(["CHANGELOG.md"])
+    );
+    let builder = current_ready_job(&facts, "build");
+    assert_eq!(builder.input.ship_candidate_input.as_ref(), Some(&ship.id));
+
+    let mut authorization = facts.authorization.clone();
+    authorization.version = authorization.version.saturating_add(1);
+    authorization.same_uid_opt_in = true;
+    authorization.retry_limit = 10;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &claim.claim.id,
+        authorization.version,
+        &authorization,
+    )
+    .unwrap();
+
+    let source_ref = facts
+        .candidate_refs
+        .iter()
+        .find(|candidate| candidate.candidate == ship.source && candidate.recycled_by.is_none())
+        .expect("source candidate has a live ref");
+    let source_commit = repo
+        .cli
+        .resolve_ref(&format!("refs/heads/{CLAIM_B}"))
+        .unwrap()
+        .expect("B source branch");
+    repo.cli
+        .run_with_timeout(
+            [
+                "update-ref",
+                source_ref.ref_name.as_str(),
+                source_commit.as_ref(),
+            ],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+    ConflictFixture {
+        repo,
+        connection,
+        config,
+        tips,
+        claim,
+        ship,
+        target,
+    }
+}
+
+struct FakeBuilderProcessTree;
+
+impl ProcessTreePort for FakeBuilderProcessTree {
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        _launch: &LaunchRecord,
+    ) -> Result<Child, crate::platform::LaunchError> {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "core_loop::m5_v8_ship_conflict_tests::fake_builder_wrapper_child",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("M5_V8_BUILDER_LAUNCH", launch_path)
+            .env("M5_V8_BUILDER_CONFIG", config_path)
+            .stdin(Stdio::null());
+        crate::platform::unix::install_session_leader(&mut command);
+        command
+            .spawn()
+            .map_err(|error| crate::platform::LaunchError::Spawn(error.to_string()))
+    }
+
+    fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
+        crate::platform::unix::process_tree_port(BTreeMap::new()).probe(runtime)
+    }
+
+    fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool> {
+        crate::platform::unix::process_tree_port(BTreeMap::new())
+            .nonce_process_exists(nonce, launch)
+    }
+
+    fn kill_tree(
+        &self,
+        runtime: &RuntimeRecord,
+        grace_secs: u64,
+    ) -> Result<(), crate::platform::LaunchError> {
+        crate::platform::unix::process_tree_port(BTreeMap::new()).kill_tree(runtime, grace_secs)
+    }
+
+    fn kill_by_nonce(
+        &self,
+        launch: &LaunchRecord,
+        grace_secs: u64,
+    ) -> Result<(), crate::platform::LaunchError> {
+        crate::platform::unix::process_tree_port(BTreeMap::new()).kill_by_nonce(launch, grace_secs)
+    }
+}
+
+#[test]
+fn fake_builder_wrapper_child() {
+    let (Some(launch_path), Some(config_path)) = (
+        std::env::var_os("M5_V8_BUILDER_LAUNCH"),
+        std::env::var_os("M5_V8_BUILDER_CONFIG"),
+    ) else {
+        return;
+    };
+    let launch: LaunchRecord = crate::envelope_io::read_json(&launch_path).unwrap();
+    let config = crate::config::load_config(&config_path).unwrap();
+    crate::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
+    crate::wrapper::run_wrapper(
+        &launch_path,
+        &config,
+        &[
+            "job-wrapper".into(),
+            "--launch".into(),
+            Path::new(&launch_path).to_string_lossy().into_owned(),
+            "--config".into(),
+            Path::new(&config_path).to_string_lossy().into_owned(),
+            format!("--thala-nonce={}", launch.nonce),
+        ],
+    )
+    .unwrap();
+}
+
+fn launch_fake_builder(flow: &ConflictFixture, script: &str) -> (Job, String) {
+    let facts = load(&flow.connection, &flow.claim);
+    let builder = current_ready_job(&facts, "build");
+    let harness = match builder.agent_model.harness.as_str() {
+        "codex" => HarnessKind::Codex,
+        "claude" => HarnessKind::Claude,
+        "agy" => HarnessKind::Agy,
+        other => panic!("unexpected builder harness: {other}"),
+    };
+    let executable = flow
+        .repo
+        .dir
+        .path()
+        .join(format!("fake-builder-{}", builder.r#ref.attempt));
+    std::fs::write(&executable, script).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut config = flow.config.clone();
+    config
+        .harness_executables
+        .insert(harness, executable.to_string_lossy().into_owned());
+    config.harness_tables = vec![crate::agents::HarnessCommandTable {
+        harness,
+        subscription: builder.agent_model.harness.clone(),
+        executable_env: "M5_V8_BUILDER".into(),
+        commands: BTreeMap::new(),
+        markers: Vec::new(),
+        models: vec![builder.agent_model.model.clone()],
+        model_aliases: Vec::new(),
+        launch_argv: vec!["--model".into(), "{model}".into()],
+        identity_pointer: None,
+        skill_support: SkillSupport::MaterializedDirectory,
+        skill_usage_reporting: false,
+        credential_files: Vec::new(),
+        env_passthrough: Vec::new(),
+        dispatch_enabled: true,
+        config_files: Vec::new(),
+    }];
+    let discovery = DiscoveryRecord {
+        harness,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("fake-builder".into()),
+        available_models: vec![builder.agent_model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: unix_now(),
+        login_failure_valid_until_unix: None,
+    };
+    let mut wrappers = Vec::new();
+    let mut doctor = Vec::new();
+    crate::launch::launch_ready_jobs(
+        &config,
+        &flow.connection,
+        "runtime",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(harness, discovery)]),
+        &mut doctor,
+        &mut wrappers,
+        &FakeBuilderProcessTree,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1, "builder did not launch: {doctor:?}");
+    for wrapper in &mut wrappers {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if wrapper.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fake builder timed out: {doctor:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let job_home = Path::new(&config.paths.job_home_root)
+        .join(format!("{}@{}", builder.r#ref.job, builder.r#ref.attempt));
+    let runtime_dir = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        builder.r#ref.job, builder.r#ref.attempt
+    ));
+    let terminal: thala_domain::job::TerminalRecord =
+        crate::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+    let stderr = std::fs::read_to_string(runtime_dir.join(crate::launch::WRAPPER_STDERR_LOG))
+        .unwrap_or_default();
+    let harness_stderr =
+        std::fs::read_to_string(job_home.join("builder.stderr")).unwrap_or_default();
+    assert_eq!(
+        terminal.exit_code,
+        Some(0),
+        "fake builder failed; wrapper stderr:\n{stderr}\nharness stderr:\n{harness_stderr}\npayload={:?}",
+        terminal.payload
+    );
+    let prompt = std::fs::read_to_string(job_home.join("builder-input.txt"))
+        .unwrap_or_else(|error| panic!("fake builder did not capture stdin: {error}; {doctor:?}"));
+    (builder, prompt)
+}
+
+fn conflict_prompt_assertions(flow: &ConflictFixture, prompt: &str) {
+    assert!(
+        prompt.contains("# Ship candidate conflict"),
+        "builder missing conflict context:\n{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("target tip commit: `{}`", flow.target)),
+        "builder missing current target tip:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("- conflict file: `CHANGELOG.md`"),
+        "builder missing conflict files:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("git merge --no-commit"),
+        "builder was not told how to bring target content into its checkout:\n{prompt}"
+    );
+}
+
+fn queue_conflict_flows(flow: &ConflictFixture) -> u32 {
+    thala_store::facts::load_queue_telemetry(&flow.connection)
+        .unwrap()
+        .into_iter()
+        .find(|view| {
+            view.repo == flow.claim.claim.repo.as_ref()
+                && view.target_branch == flow.claim.claim.target_branch.as_ref()
+        })
+        .expect("queue telemetry")
+        .conflict_flows
+}
+
+fn harvest_launched_job(
+    flow: &ConflictFixture,
+    job: &Job,
+    candidate: Option<Candidate>,
+    unretained_commit: Option<&CommitId>,
+) {
+    if let Some(commit) = unretained_commit {
+        let id = DecisionId::from(format!(
+            "m5-v8-unretained-{}-{}",
+            job.r#ref.job, job.r#ref.attempt
+        ));
+        thala_store::write::insert_decision(
+            &flow.connection,
+            &Decision {
+                id,
+                claim: Some(job.claim.clone()),
+                kind: DecisionKind::CandidateNotRetained {
+                    commit: commit.clone(),
+                    job: job.r#ref.clone(),
+                    reason: NonEmptyString::new("builder 輸出未保留為 candidate").unwrap(),
+                },
+                seq: next_facts_seq(&flow.connection).unwrap(),
+            },
+        )
+        .unwrap();
+    }
+    let facts = load(&flow.connection, &flow.claim);
+    let launched = facts
+        .jobs
+        .iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .expect("launched job");
+    let runtime = launched
+        .last_runtime_envelope
+        .as_ref()
+        .expect("launched runtime envelope");
+    let reserve = thala_store::facts::load_ledger(&flow.connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.reservation == job.reservation && entry.kind == LedgerKind::Reserve)
+        .expect("job reservation");
+    let record = thala_store::write::HarvestRecord {
+        quality: None,
+        job: job.r#ref.clone(),
+        result: thala_domain::job::JobResult {
+            binding: thala_domain::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id.clone(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            outcome: thala_domain::job::JobOutcome::Completed {
+                payload: serde_json::json!({"status": "ok"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(0),
+        },
+        isolation: JobIsolation::SameUidOptIn,
+        candidate,
+        evidence: None,
+        settle: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("{}-{}-settle", job.r#ref.job, job.r#ref.attempt)),
+            budget: reserve.budget.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Settle,
+            amount: thala_domain::budget::Units(0),
+            job: Some(job.r#ref.clone()),
+            settlement_key: Some(thala_domain::budget::SettlementKey::new(format!(
+                "{}:{}:terminal",
+                job.r#ref.job, job.r#ref.attempt
+            ))),
+            seq: Seq(0),
+        }),
+        release: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("{}-{}-release", job.r#ref.job, job.r#ref.attempt)),
+            budget: reserve.budget.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Release,
+            amount: reserve.amount,
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        }),
+        quota: None,
+    };
+    let outcome =
+        thala_store::write::harvest_job_result_with_usage(&flow.connection, &record, None, 13)
+            .unwrap();
+    assert!(
+        matches!(outcome, thala_store::write::HarvestOutcome::Collected(_)),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn m5_v8_ship_conflict_builder_gets_context_and_completes_chain() {
+    let mut flow = setup_conflict();
+    assert_eq!(
+        queue_conflict_flows(&flow),
+        1,
+        "a detected conflict must be counted before a resolution candidate exists"
+    );
+    let resolving_script = r#"#!/bin/sh
+set -eu
+exec 2> "$HOME/builder.stderr"
+set -x
+prompt="$HOME/builder-input.txt"
+cat > "$prompt"
+target="$(sed -n 's/^target tip commit: `\([^`]*\)`$/\1/p' "$prompt")"
+test -n "$target"
+sed -n 's/^- conflict file: `\([^`]*\)`$/\1/p' "$prompt" | grep -Fx 'CHANGELOG.md'
+if git merge --no-commit "$target"; then
+  :
+else
+  git rev-parse -q --verify MERGE_HEAD >/dev/null
+fi
+printf 'one\nfrom-a-and-b\nthree\n' > CHANGELOG.md
+git add CHANGELOG.md
+git commit -m 'resolve target conflict'
+printf '{"summary":"resolved target conflict"}' > "$HOME/payload.json"
+"#;
+    let (builder, prompt) = launch_fake_builder(&flow, resolving_script);
+    conflict_prompt_assertions(&flow, &prompt);
+
+    let launched = load(&flow.connection, &flow.claim);
+    let worktree = launched
+        .worktrees
+        .iter()
+        .find(|record| record.intent.job == builder.r#ref)
+        .expect("builder worktree intent");
+    let head = flow
+        .repo
+        .cli
+        .head_commit(Path::new(&worktree.intent.path))
+        .unwrap()
+        .expect("builder committed");
+    assert!(
+        flow.repo.cli.commit_is_ancestor(&flow.target, &head),
+        "resolution commit must include the target tip"
+    );
+
+    let facts = load(&flow.connection, &flow.claim);
+    let source = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == flow.ship.source)
+        .expect("conflict source candidate");
+    let CandidateIdentity::Git { base, .. } = &source.identity else {
+        panic!("conflict source must be a Git candidate");
+    };
+    let identity = flow
+        .repo
+        .cli
+        .candidate_identity_of(&flow.claim.claim.id, &head, base)
+        .unwrap();
+    let resolution = Candidate::new(
+        flow.claim.claim.id.clone(),
+        identity,
+        facts.spec.version,
+        Lineage {
+            parent: Some(source.id.clone()),
+            origin: CandidateOrigin::ConflictResolution {
+                from: source.id.clone(),
+                ship_candidate: flow.ship.id.clone(),
+            },
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(builder.r#ref.clone()),
+                None,
+                Seq(0),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .unwrap(),
+        ),
+    );
+    harvest_launched_job(&flow, &builder, Some(resolution), None);
+    let collected = load(&flow.connection, &flow.claim);
+    assert!(
+        collected.candidates.iter().any(|candidate| {
+            matches!(
+                &candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { ship_candidate, .. }
+                    if ship_candidate == &flow.ship.id
+            )
+        }),
+        "resolution builder output was not retained; jobs={:?}; decisions={:?}; results={:?}",
+        collected.jobs,
+        collected.decisions,
+        collected.pending_results
+    );
+    let mut saw_resolution_review = false;
+    let mut saw_resolution_gate = false;
+    let mut approved = false;
+    let mut clean_formed = false;
+    let mut integration_ready = false;
+    for _ in 0..32 {
+        tick(
+            &flow.connection,
+            &flow.config,
+            &mut flow.repo,
+            &mut flow.tips,
+        );
+        let facts = load(&flow.connection, &flow.claim);
+        let resolution = facts.candidates.iter().find(|candidate| {
+            matches!(
+                &candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { ship_candidate, .. }
+                    if ship_candidate == &flow.ship.id
+            )
+        });
+        if let Some(resolution) = resolution {
+            let view =
+                thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id)
+                    .unwrap();
+            if !approved
+                && view.as_ref().is_some_and(|record| {
+                    record
+                        .rendered
+                        .actions
+                        .iter()
+                        .any(|action| action.starts_with("請主 agent") && action.contains("衝突"))
+                })
+            {
+                thala_store::write::request_answer(
+                    &flow.connection,
+                    &thala_domain::decision::AnswerRequest {
+                        claim: flow.claim.claim.id.clone(),
+                        question: thala_domain::next_step::Question::ConflictScopeNeedsApproval {
+                            ship_candidate_id: flow.ship.id.clone(),
+                            resolution_candidate: resolution.id.clone(),
+                        },
+                        answer: AnswerRecord::Approve,
+                        origin: DecisionOrigin::MainAgentCli,
+                    },
+                )
+                .unwrap();
+                approved = true;
+            }
+            if !clean_formed {
+                clean_formed = facts.git_operations.iter().any(|operation| {
+                    operation.kind == GitOperationKind::FormShipCandidate
+                        && operation.candidate.as_ref() == Some(&resolution.id)
+                        && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+                });
+            }
+        }
+        let ready = facts
+            .jobs
+            .iter()
+            .filter(|job| job.current && matches!(job.state, JobState::Ready))
+            .cloned()
+            .collect::<Vec<_>>();
+        for job in ready {
+            if let Some(stage) = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.id == job.stage)
+            {
+                assert!(
+                    !stage.outputs.contains(&StageOutput::Candidate),
+                    "unexpected successor builder before review; job={job:?}"
+                );
+                if stage.outputs.contains(&StageOutput::Review)
+                    && resolution.is_some_and(|candidate| {
+                        job.input.candidate_input.as_ref() == Some(&candidate.id)
+                    })
+                {
+                    saw_resolution_review = true;
+                }
+                if stage
+                    .outputs
+                    .iter()
+                    .any(|output| matches!(output, StageOutput::Evidence { .. }))
+                {
+                    if clean_formed && job.input.ship_candidate_input.is_some() {
+                        integration_ready = true;
+                    } else if resolution.is_some_and(|candidate| {
+                        job.input.candidate_input.as_ref() == Some(&candidate.id)
+                    }) {
+                        saw_resolution_gate = true;
+                    }
+                }
+            }
+            if !integration_ready
+                && !facts
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == job.stage)
+                    .is_some_and(|stage| stage.outputs.contains(&StageOutput::Candidate))
+            {
+                harvest_pass(&flow.connection, &flow.claim, &job);
+            }
+        }
+        if clean_formed && integration_ready {
+            break;
+        }
+    }
+
+    let final_facts = load(&flow.connection, &flow.claim);
+    let final_view =
+        thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id).unwrap();
+    assert!(
+        saw_resolution_review,
+        "resolution did not go through review; jobs={:?}; actions={:?}; operations={:?}",
+        final_facts.jobs,
+        final_view.as_ref().map(|view| &view.rendered.actions),
+        final_facts.git_operations
+    );
+    assert!(
+        saw_resolution_gate,
+        "resolution did not go through its unit gate; jobs={:?}",
+        final_facts.jobs
+    );
+    assert!(
+        approved,
+        "conflict scope was not approved; actions={:?}",
+        final_view.as_ref().map(|view| &view.rendered.actions)
+    );
+    assert!(
+        clean_formed,
+        "resolution did not form a clean ship candidate; operations={:?}",
+        final_facts.git_operations
+    );
+    assert!(
+        integration_ready,
+        "clean ship did not reach integration gate; jobs={:?}",
+        final_facts.jobs
+    );
+    assert_eq!(queue_conflict_flows(&flow), 1);
+}
+
+#[test]
+fn m5_v8_ship_conflict_no_change_retries_once_then_blocks() {
+    let mut flow = setup_conflict();
+    let unchanged_script = r#"#!/bin/sh
+set -eu
+exec 2> "$HOME/builder.stderr"
+set -x
+cat > "$HOME/builder-input.txt"
+printf '{"summary":"功能已存在於 HEAD"}' > "$HOME/payload.json"
+"#;
+    let first_attempt = current_ready_job(&load(&flow.connection, &flow.claim), "build")
+        .r#ref
+        .attempt;
+    for retry in 0..=1 {
+        let (job, prompt) = launch_fake_builder(&flow, unchanged_script);
+        assert_eq!(job.r#ref.attempt, first_attempt + retry);
+        conflict_prompt_assertions(&flow, &prompt);
+        let facts = load(&flow.connection, &flow.claim);
+        let worktree = facts
+            .worktrees
+            .iter()
+            .find(|record| record.intent.job == job.r#ref)
+            .expect("unchanged builder worktree");
+        let head = flow
+            .repo
+            .cli
+            .head_commit(Path::new(&worktree.intent.path))
+            .unwrap()
+            .expect("unchanged builder head");
+        harvest_launched_job(&flow, &job, None, Some(&head));
+        tick(
+            &flow.connection,
+            &flow.config,
+            &mut flow.repo,
+            &mut flow.tips,
+        );
+    }
+    let facts = load(&flow.connection, &flow.claim);
+    let unretained = facts
+        .decisions
+        .iter()
+        .filter(|decision| {
+            matches!(
+                decision.kind,
+                thala_domain::decision::DecisionKind::CandidateNotRetained { .. }
+            )
+        })
+        .count();
+    assert_eq!(unretained, 2);
+    assert!(
+        !facts.jobs.iter().any(|job| {
+            job.current
+                && job.stage.as_ref() == "build"
+                && matches!(job.state, JobState::Ready)
+                && job.r#ref.attempt >= 3
+        }),
+        "a conflict builder must get at most one retry after no change; jobs={:?}; decisions={:?}; results={:?}",
+        facts.jobs,
+        facts.decisions,
+        facts.pending_results
+    );
+    let view = thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id)
+        .unwrap()
+        .expect("derived blocked view");
+    assert!(
+        view.rendered
+            .actions
+            .iter()
+            .any(|action| action.contains("與 target 衝突、builder 未產生變更")),
+        "blocked reason is not explicit: {:?}",
+        view.rendered.actions
+    );
+    assert_eq!(queue_conflict_flows(&flow), 1);
+}

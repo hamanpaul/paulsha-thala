@@ -1308,6 +1308,7 @@ fn launch_one_inner(
             &quality_prompt_revision,
             resolution_diff.as_deref(),
         );
+        append_ship_conflict_prompt(&mut prompt, initial_facts, job)?;
         if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
             let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
             thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)
@@ -2450,6 +2451,57 @@ fn build_prompt(
     prompt_contract::append(&mut prompt, facts, stage);
     m5_prompt_section_hook();
     prompt
+}
+
+fn append_ship_conflict_prompt(
+    prompt: &mut String,
+    facts: &ClaimFacts,
+    job: &Job,
+) -> io::Result<()> {
+    if job.persona != thala_domain::persona::Persona::Builder {
+        return Ok(());
+    }
+    let Some(ship_candidate_id) = &job.input.ship_candidate_input else {
+        return Ok(());
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| &ship.id == ship_candidate_id)
+        .ok_or_else(|| invalid_data("conflict builder is missing its ship candidate"))?;
+    let Some(conflict) = &ship.conflict else {
+        return Ok(());
+    };
+    let files = conflict
+        .hunks
+        .iter()
+        .map(|hunk| hunk.file.as_str())
+        .collect::<BTreeSet<_>>();
+    prompt.push_str("\n# Ship candidate conflict\n");
+    prompt.push_str("`form_ship_candidate` 與 target 衝突；本 job 是既有 conflict resolution chain 的 builder，不是一般功能重做。\n");
+    prompt.push_str(&format!(
+        "ship candidate: `{}`\ntarget repo: `{}`\ntarget branch: `{}`\ntarget tip commit: `{}`\n",
+        ship.id,
+        ship.expected_target.repo,
+        ship.expected_target.branch,
+        ship.expected_target.commit
+    ));
+    prompt.push_str("conflict files:\n");
+    for file in files {
+        prompt.push_str(&format!("- conflict file: `{file}`\n"));
+    }
+    prompt.push_str("conflict hunks:\n");
+    for hunk in &conflict.hunks {
+        prompt.push_str(&format!(
+            "- `{}` lines {}..{}\n",
+            hunk.file, hunk.start, hunk.end
+        ));
+    }
+    prompt.push_str(&format!(
+        "本 worktree 仍以原 source candidate 為起點，方便保留 lineage。這次是「不要 merge target」一般規則的衝突修補例外：先執行 `git merge --no-commit {}`，讓上述 target 內容進入這個 worktree；只解決列出的衝突 hunks，保留 source 與 target 其他變更，再以 git add <明確檔案>、git commit 交付新的 resolution candidate。完成前確認 HEAD 同時是 source checkout 與 target tip 的 descendant。\n",
+        ship.expected_target.commit
+    ));
+    Ok(())
 }
 
 /// Selection seeds bind immutable candidates through the full input manifest; they are not

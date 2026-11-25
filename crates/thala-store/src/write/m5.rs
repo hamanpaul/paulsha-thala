@@ -1652,6 +1652,19 @@ pub fn record_egress_samples_within(
     })
 }
 
+/// 與 [`record_egress_samples_within`] 相同，但樣本由 `produce` 在持有寫鎖的交易內產生（例如在交易內重驗
+/// uid 租約再決定歸屬）；`produce` 回空向量時不寫任何列。`BEGIN IMMEDIATE` 的等待合計不超過 `max_wait`。
+pub fn record_egress_samples_checked(
+    connection: &rusqlite::Connection,
+    max_wait: std::time::Duration,
+    produce: impl FnOnce(&rusqlite::Connection) -> Result<Vec<EgressSampleRecord>, StoreError>,
+) -> Result<usize, StoreError> {
+    immediate_with_retry_timeout(connection, max_wait, max_wait, |tx| {
+        let samples = produce(tx)?;
+        insert_egress_samples(tx, &samples)
+    })
+}
+
 /// 在呼叫端的交易內插入外連樣本並更新 witness。
 fn insert_egress_samples(
     tx: &rusqlite::Connection,

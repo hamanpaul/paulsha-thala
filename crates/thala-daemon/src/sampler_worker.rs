@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::DaemonConfig;
-use crate::trial_sampler::{egress_sampler_worker_tick, report_sampler_error};
+use crate::trial_sampler::{
+    egress_sampler_worker_tick, report_sampler_error, worker_heartbeat, worker_heartbeat_clear,
+};
 
 /// 執行緒每次醒來的間隔；也是停止要求被看到的上限（遠小於 200 ms）。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -133,10 +135,19 @@ fn worker_main(
     proc_net_dir: &Path,
     #[cfg(test)] panic_once: &AtomicBool,
 ) {
+    /// 執行緒結束（含 panic 展開）時清除心跳，讓 tick 側立即接手。
+    struct HeartbeatGuard;
+    impl Drop for HeartbeatGuard {
+        fn drop(&mut self) {
+            worker_heartbeat_clear();
+        }
+    }
+    let _heartbeat = HeartbeatGuard;
     let state_db = Path::new(&config.paths.state_db);
     let schema_range = crate::cli::current_schema_range();
     let mut connection = None;
     while !should_stop(stop, config) {
+        worker_heartbeat();
         #[cfg(test)]
         if panic_once.swap(false, Ordering::AcqRel) {
             panic!("injected sampler worker panic");
@@ -274,8 +285,14 @@ mod tests {
             .map(|sample| sample.observed_unix_ms)
             .collect();
         stamps.sort_unstable();
-        stamps.dedup();
         stamps
+    }
+
+    /// fixture 只有一個 socket：每批恰一列，所以時間戳不得重複（不 dedup，才看得到同秒寫兩批）。
+    fn assert_one_row_per_batch(stamps: &[u64]) {
+        for pair in stamps.windows(2) {
+            assert!(pair[0] != pair[1], "同一個時間戳寫了兩批：{stamps:?}");
+        }
     }
 
     fn sampler_threads() -> usize {
@@ -313,6 +330,7 @@ mod tests {
         let reached = wait_for(Duration::from_millis(5_500), || batches(&site).len() >= 2);
         worker.stop_and_join();
         assert!(reached, "5 秒內應至少 2 批樣本：{:?}", batches(&site));
+        assert_one_row_per_batch(&batches(&site));
         let reader = thala_store::connection::open_path(&site.state_db).unwrap();
         let samples = thala_store::facts::load_egress_samples(&reader).unwrap();
         assert!(samples.iter().all(|sample| sample
@@ -484,5 +502,186 @@ mod tests {
         let resumed = wait_for(Duration::from_secs(5), || batches(&site).len() > before);
         worker.stop_and_join();
         assert!(resumed, "重啟後應恢復取樣");
+    }
+
+    fn tick(site: &Site, connection: &rusqlite::Connection, now: u64) {
+        crate::trial_sampler::sampler_tick_with_dir(connection, &site.config, &site.proc_dir, now);
+    }
+
+    fn open_writer(site: &Site) -> thala_store::connection::StoreConnectionReceipt {
+        thala_store::connection::open_checked(
+            &site.state_db,
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .unwrap()
+    }
+
+    /// 審查 1(a)：取樣執行緒存活（心跳新鮮）時，tick 側完全不寫樣本；(c) 心跳過期後 tick 側接手。
+    #[test]
+    fn m5_v8_sampler_tick_yields_to_live_worker_and_takes_over_when_stale() {
+        let _serial = serial();
+        let site = site(true);
+        let connection = open_writer(&site);
+        crate::trial_sampler::set_worker_heartbeat_age_for_test(Some(Duration::from_millis(100)));
+        tick(&site, &connection, 10_000);
+        tick(&site, &connection, 10_010);
+        assert!(batches(&site).is_empty(), "worker 存活時 tick 側不得取樣");
+        crate::trial_sampler::set_worker_heartbeat_age_for_test(Some(Duration::from_secs(6)));
+        tick(&site, &connection, 10_020);
+        assert_eq!(batches(&site), vec![10_020_000], "心跳過期後 tick 側接手");
+        crate::trial_sampler::set_worker_heartbeat_age_for_test(None);
+    }
+
+    /// 審查 1(b)：沒有 worker、資料庫被 `BEGIN IMMEDIATE` 鎖住時，tick 側 1 秒內返回、不 panic，
+    /// 解鎖後下一次呼叫能寫入。
+    #[test]
+    fn m5_v8_sampler_tick_returns_quickly_under_write_lock() {
+        let _serial = serial();
+        let site = site(true);
+        let connection = open_writer(&site);
+        let locker = open_writer(&site);
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        tick(&site, &connection, 20_000);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert!(batches(&site).is_empty());
+        tick(&site, &connection, 20_002);
+        assert_eq!(batches(&site), vec![20_002_000]);
+    }
+
+    /// 審查 3：時鐘回跳（now < last）視為到期；大幅前跳後再校回也立即取樣；正常前進仍是 2 秒一批。
+    #[test]
+    fn m5_v8_sampler_clock_jumps_do_not_stall_sampling() {
+        let _serial = serial();
+        let site = site(true);
+        let connection = open_writer(&site);
+        for now in [
+            1_000, 1_001, 1_002, 1_900, 1_901, 100_000, 1_010, 1_011, 1_012,
+        ] {
+            tick(&site, &connection, now);
+        }
+        assert_eq!(
+            batches(&site),
+            vec![
+                1_000_000,
+                1_002_000,
+                1_010_000,
+                1_012_000,
+                1_900_000,
+                100_000_000
+            ],
+            "回跳（1002→1900 前跳後 1900→100000 前跳再回 1010）後立即取樣，1001／1011 仍被節流"
+        );
+        // 1002 之後回跳到 900 的情況
+        let site = site_reset(&site);
+        let connection = open_writer(&site);
+        tick(&site, &connection, 2_000);
+        tick(&site, &connection, 1_900);
+        assert_eq!(batches(&site), vec![1_900_000, 2_000_000]);
+    }
+
+    fn site_reset(site: &Site) -> Site {
+        let fresh = self::site(site.config.egress_sampling);
+        crate::trial_sampler::reset_sampler_state_for_test();
+        fresh
+    }
+
+    /// 審查 2：L1 讀到 uid→A，讀 /proc 之後、寫入之前租約換成 uid→B：沒有列被歸給 A 或 B、節流窗沒被消耗、
+    /// 下一次取樣把列歸給 B。
+    #[test]
+    fn m5_v8_sampler_lease_changed_mid_sample_writes_nothing_and_retries() {
+        let _serial = serial();
+        let site = site(true);
+        let connection = open_writer(&site);
+        let state_db = site.state_db.clone();
+        crate::trial_sampler::set_after_proc_read_hook_for_test(Some(Box::new(move || {
+            let other = thala_store::connection::open_checked(
+                &state_db,
+                &crate::cli::current_schema_range(),
+                true,
+            )
+            .unwrap();
+            other
+                .execute_batch(&format!(
+                    "UPDATE uid_leases SET processes_cleared_seq = 5, released_seq = 6 WHERE lease_id = 'lease-1';
+                     INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                      agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                      input_manifest_json, skill_list_digest, reservation_id,
+                                      generation, state, is_current, terminal_collected, created_seq)
+                       VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                               'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-2', 0, 'launched', 1, 0, 7);
+                     INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                       VALUES ('lease-2', 'builder', {LEASE_UID}, {LEASE_UID}, 'job-2', 1, 8);"
+                ))
+                .unwrap();
+        })));
+        let first = crate::trial_sampler::egress_sampler_tick_with_dir(
+            &connection,
+            &site.config,
+            &site.proc_dir,
+            30_000,
+        )
+        .unwrap();
+        crate::trial_sampler::set_after_proc_read_hook_for_test(None);
+        assert!(!first, "租約改變的這一批不算完成");
+        assert!(batches(&site).is_empty(), "不得有任何列被歸給 A 或 B");
+        // 同一秒（節流窗沒被消耗）立刻重取，列歸給 B。
+        let second = crate::trial_sampler::egress_sampler_tick_with_dir(
+            &connection,
+            &site.config,
+            &site.proc_dir,
+            30_000,
+        )
+        .unwrap();
+        assert!(second);
+        let samples = thala_store::facts::load_egress_samples(&connection).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples[0].job.as_ref().map(|job| job.job.as_ref()),
+            Some("job-2")
+        );
+    }
+
+    /// 審查 4：兩個入口以 barrier 與固定時鐘競爭同一個 2 秒窗，每個窗恰一批（一列）。
+    #[test]
+    fn m5_v8_sampler_two_entries_racing_one_window_write_one_batch() {
+        let _serial = serial();
+        let site = site(true);
+        for round in 0..15_u64 {
+            let now = 40_000 + round * 10;
+            let barrier = std::sync::Barrier::new(2);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let first = open_writer(&site);
+                    barrier.wait();
+                    let _ = crate::trial_sampler::egress_sampler_worker_tick(
+                        &first,
+                        &site.config,
+                        &site.proc_dir,
+                        now,
+                    );
+                });
+                scope.spawn(|| {
+                    let second = open_writer(&site);
+                    barrier.wait();
+                    // 沒有 worker 心跳：tick 側也會嘗試取樣。tick 用 try-lock，競爭同一個窗。
+                    let _ = crate::trial_sampler::egress_sampler_tick_with_dir(
+                        &second,
+                        &site.config,
+                        &site.proc_dir,
+                        now,
+                    );
+                });
+            });
+        }
+        let stamps = batches(&site);
+        assert_eq!(stamps.len(), 15, "每個窗恰一批：{stamps:?}");
+        assert_one_row_per_batch(&stamps);
     }
 }

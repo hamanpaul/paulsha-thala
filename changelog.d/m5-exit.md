@@ -1,6 +1,6 @@
 - 修正 `thala-ctl m5 finalize`：正式容器的 `/tmp` 是 tmpfs，`docker cp` 無法寫入或讀出，定稿必定失敗（M5 T4 實測：Could not find the file）。改以 `docker exec -i` 串流 tar 送入 evidence、private raw、ops 與 host egress，並以同樣方式取回結果；測試的 docker 替身遇到 `docker cp` 即失敗。
 - 修正 `thala-ctl m5 finalize` 呼叫容器內 CLI 的路徑：`/releases/current` 只放晉升的 `thala-core`，改用 image PATH 上的 `thala`（與 `thala-ctl exec` 相同）。
 - 修正 `thala-ctl m5 finalize`：`report --finalize` 帶上 `--bypass-audit --target-ref <凍結的 trial 分支>`；未帶時產品以 `(m) bypass=None` 拒絕定稿。
-- 修正 M5 外連擷取遺失事件：conntrack 改為只輸出原始方向來源為目標容器的 flow（`--orig-src`），並加大 netlink 緩衝（`--buffer-size`）。原本接收全主機事件，解碼端形成背壓後 netlink 緩衝溢位（ENOBUFS），整段外連證據無效、定稿被拒（M5 T1 v7 實測）。
+- 修正 M5 外連擷取遺失事件：conntrack 改為只輸出原始方向來源為目標容器的 flow（`--orig-src`），解碼端不再對 conntrack 形成背壓；事件 socket 的接收緩衝以「啟動瞬間暫時調高 `net.core.rmem_default`、確認 netlink socket 已建立後立即還原」加大到 64 MiB（conntrack 1.4.8 的 `--buffer-size` 設到的不是接收事件的 socket，不再使用）。無法調高、無法還原或 conntrack 未建立 socket 時拒絕啟動。原本接收全主機事件且緩衝只有約 208 KB，溢位（ENOBUFS）後整段外連證據無效、定稿被拒（M5 T1 v7 實測）。
 - 修正已結案 claim 殘留 merge queue：結案交易同步移除，Core 每輪對帳清理，`doctor` 提示可自動恢復的既有殘留。
 - 修正 ship candidate 與 target 衝突後的修補流程：builder 收到 target tip、衝突檔案與操作指令，無新 commit 最多重試一次，queue 統計與後續 review／gate／form ship 鏈可正確續接。

@@ -2,3 +2,4 @@
 - 修正 `thala-ctl m5 finalize` 呼叫容器內 CLI 的路徑：`/releases/current` 只放晉升的 `thala-core`，改用 image PATH 上的 `thala`（與 `thala-ctl exec` 相同）。
 - 修正 `thala-ctl m5 finalize`：`report --finalize` 帶上 `--bypass-audit --target-ref <凍結的 trial 分支>`；未帶時產品以 `(m) bypass=None` 拒絕定稿。
 - 修正 M5 外連擷取遺失事件：conntrack 改為只輸出原始方向來源為目標容器的 flow（`--orig-src`），並加大 netlink 緩衝（`--buffer-size`）。原本接收全主機事件，解碼端形成背壓後 netlink 緩衝溢位（ENOBUFS），整段外連證據無效、定稿被拒（M5 T1 v7 實測）。
+- 修正已結案 claim 殘留 merge queue：結案交易同步移除，Core 每輪對帳清理，`doctor` 提示可自動恢復的既有殘留。

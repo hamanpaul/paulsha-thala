@@ -530,6 +530,7 @@ pub enum DoctorKind {
     ChildHoldPending,
     JudgmentProxyRefused,
     ShadowPayloadRefused,
+    MergeQueueClosedClaim,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

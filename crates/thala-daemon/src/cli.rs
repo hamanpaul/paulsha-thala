@@ -1275,6 +1275,17 @@ pub fn store_doctor_entries(
             }
         }
     }
+    for (key, claim) in thala_store::merge_queue::load_closed_claims(connection)? {
+        entries.push(DoctorEntry {
+            kind: DoctorKind::MergeQueueClosedClaim,
+            claim: Some(claim),
+            job: None,
+            detail: format!(
+                "merge queue 內有已結案 claim；Core 對帳會自動清除（repo {}、目標分支 {}）",
+                key.repo, key.branch
+            ),
+        });
+    }
     let followed: BTreeSet<String> = load_intervention_follow_ups(connection)?
         .into_iter()
         .map(|follow_up| follow_up.intervention)
@@ -2246,6 +2257,7 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::ChildHoldPending => "子 claim hold 尚未結算",
         DoctorKind::JudgmentProxyRefused => "判斷提供者代理拒絕連線",
         DoctorKind::ShadowPayloadRefused => "shadow 外送內容遭拒",
+        DoctorKind::MergeQueueClosedClaim => "merge queue 含已結案 claim",
     }
 }
 

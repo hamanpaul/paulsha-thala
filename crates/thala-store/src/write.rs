@@ -8379,6 +8379,16 @@ fn close_claim_tx(
             "claim 不存在或已結案：{claim}"
         )));
     }
+    let (repo, branch) = tx.query_row(
+        "SELECT repo, target_branch FROM claims WHERE claim_id = ?1",
+        [claim.as_ref()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    merge_queue::apply(
+        tx,
+        &merge_queue::key_for(RepoId::from(repo), BranchName::from(branch)),
+        &thala_domain::merge_queue::MergeQueueEvent::ClaimClosed(claim.clone()),
+    )?;
     tx.execute(
             "UPDATE candidate_refs SET retain_until_unix = ?1 WHERE claim_id = ?2 AND recycled_by IS NULL",
             params![retain_until, claim.as_ref()],

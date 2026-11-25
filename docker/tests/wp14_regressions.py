@@ -1186,7 +1186,7 @@ class C6Tests(unittest.TestCase):
 class UpgradeTests(unittest.TestCase):
     # Removing --resume-fresh (or the original installer label) breaks a real
     # thala-ctl up parser after the old container has already been removed.
-    def run_upgrade(self, fail_doctor=False, bad_labels=False):
+    def run_upgrade(self, fail_doctor=False, bad_labels=False, freeze='unknown'):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix='thala-wp14-upgrade-') as directory:
             work = Path(directory)
@@ -1220,6 +1220,14 @@ exec)
   if [[ "$*" == *'doctor --json'* ]]; then
     echo '{"entries":[{"kind":"release_rolled_back","detail":"Core health timeout or build mismatch"}]}'; exit 0
   fi
+  if [[ "$*" == *'trial freeze status'* ]]; then
+    case "$FREEZE_STATUS" in
+      none) echo 'OK thala 命令完成'; echo '  none'; exit 0;;
+      fail) echo 'FAILED thala 命令失敗'; exit 3;;
+      unknown) echo OK; exit 0;;
+      *) echo 'OK thala 命令完成'; echo '  freeze=abc rc_build_id=def rc_subset_fixtures=F-SEC2'; exit 0;;
+    esac
+  fi
   if [[ "$*" == *'drain --reason upgrade'* ]]; then echo 'opened=true'; fi
   echo OK;;
 *) echo OK;;
@@ -1251,7 +1259,7 @@ esac
                      'THALA_CTL': str(ctl), 'THALA_HOST_ROOT': str(work / 'host'),
                      'THALA_CONTAINER': 'thala-wp14-upgrade', 'REPO': str(root),
                      'TRACE': str(trace), 'FAIL_DOCTOR': str(int(fail_doctor)),
-                     'BAD_LABELS': str(int(bad_labels))})
+                     'BAD_LABELS': str(int(bad_labels)), 'FREEZE_STATUS': freeze})
             return result, trace.read_text().splitlines()
 
     def test_s17c_10_image_upgrade_full_flow_reuses_label_and_checks_doctor(self):
@@ -1272,6 +1280,26 @@ esac
         self.assertNotIn('exec drain --reopen', trace)
         self.assertIn('release_rolled_back', result.stderr)
         self.assertIn('Core health timeout or build mismatch', result.stderr)
+
+    def test_m5_v8_image_upgrade_skips_rc_subset_only_without_active_freeze(self):
+        # 明確沒有 active 凍結（M4 的一般升級，F-DR4）：略過 rc-subset，升級照常完成並解除 Drain。
+        result, trace = self.run_upgrade(freeze='none')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('m5 rc-subset', trace)
+        self.assertIn('exec drain --reopen', trace)
+        self.assertIn('略過 rc-subset', result.stderr)
+        # 輸出無法判讀（不是 none）：照舊必跑 rc-subset，不得當成沒有凍結。
+        result, trace = self.run_upgrade(freeze='unknown')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('m5 rc-subset', trace)
+        self.assertLess(trace.index('exec doctor --strict'), trace.index('m5 rc-subset'))
+
+    def test_m5_v8_image_upgrade_refuses_before_stop_when_freeze_status_fails(self):
+        result, trace = self.run_upgrade(freeze='fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('無法核對凍結狀態', result.stdout)
+        self.assertFalse(any(value.startswith('docker stop ') for value in trace), trace)
+        self.assertNotIn('m5 rc-subset', trace)
 
     def test_s17c_10_image_upgrade_rejects_missing_contract_labels_before_stop(self):
         result, trace = self.run_upgrade(bad_labels=True)

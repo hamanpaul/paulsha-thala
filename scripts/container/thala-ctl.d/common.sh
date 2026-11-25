@@ -17,6 +17,14 @@ thala_ctl_image_result() {
   done
 }
 
+# M5 §5.7 (f)：rc-subset 是「試跑凍結下的子集重跑」，清單來自 active 凍結。沒有 active 凍結時沒有清單可跑，
+# 一般（非試跑）的 image 升級／回滾不得因此失敗（M4 F-DR4）。
+# 參數是 `thala-ctl exec trial freeze status` 的輸出。只有明確回報 none 才回傳 0（略過）；
+# 有凍結或輸出無法判讀一律回傳 1（必須跑 rc-subset）。查詢本身失敗由呼叫端在動手前拒絕。
+thala_ctl_trial_freeze_absent() {
+  printf '%s\n' "$1" | grep -Eqx '[[:space:]]*none[[:space:]]*'
+}
+
 thala_ctl_load_env() {
   if [[ -n "${THALA_HOST_ENV:-}" ]]; then
     set -a

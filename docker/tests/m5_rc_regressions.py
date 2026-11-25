@@ -1476,7 +1476,7 @@ printf 'ctl %s\\n' "$*" >> "$THALA_HOST_ROOT/calls"
 case "$1" in
 m5) source "$SCRIPTS/common.sh"; source "$SCRIPTS/m5.sh"; thala_ctl_m5 "$2";;
 volume-key) echo 'OK volume_set=key state=complete';;
-exec) if [[ "$2" == drain && "$*" != *--reopen* ]]; then echo opened=true; else echo none; fi;;
+exec) if [[ "$2" == drain && "$*" != *--reopen* ]]; then echo opened=true; elif [[ "$*" == *'trial freeze status'* ]]; then echo unreadable; else echo none; fi;;
 *) echo OK;;
 esac
 ''')

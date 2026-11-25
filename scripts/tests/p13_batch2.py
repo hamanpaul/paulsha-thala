@@ -348,7 +348,9 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
             self.assertEqual(result.returncode, 0)
 
     def test_upgrade_keeps_drain_until_subset_passes(self):
-        for subset, code in [(3, 4), (0, 0)]:
+        # 凍結狀態只有明確回報 none 才略過 rc-subset（M4 的一般升級，F-DR4）；
+        # 其他輸出（含無法判讀）一律必須跑，失敗就保留 Drain。
+        for status, subset, code in [('unreadable', 3, 4), ('unreadable', 0, 0), ('none', 3, 0)]:
             with tempfile.TemporaryDirectory() as tmp:
                 labels = json.dumps({'org.opencontainers.image.revision':'a'*40, 'thala.flavor':'prod',
                     'thala.daemon-protocol':'1','thala.monitor-wire':'1','thala.schema-range':'0..=6'})
@@ -358,7 +360,7 @@ THALA_HOST_ROOT='{tmp}' THALA_CONTAINER=fixture THALA_CTL=ctl
 ctl() {{
  echo "$*" >> '{tmp}/calls'
  case "$*" in
-  'exec trial freeze status') echo none;;
+  'exec trial freeze status') echo {status};;
   'exec drain --reason upgrade'*) echo opened=true;;
   'm5 rc-subset') return {subset};;
   *) echo OK;;
@@ -378,6 +380,11 @@ thala_ctl_upgrade_image new
 '''], capture_output=True, text=True)
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
                 calls = Path(tmp, 'calls').read_text()
+                if status == 'none':
+                    self.assertNotIn('m5 rc-subset', calls)
+                    self.assertIn('drain --reopen', calls)
+                    self.assertIn('略過 rc-subset', result.stderr)
+                    continue
                 self.assertLess(calls.index('exec doctor --strict'), calls.index('m5 rc-subset'))
                 self.assertEqual('drain --reopen' in calls, subset == 0)
 

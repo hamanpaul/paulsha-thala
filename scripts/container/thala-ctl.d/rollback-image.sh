@@ -165,8 +165,13 @@ PY
     # 新容器通過 doctor：之後任何失敗，重跑本命令即可冪等接續（新容器與保留容器維持現狀）。
     chain_hint="；收尾未完成：修正後重跑 thala-ctl rollback-image $image（冪等，會接續串接、保留容器清除與 Drain 解除）"
   fi
-  output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 "舊 image rc-subset 未通過；保留 Drain${chain_hint}" "$output"; return 4; }
   local freeze_status
+  freeze_status=$("$ctl" exec trial freeze status 2>&1) || { thala_ctl_image_result 4 "無法確認試跑凍結狀態；保留 Drain${chain_hint}" "$freeze_status"; return 4; }
+  if thala_ctl_trial_freeze_absent "$freeze_status"; then
+    echo '無 active 試跑凍結：略過 rc-subset' >&2
+  else
+    output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 "舊 image rc-subset 未通過；保留 Drain${chain_hint}" "$output"; return 4; }
+  fi
   if [[ "$chain" != none ]]; then
     # R101-F15：doctor 與 rc-subset 都通過後，為新容器身分啟動新 session 並寫串接紀錄；之前不解除 Drain。
     output=$(thala_ctl_egress_chain_resume "$ctl") || { rc=$?; printf '%s\n' "$output"; echo "  收尾未完成：修正後重跑 thala-ctl rollback-image $image（冪等；新容器與保留容器維持現狀）"; return "$rc"; }

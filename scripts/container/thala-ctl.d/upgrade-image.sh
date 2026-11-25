@@ -121,7 +121,11 @@ PY
     thala_ctl_image_result 4 "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous，或修正後重試 thala-ctl upgrade-image $image${chain_hint}" "$output"
     return "$rc"
   }
-  output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 "新 image rc-subset 未通過；保留 Drain，下一步 rollback-image${chain_hint}" "$output"; return 4; }
+  if thala_ctl_trial_freeze_absent "$freeze_status"; then
+    echo '無 active 試跑凍結：略過 rc-subset' >&2
+  else
+    output=$(THALA_M5_RUNTIME_IMAGE="$image" "$ctl" m5 rc-subset 2>&1) || { thala_ctl_image_result 4 "新 image rc-subset 未通過；保留 Drain，下一步 rollback-image${chain_hint}" "$output"; return 4; }
+  fi
   if [[ "$chain" != none ]]; then
     # R101-F15：新容器 doctor 與 rc-subset 都通過後，才為新容器身分啟動新 session 並寫串接紀錄；
     # 新 session 就緒之前不解除 Drain。

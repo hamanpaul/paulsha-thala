@@ -620,6 +620,26 @@ fn m5_egr_capture_filters_only_exact_known_stderr_lines() {
             false,
             "Capturing on 'docker0'.\n",
         ),
+        // M5 v8：主機有 adb 時，tshark 列舉 extcap 介面會讓 androiddump 印一行警告；與 docker0 擷取無關。
+        (
+            "extcap-warning",
+            "Running as user \"root\" and group \"root\". This could be dangerous.\n ** (androiddump:3156081) 19:45:38.217630 [androiddump WARNING] ./extcap/androiddump.c:1209 -- register_interfaces(): Error while getting Bluetooth application process id by <shell:ps -A | grep com.*android.bluetooth> (0x6317f3f0c304 len=0)\nCapturing on 'docker0'",
+            true,
+            "",
+        ),
+        // extcap 的錯誤等級、或程式名與方括號內不一致的偽造行，都不是已知資訊行。
+        (
+            "extcap-error",
+            " ** (androiddump:1) 19:45:38.217630 [androiddump ERROR] ./extcap/androiddump.c:1 -- main(): fatal",
+            false,
+            " ** (androiddump:1) 19:45:38.217630 [androiddump ERROR] ./extcap/androiddump.c:1 -- main(): fatal\n",
+        ),
+        (
+            "extcap-forged",
+            " ** (tshark:1) 19:45:38.217630 [androiddump WARNING] capture device vanished",
+            false,
+            " ** (tshark:1) 19:45:38.217630 [androiddump WARNING] capture device vanished\n",
+        ),
     ] {
         let env = StubEnv::new();
         let out = env.run_ctl_env(

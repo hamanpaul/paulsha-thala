@@ -287,6 +287,12 @@ capture_line = b"Capturing on " + bytes([39]) + b"docker0" + bytes([39])
 conntrack_prefix = b"conntrack v1.4.8 (conntrack-tools): "
 conntrack_suffix = b" flow events have been shown."
 buffer_notice = re.compile(rb"NOTICE: Netlink socket buffer size has been set to [0-9]+ bytes\.")
+# tshark 啟動時會列舉 extcap 擴充介面；主機上有 adb（Android 模擬器或裝置）時，androiddump 等輔助程式會在
+# stderr 印一行自己的警告。這些輔助程式與 docker0 的擷取無關，警告行列為已知資訊行；錯誤等級仍視為無效。
+extcap_prefix = b" ** ("
+extcap_notice = re.compile(
+    rb" \*\* \((androiddump|ciscodump|dpauxmon|randpktdump|sdjournal|sshdump|udpdump|wifidump):[0-9]+\) "
+    rb"[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ \[\1 WARNING\] [\x20-\x7e]*")
 fixed_benign_lines = (root_warning, capture_line)
 timeout = 1.0
 pending_path = sys.argv[1]
@@ -296,6 +302,7 @@ pending_since = None
 def benign(line):
     return (line in fixed_benign_lines
             or buffer_notice.fullmatch(line) is not None
+            or extcap_notice.fullmatch(line) is not None
             or (line.startswith(conntrack_prefix)
                 and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
                                  line[len(conntrack_prefix):]) is not None))
@@ -304,6 +311,8 @@ def possible_prefix(line):
     if any(candidate.startswith(line) for candidate in fixed_benign_lines):
         return True
     if conntrack_prefix.startswith(line):
+        return True
+    if extcap_prefix.startswith(line) or line.startswith(extcap_prefix):
         return True
     if line.startswith(conntrack_prefix):
         tail = line[len(conntrack_prefix):]

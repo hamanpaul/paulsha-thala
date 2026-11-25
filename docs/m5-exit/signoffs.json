@@ -96,5 +96,19 @@
     "subject_ref": "coverage-s9",
     "note": "T1 v7 coverage lane 核准；RC、完整 freeze_digest 依本次 owner 親簽 commit；根 claim 為 t1-coverage-s9-review-v7、t1-coverage-copilot-v7、t1-coverage-argon-v7；coverage 上限 8，不計入 cohort；so-1～so-13 沿用 owner 已 commit 版本。",
     "signed_date": "2026-11-21"
+  },
+  {
+    "signoff_id": "so-15",
+    "subject": "withdrawal",
+    "subject_ref": "hamanpaul/paulsha-thala#14",
+    "note": "T1 v7 cohort #14（t1-cohort-14-v7）撤回：copilot mai-code-1.1-flash builder 假完成（build 2～5 未改檔）→ owner 改 builder 為 claude haiku（授權 v2）後已修正並通過 review／unit gate，但 form_ship_candidate 與 m5-trial 的 CHANGELOG.md 衝突，修補 builder 無衝突內容而空轉至重試耗盡，且佔 merge queue 隊首。依 owner 2026-11-25 裁決撤回，X7 計為失敗；Thala 缺陷列出關報告與 M6。",
+    "signed_date": "2026-11-25"
+  },
+  {
+    "signoff_id": "so-16",
+    "subject": "withdrawal",
+    "subject_ref": "hamanpaul/paulsha-thala#44",
+    "note": "T1 v7 cohort #44（t1-cohort-44-v7）撤回：已通過 unit／integration／hygiene gate 與 review，但 merge queue 隊首被已撤回的 #14 永久佔住（Thala 對已結案 claim 不送 ClaimClosed、無整理指令），無法合併。依 owner 2026-11-25 裁決撤回，X7 計為失敗；Thala 缺陷列出關報告與 M6。",
+    "signed_date": "2026-11-25"
   }
 ]

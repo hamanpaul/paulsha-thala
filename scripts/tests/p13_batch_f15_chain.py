@@ -678,10 +678,13 @@ class Finalize(unittest.TestCase):
             def fake(*args, **kwargs):
                 if args[0] == 'git':
                     return subprocess.run(args, check=True, **kwargs)
-                if args[1] == 'cp':
-                    src, dst = (Path(arg.split(':', 1)[1]) if arg.startswith('fixture:') else Path(arg) for arg in args[2:])
-                    shutil.copytree(src, dst) if src.is_dir() else shutil.copy2(src, dst)
-                elif 'mktemp' in args:
+                if args[0] == 'tar':
+                    return subprocess.run(args, check=True, **kwargs)
+                # 正式容器的 /tmp 是 tmpfs，docker cp 無法寫入或讀出；wrapper 必須以 docker exec -i 串流 tar。
+                assert args[1] != 'cp', 'docker cp 不能用於容器 tmpfs'
+                if args[1] == 'exec' and 'tar' in args:
+                    return subprocess.run(list(args[args.index('tar'):]), check=True, **kwargs)
+                if 'mktemp' in args:
                     return subprocess.CompletedProcess(args, 0, stdout=str(remote) + '\n')
                 elif 'm5-finalize' in args:
                     index = args.index('m5-finalize')

@@ -300,14 +300,14 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
             def fake(*args, **kwargs):
                 if args[0] == 'git':
                     return subprocess.run(args, check=True, **kwargs)
+                if args[0] == 'tar':
+                    return subprocess.run(args, check=True, **kwargs)
                 self.assertEqual(args[0], 'docker')
-                if args[1] == 'cp':
-                    src, dst = (Path(arg.split(':', 1)[1]) if arg.startswith('fixture:') else Path(arg) for arg in args[2:])
-                    if src.is_dir():
-                        shutil.copytree(src, dst)
-                    else:
-                        shutil.copy2(src, dst)
-                elif 'mktemp' in args:
+                # 正式容器的 /tmp 是 tmpfs，docker cp 無法寫入或讀出；wrapper 必須以 docker exec -i 串流 tar。
+                self.assertNotEqual(args[1], 'cp', 'docker cp 不能用於容器 tmpfs')
+                if args[1] == 'exec' and 'tar' in args:
+                    return subprocess.run(list(args[args.index('tar'):]), check=True, **kwargs)
+                if 'mktemp' in args:
                     return subprocess.CompletedProcess(args, 0, stdout=str(remote) + '\n')
                 elif 'm5-finalize' in args:
                     index = args.index('m5-finalize')

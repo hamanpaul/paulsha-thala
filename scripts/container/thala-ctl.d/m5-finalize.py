@@ -13,6 +13,25 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+# The runtime's /tmp is a tmpfs: `docker cp` can neither write into it nor read from it
+# ("Could not find the file"). Stream tar archives through `docker exec -i` instead.
+def push(container, source, dest_dir, name):
+    """Copy host `source` (file or directory) into container `dest_dir/name`."""
+    archive = run('tar', '-C', str(source.parent), '-cf', '-',
+                  '--transform', f's,^{source.name},{name},', '--', source.name,
+                  capture_output=True).stdout
+    run('docker', 'exec', '-i', container, 'tar', '-xf', '-', '-C', dest_dir, input=archive)
+
+
+def pull(container, source, dest):
+    """Copy container directory `source` to the new host path `dest`."""
+    parent, name = source.rsplit('/', 1)
+    archive = run('docker', 'exec', container, 'tar', '-cf', '-', '-C', parent, '--', name,
+                  capture_output=True).stdout
+    dest.mkdir(parents=True)
+    run('tar', '-xf', '-', '-C', str(dest), '--strip-components=1', input=archive)
+
+
 def verify(root):
     manifest = json.loads((root / 'manifest.json').read_text())
     actual = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -61,10 +80,10 @@ def main():
             raise ValueError('invalid container scratch')
         remote_out = str(Path(remote) / 'evidence' / relative)
         try:
-            run('docker', 'cp', str(stage), f'{container}:{remote}/evidence')
-            run('docker', 'cp', str(private), f'{container}:{remote_out}.private-raw')
-            run('docker', 'cp', str(ops), f'{container}:{remote}/ops.jsonl')
-            run('docker', 'cp', str(Path(os.environ['THALA_HOST_ROOT']) / 'audit/egress'), f'{container}:{remote}/host-egress')
+            push(container, stage, remote, 'evidence')
+            push(container, private, str(Path(remote_out).parent), Path(remote_out).name + '.private-raw')
+            push(container, ops, remote, 'ops.jsonl')
+            push(container, Path(os.environ['THALA_HOST_ROOT']) / 'audit/egress', remote, 'host-egress')
             run('docker', 'exec', container, 'chown', '-R', 'thala-core:thala-core', remote)
             for mode in ('--evidence-draft', '--finalize'):
                 # Host capture (every session plus its chain records) is staged with the evidence,
@@ -73,7 +92,7 @@ def main():
                     'cd "$1"; /releases/current/thala report "$2" --out "$1" --signoffs "$1/signoffs.json" --ops-stdin --host-egress "$4" < "$3"',
                     'm5-finalize', remote_out, mode, remote + '/ops.jsonl', remote + '/host-egress')
             result = Path(tmp) / 'result'
-            run('docker', 'cp', f'{container}:{remote_out}', str(result))
+            pull(container, remote_out, result)
             if (result / '.git').is_dir():
                 shutil.rmtree(result / '.git')
             verify(result)
@@ -90,7 +109,7 @@ def main():
             failed = Path(tempfile.mkdtemp(prefix='finalize-', dir=attempts))
             (failed / 'result.json').write_text('{"completed":false}\n')
             try:
-                run('docker', 'cp', f'{container}:{remote_out}', str(failed / 'evidence'))
+                pull(container, remote_out, failed / 'evidence')
             except (OSError, subprocess.CalledProcessError):
                 pass
             raise

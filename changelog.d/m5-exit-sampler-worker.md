@@ -1,0 +1,1 @@
+- 修正 M5 外連取樣間隔等於 Core tick 時間：Core 行程內新增獨立取樣執行緒（只在 `egress_sampling` 開啟時啟動），用自己的 store 連線每 2 秒取樣一次，與 tick 內的取樣共用 2 秒節流；執行緒只做外連取樣，包絡觀測仍只由 tick 執行。正式環境 tick 12～22 秒時，短 job 因此不再沒有樣本（`NoSamples` 定稿被拒）。

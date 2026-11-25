@@ -33,6 +33,8 @@ pub mod rediscover;
 pub mod release;
 pub mod release_seed;
 pub mod retention;
+#[cfg(target_os = "linux")]
+mod sampler_worker;
 pub mod schedule;
 pub mod shadow;
 pub mod skills;

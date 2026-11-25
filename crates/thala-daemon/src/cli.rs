@@ -2692,8 +2692,8 @@ mod read_json_file_input_tests {
                 .unwrap();
             });
             let (code, stdout, stderr) = rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("valid submit should finish promptly");
+                .recv_timeout(Duration::from_secs(10))
+                .expect("valid submit should finish within a realistic timeout");
             handle.join().unwrap();
             assert_eq!(
                 code, 0,

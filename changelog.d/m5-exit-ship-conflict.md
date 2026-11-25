@@ -1,1 +1,1 @@
-- fix(m5): 衝突修補 candidate 及其後續 builder 產出的 touched_paths 與 changed-crates 範圍沿 lineage 以 expected_target 為比較基準（上限 32 層）、gate 啟動時 git 查詢失敗維持較大範圍的 fail-safe 並印診斷；新受阻狀態（衝突後 builder 無變更）不提供無效的 ResolveBlocked 回答且計數只算最新授權版本之後、衝突檔名以 JSON 轉義放進 prompt 的不可信資料區塊。
+- fix(m5): 衝突修補 candidate 及其後續 builder 產出的 touched_paths 與 changed-crates 範圍沿 lineage 以 expected_target 為比較基準（上限 32 層）、gate 啟動時 git 查詢失敗（以 `commit_is_ancestor_checked` 區分退出碼 1 與其他錯誤）維持較大範圍的 fail-safe 並印單行診斷；新受阻狀態（衝突後 builder 無變更）不提供無效的 ResolveBlocked 回答且計數只算最新授權版本之後、衝突檔名以 JSON 轉義放進 prompt 的不可信資料區塊。

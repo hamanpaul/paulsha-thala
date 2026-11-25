@@ -997,6 +997,32 @@ fn git_commit_is_ancestor_returns_false_for_missing_commits_in_both_directions()
     assert!(!fixture.cli.commit_is_ancestor(&existing, &missing));
 }
 
+#[test]
+fn git_commit_is_ancestor_checked_separates_not_ancestor_from_query_failure() {
+    let fixture = RepoFixture::init(false);
+    let launch = fixture.commit_file("tracked.txt", b"launch\n", "launch");
+    let descendant = fixture.commit_file("tracked.txt", b"descendant\n", "descendant");
+    let timeout = std::time::Duration::from_secs(30);
+
+    assert!(fixture
+        .cli
+        .commit_is_ancestor_checked(&launch, &descendant, timeout)
+        .unwrap());
+    assert!(!fixture
+        .cli
+        .commit_is_ancestor_checked(&descendant, &launch, timeout)
+        .unwrap());
+    // A well-formed object id that is absent from the repository is a query failure.
+    let absent = CommitId::from("0123456789abcdef0123456789abcdef01234567");
+    for (ancestor, candidate) in [(&absent, &descendant), (&descendant, &absent)] {
+        let error = fixture
+            .cli
+            .commit_is_ancestor_checked(ancestor, candidate, timeout)
+            .expect_err("missing object must be an error, not Ok(false)");
+        assert!(error.to_string().contains("exit status"), "{error}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn git_tracked_file_baseline_preserves_executable_and_symlink_modes() {

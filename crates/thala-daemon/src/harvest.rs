@@ -854,21 +854,26 @@ fn builder_candidate_at_harvest(
 /// 沿 lineage 往上找修補比較基準的層數上限（同時防循環）。
 const REPAIR_BASE_MAX_DEPTH: usize = 32;
 
-// 測試用注入與診斷紀錄以 thread-local 保存：測試在各自的執行緒內同步呼叫 launch／harvest，
+// 測試用診斷紀錄以 thread-local 保存：測試在各自的執行緒內同步呼叫 launch／harvest，
 // 不會被平行的其他測試消耗。
 #[cfg(feature = "test-support")]
 thread_local! {
-    pub static FAIL_NEXT_REPAIR_ANCESTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static REPAIR_BASE_DIAGNOSTICS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 查詢失敗時的診斷：Core stderr 一行（launch 與 harvest 各只在當下發生一次，不逐 tick 重印）。
+/// 查詢失敗時的診斷：Core stderr 一行。每次收取或啟動嘗試印一次；持續失敗而重試時會再印（不去重）。
+/// reason 的換行與控制字元換成空白並截斷到 200 字元，確保實體輸出只有一行。
 pub(crate) fn report_repair_base_failure(
     claim: &thala_domain::ids::ClaimId,
     candidate: Option<&thala_domain::ids::CandidateId>,
     reason: &str,
 ) {
+    let reason = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect::<String>();
     let line = format!(
         "[thala] 修補比較基準查詢失敗，改用較大的原 base 範圍（fail-safe）：claim={claim} candidate={} 原因={reason}",
         candidate.map_or_else(|| "unknown".to_owned(), ToString::to_string)
@@ -905,17 +910,8 @@ pub(crate) fn repair_comparison_base(
                     return Ok(None);
                 };
                 let target = &ship.expected_target.commit;
-                #[cfg(feature = "test-support")]
-                if FAIL_NEXT_REPAIR_ANCESTRY.with(|flag| flag.replace(false)) {
-                    return Err("injected ancestry failure".into());
-                }
                 return git
-                    .commit_is_ancestor_with_context(
-                        target,
-                        head,
-                        &[],
-                        std::time::Duration::from_secs(30),
-                    )
+                    .commit_is_ancestor_checked(target, head, std::time::Duration::from_secs(30))
                     .map(|is_ancestor| is_ancestor.then(|| target.clone()))
                     .map_err(|error| error.to_string());
             }

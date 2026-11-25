@@ -1060,31 +1060,80 @@ fn m5_v8_ship_conflict_follow_up_builder_keeps_repair_comparison_base() {
 }
 
 #[test]
-fn m5_v8_ship_conflict_ancestry_query_failure_launches_gate_with_wider_scope() {
+fn m5_v8_ship_conflict_ancestry_query_failure_keeps_wider_base_and_reports() {
     let mut flow = setup_scope_conflict();
     let (builder, _) = launch_fake_builder(&flow, SCOPE_RESOLVING_SCRIPT);
     collect_launched_builder(&flow, &builder);
     let resolution = resolution_candidate(&flow);
     let gate = drive_to_unit_gate(&mut flow, &resolution.id, &builder, Some(&resolution.id));
 
+    let mut facts = load(&flow.connection, &flow.claim);
+    let head = flow
+        .repo
+        .cli
+        .head_commit(Path::new(
+            &facts
+                .worktrees
+                .iter()
+                .find(|record| record.intent.job == builder.r#ref)
+                .expect("resolution worktree")
+                .intent
+                .path,
+        ))
+        .unwrap()
+        .expect("resolution head");
+    let CandidateIdentity::Git {
+        base: original_base,
+        ..
+    } = resolution.identity.clone()
+    else {
+        panic!("resolution must be a Git candidate");
+    };
     crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow_mut().clear());
-    crate::harvest::FAIL_NEXT_REPAIR_ANCESTRY.with(|flag| flag.set(true));
-    let scope = launch_gate_and_read_scope(&flow, &gate);
-    // fail-safe：gate 仍啟動，退回原 base，範圍較大（含 target 繼承的 Cargo.lock → 整個 workspace）。
-    assert_eq!(
-        scope["selection"],
-        serde_json::json!("workspace"),
-        "{scope}"
-    );
-    assert_eq!(scope["packages"], serde_json::json!(["alpha", "beta"]));
-    assert_ne!(scope["base"], serde_json::json!(flow.target.to_string()));
+
+    // 控制組：真實 target 是祖先 → 修補基準，沒有診斷。
+    let repaired =
+        crate::launch::changed_crates_base(&flow.config, &facts, &gate, Some(&head)).unwrap();
+    assert_eq!(repaired, flow.target);
+    assert!(crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow().is_empty()));
+
+    // 不用注入點：expected_target 指向 repo 內不存在的（合法 40 位十六進位）物件，真正的
+    // `merge-base --is-ancestor` 以 128 結束，必須走到診斷，而不是被當成「確定不是祖先」。
+    let ship = facts
+        .ship_candidates
+        .iter_mut()
+        .find(|ship| ship.id == flow.ship.id)
+        .expect("conflict ship candidate");
+    ship.expected_target.commit = CommitId::from("0123456789abcdef0123456789abcdef01234567");
+    let fallback =
+        crate::launch::changed_crates_base(&flow.config, &facts, &gate, Some(&head)).unwrap();
+    // fail-safe：退回原 base（較大的範圍），gate 不被擋下。
+    assert_eq!(fallback, original_base);
+    assert_ne!(fallback, flow.target);
     let diagnostics = crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow().clone());
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(
-        diagnostics[0].contains("injected ancestry failure")
+        diagnostics[0].contains("exit status")
             && diagnostics[0].contains(flow.claim.claim.id.as_ref())
-            && diagnostics[0].contains(resolution.id.as_ref()),
+            && diagnostics[0].contains(resolution.id.as_ref())
+            && !diagnostics[0].contains('\n'),
         "{diagnostics:?}"
+    );
+
+    // reason 的換行與控制字元換成空白並截斷到 200 字元：實體輸出只有一行。
+    crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow_mut().clear());
+    let hostile = format!("first\nsecond\r\u{1b}[31m{}", "x".repeat(500));
+    crate::harvest::report_repair_base_failure(
+        &flow.claim.claim.id,
+        Some(&resolution.id),
+        &hostile,
+    );
+    let line = crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow()[0].clone());
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(line.contains("first second"), "{line:?}");
+    assert!(
+        line.chars().filter(|c| *c == 'x').count() <= 200,
+        "{line:?}"
     );
 }
 

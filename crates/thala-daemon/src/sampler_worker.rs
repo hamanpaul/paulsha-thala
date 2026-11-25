@@ -670,8 +670,9 @@ mod tests {
                 scope.spawn(|| {
                     let second = open_writer(&site);
                     barrier.wait();
-                    // 沒有 worker 心跳：tick 側也會嘗試取樣。tick 用 try-lock，競爭同一個窗。
-                    let _ = crate::trial_sampler::egress_sampler_tick_with_dir(
+                    // 兩個入口都走共用狀態鎖（阻塞）競爭同一個窗。tick 側在「沒有心跳且鎖被持有」時會依
+                    // 設計走接手路徑（可能重複），那條路徑由專屬測試覆蓋，這裡只驗共用鎖的互斥。
+                    let _ = crate::trial_sampler::egress_sampler_worker_tick(
                         &second,
                         &site.config,
                         &site.proc_dir,
@@ -683,5 +684,120 @@ mod tests {
         let stamps = batches(&site);
         assert_eq!(stamps.len(), 15, "每個窗恰一批：{stamps:?}");
         assert_one_row_per_batch(&stamps);
+    }
+
+    /// 審查第三輪：worker 持有共用狀態鎖並停在「讀完 /proc 之後」（模擬卡住）。心跳仍新鮮時 tick 側不取樣；
+    /// 心跳過期後 tick 側不經共用鎖接手，1 秒內返回並寫入一批；放開 worker 後不 panic、worker 心跳恢復，
+    /// tick 側又回到不取樣。
+    #[test]
+    fn m5_v8_sampler_tick_takes_over_from_stuck_worker_holding_the_lock() {
+        let _serial = serial();
+        let site = site(true);
+        // gate：(進入旗標, 放行旗標)。只有取樣執行緒會停在 hook。
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let hook_gate = Arc::clone(&gate);
+        crate::trial_sampler::set_after_proc_read_hook_for_test(Some(Box::new(move || {
+            if thread::current().name() != Some(THREAD_NAME) {
+                return;
+            }
+            let (state, signal) = &*hook_gate;
+            let mut state = state.lock().unwrap();
+            state.0 = true;
+            signal.notify_all();
+            while !state.1 {
+                state = signal.wait(state).unwrap();
+            }
+        })));
+        let mut worker = EgressSamplerWorker::start_with(
+            &site.config,
+            site.proc_dir.clone(),
+            MIN_RESTART_INTERVAL,
+        );
+        // 任何離開路徑（含斷言失敗）都先放行 worker，再讓 `worker` 的 Drop join。
+        struct Release(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let (state, signal) = &*self.0;
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .1 = true;
+                signal.notify_all();
+            }
+        }
+        let _release = Release(Arc::clone(&gate));
+        {
+            let (state, signal) = &*gate;
+            let mut state = state.lock().unwrap();
+            while !state.0 {
+                let (next, timeout) = signal.wait_timeout(state, Duration::from_secs(10)).unwrap();
+                state = next;
+                assert!(!timeout.timed_out(), "worker 未進入 hook");
+            }
+        }
+        let connection = open_writer(&site);
+        let now = unix_now();
+        // 對照：心跳仍新鮮（worker 剛輪詢過），即使它持鎖，tick 側也不取樣。
+        crate::trial_sampler::set_worker_heartbeat_age_for_test(Some(Duration::from_millis(100)));
+        assert!(!crate::trial_sampler::egress_sampler_tick_with_dir(
+            &connection,
+            &site.config,
+            &site.proc_dir,
+            now
+        )
+        .unwrap());
+        assert!(batches(&site).is_empty());
+        // 心跳過期：worker 仍持鎖卡住，tick 側接手。
+        crate::trial_sampler::set_worker_heartbeat_age_for_test(Some(Duration::from_secs(6)));
+        let started = Instant::now();
+        let taken = crate::trial_sampler::egress_sampler_tick_with_dir(
+            &connection,
+            &site.config,
+            &site.proc_dir,
+            now,
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(taken, "tick 側應接手取樣");
+        assert_eq!(batches(&site), vec![now * 1000]);
+        // 同一個 2 秒窗內 tick 側自己的節流仍生效。
+        assert!(!crate::trial_sampler::egress_sampler_tick_with_dir(
+            &connection,
+            &site.config,
+            &site.proc_dir,
+            now + 1
+        )
+        .unwrap());
+        // 放開 worker：不 panic；它提交那一批（同窗可能重複列，這是已接受的取捨）。
+        {
+            let (state, signal) = &*gate;
+            state.lock().unwrap().1 = true;
+            signal.notify_all();
+        }
+        assert!(wait_for(Duration::from_secs(5), || batches(&site).len() >= 2));
+        assert!(wait_for(
+            Duration::from_secs(5),
+            crate::trial_sampler::worker_alive
+        ));
+        let rows = batches(&site).len();
+        assert!(!crate::trial_sampler::egress_sampler_tick_with_dir(
+            &connection,
+            &site.config,
+            &site.proc_dir,
+            now + 100
+        )
+        .unwrap());
+        assert_eq!(batches(&site).len(), rows, "worker 恢復後 tick 側不再取樣");
+        assert!(worker
+            .handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished()));
+        crate::trial_sampler::set_after_proc_read_hook_for_test(None);
+        worker.stop_and_join();
+        assert_eq!(sampler_threads(), 0);
     }
 }

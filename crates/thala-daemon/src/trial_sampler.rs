@@ -149,6 +149,9 @@ pub fn reset_sampler_state_for_test() {
         *lock = SamplerTickState::default();
     }
     WORKER_HEARTBEAT_MS.store(0, std::sync::atomic::Ordering::Release);
+    *TICK_TAKEOVER_LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// 讀取指定 proc net 目錄下（tcp, tcp6, udp, udp6）並寫入樣本（§9.3 第 3 點）。
@@ -229,22 +232,26 @@ fn sample_proc_net_dir_checked(
 }
 
 #[cfg(test)]
-static AFTER_PROC_READ_HOOK: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
-
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn set_after_proc_read_hook_for_test(hook: Option<Box<dyn Fn() + Send>>) {
-    *AFTER_PROC_READ_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-}
+type ProcReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
+static AFTER_PROC_READ_HOOK: Mutex<Option<ProcReadHook>> = Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_after_proc_read_hook_for_test(hook: Option<Box<dyn Fn() + Send + Sync>>) {
+    *AFTER_PROC_READ_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook.map(std::sync::Arc::from);
+}
+
+/// hook 在 mutex 之外執行（hook 可以長時間停住，不能擋住其他執行緒設定或呼叫 hook）。
+#[cfg(test)]
 fn run_after_proc_read_hook() {
-    if let Some(hook) = AFTER_PROC_READ_HOOK
+    let hook = AFTER_PROC_READ_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
+        .clone();
+    if let Some(hook) = hook {
         hook();
     }
 }
@@ -291,7 +298,7 @@ pub(crate) fn worker_heartbeat_clear() {
     WORKER_HEARTBEAT_MS.store(0, std::sync::atomic::Ordering::Release);
 }
 
-fn worker_alive() -> bool {
+pub(crate) fn worker_alive() -> bool {
     let last = WORKER_HEARTBEAT_MS.load(std::sync::atomic::Ordering::Acquire);
     last != 0 && mono_ms().saturating_sub(last) < WORKER_HEARTBEAT_FRESH_MS
 }
@@ -330,25 +337,34 @@ fn sample_due(last: Option<u64>, now_unix: u64) -> bool {
     })
 }
 
-/// 外連取樣的共同本體：以 `SAMPLER_STATE` 做 2 秒節流（同一個窗內只寫一批）。回傳 `Ok(true)` 表示這次
-/// 真的取樣並寫入；沒到期、拿不到狀態鎖，或租約在取樣中途改變（這一批不寫、不消耗節流窗，下次輪詢
-/// 立即重取）回 `Ok(false)`。寫入等待有上限 [`SAMPLER_WRITE_WAIT`]。不做任何包絡、claim、job 動作。
+/// `egress_sample_if_due` 的結果。
+enum SampleStep {
+    /// 真的取樣並寫入。
+    Sampled,
+    /// 沒到期、未啟用，或租約在取樣中途改變（這一批不寫、不消耗節流窗，下次輪詢立即重取）。
+    Skipped,
+    /// 拿不到共用狀態鎖（try-lock 失敗，通常是取樣執行緒正在取樣）。
+    LockBusy,
+}
+
+/// 外連取樣的共同本體：以 `SAMPLER_STATE` 做 2 秒節流（同一個窗內只寫一批）。寫入等待有上限
+/// [`SAMPLER_WRITE_WAIT`]。不做任何包絡、claim、job 動作。
 fn egress_sample_if_due(
     connection: &Connection,
     config: &DaemonConfig,
     proc_net_dir: &Path,
     now_unix: u64,
     try_lock: bool,
-) -> Result<bool, StoreError> {
+) -> Result<SampleStep, StoreError> {
     if !config.egress_sampling {
-        return Ok(false);
+        return Ok(SampleStep::Skipped);
     }
     let state = SAMPLER_STATE.get_or_init(|| Mutex::new(SamplerTickState::default()));
     let Some(mut guard) = sampler_state_guard(state, try_lock) else {
-        return Ok(false);
+        return Ok(SampleStep::LockBusy);
     };
     if !sample_due(guard.last_sample_unix, now_unix) {
-        return Ok(false);
+        return Ok(SampleStep::Skipped);
     }
     let previous = guard.last_sample_unix;
     guard.last_sample_unix = Some(now_unix);
@@ -358,16 +374,53 @@ fn egress_sample_if_due(
         now_unix.saturating_mul(1000),
         SAMPLER_WRITE_WAIT,
     )? {
-        Some(_) => Ok(true),
+        Some(_) => Ok(SampleStep::Sampled),
         None => {
             guard.last_sample_unix = previous;
+            Ok(SampleStep::Skipped)
+        }
+    }
+}
+
+/// tick 側專用的節流狀態（只有 tick 側使用，不經 `SAMPLER_STATE`）：上次接手取樣的 unix 秒。
+static TICK_TAKEOVER_LAST: Mutex<Option<u64>> = Mutex::new(None);
+
+/// 接手路徑：worker 心跳已過期、而且共用狀態鎖被（卡住的）worker 持有時，tick 側不經共用鎖直接取樣。
+/// 節流用 tick 側自己的狀態（距上次接手 ≥ 2 秒或時間倒退才取）；寫入仍是 300 ms 有界寫入與租約 L1／L2 重驗。
+///
+/// 取捨（owner 裁決）：卡住的 worker 之後若恢復並提交它那一批，同一個 2 秒窗可能出現兩批（重複列）。
+/// 這只發生在 worker 持鎖卡住超過 5 秒的異常情況；重複列不影響 job 歸屬與判定。刻意不把讀取移出共用鎖、
+/// 也不引入世代或占用期限機制。
+fn egress_takeover_sample(
+    connection: &Connection,
+    proc_net_dir: &Path,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    let mut last = TICK_TAKEOVER_LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !sample_due(*last, now_unix) {
+        return Ok(false);
+    }
+    let previous = *last;
+    *last = Some(now_unix);
+    match sample_proc_net_dir_checked(
+        connection,
+        proc_net_dir,
+        now_unix.saturating_mul(1000),
+        SAMPLER_WRITE_WAIT,
+    )? {
+        Some(_) => Ok(true),
+        None => {
+            *last = previous;
             Ok(false)
         }
     }
 }
 
 /// Core tick 側的外連取樣：取樣執行緒存活（心跳在 5 秒內）時完全不取樣；否則（沒有執行緒、卡住、
-/// panic 後等待重啟、非 linux）才取樣。狀態鎖用 try-lock、寫入等待與執行緒相同（300 ms）。
+/// panic 後等待重啟、非 linux）才取樣。先 try-lock 共用狀態；心跳已過期而鎖仍被持有（worker 持鎖卡住）時
+/// 走 [`egress_takeover_sample`]，不會因為共用鎖而停採。寫入等待與執行緒相同（300 ms）。
 pub fn egress_sampler_tick_with_dir(
     connection: &Connection,
     config: &DaemonConfig,
@@ -377,7 +430,16 @@ pub fn egress_sampler_tick_with_dir(
     if worker_alive() {
         return Ok(false);
     }
-    egress_sample_if_due(connection, config, proc_net_dir, now_unix, true)
+    match egress_sample_if_due(connection, config, proc_net_dir, now_unix, true)? {
+        SampleStep::Sampled => Ok(true),
+        SampleStep::Skipped => Ok(false),
+        SampleStep::LockBusy => {
+            if !config.egress_sampling || worker_alive() {
+                return Ok(false);
+            }
+            egress_takeover_sample(connection, proc_net_dir, now_unix)
+        }
+    }
 }
 
 /// 取樣執行緒用的「只做外連取樣」入口：阻塞取得狀態鎖。不含包絡觀測，
@@ -389,7 +451,10 @@ pub(crate) fn egress_sampler_worker_tick(
     proc_net_dir: &Path,
     now_unix: u64,
 ) -> Result<bool, StoreError> {
-    egress_sample_if_due(connection, config, proc_net_dir, now_unix, false)
+    Ok(matches!(
+        egress_sample_if_due(connection, config, proc_net_dir, now_unix, false)?,
+        SampleStep::Sampled
+    ))
 }
 
 /// §13.4「取樣器」：daemon 主迴圈單行呼叫（WP8 實作）。

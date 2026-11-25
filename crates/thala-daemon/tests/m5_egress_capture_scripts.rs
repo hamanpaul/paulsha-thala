@@ -290,6 +290,15 @@ fn assert_capture_argv(log: &str) {
         }),
         "conntrack 必須以 sudo -n -E -e NEW,DESTROY 啟動: {log}"
     );
+    // M5 v8：只輸出目標容器來源的 flow 並加大 netlink 緩衝，避免全主機事件造成 ENOBUFS。
+    assert!(
+        lines.iter().any(|line| {
+            line.contains(" conntrack ")
+                && line.contains("--orig-src ")
+                && line.contains("--buffer-size 67108864")
+        }),
+        "conntrack 必須帶 --orig-src <容器位址> 與 --buffer-size: {log}"
+    );
     assert!(
         lines.iter().any(|line| {
             line.starts_with("sudo -n ")

@@ -1,3 +1,4 @@
 - 修正 `thala-ctl m5 finalize`：正式容器的 `/tmp` 是 tmpfs，`docker cp` 無法寫入或讀出，定稿必定失敗（M5 T4 實測：Could not find the file）。改以 `docker exec -i` 串流 tar 送入 evidence、private raw、ops 與 host egress，並以同樣方式取回結果；測試的 docker 替身遇到 `docker cp` 即失敗。
 - 修正 `thala-ctl m5 finalize` 呼叫容器內 CLI 的路徑：`/releases/current` 只放晉升的 `thala-core`，改用 image PATH 上的 `thala`（與 `thala-ctl exec` 相同）。
 - 修正 `thala-ctl m5 finalize`：`report --finalize` 帶上 `--bypass-audit --target-ref <凍結的 trial 分支>`；未帶時產品以 `(m) bypass=None` 拒絕定稿。
+- 修正 M5 外連擷取遺失事件：conntrack 改為只輸出原始方向來源為目標容器的 flow（`--orig-src`），並加大 netlink 緩衝（`--buffer-size`）。原本接收全主機事件，解碼端形成背壓後 netlink 緩衝溢位（ENOBUFS），整段外連證據無效、定稿被拒（M5 T1 v7 實測）。

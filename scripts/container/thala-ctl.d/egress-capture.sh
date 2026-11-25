@@ -286,6 +286,7 @@ root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
 capture_line = b"Capturing on " + bytes([39]) + b"docker0" + bytes([39])
 conntrack_prefix = b"conntrack v1.4.8 (conntrack-tools): "
 conntrack_suffix = b" flow events have been shown."
+buffer_notice = re.compile(rb"NOTICE: Netlink socket buffer size has been set to [0-9]+ bytes\.")
 fixed_benign_lines = (root_warning, capture_line)
 timeout = 1.0
 pending_path = sys.argv[1]
@@ -294,6 +295,7 @@ pending_since = None
 
 def benign(line):
     return (line in fixed_benign_lines
+            or buffer_notice.fullmatch(line) is not None
             or (line.startswith(conntrack_prefix)
                 and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
                                  line[len(conntrack_prefix):]) is not None))
@@ -486,8 +488,11 @@ thala_ctl_egress_capture_start() {
   local -a started_pids=()
   local pid=""
 
+  # conntrack 只輸出原始方向來源為目標容器的 flow（解碼端本來就只保留這些）：全主機事件經 python 解碼會
+  # 形成背壓，netlink 緩衝溢位（ENOBUFS）即遺失事件、整段證據無效（M5 T1 v7 實測）。另加大 netlink 緩衝。
+
   if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" conntrack "$session" conntrack "$container_addr" \
-    sudo -n conntrack -E -e NEW,DESTROY -o timestamp)"; then
+    sudo -n conntrack -E -e NEW,DESTROY -o timestamp --orig-src "$container_addr" --buffer-size 67108864)"; then
     thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
     thala_ctl_failed "無法啟動 conntrack 擷取"
   fi

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 正式 T1 v7 之後的修正（v8，規格「R105 正式 T1 v7 之後的修正」）：外連擷取只收目標容器的 conntrack 事件並忽略 tshark extcap 警告；外連取樣改由獨立執行緒每 2 秒執行；`m5 finalize` 以 tar 串流進出容器並帶 bypass 稽核；已結案 claim 離開 merge queue；ship candidate 衝突修補取得衝突內容並以 target 為比較基準；沒有 active 試跑凍結時 image 升級與回滾略過 rc-subset；X7 重工方向改為越少越好。
+
 - cohort gate 測試不再受主機 CPU 負載影響（#21）；integration 修補產生的候選可接續（R103-F3）；pair-run 由 host 端備妥私有 repo（R103-F5），一次性容器補齊帳號與三個 Cargo profile 值，builder 前將 base integration.json 驗證為記憶體 argv，移除 gate.sh；builder 以 setsid／wait 啟動並清除該 process group，後續 git 禁用 hooks，gate 使用新建的獨立 Cargo home／target 與正式 wrapper 相同的 vendor config，直接執行同一 integration gate（timeout 7200 秒、out/gate.log）；仍同 uid／同容器，git config filter 等為已知限制，不宣稱完全防篡改（R104-PE）；worktree 回收先輕量篩選、`slowest_claim_ms` 改為實際值（R103-TICK）。
 
 - JEV 判斷回覆在 proxy 事件寫入前完成時不再被誤判為格式錯誤（R103-JEV）。

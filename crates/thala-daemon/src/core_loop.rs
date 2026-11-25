@@ -387,6 +387,7 @@ fn run_tick_with_timing(
     slowest_claim_ms: &Cell<u64>,
 ) -> io::Result<()> {
     slowest_claim_ms.set(0);
+    thala_store::merge_queue::reconcile_closed_claims(connection).map_err(store_error)?;
     let now = unix_now();
     // Elapsed cooling can cross the trial threshold without a new terminal.
     // Reconcile persisted history before processing any claim this tick.
@@ -11174,3 +11175,7 @@ mod m5_exit_p10b_tests;
 #[cfg(test)]
 #[path = "../tests/m5_r102_f20/core_loop_tests.rs"]
 mod m5_r102_f20_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
+mod m5_v8_merge_queue_tests;

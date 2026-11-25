@@ -107,6 +107,43 @@ pub fn apply_event(
     crate::write::with_immediate_retry(connection, |tx| apply(tx, key, event))
 }
 
+/// Read queue entries whose claim has already reached a terminal closure.
+pub fn load_closed_claims(
+    connection: &Connection,
+) -> Result<Vec<(MergeQueueKey, ClaimId)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT q.repo, q.target_branch, q.claim_id
+         FROM merge_queue q
+         JOIN claims c ON c.claim_id = q.claim_id
+         WHERE c.closure_kind IS NOT NULL
+         ORDER BY q.repo, q.target_branch, q.ready_seq",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                MergeQueueKey {
+                    repo: RepoId::from(row.get::<_, String>(0)?),
+                    branch: BranchName::from(row.get::<_, String>(1)?),
+                },
+                ClaimId::from(row.get::<_, String>(2)?),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    Ok(rows)
+}
+
+/// Remove persisted legacy queue entries for closed claims through the queue reducer.
+pub fn reconcile_closed_claims(connection: &Connection) -> Result<(), StoreError> {
+    crate::write::with_immediate_retry(connection, |tx| {
+        for (key, claim) in load_closed_claims(tx)? {
+            let event = MergeQueueEvent::ClaimClosed(claim.clone());
+            apply(tx, &key, &event)?;
+        }
+        Ok(())
+    })
+}
+
 /// Build a key from the claim's repository and branch identity.
 pub fn key_for(repo: RepoId, branch: BranchName) -> MergeQueueKey {
     MergeQueueKey { repo, branch }

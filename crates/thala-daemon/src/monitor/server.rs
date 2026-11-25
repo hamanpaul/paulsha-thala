@@ -851,7 +851,7 @@ fn claim_status(
         closed: view.closed,
         rendered: view.rendered,
         facts_seq: view.facts_seq,
-        view_stale: view.facts_seq.0 < current_seq,
+        view_stale: !view.closed && view.facts_seq.0 < current_seq,
         derived_unix: view.derived_unix,
         running_jobs,
         pending_launch,
@@ -1205,6 +1205,26 @@ mod tests {
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn closed_view_is_not_reported_stale_after_global_seq_advances() {
+        let (_root, database, _claim, open_view) = fixture();
+        let advanced = open_view.facts_seq.0 + 1;
+        let closed_view = DerivedViewRecord {
+            closed: true,
+            ..open_view.clone()
+        };
+
+        let closed_status = super::claim_status(&database, closed_view, advanced)
+            .expect("closed claim status reads the persisted view");
+        assert!(closed_status.closed);
+        assert!(!closed_status.view_stale);
+
+        let open_status = super::claim_status(&database, open_view, advanced)
+            .expect("open claim status reads the persisted view");
+        assert!(!open_status.closed);
+        assert!(open_status.view_stale);
     }
 
     #[test]

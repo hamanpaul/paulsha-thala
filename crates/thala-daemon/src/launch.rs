@@ -1366,38 +1366,7 @@ fn launch_one_inner(
             .lines()
             .any(|line| line.trim() == "scope=changed-crates")
         {
-            let candidate = job
-                .input
-                .candidate_input
-                .as_ref()
-                .and_then(|id| {
-                    initial_facts
-                        .candidates
-                        .iter()
-                        .find(|candidate| &candidate.id == id)
-                })
-                .ok_or_else(|| invalid_data("changed-crates requires a Git candidate base"))?;
-            let base = match &candidate.identity {
-                thala_domain::candidate::CandidateIdentity::Git { base, .. } => base.clone(),
-                _ => return Err(invalid_data("changed-crates requires a Git candidate base")),
-            };
-            // 衝突修補 candidate 已合併 target：以 expected_target 為比較基準，
-            // 範圍只含這張 claim 自己的變更（與收取時的 touched_paths 同一規則）。
-            let base = thala_git::cli::GitCli::open(Path::new(&config.repo_dir))
-                .ok()
-                .and_then(|git| {
-                    let head = thala_domain::ports::GitHistoryPort::commit_of_candidate(
-                        &git,
-                        &candidate.identity,
-                    )?;
-                    crate::harvest::repair_comparison_base(
-                        &git,
-                        initial_facts,
-                        &candidate.lineage.origin,
-                        &head,
-                    )
-                })
-                .unwrap_or(base);
+            let base = changed_crates_base(config, initial_facts, job, launch_commit.as_ref())?;
             // Trusted claim facts, bound into the immutable launch envelope; no
             // schema change and never taken from a candidate-controlled file.
             launch_env.insert("CARGO_GATE_BASE_COMMIT".into(), base.to_string());
@@ -2468,6 +2437,67 @@ fn build_prompt(
     prompt_contract::append(&mut prompt, facts, stage);
     m5_prompt_section_hook();
     prompt
+}
+
+/// changed-crates gate 的比較基準（綁進 launch 的 `CARGO_GATE_BASE_COMMIT`）：candidate 的 base；
+/// 衝突修補 candidate（含其後續 builder 產出）已合併 target 時改用 expected_target（與收取時的
+/// touched_paths 同一函式 `repair_comparison_base`）。直接使用 launch 已取得的 `launch_commit`，
+/// 不再掃 candidate 歷史。
+/// 查詢失敗是刻意的 fail-safe：退回原 base，範圍只會變大（多測、不會少測），並印一行診斷。
+pub(crate) fn changed_crates_base(
+    config: &crate::config::DaemonConfig,
+    initial_facts: &ClaimFacts,
+    job: &Job,
+    launch_commit: Option<&thala_domain::ids::CommitId>,
+) -> io::Result<thala_domain::ids::CommitId> {
+    let candidate = job
+        .input
+        .candidate_input
+        .as_ref()
+        .and_then(|id| {
+            initial_facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == id)
+        })
+        .ok_or_else(|| invalid_data("changed-crates requires a Git candidate base"))?;
+    let base = match &candidate.identity {
+        thala_domain::candidate::CandidateIdentity::Git { base, .. } => base.clone(),
+        _ => return Err(invalid_data("changed-crates requires a Git candidate base")),
+    };
+    let first_hop = candidate
+        .lineage
+        .parent
+        .as_ref()
+        .or_else(|| match &candidate.lineage.origin {
+            thala_domain::candidate::CandidateOrigin::JobOutput(producer) => initial_facts
+                .jobs
+                .iter()
+                .find(|record| &record.r#ref == producer)
+                .and_then(|record| record.input.candidate_input.as_ref()),
+            _ => None,
+        });
+    let repaired = match (
+        launch_commit,
+        thala_git::cli::GitCli::open(Path::new(&config.repo_dir)),
+    ) {
+        (Some(head), Ok(git)) => crate::harvest::repair_comparison_base(
+            &git,
+            initial_facts,
+            &candidate.lineage.origin,
+            first_hop,
+            head,
+        ),
+        (None, _) => Err("launch_commit 不存在".to_owned()),
+        (_, Err(error)) => Err(error.to_string()),
+    };
+    Ok(match repaired {
+        Ok(found) => found.unwrap_or(base),
+        Err(reason) => {
+            crate::harvest::report_repair_base_failure(&job.claim, Some(&candidate.id), &reason);
+            base
+        }
+    })
 }
 
 pub(crate) fn append_ship_conflict_prompt(

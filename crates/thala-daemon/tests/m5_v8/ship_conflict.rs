@@ -1,5 +1,6 @@
 use super::m5_wp7_tests::{
-    harvest_pass, queue_claim_files_with_resync_and_configure, request_merge, tick,
+    harvest_gate_fail, harvest_pass, queue_claim_files_with_resync_and_configure, request_merge,
+    tick,
 };
 use super::tests::m4_fixture_config;
 use super::*;
@@ -394,6 +395,18 @@ fn launch_fake_builder(flow: &ConflictFixture, script: &str) -> (Job, String) {
         observed_unix: unix_now(),
         login_failure_valid_until_unix: None,
     };
+    // 正式收取會把 RealJobResult 訊號寫進 AgentCapability snapshot，但 fake CLI 不會被 discovery 探測到；
+    // 後續 attempt 前補一筆新的 discovery（等同 daemon 週期性重新探測）。
+    thala_store::write::insert_snapshot_if_changed(
+        &flow.connection,
+        thala_domain::snapshot::SnapshotKind::AgentCapability,
+        thala_domain::snapshot::SnapshotBody::AgentCapability {
+            available: vec![builder.agent_model.clone()],
+            discovered: vec![discovery.clone()],
+        },
+        unix_now(),
+    )
+    .unwrap();
     let mut wrappers = Vec::new();
     let mut doctor = Vec::new();
     crate::launch::launch_ready_jobs(
@@ -407,7 +420,41 @@ fn launch_fake_builder(flow: &ConflictFixture, script: &str) -> (Job, String) {
         &FakeBuilderProcessTree,
     )
     .unwrap();
-    assert_eq!(wrappers.len(), 1, "builder did not launch: {doctor:?}");
+    assert_eq!(
+        wrappers.len(),
+        1,
+        "builder did not launch: {doctor:?}; auth={:?}; refusals={:?}; ready={:?}",
+        {
+            let facts = load(&flow.connection, &flow.claim);
+            (
+                facts.authorization.version,
+                facts.authorization_latest_version,
+                facts
+                    .latest_authorization
+                    .map(|a| (a.allowed_agent_models, a.same_uid_opt_in)),
+                facts.authorization.allowed_agent_models,
+                facts.claim.closure,
+                facts.resources.subscriptions,
+                facts
+                    .snapshots
+                    .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+                    .map(|s| s.body.clone()),
+            )
+        },
+        flow.connection
+            .query_row(
+                "SELECT group_concat(refusals_json) FROM launch_refusals",
+                [],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .unwrap(),
+        load(&flow.connection, &flow.claim)
+            .jobs
+            .iter()
+            .filter(|job| job.current)
+            .map(|job| (&job.r#ref, &job.agent_model, &job.state))
+            .collect::<Vec<_>>()
+    );
     for wrapper in &mut wrappers {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -676,10 +723,7 @@ fn launch_gate_and_read_scope(flow: &ConflictFixture, gate_job: &Job) -> serde_j
     crate::envelope_io::read_json(scope_path).unwrap()
 }
 
-#[test]
-fn m5_v8_ship_conflict_scope_uses_target_as_repair_comparison_base() {
-    let mut flow = setup_scope_conflict();
-    let resolving_script = r#"#!/bin/sh
+const SCOPE_RESOLVING_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 exec 2> "$HOME/builder.stderr"
 cat > "$HOME/builder-input.txt"
@@ -702,7 +746,11 @@ printf '%s\n' '{"type":"turn_context","payload":{"model":"gpt-6-luna"}}' > "$HOM
 printf '%s\n' '{"type":"thread.started","thread_id":"m5-v8-scope"}'
 printf '{"summary":"resolved workspace target conflict"}' > "$HOME/payload.json"
 "#;
-    let (builder, _) = launch_fake_builder(&flow, resolving_script);
+
+#[test]
+fn m5_v8_ship_conflict_scope_uses_target_as_repair_comparison_base() {
+    let mut flow = setup_scope_conflict();
+    let (builder, _) = launch_fake_builder(&flow, SCOPE_RESOLVING_SCRIPT);
     collect_launched_builder(&flow, &builder);
 
     let facts = load(&flow.connection, &flow.claim);
@@ -729,8 +777,51 @@ candidates={:?}; decisions={:?}; pending={:?}; jobs={:?}",
         .expect("formal harvest persisted touched paths")
         .clone();
 
-    let mut approved = false;
-    let mut scope = None;
+    let gate = drive_to_unit_gate(&mut flow, &resolution.id, &builder, Some(&resolution.id));
+    let scope = launch_gate_and_read_scope(&flow, &gate);
+    assert_eq!(
+        (
+            touched,
+            scope["base"].clone(),
+            scope["changed_paths"].clone(),
+            scope["packages"].clone(),
+            scope["selection"].clone(),
+        ),
+        (
+            std::collections::BTreeSet::from(["members/alpha/src/lib.rs".to_owned()]),
+            serde_json::json!(flow.target.to_string()),
+            serde_json::json!(["members/alpha/src/lib.rs"]),
+            serde_json::json!(["alpha"]),
+            serde_json::json!("packages"),
+        ),
+        "target-only crate and Cargo.lock changes leaked into repair scope: {scope}"
+    );
+}
+
+/// 推進到 `subject` candidate 的 changed-crates unit gate 為 Ready：核准衝突範圍（若有）、其餘非 builder
+/// job 以 Pass 收取，並以正式的 CreateCandidateRef 路徑建立 gate worktree 所需的 live ref。
+fn drive_to_unit_gate(
+    flow: &mut ConflictFixture,
+    subject: &thala_domain::ids::CandidateId,
+    source_builder: &Job,
+    approve_scope_for: Option<&thala_domain::ids::CandidateId>,
+) -> Job {
+    let is_subject_gate = |facts: &ClaimFacts, job: &Job| {
+        job.input.candidate_input.as_ref() == Some(subject)
+            && facts
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage))
+                .is_some_and(|stage| {
+                    stage.outputs.iter().any(|output| {
+                        matches!(
+                            output,
+                            StageOutput::Evidence { gate } if gate.as_ref() == "unit"
+                        )
+                    })
+                })
+    };
+    let mut approved = approve_scope_for.is_none();
     for _ in 0..32 {
         tick(
             &flow.connection,
@@ -755,7 +846,7 @@ candidates={:?}; decisions={:?}; pending={:?}; jobs={:?}",
                     claim: flow.claim.claim.id.clone(),
                     question: thala_domain::next_step::Question::ConflictScopeNeedsApproval {
                         ship_candidate_id: flow.ship.id.clone(),
-                        resolution_candidate: resolution.id.clone(),
+                        resolution_candidate: approve_scope_for.unwrap().clone(),
                     },
                     answer: AnswerRecord::Approve,
                     origin: DecisionOrigin::MainAgentCli,
@@ -771,104 +862,229 @@ candidates={:?}; decisions={:?}; pending={:?}; jobs={:?}",
             .filter(|job| job.current && matches!(job.state, JobState::Ready))
             .cloned()
             .collect::<Vec<_>>();
-        {
-            if let Some(gate) = ready.iter().find(|job| {
-                job.input.candidate_input.as_ref() == Some(&resolution.id)
-                    && facts
-                        .plan
-                        .as_ref()
-                        .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage))
-                        .is_some_and(|stage| {
-                            stage.outputs.iter().any(|output| {
-                                matches!(
-                                    output,
-                                    StageOutput::Evidence { gate } if gate.as_ref() == "unit"
-                                )
-                            })
-                        })
-            }) {
-                for job in &ready {
-                    if job.persona != thala_domain::persona::Persona::Builder
-                        && job.r#ref != gate.r#ref
-                    {
-                        harvest_pass(&flow.connection, &flow.claim, job);
-                    }
+        if let Some(gate) = ready.iter().find(|job| is_subject_gate(&facts, job)) {
+            for job in &ready {
+                if job.persona != thala_domain::persona::Persona::Builder && job.r#ref != gate.r#ref
+                {
+                    harvest_pass(&flow.connection, &flow.claim, job);
                 }
-                if !facts.candidate_refs.iter().any(|reference| {
-                    reference.candidate == resolution.id && reference.recycled_by.is_none()
-                }) {
-                    // 與 core loop 執行 CreateCandidateRef 動作同一條正式路徑：gate 的 worktree 需要 live ref。
-                    let source_commit = flow
-                        .repo
-                        .cli
-                        .head_commit(Path::new(
-                            &facts
-                                .worktrees
-                                .iter()
-                                .find(|record| record.intent.job == builder.r#ref)
-                                .expect("builder worktree")
-                                .intent
-                                .path,
-                        ))
-                        .unwrap()
-                        .expect("builder head");
-                    run_git_operation(
-                        &flow.connection,
-                        &mut flow.repo.cli,
-                        &facts,
-                        &GitOperationIntent::CreateCandidateRef {
-                            candidate: resolution.id.clone(),
-                            source_commit,
-                        },
-                    )
-                    .unwrap();
-                }
-                scope = Some(launch_gate_and_read_scope(&flow, gate));
-                break;
             }
+            if !facts
+                .candidate_refs
+                .iter()
+                .any(|reference| reference.candidate == *subject && reference.recycled_by.is_none())
+            {
+                // 與 core loop 執行 CreateCandidateRef 動作同一條正式路徑：gate 的 worktree 需要 live ref。
+                let source_commit = flow
+                    .repo
+                    .cli
+                    .head_commit(Path::new(
+                        &facts
+                            .worktrees
+                            .iter()
+                            .find(|record| record.intent.job == source_builder.r#ref)
+                            .expect("builder worktree")
+                            .intent
+                            .path,
+                    ))
+                    .unwrap()
+                    .expect("builder head");
+                run_git_operation(
+                    &flow.connection,
+                    &mut flow.repo.cli,
+                    &facts,
+                    &GitOperationIntent::CreateCandidateRef {
+                        candidate: subject.clone(),
+                        source_commit,
+                    },
+                )
+                .unwrap();
+            }
+            return gate.clone();
         }
         for job in ready {
-            let resolution_unit_gate = job.input.candidate_input.as_ref() == Some(&resolution.id)
-                && facts
-                    .plan
-                    .as_ref()
-                    .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage))
-                    .is_some_and(|stage| {
-                        stage.outputs.iter().any(|output| {
-                            matches!(
-                                output,
-                                StageOutput::Evidence { gate } if gate.as_ref() == "unit"
-                            )
-                        })
-                    });
-            if job.persona != thala_domain::persona::Persona::Builder && !resolution_unit_gate {
+            if job.persona != thala_domain::persona::Persona::Builder
+                && !is_subject_gate(&facts, &job)
+            {
                 harvest_pass(&flow.connection, &flow.claim, &job);
             }
         }
     }
-    let scope = scope.unwrap_or_else(|| {
+    let facts = load(&flow.connection, &flow.claim);
+    panic!(
+        "candidate {subject} reached no changed-crates unit gate; jobs={:?}; actions={:?}",
+        facts
+            .jobs
+            .iter()
+            .map(|job| (
+                job.r#ref.attempt,
+                job.stage.to_string(),
+                job.state.clone(),
+                job.current,
+                job.input.candidate_input.clone()
+            ))
+            .collect::<Vec<_>>(),
+        thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id)
+            .unwrap()
+            .map(|view| view.rendered.actions)
+    )
+}
+
+const FOLLOW_UP_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+exec 2> "$HOME/builder.stderr"
+cat > "$HOME/builder-input.txt"
+cat > members/alpha/src/lib.rs <<'EOF'
+pub fn value() -> &'static str { "from-a-and-b-repaired" }
+#[test]
+fn alpha_passes() { assert_eq!(value(), "from-a-and-b-repaired"); }
+EOF
+git add members/alpha/src/lib.rs
+git commit -m 'repair failed unit gate'
+mkdir -p "$HOME/.codex/sessions"
+printf '%s\n' '{"type":"turn_context","payload":{"model":"gpt-6-luna"}}' > "$HOME/.codex/sessions/rollout-m5-v8-follow-up.jsonl"
+printf '%s\n' '{"type":"thread.started","thread_id":"m5-v8-follow-up"}'
+printf '{"summary":"repaired failing unit gate"}' > "$HOME/payload.json"
+"#;
+
+fn resolution_candidate(flow: &ConflictFixture) -> Candidate {
+    load(&flow.connection, &flow.claim)
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { .. }
+            )
+        })
+        .expect("retained conflict resolution candidate")
+        .clone()
+}
+
+#[test]
+fn m5_v8_ship_conflict_follow_up_builder_keeps_repair_comparison_base() {
+    let mut flow = setup_scope_conflict();
+    let (builder, _) = launch_fake_builder(&flow, SCOPE_RESOLVING_SCRIPT);
+    collect_launched_builder(&flow, &builder);
+    let resolution = resolution_candidate(&flow);
+    let gate = drive_to_unit_gate(&mut flow, &resolution.id, &builder, Some(&resolution.id));
+
+    // resolution candidate 的 unit gate Fail：正常修復流程以 CurrentCandidate 派後續 builder。
+    harvest_gate_fail(&flow.connection, &flow.claim, &gate);
+    let mut repair_ready = false;
+    for _ in 0..16 {
+        tick(
+            &flow.connection,
+            &flow.config,
+            &mut flow.repo,
+            &mut flow.tips,
+        );
         let facts = load(&flow.connection, &flow.claim);
-        panic!(
-            "resolution candidate reached no changed-crates unit gate; jobs={:?}; refs={:?}; operations={:?}",
-            facts.jobs, facts.candidate_refs, facts.git_operations
-        )
-    });
+        repair_ready = facts.jobs.iter().any(|job| {
+            job.current
+                && job.persona == thala_domain::persona::Persona::Builder
+                && matches!(job.state, JobState::Ready)
+                && job.input.candidate_input.as_ref() == Some(&resolution.id)
+                && job.input.ship_candidate_input.is_none()
+        });
+        if repair_ready {
+            break;
+        }
+        for job in facts
+            .jobs
+            .iter()
+            .filter(|job| job.current && matches!(job.state, JobState::Ready))
+        {
+            if job.persona != thala_domain::persona::Persona::Builder {
+                harvest_pass(&flow.connection, &flow.claim, job);
+            }
+        }
+    }
+    assert!(
+        repair_ready,
+        "failed unit gate did not dispatch a follow-up builder: {:?}",
+        load(&flow.connection, &flow.claim).jobs
+    );
+    let (follow_up, _) = launch_fake_builder(&flow, FOLLOW_UP_SCRIPT);
+    collect_launched_builder(&flow, &follow_up);
+
+    let facts = load(&flow.connection, &flow.claim);
+    let repaired = facts
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(&candidate.lineage.origin, CandidateOrigin::JobOutput(job) if *job == follow_up.r#ref)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "follow-up builder output was not retained: candidates={:?}; decisions={:?}",
+                facts.candidates, facts.decisions
+            )
+        })
+        .clone();
+    let touched = facts
+        .candidate_touched_paths
+        .get(&repaired.id)
+        .expect("formal harvest persisted touched paths")
+        .clone();
+    // 後續 candidate 的 gate 會先經 Resync（base 落後 target），這裡直接取 launch 計算 changed-crates
+    // 比較基準的同一個函式，並以 launch 會取得的 commit（builder 的 HEAD）計算範圍。
+    let head = flow
+        .repo
+        .cli
+        .head_commit(Path::new(
+            &facts
+                .worktrees
+                .iter()
+                .find(|record| record.intent.job == follow_up.r#ref)
+                .expect("follow-up worktree")
+                .intent
+                .path,
+        ))
+        .unwrap()
+        .expect("follow-up head");
+    let mut gate_job = follow_up.clone();
+    gate_job.input.candidate_input = Some(repaired.id.clone());
+    let base =
+        crate::launch::changed_crates_base(&flow.config, &facts, &gate_job, Some(&head)).unwrap();
+    let changed = flow.repo.cli.touched_paths(&head, &base).unwrap();
     assert_eq!(
-        (
-            touched,
-            scope["base"].clone(),
-            scope["changed_paths"].clone(),
-            scope["packages"].clone(),
-            scope["selection"].clone(),
-        ),
+        (touched, base.to_string(), changed),
         (
             std::collections::BTreeSet::from(["members/alpha/src/lib.rs".to_owned()]),
-            serde_json::json!(flow.target.to_string()),
-            serde_json::json!(["members/alpha/src/lib.rs"]),
-            serde_json::json!(["alpha"]),
-            serde_json::json!("packages"),
+            flow.target.to_string(),
+            std::collections::BTreeSet::from(["members/alpha/src/lib.rs".to_owned()]),
         ),
-        "target-only crate and Cargo.lock changes leaked into repair scope: {scope}"
+        "follow-up builder scope lost the repair comparison base"
+    );
+}
+
+#[test]
+fn m5_v8_ship_conflict_ancestry_query_failure_launches_gate_with_wider_scope() {
+    let mut flow = setup_scope_conflict();
+    let (builder, _) = launch_fake_builder(&flow, SCOPE_RESOLVING_SCRIPT);
+    collect_launched_builder(&flow, &builder);
+    let resolution = resolution_candidate(&flow);
+    let gate = drive_to_unit_gate(&mut flow, &resolution.id, &builder, Some(&resolution.id));
+
+    crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow_mut().clear());
+    crate::harvest::FAIL_NEXT_REPAIR_ANCESTRY.with(|flag| flag.set(true));
+    let scope = launch_gate_and_read_scope(&flow, &gate);
+    // fail-safe：gate 仍啟動，退回原 base，範圍較大（含 target 繼承的 Cargo.lock → 整個 workspace）。
+    assert_eq!(
+        scope["selection"],
+        serde_json::json!("workspace"),
+        "{scope}"
+    );
+    assert_eq!(scope["packages"], serde_json::json!(["alpha", "beta"]));
+    assert_ne!(scope["base"], serde_json::json!(flow.target.to_string()));
+    let diagnostics = crate::harvest::REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow().clone());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("injected ancestry failure")
+            && diagnostics[0].contains(flow.claim.claim.id.as_ref())
+            && diagnostics[0].contains(resolution.id.as_ref()),
+        "{diagnostics:?}"
     );
 }
 

@@ -2008,6 +2008,32 @@ mod reviewer_launch {
     }
 }
 
+/// 收取 gate job 的 Fail evidence（terminal 退出碼 1，同 production `harvest::build_evidence`）。
+#[cfg(all(unix, feature = "test-support"))]
+pub(super) fn harvest_gate_fail(connection: &Connection, claim: &ClaimFacts, job: &Job) {
+    let facts = load(connection, claim);
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == job.stage)
+        .unwrap();
+    let gate = stage
+        .outputs
+        .iter()
+        .find_map(|output| match output {
+            thala_domain::plan::StageOutput::Evidence { gate } => {
+                facts.gates.iter().find(|definition| &definition.id == gate)
+            }
+            _ => None,
+        })
+        .expect("gate stage");
+    let evidence = production_gate_evidence(&facts, job, gate, 1);
+    harvest_job(connection, claim, job, None, Some(evidence));
+}
+
 /// 收取 gate 或 reviewer job 的 Pass evidence：gate job 直接由 production `harvest::build_evidence` 組，
 /// reviewer job 依其形狀組。
 pub(super) fn harvest_pass(connection: &Connection, claim: &ClaimFacts, job: &Job) {

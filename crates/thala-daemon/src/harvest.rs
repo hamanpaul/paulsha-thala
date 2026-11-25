@@ -807,8 +807,20 @@ fn builder_candidate_at_harvest(
             return Ok((None, None));
         }
     }
-    let comparison_base =
-        repair_comparison_base(git, facts, &lineage.origin, head).unwrap_or_else(|| base.clone());
+    let comparison_base = match repair_comparison_base(
+        git,
+        facts,
+        &lineage.origin,
+        job.input.candidate_input.as_ref(),
+        head,
+    ) {
+        Ok(found) => found.unwrap_or_else(|| base.clone()),
+        Err(reason) => {
+            // 刻意的 fail-safe：查詢失敗時用原 base，範圍只會變大。
+            report_repair_base_failure(&job.claim, None, &reason);
+            base.clone()
+        }
+    };
     let touched_paths = git.touched_paths(head, &comparison_base).map_err(git_io)?;
     let reference = format!("refs/heads/{branch}");
     if !ensure_builder_branch_ref(git, &reference, head)? {
@@ -839,25 +851,98 @@ fn builder_candidate_at_harvest(
     Ok((Some(candidate), Some(touched_paths)))
 }
 
-/// 衝突修補 candidate 的檢查範圍比較基準（touched_paths、changed-crates）。
+/// 沿 lineage 往上找修補比較基準的層數上限（同時防循環）。
+const REPAIR_BASE_MAX_DEPTH: usize = 32;
+
+// 測試用注入與診斷紀錄以 thread-local 保存：測試在各自的執行緒內同步呼叫 launch／harvest，
+// 不會被平行的其他測試消耗。
+#[cfg(feature = "test-support")]
+thread_local! {
+    pub static FAIL_NEXT_REPAIR_ANCESTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static REPAIR_BASE_DIAGNOSTICS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 查詢失敗時的診斷：Core stderr 一行（launch 與 harvest 各只在當下發生一次，不逐 tick 重印）。
+pub(crate) fn report_repair_base_failure(
+    claim: &thala_domain::ids::ClaimId,
+    candidate: Option<&thala_domain::ids::CandidateId>,
+    reason: &str,
+) {
+    let line = format!(
+        "[thala] 修補比較基準查詢失敗，改用較大的原 base 範圍（fail-safe）：claim={claim} candidate={} 原因={reason}",
+        candidate.map_or_else(|| "unknown".to_owned(), ToString::to_string)
+    );
+    eprintln!("{line}");
+    #[cfg(feature = "test-support")]
+    REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow_mut().push(line));
+}
+
+/// 衝突修補 candidate（含其後續 builder 產出）的檢查範圍比較基準（touched_paths、changed-crates）。
 /// 修補 builder 依指示把 target tip 合併進工作分支；若 ship candidate 的 expected_target commit 是
-/// `head` 的祖先，這張 claim 自己的變更就是「target → 解完衝突後」的差異，繼承自 target 的內容
-/// 不算進來。其他情況回傳 `None`，由呼叫端維持原 base。lineage 與 candidate 的 base 契約不變。
+/// `head` 的祖先，這張 claim 自己的變更就是「target → 解完後」的差異，繼承自 target 的內容不算進來。
+/// 從 `origin` 起沿受信任的 store 紀錄（lineage parent；JobOutput 則取該 job 的 input candidate）
+/// 往上找最近的 ConflictResolution 祖先，最多 `REPAIR_BASE_MAX_DEPTH` 層；遇到 Resync 即停
+/// （其 base 已是新 tip）。`Ok(None)`＝確定不適用（維持原 base）；`Err`＝Git 查詢失敗，
+/// 呼叫端刻意退回較大的原 base 範圍（只會多測，不會少測）。lineage 與 candidate 的 base 契約不變。
 pub(crate) fn repair_comparison_base(
     git: &thala_git::cli::GitCli,
     facts: &thala_domain::facts::ClaimFacts,
     origin: &CandidateOrigin,
+    first_hop: Option<&thala_domain::ids::CandidateId>,
     head: &thala_domain::ids::CommitId,
-) -> Option<thala_domain::ids::CommitId> {
-    let CandidateOrigin::ConflictResolution { ship_candidate, .. } = origin else {
-        return None;
-    };
-    let ship = facts
-        .ship_candidates
-        .iter()
-        .find(|ship| &ship.id == ship_candidate && ship.claim == facts.claim.id)?;
-    let target = &ship.expected_target.commit;
-    git.commit_is_ancestor(target, head).then(|| target.clone())
+) -> Result<Option<thala_domain::ids::CommitId>, String> {
+    let mut origin = origin.clone();
+    let mut hop = first_hop.cloned();
+    for _ in 0..REPAIR_BASE_MAX_DEPTH {
+        match &origin {
+            CandidateOrigin::ConflictResolution { ship_candidate, .. } => {
+                let Some(ship) = facts
+                    .ship_candidates
+                    .iter()
+                    .find(|ship| &ship.id == ship_candidate && ship.claim == facts.claim.id)
+                else {
+                    return Ok(None);
+                };
+                let target = &ship.expected_target.commit;
+                #[cfg(feature = "test-support")]
+                if FAIL_NEXT_REPAIR_ANCESTRY.with(|flag| flag.replace(false)) {
+                    return Err("injected ancestry failure".into());
+                }
+                return git
+                    .commit_is_ancestor_with_context(
+                        target,
+                        head,
+                        &[],
+                        std::time::Duration::from_secs(30),
+                    )
+                    .map(|is_ancestor| is_ancestor.then(|| target.clone()))
+                    .map_err(|error| error.to_string());
+            }
+            CandidateOrigin::Resync { .. } => return Ok(None),
+            _ => {}
+        }
+        let Some(id) = hop.take() else {
+            return Ok(None);
+        };
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == id && candidate.claim == facts.claim.id)
+        else {
+            return Ok(None);
+        };
+        origin = candidate.lineage.origin.clone();
+        hop = candidate.lineage.parent.clone().or_else(|| match &origin {
+            CandidateOrigin::JobOutput(job) => facts
+                .jobs
+                .iter()
+                .find(|record| &record.r#ref == job)
+                .and_then(|record| record.input.candidate_input.clone()),
+            _ => None,
+        });
+    }
+    Ok(None)
 }
 
 fn builder_candidate_lineage(

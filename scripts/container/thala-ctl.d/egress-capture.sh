@@ -8,7 +8,7 @@ thala_ctl_egress_capture_help() {
   cat <<'EOF'
 OK thala-ctl m5 egress-capture start|stop|status|transform|chain-resume
 子命令：
-  start      啟動 host 端 conntrack 與 tshark（TLS SNI／DNS）擷取
+  start      啟動 host 端 conntrack 事件與 tshark（TLS SNI／DNS）擷取
   stop       優雅終止外連擷取並確認無殘留程序
   status     查詢外連擷取狀態、活躍 session 與最近 60 秒事件/SNI 摘要
   transform  將 conntrack/tcpdump 文字輸出轉換為 EgressHostEventRecord JSONL
@@ -156,13 +156,20 @@ thala_ctl_egress_capture_container_addr() {
   printf '%s\n' "$addr"
 }
 
+# conntrack 的 NEW／DESTROY 事件由自有的接收程式取得（同目錄的 conntrack-events.py），不用 conntrack CLI：
+# conntrack 1.4.8 的 --buffer-size 設到的不是接收事件的 netlink socket，事件 socket 只有 net.core.rmem_default
+# （約 208 KB），數百筆事件就溢位（ENOBUFS）、整段證據無效。接收程式在同一個 socket 上強制並讀回 64 MiB 緩衝。
+thala_ctl_egress_conntrack_events_script() {
+  printf '%s/conntrack-events.py\n' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+}
+
 thala_ctl_egress_capture_check_tools() {
   local -a missing=()
   if ! command -v docker >/dev/null 2>&1; then
     missing+=("docker (Docker CLI)")
   fi
-  if ! command -v conntrack >/dev/null 2>&1; then
-    missing+=("conntrack (conntrack-tools)")
+  if [[ ! -r "$(thala_ctl_egress_conntrack_events_script)" ]]; then
+    missing+=("conntrack-events.py (thala-ctl.d)")
   fi
   if ! command -v tshark >/dev/null 2>&1; then
     missing+=("tshark (Wireshark)")
@@ -179,7 +186,7 @@ thala_ctl_egress_capture_check_tools() {
 
   if ((${#missing[@]} > 0)); then
     printf '缺少必要外連擷取工具或權限：%s\n' "${missing[*]}" >&2
-    printf '提示：請在 host 安裝 conntrack tshark python3 並確認免密 sudo（sudo -n true）\n' >&2
+    printf '提示：請在 host 安裝 tshark python3 並確認免密 sudo（sudo -n true；擷取以 sudo 執行 tshark 與 conntrack-events.py）\n' >&2
     thala_ctl_failed "缺少必要工具或 sudo 權限"
   fi
 }
@@ -286,7 +293,6 @@ root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
 capture_line = b"Capturing on " + bytes([39]) + b"docker0" + bytes([39])
 conntrack_prefix = b"conntrack v1.4.8 (conntrack-tools): "
 conntrack_suffix = b" flow events have been shown."
-buffer_notice = re.compile(rb"NOTICE: Netlink socket buffer size has been set to [0-9]+ bytes\.")
 # tshark 啟動時會列舉 extcap 擴充介面；主機上有 adb（Android 模擬器或裝置）時，androiddump 等輔助程式會在
 # stderr 印一行自己的警告。這些輔助程式與 docker0 的擷取無關，警告行列為已知資訊行；錯誤等級仍視為無效。
 extcap_prefix = b" ** ("
@@ -301,7 +307,6 @@ pending_since = None
 
 def benign(line):
     return (line in fixed_benign_lines
-            or buffer_notice.fullmatch(line) is not None
             or extcap_notice.fullmatch(line) is not None
             or (line.startswith(conntrack_prefix)
                 and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
@@ -480,7 +485,7 @@ thala_ctl_egress_capture_start() {
   chmod 0600 -- "$jsonl_file" || thala_ctl_failed "無法設定外連紀錄權限"
 
   local conntrack_ver="" tshark_ver="" kernel_ver=""
-  conntrack_ver="$(conntrack --version 2>&1 | head -n 1 || true)"
+  conntrack_ver="conntrack-events.py (python $(python3 -c 'import platform; print(platform.python_version())' 2>/dev/null || echo unknown))"
   tshark_ver="$(tshark --version 2>&1 | head -n 1 || true)"
   kernel_ver="$(uname -r 2>/dev/null || true)"
 
@@ -497,13 +502,12 @@ thala_ctl_egress_capture_start() {
   local -a started_pids=()
   local pid=""
 
-  # conntrack 只輸出原始方向來源為目標容器的 flow（解碼端本來就只保留這些）：全主機事件經 python 解碼會
-  # 形成背壓，netlink 緩衝溢位（ENOBUFS）即遺失事件、整段證據無效（M5 T1 v7 實測）。另加大 netlink 緩衝。
-
+  # 只輸出原始方向來源為目標容器的 flow（解碼端本來就只保留這些）：全主機事件經解碼端會對事件接收端
+  # 形成背壓，netlink 緩衝溢位（ENOBUFS）即遺失事件、整段證據無效（M5 T1 v7 實測）。
   if ! pid="$(thala_ctl_egress_capture_spawn "$jsonl_file" conntrack "$session" conntrack "$container_addr" \
-    sudo -n conntrack -E -e NEW,DESTROY -o timestamp --orig-src "$container_addr" --buffer-size 67108864)"; then
+    sudo -n python3 -I "$(thala_ctl_egress_conntrack_events_script)" --orig-src "$container_addr")"; then
     thala_ctl_egress_capture_abort "$jsonl_file" "${started_pids[@]}"
-    thala_ctl_failed "無法啟動 conntrack 擷取"
+    thala_ctl_failed "無法啟動 conntrack 事件擷取"
   fi
   started_pids+=("$pid")
 

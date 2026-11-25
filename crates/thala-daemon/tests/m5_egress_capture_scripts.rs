@@ -87,6 +87,12 @@ fi
 if [[ "${1:-}" == "-n" ]]; then
   shift
 fi
+# 產品以 sudo 執行自有的 conntrack 事件接收程式（需要 root 才能設定緩衝與訂閱事件）。測試改接到
+# 假的 conntrack 替身；以 root 執行的正式腳本裡不放任何測試掛點。
+if [[ "${1:-}" == python3 && "${2:-}" == -I && "${3:-}" == */conntrack-events.py ]]; then
+  shift 3
+  exec conntrack -E -e NEW,DESTROY -o timestamp "$@"
+fi
 exec "$@"
 "#,
         );
@@ -283,21 +289,16 @@ fn assert_capture_argv(log: &str) {
     let lines: Vec<&str> = log.lines().collect();
     assert!(
         lines.iter().any(|line| {
-            line.starts_with("sudo -n ")
-                && line.contains(" conntrack ")
-                && line.contains("-E")
-                && line.contains("NEW,DESTROY")
+            line.starts_with("sudo -n python3 -I ")
+                && line.contains("/conntrack-events.py --orig-src ")
         }),
-        "conntrack 必須以 sudo -n -E -e NEW,DESTROY 啟動: {log}"
+        "conntrack 事件必須以 sudo -n python3 -I <thala-ctl.d>/conntrack-events.py --orig-src <容器位址> 取得: {log}"
     );
-    // M5 v8：只輸出目標容器來源的 flow 並加大 netlink 緩衝，避免全主機事件造成 ENOBUFS。
     assert!(
-        lines.iter().any(|line| {
-            line.contains(" conntrack ")
-                && line.contains("--orig-src ")
-                && line.contains("--buffer-size 67108864")
-        }),
-        "conntrack 必須帶 --orig-src <容器位址> 與 --buffer-size: {log}"
+        !lines
+            .iter()
+            .any(|line| line.starts_with("sudo -n conntrack ")),
+        "不得再以 conntrack CLI 擷取（1.4.8 的事件 socket 緩衝無法加大）: {log}"
     );
     assert!(
         lines.iter().any(|line| {
@@ -329,28 +330,7 @@ fn assert_capture_argv(log: &str) {
 
 #[test]
 fn m5_egr_capture_missing_tool_fails_closed_stub() {
-    // 1. Missing conntrack -> FAILED, exit code 4
-    {
-        let env = StubEnv::new();
-        fs::remove_file(env.bin_dir.join("conntrack")).unwrap();
-        let out = env.run_ctl(&["m5", "egress-capture", "start"]);
-        assert_eq!(
-            out.status.code(),
-            Some(4),
-            "missing conntrack must fail with code 4"
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let combined = format!("{stdout}\n{stderr}");
-        assert!(
-            combined.contains("FAILED"),
-            "output must indicate FAILED: {combined}"
-        );
-        assert!(
-            combined.contains("conntrack") || combined.contains("apt install"),
-            "output must mention conntrack or install hint: {combined}"
-        );
-    }
+    // （M5 v8：conntrack CLI 不再是必要工具；事件由 thala-ctl.d/conntrack-events.py 取得。）
 
     // 2. Missing tshark -> FAILED, exit code 4
     {

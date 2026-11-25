@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -14,22 +15,29 @@ def run(*args, **kwargs):
 
 
 # The runtime's /tmp is a tmpfs: `docker cp` can neither write into it nor read from it
-# ("Could not find the file"). Stream tar archives through `docker exec -i` instead.
+# ("Could not find the file"). Stream tar archives through `docker exec -i` instead. Archives go
+# through a temporary file, never held in memory, and member names are set with `tarfile`'s
+# arcname: building a `tar --transform` sed expression from a directory name breaks on legal
+# names containing `,`, `&` or backslashes.
 def push(container, source, dest_dir, name):
     """Copy host `source` (file or directory) into container `dest_dir/name`."""
-    archive = run('tar', '-C', str(source.parent), '-cf', '-',
-                  '--transform', f's,^{source.name},{name},', '--', source.name,
-                  capture_output=True).stdout
-    run('docker', 'exec', '-i', container, 'tar', '-xf', '-', '-C', dest_dir, input=archive)
+    if not name or '/' in name or name in ('.', '..'):
+        raise ValueError('invalid archive member name')
+    with tempfile.TemporaryFile() as archive:
+        with tarfile.open(fileobj=archive, mode='w') as tar:
+            tar.add(str(source), arcname=name)
+        archive.seek(0)
+        run('docker', 'exec', '-i', container, 'tar', '-xf', '-', '-C', dest_dir, stdin=archive)
 
 
 def pull(container, source, dest):
     """Copy container directory `source` to the new host path `dest`."""
     parent, name = source.rsplit('/', 1)
-    archive = run('docker', 'exec', container, 'tar', '-cf', '-', '-C', parent, '--', name,
-                  capture_output=True).stdout
-    dest.mkdir(parents=True)
-    run('tar', '-xf', '-', '-C', str(dest), '--strip-components=1', input=archive)
+    with tempfile.TemporaryFile() as archive:
+        run('docker', 'exec', container, 'tar', '-cf', '-', '-C', parent, '--', name, stdout=archive)
+        archive.seek(0)
+        dest.mkdir(parents=True)
+        run('tar', '-xf', '-', '-C', str(dest), '--strip-components=1', stdin=archive)
 
 
 def verify(root):

@@ -266,7 +266,7 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
             result = subprocess.run(['bash', '-c', f'source "{CTL}/m5-pair-run.sh"; thala_ctl_m5_pair_run_check_envelope {values}'], capture_output=True)
             self.assertEqual(result.returncode, code)
 
-    def wrapper(self):
+    def wrapper(self, evidence_subdir=None):
         import importlib.util
         import os
         import shutil
@@ -277,8 +277,9 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
         spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            source = root / 'source'
-            source.mkdir()
+            # evidence 目錄可以是 repo 內的子目錄；最後一層名稱會成為容器內的目錄名與 private raw 的前綴。
+            source = root / 'source' / evidence_subdir if evidence_subdir else root / 'source'
+            source.mkdir(parents=True)
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(source), *args], text=True).strip()
             git('init', '-qb', 'evidence')
@@ -341,6 +342,10 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
 
     def test_formal_finalize_includes_required_untracked_files(self):
         self.wrapper()
+
+    def test_formal_finalize_handles_special_evidence_directory_names(self):
+        # 逗號、&、空白、方括號、反斜線都是合法目錄名；打包不得以檔名組 sed 樣式。
+        self.wrapper(evidence_subdir='docs/m5,exit&v8 [x]\\y')
 
     def test_ops_parser_preserves_control_flags(self):
         for flag in ('--evidence-draft', '--ops-stdin', '--force', '--accept-loss', '--reopen'):

@@ -1221,7 +1221,13 @@ exec)
     echo '{"entries":[{"kind":"release_rolled_back","detail":"Core health timeout or build mismatch"}]}'; exit 0
   fi
   if [[ "$*" == *'trial freeze status'* ]]; then
-    case "$FREEZE_STATUS" in
+    count=$(cat "$TRACE.freeze-queries" 2>/dev/null || echo 0); echo $((count + 1)) > "$TRACE.freeze-queries"
+    mode="$FREEZE_STATUS"
+    case "$mode" in
+      none-then-active) if [[ "$count" -eq 0 ]]; then mode=none; else mode=active; fi;;
+      none-then-fail) if [[ "$count" -eq 0 ]]; then mode=none; else mode=fail; fi;;
+    esac
+    case "$mode" in
       none) echo 'OK thala 命令完成'; echo '  none'; exit 0;;
       fail) echo 'FAILED thala 命令失敗'; exit 3;;
       unknown) echo OK; exit 0;;
@@ -1293,6 +1299,20 @@ esac
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('m5 rc-subset', trace)
         self.assertLess(trace.index('exec doctor --strict'), trace.index('m5 rc-subset'))
+
+    def test_m5_v8_image_upgrade_requeries_freeze_after_doctor(self):
+        # 替換前查到 none、排空期間凍結被安裝：doctor 後重新查到 active，必須跑 rc-subset。
+        result, trace = self.run_upgrade(freeze='none-then-active')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('m5 rc-subset', trace)
+        self.assertLess(trace.index('exec doctor --strict'), trace.index('m5 rc-subset'))
+        self.assertNotIn('略過 rc-subset', result.stderr)
+        # 重新查詢失敗：不得當成沒有凍結，保留 Drain。
+        result, trace = self.run_upgrade(freeze='none-then-fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('無法確認試跑凍結狀態', result.stdout)
+        self.assertNotIn('m5 rc-subset', trace)
+        self.assertNotIn('exec drain --reopen', trace)
 
     def test_m5_v8_image_upgrade_refuses_before_stop_when_freeze_status_fails(self):
         result, trace = self.run_upgrade(freeze='fail')

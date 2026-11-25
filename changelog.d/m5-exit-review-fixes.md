@@ -1,0 +1,2 @@
+- 修正 `thala-ctl m5 finalize` 的打包：以 tarfile 指定封存內名稱並經暫存檔串流，不再以目錄名組 `tar --transform` 樣式（名稱含逗號、`&`、反斜線時會失敗），也不再把整包封存載入記憶體。
+- `upgrade-image` 在新容器 doctor 通過後重新查詢試跑凍結狀態再決定是否略過 rc-subset（替換前查到的狀態可能已過期）；查詢失敗保留 Drain。

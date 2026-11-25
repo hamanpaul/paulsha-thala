@@ -121,6 +121,8 @@ PY
     thala_ctl_image_result 4 "新 image doctor 檢查未通過；備份=$backup；下一步：thala-ctl rollback-image $previous，或修正後重試 thala-ctl upgrade-image $image${chain_hint}" "$output"
     return "$rc"
   }
+  # 替換容器前取得的凍結狀態可能已過期（排空等待期間有人安裝了凍結）：doctor 通過後重新查一次再決定。
+  freeze_status=$("$ctl" exec trial freeze status 2>&1) || { thala_ctl_image_result 4 "無法確認試跑凍結狀態；保留 Drain，下一步 rollback-image${chain_hint}" "$freeze_status"; return 4; }
   if thala_ctl_trial_freeze_absent "$freeze_status"; then
     echo '無 active 試跑凍結：略過 rc-subset' >&2
   else

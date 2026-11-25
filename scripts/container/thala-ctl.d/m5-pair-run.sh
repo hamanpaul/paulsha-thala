@@ -26,11 +26,15 @@ thala_ctl_m5_pair_run_source_url() {
   local source_repo="$1" source_path="${THALA_M5_PAIR_SOURCE_URL:-}"
   if [[ -n "${THALA_M5_PAIR_SOURCE_URL:-}" ]]; then
     # 不回顯覆寫值，避免拒絕訊息洩漏憑證；只接受本機目錄或無 host 的 file:// URL。
-    case "$source_path" in
-      *@*) printf 'FAILED source 覆寫不得含認證資訊\n' >&2; return 4 ;;
-      file:///*) source_path="${source_path#file://}" ;;
-      *://*) printf 'FAILED source 覆寫只接受本機路徑或 file:// URL\n' >&2; return 4 ;;
-    esac
+    # 無 host 的 file:// URL 先還原成本機路徑。既存本機目錄直接接受：路徑本身可含 @（Thala job 的暫存目錄
+    # 就是 …/j-<id>@<attempt>/tmp，gate 在其下執行本檔的測試）；不是既存目錄的值才檢查 URL 形式。
+    case "$source_path" in file:///*) source_path="${source_path#file://}" ;; esac
+    if [[ ! -d "$source_path" ]]; then
+      case "$source_path" in
+        *@*) printf 'FAILED source 覆寫不得含認證資訊\n' >&2; return 4 ;;
+        *://*) printf 'FAILED source 覆寫只接受本機路徑或 file:// URL\n' >&2; return 4 ;;
+      esac
+    fi
     # 轉成絕對路徑，避免 git 把含冒號的相對路徑解釋為 SSH 或 remote helper。
     source_path="$(cd -- "$source_path" 2>/dev/null && pwd -P)" \
       || { printf 'FAILED source 覆寫不是本機目錄\n' >&2; return 4; }

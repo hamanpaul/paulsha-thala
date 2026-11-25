@@ -221,6 +221,9 @@ esac
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // 夾具各自持有 object 目錄；外層 harness 的共享 object 設定會讓本機 clone 誤判非 repo。
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .output()
             .unwrap();
         assert!(
@@ -1101,6 +1104,68 @@ exit 0
         assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
         let (sample, _) = fixture.sample(PAIR_NAME);
         assert_eq!(sample.image_id, RC_IMAGE);
+    }
+
+    /// M5 v8：Thala job 的暫存目錄是 `…/j-<id>@<attempt>/tmp`，gate 在其下執行本檔；本機 source 覆寫的
+    /// 路徑含 `@` 必須可用（v7 的第一張 cohort 為此在自己的 candidate 順手修過，沒有回到 RC）。
+    #[test]
+    fn m5_v8_pair_run_source_override_accepts_local_directory_with_at_sign() {
+        for file_url in [false, true] {
+            let fixture = fixture();
+            let moved = fixture.path().join("j-0123456789abcdef@8").join("tmp");
+            fs::create_dir_all(&moved).unwrap();
+            fs::rename(fixture.path().join("origin.git"), moved.join("origin.git")).unwrap();
+            let mut source = moved.join("origin.git").display().to_string();
+            if file_url {
+                source = format!("file://{source}");
+            }
+            let run = fixture.run(CLAUDE_ARGS, &[("THALA_M5_PAIR_SOURCE_URL", &source)]);
+            assert_eq!(
+                run.code, 0,
+                "file_url={file_url} {} {}",
+                run.stdout, run.stderr
+            );
+            fixture.sample(PAIR_NAME);
+            fixture.assert_clean(&run);
+        }
+    }
+
+    /// 不是既存本機目錄的覆寫值仍檢查：含認證資訊或非本機 URL 一律拒絕，且不回顯覆寫值。
+    #[test]
+    fn m5_v8_pair_run_source_override_still_rejects_credentials_and_remote_urls() {
+        let secret = concat!("ghp_", "fakefakefakefakefakefake0105");
+        let with_credentials = format!("https://builder:{secret}@example.invalid/repo.git");
+        for (source, message) in [
+            (
+                with_credentials.as_str(),
+                "FAILED source 覆寫不得含認證資訊",
+            ),
+            (
+                "git@example.invalid:owner/repo.git",
+                "FAILED source 覆寫不得含認證資訊",
+            ),
+            (
+                "https://example.invalid/repo.git",
+                "FAILED source 覆寫只接受本機路徑或 file:// URL",
+            ),
+            (
+                "file://example.invalid/repo.git",
+                "FAILED source 覆寫只接受本機路徑或 file:// URL",
+            ),
+            ("/nonexistent/origin.git", "FAILED source 覆寫不是本機目錄"),
+        ] {
+            let fixture = fixture();
+            let run = fixture.run(CLAUDE_ARGS, &[("THALA_M5_PAIR_SOURCE_URL", source)]);
+            assert_ne!(run.code, 0, "{source}: {} {}", run.stdout, run.stderr);
+            let output = format!("{}{}", run.stdout, run.stderr);
+            assert!(output.contains(message), "{source}: {output}");
+            assert!(!output.contains(secret), "拒絕訊息不得回顯覆寫值: {output}");
+            assert!(
+                !output.contains("example.invalid"),
+                "拒絕訊息不得回顯覆寫值: {output}"
+            );
+            assert!(fixture.run_calls().is_empty(), "{source}");
+        }
     }
 
     /// 同一配對已有樣本 → REFUSED，不覆寫、不重跑（不得挑選）。

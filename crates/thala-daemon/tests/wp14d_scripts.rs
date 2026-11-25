@@ -48,6 +48,8 @@ elif args[0]=='volume': print('rb-j8')
 elif args[0]=='rename': (root/args[1]).rename(root/args[2])
 elif args[0]=='rm': (root/args[-1]).unlink(missing_ok=True)
 elif args[0]=='run': print('restore details')
+# M5 v8：rollback 停止容器前的共用物件權限正規化（腳本經 stdin 交給容器內的 python3）；其他 exec 仍視為未預期。
+elif args[0]=='exec' and args[-3:]==['python3','-I','-']: print('normalized=0')
 else: sys.exit(1)
 "#;
 const CTL: &str = r#"#!/usr/bin/env python3

@@ -286,6 +286,28 @@ class Chain(HostCase):
     def test_missing_drain_gate_refuses(self):
         self.check_refused_before_stop(self.upgrade, lambda: (self.root / 'no-drain').touch())
 
+    def test_m5_v8_rollback_normalizes_shared_object_modes_before_stop(self):
+        # 與 upgrade-image 相同：停止容器前先正規化受管 repo 的共用物件權限（舊版 gc-readback 留下 0440／0640）。
+        result = self.rollback()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls().splitlines()
+        normalize = next(i for i, value in enumerate(calls)
+                         if value.startswith('docker exec -i --user thala-core ') and value.endswith(' python3 -I -'))
+        self.assertIn(' -e THALA_CONFIG=/etc/thala/daemon.json ', calls[normalize])
+        self.assertLess(normalize, next(i for i, value in enumerate(calls) if value.startswith('docker stop ')))
+
+    def test_m5_v8_rollback_normalize_failure_does_not_stop_the_container(self):
+        (self.root / 'ct/fixture/image').write_text('new\n')
+        (self.root / 'rb-init').touch()
+        result = self.bash('rollback-image.sh',
+                           'thala_ctl_normalize_shared_objects() { echo "cannot correct 1 shared object(s)"; return 1; }\n'
+                           'thala_ctl_rollback_image old --accept-loss')
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn('無法正規化受管 repo 的共用物件權限', result.stdout)
+        self.assertIn('cannot correct 1 shared object(s)', result.stdout)
+        self.assertNotIn('docker stop ', self.calls())
+        self.assertFalse((self.root / 'audit/image-op-pending.json').exists())
+
     def test_rollback_refuses_without_drain_proof(self):
         self.check_refused_before_stop(self.rollback, lambda: (self.root / 'jobs').touch())
 

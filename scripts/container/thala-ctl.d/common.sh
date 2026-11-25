@@ -25,6 +25,16 @@ thala_ctl_trial_freeze_absent() {
   printf '%s\n' "$1" | grep -Eqx '[[:space:]]*none[[:space:]]*'
 }
 
+# v8：受管 repo 的共用物件（<repo_dir>/.git/objects）必須是一般檔 0444、目錄 0755，否則 daemon 的啟動檢查
+# 拒絕啟動。舊版 `m5 gc-readback` 以 root 執行 git gc 後只還原擁有者，會留下 0440／0640。替換容器
+# （upgrade-image／rollback-image）之前，在仍在執行的容器內以 Core 身分正規化；repo 路徑取自 daemon 設定。
+# 失敗時回非 0，呼叫端不得停止容器。
+thala_ctl_normalize_shared_objects() {
+  docker exec -i --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json \
+    "${THALA_CONTAINER:-thala-runtime}" python3 -I - \
+    < "$(dirname "${BASH_SOURCE[0]}")/normalize-shared-objects.py"
+}
+
 thala_ctl_load_env() {
   if [[ -n "${THALA_HOST_ENV:-}" ]]; then
     set -a

@@ -61,22 +61,12 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                 },
                 &mut io::stdout().lock(),
             );
+            // gc 以 root 重寫檔案：擁有者要還給 Core；pack、info 等檔還帶著 root umask 的權限（實測 0440／0640），
+            // 而共用物件必須是 0444／0755，否則 daemon 的啟動檢查拒絕啟動、job 也讀不到 pack。
+            // 無論 gc 成敗都還原；兩項各自嘗試，其中一項失敗不影響另一項。
             #[cfg(unix)]
-            if let Some((uid, gid)) = original_owner {
-                restore_owner(&git_dir, uid, gid, &mut |path| {
-                    crate::platform::unix::set_owner(path, uid, gid)
-                })
-                .map_err(|error| CliError::IoAt {
-                    stage: "還原 GC 後擁有者",
-                    detail: error.to_string(),
-                })?;
-            }
-            // gc 以 root 的 umask 建立 pack、info 等檔（實測 0440／0640）；共用物件必須是 0444／0755，
-            // 否則 daemon 的啟動檢查拒絕啟動、job 也讀不到 pack。無論成敗，結束後一併還原。
-            #[cfg(unix)]
-            restore_object_modes(&git_dir.join("objects")).map_err(|error| CliError::IoAt {
-                stage: "還原 GC 後物件檔權限",
-                detail: error.to_string(),
+            restore_after_gc(&git_dir, original_owner, &mut |path, uid, gid| {
+                crate::platform::unix::set_owner(path, uid, gid)
             })?;
             result
         },
@@ -89,6 +79,33 @@ fn owner_of(path: &Path) -> Option<(u32, u32)> {
     std::fs::symlink_metadata(path)
         .ok()
         .map(|metadata| (metadata.uid(), metadata.gid()))
+}
+
+/// GC 讀回結束時的還原：擁有者（整個 `.git`）與共用物件權限（`.git/objects`）。兩項都會嘗試；
+/// 任一失敗就回報（擁有者優先），訊息帶失敗的路徑。
+#[cfg(unix)]
+fn restore_after_gc(
+    git_dir: &Path,
+    original_owner: Option<(u32, u32)>,
+    chown: &mut impl FnMut(&Path, u32, u32) -> io::Result<()>,
+) -> Result<(), CliError> {
+    let owner = match original_owner {
+        Some((uid, gid)) => restore_owner(git_dir, uid, gid, &mut |path| {
+            chown(path, uid, gid).map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            })
+        }),
+        None => Ok(()),
+    };
+    let modes = restore_object_modes(&git_dir.join("objects"));
+    owner.map_err(|error| CliError::IoAt {
+        stage: "還原 GC 後擁有者",
+        detail: error.to_string(),
+    })?;
+    modes.map_err(|error| CliError::IoAt {
+        stage: "還原 GC 後物件檔權限",
+        detail: error.to_string(),
+    })
 }
 
 /// 遞迴把共用物件樹還原成啟動檢查要求的權限：一般檔 0444、目錄 0755（與 `layout` 的共用物件檢查一致）。
@@ -108,7 +125,9 @@ fn restore_object_modes(path: &Path) -> io::Result<()> {
         return Ok(());
     };
     if metadata.permissions().mode() & 0o7777 != expected {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(expected))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(expected)).map_err(
+            |error| io::Error::new(error.kind(), format!("{}: {error}", path.display())),
+        )?;
     }
     if metadata.is_dir() {
         for entry in std::fs::read_dir(path)? {
@@ -875,6 +894,45 @@ mod tests {
         assert_eq!(mode(&outside), 0o600, "symlink 目標不得被改");
         // 不存在的物件樹不是錯誤（例如尚未初始化的 repo）。
         restore_object_modes(&temp.path().join("missing")).unwrap();
+    }
+
+    /// 擁有者還原失敗時，物件檔權限仍要還原（兩項各自嘗試）；回報的錯誤是擁有者那一項並帶路徑。
+    #[cfg(unix)]
+    #[test]
+    fn m5_v8_gc_readback_restores_object_modes_even_when_owner_restore_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let git_dir = temp.path().join(".git");
+        let pack = git_dir.join("objects/pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let file = pack.join("pack-1.pack");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+        let (uid, gid) = owner_of(&git_dir).unwrap();
+
+        // 擁有者不符（uid + 1）而 chown 失敗。
+        let error = restore_after_gc(&git_dir, Some((uid + 1, gid)), &mut |_, _, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        let CliError::IoAt { stage, detail } = error else {
+            panic!("預期 IoAt");
+        };
+        assert_eq!(stage, "還原 GC 後擁有者");
+        assert!(detail.contains(".git"), "{detail}");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o444,
+            "擁有者還原失敗不得略過權限還原"
+        );
+
+        // 兩項都成功：沒有錯誤；沒有原始擁有者時只還原權限。
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        restore_after_gc(&git_dir, None, &mut |_, _, _| unreachable!()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o444
+        );
     }
 
     #[test]

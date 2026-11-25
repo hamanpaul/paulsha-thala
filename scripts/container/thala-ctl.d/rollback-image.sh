@@ -101,6 +101,9 @@ PY
       # R101-F15：已排空（Drain 生效、active job＝0）且容器仍執行中，正常停止舊 session 後才替換容器。
       output=$(thala_ctl_egress_chain_precheck "$ctl" "$capture_session") || { rc=$?; printf '%s\n' "$output"; return "$rc"; }
     fi
+    # v8：與 upgrade-image 相同，停止容器前先正規化受管 repo 的共用物件權限；失敗則不停止容器。
+    output=$(thala_ctl_normalize_shared_objects 2>&1) \
+      || { thala_ctl_image_result 4 '無法正規化受管 repo 的共用物件權限；未停止容器（若訊息指出非 Core 擁有的物件檔，先由 root 修正其擁有者）' "$output"; return 4; }
     # R101-F15d：替換容器前寫入操作紀錄（容器 id、Drain 歸屬與 gate、capture session）。
     local op_old_id="" op_seq=""
     op_old_id="$(docker inspect --format '{{.Id}}' "$container" 2>/dev/null)" || op_old_id=""

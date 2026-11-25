@@ -1252,7 +1252,7 @@ image)
   fi;;
 run) echo '{"codex":"fixture-1","claude":"fixture-1"}';;
 exec)
-  if [[ "$*" == *'/git/repo/.git/objects'* && "$NORMALIZE_FAIL" == 1 ]]; then echo 'chmod: Operation not permitted'; exit 1; fi;;
+  if [[ "$*" == *' python3 -I -' && "$NORMALIZE_FAIL" == 1 ]]; then echo 'cannot correct 1 shared object(s)'; exit 1; fi;;
 inspect)
   [[ "$*" == *--format* ]] || exit 1
   if [[ "$*" == *installer-run* ]]; then echo wp14-owner; else echo thala-ci-old; fi;;
@@ -1319,17 +1319,19 @@ esac
 
     def test_m5_v8_image_upgrade_normalizes_shared_object_modes_before_stop(self):
         # gc-readback 留下的 pack／info 檔權限會讓新容器的 daemon 拒絕啟動；停止舊容器前必須先正規化。
+        # repo 路徑由容器內的 daemon 設定決定（THALA_CONFIG），腳本經 stdin 交給容器內的 python3。
         result, trace = self.run_upgrade()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         normalize = next(i for i, value in enumerate(trace)
-                         if value.startswith('docker exec --user thala-core ') and '/git/repo/.git/objects' in value)
+                         if value.startswith('docker exec -i --user thala-core ') and value.endswith(' python3 -I -'))
         stop = next(i for i, value in enumerate(trace) if value.startswith('docker stop '))
         self.assertLess(normalize, stop)
-        self.assertIn('chmod 0444', trace[normalize])
+        self.assertIn(' -e THALA_CONFIG=/etc/thala/daemon.json ', trace[normalize])
         # 正規化失敗：不得停止容器。
         result, trace = self.run_upgrade(normalize_fail=True)
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('無法正規化受管 repo 的物件檔權限', result.stdout)
+        self.assertIn('無法正規化受管 repo 的共用物件權限', result.stdout)
+        self.assertIn('cannot correct 1 shared object(s)', result.stdout)
         self.assertFalse(any(value.startswith('docker stop ') for value in trace), trace)
 
     def test_m5_v8_image_upgrade_refuses_before_stop_when_freeze_status_fails(self):

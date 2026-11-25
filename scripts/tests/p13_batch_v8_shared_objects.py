@@ -44,7 +44,9 @@ class NormalizeSharedObjects(unittest.TestCase):
 
     def run_script(self, config=None, stdin='', environment=None):
         body = HELPER.format(ctl=CTL, calls=self.root / 'calls', stdin=stdin)
+        # 容器名稱固定為測試值：執行 gates 的環境可能已設定 THALA_CONTAINER（例如 thala-build-none）。
         environment = environment if environment is not None else dict(os.environ, THALA_CONFIG=str(config or self.config))
+        environment = dict(environment, THALA_CONTAINER='fixture-runtime')
         return subprocess.run(['bash', '-c', body], capture_output=True, text=True, env=environment, timeout=60)
 
     def seed(self):
@@ -120,7 +122,7 @@ class NormalizeSharedObjects(unittest.TestCase):
             self.assertEqual(mode(self.objects / 'info/packs'), 0o640, label)
         # 呼叫形式：以 Core 身分、帶 daemon 設定路徑、附上腳本的 SHA-256。
         call = (self.root / 'calls').read_text().splitlines()[0]
-        self.assertTrue(call.startswith('docker exec -i --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json thala-runtime sh -c '), call)
+        self.assertTrue(call.startswith('docker exec -i --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json fixture-runtime sh -c '), call)
         self.assertRegex(call, r' thala-normalize [0-9a-f]{64}$')
         self.assertEqual(list(Path('/tmp').glob('thala-normalize.*')), [], '暫存檔必須清除')
 

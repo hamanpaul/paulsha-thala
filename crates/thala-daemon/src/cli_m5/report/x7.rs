@@ -100,7 +100,8 @@ pub fn x7_summary(
                 let control = i64::from(sample.rework_rounds);
                 thala - control
             }),
-            true,
+            // 重工越少越好（§9.9：重工品質不劣於 baseline）；與 regression_found 同向。
+            false,
             item_rework_value,
             control_rework_value,
         ),
@@ -662,6 +663,29 @@ mod tests {
             .quality_dimensions
             .iter()
             .any(|dimension| dimension.name == "rework_rounds"));
+    }
+
+    /// M5 v8：重工輪數的方向是「越少越好」。Thala 重工較多 → Worse、較少 → Better、相同 → Same。
+    #[test]
+    fn m5_v8_x7_rework_rounds_direction_prefers_fewer() {
+        let freeze = sample_freeze();
+        let direction = |thala_rework: u32, control_rework: u32| {
+            let summary = x7_summary(
+                &[item("9", "merged", 120, true, thala_rework, 0, 1_000, 0)],
+                &[control("9", 100, 200, true, true, control_rework, 0, 1_000)],
+                &freeze,
+                0,
+            );
+            summary
+                .quality_dimensions
+                .iter()
+                .find(|dimension| dimension.name == "rework_rounds")
+                .expect("rework dimension")
+                .direction
+        };
+        assert_eq!(direction(3, 1), X7DirectionKind::Worse);
+        assert_eq!(direction(0, 2), X7DirectionKind::Better);
+        assert_eq!(direction(2, 2), X7DirectionKind::Same);
     }
 
     #[test]

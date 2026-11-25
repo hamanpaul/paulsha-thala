@@ -82,9 +82,22 @@ pub(crate) fn sample_once(
     if !enabled {
         return Ok(0);
     }
-    // uid 只能對到一個 active 租約（uid_leases 的唯一索引），歸因不會歧義。
-    let samples: Vec<EgressSampleRecord> = rows
-        .iter()
+    let samples = attribute_rows(rows, leases, now_ms, &BTreeSet::new());
+    if samples.is_empty() {
+        return Ok(0);
+    }
+    thala_store::write::record_egress_samples(connection, &samples)
+}
+
+/// 依 active 租約把列歸屬到 job（uid 只能對到一個 active 租約，歸因不會歧義）；`skip_uids` 內的 uid 不寫。
+fn attribute_rows(
+    rows: &[ProcNetRow],
+    leases: &[UidLeaseRecord],
+    now_ms: u64,
+    skip_uids: &BTreeSet<u32>,
+) -> Vec<EgressSampleRecord> {
+    rows.iter()
+        .filter(|row| !row.uid.is_some_and(|uid| skip_uids.contains(&uid)))
         .map(|row| EgressSampleRecord {
             job: row
                 .uid
@@ -97,11 +110,7 @@ pub(crate) fn sample_once(
             uid: row.uid,
             local_addr: Some(row.local.clone()),
         })
-        .collect();
-    if samples.is_empty() {
-        return Ok(0);
-    }
-    thala_store::write::record_egress_samples(connection, &samples)
+        .collect()
 }
 
 /// 取樣一次：`text` 為 daemon 讀到的 `/proc/net/<proto>` 內容；讀取 active 租約、解析並寫入。
@@ -133,12 +142,16 @@ struct SamplerTickState {
 static SAMPLER_STATE: OnceLock<Mutex<SamplerTickState>> = OnceLock::new();
 
 /// 重置取樣器 tick 狀態（供測試注入）。
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn reset_sampler_state_for_test() {
     let state = SAMPLER_STATE.get_or_init(|| Mutex::new(SamplerTickState::default()));
     if let Ok(mut lock) = state.lock() {
         *lock = SamplerTickState::default();
     }
+    WORKER_HEARTBEAT_MS.store(0, std::sync::atomic::Ordering::Release);
+    *TICK_TAKEOVER_LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// 讀取指定 proc net 目錄下（tcp, tcp6, udp, udp6）並寫入樣本（§9.3 第 3 點）。
@@ -153,6 +166,11 @@ pub fn sample_proc_net_dir(
         return Ok(0);
     }
     let leases = thala_store::facts::load_uid_leases(connection, false)?;
+    let all_rows = read_proc_net_rows(proc_net_dir);
+    sample_once(connection, enabled, &all_rows, &leases, now_ms)
+}
+
+fn read_proc_net_rows(proc_net_dir: &Path) -> Vec<ProcNetRow> {
     let mut all_rows = Vec::new();
     for proto in ["tcp", "tcp6", "udp", "udp6"] {
         let file = proc_net_dir.join(proto);
@@ -168,39 +186,275 @@ pub fn sample_proc_net_dir(
             }
         }
     }
-    sample_once(connection, enabled, &all_rows, &leases, now_ms)
+    all_rows
+}
+
+/// 租約的識別：uid 對到的租約 id、job＋attempt 與租約序號（uid 被回收重用時其中必有一項不同）。
+type LeaseIdentity<'a> = (&'a thala_domain::job::UidLeaseId, &'a JobRef, Seq);
+
+fn lease_identities(leases: &[UidLeaseRecord]) -> BTreeMap<u32, LeaseIdentity<'_>> {
+    leases
+        .iter()
+        .map(|lease| (lease.uid, (&lease.id, &lease.job, lease.leased_seq)))
+        .collect()
+}
+
+/// 外連取樣的單批實作（取樣執行緒與 tick 共用）：讀 /proc/net 之前載入租約 L1，寫入交易內再載入 L2；
+/// 只有 L1 與 L2 對同一 uid 指向同一租約（id、job＋attempt、租約序號）時才歸屬該 uid 的列。
+/// 任何 uid 對照不一致（租約被釋放、換人或新出現）→ 這一批不寫、回 `Ok(None)`（呼叫端不得消耗節流窗）。
+/// 寫入等待有上限 `max_wait`。
+fn sample_proc_net_dir_checked(
+    connection: &Connection,
+    proc_net_dir: &Path,
+    now_ms: u64,
+    max_wait: std::time::Duration,
+) -> Result<Option<usize>, StoreError> {
+    let first = thala_store::facts::load_uid_leases(connection, false)?;
+    let rows = read_proc_net_rows(proc_net_dir);
+    #[cfg(test)]
+    run_after_proc_read_hook();
+    let changed = std::cell::Cell::new(false);
+    let written = thala_store::write::record_egress_samples_checked(connection, max_wait, |tx| {
+        let second = thala_store::facts::load_uid_leases(tx, false)?;
+        let before = lease_identities(&first);
+        let after = lease_identities(&second);
+        let unstable = rows
+            .iter()
+            .filter_map(|row| row.uid)
+            .any(|uid| before.get(&uid) != after.get(&uid));
+        if unstable {
+            changed.set(true);
+            return Ok(Vec::new());
+        }
+        Ok(attribute_rows(&rows, &first, now_ms, &BTreeSet::new()))
+    })?;
+    Ok(if changed.get() { None } else { Some(written) })
+}
+
+#[cfg(test)]
+type ProcReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+static AFTER_PROC_READ_HOOK: Mutex<Option<ProcReadHook>> = Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_after_proc_read_hook_for_test(hook: Option<Box<dyn Fn() + Send + Sync>>) {
+    *AFTER_PROC_READ_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook.map(std::sync::Arc::from);
+}
+
+/// hook 在 mutex 之外執行（hook 可以長時間停住，不能擋住其他執行緒設定或呼叫 hook）。
+#[cfg(test)]
+fn run_after_proc_read_hook() {
+    let hook = AFTER_PROC_READ_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// 取樣器 tick 實作：以指定 proc 目錄與時鐘執行 2 秒節流取樣（§13.4 取樣器掛點）。
+/// 只做外連取樣；包絡觀測由 [`sampler_tick`] 另外執行。
 pub fn sampler_tick_with_dir(
     connection: &Connection,
     config: &DaemonConfig,
     proc_net_dir: &Path,
     now_unix: u64,
 ) {
-    let state = SAMPLER_STATE.get_or_init(|| Mutex::new(SamplerTickState::default()));
-    let mut guard = match state.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    if let Err(error) = egress_sampler_tick_with_dir(connection, config, proc_net_dir, now_unix) {
+        report_sampler_error(&error);
+    }
+}
 
-    // (1) egress 取樣：egress_sampling=true 時以上次時間節流，距上次 ≥ 2 秒才讀 /proc/net 並 sample_once
-    if config.egress_sampling {
-        let due = match guard.last_sample_unix {
-            None => true,
-            Some(last) => now_unix.saturating_sub(last) >= 2,
-        };
-        if due {
-            guard.last_sample_unix = Some(now_unix);
-            let now_ms = now_unix.saturating_mul(1000);
-            if let Err(error) = sample_proc_net_dir(connection, true, proc_net_dir, now_ms) {
-                eprintln!("Egress sampler failed: {error}");
-            }
+/// 取樣寫入一批樣本的等待上限（取樣執行緒與 tick 側相同；寫鎖被佔住時略過這一次）。
+const SAMPLER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// 取樣執行緒心跳在這段時間內視為存活；存活時 tick 側完全不取樣。
+const WORKER_HEARTBEAT_FRESH_MS: u64 = 5_000;
+
+static MONO_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+/// 取樣執行緒最後一次輪詢的 monotonic 毫秒（0＝沒有執行緒）。
+static WORKER_HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// monotonic 毫秒；加一小時的基底，讓測試能把心跳設成「很久以前」而不下溢。
+fn mono_ms() -> u64 {
+    let epoch = MONO_EPOCH.get_or_init(std::time::Instant::now);
+    u64::try_from(epoch.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(3_600_000)
+}
+
+/// 取樣執行緒每次輪詢呼叫。
+#[cfg(target_os = "linux")]
+pub(crate) fn worker_heartbeat() {
+    WORKER_HEARTBEAT_MS.store(mono_ms(), std::sync::atomic::Ordering::Release);
+}
+
+/// 取樣執行緒結束（含 panic）時呼叫：tick 側立即接手。
+#[cfg(target_os = "linux")]
+pub(crate) fn worker_heartbeat_clear() {
+    WORKER_HEARTBEAT_MS.store(0, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn worker_alive() -> bool {
+    let last = WORKER_HEARTBEAT_MS.load(std::sync::atomic::Ordering::Acquire);
+    last != 0 && mono_ms().saturating_sub(last) < WORKER_HEARTBEAT_FRESH_MS
+}
+
+/// 測試用：把心跳設成 `age` 之前（`None`＝沒有執行緒）。
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_worker_heartbeat_age_for_test(age: Option<std::time::Duration>) {
+    let value = age.map_or(0, |age| {
+        mono_ms().saturating_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+    });
+    WORKER_HEARTBEAT_MS.store(value, std::sync::atomic::Ordering::Release);
+}
+
+fn sampler_state_guard(
+    lock: &Mutex<SamplerTickState>,
+    try_lock: bool,
+) -> Option<std::sync::MutexGuard<'_, SamplerTickState>> {
+    if try_lock {
+        match lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        }
+    } else {
+        Some(
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+/// 節流：沒取樣過、時間倒退（`now < last`，時鐘回跳）或距上次 ≥ 2 秒都算到期。
+fn sample_due(last: Option<u64>, now_unix: u64) -> bool {
+    last.map_or(true, |last| {
+        now_unix < last || now_unix.saturating_sub(last) >= 2
+    })
+}
+
+/// `egress_sample_if_due` 的結果。
+enum SampleStep {
+    /// 真的取樣並寫入。
+    Sampled,
+    /// 沒到期、未啟用，或租約在取樣中途改變（這一批不寫、不消耗節流窗，下次輪詢立即重取）。
+    Skipped,
+    /// 拿不到共用狀態鎖（try-lock 失敗，通常是取樣執行緒正在取樣）。
+    LockBusy,
+}
+
+/// 外連取樣的共同本體：以 `SAMPLER_STATE` 做 2 秒節流（同一個窗內只寫一批）。寫入等待有上限
+/// [`SAMPLER_WRITE_WAIT`]。不做任何包絡、claim、job 動作。
+fn egress_sample_if_due(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_net_dir: &Path,
+    now_unix: u64,
+    try_lock: bool,
+) -> Result<SampleStep, StoreError> {
+    if !config.egress_sampling {
+        return Ok(SampleStep::Skipped);
+    }
+    let state = SAMPLER_STATE.get_or_init(|| Mutex::new(SamplerTickState::default()));
+    let Some(mut guard) = sampler_state_guard(state, try_lock) else {
+        return Ok(SampleStep::LockBusy);
+    };
+    if !sample_due(guard.last_sample_unix, now_unix) {
+        return Ok(SampleStep::Skipped);
+    }
+    let previous = guard.last_sample_unix;
+    guard.last_sample_unix = Some(now_unix);
+    match sample_proc_net_dir_checked(
+        connection,
+        proc_net_dir,
+        now_unix.saturating_mul(1000),
+        SAMPLER_WRITE_WAIT,
+    )? {
+        Some(_) => Ok(SampleStep::Sampled),
+        None => {
+            guard.last_sample_unix = previous;
+            Ok(SampleStep::Skipped)
         }
     }
+}
 
-    // (2) witness scan：距上次 ≥ 60 秒呼叫 witness_scan_once（若函式存在；WP5 未合併故保留擴充點）
-    // Envelope observation is driven by `sampler_tick` after egress sampling.
+/// tick 側專用的節流狀態（只有 tick 側使用，不經 `SAMPLER_STATE`）：上次接手取樣的 unix 秒。
+static TICK_TAKEOVER_LAST: Mutex<Option<u64>> = Mutex::new(None);
+
+/// 接手路徑：worker 心跳已過期、而且共用狀態鎖被（卡住的）worker 持有時，tick 側不經共用鎖直接取樣。
+/// 節流用 tick 側自己的狀態（距上次接手 ≥ 2 秒或時間倒退才取）；寫入仍是 300 ms 有界寫入與租約 L1／L2 重驗。
+///
+/// 取捨（owner 裁決）：卡住的 worker 之後若恢復並提交它那一批，同一個 2 秒窗可能出現兩批（重複列）。
+/// 這只發生在 worker 持鎖卡住超過 5 秒的異常情況；重複列不影響 job 歸屬與判定。刻意不把讀取移出共用鎖、
+/// 也不引入世代或占用期限機制。
+fn egress_takeover_sample(
+    connection: &Connection,
+    proc_net_dir: &Path,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    let mut last = TICK_TAKEOVER_LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !sample_due(*last, now_unix) {
+        return Ok(false);
+    }
+    let previous = *last;
+    *last = Some(now_unix);
+    match sample_proc_net_dir_checked(
+        connection,
+        proc_net_dir,
+        now_unix.saturating_mul(1000),
+        SAMPLER_WRITE_WAIT,
+    )? {
+        Some(_) => Ok(true),
+        None => {
+            *last = previous;
+            Ok(false)
+        }
+    }
+}
+
+/// Core tick 側的外連取樣：取樣執行緒存活（心跳在 5 秒內）時完全不取樣；否則（沒有執行緒、卡住、
+/// panic 後等待重啟、非 linux）才取樣。先 try-lock 共用狀態；心跳已過期而鎖仍被持有（worker 持鎖卡住）時
+/// 走 [`egress_takeover_sample`]，不會因為共用鎖而停採。寫入等待與執行緒相同（300 ms）。
+pub fn egress_sampler_tick_with_dir(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_net_dir: &Path,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    if worker_alive() {
+        return Ok(false);
+    }
+    match egress_sample_if_due(connection, config, proc_net_dir, now_unix, true)? {
+        SampleStep::Sampled => Ok(true),
+        SampleStep::Skipped => Ok(false),
+        SampleStep::LockBusy => {
+            if !config.egress_sampling || worker_alive() {
+                return Ok(false);
+            }
+            egress_takeover_sample(connection, proc_net_dir, now_unix)
+        }
+    }
+}
+
+/// 取樣執行緒用的「只做外連取樣」入口：阻塞取得狀態鎖。不含包絡觀測，
+/// 也不會改 claim／job／包絡／暫停／witness 設定。
+#[cfg(target_os = "linux")]
+pub(crate) fn egress_sampler_worker_tick(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_net_dir: &Path,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    Ok(matches!(
+        egress_sample_if_due(connection, config, proc_net_dir, now_unix, false)?,
+        SampleStep::Sampled
+    ))
 }
 
 /// §13.4「取樣器」：daemon 主迴圈單行呼叫（WP8 實作）。
@@ -220,6 +474,26 @@ pub fn sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u6
                 eprintln!("Trial envelope observation failed: {error}");
             }
         }
+    }
+}
+
+/// 取樣錯誤寫 stderr；同一種訊息每 60 秒最多一次。
+pub(crate) fn report_sampler_error(error: &StoreError) {
+    static LAST_ERRORS: Mutex<BTreeMap<String, std::time::Instant>> = Mutex::new(BTreeMap::new());
+    let Ok(mut last) = LAST_ERRORS.lock() else {
+        return;
+    };
+    let message = error.to_string();
+    let now = std::time::Instant::now();
+    let due = last.get(&message).map_or(true, |at| {
+        now.duration_since(*at) >= std::time::Duration::from_secs(60)
+    });
+    if due {
+        if last.len() >= 32 {
+            last.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(60));
+        }
+        eprintln!("Egress sampler failed: {message}");
+        last.insert(message, now);
     }
 }
 

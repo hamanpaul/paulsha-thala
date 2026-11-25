@@ -123,7 +123,7 @@ pub fn run_core(
 /// Longest time a stop request may go unnoticed while the tick loop sleeps.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-fn run_loop(
+pub(crate) fn run_loop(
     config: DaemonConfig,
     runtime_instance_id: String,
     isolation: JobIsolation,
@@ -140,6 +140,10 @@ fn run_loop(
     let mut discovery_work = CoreDiscoveryWork::default();
     let mut target_tips = TargetTipWatch::default();
     let mut witness_pacer = WitnessScanPacer::default();
+    // 外連取樣執行緒（規格 S-07）：不受 tick 耗時影響，每 2 秒取樣一次。任何離開 run_loop 的路徑
+    // （含 `?` 錯誤）都由 Drop 設定停止旗標並 join。
+    #[cfg(target_os = "linux")]
+    let mut sampler_worker = crate::sampler_worker::EgressSamplerWorker::start(&config);
 
     // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
     // startup has recorded the current runtime, without waiting for a new ReadyJob.
@@ -148,6 +152,8 @@ fn run_loop(
     m5_shadow_worker_lifecycle(&config);
 
     loop {
+        #[cfg(target_os = "linux")]
+        sampler_worker.supervise(&config);
         if stop_requested(&config.paths.state_dir) {
             break;
         }

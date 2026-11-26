@@ -1644,6 +1644,13 @@ fn dispatched(conn: &Connection, name: &str, repo: Option<&str>) -> (DispatchRec
         .is_none()
     {
         write::install_measurement_freeze(conn, &binding, 1).unwrap();
+        // R105-F6：凍結期間 launch 授權要求近期的包絡觀測（授權以真實時間判定）；補一列現在的觀測，
+        // 原有的歷史 launch 時間與 seq 端點設定不變。
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX_EPOCH")
+            .as_secs();
+        write::record_fresh_envelope_observation_for_test(conn, now).unwrap();
     }
     let (facts, budget) = install_scoped_bound(
         conn,

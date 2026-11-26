@@ -216,8 +216,8 @@ pub fn load_active_measurement_freeze(
 }
 
 /// R105-F6：本次 active 凍結最近寫入的一列非對照臂用量觀測的時間。以安裝序號界定本次凍結（觀測 id
-/// 的序號大於 `installed_seq`，與 resume 的高水位判定同一寫法）；依寫入順序取最後一列，而非最大時間，
-/// 牆鐘回跳後新寫的列才是準的。沒有 active 凍結或尚無觀測 → None。觀測寫列節流、resume 與 launch 新鮮度共用。
+/// 的序號大於 `installed_seq`，與 resume 的高水位判定同一寫法）；依寫入順序取最後一列（rowid：表不可改寫、
+/// 不可刪除，rowid 隨寫入遞增；從表尾往回找到第一列即停，不做全表排序），而非最大時間，牆鐘回跳後新寫的列才是準的。沒有 active 凍結或尚無觀測 → None。觀測寫列節流、resume 與 launch 新鮮度共用。
 pub fn latest_envelope_observation_unix(
     connection: &Connection,
 ) -> Result<Option<u64>, StoreError> {
@@ -227,7 +227,7 @@ pub fn latest_envelope_observation_unix(
              WHERE harness <> 'control_group'
                AND CAST(substr(observation_id, 5) AS INTEGER) >
                  (SELECT installed_seq FROM measurement_freezes WHERE active = 1)
-             ORDER BY CAST(substr(observation_id, 5) AS INTEGER) DESC LIMIT 1",
+             ORDER BY rowid DESC LIMIT 1",
             [],
             |row| row.get(0),
         )

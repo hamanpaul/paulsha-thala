@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 v8 隔離探針修正：列 peer 程序時，掃描途中結束而回 ESRCH 的程序視為已結束（不再誤記 probe_error 隔離事故）。
+
 - M5 v8 平行啟動修正：candidate commit 掃描略過缺物件的 ref 並涵蓋每個 worktree 的 HEAD；candidate ref 尚未建立時 launcher 只等待、不累計三次上限；launch gate 關閉時不準備 worktree。
 
 - M5 v8 補充修正：GC 讀回結束時還原共用物件權限，`upgrade-image`／`rollback-image` 在停止容器前先正規化（否則 GC 之後 daemon 無法再啟動）；pair-run 的本機 source 覆寫接受路徑含 `@` 的既存目錄（Thala job 的暫存目錄即含 `@`，原本讓 unit gate 在 RC 基線上必然失敗）。

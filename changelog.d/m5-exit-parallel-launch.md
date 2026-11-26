@@ -1,1 +1,2 @@
 - 修正平行 claim 會讓依賴 candidate 的 job 永遠停在 Ready：Core 找 candidate commit 時略過 tip 物件不存在的 ref（另一個 builder 在自己物件目錄的提交不再讓 `rev-list --all` 整體失敗），掃描範圍與 `rev-list --all` 相同、包含每個 linked worktree 的 HEAD（detached job worktree 上的提交仍找得到）；launcher 把「candidate ref 尚未建立」視為等待而非準備失敗，不再因三次上限永久停止；launch gate 關閉時不再每輪準備 worktree 又搬進 isolation。
+- 修正平行窗中隔離探針偶發失敗而卡住 claim：列 peer 程序時，掃描途中結束的程序回 ESRCH 也視為已結束而略過（原本只略過 ENOENT，誤記成 probe_error 隔離事故、需 owner 裁決）。

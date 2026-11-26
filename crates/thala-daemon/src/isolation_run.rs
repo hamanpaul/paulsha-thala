@@ -785,15 +785,35 @@ fn claim_of(connection: &Connection, job: &JobRef) -> io::Result<String> {
 /// 掃描 `proc_root` 下任一 UID 欄（real／effective／saved／fs）等於 `uid` 的程序。
 /// 程序於掃描途中結束屬正常（略過）；status 格式不合則拒絕（fail-closed）。
 fn proc_pids_with_uid(proc_root: &Path, uid: u32) -> io::Result<Vec<u32>> {
+    proc_pids_with_uid_reading(proc_root, uid, |path| fs::read_to_string(path))
+}
+
+/// R105-F5：程序在列出目錄之後、讀 `status` 之前結束時，核心回 `ENOENT` 或 `ESRCH`（os error 3）；
+/// 兩者都是「程序已結束」，與 `release.rs` 的 `proc_entry_disappeared` 同一判定。其他錯誤（如 EACCES）
+/// 仍 fail-closed。只漏判 ESRCH 時，平行窗的短命程序會讓探針組建失敗、記成隔離事故而卡住 claim。
+fn proc_entry_vanished(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// 同 [`proc_pids_with_uid`]；`read_status` 可注入（測試以它模擬掃描途中結束的程序回 ESRCH）。
+fn proc_pids_with_uid_reading(
+    proc_root: &Path,
+    uid: u32,
+    read_status: impl Fn(&Path) -> io::Result<String>,
+) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in fs::read_dir(proc_root)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if proc_entry_vanished(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let text = match fs::read_to_string(entry.path().join("status")) {
+        let text = match read_status(&entry.path().join("status")) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if proc_entry_vanished(&error) => continue,
             Err(error) => return Err(error),
         };
         let line = text
@@ -1110,6 +1130,59 @@ pub(crate) mod tests {
 
     const GOOD_OUTPUT: &str = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
     const FIXTURE_RUNTIME_INSTANCE_ID: &str = "runtime-1";
+
+    /// R105-F5：掃描途中結束的程序（status 讀取回 ESRCH 或 ENOENT）略過，不讓探針組建失敗；
+    /// 其他讀取錯誤（EACCES）仍 fail-closed。真實 /proc 只在極短的競態窗回 ESRCH，故以注入的讀取函式重現。
+    #[test]
+    fn r105_f5_proc_scan_skips_processes_that_exit_mid_scan_but_keeps_other_errors() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let proc_root = root.path().join("proc");
+        for pid in [4242u32, 4243, 4244, 4245] {
+            fs::create_dir_all(proc_root.join(pid.to_string())).expect("pid dir");
+        }
+        fs::create_dir_all(proc_root.join("self")).expect("non-pid entry");
+        let uid = 39998u32;
+        let read = |fail_4245: i32| {
+            move |path: &Path| -> io::Result<String> {
+                let pid = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .expect("pid component");
+                match pid {
+                    "4242" => Ok(format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")),
+                    "4243" => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+                    "4244" => Err(io::Error::from(io::ErrorKind::NotFound)),
+                    "4245" if fail_4245 == 0 => {
+                        Ok("Name:\tx\nUid:\t1000\t1000\t1000\t1000\n".into())
+                    }
+                    "4245" => Err(io::Error::from_raw_os_error(fail_4245)),
+                    other => panic!("unexpected status read for {other}"),
+                }
+            }
+        };
+
+        let pids =
+            proc_pids_with_uid_reading(&proc_root, uid, read(0)).expect("ESRCH／ENOENT 應略過");
+        assert_eq!(pids, vec![4242], "只列入 UID 相符且仍存在的程序");
+
+        let error = proc_pids_with_uid_reading(&proc_root, uid, read(libc::EACCES))
+            .expect_err("EACCES 不是程序已結束，必須 fail-closed");
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+
+        assert!(proc_entry_vanished(&io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(proc_entry_vanished(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(!proc_entry_vanished(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!proc_entry_vanished(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
 
     pub(crate) fn fake_probe(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-probe");

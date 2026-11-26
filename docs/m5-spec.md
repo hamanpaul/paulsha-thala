@@ -6808,6 +6808,10 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - (2) 依賴 candidate 的 job 可以在 Core 建立 ref 之前 dispatch（M2 規格），但 launcher 把「ref 尚未建立」計入 worktree 準備的三次上限（行程內計數、沒有時間重設），三次後永久停止解析，ref 建好之後同一個 attempt 也不再嘗試，只有重啟 daemon 才恢復。修正：store 中該 candidate 完全沒有 ref 紀錄時視為等待，照常寫 doctor、不啟動、不計入上限；已回收的 ref、Git 中不存在的 ref 或 Git 錯誤仍計入（M3 的上限語意不變）。
   - (3) launch gate 關閉（Drain 等，IntakeClosed 除外）時，已 dispatch 的 Ready job 仍會被準備 worktree／家目錄，到 begin_launch 才被拒並整批搬進 isolation，每輪重來（彩排 2 分鐘累積 60 個 launch-abandoned 目錄／job）；準備中的 worktree 為 root:root 2750，Core 讀不到，使 `doctor --strict` 失敗（該次同 image 的 upgrade-image 因此停在 doctor）。修正：launcher 在準備任何目錄之前先查 launch gate，關閉時本輪不啟動；begin_launch 交易內的 recheck 仍保留為競態防線。
   - 影響：X4 平行窗（#13 與三張 coverage 同時進行）與多 claim 平行開發；單張依序時只要同一時間沒有其他已提交的 builder 就不會遇到 (1)。子 claim 輸出的 ref 解析（resolve_child_outputs）未改，列已知限制。
+- **V8-PROBE（隔離探針的程序掃描；§9.1 第 2 點）**：r105 彩排 X4 平行窗中，s9 coverage 的 gate-hygiene job 在 BeforeAgent 組建探針輸入時失敗，記成隔離事故（`probe_error`：探針輸入無法編碼：No such process (os error 3)），claim 受阻等 owner 裁決。
+  - 原因：列 peer UID 程序時，程序在列出 `/proc` 之後、讀 `/proc/<pid>/status` 之前結束，核心回 `ESRCH`；原實作只把 `ENOENT` 當成「程序已結束」略過，`ESRCH` 被當成探針輸入錯誤。並行越多（X4 窗、平行 gates 的短命程序）越容易發生；不是隔離失效。
+  - 修正：`ENOENT` 與 `ESRCH` 都視為程序已結束而略過（與 `release.rs` 的 `proc_entry_disappeared` 同一判定），其他讀取錯誤（如 `EACCES`）與 status 格式不合仍 fail-closed。
+  - 影響：修正前每次發生都需要 owner 以 `trial isolation resolve` 裁決（記一次介入）；修正後同一情況不產生事故。
 - **V8-X7（X7 重工方向；§9.9）**：`rework_rounds` 的方向原為「越多越好」，改為越少越好。
 - **owner 裁決（2026-11-25）**：
   - 題目同樣 11 張；原本使用 `copilot/mai-code-1.1-flash` 的 5 張（#8、#14、#19、#20、#44）改用 `claude/claude-haiku-5-5` builder，copilot 只保留在 1 張 coverage 以取得路由證據；route_version 維持 `full`。

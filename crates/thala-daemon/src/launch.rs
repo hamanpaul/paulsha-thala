@@ -2150,7 +2150,11 @@ fn checkout_for_job(
         return Err(if ever_recorded {
             CheckoutError::Failed(no_live_ref)
         } else {
-            CheckoutError::AwaitingRef(no_live_ref)
+            // 若 plan 不要求或授權不允許 CreateCandidateRef，Core 不會建立 ref，這個 job 會一直等待；
+            // detail 明說是等待，讓 doctor 讀者知道要查 Core 端而不是 worktree。
+            CheckoutError::AwaitingRef(format!(
+                "{no_live_ref}（等待 Core 建立 candidate ref；不計入準備失敗上限）"
+            ))
         });
     };
     let unresolved = |reason: String| {

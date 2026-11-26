@@ -80,16 +80,24 @@ impl GitCli {
         if output.status.success() {
             Ok(output)
         } else {
-            let mut error = self.command_error(args, &output.stderr);
-            // R102-F20: keep the exit status in the message (a signal death has no code).
-            if let GitCliError::Command { command, .. } = &mut error {
-                match output.status.code() {
-                    Some(code) => command.push_str(&format!(" (exit status {code})")),
-                    None => command.push_str(" (terminated by signal)"),
-                }
-            }
-            Err(error)
+            Err(self.status_error(args, &output))
         }
+    }
+
+    /// R102-F20: a failed command keeps its exit status in the message (a signal death has no code).
+    fn status_error<I, S>(&self, args: I, output: &Output) -> GitCliError
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut error = self.command_error(args, &output.stderr);
+        if let GitCliError::Command { command, .. } = &mut error {
+            match output.status.code() {
+                Some(code) => command.push_str(&format!(" (exit status {code})")),
+                None => command.push_str(" (terminated by signal)"),
+            }
+        }
+        error
     }
 
     /// Run a Git command with a caller supplied deadline.
@@ -340,7 +348,7 @@ impl GitCli {
         ];
         let output = self.run_input(args.iter(), input.as_bytes())?;
         if !output.status.success() {
-            return Err(self.command_error(args.iter(), &output.stderr));
+            return Err(self.status_error(args.iter(), &output));
         }
         crate::identity::output_text(output.stdout, "rev-list reachable from existing refs")
     }

@@ -181,3 +181,32 @@ fn m5_r102_f20_checked_lookup_reports_a_failed_git_subprocess() {
     // M1 方法維持舊語意：失敗與查無都是 None。
     assert_eq!(fixture.cli.commit_of_candidate(&identity), None);
 }
+
+/// M5 v8（V8-LAUNCH）：candidate 掃描改為 for-each-ref＋`rev-list --ignore-missing --stdin`。只讓 rev-list
+/// 那一步失敗時，錯誤仍要帶實際命令、stderr 與退出碼（R102-F20 的錯誤語意），不能變成「找不到」。
+#[test]
+fn m5_v8_checked_lookup_reports_a_failed_rev_list_after_ref_listing() {
+    let mut fixture = RepoFixture::init(false);
+    let (identity, _) = candidate(&fixture);
+    let real = fixture.cli.git_bin.clone();
+    let wrapper = fixture.dir.path().join("rev-list-failing-git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = --ignore-missing ]; then echo 'fatal: simulated rev-list failure' >&2; exit 128; fi; done\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.cli.git_bin = wrapper;
+    let error = fixture
+        .cli
+        .commit_of_candidate_checked(&identity)
+        .expect_err("a failing rev-list is a query error, not 'not found'");
+    assert!(error.contains("rev-list --all"), "{error}");
+    assert!(error.contains("--ignore-missing"), "{error}");
+    assert!(error.contains("simulated rev-list failure"), "{error}");
+    assert!(error.contains("exit status 128"), "{error}");
+    assert_eq!(fixture.cli.commit_of_candidate(&identity), None);
+}

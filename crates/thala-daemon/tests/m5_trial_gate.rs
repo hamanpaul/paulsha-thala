@@ -10617,43 +10617,132 @@ fn r101_f5_resume_failure_gate_counts_in_status_fail_closed_count() {
     );
 }
 
-fn r105_f6_busy() -> thala_store::connection::StoreError {
-    thala_store::connection::StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error {
-            code: rusqlite::ErrorCode::DatabaseBusy,
-            extended_code: rusqlite::ffi::SQLITE_BUSY,
-        },
-        None,
-    ))
+/// R105-F6：凍結期間 launch 授權要求本次凍結最近一次用量觀測 ≤600 秒（尚無觀測時以安裝時間判定）；
+/// 對照臂列不算數；牆鐘回跳超過 60 秒（最近一列在未來）也不授權。兩個授權交易與 N-17 入口共用
+/// `launch_permitted`。
+#[test]
+fn m5_r105_f6_launch_authorization_requires_a_fresh_envelope_observation() {
+    let (mut conn, _freeze, claim) = envelope_site(); // 凍結安裝於 unix 500，遠早於現在
+    for name in ["job-r105-a", "job-r105-b"] {
+        trial_job(
+            &conn,
+            &claim,
+            name,
+            ("claude", "claude-haiku-5-5", None),
+            0,
+            "ready",
+        );
+    }
+    let job = |name: &str| JobRef {
+        job: JobId::from(name),
+        attempt: 1,
+    };
+    let now = unix_now();
+    let permitted = |conn: &Connection| thala_store::facts::launch_permitted(conn, now).unwrap();
+
+    assert!(!permitted(&conn), "尚無觀測且安裝時間太舊 → 不授權");
+    assert!(!thala_store::write::begin_launch(
+        &conn,
+        &job("job-r105-a"),
+        thala_domain::job::JobIsolation::UidSeparated
+    )
+    .unwrap());
+    assert!(!thala_store::write::begin_launch_with_uid_pool(
+        &conn,
+        &job("job-r105-b"),
+        thala_domain::job::JobIsolation::UidSeparated,
+        &[(24_000, 24_099)],
+    )
+    .unwrap());
+
+    thala_store::write::record_control_group_report(&mut conn, 0, EnvelopeCondition::Within, now)
+        .unwrap();
+    assert!(!permitted(&conn), "對照臂列不算用量觀測");
+
+    thala_store::write::record_fresh_envelope_observation_for_test(&conn, now - 601).unwrap();
+    assert!(!permitted(&conn), "最近一列 601 秒前 → 不授權");
+
+    thala_store::write::record_fresh_envelope_observation_for_test(&conn, now).unwrap();
+    assert!(
+        permitted(&conn),
+        "新鮮觀測 → 授權（成功 launch 的路徑由補上觀測的既有 launch 測試涵蓋）"
+    );
+
+    thala_store::write::record_fresh_envelope_observation_for_test(&conn, now + 61).unwrap();
+    assert!(
+        !permitted(&conn),
+        "最近一列在未來超過 60 秒（牆鐘回跳）→ 不授權"
+    );
+    thala_store::write::record_fresh_envelope_observation_for_test(&conn, now).unwrap();
+    assert!(permitted(&conn), "回跳後寫入真實時間的一列 → 恢復授權");
+
+    // 沒有 active 凍結時不受影響。
+    let plain = open_in_memory().unwrap();
+    assert!(thala_store::facts::launch_permitted(&plain, now).unwrap());
 }
 
-/// R105-F6：X4 平行窗中包絡 tick 遇到真實寫鎖競爭。BUSY／LOCKED 必須原樣回到 tick（不被轉成其他錯誤）；
-/// 距上次成功的時間在操作結束後量測（含等待寫鎖的約 120 秒），仍在容忍上限內 → 不關 intake／派工、不設屏障；
-/// 鎖釋放後下一輪恢復。
+/// R105-F6：舊凍結（安裝序號之前）留下的觀測不算本次凍結的新鮮度依據。
 #[test]
-fn m5_r105_f6_daemon_tick_lock_contention_within_tolerance_keeps_dispatch_open() {
-    use std::sync::Mutex;
-    use thala_daemon::cli_m5::trial_envelope::{
-        daemon_envelope_tick_with_state, envelope_fail_closed_marker,
-    };
+fn m5_r105_f6_observations_before_the_active_freeze_do_not_count() {
+    let conn = open_in_memory().unwrap();
+    let now = unix_now();
+    thala_store::write::record_fresh_envelope_observation_for_test(&conn, now).unwrap();
+    let repo = ClaimFactsBuilder::new("cov-root")
+        .build()
+        .claim
+        .repo
+        .to_string();
+    lane_freeze(&conn, &repo); // 安裝於 unix 500
+    assert_eq!(
+        thala_store::facts::latest_envelope_observation_unix(&conn).unwrap(),
+        None,
+        "安裝前的列不屬本次凍結"
+    );
+    assert!(!thala_store::facts::launch_permitted(&conn, now).unwrap());
+}
+
+/// R105-F6：牆鐘回跳超過 60 秒時，下一次觀測立即寫列，最近一列回到真實時間。
+#[test]
+fn m5_r105_f6_clock_regression_makes_the_next_observation_due() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
     let site = no_copilot_exhaustion_site();
     submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
     let conn = site_connection(&site);
-    let last_ok = Mutex::new(None);
-    let marker = envelope_fail_closed_marker(&site.config);
+    let t0 = unix_now();
+    seed_control_report(&site, t0 - 120);
+    daemon_envelope_tick(&conn, &site.config, t0).expect("tick");
+    assert_eq!(
+        thala_store::facts::latest_envelope_observation_unix(&conn).unwrap(),
+        Some(t0)
+    );
+    daemon_envelope_tick(&conn, &site.config, t0 - 61).expect("tick after clock regression");
+    assert_eq!(
+        thala_store::facts::latest_envelope_observation_unix(&conn).unwrap(),
+        Some(t0 - 61),
+        "回跳超過容差必須立即寫列"
+    );
+    assert!(!intake_closed(&conn));
+}
+
+/// R105-F6：X4 平行窗中包絡 tick 遇到真實寫鎖競爭。BUSY／LOCKED 必須原樣回到 tick（不被轉成其他錯誤），
+/// 且不關 intake／派工；鎖釋放後下一輪恢復。
+#[test]
+fn m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open() {
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
+    let site = no_copilot_exhaustion_site();
+    submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
     let t0 = unix_now();
     seed_control_report(&site, t0);
-    daemon_envelope_tick_with_state(&conn, &site.config, t0, &last_ok, &marker)
-        .expect("first tick");
-    assert!(!intake_closed(&conn));
+    daemon_envelope_tick(&conn, &site.config, t0).expect("first tick");
 
-    // t0+301 觀測列到期要寫入；另一條連線持有寫鎖（寫入路徑在 120 秒停滯期限後才回 BUSY，本測試約需 2 分鐘）。
+    // t0+301 觀測列到期要寫入；另一條連線持有寫鎖（寫入路徑等到停滯期限才回 BUSY，本測試約需 2 分鐘）。
     let holder = Connection::open(&site.config.paths.state_db).expect("holder connection");
     holder
         .execute_batch("BEGIN IMMEDIATE")
         .expect("hold the SQLite write lock");
-    let error = daemon_envelope_tick_with_state(&conn, &site.config, t0 + 301, &last_ok, &marker)
-        .expect_err("寫鎖被佔用時 tick 失敗");
+    let error =
+        daemon_envelope_tick(&conn, &site.config, t0 + 301).expect_err("寫鎖被佔用時 tick 失敗");
     holder
         .execute_batch("ROLLBACK")
         .expect("release the write lock");
@@ -10661,82 +10750,9 @@ fn m5_r105_f6_daemon_tick_lock_contention_within_tolerance_keeps_dispatch_open()
         error.is_busy_or_locked(),
         "真實寫鎖競爭必須以 BUSY／LOCKED 回到 tick：{error}"
     );
-    assert!(!marker.exists(), "容忍上限內不得建屏障檔");
-    assert!(!intake_closed(&conn), "容忍上限內不得關 intake");
+    assert!(!intake_closed(&conn), "寫鎖競爭不得關 intake");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 
-    daemon_envelope_tick_with_state(&conn, &site.config, t0 + 302, &last_ok, &marker)
-        .expect("鎖釋放後恢復");
+    daemon_envelope_tick(&conn, &site.config, t0 + 302).expect("鎖釋放後恢復");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
-}
-
-/// R105-F6：寫鎖競爭的容忍有上限，且關閘一定持久化。本行程從未成功 → fail-closed；上限內不關閘；
-/// 超過上限 → 關 intake 與派工（I-ENV）；先前寫不進的關閘（屏障檔仍在）在下一輪（即使 tick 成功）補寫。
-/// 以合成 BUSY 驗證。
-#[test]
-fn m5_r105_f6_lock_contention_beyond_tolerance_fails_closed() {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    use thala_daemon::cli_m5::trial_envelope::{
-        daemon_envelope_tick_with_state, envelope_fail_closed_marker, settle_daemon_tick_for_test,
-    };
-    let t0 = unix_now();
-    let long = Duration::from_secs(3_600);
-    let fresh_site = || {
-        let site = no_copilot_exhaustion_site();
-        submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
-        seed_control_report(&site, t0);
-        site
-    };
-
-    // 從未成功過。
-    let site = fresh_site();
-    let conn = site_connection(&site);
-    let marker = envelope_fail_closed_marker(&site.config);
-    settle_daemon_tick_for_test(&conn, &Mutex::new(None), &marker, long, Err(r105_f6_busy()))
-        .expect_err("busy");
-    assert!(
-        intake_closed(&conn),
-        "本行程從未成功過，寫鎖競爭必須 fail-closed"
-    );
-    assert!(!marker.exists(), "gate 已持久化即刪除屏障檔");
-
-    // 上限內／超過上限。
-    let site = fresh_site();
-    let conn = site_connection(&site);
-    let (last_ok, marker) = (Mutex::new(None), envelope_fail_closed_marker(&site.config));
-    daemon_envelope_tick_with_state(&conn, &site.config, t0, &last_ok, &marker)
-        .expect("successful tick");
-    settle_daemon_tick_for_test(&conn, &last_ok, &marker, long, Err(r105_f6_busy()))
-        .expect_err("busy");
-    assert!(!intake_closed(&conn), "上限內不關閘");
-    assert!(!marker.exists(), "上限內不得建屏障檔");
-    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
-    settle_daemon_tick_for_test(
-        &conn,
-        &last_ok,
-        &marker,
-        Duration::ZERO,
-        Err(r105_f6_busy()),
-    )
-    .expect_err("busy");
-    assert!(intake_closed(&conn), "超過上限必須 fail-closed");
-    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
-    assert!(!marker.exists(), "gate 已持久化即刪除屏障檔");
-
-    // 先前寫不進的關閘（屏障檔仍在）：下一輪即使 tick 成功也先補寫 gate。
-    let site = fresh_site();
-    let conn = site_connection(&site);
-    let marker = envelope_fail_closed_marker(&site.config);
-    std::fs::write(&marker, b"{}").expect("先前留下的屏障檔");
-    settle_daemon_tick_for_test(
-        &conn,
-        &Mutex::new(Some(Instant::now())),
-        &marker,
-        long,
-        Ok(()),
-    )
-    .expect("gate 補寫成功");
-    assert!(intake_closed(&conn), "待持久化的關閘必須補寫");
-    assert!(!marker.exists());
 }

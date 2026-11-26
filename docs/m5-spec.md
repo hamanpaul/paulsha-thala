@@ -4938,7 +4938,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 | I-RTN | r3（finding 5）：`mutation_audit` 只能刪除已被 rollup 涵蓋的範圍；rollup 只涵蓋全部成對、不含最大 audit_id、不重疊、筆數相符且無 active 凍結時的範圍；0006 不使用 SQL 牆鐘 | 觸發器 ABORT；lint | SQL＋store | F-MUT9、F-MIG1 |
 | I-WSD | r2：每個 job 的 `AgentExited` 與 `BeforeHarvest` worktree 摘要相同；缺任一＝不同 | `WorktreeChanged` → doctor＋自動 BreakGlass(DirectWorkspace)＋job 標 suspect | daemon＋report | F-WSD1 |
 | I-OPS | r2：已簽收的 ops 行 hash 不變 | `OpsReceiptMismatch` → 阻擋定稿 | report | F-OPS1 |
-| I-ENV | 包絡越線 → `Suspended`；暫停中 intake 關、不派新 job；恢復不得放寬包絡 | 自動暫停；用量讀取／驗證失敗、換算基準缺漏或對照臂回報逾 1200 秒 → 關 intake 與派工閘門（實作期修訂，見 §4.15a WP4）；SQLite 寫鎖競爭（BUSY／LOCKED）不算讀取失敗：daemon 包絡 tick 距上次成功超過 300 秒（或本行程從未成功）才關閘，對照臂回報失敗則由 1200 秒期限關閘（V8-ENVLOCK） | daemon | F-ENV2、F-ENV3 |
+| I-ENV | 包絡越線 → `Suspended`；暫停中 intake 關、不派新 job；恢復不得放寬包絡 | 自動暫停；用量讀取／驗證失敗、換算基準缺漏或對照臂回報逾 1200 秒 → 關 intake 與派工閘門（實作期修訂，見 §4.15a WP4）；SQLite 寫鎖競爭（BUSY／LOCKED）不算讀取失敗、不關閘；凍結期間 launch 授權須確認本次凍結最近一次用量觀測 ≤600 秒，否則暫停 launch、觀測恢復即自動恢復（V8-ENVLOCK） | daemon | F-ENV2、F-ENV3 |
 | I-CC1 | 實際並行上限＝min（設定，**所有 active claim 授權的最小值**，r2），含 per_provider；store、domain、next_step 三處一致 | 任一處超限即不派工 | domain＋store | F-LIM1～F-LIM3、F-LIM6、F-LIM7 |
 | I-CC2 | 同一 reservation 最多一筆 Settle；Σ 不超 limit（跨重啟） | 稽核非空即 X4 未交付 | store 查詢 | F-RSV3、F-RSV4 |
 | I-ISO | 每個真 job 都有兩個 checkpoint 的探針列、`leaked` 為空、`residue_found==0`、前後一致；缺探針＝`Missing`；結果只經 pipe（r2） | job 標 suspect、claim blocked、視窗失效 | daemon＋report | F-ISO1～F-ISO6、F-ISO9、F-ISO10 |
@@ -6813,10 +6813,13 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - 修正：`ENOENT` 與 `ESRCH` 都視為程序已結束而略過（與 `release.rs` 的 `proc_entry_disappeared` 同一判定），其他讀取錯誤（如 `EACCES`）與 status 格式不合仍 fail-closed。租約 UID 掃描（`uid_lease` 的 `scan_proc_uids_at`，launch 準備與回收時使用）有同一競態，一併套用；修正前它會把 launch 準備記成 `lease_unsafe`（需 owner 裁決）或中斷當輪回收。
   - peer 路徑的 root stat（`exists_in_root_view`）：原本任何錯誤都當成不存在，會悄悄把該 peer 排出比較分母。owner 裁決 T1 前一併修正：只有 `ENOENT`（`/proc/<pid>/…` 另含 `ESRCH`）才是不存在，其他錯誤（EACCES、EIO、ENOTDIR…）拒絕建立探針輸入（fail-closed，記成 probe_error 隔離事故）。
   - 影響：修正前 ESRCH 每次發生都需要 owner 裁決（記一次介入）；修正後同一情況不產生事故。peer 路徑的 stat：一般路徑只略過 `ENOENT`，`/proc/<pid>/…` 另略過 `ESRCH`，其餘 stat 錯誤記為 probe_error 隔離事故。
-- **V8-ENVLOCK（包絡 fail-closed 與 SQLite 寫鎖競爭；§9.6 第 4 點、I-ENV）**：r105 彩排 X4 平行窗中，`m5 watch` 每 30 秒送出的 `trial envelope status --control-group-stdin` 遇到 `database is locked`（寫入路徑等滿 120 秒停滯期限仍取不到寫鎖），依「用量讀取／驗證失敗 → 關閘」開了 intake_closed＋drain，4 張 claim 全部停止派工，需 `trial envelope resume` 才恢復。
-  - 觀察：彩排容器日誌的 `database is locked` 每小時 2～7 次（單張依序）、30～46 次（X4 窗；最後一小時與主機 gates 重疊）。
-  - 修正：寫鎖競爭（`StoreError::is_busy_or_locked`，與寫入路徑的 busy 重試同一判定）不算用量無法讀取或驗證——`close_gates_on_error` 與 `status` 的對照臂讀取遇到它時不關閘、回傳原錯誤，下一輪重試。上限：daemon 包絡 tick 距上次成功超過 `TRANSIENT_LOCK_TOLERANCE`（300 秒，等於觀測間隔），或本行程從未成功過，才關閘；期限以行程內單調時鐘在操作結束後量測（等待寫鎖的時間算在內，不受牆鐘回跳影響）。需要關閘時，Core 先在 state_dir 建立跨行程屏障檔 `envelope-fail-closed.pending`（包絡 tick 在 Core、launch 在 daemon，兩者不共用記憶體）；daemon 的 launcher 在準備任何 worktree 前檢查，屏障檔存在或無法確認時不啟動任何 job。gate 寫進 store 後才刪除屏障檔；屏障檔存在時每輪（含成功的 tick、Core 重啟後）先補寫 gate。對照臂回報持續失敗仍由 1200 秒期限關閘；其他錯誤照舊立即關閘。
-  - 已知限制：長時間持有寫鎖（120 秒內沒有任何其他提交）的來源未查明，列 M6 觀察。
+- **V8-ENVLOCK（包絡觀測、SQLite 寫鎖競爭與 launch 授權；§9.6 第 4 點、I-ENV）**：r105 彩排 X4 平行窗中，`m5 watch` 每 30 秒送出的 `trial envelope status --control-group-stdin` 回 `database is locked`，`close_gates_on_error` 依「用量讀取／驗證失敗 → 關閘」開了 intake_closed＋drain（`trial_envelope` 來源），4 張 claim 全部停止派工，需 `trial envelope resume` 才恢復。
+  - 觀察：彩排容器日誌的 `database is locked` 每小時 2～7 次（單張依序）、30～46 次（X4 窗；最後一小時與主機 gates 重疊）。佔鎖來源與當次等待時間未查明。
+  - 寫鎖競爭（`StoreError::is_busy_or_locked`，與寫入路徑的 busy 重試同一判定）不是用量無法讀取或驗證：包絡的任何路徑（`close_gates_on_error`、`status` 的對照臂讀取）遇到它都不關閘，只回傳錯誤、下一輪重試。其他錯誤照舊立即關閘。
+  - launch 授權的新鮮度不變式：凍結期間，daemon 管理的 job launch 授權（`begin_launch`、UID pool 版；launcher 每輪入口 N-17 共用 `facts::launch_permitted`）在同一寫入交易內、取得寫鎖之後，確認本次凍結最近寫入的一列非對照臂用量觀測距今不超過 600 秒（`ENVELOPE_OBSERVATION_STALE_SECS`＝2 個觀測間隔；尚無觀測時以安裝時間判定；比現在晚超過 60 秒視為牆鐘回跳、同樣不授權）；否則本次不授權。觀測恢復即自動恢復，不需 resume、不記介入。dispatch 建立 Ready job 不受影響。
+  - 觀測寫列節流（一般觀測與 resume 共用 `envelope_observation_due`）：以本次凍結（安裝序號之後）最近寫入的一列為準，滿 300 秒或牆鐘回跳超過 60 秒即寫列。
+  - 涵蓋：長時間寫鎖競爭、Core 停擺／長 tick／重啟、觀測持續失敗時的關閘寫入失敗（基準的既有缺口）。保證的是「每次 launch 授權前 600 秒內有成功的用量核算」。
+  - 已知限制：佔鎖來源未查明；非鎖錯誤 → 關閘也失敗 → 下一輪核算成功時，launch 恢復而不需 resume（與 32ec8be2 相同，盡力而為）；觀測寫入不覆核凍結，換凍結（J14）瞬間提交的舊凍結觀測會算進新凍結（基準的高水位同樣受影響，列 M6）；暫停 launch 期間沒有專屬運維訊息；pair-run 對照臂、直接的 job-wrapper 等不經授權交易的啟動方式不在保證範圍內。
 - **V8-X7（X7 重工方向；§9.9）**：`rework_rounds` 的方向原為「越多越好」，改為越少越好。
 - **owner 裁決（2026-11-25）**：
   - 題目同樣 11 張；原本使用 `copilot/mai-code-1.1-flash` 的 5 張（#8、#14、#19、#20、#44）改用 `claude/claude-haiku-5-5` builder，copilot 只保留在 1 張 coverage 以取得路由證據；route_version 維持 `full`。

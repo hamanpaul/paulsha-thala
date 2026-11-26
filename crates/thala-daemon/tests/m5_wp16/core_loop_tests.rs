@@ -735,6 +735,12 @@ mod dispatch_tests {
             };
             freeze.freeze_digest = freeze_digest(&freeze);
             write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+            // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。
+            write::record_fresh_envelope_observation_for_test(
+                connection,
+                crate::core_loop::unix_now(),
+            )
+            .unwrap();
             freeze.freeze_digest
         }
 
@@ -998,6 +1004,12 @@ mod dispatch_tests {
             };
             freeze.freeze_digest = freeze_digest(&freeze);
             write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+            // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。
+            write::record_fresh_envelope_observation_for_test(
+                connection,
+                crate::core_loop::unix_now(),
+            )
+            .unwrap();
             let lane = write::open_measurement_lane(
                 connection,
                 LaneKind::Coverage,

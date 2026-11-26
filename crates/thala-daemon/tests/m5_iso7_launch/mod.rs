@@ -479,6 +479,9 @@ impl Iso7 {
             now() - 1000,
         )
         .unwrap();
+        // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。
+        thala_store::write::record_fresh_envelope_observation_for_test(&self.connection, now())
+            .unwrap();
         let job = self.install(CLAIM_W).r#ref;
         self.connection
             .execute(

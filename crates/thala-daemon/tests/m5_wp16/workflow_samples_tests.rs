@@ -295,6 +295,9 @@ fn install_freeze(connection: &Connection, claim: &ClaimFacts, rc_fixture: &str)
     };
     freeze.freeze_digest = freeze_digest(&freeze);
     write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+    // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；本 fixture 不跑包絡 tick，補一列現在的觀測。
+    write::record_fresh_envelope_observation_for_test(connection, crate::core_loop::unix_now())
+        .unwrap();
 }
 
 fn tick(
@@ -1800,6 +1803,9 @@ mod wf5_r12_migration {
         };
         freeze.freeze_digest = freeze_digest(&freeze);
         write::install_measurement_freeze(connection, &freeze, 500).unwrap();
+        // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。
+        write::record_fresh_envelope_observation_for_test(connection, crate::core_loop::unix_now())
+            .unwrap();
         freeze
     }
 

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- M5 v8 包絡寫鎖競爭修正：包絡 tick 遇到 database is locked 時不立即關閘，距上次成功超過 300 秒才 fail-closed。
+- M5 v8 包絡寫鎖競爭修正：包絡觀測遇到 database is locked 時不關閘；凍結期間 launch 授權要求最近一次用量觀測不超過 600 秒，過期暫停 launch、恢復後自動繼續。
 
 - M5 v8 隔離探針與租約掃描修正：讀 /proc 時，掃描途中結束而回 ESRCH 的程序視為已結束（不再誤記 probe_error 隔離事故或 lease_unsafe）；peer 路徑的 root stat 只有確定不存在才排除，其他錯誤 fail-closed。
 

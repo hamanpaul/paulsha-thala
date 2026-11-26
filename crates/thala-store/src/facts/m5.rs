@@ -215,6 +215,62 @@ pub fn load_active_measurement_freeze(
     .transpose()
 }
 
+/// R105-F6：本次 active 凍結最近寫入的一列非對照臂用量觀測的時間。以安裝序號界定本次凍結（觀測 id
+/// 的序號大於 `installed_seq`，與 resume 的高水位判定同一寫法）；依寫入順序取最後一列，而非最大時間，
+/// 牆鐘回跳後新寫的列才是準的。沒有 active 凍結或尚無觀測 → None。觀測寫列節流、resume 與 launch 新鮮度共用。
+pub fn latest_envelope_observation_unix(
+    connection: &Connection,
+) -> Result<Option<u64>, StoreError> {
+    let observed: Option<i64> = connection
+        .query_row(
+            "SELECT observed_unix FROM envelope_observations
+             WHERE harness <> 'control_group'
+               AND CAST(substr(observation_id, 5) AS INTEGER) >
+                 (SELECT installed_seq FROM measurement_freezes WHERE active = 1)
+             ORDER BY CAST(substr(observation_id, 5) AS INTEGER) DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    observed
+        .map(|unix| unsigned(unix, "observed_unix"))
+        .transpose()
+}
+
+/// R105-F6：凍結期間 launch 授權的觀測新鮮度。沒有 active 凍結 → true；有凍結時以本次凍結最近一列觀測
+/// （尚無則用安裝時間）判定 [`thala_domain::trial::envelope_observation_stale`]。
+pub fn envelope_observation_fresh(
+    connection: &Connection,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    let installed: Option<i64> = connection
+        .query_row(
+            "SELECT installed_unix FROM measurement_freezes WHERE active = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(installed) = installed else {
+        return Ok(true);
+    };
+    let last = match latest_envelope_observation_unix(connection)? {
+        Some(observed) => observed,
+        None => unsigned(installed, "installed_unix")?,
+    };
+    Ok(!thala_domain::trial::envelope_observation_stale(
+        last, now_unix,
+    ))
+}
+
+/// launch 授權的單一判定（R105-F6）：dispatch gate 允許 launch，且凍結期間包絡觀測新鮮。
+/// launcher 每輪入口（N-17）與 store 的兩個 launch 授權交易共用。
+pub fn launch_permitted(connection: &Connection, now_unix: u64) -> Result<bool, StoreError> {
+    Ok(
+        thala_domain::release::launch_allowed(&crate::facts::load_dispatch_gates(connection)?)
+            && envelope_observation_fresh(connection, now_unix)?,
+    )
+}
+
 fn lane_from_row(fields: LaneFields) -> Result<MeasurementLaneRecord, StoreError> {
     let (lane_id, freeze, kind, reason, scenario, signoff, opened, closed) = fields;
     Ok(MeasurementLaneRecord {

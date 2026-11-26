@@ -206,14 +206,8 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     // M5 v8（N-17）：launch gate 關閉（Drain、DiskCritical 等，IntakeClosed 除外）時 begin_launch 一定拒絕。
     // 先在準備任何 worktree／家目錄之前確認，避免每輪準備後又整批搬進 isolation，以及準備中的 root
     // 2750 目錄讓 Core 的 `doctor --strict` 讀不到 worktree_root。交易內的 recheck 仍是競態防線。
-    if !thala_domain::release::launch_allowed(
-        &thala_store::facts::load_dispatch_gates(connection).map_err(store_io)?,
-    ) {
-        return Ok(Vec::new());
-    }
-    // R105-F6：包絡需要 fail-closed、但 intake／派工 gate 還沒寫進 store（例如關閘也遇到寫鎖）時，
-    // Core 建立的跨行程屏障檔同樣不 launch；gate 持久化後由上面的 launch_allowed 接手。
-    if crate::cli_m5::trial_envelope::envelope_fail_closed_pending(config) {
+    // R105-F6：與 store 的 launch 授權交易同一判定（gate＋凍結期間包絡觀測新鮮度）。
+    if !thala_store::facts::launch_permitted(connection, unix_now()).map_err(store_io)? {
         return Ok(Vec::new());
     }
     let jobs = thala_store::facts::load_launchable_jobs(connection).map_err(store_io)?;

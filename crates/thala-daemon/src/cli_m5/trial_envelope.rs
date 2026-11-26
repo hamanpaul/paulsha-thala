@@ -14,11 +14,7 @@
 //! `resume` 不接受修改凍結的參數；覆核凍結、span、狀態版本後，同交易重算用量並更新 span 與閘門。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
 use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
@@ -42,7 +38,7 @@ use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
 /// 觀測列的最短間隔（秒）：§9.6 第 4 點「每 5 分鐘」。
-pub const OBSERVATION_INTERVAL_SECS: u64 = 300;
+pub const OBSERVATION_INTERVAL_SECS: u64 = thala_domain::trial::ENVELOPE_OBSERVATION_INTERVAL_SECS;
 
 /// 暫停閘門（`IntakeClosed`／`Drain`）與暫停時段的來源標記。
 const GATE_ORIGIN: &str = "trial_envelope";
@@ -259,129 +255,8 @@ fn read_control_group_report(
     Ok(samples)
 }
 
-/// R105-F6：daemon 包絡 tick 遇到 SQLite 寫鎖競爭（BUSY／LOCKED）時可容忍的最長時間，以距上次成功的
-/// tick 計；等於觀測間隔（§9.6 第 4 點每 5 分鐘觀測一次）。超過上限，或本行程從未成功過，才 fail-closed。
-pub const TRANSIENT_LOCK_TOLERANCE: Duration = Duration::from_secs(OBSERVATION_INTERVAL_SECS);
-
-/// daemon 包絡 tick 上次成功的單調時刻（R105-F6；Core 行程內，None＝本行程尚未成功）。期限在操作結束後以
-/// `Instant` 判斷，等待寫鎖的時間算在內，也不受牆鐘回跳影響；Core 重啟即歸零（第一次寫鎖競爭就 fail-closed）。
-static DAEMON_TICK_LAST_OK: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// 跨行程的 launch 屏障檔（R105-F6）：包絡 tick 在 Core 執行，launch 在 daemon 執行，兩者不共用記憶體。
-/// 放在 state_dir（daemon 與 Core 共用、job 不可讀寫；core-stop 旗標同處）。需要 fail-closed 時 Core 建立，
-/// intake／派工 gate 寫進 store 後才刪除；Core 重啟後仍在，下一輪補寫 gate。
-pub const ENVELOPE_FAIL_CLOSED_MARKER: &str = "envelope-fail-closed.pending";
-
-/// 本部署的 launch 屏障檔路徑。
-pub fn envelope_fail_closed_marker(config: &DaemonConfig) -> PathBuf {
-    Path::new(&config.paths.state_dir).join(ENVELOPE_FAIL_CLOSED_MARKER)
-}
-
-/// launch 屏障（daemon 的 launcher 在準備任何 worktree 前呼叫）：屏障檔存在，或無法確認是否存在 → true。
-pub fn envelope_fail_closed_pending(config: &DaemonConfig) -> bool {
-    marker_present(&envelope_fail_closed_marker(config))
-}
-
-fn marker_present(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
-}
-
-fn write_marker(path: &Path) {
-    let record = serde_json::json!({ "reason": FAIL_CLOSED_REASON, "unix": now_unix() });
-    if let Err(error) = crate::envelope_io::write_json_atomic(path, &record) {
-        eprintln!("warn envelope fail-closed marker write failed: {error}");
-    }
-}
-
-fn remove_marker(path: &Path) {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("warn envelope fail-closed marker removal failed: {error}"),
-    }
-}
-
 /// daemon 週期性執行的試跑包絡自動觀測與暫停（規格 §9.6 第 4 點）。
 pub fn daemon_envelope_tick(
-    conn: &Connection,
-    config: &DaemonConfig,
-    now_unix: u64,
-) -> Result<Vec<EnvelopeUsageView>, StoreError> {
-    daemon_envelope_tick_with_state(
-        conn,
-        config,
-        now_unix,
-        &DAEMON_TICK_LAST_OK,
-        &envelope_fail_closed_marker(config),
-    )
-}
-
-/// 同 [`daemon_envelope_tick`]；上次成功時刻與屏障檔路徑可注入，測試以獨立狀態驗證容忍上限與屏障。
-pub fn daemon_envelope_tick_with_state(
-    conn: &Connection,
-    config: &DaemonConfig,
-    now_unix: u64,
-    last_ok: &Mutex<Option<Instant>>,
-    marker: &Path,
-) -> Result<Vec<EnvelopeUsageView>, StoreError> {
-    let result = daemon_envelope_tick_once(conn, config, now_unix);
-    settle_daemon_tick(conn, last_ok, marker, TRANSIENT_LOCK_TOLERANCE, result)
-}
-
-/// 依本次 tick 結果決定是否 fail-closed，並把關閘持久化：
-/// - 寫鎖競爭：距上次成功（操作結束後量測）不超過 `tolerance` 時只回傳原錯誤，下一輪重試；超過或從未成功 → 關閘。
-/// - 其他錯誤：一律關閘（[`close_gates_on_error`] 已試過一次，這裡確認寫入成功）。
-/// - 需要關閘時先建立屏障檔（跨行程擋 launch），gate 寫入成功才刪除；屏障檔存在時每一輪（含成功的 tick）
-///   都先補寫 gate。
-fn settle_daemon_tick<T>(
-    conn: &Connection,
-    last_ok: &Mutex<Option<Instant>>,
-    marker: &Path,
-    tolerance: Duration,
-    result: Result<T, StoreError>,
-) -> Result<T, StoreError> {
-    let now = Instant::now();
-    let must_close = match &result {
-        Ok(_) => false,
-        Err(error) if error.is_busy_or_locked() => {
-            let last = *last_ok.lock().unwrap_or_else(PoisonError::into_inner);
-            last.map_or(true, |last| now.saturating_duration_since(last) > tolerance)
-        }
-        Err(_) => true,
-    };
-    if must_close {
-        write_marker(marker);
-    }
-    if must_close || marker_present(marker) {
-        match close_gates_if_frozen(conn, FAIL_CLOSED_REASON) {
-            Ok(()) => remove_marker(marker),
-            // 寫不進 gate：屏障檔保留；成功的 tick 也回報這個錯誤，讓呼叫端知道尚未持久化。
-            Err(close_error) if result.is_ok() => return Err(close_error),
-            Err(_) => {}
-        }
-    }
-    if result.is_ok() {
-        *last_ok.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
-    }
-    result
-}
-
-/// 測試入口：以合成的 tick 結果與容忍上限驗證 [`settle_daemon_tick`]。
-#[cfg(any(test, feature = "test-support"))]
-pub fn settle_daemon_tick_for_test(
-    conn: &Connection,
-    last_ok: &Mutex<Option<Instant>>,
-    marker: &Path,
-    tolerance: Duration,
-    result: Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    settle_daemon_tick(conn, last_ok, marker, tolerance, result)
-}
-
-fn daemon_envelope_tick_once(
     conn: &Connection,
     config: &DaemonConfig,
     now_unix: u64,
@@ -587,8 +462,8 @@ fn close_gates_on_error<T>(
 ) -> Result<T, StoreError> {
     match result {
         Ok(value) => Ok(value),
-        // R105-F6：SQLite 寫鎖競爭是暫時性錯誤，不等於用量無法讀取或驗證：不關閘、原錯誤交回呼叫端，
-        // 下一輪重試。持續失敗由 daemon tick 的 TRANSIENT_LOCK_TOLERANCE 上限與對照臂 1200 秒期限關閘。
+        // R105-F6：SQLite 寫鎖競爭（BUSY／LOCKED）是暫時性錯誤，不等於用量無法讀取或驗證：不關閘、原錯誤
+        // 交回呼叫端，下一輪重試。觀測一直無法成功時，launch 授權的新鮮度檢查會暫停 launch。
         Err(error) if error.is_busy_or_locked() => Err(error),
         Err(error) => {
             close_gates_if_frozen(conn, reason)?;
@@ -738,17 +613,12 @@ fn observe_frozen(
         ensure_gates_closed(conn, "試跑暫停中")?;
     }
 
-    // 在 SQL 讀取端先過濾保留列，避免把 control_group 解析成 HarnessKind。
-    let last: Option<u64> = conn.query_row(
-        "SELECT MAX(observed_unix) FROM envelope_observations WHERE harness <> 'control_group'",
-        [],
-        |row| row.get(0),
-    )?;
     // 寫列只看間隔（§9.6(4)、F-ENV5）。高水位下限已在 calculate_rows 套用，與是否寫列無關。
-    let due = match last {
-        None => true,
-        Some(last) => now_unix.saturating_sub(last) >= OBSERVATION_INTERVAL_SECS,
-    };
+    // R105-F6：以本次凍結最近寫入的一列為準（排除對照臂與舊凍結），牆鐘回跳超過容差也算到期，
+    // 讓 launch 授權的新鮮度依據回到真實時間。
+    let due = thala_store::facts::latest_envelope_observation_unix(conn)?.map_or(true, |last| {
+        thala_domain::trial::envelope_observation_due(last, now_unix)
+    });
     if due {
         for row in &rows {
             thala_store::write::record_envelope_observation(conn, &row.view)?;
@@ -1831,7 +1701,7 @@ mod transient_lock_tests {
     }
 
     /// R105-F6：寫鎖競爭不嘗試關閘、原錯誤原樣交回。空的記憶體資料庫沒有閘門表，若嘗試關閘會改回
-    /// 結構錯誤，因此回傳仍是 BUSY 即證明沒有關閘。
+    /// 結構錯誤，因此回傳仍是 BUSY 即證明沒有關閘（修正前這個測試會失敗）。
     #[test]
     fn r105_f6_close_gates_on_error_leaves_gates_alone_for_lock_contention() {
         let conn = Connection::open_in_memory().expect("in-memory db");
@@ -1845,75 +1715,5 @@ mod transient_lock_tests {
         )
         .expect_err("其他錯誤仍是錯誤");
         assert!(!error.is_busy_or_locked(), "其他錯誤必須嘗試關閘：{error}");
-    }
-
-    /// R105-F6：寫鎖競爭的容忍上限與跨行程屏障檔。記憶體資料庫沒有 gate 表，關閘寫入一定失敗，
-    /// 正好代表「gate 寫不進 store」的情況。
-    #[test]
-    fn r105_f6_settle_keeps_the_launch_barrier_until_the_gate_is_persisted() {
-        let conn = Connection::open_in_memory().expect("in-memory db");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let marker = dir.path().join(ENVELOPE_FAIL_CLOSED_MARKER);
-        let long = Duration::from_secs(3_600);
-
-        // 從未成功 → 必須關閘；寫不進 gate → 屏障檔保留，回傳原 BUSY。
-        let last_ok = Mutex::new(None);
-        let error = settle_daemon_tick(&conn, &last_ok, &marker, long, Err::<(), _>(busy()))
-            .expect_err("busy");
-        assert!(error.is_busy_or_locked(), "{error}");
-        assert!(marker_present(&marker), "gate 未持久化前屏障檔必須保留");
-
-        // 之後即使 tick 成功，gate 仍寫不進去 → 回報關閘錯誤、屏障檔保留、不更新成功時刻。
-        let error = settle_daemon_tick(&conn, &last_ok, &marker, long, Ok(()))
-            .expect_err("gate 尚未持久化");
-        assert!(!error.is_busy_or_locked(), "{error}");
-        assert!(marker_present(&marker));
-        assert!(last_ok.lock().unwrap().is_none());
-        fs::remove_file(&marker).unwrap();
-
-        // 上次成功在容忍上限內 → 只回傳 BUSY，不建屏障檔、不嘗試關閘。
-        let last_ok = Mutex::new(Some(Instant::now()));
-        let error = settle_daemon_tick(&conn, &last_ok, &marker, long, Err::<(), _>(busy()))
-            .expect_err("busy");
-        assert!(error.is_busy_or_locked(), "{error}");
-        assert!(!marker_present(&marker), "上限內不得建屏障檔");
-
-        // 超過上限（tolerance 0、量測在操作結束後）→ 建屏障檔。
-        settle_daemon_tick(
-            &conn,
-            &last_ok,
-            &marker,
-            Duration::ZERO,
-            Err::<(), _>(busy()),
-        )
-        .expect_err("busy");
-        assert!(marker_present(&marker), "超過上限必須建屏障檔");
-        fs::remove_file(&marker).unwrap();
-
-        // 非寫鎖錯誤 → 一律建屏障檔。
-        settle_daemon_tick(
-            &conn,
-            &Mutex::new(Some(Instant::now())),
-            &marker,
-            long,
-            Err::<(), _>(StoreError::InvalidData("unobservable".into())),
-        )
-        .expect_err("invalid");
-        assert!(marker_present(&marker));
-        assert_eq!(TRANSIENT_LOCK_TOLERANCE, Duration::from_secs(300));
-    }
-
-    /// 屏障檔無法確認是否存在（例如上層目錄不可讀）時視為存在（fail-closed）。
-    #[test]
-    fn r105_f6_marker_presence_fails_closed_on_errors_other_than_not_found() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(!marker_present(&dir.path().join("absent")));
-        let file = dir.path().join("file");
-        fs::write(&file, b"x").unwrap();
-        assert!(marker_present(&file));
-        assert!(
-            marker_present(&file.join("under-a-file")),
-            "ENOTDIR 不是不存在"
-        );
     }
 }

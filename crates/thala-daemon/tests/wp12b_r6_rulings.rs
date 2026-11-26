@@ -710,36 +710,6 @@ fn m5_v8_launch_gate_closed_prepares_nothing() {
     );
 }
 
-/// R105-F6：包絡 tick 在 Core、launch 在 daemon；需要 fail-closed 但 gate 還沒寫進 store 時，Core 建立的
-/// 跨行程屏障檔必須讓 launcher 不準備、不啟動任何 job（與 N-17 同一位置）；屏障檔刪除後照常啟動。
-#[test]
-fn m5_r105_f6_envelope_fail_closed_marker_blocks_launch_across_processes() {
-    let fixture = candidate_reviewer_fixture(true, true);
-    let marker = thala_daemon::cli_m5::trial_envelope::envelope_fail_closed_marker(&fixture.config);
-    std::fs::write(&marker, b"{}").unwrap();
-    for tick in 1..=2 {
-        let (spawns, _) = launch_candidate_job(&fixture);
-        assert_eq!(
-            spawns, 0,
-            "tick {tick}: the envelope fail-closed marker is present"
-        );
-        assert!(
-            !fixture.worktree.exists(),
-            "tick {tick}: no worktree may be prepared"
-        );
-        assert!(matches!(
-            job_state(&fixture.connection, &fixture.job),
-            JobState::Ready
-        ));
-    }
-    std::fs::remove_file(&marker).unwrap();
-    let (spawns, doctor) = launch_candidate_job(&fixture);
-    assert_eq!(
-        spawns, 1,
-        "the marker is gone; the job must launch: {doctor:?}"
-    );
-}
-
 /// The process-tree exit row of one job: (reason, runtime_instance_id, observed_seq).
 #[cfg(unix)]
 fn exit_row(

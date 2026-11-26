@@ -322,6 +322,28 @@ pub fn envelope_condition(used_bp: u32, envelope: &TrialEnvelopeRecord) -> Envel
     }
 }
 
+/// §9.6 第 4 點：包絡用量觀測列的寫入間隔（F-ENV5：一小時約 12 列）。
+pub const ENVELOPE_OBSERVATION_INTERVAL_SECS: u64 = 300;
+/// R105-F6：凍結期間 launch 授權要求的觀測新鮮度上限（2 個觀測間隔：健康時最近一列的年齡在
+/// 0～300 秒之間循環，取 2 倍不會誤擋正常運作）。
+pub const ENVELOPE_OBSERVATION_STALE_SECS: u64 = 2 * ENVELOPE_OBSERVATION_INTERVAL_SECS;
+/// R105-F6：牆鐘回跳的容許誤差；觀測時間比現在晚超過這個值，視為牆鐘回跳。
+pub const ENVELOPE_CLOCK_SKEW_SECS: u64 = 60;
+
+/// R105-F6：最近一次用量觀測（或凍結安裝時間）是否已過期，不足以授權 launch。
+/// 超過 [`ENVELOPE_OBSERVATION_STALE_SECS`]，或晚於現在超過 [`ENVELOPE_CLOCK_SKEW_SECS`]（牆鐘回跳）
+/// 都算過期：回跳後沒有成功寫入新列就不授權，寫入後自動恢復。
+pub fn envelope_observation_stale(last_unix: u64, now_unix: u64) -> bool {
+    now_unix.saturating_sub(last_unix) > ENVELOPE_OBSERVATION_STALE_SECS
+        || last_unix > now_unix.saturating_add(ENVELOPE_CLOCK_SKEW_SECS)
+}
+
+/// 觀測列的寫入節流：距最近一列滿一個觀測間隔，或牆鐘回跳超過容差（讓最近一列立即回到真實時間）。
+pub fn envelope_observation_due(last_unix: u64, now_unix: u64) -> bool {
+    now_unix.saturating_sub(last_unix) >= ENVELOPE_OBSERVATION_INTERVAL_SECS
+        || last_unix > now_unix.saturating_add(ENVELOPE_CLOCK_SKEW_SECS)
+}
+
 pub fn throttle_condition(
     consecutive_429: u32,
     cooling_secs_total: u64,
@@ -1486,5 +1508,34 @@ mod tests {
             ),
             EgressVerdict::NoSamples
         );
+    }
+}
+
+#[cfg(test)]
+mod r105_f6_observation_tests {
+    use super::*;
+
+    #[test]
+    fn r105_f6_observation_staleness_and_due_boundaries() {
+        let last = 10_000;
+        assert!(!envelope_observation_stale(last, last + 600));
+        assert!(envelope_observation_stale(last, last + 601));
+        assert!(
+            !envelope_observation_stale(last, last - 60),
+            "回跳 60 秒以內不算過期"
+        );
+        assert!(
+            envelope_observation_stale(last, last - 61),
+            "回跳超過容差算過期"
+        );
+
+        assert!(!envelope_observation_due(last, last + 299));
+        assert!(envelope_observation_due(last, last + 300));
+        assert!(!envelope_observation_due(last, last - 60));
+        assert!(
+            envelope_observation_due(last, last - 61),
+            "回跳超過容差立即寫列"
+        );
+        assert_eq!(ENVELOPE_OBSERVATION_STALE_SECS, 600);
     }
 }

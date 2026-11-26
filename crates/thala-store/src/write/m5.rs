@@ -630,11 +630,8 @@ pub fn resume_suspension(
             } else {
                 None
             };
-        let last: Option<u64> = tx.query_row(
-            "SELECT MAX(observed_unix) FROM envelope_observations WHERE harness <> 'control_group'",
-            [],
-            |row| row.get(0),
-        )?;
+        // R105-F6：寫列節流以本次凍結最近寫入的一列為準，牆鐘回跳也算到期（與一般觀測共用）。
+        let last = m5_facts::latest_envelope_observation_unix(tx)?;
         let mut increased = false;
         for view in &views {
             let previous: Option<u32> = tx.query_row(
@@ -650,7 +647,10 @@ pub fn resume_suspension(
             }
             increased |= view.trial_used_basis_points > previous.unwrap_or(0);
         }
-        if last.map_or(true, |last| now_unix.saturating_sub(last) >= 300) || increased {
+        if last.map_or(true, |last| {
+            thala_domain::trial::envelope_observation_due(last, now_unix)
+        }) || increased
+        {
             for view in &views {
                 let seq = allocate_seq(tx)?;
                 let inserted = tx.execute(
@@ -1823,6 +1823,28 @@ pub fn record_control_group_report(
 }
 
 /// §9.6：包絡觀測；回傳 observation_id。
+/// 測試用（R105-F6）：寫一列 `now_unix` 的非對照臂用量觀測（claude、0 bp、within），讓凍結期間的
+/// launch 授權視為觀測新鮮。不改變高水位（0 bp 不會拉低 MAX）。
+#[cfg(any(test, feature = "test-support"))]
+pub fn record_fresh_envelope_observation_for_test(
+    connection: &rusqlite::Connection,
+    now_unix: u64,
+) -> Result<(), StoreError> {
+    record_envelope_observation(
+        connection,
+        &EnvelopeUsageView {
+            harness: thala_domain::agent::HarnessKind::Claude,
+            profile: None,
+            model: None,
+            trial_used_basis_points: 0,
+            account_exhausted: false,
+            condition: thala_domain::trial::EnvelopeCondition::Within,
+            observed_unix: now_unix,
+        },
+    )
+    .map(|_| ())
+}
+
 pub fn record_envelope_observation(
     connection: &rusqlite::Connection,
     view: &EnvelopeUsageView,

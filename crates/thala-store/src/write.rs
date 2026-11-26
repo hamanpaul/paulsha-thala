@@ -4427,7 +4427,8 @@ fn begin_launch_tx(
     if state != "ready" || is_current != 1 {
         return Ok(false);
     }
-    if !launch_gate_open_tx(tx)? {
+    // R105-F6：gate 允許 launch，且凍結期間包絡觀測新鮮；現在時間在取得寫鎖之後讀取。
+    if !crate::facts::launch_permitted(tx, current_unix_seconds())? {
         return Ok(false);
     }
     let claim = ClaimId::from(claim_text);
@@ -4511,7 +4512,12 @@ fn begin_launch_with_uid_pool_tx(
     else {
         return Ok(false);
     };
-    if state != "ready" || is_current != 1 || pending_seq.is_some() || !launch_gate_open_tx(tx)? {
+    // R105-F6：gate 與包絡觀測新鮮度用同一判定（見 begin_launch_tx）。
+    if state != "ready"
+        || is_current != 1
+        || pending_seq.is_some()
+        || !crate::facts::launch_permitted(tx, current_unix_seconds())?
+    {
         return Ok(false);
     }
     let claim = ClaimId::from(claim_text);

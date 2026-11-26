@@ -791,7 +791,8 @@ fn proc_pids_with_uid(proc_root: &Path, uid: u32) -> io::Result<Vec<u32>> {
 /// R105-F5：程序在列出目錄之後、讀 `status` 之前結束時，核心回 `ENOENT` 或 `ESRCH`（os error 3）；
 /// 兩者都是「程序已結束」，與 `release.rs` 的 `proc_entry_disappeared` 同一判定。其他錯誤（如 EACCES）
 /// 仍 fail-closed。只漏判 ESRCH 時，平行窗的短命程序會讓探針組建失敗、記成隔離事故而卡住 claim。
-fn proc_entry_vanished(error: &io::Error) -> bool {
+/// `uid_lease` 的租約 UID 掃描共用同一判定。
+pub(crate) fn proc_entry_vanished(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 

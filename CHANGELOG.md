@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- M5 v8 隔離探針修正：列 peer 程序時，掃描途中結束而回 ESRCH 的程序視為已結束（不再誤記 probe_error 隔離事故）。
+- M5 v8 隔離探針與租約掃描修正：讀 /proc 時，掃描途中結束而回 ESRCH 的程序視為已結束（不再誤記 probe_error 隔離事故或 lease_unsafe）。
 
 - M5 v8 平行啟動修正：candidate commit 掃描略過缺物件的 ref 並涵蓋每個 worktree 的 HEAD；candidate ref 尚未建立時 launcher 只等待、不累計三次上限；launch gate 關閉時不準備 worktree。
 

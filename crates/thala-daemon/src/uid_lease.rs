@@ -1762,15 +1762,30 @@ fn scan_proc_uids(uid: u32) -> io::Result<Vec<u32>> {
 
 #[cfg(unix)]
 fn scan_proc_uids_at(root: &Path, uid: u32) -> io::Result<Vec<u32>> {
+    scan_proc_uids_reading(root, uid, |path| fs::read_to_string(path))
+}
+
+/// 同 [`scan_proc_uids_at`]；`read_status` 可注入。掃描途中結束的程序（ENOENT／ESRCH，
+/// R105-F5）略過，與隔離探針的 peer 掃描同一判定；其他錯誤與 status 格式不合仍 fail-closed。
+#[cfg(unix)]
+fn scan_proc_uids_reading(
+    root: &Path,
+    uid: u32,
+    read_status: impl Fn(&Path) -> io::Result<String>,
+) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if crate::isolation_run::proc_entry_vanished(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let text = match fs::read_to_string(entry.path().join("status")) {
+        let text = match read_status(&entry.path().join("status")) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if crate::isolation_run::proc_entry_vanished(&error) => continue,
             Err(error) => return Err(error),
         };
         let line = text
@@ -2199,6 +2214,40 @@ mod tests {
         assert_eq!(scan_proc_uids_at(root.path(), 24100).unwrap(), vec![5]);
         fs::write(root.path().join("5/status"), b"incomplete status\n").unwrap();
         assert!(scan_proc_uids_at(root.path(), 24100).is_err());
+    }
+
+    /// R105-F5：租約 UID 掃描遇到掃描途中結束的程序（status 讀取回 ESRCH／ENOENT）時略過，不讓 launch
+    /// 準備記成 lease_unsafe 或中斷回收；EACCES 仍 fail-closed。
+    #[cfg(unix)]
+    #[test]
+    fn r105_f5_lease_proc_scan_skips_processes_that_exit_mid_scan_but_keeps_other_errors() {
+        let root = tempfile::tempdir().unwrap();
+        for pid in [5u32, 6, 7, 8] {
+            fs::create_dir(root.path().join(pid.to_string())).unwrap();
+        }
+        let read = |fail_8: i32| {
+            move |path: &Path| -> io::Result<String> {
+                let pid = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .expect("pid component");
+                match pid {
+                    "5" => Ok("Uid:\t1\t24100\t1\t1\n".into()),
+                    "6" => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+                    "7" => Err(io::Error::from(io::ErrorKind::NotFound)),
+                    "8" if fail_8 == 0 => Ok("Uid:\t2\t2\t2\t2\n".into()),
+                    "8" => Err(io::Error::from_raw_os_error(fail_8)),
+                    other => panic!("unexpected status read for {other}"),
+                }
+            }
+        };
+        assert_eq!(
+            scan_proc_uids_reading(root.path(), 24100, read(0)).unwrap(),
+            vec![5]
+        );
+        let error = scan_proc_uids_reading(root.path(), 24100, read(libc::EACCES)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     }
 
     fn config_at(root: &Path) -> DaemonConfig {

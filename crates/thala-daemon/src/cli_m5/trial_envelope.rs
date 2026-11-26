@@ -15,6 +15,7 @@
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::Connection;
 use thala_domain::agent::HarnessKind;
@@ -255,8 +256,73 @@ fn read_control_group_report(
     Ok(samples)
 }
 
+/// R105-F6：daemon 包絡 tick 遇到 SQLite 寫鎖競爭（BUSY／LOCKED）時可容忍的最長時間，以距上次成功的
+/// tick 計；等於觀測間隔（§9.6 第 4 點每 5 分鐘觀測一次）。超過上限，或本行程從未成功過，才 fail-closed。
+pub const TRANSIENT_LOCK_TOLERANCE_SECS: u64 = OBSERVATION_INTERVAL_SECS;
+
+/// daemon 包絡 tick 上次成功的 unix 秒（行程內；0＝本行程尚未成功，寫鎖競爭立即 fail-closed）。
+static DAEMON_TICK_LAST_OK_UNIX: AtomicU64 = AtomicU64::new(0);
+
 /// daemon 週期性執行的試跑包絡自動觀測與暫停（規格 §9.6 第 4 點）。
 pub fn daemon_envelope_tick(
+    conn: &Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+) -> Result<Vec<EnvelopeUsageView>, StoreError> {
+    daemon_envelope_tick_with_state(conn, config, now_unix, &DAEMON_TICK_LAST_OK_UNIX)
+}
+
+/// 同 [`daemon_envelope_tick`]；`last_ok_unix`（上次成功的 unix 秒，0＝從未成功）可注入，
+/// 測試以獨立狀態驗證寫鎖競爭的容忍上限。
+pub fn daemon_envelope_tick_with_state(
+    conn: &Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+    last_ok_unix: &AtomicU64,
+) -> Result<Vec<EnvelopeUsageView>, StoreError> {
+    let result = daemon_envelope_tick_once(conn, config, now_unix);
+    settle_daemon_tick(conn, now_unix, last_ok_unix, result)
+}
+
+/// 依本次 tick 結果更新狀態。寫鎖競爭在容忍上限內只回傳原錯誤（不關閘，下一輪重試）；超過上限或
+/// 本行程從未成功 → 關 intake 與派工。其他錯誤已在 [`close_gates_on_error`] 關閘。
+fn settle_daemon_tick<T>(
+    conn: &Connection,
+    now_unix: u64,
+    last_ok_unix: &AtomicU64,
+    result: Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    match result {
+        Ok(value) => {
+            last_ok_unix.store(now_unix, Ordering::Relaxed);
+            Ok(value)
+        }
+        Err(error) if error.is_busy_or_locked() => {
+            if transient_lock_exceeds_tolerance(last_ok_unix.load(Ordering::Relaxed), now_unix) {
+                close_gates_if_frozen(conn, FAIL_CLOSED_REASON)?;
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 測試入口：以合成的 tick 結果驗證 [`settle_daemon_tick`] 的容忍上限（真實寫鎖下關閘本身也會被擋）。
+#[cfg(any(test, feature = "test-support"))]
+pub fn settle_daemon_tick_for_test(
+    conn: &Connection,
+    now_unix: u64,
+    last_ok_unix: &AtomicU64,
+    result: Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    settle_daemon_tick(conn, now_unix, last_ok_unix, result)
+}
+
+fn transient_lock_exceeds_tolerance(last_ok_unix: u64, now_unix: u64) -> bool {
+    last_ok_unix == 0 || now_unix.saturating_sub(last_ok_unix) > TRANSIENT_LOCK_TOLERANCE_SECS
+}
+
+fn daemon_envelope_tick_once(
     conn: &Connection,
     config: &DaemonConfig,
     now_unix: u64,
@@ -287,15 +353,22 @@ pub(crate) fn status(
     let Some((freeze, _)) = loaded else {
         return Ok("沒有 active 凍結".to_string());
     };
+    // (是否為暫時性寫鎖競爭, 錯誤)：寫鎖競爭不關閘（R105-F6），回報失敗交由下一輪重試；持續失敗由
+    // daemon tick 的對照臂 1200 秒期限關閘。
     let loaded_samples = if control_group_stdin {
-        read_control_group_report(&mut connection, &freeze, now).map_err(map_store)
+        read_control_group_report(&mut connection, &freeze, now)
+            .map_err(|error| (error.is_busy_or_locked(), map_store(error)))
     } else {
-        control_group.map_or_else(|| Ok(Vec::new()), load_control_samples)
+        control_group
+            .map_or_else(|| Ok(Vec::new()), load_control_samples)
+            .map_err(|error| (false, error))
     };
     let samples = match loaded_samples {
         Ok(samples) => samples,
-        Err(error) => {
-            close_gates_if_frozen(&connection, FAIL_CLOSED_REASON).map_err(map_store)?;
+        Err((transient, error)) => {
+            if !transient {
+                close_gates_if_frozen(&connection, FAIL_CLOSED_REASON).map_err(map_store)?;
+            }
             return Err(error);
         }
     };
@@ -455,6 +528,9 @@ fn close_gates_on_error<T>(
 ) -> Result<T, StoreError> {
     match result {
         Ok(value) => Ok(value),
+        // R105-F6：SQLite 寫鎖競爭是暫時性錯誤，不等於用量無法讀取或驗證：不關閘、原錯誤交回呼叫端，
+        // 下一輪重試。持續失敗由 daemon tick 的 TRANSIENT_LOCK_TOLERANCE_SECS 上限與對照臂 1200 秒期限關閘。
+        Err(error) if error.is_busy_or_locked() => Err(error),
         Err(error) => {
             close_gates_if_frozen(conn, reason)?;
             Err(error)
@@ -1678,5 +1754,55 @@ mod active_span_label_tests {
             active_span_label(&mixed),
             "manual:manual,provider:provider_throttle,external:external_exhaustion,envelope:envelope_trial_usage"
         );
+    }
+}
+
+#[cfg(test)]
+mod transient_lock_tests {
+    use super::*;
+
+    fn busy() -> StoreError {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy,
+                extended_code: rusqlite::ffi::SQLITE_BUSY,
+            },
+            None,
+        ))
+    }
+
+    /// R105-F6：寫鎖競爭不嘗試關閘、原錯誤原樣交回。空的記憶體資料庫沒有閘門表，若嘗試關閘會改回
+    /// 結構錯誤，因此回傳仍是 BUSY 即證明沒有關閘。
+    #[test]
+    fn r105_f6_close_gates_on_error_leaves_gates_alone_for_lock_contention() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let error = close_gates_on_error(&conn, FAIL_CLOSED_REASON, Err::<(), _>(busy()))
+            .expect_err("BUSY 仍是錯誤");
+        assert!(error.is_busy_or_locked(), "{error}");
+        let error = close_gates_on_error(
+            &conn,
+            FAIL_CLOSED_REASON,
+            Err::<(), _>(StoreError::InvalidData("unobservable".into())),
+        )
+        .expect_err("其他錯誤仍是錯誤");
+        assert!(!error.is_busy_or_locked(), "其他錯誤必須嘗試關閘：{error}");
+    }
+
+    #[test]
+    fn r105_f6_transient_lock_tolerance_is_bounded_by_the_observation_interval() {
+        assert!(
+            transient_lock_exceeds_tolerance(0, 1_000),
+            "本行程從未成功 → 立即 fail-closed"
+        );
+        assert!(!transient_lock_exceeds_tolerance(1_000, 1_000));
+        assert!(!transient_lock_exceeds_tolerance(
+            1_000,
+            1_000 + TRANSIENT_LOCK_TOLERANCE_SECS
+        ));
+        assert!(transient_lock_exceeds_tolerance(
+            1_000,
+            1_001 + TRANSIENT_LOCK_TOLERANCE_SECS
+        ));
+        assert_eq!(TRANSIENT_LOCK_TOLERANCE_SECS, 300);
     }
 }

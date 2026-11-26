@@ -10616,3 +10616,97 @@ fn r101_f5_resume_failure_gate_counts_in_status_fail_closed_count() {
         "{text}"
     );
 }
+
+fn r105_f6_busy() -> thala_store::connection::StoreError {
+    thala_store::connection::StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::DatabaseBusy,
+            extended_code: rusqlite::ffi::SQLITE_BUSY,
+        },
+        None,
+    ))
+}
+
+/// R105-F6：X4 平行窗中包絡 tick 遇到真實寫鎖競爭。BUSY／LOCKED 必須原樣回到 tick（不被轉成其他錯誤），
+/// 距上次成功在容忍上限內時不關 intake／派工；鎖釋放後下一輪恢復。
+#[test]
+fn m5_r105_f6_daemon_tick_lock_contention_within_tolerance_keeps_dispatch_open() {
+    use std::sync::atomic::AtomicU64;
+    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick_with_state;
+    let site = no_copilot_exhaustion_site();
+    submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    let state = AtomicU64::new(0);
+    let t0 = unix_now();
+    seed_control_report(&site, t0);
+    daemon_envelope_tick_with_state(&conn, &site.config, t0, &state).expect("first tick");
+    daemon_envelope_tick_with_state(&conn, &site.config, t0 + 200, &state).expect("tick 200s");
+    assert!(!intake_closed(&conn));
+
+    // t0+301 觀測列到期要寫入；另一條連線持有寫鎖（寫入路徑在 120 秒停滯期限後才回 BUSY，本測試約需 2 分鐘）。
+    let holder = Connection::open(&site.config.paths.state_db).expect("holder connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the SQLite write lock");
+    let error = daemon_envelope_tick_with_state(&conn, &site.config, t0 + 301, &state)
+        .expect_err("寫鎖被佔用時 tick 失敗");
+    holder
+        .execute_batch("ROLLBACK")
+        .expect("release the write lock");
+    assert!(
+        error.is_busy_or_locked(),
+        "真實寫鎖競爭必須以 BUSY／LOCKED 回到 tick：{error}"
+    );
+    assert!(!intake_closed(&conn), "容忍上限內不得關 intake");
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+
+    daemon_envelope_tick_with_state(&conn, &site.config, t0 + 302, &state).expect("鎖釋放後恢復");
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+/// R105-F6：寫鎖競爭的容忍有上限。本行程從未成功 → 立即 fail-closed；距上次成功 ≤ 上限不關閘；
+/// 超過上限 → 關 intake 與派工（I-ENV）。以合成 BUSY 驗證：真實寫鎖下關閘本身也會被擋。
+#[test]
+fn m5_r105_f6_lock_contention_beyond_tolerance_fails_closed() {
+    use std::sync::atomic::AtomicU64;
+    use thala_daemon::cli_m5::trial_envelope::{
+        daemon_envelope_tick_with_state, settle_daemon_tick_for_test, TRANSIENT_LOCK_TOLERANCE_SECS,
+    };
+    let t0 = unix_now();
+
+    let site = no_copilot_exhaustion_site();
+    submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    seed_control_report(&site, t0);
+    let fresh = AtomicU64::new(0);
+    settle_daemon_tick_for_test(&conn, t0, &fresh, Err(r105_f6_busy())).expect_err("busy");
+    assert!(
+        intake_closed(&conn),
+        "本行程從未成功過，寫鎖競爭必須 fail-closed"
+    );
+
+    let site = no_copilot_exhaustion_site();
+    submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
+    let conn = site_connection(&site);
+    seed_control_report(&site, t0);
+    let state = AtomicU64::new(0);
+    daemon_envelope_tick_with_state(&conn, &site.config, t0, &state).expect("successful tick");
+    settle_daemon_tick_for_test(
+        &conn,
+        t0 + TRANSIENT_LOCK_TOLERANCE_SECS,
+        &state,
+        Err(r105_f6_busy()),
+    )
+    .expect_err("busy");
+    assert!(!intake_closed(&conn), "上限內不關閘");
+    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+    settle_daemon_tick_for_test(
+        &conn,
+        t0 + TRANSIENT_LOCK_TOLERANCE_SECS + 1,
+        &state,
+        Err(r105_f6_busy()),
+    )
+    .expect_err("busy");
+    assert!(intake_closed(&conn), "超過上限必須 fail-closed");
+    assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+}

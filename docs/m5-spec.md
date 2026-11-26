@@ -4938,7 +4938,7 @@ WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecor
 | I-RTN | r3（finding 5）：`mutation_audit` 只能刪除已被 rollup 涵蓋的範圍；rollup 只涵蓋全部成對、不含最大 audit_id、不重疊、筆數相符且無 active 凍結時的範圍；0006 不使用 SQL 牆鐘 | 觸發器 ABORT；lint | SQL＋store | F-MUT9、F-MIG1 |
 | I-WSD | r2：每個 job 的 `AgentExited` 與 `BeforeHarvest` worktree 摘要相同；缺任一＝不同 | `WorktreeChanged` → doctor＋自動 BreakGlass(DirectWorkspace)＋job 標 suspect | daemon＋report | F-WSD1 |
 | I-OPS | r2：已簽收的 ops 行 hash 不變 | `OpsReceiptMismatch` → 阻擋定稿 | report | F-OPS1 |
-| I-ENV | 包絡越線 → `Suspended`；暫停中 intake 關、不派新 job；恢復不得放寬包絡 | 自動暫停；用量讀取／驗證失敗、換算基準缺漏或對照臂回報逾 1200 秒 → 關 intake 與派工閘門（實作期修訂，見 §4.15a WP4） | daemon | F-ENV2、F-ENV3 |
+| I-ENV | 包絡越線 → `Suspended`；暫停中 intake 關、不派新 job；恢復不得放寬包絡 | 自動暫停；用量讀取／驗證失敗、換算基準缺漏或對照臂回報逾 1200 秒 → 關 intake 與派工閘門（實作期修訂，見 §4.15a WP4）；SQLite 寫鎖競爭（BUSY／LOCKED）不算讀取失敗：daemon 包絡 tick 距上次成功超過 300 秒（或本行程從未成功）才關閘，對照臂回報失敗則由 1200 秒期限關閘（V8-ENVLOCK） | daemon | F-ENV2、F-ENV3 |
 | I-CC1 | 實際並行上限＝min（設定，**所有 active claim 授權的最小值**，r2），含 per_provider；store、domain、next_step 三處一致 | 任一處超限即不派工 | domain＋store | F-LIM1～F-LIM3、F-LIM6、F-LIM7 |
 | I-CC2 | 同一 reservation 最多一筆 Settle；Σ 不超 limit（跨重啟） | 稽核非空即 X4 未交付 | store 查詢 | F-RSV3、F-RSV4 |
 | I-ISO | 每個真 job 都有兩個 checkpoint 的探針列、`leaked` 為空、`residue_found==0`、前後一致；缺探針＝`Missing`；結果只經 pipe（r2） | job 標 suspect、claim blocked、視窗失效 | daemon＋report | F-ISO1～F-ISO6、F-ISO9、F-ISO10 |
@@ -6812,7 +6812,11 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - 原因：列 peer UID 程序時，程序在列出 `/proc` 之後、讀 `/proc/<pid>/status` 之前結束，核心回 `ESRCH`；原實作只把 `ENOENT` 當成「程序已結束」略過，`ESRCH` 被當成探針輸入錯誤。並行越多（X4 窗、平行 gates 的短命程序）越容易發生；不是隔離失效。
   - 修正：`ENOENT` 與 `ESRCH` 都視為程序已結束而略過（與 `release.rs` 的 `proc_entry_disappeared` 同一判定），其他讀取錯誤（如 `EACCES`）與 status 格式不合仍 fail-closed。租約 UID 掃描（`uid_lease` 的 `scan_proc_uids_at`，launch 準備與回收時使用）有同一競態，一併套用；修正前它會把 launch 準備記成 `lease_unsafe`（需 owner 裁決）或中斷當輪回收。
   - peer 路徑的 root stat（`exists_in_root_view`）：原本任何錯誤都當成不存在，會悄悄把該 peer 排出比較分母。owner 裁決 T1 前一併修正：只有 `ENOENT`（`/proc/<pid>/…` 另含 `ESRCH`）才是不存在，其他錯誤（EACCES、EIO、ENOTDIR…）拒絕建立探針輸入（fail-closed，記成 probe_error 隔離事故）。
-  - 影響：修正前 ESRCH 每次發生都需要 owner 裁決（記一次介入）；修正後同一情況不產生事故。stat 改為 fail-closed 後，root 遇到非 ENOENT 錯誤會產生隔離事故（root 在這些路徑實際上只會遇到 ENOENT）。
+  - 影響：修正前 ESRCH 每次發生都需要 owner 裁決（記一次介入）；修正後同一情況不產生事故。peer 路徑的 stat：一般路徑只略過 `ENOENT`，`/proc/<pid>/…` 另略過 `ESRCH`，其餘 stat 錯誤記為 probe_error 隔離事故。
+- **V8-ENVLOCK（包絡 fail-closed 與 SQLite 寫鎖競爭；§9.6 第 4 點、I-ENV）**：r105 彩排 X4 平行窗中，`m5 watch` 每 30 秒送出的 `trial envelope status --control-group-stdin` 遇到 `database is locked`（寫入路徑等滿 120 秒停滯期限仍取不到寫鎖），依「用量讀取／驗證失敗 → 關閘」開了 intake_closed＋drain，4 張 claim 全部停止派工，需 `trial envelope resume` 才恢復。
+  - 觀察：彩排容器日誌的 `database is locked` 每小時 2～7 次（單張依序）、30～46 次（X4 窗；最後一小時與主機 gates 重疊）。
+  - 修正：寫鎖競爭（`StoreError::is_busy_or_locked`，與寫入路徑的 busy 重試同一判定）不算用量無法讀取或驗證——`close_gates_on_error` 與 `status` 的對照臂讀取遇到它時不關閘、回傳原錯誤，下一輪重試。上限：daemon 包絡 tick 距上次成功超過 `TRANSIENT_LOCK_TOLERANCE_SECS`（300 秒，等於觀測間隔），或本行程從未成功過，才關閘；對照臂回報持續失敗仍由 1200 秒期限關閘。其他錯誤照舊立即關閘。
+  - 已知限制：長時間持有寫鎖（120 秒內沒有任何其他提交）的來源未查明，列 M6 觀察。
 - **V8-X7（X7 重工方向；§9.9）**：`rework_rounds` 的方向原為「越多越好」，改為越少越好。
 - **owner 裁決（2026-11-25）**：
   - 題目同樣 11 張；原本使用 `copilot/mai-code-1.1-flash` 的 5 張（#8、#14、#19、#20、#44）改用 `claude/claude-haiku-5-5` builder，copilot 只保留在 1 張 coverage 以取得路由證據；route_version 維持 `full`。

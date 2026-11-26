@@ -911,6 +911,14 @@ fn observed_commit_version(connection: &rusqlite::Connection) -> Option<i64> {
         .ok()
 }
 
+impl StoreError {
+    /// SQLite 寫鎖競爭（BUSY／LOCKED）：已在 busy_timeout 內重試仍取不到鎖的暫時性錯誤，
+    /// 不代表資料無法讀取或驗證（R105-F6；與寫入路徑的 busy 重試同一判定）。
+    pub fn is_busy_or_locked(&self) -> bool {
+        matches!(self, Self::Sqlite(error) if is_busy_or_locked(error))
+    }
+}
+
 fn is_busy_or_locked(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -1011,6 +1019,37 @@ mod immediate_retry_tests {
             let delay = busy_retry_delay();
             assert!((Duration::from_millis(1)..=Duration::from_millis(8)).contains(&delay));
         }
+    }
+
+    /// R105-F6：StoreError 層的 BUSY／LOCKED 判定與寫入路徑相同；其他 SQLite 錯誤與 store 錯誤不算。
+    #[test]
+    fn r105_f6_store_error_busy_or_locked_matches_only_lock_contention() {
+        let sqlite = |code, extended_code| {
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code,
+                    extended_code,
+                },
+                None,
+            ))
+        };
+        assert!(sqlite(
+            rusqlite::ErrorCode::DatabaseBusy,
+            rusqlite::ffi::SQLITE_BUSY
+        )
+        .is_busy_or_locked());
+        assert!(sqlite(
+            rusqlite::ErrorCode::DatabaseLocked,
+            rusqlite::ffi::SQLITE_LOCKED
+        )
+        .is_busy_or_locked());
+        assert!(!sqlite(
+            rusqlite::ErrorCode::ConstraintViolation,
+            rusqlite::ffi::SQLITE_CONSTRAINT
+        )
+        .is_busy_or_locked());
+        assert!(!StoreError::InvalidData("x".into()).is_busy_or_locked());
+        assert!(!StoreError::IntakeClosed.is_busy_or_locked());
     }
 
     #[test]

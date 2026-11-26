@@ -6815,7 +6815,7 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - 影響：修正前 ESRCH 每次發生都需要 owner 裁決（記一次介入）；修正後同一情況不產生事故。peer 路徑的 stat：一般路徑只略過 `ENOENT`，`/proc/<pid>/…` 另略過 `ESRCH`，其餘 stat 錯誤記為 probe_error 隔離事故。
 - **V8-ENVLOCK（包絡 fail-closed 與 SQLite 寫鎖競爭；§9.6 第 4 點、I-ENV）**：r105 彩排 X4 平行窗中，`m5 watch` 每 30 秒送出的 `trial envelope status --control-group-stdin` 遇到 `database is locked`（寫入路徑等滿 120 秒停滯期限仍取不到寫鎖），依「用量讀取／驗證失敗 → 關閘」開了 intake_closed＋drain，4 張 claim 全部停止派工，需 `trial envelope resume` 才恢復。
   - 觀察：彩排容器日誌的 `database is locked` 每小時 2～7 次（單張依序）、30～46 次（X4 窗；最後一小時與主機 gates 重疊）。
-  - 修正：寫鎖競爭（`StoreError::is_busy_or_locked`，與寫入路徑的 busy 重試同一判定）不算用量無法讀取或驗證——`close_gates_on_error` 與 `status` 的對照臂讀取遇到它時不關閘、回傳原錯誤，下一輪重試。上限：daemon 包絡 tick 距上次成功超過 `TRANSIENT_LOCK_TOLERANCE_SECS`（300 秒，等於觀測間隔），或本行程從未成功過，才關閘；對照臂回報持續失敗仍由 1200 秒期限關閘。其他錯誤照舊立即關閘。
+  - 修正：寫鎖競爭（`StoreError::is_busy_or_locked`，與寫入路徑的 busy 重試同一判定）不算用量無法讀取或驗證——`close_gates_on_error` 與 `status` 的對照臂讀取遇到它時不關閘、回傳原錯誤，下一輪重試。上限：daemon 包絡 tick 距上次成功超過 `TRANSIENT_LOCK_TOLERANCE`（300 秒，等於觀測間隔），或本行程從未成功過，才關閘；期限以行程內單調時鐘在操作結束後量測（等待寫鎖的時間算在內，不受牆鐘回跳影響）。需要關閘但 gate 寫不進 store（例如關閘也遇到寫鎖）時，行程內屏障讓 launch 不啟動任何 job，之後每輪（含成功的 tick）先補寫 gate，寫入成功才解除。對照臂回報持續失敗仍由 1200 秒期限關閘；其他錯誤照舊立即關閘。
   - 已知限制：長時間持有寫鎖（120 秒內沒有任何其他提交）的來源未查明，列 M6 觀察。
 - **V8-X7（X7 重工方向；§9.9）**：`rework_rounds` 的方向原為「越多越好」，改為越少越好。
 - **owner 裁決（2026-11-25）**：

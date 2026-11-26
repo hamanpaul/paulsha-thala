@@ -14,8 +14,9 @@
 //! `resume` 不接受修改凍結的參數；覆核凍結、span、狀態版本後，同交易重算用量並更新 span 與閘門。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -262,17 +263,45 @@ fn read_control_group_report(
 /// tick 計；等於觀測間隔（§9.6 第 4 點每 5 分鐘觀測一次）。超過上限，或本行程從未成功過，才 fail-closed。
 pub const TRANSIENT_LOCK_TOLERANCE: Duration = Duration::from_secs(OBSERVATION_INTERVAL_SECS);
 
-/// daemon 包絡 tick 的行程內狀態（R105-F6）。
-/// - 上次成功的單調時刻（None＝本行程尚未成功）：期限在操作結束後以 `Instant` 判斷，等待寫鎖的時間算在內，
-///   也不受牆鐘回跳影響。
-/// - fail-closed 待持久化：需要關閘但 gate 寫入失敗（例如同樣遇到寫鎖）時為 true；期間 launch 不啟動任何
-///   job（行程內屏障，見 [`envelope_fail_closed_pending`]），每次 tick 先重試寫入 gate，成功才清除。
+/// daemon 包絡 tick 上次成功的單調時刻（R105-F6；Core 行程內，None＝本行程尚未成功）。期限在操作結束後以
+/// `Instant` 判斷，等待寫鎖的時間算在內，也不受牆鐘回跳影響；Core 重啟即歸零（第一次寫鎖競爭就 fail-closed）。
 static DAEMON_TICK_LAST_OK: Mutex<Option<Instant>> = Mutex::new(None);
-static DAEMON_FAIL_CLOSED_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// launch 的行程內屏障：包絡需要 fail-closed、但 intake／派工 gate 還沒寫進 store 時為 true。
-pub fn envelope_fail_closed_pending() -> bool {
-    DAEMON_FAIL_CLOSED_PENDING.load(Ordering::SeqCst)
+/// 跨行程的 launch 屏障檔（R105-F6）：包絡 tick 在 Core 執行，launch 在 daemon 執行，兩者不共用記憶體。
+/// 放在 state_dir（daemon 與 Core 共用、job 不可讀寫；core-stop 旗標同處）。需要 fail-closed 時 Core 建立，
+/// intake／派工 gate 寫進 store 後才刪除；Core 重啟後仍在，下一輪補寫 gate。
+pub const ENVELOPE_FAIL_CLOSED_MARKER: &str = "envelope-fail-closed.pending";
+
+/// 本部署的 launch 屏障檔路徑。
+pub fn envelope_fail_closed_marker(config: &DaemonConfig) -> PathBuf {
+    Path::new(&config.paths.state_dir).join(ENVELOPE_FAIL_CLOSED_MARKER)
+}
+
+/// launch 屏障（daemon 的 launcher 在準備任何 worktree 前呼叫）：屏障檔存在，或無法確認是否存在 → true。
+pub fn envelope_fail_closed_pending(config: &DaemonConfig) -> bool {
+    marker_present(&envelope_fail_closed_marker(config))
+}
+
+fn marker_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+fn write_marker(path: &Path) {
+    let record = serde_json::json!({ "reason": FAIL_CLOSED_REASON, "unix": now_unix() });
+    if let Err(error) = crate::envelope_io::write_json_atomic(path, &record) {
+        eprintln!("warn envelope fail-closed marker write failed: {error}");
+    }
+}
+
+fn remove_marker(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("warn envelope fail-closed marker removal failed: {error}"),
+    }
 }
 
 /// daemon 週期性執行的試跑包絡自動觀測與暫停（規格 §9.6 第 4 點）。
@@ -286,30 +315,31 @@ pub fn daemon_envelope_tick(
         config,
         now_unix,
         &DAEMON_TICK_LAST_OK,
-        &DAEMON_FAIL_CLOSED_PENDING,
+        &envelope_fail_closed_marker(config),
     )
 }
 
-/// 同 [`daemon_envelope_tick`]；行程內狀態可注入，測試以獨立狀態驗證容忍上限與待持久化屏障。
+/// 同 [`daemon_envelope_tick`]；上次成功時刻與屏障檔路徑可注入，測試以獨立狀態驗證容忍上限與屏障。
 pub fn daemon_envelope_tick_with_state(
     conn: &Connection,
     config: &DaemonConfig,
     now_unix: u64,
     last_ok: &Mutex<Option<Instant>>,
-    pending: &AtomicBool,
+    marker: &Path,
 ) -> Result<Vec<EnvelopeUsageView>, StoreError> {
     let result = daemon_envelope_tick_once(conn, config, now_unix);
-    settle_daemon_tick(conn, last_ok, pending, TRANSIENT_LOCK_TOLERANCE, result)
+    settle_daemon_tick(conn, last_ok, marker, TRANSIENT_LOCK_TOLERANCE, result)
 }
 
 /// 依本次 tick 結果決定是否 fail-closed，並把關閘持久化：
 /// - 寫鎖競爭：距上次成功（操作結束後量測）不超過 `tolerance` 時只回傳原錯誤，下一輪重試；超過或從未成功 → 關閘。
 /// - 其他錯誤：一律關閘（[`close_gates_on_error`] 已試過一次，這裡確認寫入成功）。
-/// - 需要關閘時先設 `pending`（行程內屏障），gate 寫入成功才清除；之後每一輪（含成功的 tick）都先重試寫入。
+/// - 需要關閘時先建立屏障檔（跨行程擋 launch），gate 寫入成功才刪除；屏障檔存在時每一輪（含成功的 tick）
+///   都先補寫 gate。
 fn settle_daemon_tick<T>(
     conn: &Connection,
     last_ok: &Mutex<Option<Instant>>,
-    pending: &AtomicBool,
+    marker: &Path,
     tolerance: Duration,
     result: Result<T, StoreError>,
 ) -> Result<T, StoreError> {
@@ -323,12 +353,12 @@ fn settle_daemon_tick<T>(
         Err(_) => true,
     };
     if must_close {
-        pending.store(true, Ordering::SeqCst);
+        write_marker(marker);
     }
-    if pending.load(Ordering::SeqCst) {
+    if must_close || marker_present(marker) {
         match close_gates_if_frozen(conn, FAIL_CLOSED_REASON) {
-            Ok(()) => pending.store(false, Ordering::SeqCst),
-            // 寫不進 gate：屏障保持；成功的 tick 也回報這個錯誤，讓呼叫端知道尚未持久化。
+            Ok(()) => remove_marker(marker),
+            // 寫不進 gate：屏障檔保留；成功的 tick 也回報這個錯誤，讓呼叫端知道尚未持久化。
             Err(close_error) if result.is_ok() => return Err(close_error),
             Err(_) => {}
         }
@@ -344,11 +374,11 @@ fn settle_daemon_tick<T>(
 pub fn settle_daemon_tick_for_test(
     conn: &Connection,
     last_ok: &Mutex<Option<Instant>>,
-    pending: &AtomicBool,
+    marker: &Path,
     tolerance: Duration,
     result: Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    settle_daemon_tick(conn, last_ok, pending, tolerance, result)
+    settle_daemon_tick(conn, last_ok, marker, tolerance, result)
 }
 
 fn daemon_envelope_tick_once(
@@ -1817,62 +1847,73 @@ mod transient_lock_tests {
         assert!(!error.is_busy_or_locked(), "其他錯誤必須嘗試關閘：{error}");
     }
 
-    /// R105-F6：寫鎖競爭的容忍上限與待持久化屏障。記憶體資料庫沒有 gate 表，關閘寫入一定失敗，
+    /// R105-F6：寫鎖競爭的容忍上限與跨行程屏障檔。記憶體資料庫沒有 gate 表，關閘寫入一定失敗，
     /// 正好代表「gate 寫不進 store」的情況。
     #[test]
     fn r105_f6_settle_keeps_the_launch_barrier_until_the_gate_is_persisted() {
         let conn = Connection::open_in_memory().expect("in-memory db");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(ENVELOPE_FAIL_CLOSED_MARKER);
         let long = Duration::from_secs(3_600);
 
-        // 從未成功 → 必須關閘；寫不進 gate → 屏障保持，回傳原 BUSY。
+        // 從未成功 → 必須關閘；寫不進 gate → 屏障檔保留，回傳原 BUSY。
         let last_ok = Mutex::new(None);
-        let pending = AtomicBool::new(false);
-        let error = settle_daemon_tick(&conn, &last_ok, &pending, long, Err::<(), _>(busy()))
+        let error = settle_daemon_tick(&conn, &last_ok, &marker, long, Err::<(), _>(busy()))
             .expect_err("busy");
         assert!(error.is_busy_or_locked(), "{error}");
-        assert!(
-            pending.load(Ordering::SeqCst),
-            "gate 未持久化前屏障必須保持"
-        );
+        assert!(marker_present(&marker), "gate 未持久化前屏障檔必須保留");
 
-        // 之後即使 tick 成功，gate 仍寫不進去 → 回報關閘錯誤、屏障保持、不更新成功時刻。
-        let error = settle_daemon_tick(&conn, &last_ok, &pending, long, Ok(()))
+        // 之後即使 tick 成功，gate 仍寫不進去 → 回報關閘錯誤、屏障檔保留、不更新成功時刻。
+        let error = settle_daemon_tick(&conn, &last_ok, &marker, long, Ok(()))
             .expect_err("gate 尚未持久化");
         assert!(!error.is_busy_or_locked(), "{error}");
-        assert!(pending.load(Ordering::SeqCst));
+        assert!(marker_present(&marker));
         assert!(last_ok.lock().unwrap().is_none());
+        fs::remove_file(&marker).unwrap();
 
-        // 上次成功在容忍上限內 → 只回傳 BUSY，不設屏障、不嘗試關閘。
+        // 上次成功在容忍上限內 → 只回傳 BUSY，不建屏障檔、不嘗試關閘。
         let last_ok = Mutex::new(Some(Instant::now()));
-        let pending = AtomicBool::new(false);
-        let error = settle_daemon_tick(&conn, &last_ok, &pending, long, Err::<(), _>(busy()))
+        let error = settle_daemon_tick(&conn, &last_ok, &marker, long, Err::<(), _>(busy()))
             .expect_err("busy");
         assert!(error.is_busy_or_locked(), "{error}");
-        assert!(!pending.load(Ordering::SeqCst), "上限內不得設屏障");
+        assert!(!marker_present(&marker), "上限內不得建屏障檔");
 
-        // 超過上限（tolerance 0、量測在操作結束後）→ 設屏障。
-        let error = settle_daemon_tick(
+        // 超過上限（tolerance 0、量測在操作結束後）→ 建屏障檔。
+        settle_daemon_tick(
             &conn,
             &last_ok,
-            &pending,
+            &marker,
             Duration::ZERO,
             Err::<(), _>(busy()),
         )
         .expect_err("busy");
-        assert!(error.is_busy_or_locked(), "{error}");
-        assert!(pending.load(Ordering::SeqCst), "超過上限必須設屏障");
+        assert!(marker_present(&marker), "超過上限必須建屏障檔");
+        fs::remove_file(&marker).unwrap();
 
-        // 非寫鎖錯誤 → 一律設屏障。
-        let pending = AtomicBool::new(false);
+        // 非寫鎖錯誤 → 一律建屏障檔。
         settle_daemon_tick(
             &conn,
             &Mutex::new(Some(Instant::now())),
-            &pending,
+            &marker,
             long,
             Err::<(), _>(StoreError::InvalidData("unobservable".into())),
         )
         .expect_err("invalid");
-        assert!(pending.load(Ordering::SeqCst));
+        assert!(marker_present(&marker));
         assert_eq!(TRANSIENT_LOCK_TOLERANCE, Duration::from_secs(300));
+    }
+
+    /// 屏障檔無法確認是否存在（例如上層目錄不可讀）時視為存在（fail-closed）。
+    #[test]
+    fn r105_f6_marker_presence_fails_closed_on_errors_other_than_not_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!marker_present(&dir.path().join("absent")));
+        let file = dir.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(marker_present(&file));
+        assert!(
+            marker_present(&file.join("under-a-file")),
+            "ENOTDIR 不是不存在"
+        );
     }
 }

@@ -212,8 +212,8 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         return Ok(Vec::new());
     }
     // R105-F6：包絡需要 fail-closed、但 intake／派工 gate 還沒寫進 store（例如關閘也遇到寫鎖）時，
-    // 行程內屏障同樣不 launch；gate 持久化後由上面的 launch_allowed 接手。
-    if crate::cli_m5::trial_envelope::envelope_fail_closed_pending() {
+    // Core 建立的跨行程屏障檔同樣不 launch；gate 持久化後由上面的 launch_allowed 接手。
+    if crate::cli_m5::trial_envelope::envelope_fail_closed_pending(config) {
         return Ok(Vec::new());
     }
     let jobs = thala_store::facts::load_launchable_jobs(connection).map_err(store_io)?;

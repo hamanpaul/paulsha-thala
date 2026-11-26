@@ -10632,16 +10632,18 @@ fn r105_f6_busy() -> thala_store::connection::StoreError {
 /// 鎖釋放後下一輪恢復。
 #[test]
 fn m5_r105_f6_daemon_tick_lock_contention_within_tolerance_keeps_dispatch_open() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
-    use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick_with_state;
+    use thala_daemon::cli_m5::trial_envelope::{
+        daemon_envelope_tick_with_state, envelope_fail_closed_marker,
+    };
     let site = no_copilot_exhaustion_site();
     submit_cohort(&site, 1, &full_registry(&site)).expect("cohort claim");
     let conn = site_connection(&site);
-    let (last_ok, pending) = (Mutex::new(None), AtomicBool::new(false));
+    let last_ok = Mutex::new(None);
+    let marker = envelope_fail_closed_marker(&site.config);
     let t0 = unix_now();
     seed_control_report(&site, t0);
-    daemon_envelope_tick_with_state(&conn, &site.config, t0, &last_ok, &pending)
+    daemon_envelope_tick_with_state(&conn, &site.config, t0, &last_ok, &marker)
         .expect("first tick");
     assert!(!intake_closed(&conn));
 
@@ -10650,7 +10652,7 @@ fn m5_r105_f6_daemon_tick_lock_contention_within_tolerance_keeps_dispatch_open()
     holder
         .execute_batch("BEGIN IMMEDIATE")
         .expect("hold the SQLite write lock");
-    let error = daemon_envelope_tick_with_state(&conn, &site.config, t0 + 301, &last_ok, &pending)
+    let error = daemon_envelope_tick_with_state(&conn, &site.config, t0 + 301, &last_ok, &marker)
         .expect_err("寫鎖被佔用時 tick 失敗");
     holder
         .execute_batch("ROLLBACK")
@@ -10659,24 +10661,24 @@ fn m5_r105_f6_daemon_tick_lock_contention_within_tolerance_keeps_dispatch_open()
         error.is_busy_or_locked(),
         "真實寫鎖競爭必須以 BUSY／LOCKED 回到 tick：{error}"
     );
-    assert!(!pending.load(Ordering::SeqCst), "容忍上限內不得設屏障");
+    assert!(!marker.exists(), "容忍上限內不得建屏障檔");
     assert!(!intake_closed(&conn), "容忍上限內不得關 intake");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 
-    daemon_envelope_tick_with_state(&conn, &site.config, t0 + 302, &last_ok, &pending)
+    daemon_envelope_tick_with_state(&conn, &site.config, t0 + 302, &last_ok, &marker)
         .expect("鎖釋放後恢復");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 }
 
 /// R105-F6：寫鎖競爭的容忍有上限，且關閘一定持久化。本行程從未成功 → fail-closed；上限內不關閘；
-/// 超過上限 → 關 intake 與派工（I-ENV）；先前寫不進的關閘在下一輪（即使 tick 成功）補寫。以合成 BUSY 驗證。
+/// 超過上限 → 關 intake 與派工（I-ENV）；先前寫不進的關閘（屏障檔仍在）在下一輪（即使 tick 成功）補寫。
+/// 以合成 BUSY 驗證。
 #[test]
 fn m5_r105_f6_lock_contention_beyond_tolerance_fails_closed() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use thala_daemon::cli_m5::trial_envelope::{
-        daemon_envelope_tick_with_state, settle_daemon_tick_for_test,
+        daemon_envelope_tick_with_state, envelope_fail_closed_marker, settle_daemon_tick_for_test,
     };
     let t0 = unix_now();
     let long = Duration::from_secs(3_600);
@@ -10690,54 +10692,51 @@ fn m5_r105_f6_lock_contention_beyond_tolerance_fails_closed() {
     // 從未成功過。
     let site = fresh_site();
     let conn = site_connection(&site);
-    let pending = AtomicBool::new(false);
-    settle_daemon_tick_for_test(
-        &conn,
-        &Mutex::new(None),
-        &pending,
-        long,
-        Err(r105_f6_busy()),
-    )
-    .expect_err("busy");
+    let marker = envelope_fail_closed_marker(&site.config);
+    settle_daemon_tick_for_test(&conn, &Mutex::new(None), &marker, long, Err(r105_f6_busy()))
+        .expect_err("busy");
     assert!(
         intake_closed(&conn),
         "本行程從未成功過，寫鎖競爭必須 fail-closed"
     );
-    assert!(!pending.load(Ordering::SeqCst), "gate 已持久化即清除屏障");
+    assert!(!marker.exists(), "gate 已持久化即刪除屏障檔");
 
     // 上限內／超過上限。
     let site = fresh_site();
     let conn = site_connection(&site);
-    let (last_ok, pending) = (Mutex::new(None), AtomicBool::new(false));
-    daemon_envelope_tick_with_state(&conn, &site.config, t0, &last_ok, &pending)
+    let (last_ok, marker) = (Mutex::new(None), envelope_fail_closed_marker(&site.config));
+    daemon_envelope_tick_with_state(&conn, &site.config, t0, &last_ok, &marker)
         .expect("successful tick");
-    settle_daemon_tick_for_test(&conn, &last_ok, &pending, long, Err(r105_f6_busy()))
+    settle_daemon_tick_for_test(&conn, &last_ok, &marker, long, Err(r105_f6_busy()))
         .expect_err("busy");
     assert!(!intake_closed(&conn), "上限內不關閘");
+    assert!(!marker.exists(), "上限內不得建屏障檔");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
     settle_daemon_tick_for_test(
         &conn,
         &last_ok,
-        &pending,
+        &marker,
         Duration::ZERO,
         Err(r105_f6_busy()),
     )
     .expect_err("busy");
     assert!(intake_closed(&conn), "超過上限必須 fail-closed");
     assert!(!thala_daemon::gates::dispatch_open(&conn).unwrap());
+    assert!(!marker.exists(), "gate 已持久化即刪除屏障檔");
 
-    // 先前寫不進的關閘（屏障仍在）：下一輪即使 tick 成功也先補寫 gate。
+    // 先前寫不進的關閘（屏障檔仍在）：下一輪即使 tick 成功也先補寫 gate。
     let site = fresh_site();
     let conn = site_connection(&site);
-    let pending = AtomicBool::new(true);
+    let marker = envelope_fail_closed_marker(&site.config);
+    std::fs::write(&marker, b"{}").expect("先前留下的屏障檔");
     settle_daemon_tick_for_test(
         &conn,
         &Mutex::new(Some(Instant::now())),
-        &pending,
+        &marker,
         long,
         Ok(()),
     )
     .expect("gate 補寫成功");
     assert!(intake_closed(&conn), "待持久化的關閘必須補寫");
-    assert!(!pending.load(Ordering::SeqCst));
+    assert!(!marker.exists());
 }

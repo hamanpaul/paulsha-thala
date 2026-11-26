@@ -5,7 +5,8 @@
 //!
 //! 本檔是 `core_loop.rs` 檔尾 `m5_r102_f20_tests` 子模組的本體（`#[path]` 掛入），直接驅動私有的
 //! `process_claim`／`derive_core_step_for_tick`，真 Git repo、真 SQLite store；git 以 wrapper 指令碼
-//! 讓 `rev-list --all` 在旗標檔存在時失敗（模擬瞬斷），旗標移除即恢復。
+//! 讓 candidate 歷史掃描的 `rev-list`（V8-LAUNCH 起為 `rev-list --ignore-missing --stdin`，語意等同 `--all`
+//! 但略過缺物件的 ref／worktree HEAD）在旗標檔存在時失敗（模擬瞬斷），旗標移除即恢復。
 
 use super::*;
 use thala_domain::ids::ClaimId;
@@ -17,7 +18,8 @@ use super::tests::m4_fixture_config;
 #[cfg(unix)]
 use thala_domain::next_step::{Diagnostic, WaitingCondition};
 
-/// 回傳旗標檔路徑；旗標存在時 `git rev-list --all` 以 128 離開（stderr 帶可辨識的字串）。
+/// 回傳旗標檔路徑；旗標存在時 candidate 歷史掃描的 `git rev-list --ignore-missing --stdin` 以 128 離開
+/// （stderr 帶可辨識的字串）。
 #[cfg(unix)]
 fn flaky_rev_list_git(fixture: &mut thala_git::fixture::RepoFixture) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -33,7 +35,7 @@ fn flaky_rev_list_git(fixture: &mut thala_git::fixture::RepoFixture) -> std::pat
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n  *rev-list*--all*)\n    if [ -e {flag} ]; then echo 'fatal: simulated transient failure' >&2; exit 128; fi\n    ;;\nesac\nexec {git} \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in\n  *rev-list*--ignore-missing*--stdin*)\n    if [ -e {flag} ]; then echo 'fatal: simulated transient failure' >&2; exit 128; fi\n    ;;\nesac\nexec {git} \"$@\"\n",
             flag = quote(flag.to_str().unwrap()),
             git = quote(git.trim()),
         ),

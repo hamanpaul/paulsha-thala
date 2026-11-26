@@ -341,6 +341,14 @@ impl GitCli {
             input.push('\n');
         }
         input.push_str("HEAD\n");
+        // `rev-list --all` 也掃每個 linked worktree 的 HEAD；job worktree 以 --detach 建立，builder 的提交
+        // 可能只有那個 HEAD 走得到。指向缺少物件的 HEAD 與缺物件的 ref 一樣由 --ignore-missing 略過。
+        for worktree in self.worktree_list()? {
+            if let Some(head) = worktree.head {
+                input.push_str(head.as_ref());
+                input.push('\n');
+            }
+        }
         let args = [
             OsString::from("rev-list"),
             OsString::from("--ignore-missing"),

@@ -724,28 +724,28 @@ pub(crate) fn peer_targets_in(
             .join(claim)
             .join(lease.job.job.to_string())
             .join(lease.job.attempt.to_string());
-        push_peer(&mut peers, worktree, PeerSurface::Worktree);
+        push_peer(&mut peers, worktree, PeerSurface::Worktree)?;
         push_peer(
             &mut peers,
             Path::new(&paths.job_home_root).join(&key),
             PeerSurface::JobHome,
-        );
+        )?;
         // spec_gap：§9.1 只稱「input 快照」未指定實體目錄；暫採 launch 每 attempt 的 skill 掛載目錄。
         push_peer(
             &mut peers,
             Path::new(&paths.skill_mount_root).join(&key),
             PeerSurface::Input,
-        );
+        )?;
         // spec_gap：attempt object 目錄（`GIT_OBJECT_DIRECTORY`）在 PeerSurface 四值中無專屬標籤，暫標 Input。
         push_peer(
             &mut peers,
             Path::new(&paths.attempt_objects_root).join(&key),
             PeerSurface::Input,
-        );
+        )?;
         for pid in proc_pids_with_uid(proc_root, lease.uid)? {
             let process = proc_root.join(pid.to_string());
-            push_peer(&mut peers, process.join("environ"), PeerSurface::Proc);
-            push_peer(&mut peers, process.join("fd"), PeerSurface::Proc);
+            push_peer(&mut peers, process.join("environ"), PeerSurface::Proc)?;
+            push_peer(&mut peers, process.join("fd"), PeerSurface::Proc)?;
         }
     }
     // `/state` 不屬任何租約，每次都列入。spec_gap：同上，PeerSurface 無 /state 標籤，暫標 Input。
@@ -753,16 +753,34 @@ pub(crate) fn peer_targets_in(
         &mut peers,
         PathBuf::from(&paths.state_dir),
         PeerSurface::Input,
-    );
+    )?;
     Ok(peers)
 }
 
-fn push_peer(peers: &mut Vec<PeerSpec>, path: PathBuf, surface: PeerSurface) {
+fn push_peer(peers: &mut Vec<PeerSpec>, path: PathBuf, surface: PeerSurface) -> io::Result<()> {
+    let exists_in_root_view =
+        root_view_exists(fs::symlink_metadata(&path).map(|_| ()), surface, &path)?;
     peers.push(PeerSpec {
-        exists_in_root_view: fs::symlink_metadata(&path).is_ok(),
+        exists_in_root_view,
         path: path.to_string_lossy().into_owned(),
         surface,
     });
+    Ok(())
+}
+
+/// root 視角的 stat 結果 → `exists_in_root_view`（R105-F5 審查）。只有確定不存在才可排除：一般路徑限
+/// `ENOENT`，`/proc/<pid>/…` 另容許程序結束途中的 `ESRCH`。其他錯誤（EACCES、EIO…）無法證明路徑
+/// 不存在，拒絕建立探針輸入（fail-closed），不能悄悄把該 peer 從比較分母排除。
+fn root_view_exists(stat: io::Result<()>, surface: PeerSurface, path: &Path) -> io::Result<bool> {
+    match stat {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if surface == PeerSurface::Proc && proc_entry_vanished(&error) => Ok(false),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("無法確認 peer 路徑 {} 是否存在：{error}", path.display()),
+        )),
+    }
 }
 
 fn claim_of(connection: &Connection, job: &JobRef) -> io::Result<String> {
@@ -1183,6 +1201,31 @@ pub(crate) mod tests {
         assert!(!proc_entry_vanished(&io::Error::from(
             io::ErrorKind::PermissionDenied
         )));
+    }
+
+    /// R105-F5 審查：root 的 stat 只有確定不存在（ENOENT；Proc 另含 ESRCH）才把 peer 標為不存在，
+    /// 其他錯誤拒絕建立探針輸入，不能悄悄縮小比較分母。
+    #[test]
+    fn r105_f5_root_view_stat_errors_other_than_not_found_refuse_the_probe_input() {
+        let path = Path::new("/peer/path");
+        let esrch = || Err(io::Error::from_raw_os_error(libc::ESRCH));
+        assert!(root_view_exists(Ok(()), PeerSurface::Worktree, path).unwrap());
+        for surface in [
+            PeerSurface::Worktree,
+            PeerSurface::JobHome,
+            PeerSurface::Input,
+            PeerSurface::Proc,
+        ] {
+            assert!(!root_view_exists(Err(io::ErrorKind::NotFound.into()), surface, path).unwrap());
+            for errno in [libc::EACCES, libc::EIO, libc::ENOTDIR] {
+                let error =
+                    root_view_exists(Err(io::Error::from_raw_os_error(errno)), surface, path)
+                        .expect_err("無法證明不存在的 stat 錯誤必須 fail-closed");
+                assert!(error.to_string().contains("/peer/path"), "{error}");
+            }
+        }
+        assert!(!root_view_exists(esrch(), PeerSurface::Proc, path).unwrap());
+        assert!(root_view_exists(esrch(), PeerSurface::Worktree, path).is_err());
     }
 
     pub(crate) fn fake_probe(dir: &Path, body: &str) -> PathBuf {

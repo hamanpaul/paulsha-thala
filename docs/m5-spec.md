@@ -6811,7 +6811,8 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
 - **V8-PROBE（隔離探針的程序掃描；§9.1 第 2 點）**：r105 彩排 X4 平行窗中，s9 coverage 的 gate-hygiene job 在 BeforeAgent 組建探針輸入時失敗，記成隔離事故（`probe_error`：探針輸入無法編碼：No such process (os error 3)），claim 受阻等 owner 裁決。
   - 原因：列 peer UID 程序時，程序在列出 `/proc` 之後、讀 `/proc/<pid>/status` 之前結束，核心回 `ESRCH`；原實作只把 `ENOENT` 當成「程序已結束」略過，`ESRCH` 被當成探針輸入錯誤。並行越多（X4 窗、平行 gates 的短命程序）越容易發生；不是隔離失效。
   - 修正：`ENOENT` 與 `ESRCH` 都視為程序已結束而略過（與 `release.rs` 的 `proc_entry_disappeared` 同一判定），其他讀取錯誤（如 `EACCES`）與 status 格式不合仍 fail-closed。租約 UID 掃描（`uid_lease` 的 `scan_proc_uids_at`，launch 準備與回收時使用）有同一競態，一併套用；修正前它會把 launch 準備記成 `lease_unsafe`（需 owner 裁決）或中斷當輪回收。
-  - 影響：修正前每次發生都需要 owner 裁決（記一次介入）；修正後同一情況不產生事故。只涵蓋 status 讀取：peer 路徑的 root stat 錯誤仍一律視為不存在（既有行為，未改）。
+  - peer 路徑的 root stat（`exists_in_root_view`）：原本任何錯誤都當成不存在，會悄悄把該 peer 排出比較分母。owner 裁決 T1 前一併修正：只有 `ENOENT`（`/proc/<pid>/…` 另含 `ESRCH`）才是不存在，其他錯誤（EACCES、EIO、ENOTDIR…）拒絕建立探針輸入（fail-closed，記成 probe_error 隔離事故）。
+  - 影響：修正前 ESRCH 每次發生都需要 owner 裁決（記一次介入）；修正後同一情況不產生事故。stat 改為 fail-closed 後，root 遇到非 ENOENT 錯誤會產生隔離事故（root 在這些路徑實際上只會遇到 ENOENT）。
 - **V8-X7（X7 重工方向；§9.9）**：`rework_rounds` 的方向原為「越多越好」，改為越少越好。
 - **owner 裁決（2026-11-25）**：
   - 題目同樣 11 張；原本使用 `copilot/mai-code-1.1-flash` 的 5 張（#8、#14、#19、#20、#44）改用 `claude/claude-haiku-5-5` builder，copilot 只保留在 1 張 coverage 以取得路由證據；route_version 維持 `full`。

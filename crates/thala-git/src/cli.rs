@@ -317,6 +317,34 @@ impl GitCli {
         self.run_with_timeout(command_args, timeout)
     }
 
+    /// M5 v8（N-16）：所有 ref（與 HEAD）可達的 commit，略過 tip 物件不存在的 ref。
+    ///
+    /// `git rev-list --all` 只要有一個 ref 指向缺少的物件就整體失敗（`fatal: bad object`）。builder 在自己的
+    /// worktree 提交時，物件寫進 job 專屬的 attempt 物件目錄，分支 ref 卻在受管 repo 的共用 refs；在那個
+    /// worktree 被清除之前，`--all` 對所有其他 claim 都會失敗，Core 因此找不到 candidate 的 commit、不建
+    /// candidate ref。這裡先列出 ref tip，再交給 `rev-list --ignore-missing --stdin`，缺物件的 tip 直接略過。
+    pub(crate) fn commits_reachable_from_existing_refs(&self) -> Result<String, GitCliError> {
+        let refs = self.run([
+            OsString::from("for-each-ref"),
+            OsString::from("--format=%(objectname)"),
+        ])?;
+        let mut input = crate::identity::output_text(refs.stdout, "for-each-ref objectname")?;
+        if !input.is_empty() && !input.ends_with('\n') {
+            input.push('\n');
+        }
+        input.push_str("HEAD\n");
+        let args = [
+            OsString::from("rev-list"),
+            OsString::from("--ignore-missing"),
+            OsString::from("--stdin"),
+        ];
+        let output = self.run_input(args.iter(), input.as_bytes())?;
+        if !output.status.success() {
+            return Err(self.command_error(args.iter(), &output.stderr));
+        }
+        crate::identity::output_text(output.stdout, "rev-list reachable from existing refs")
+    }
+
     pub(crate) fn run_raw<I, S>(&self, args: I) -> Result<Output, GitCliError>
     where
         I: IntoIterator<Item = S>,

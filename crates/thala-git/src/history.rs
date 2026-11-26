@@ -375,11 +375,11 @@ impl GitHistoryPort for GitCli {
         else {
             return Ok(None);
         };
-        let output = self
-            .run([OsString::from("rev-list"), OsString::from("--all")])
-            .map_err(|error| error.to_string())?;
-        let commits =
-            output_text(output.stdout, "rev-list --all").map_err(|error| error.to_string())?;
+        // 錯誤訊息保留「rev-list --all」：這是同一個歷史掃描（只略過 tip 物件不存在的 ref），失敗的實際命令與
+        // 退出碼接在後面。
+        let commits = self
+            .commits_reachable_from_existing_refs()
+            .map_err(|error| format!("rev-list --all（略過缺物件的 ref）：{error}"))?;
         let mut first_error: Option<String> = None;
         let mut failed = 0usize;
         for line in commits.lines() {

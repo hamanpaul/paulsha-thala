@@ -203,6 +203,14 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         return Ok(Vec::new());
     }
     let mut refresh = BTreeSet::new();
+    // M5 v8（N-17）：launch gate 關閉（Drain、DiskCritical 等，IntakeClosed 除外）時 begin_launch 一定拒絕。
+    // 先在準備任何 worktree／家目錄之前確認，避免每輪準備後又整批搬進 isolation，以及準備中的 root
+    // 2750 目錄讓 Core 的 `doctor --strict` 讀不到 worktree_root。交易內的 recheck 仍是競態防線。
+    if !thala_domain::release::launch_allowed(
+        &thala_store::facts::load_dispatch_gates(connection).map_err(store_io)?,
+    ) {
+        return Ok(Vec::new());
+    }
     let jobs = thala_store::facts::load_launchable_jobs(connection).map_err(store_io)?;
     for job in jobs {
         if daemon_shutdown_requested() {
@@ -1063,8 +1071,16 @@ fn launch_one_inner(
         }
         match checkout_for_job(config, initial_facts, job) {
             Ok(checkout) => resolved_checkout = Some(checkout),
-            Err(detail) => {
-                crate::worktree::note_add_failure(&intent.id.0);
+            Err(error) => {
+                // M5 v8（N-16）：依賴 candidate 的 job 可以在 Core 建立 ref 之前 dispatch（M2 規格）；
+                // ref 尚未建立是正常的等待，不能累計成三次上限，否則 ref 建好後這個 attempt 也永遠不再嘗試。
+                let detail = match error {
+                    CheckoutError::AwaitingRef(detail) => detail,
+                    CheckoutError::Failed(detail) => {
+                        crate::worktree::note_add_failure(&intent.id.0);
+                        detail
+                    }
+                };
                 thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
                     .map_err(store_io)?;
                 doctor_entries.push(DoctorEntry {
@@ -2098,6 +2114,17 @@ fn gate_launch_kind(facts: &ClaimFacts, stage: &Stage) -> io::Result<LaunchKind>
     })
 }
 
+/// Why a worktree job's checkout could not be resolved. Both variants carry the doctor detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckoutError {
+    /// The store has no ref record at all for the candidate yet: Core has not created it. This is the
+    /// normal wait between dispatch and CreateCandidateRef (M5 v8 N-16) and does not count toward
+    /// the consecutive preparation failure cap.
+    AwaitingRef(String),
+    /// A recycled ref, a ref missing from Git, or a Git error: a real preparation failure.
+    Failed(String),
+}
+
 /// The commit a worktree job checks out (m3-wp12b-r6-rulings (a)). A CurrentCandidate input checks out
 /// the candidate's own commit: its live ref recorded in the store is resolved read-only through
 /// thala-git, so the worktree HEAD is the commit that `worktree_record_matches` compares. Other inputs
@@ -2106,17 +2133,32 @@ fn checkout_for_job(
     config: &crate::config::DaemonConfig,
     facts: &ClaimFacts,
     job: &Job,
-) -> Result<thala_domain::ids::CommitId, String> {
+) -> Result<thala_domain::ids::CommitId, CheckoutError> {
     let Some(candidate_id) = &job.input.candidate_input else {
         return Ok(facts.merge_queue.current_tip.clone());
     };
-    let reference = facts
+    let no_live_ref = format!("candidate ref 無法解析：candidate {candidate_id} 沒有 live ref");
+    let Some(reference) = facts
         .candidate_refs
         .iter()
         .find(|reference| &reference.candidate == candidate_id && reference.recycled_by.is_none())
-        .ok_or_else(|| format!("candidate ref 無法解析：candidate {candidate_id} 沒有 live ref"))?;
-    let unresolved =
-        |reason: String| format!("candidate ref 無法解析：{}：{reason}", reference.ref_name);
+    else {
+        let ever_recorded = facts
+            .candidate_refs
+            .iter()
+            .any(|reference| &reference.candidate == candidate_id);
+        return Err(if ever_recorded {
+            CheckoutError::Failed(no_live_ref)
+        } else {
+            CheckoutError::AwaitingRef(no_live_ref)
+        });
+    };
+    let unresolved = |reason: String| {
+        CheckoutError::Failed(format!(
+            "candidate ref 無法解析：{}：{reason}",
+            reference.ref_name
+        ))
+    };
     let git = thala_git::cli::GitCli::open(PathBuf::from(&config.repo_dir))
         .map_err(|error| unresolved(error.to_string()))?;
     git.resolve_ref(&reference.ref_name)

@@ -24,6 +24,7 @@ use thala_domain::ids::{
 };
 use thala_domain::job::{InputManifest, Job, JobIsolation, JobRef, JobState};
 use thala_domain::persona::Persona;
+use thala_domain::ports::GitHistoryPort;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_git::cli::GitCli;
@@ -566,6 +567,147 @@ fn m3_wp7_followup_a_parse_failures_stop_at_three_without_git() {
         Some(value) => std::env::set_var("THALA_GIT_BIN", value),
         None => std::env::remove_var("THALA_GIT_BIN"),
     }
+}
+
+/// M5 v8（N-16）：依賴 candidate 的 job 可以在 Core 建立 ref 之前 dispatch。store 還沒有任何 ref 紀錄時
+/// 是正常的等待：每輪照常寫 doctor、不啟動，但不累計三次上限；ref 建好之後同一個 attempt 必須能啟動。
+#[test]
+fn m5_v8_candidate_ref_not_yet_created_is_a_wait_not_a_preparation_failure() {
+    // store 尚無任何 ref 紀錄（Core 還沒執行 CreateCandidateRef）；Git 端的 ref 在 Core 成功後才登記。
+    let fixture = candidate_reviewer_fixture(false, true);
+
+    // 超過三次上限的輪數：每輪都只是等待。
+    for tick in 1..=5 {
+        let (spawns, doctor) = launch_candidate_job(&fixture);
+        assert_eq!(spawns, 0, "tick {tick}: no ref yet, must not launch");
+        let entry = doctor
+            .iter()
+            .find(|entry| {
+                entry.kind == DoctorKind::WorktreeAddFailed
+                    && entry.job.as_ref() == Some(&fixture.job.r#ref)
+            })
+            .unwrap_or_else(|| panic!("tick {tick}: no WorktreeAddFailed entry: {doctor:?}"));
+        assert!(
+            entry.detail.contains("沒有 live ref") && !entry.detail.contains("停止解析與準備"),
+            "tick {tick}: waiting must not reach the cap: {}",
+            entry.detail
+        );
+        assert!(
+            !fixture.worktree.exists(),
+            "tick {tick}: no worktree may be created"
+        );
+    }
+
+    // Core 建好 ref（與正式路徑相同：先寫 operation intent，再記成功結果並登記 ref）。
+    let candidate = fixture.job.input.candidate_input.clone().unwrap();
+    let tree = GitCli::open(fixture.runtime.repo_dir.clone())
+        .unwrap()
+        .tree_of(&fixture.candidate_commit)
+        .unwrap();
+    let operation = OperationId::from("op-m5-v8-create-candidate-ref-late");
+    thala_store::write::insert_git_operation(
+        &fixture.connection,
+        &GitOperation {
+            id: operation.clone(),
+            claim: fixture.job.claim.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(fixture.candidate_commit.clone()),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(tree)),
+            ship_candidate: None,
+            candidate: Some(candidate),
+            child_candidate: None,
+            requested_seq: Seq(1_000_000),
+            result: None,
+        },
+    )
+    .unwrap();
+    thala_store::write::record_git_operation_result(
+        &fixture.connection,
+        &operation,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(1_000_001),
+        },
+    )
+    .unwrap();
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+    assert_eq!(
+        spawns, 1,
+        "the ref now exists; the same attempt must launch: {doctor:?}"
+    );
+    assert!(matches!(
+        job_state(&fixture.connection, &fixture.job),
+        JobState::Launched(_)
+    ));
+}
+
+/// M5 v8（N-17）：launch gate 關閉（例如 Drain）時，launcher 不得準備任何 worktree／家目錄／skill mount
+/// （以前會準備後在 begin_launch 被拒、整批搬進 isolation，每輪重來）；閘門解除後照常啟動。
+#[test]
+fn m5_v8_launch_gate_closed_prepares_nothing() {
+    let fixture = candidate_reviewer_fixture(true, true);
+    thala_daemon::gates::set_gate(&fixture.connection, "Drain", true).unwrap();
+    let isolation = PathBuf::from(&fixture.config.paths.isolation_root);
+    let job_home = PathBuf::from(&fixture.config.paths.job_home_root).join(format!(
+        "{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let skill_mount = PathBuf::from(&fixture.config.paths.skill_mount_root).join(format!(
+        "{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let abandoned = || {
+        std::fs::read_dir(&isolation)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("launch-abandoned-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    for tick in 1..=3 {
+        let (spawns, _) = launch_candidate_job(&fixture);
+        assert_eq!(spawns, 0, "tick {tick}: the launch gate is closed");
+        assert!(
+            !fixture.worktree.exists(),
+            "tick {tick}: no worktree may be prepared"
+        );
+        assert!(
+            !job_home.exists(),
+            "tick {tick}: no job home may be prepared"
+        );
+        assert!(
+            !skill_mount.exists(),
+            "tick {tick}: no skill mount may be prepared"
+        );
+        assert_eq!(
+            abandoned(),
+            0,
+            "tick {tick}: nothing may be moved to isolation"
+        );
+        assert!(matches!(
+            job_state(&fixture.connection, &fixture.job),
+            JobState::Ready
+        ));
+    }
+    thala_daemon::gates::set_gate(&fixture.connection, "Drain", false).unwrap();
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+    assert_eq!(
+        spawns, 1,
+        "the gate is open again; the job must launch: {doctor:?}"
+    );
 }
 
 /// The process-tree exit row of one job: (reason, runtime_instance_id, observed_seq).

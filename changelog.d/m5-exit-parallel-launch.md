@@ -1,0 +1,1 @@
+- 修正平行 claim 會讓依賴 candidate 的 job 永遠停在 Ready：Core 找 candidate commit 時略過 tip 物件不存在的 ref（另一個 builder 在自己物件目錄的提交不再讓 `rev-list --all` 整體失敗）；launcher 把「candidate ref 尚未建立」視為等待而非準備失敗，不再因三次上限永久停止；launch gate 關閉時不再每輪準備 worktree 又搬進 isolation。

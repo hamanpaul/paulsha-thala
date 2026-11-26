@@ -185,6 +185,39 @@ fn git_history_finds_commit_for_candidate_identity() {
         .is_none());
 }
 
+/// M5 v8（N-16）：builder 在自己的 attempt 物件目錄提交時，分支 ref 在共用 refs 但物件不在共用庫。
+/// `rev-list --all` 會因這個 ref 整體失敗；找 candidate 的 commit 必須略過它，仍找到 candidate。
+#[test]
+fn m5_v8_candidate_commit_found_when_another_ref_points_to_a_missing_object() {
+    let fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let commit = fixture.commit_file("src.txt", b"candidate\n", "candidate");
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&ClaimId::from("claim"), &commit, &base)
+        .unwrap();
+    let dangling = fixture
+        .dir
+        .path()
+        .join(".git/refs/heads/thala/other-claim/build/1");
+    std::fs::create_dir_all(dangling.parent().unwrap()).unwrap();
+    std::fs::write(&dangling, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+    let all = git(&fixture, &["rev-list", "--all"]);
+    assert!(
+        !all.status.success(),
+        "前提：rev-list --all 會因缺物件的 ref 失敗"
+    );
+
+    assert_eq!(
+        fixture.cli.commit_of_candidate(&identity),
+        Some(commit.clone())
+    );
+    assert_eq!(
+        fixture.cli.commit_of_candidate_checked(&identity),
+        Ok(Some(commit))
+    );
+}
+
 #[test]
 fn git_history_changed_paths_and_reachable_follow_git_objects() {
     let fixture = RepoFixture::init(false);

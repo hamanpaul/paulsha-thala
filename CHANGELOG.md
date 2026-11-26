@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 v8 平行啟動修正：candidate commit 掃描略過缺物件的 ref；candidate ref 尚未建立時 launcher 只等待、不累計三次上限；launch gate 關閉時不準備 worktree。
+
 - M5 v8 補充修正：GC 讀回結束時還原共用物件權限，`upgrade-image`／`rollback-image` 在停止容器前先正規化（否則 GC 之後 daemon 無法再啟動）；pair-run 的本機 source 覆寫接受路徑含 `@` 的既存目錄（Thala job 的暫存目錄即含 `@`，原本讓 unit gate 在 RC 基線上必然失敗）。
 
 - M5 正式 T1 v7 之後的修正（v8，規格「R105 正式 T1 v7 之後的修正」）：外連擷取只收目標容器的 conntrack 事件並忽略 tshark extcap 警告；外連取樣改由獨立執行緒每 2 秒執行；`m5 finalize` 以 tar 串流進出容器並帶 bypass 稽核；已結案 claim 離開 merge queue；ship candidate 衝突修補取得衝突內容並以 target 為比較基準；沒有 active 試跑凍結時 image 升級與回滾略過 rc-subset；X7 重工方向改為越少越好。

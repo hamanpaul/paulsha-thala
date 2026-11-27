@@ -6796,7 +6796,7 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - GC 讀回結束時（無論 gc 成敗）還原兩項：整個 `.git` 的擁有者，以及 `.git/objects` 之下一般檔 0444、目錄 0755（不跟隨 symlink）。兩項各自嘗試，其中一項失敗不影響另一項；chown、chmod 與遍歷（讀 metadata、列目錄）的錯誤都帶失敗的路徑。
   - `upgrade-image` 與 `rollback-image` 在停止容器前，先在仍在執行的容器內以 Core 身分做同樣的正規化（`thala-ctl.d/normalize-shared-objects.py`）。repo 路徑取自 daemon 設定的 `repo_dir`，設定讀不到或不是絕對路徑就失敗。腳本經 stdin 寫入容器內的暫存檔、核對 SHA-256 後才執行，輸入被截斷或為空時不會被當成成功。讀不到或無法修正的項目（含列不出內容的目錄，例如不是 Core 擁有）會列出第一個路徑，須先由 root 修正擁有者。任何失敗都不停止容器、不寫操作紀錄。
   - 範圍與限制：正規化在正常路徑寫操作紀錄、停止容器之前執行一次；接續（重跑）路徑不重複執行。檢查與 chmod 是兩個步驟，沒有做成原子操作——共用物件樹只有 Core 可寫，不防範 Core 自己在這期間改動它。
-  - 啟動檢查本身不變。
+  - 啟動檢查本身不變（R105-F8 之後，Core 擁有且權限為契約子集的節點改為收斂，見 V8-OBJMODE）。
   - 複本驗證：正規化後新 RC 在正式資料上正常啟動、strict doctor 通過、merge queue 的 2 筆殘留自動清除、取樣間隔 2.0 秒；作廢 v7 並重設 trial／inject 後 strict doctor 與 exit-gate 通過。
 - **V8-PAIR（pair-run 測試在 gate job 環境必然失敗；§9.9 對照組、gate 執行環境）**：Thala job 的暫存目錄是 `…/j-<id>@<attempt>/tmp`，路徑一定含 `@`。`m5-pair-run.sh` 對本機 source 覆寫的檢查原本只要值含 `@` 就當成認證資訊拒絕，而 `m5_pair_run_script` 的夾具把 bare repo 建在暫存目錄下，所以整個 workspace 的 unit gate 在 RC 基線上必然失敗（23 個測試失敗 16 個）。每張 cohort 都會改到 workspace package 以外的檔案（至少 changelog），gate 範圍因此退回整個 workspace，第一張 cohort 一定撞到。正式 v7 能通過，是因為第一張（#7）的 builder 在自己的 candidate 裡順手修了，後面各張從 trial 分支繼承；這個修正從未回到 RC，trial 重設後會再次遺失（彩排重現：v7 #7 重試 8 輪後受阻）。修正：
   - 無 host 的 `file://` URL 先還原成本機路徑；以絕對路徑指定的既存目錄直接接受（路徑可含 `@`）；其餘的值（含相對路徑，即使剛好有同名目錄）照舊檢查，含認證資訊或遠端 URL 仍拒絕，拒絕訊息不回顯覆寫值。使用覆寫來源時，git 取得 base 失敗的錯誤輸出不回顯（只印固定的失敗結論）。這個覆寫只供彩排；正式環境不設定，行為不變。
@@ -6820,6 +6820,12 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - 觀測寫列節流（一般觀測與 resume 共用 `envelope_observation_due`）：以本次凍結（安裝序號之後）最近寫入的一列為準，滿 300 秒或牆鐘回跳超過 60 秒即寫列。
   - 涵蓋：長時間寫鎖競爭、Core 停擺／長 tick／重啟、觀測持續失敗時的關閘寫入失敗（基準的既有缺口）。保證的是「每次 launch 授權前 600 秒內有成功的用量核算」。
   - 已知限制：佔鎖來源未查明；非鎖錯誤 → 關閘也失敗 → 下一輪核算成功時，launch 恢復而不需 resume（與 32ec8be2 相同，盡力而為）；觀測寫入不覆核凍結，換凍結（J14）瞬間提交的舊凍結觀測會算進新凍結（基準的高水位同樣受影響，列 M6）；暫停 launch 期間沒有專屬運維訊息；pair-run 對照臂、直接的 job-wrapper 等不經授權交易的啟動方式不在保證範圍內。
+- **V8-OBJMODE（Core 寫入共用物件後重啟，daemon 拒絕啟動；S11-6 共用物件、§12 重啟）**：正式鏈 B-3 的 F-INJ-03 確定性失敗。受管 repo 的共用 config 設有 `core.sharedRepository=0640`（讓 job harness 在私有 admin 目錄重寫 HEAD／index 時保留 group-read），Core 自己的 git 寫入也照這個設定：形成 ship（`merge-tree --write-tree`＋`commit-tree`）或匯入物件後，新的 fanout 目錄是 2750、loose object 是 0440。交付 checkout 前的收斂會把它們改回 0755／0444，但若在下一次交付之前重啟（只殺 daemon、`thala-ctl up`、主機或 WSL 重開），daemon 啟動的共用物件檢查會以 `root layout invalid … object mode is 2750, expected 0755` 拒絕啟動。a730a41 與 32ec8be 的 A/B 各 3 次皆失敗。
+  - 修正：daemon 啟動檢查共用物件時（`objects`、`objects/pack`、`objects/info` 與整棵樹），Core uid:gid 擁有、目錄或一般檔、且權限位元沒有超出契約（目錄允許 0o2755、檔案 0o444）的節點，chmod 成 0755／0444 後照常檢查；收斂筆數寫一行 stderr。owner 不符、多出任何寫入位元、symlink、特殊檔照舊拒絕啟動。
+  - 安全性：只有 Core 或 root 能 chmod Core 擁有的節點；權限為契約子集代表沒有授予任何人寫入，收斂只是回到核准狀態。
+  - 併發：thala-init 只重啟 daemon 時舊 Core 可能仍在寫物件。走訪中的節點（不含 `objects` 本身）讀取或 chmod 時回 `NotFound` 視為已被 rename／移除而略過；走訪之後才新建的節點不在本次範圍，由下一次交付或啟動收斂。
+  - 範圍：不改 `core.sharedRepository` 設定、交付前收斂、GC 讀回與 upgrade／rollback 的正規化。已知限制：存活 job 經 alternates 讀不到它存活期間 Core 新寫的 0440 物件（5cfc3856 起既有，未讓 T1 失敗）；git 以 0600 建立的 `.keep` 若在建立期間重啟仍會拒絕（Core 的物件匯入不帶 `--keep`）。
+  - 正式環境 3f074ced 含同樣的設定，推定有同樣的重啟風險（未實測）；本修正隨 M5 出關切換 RC 進入正式環境。
 - **V8-X7（X7 重工方向；§9.9）**：`rework_rounds` 的方向原為「越多越好」，改為越少越好。
 - **owner 裁決（2026-11-25）**：
   - 題目同樣 11 張；原本使用 `copilot/mai-code-1.1-flash` 的 5 張（#8、#14、#19、#20、#44）改用 `claude/claude-haiku-5-5` builder，copilot 只保留在 1 張 coverage 以取得路由證據；route_version 維持 `full`。

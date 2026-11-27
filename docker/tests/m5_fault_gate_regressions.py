@@ -2871,6 +2871,9 @@ class InjectionDriverTests(unittest.TestCase):
 
     def prepare(self, scenario):
         self.claim = self.arrange(scenario, fake=True)
+        # The driver waits on drain status after drain (R105-F8 F-INJ-07); default to drained.
+        self.answers.setdefault('exec drain status --json',
+                                ok_json({'active_jobs': 0, 'pending_git_operations': 0}))
         signoffs = json.loads((self.bundle_dir / 'signoffs.json').read_text())
         signoffs.append({'signoff_id': 'so-' + scenario.lower(), 'subject': 'lane_open',
                          'subject_ref': scenario})
@@ -7052,6 +7055,34 @@ if a[:4] != ['exec', '-i', '--user', '0'] or a[5:8] != ['python3', '-I', '-c']:
 source = a[8].replace('/state/state.db', @DATABASE@).replace("Path('/claim/runtime')", repr(@RUNTIME@).join(('Path(', ')')))
 sys.exit(subprocess.run([sys.executable, '-I', '-c', source, *a[9:]]).returncode)
 """
+
+
+class WaitDrainedTests(unittest.TestCase):
+    """R105-F8 F-INJ-07: drain only closes the launch gate; exit-gate is read after collection."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("m5_trial_driver_wait", DRIVER)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def test_waits_until_launched_jobs_are_collected(self):
+        states = [{'active_jobs': 1, 'pending_git_operations': 0},
+                  {'active_jobs': 0, 'pending_git_operations': 1},
+                  {'active_jobs': 0, 'pending_git_operations': 0}]
+        with patch.object(self.module, '_drain_status', side_effect=states) as status, \
+                patch.object(self.module, 'POLL_INTERVAL_S', 0):
+            self.assertIsNone(self.module._wait_drained('ctl'))
+        self.assertEqual(status.call_count, 3)
+
+    def test_reports_failure_instead_of_raising(self):
+        failure = self.module._Failure('drain status 讀回失敗')
+        with patch.object(self.module, '_drain_status', side_effect=failure):
+            self.assertEqual(self.module._wait_drained('ctl'), 'drain status 讀回失敗')
+        with patch.object(self.module, '_drain_status',
+                          return_value={'active_jobs': 1, 'pending_git_operations': 0}), \
+                patch.object(self.module, 'CONVERGENCE_TIMEOUT_S', 0), \
+                patch.object(self.module, 'POLL_INTERVAL_S', 0):
+            self.assertEqual(self.module._wait_drained('ctl'), 'drain 後 active job 未收取完')
 
 
 class LostJobsMeasurementTests(unittest.TestCase):

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- M5 v8 共用物件權限修正（R105-F8）：Core 寫入物件後重啟時，daemon 啟動檢查把 Core 擁有、權限為契約子集的節點收斂回 0755／0444，不再拒絕啟動；寫入位元與 owner 不符仍拒絕。
 - M5 v8 包絡寫鎖競爭修正：包絡觀測遇到 database is locked 時不關閘；凍結期間 launch 授權要求最近一次用量觀測不超過 600 秒，過期暫停 launch、恢復後自動繼續。
 
 - M5 v8 隔離探針與租約掃描修正：讀 /proc 時，掃描途中結束而回 ESRCH 的程序視為已結束（不再誤記 probe_error 隔離事故或 lease_unsafe）；peer 路徑的 root stat 只有確定不存在才排除，其他錯誤 fail-closed。

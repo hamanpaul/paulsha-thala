@@ -118,6 +118,21 @@ def _status(ctl: str) -> dict:
     return status
 
 
+def _wait_drained(ctl: str):
+    """Drain only closes the launch gate; wait until launched jobs are collected."""
+    deadline = time.monotonic() + CONVERGENCE_TIMEOUT_S
+    while True:
+        try:
+            status = _drain_status(ctl)
+        except _Failure as error:
+            return str(error)
+        if status['active_jobs'] == 0 and status['pending_git_operations'] == 0:
+            return None
+        if time.monotonic() >= deadline:
+            return 'drain 後 active job 未收取完'
+        time.sleep(POLL_INTERVAL_S)
+
+
 def _drain_status(ctl: str) -> dict:
     """Read the drain contract, which owns the durable active-job count."""
     rc, heading, body = _ctl(ctl, "exec", "drain", "status", "--json")
@@ -138,6 +153,7 @@ def _verdict(ctl: str):
     if isinstance(verdict, dict) and isinstance(verdict.get("fail"), dict):
         return verdict
     if verdict == "refused_active_jobs" or (rc == 3 and parsed is None):
+        print("exit-gate refused_active_jobs " + json.dumps(parsed, ensure_ascii=False), file=sys.stderr)
         return "refused_active_jobs"
     return {"fail": {"reasons": ["exit-gate 輸出無法判讀"]}}
 
@@ -1642,6 +1658,8 @@ def _run_fake_injection(args, ctl):
         owned_cleanup_ops.update(owned)
         if rc or heading != OK_HEADING:
             failure = 'drain 未完成'
+    if not failure:
+        failure = _wait_drained(ctl)
     gate = _verdict(ctl)
     lost, read_failure = _lost_jobs(before if met else None, lambda: _container(container, 'readback', value))
     failure = failure or read_failure
@@ -2206,6 +2224,7 @@ def _reservation_audit(ctl, *, drained=False):
             raise _Failure('reservation audit 輸出無法判讀')
         if row['double_settled'] or row['budgets_over_limit'] or row['slots_peak'] > row['limit'] \
                 or (drained and (row['open_total'] or any(row[k] for k in lists))):
+            print('reservation audit rows ' + json.dumps(rows, ensure_ascii=False), file=sys.stderr)
             raise _Failure('reservation audit 未通過')
     return rows
 
@@ -2390,7 +2409,8 @@ def _run_core_kill(args, ctl):
         code, heading, _ = _ctl(ctl,'exec','drain','--reason','operator')
         if code or heading != OK_HEADING:
             raise _Failure('drain 未完成')
-        _reservation_audit(ctl,drained=True)
+        # A dispatched but unlaunched follow-up keeps its reservation until the
+        # claim closes; the drained audit is therefore taken after closure.
         _classify_core_cleanup_ops(ctl, claim)
         after = call('readback')
         if not _core_settled(claim,before,after,builder):
@@ -2419,6 +2439,7 @@ def _run_core_kill(args, ctl):
         # Claim-bound cancel auto-binds to its recorded claim; no post-close
         # owner-claim validation is needed to classify the cleanup operation.
         _classify_core_cleanup_ops(ctl, claim)
+        _reservation_audit(ctl,drained=True)
         if _verdict(ctl) != 'pass':
             raise _Failure('exit-gate 未通過')
         call('restore')

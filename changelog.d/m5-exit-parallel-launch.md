@@ -2,3 +2,4 @@
 - 修正平行窗中偶發失敗而卡住 claim：隔離探針列 peer 程序與租約 UID 掃描時，掃描途中結束的程序回 ESRCH 也視為已結束而略過（原本只略過 ENOENT，誤記成 probe_error 隔離事故或 lease_unsafe、需 owner 裁決）。
 - 隔離探針建立 peer 清單時，root 的 stat 只有 ENOENT（/proc 路徑另含 ESRCH）才視為不存在；其他錯誤拒絕建立探針輸入，不再悄悄縮小比較分母。
 - 包絡用量觀測遇到 SQLite 寫鎖競爭（database is locked）時不再關閉 intake 與派工；改由 launch 授權在同一交易內確認凍結期間最近一次用量觀測不超過 600 秒，過期時暫停 launch、觀測恢復即自動恢復（不需 resume）。
+- 修正 Core 寫入共用物件後若在下一次交付前重啟，daemon 會拒絕啟動：啟動檢查把 Core 擁有、權限只比契約更嚴格（git 依 core.sharedRepository=0640 寫出的 2750 目錄、0440 物件）的節點收斂回 0755／0444；owner 不符或多出寫入位元仍拒絕。走訪中消失的節點略過。

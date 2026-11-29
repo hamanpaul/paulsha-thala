@@ -7,11 +7,7 @@ use std::process::{Command, Output};
 
 use common::{cli, TestRuntime};
 use serde_json::{json, Value};
-use thala_domain::authorization::AgentModel;
 use thala_domain::candidate::CandidateRefRecord;
-use thala_domain::capability::{
-    CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
-};
 use thala_domain::digest::Digest;
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
@@ -493,27 +489,6 @@ fn fault_gate_fixture(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
 }
 
-fn owner_63_tiers() -> CapabilityTierSetRecord {
-    let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
-        agent_model: AgentModel {
-            harness: harness.into(),
-            model: model.into(),
-        },
-        tier,
-        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
-        evidence_revision: "m5-owner-63".into(),
-    };
-    CapabilityTierSetRecord {
-        revision: "m5-owner-63".into(),
-        entries: vec![
-            entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
-            entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
-            entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
-            entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
-        ],
-    }
-}
-
 /// WP17-15 (r19 ruling 4(a)): the bundle `thala-m5-fake-freeze` builds from the fixture templates
 /// installs through `thala trial freeze install`, its batch lane signoff opens the INJ-01
 /// fault_injection lane, and the driver's injection claim template submits under that lane. The
@@ -561,11 +536,30 @@ fn m5_inj12_fake_freeze_bundle_installs_and_injection_claim_submits_under_lane()
     #[cfg(windows)]
     std::os::windows::fs::symlink_dir(format!("build-{}", release.0), releases.join("current"))
         .unwrap();
-    let tiers = owner_63_tiers();
+    let mut template: thala_domain::measurement::MeasurementFreezeRecord =
+        serde_json::from_value(fault_gate_fixture("freeze-template.json")).unwrap();
+    let input = thala_testkit::m5_input::no_copilot_trial();
+    let tiers = input.tier_set.clone();
+    config.capability_tiers = Some(tiers.clone());
+    config.api_profiles = vec![thala_domain::agent::ApiProfileRecord {
+        profile: "google-vertex".into(),
+        endpoint: thala_domain::agent::ApiEndpointKind::GoogleVertex,
+        base_url: "https://example.invalid".into(),
+        models: vec!["gemini-4-argon".into()],
+        key_file: "pi/key".into(),
+        unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: thala_domain::budget::Units(1),
+        budget_version: 1,
+        provider_env: std::collections::BTreeMap::from([
+            ("GOOGLE_CLOUD_PROJECT".into(), "fixture".into()),
+            ("GOOGLE_CLOUD_LOCATION".into(), "global".into()),
+        ]),
+    }];
+    thala_testkit::m5_input::attach(&mut template, input);
     thala_store::write::record_capability_tier_set(&connection, &tiers, 1).unwrap();
 
     let templates = json!({
-        "freeze": fault_gate_fixture("freeze-template.json"),
+        "freeze": template,
         "price_table": fault_gate_fixture("price-table.json"),
         "signoffs": fault_gate_fixture("signoffs.json"),
     });
@@ -604,9 +598,11 @@ fn m5_inj12_fake_freeze_bundle_installs_and_injection_claim_submits_under_lane()
 
     // F-INJ-12 submits its cohort claim (no lane) before any freeze exists.
     let cohort_file = runtime.root.path().join("cohort-claim.json");
+    let mut cohort_record = fault_gate_fixture("cohort-claim.json");
+    cohort_record["authorization"]["measurement_freeze"] = freeze["freeze_digest"].clone();
     std::fs::write(
         &cohort_file,
-        serde_json::to_vec_pretty(&fault_gate_fixture("cohort-claim.json")).unwrap(),
+        serde_json::to_vec_pretty(&cohort_record).unwrap(),
     )
     .unwrap();
     let cohort = cli::run(

@@ -14,6 +14,9 @@ fn throttle_dispatch_claim(
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
     let mut facts = ClaimFactsBuilder::new(id).build();
     facts.authorization.allowed_agent_models = models.to_vec();
+    if let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(connection).unwrap() {
+        facts.authorization.measurement_freeze = Some(freeze.freeze_digest);
+    }
     facts.authorization.api_fallback =
         thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
     facts.authorization.max_concurrent_jobs_global = 32;
@@ -227,6 +230,32 @@ fn m5_thr1_harvest_retry_after_filters_dispatch_until_deadline() {
     assert!(trace.excluded.is_empty(), "the deadline is exclusive");
 }
 
+// 此處另有 ClaimFactsBuilder 的 Codex／Claude 角色與 Anthropic pi builder；
+// 明示它們的 tier／角色，不能把 throttle 專用的兩模型凍結當作完整授權名單。
+fn throttle_dispatch_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
+    let mut freeze = crate::harvest::throttle_freeze();
+    let mut input = freeze.measurement_input.take().unwrap();
+    for entry in thala_testkit::m5_input::claim_builder().tier_set.entries {
+        if !input.required_routes.contains(&entry.agent_model) {
+            input.planners.push(entry.agent_model.clone());
+            input.required_routes.push(entry.agent_model.clone());
+            input.tier_set.entries.push(entry);
+        }
+    }
+    let anthropic = thala_testkit::m5_input::model("pi", "claude-haiku-5-5");
+    input.builders.push(anthropic.clone());
+    input.required_routes.push(anthropic.clone());
+    input.tier_set.entries.push(thala_domain::capability::ModelCapabilityRecord {
+        agent_model: anthropic,
+        tier: thala_domain::capability::CapabilityTierKind::Tier1,
+        evidence_source: thala_domain::capability::CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "throttle-dispatch-fixture".into(),
+    });
+    input.tier_set.revision = "throttle-dispatch-fixture".into();
+    thala_testkit::m5_input::attach(&mut freeze, input);
+    freeze
+}
+
 #[test]
 fn m5_thr3_harvest_cooling_filters_dispatch_until_deadline() {
     let root = tempfile::tempdir().unwrap();
@@ -235,7 +264,8 @@ fn m5_thr3_harvest_cooling_filters_dispatch_until_deadline() {
         .api_budget_limits
         .insert("anthropic".into(), Units(200));
     let models = throttle_dispatch_profiles(&connection, &mut config);
-    let freeze = crate::harvest::throttle_freeze();
+    let freeze = throttle_dispatch_freeze();
+    thala_testkit::m5_input::bind_seeded_claims(&connection, &freeze);
     thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
     let plan = facts.plan.as_ref().unwrap();
     let stage = plan
@@ -360,7 +390,7 @@ fn m5_thr4_core_tick_crosses_suspend_threshold_without_new_terminal_once() {
 
     let root = tempfile::tempdir().unwrap();
     let (connection, config, budget, facts) = crate::harvest::harvest_fixture(root.path());
-    let mut freeze = crate::harvest::throttle_freeze();
+    let mut freeze = throttle_dispatch_freeze();
     freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
         harness: HarnessKind::Claude,
         model: Some("claude-haiku-5-5".into()),
@@ -373,6 +403,7 @@ fn m5_thr4_core_tick_crosses_suspend_threshold_without_new_terminal_once() {
     // seconds without a sleep or changing the process/system clock.
     let last_429 = unix_now() - 2;
     let first_cooling = last_429 - 7_199;
+    thala_testkit::m5_input::bind_seeded_claims(&connection, &freeze);
     thala_store::write::install_measurement_freeze(&connection, &freeze, first_cooling - 1)
         .unwrap();
     // 24 adjacent 300s spans followed by an overlapping 25th span:

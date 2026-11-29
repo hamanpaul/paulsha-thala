@@ -460,6 +460,7 @@ pub(super) fn record_throttle_with_fence(
 pub(super) mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(unix)]
     use thala_domain::agent::HarnessKind;
     use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
     use thala_domain::authorization::AgentModel;

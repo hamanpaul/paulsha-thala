@@ -47,25 +47,6 @@ fn reviewer_disclosures(freeze: &MeasurementFreezeRecord) -> Vec<String> {
     models.into_iter().filter(|(_,harnesses)|harnesses.len()>1).map(|(model,harnesses)|format!("reviewer 揭露：{} 使用同一底層模型 {model}；只有 harness／AgentModel 複合鍵不同，不代表跨模型或跨服務故障獨立。",harnesses.into_iter().collect::<Vec<_>>().join("、"))).collect()
 }
 
-#[cfg(test)]
-mod f10_tests {
-    #[test]
-    fn f_f10_report_discloses_shared_reviewer_model() {
-        let mut freeze: thala_domain::measurement::MeasurementFreezeRecord = serde_json::from_str(
-            include_str!("../../../../thala-domain/tests/fixtures/m5/f10-legacy-freeze.json"),
-        )
-        .unwrap();
-        thala_testkit::m5_input::attach(
-            &mut freeze,
-            thala_testkit::m5_input::anthropic_trial("claude-haiku-5-5"),
-        );
-        let lines = super::reviewer_disclosures(&freeze);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("claude-sonnet-5-5"));
-        assert!(lines[0].contains("不代表跨模型或跨服務故障獨立"));
-    }
-}
-
 fn heading(lines: &mut Vec<String>, title: &str) {
     lines.push(String::new());
     lines.push(title.to_owned());
@@ -590,5 +571,24 @@ fn tag<T: Serialize>(value: &T) -> String {
         Ok(serde_json::Value::String(text)) => text,
         Ok(other) => other.to_string(),
         Err(_) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod f10_tests {
+    #[test]
+    fn f_f10_report_discloses_shared_reviewer_model() {
+        let mut freeze: thala_domain::measurement::MeasurementFreezeRecord = serde_json::from_str(
+            include_str!("../../../../thala-domain/tests/fixtures/m5/f10-legacy-freeze.json"),
+        )
+        .unwrap();
+        thala_testkit::m5_input::attach(
+            &mut freeze,
+            thala_testkit::m5_input::anthropic_trial("claude-haiku-5-5"),
+        );
+        let lines = super::reviewer_disclosures(&freeze);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("claude-sonnet-5-5"));
+        assert!(lines[0].contains("不代表跨模型或跨服務故障獨立"));
     }
 }

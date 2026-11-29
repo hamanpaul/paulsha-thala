@@ -1,0 +1,1 @@
+- M5 R105-F10 夾具補齊合法量測輸入、tier 與授權凍結綁定，保留歷史授權／負例語意；修正 Linux／Windows 測試 clippy 與憑證同步假資料形狀，回收祖先檢查改用測試自有的 world-writable 暫存夾具。

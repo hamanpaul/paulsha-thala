@@ -39,12 +39,12 @@ use thala_domain::intervention::{
 use thala_domain::intervention::{CommandClassRecord, OperatorActionRecord, OperatorAuditVerdict};
 use thala_domain::intervention::{WitnessMismatchKind, WitnessVerdict};
 use thala_domain::measurement::{
-    freeze_digest, LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind,
-    SuspensionClockKind, WallClockPolicyKind,
-};
-use thala_domain::measurement::{
     unattributed_break_glass, CohortItemKey, CohortItemView, PriceTableRecord,
     RegisteredIssueRecord, TAXONOMY_REVISION,
+};
+use thala_domain::measurement::{
+    LaneKind, MeasurementFreezeRecord, RouteVersionKind, StatDefinitionKind, SuspensionClockKind,
+    WallClockPolicyKind,
 };
 use thala_domain::projection::{DoctorEntry, DoctorKind, SubmitPlacementRecord, SubmitRecord};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
@@ -3357,10 +3357,8 @@ fn frozen_command_map() -> Vec<CommandClassRecord> {
     serde_json::from_str(json).expect("command_map 必須符合 CommandClassRecord 契約")
 }
 
-/// 安裝含凍結 `command_map` 的 active 凍結；其餘欄位與 thala-store 的 sample_freeze 同值。
-fn install_frozen_command_map(
-    config: &thala_daemon::config::DaemonConfig,
-) -> MeasurementFreezeRecord {
+/// 含凍結 `command_map` 與 ClaimFactsBuilder 明示角色的量測夾具。
+fn frozen_command_map_fixture() -> MeasurementFreezeRecord {
     let mut freeze = MeasurementFreezeRecord {
         measurement_input: None,
         freeze_digest: Digest([0; 32]),
@@ -3424,9 +3422,17 @@ fn install_frozen_command_map(
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
-    freeze.freeze_digest = freeze_digest(&freeze);
+    thala_testkit::m5_input::attach(&mut freeze, thala_testkit::m5_input::claim_builder());
+    freeze
+}
+
+fn install_frozen_command_map(
+    config: &thala_daemon::config::DaemonConfig,
+) -> MeasurementFreezeRecord {
+    let freeze = frozen_command_map_fixture();
     let connection = thala_store::connection::open_path(common::cli::state_db(config))
         .expect("open isolated state read-write");
+    thala_testkit::m5_input::bind_seeded_claims(&connection, &freeze);
     thala_store::write::install_measurement_freeze(&connection, &freeze, FREEZE_INSTALLED_UNIX)
         .expect("install fixture freeze");
     freeze
@@ -5527,8 +5533,8 @@ fn m5_aud2_active_claim_restart_still_classified_and_unmapped_never_idle() {
     );
 }
 
-/// F-AUD2（r66）：cohort 取提交時的第一版授權；後續移除或恢復 freeze 不改寫同一份 ops 的判定。
-/// 退化：改用最新授權版本時，v2 會把事件誤判為 idle／Clean。
+/// F-AUD2（r66）：cohort 取提交時的第一版授權；後續合法修訂不改寫同一份 ops 的判定。
+/// F10：active 期間移除 freeze 的修訂須被拒絕，不再當成合法歷史寫入。
 #[test]
 fn m5_aud2_cohort_restart_uses_first_authorization_after_updates() {
     let runtime = common::TestRuntime::new().unwrap();
@@ -5549,18 +5555,35 @@ fn m5_aud2_cohort_restart_uses_first_authorization_after_updates() {
     for (version, measurement_freeze) in [
         (1, Some(freeze.freeze_digest)),
         (2, None),
+        (2, Some(freeze.freeze_digest)),
         (3, Some(freeze.freeze_digest)),
     ] {
         if version > 1 {
             authorization.version = version;
             authorization.measurement_freeze = measurement_freeze;
-            thala_store::write::insert_authorization_version(
+            authorization.allowed_agent_models =
+                thala_testkit::builders::ClaimFactsBuilder::new(claim.as_ref())
+                    .build()
+                    .authorization
+                    .allowed_agent_models;
+            if version == 2 && measurement_freeze.is_some() {
+                authorization.allowed_agent_models.truncate(1);
+            }
+            let result = thala_store::write::insert_authorization_version(
                 &store,
                 &claim,
                 version,
                 &authorization,
-            )
-            .expect("append authorization through store API");
+            );
+            if measurement_freeze.is_none() {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("授權未綁定當前凍結"));
+            } else {
+                // 以合法的候選收窄／恢復取代解除凍結綁定，保留授權更新的原測試意圖。
+                result.expect("append authorization through store API");
+            }
         }
         let (verdict, _) =
             audit_ops_log(&path, &store, &BTreeSet::new(), &freeze.command_map).unwrap();
@@ -5616,7 +5639,14 @@ fn m5_aud2_non_cohort_restart_uses_first_authorization_after_updates() {
         COHORT_SUBMITTED_UNIX,
     )
     .unwrap();
-    let freeze = install_frozen_command_map(&config);
+    let freeze = frozen_command_map_fixture();
+    let refused =
+        thala_store::write::install_measurement_freeze(&store, &freeze, FREEZE_INSTALLED_UNIX)
+            .unwrap_err();
+    assert!(refused.to_string().contains("授權未綁定當前凍結"));
+    // F10 安裝拒絕未綁定的 active 授權；先追加 v2，不更動原始 v1 歷史。
+    thala_testkit::m5_input::bind_seeded_claims(&store, &freeze);
+    install_frozen_command_map(&config);
     let path = runtime.root.path().join("ops.jsonl");
     let row = OpRow {
         at_unix_ms: (COHORT_SUBMITTED_UNIX + 100) * 1_000,
@@ -5625,8 +5655,8 @@ fn m5_aud2_non_cohort_restart_uses_first_authorization_after_updates() {
     write_ops_log(&path, &chain_of(&[row]));
 
     let mut authorization = record.authorization;
-    for version in [1, 2] {
-        if version > 1 {
+    for version in [2, 3] {
+        if version > 2 {
             authorization.version = version;
             authorization.measurement_freeze = Some(freeze.freeze_digest);
             thala_store::write::insert_authorization_version(

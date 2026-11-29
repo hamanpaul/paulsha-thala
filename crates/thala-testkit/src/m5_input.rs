@@ -61,6 +61,19 @@ pub fn legacy_trial() -> MeasurementInputRecord {
     .unwrap()
 }
 
+/// NoCopilot 試跑 fixture：明示排除 Copilot，tier 與角色名單保持同源。
+pub fn no_copilot_trial() -> MeasurementInputRecord {
+    let mut input = legacy_trial();
+    input.builders.retain(|m| m.harness != "copilot");
+    input.required_routes.retain(|m| m.harness != "copilot");
+    input
+        .tier_set
+        .entries
+        .retain(|e| e.agent_model.harness != "copilot");
+    input.tier_set.revision = "no-copilot-fixture".into();
+    input
+}
+
 /// store／report 原有 ClaimFactsBuilder 使用的兩個角色，加上明示的用量模型。
 pub fn claim_builder() -> MeasurementInputRecord {
     use CapabilityTierKind::{Tier1, Tier3};

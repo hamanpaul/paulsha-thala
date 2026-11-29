@@ -1503,7 +1503,10 @@ fn par_seed(conn: &Connection, claims: &[&str]) {
             [claim],
         )
         .unwrap();
-        conn.execute("INSERT INTO authorization(claim_id,version,content_json,content_digest,created_seq) VALUES (?1,1,?2,'d',2)", params![claim, serde_json::json!({"measurement_freeze":freeze.freeze_digest}).to_string()]).unwrap();
+        let mut authorization = ClaimFactsBuilder::new(claim).build().authorization;
+        authorization.measurement_freeze = Some(freeze.freeze_digest);
+        write::insert_authorization_version(conn, &ClaimId::from(*claim), 1, &authorization)
+            .unwrap();
         conn.execute(
             "INSERT INTO claim_clock(claim_id,submitted_unix) VALUES (?1,1000)",
             [claim],
@@ -6388,6 +6391,8 @@ fn historical_window_cannot_satisfy_current_freeze() {
     other.rc_build_id = BuildId(Digest([8; 32]));
     other.freeze_digest = freeze_digest(&other);
     write::supersede_measurement_freeze(&conn, "replace freeze").unwrap();
+    // 最新授權合法綁定新凍結；cohort 仍依第一版授權歸屬舊凍結。
+    thala_testkit::m5_input::bind_seeded_claims(&conn, &other);
     write::install_measurement_freeze(&conn, &other, 500).unwrap();
     assert_eq!(
         facts::load_historical_parallel_windows(&conn, &other, 5000)
@@ -6428,7 +6433,9 @@ fn old_submission_does_not_satisfy_registry_order() {
     let conn = open_in_memory().unwrap();
     let old = submission("old-root", workflow_fixture("sud"), Some("#1"), "main");
     write::submit_claim(&conn, &old.record, &old.workflow).unwrap();
-    let freeze = installed(&conn);
+    let freeze = sample_freeze(&repo());
+    thala_testkit::m5_input::bind_seeded_claims(&conn, &freeze);
+    write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
     let new = frozen(
         submission("new-root", workflow_fixture("sud"), Some("#2"), "m5-trial"),
         &freeze,

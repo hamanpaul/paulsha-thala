@@ -2466,6 +2466,18 @@ fn s18_1_supersede_keeps_old_cohort_listed() {
     let workflow = workflow();
     fixture.submit(&fixture.submission("old", "12", &workflow), &workflow);
     fixture.intervene("old");
+    // 前輪 claim 先結案，保留原始凍結歸屬；F10 不允許帶未結案的舊授權安裝新輪。
+    write::close_claim(
+        &fixture.store,
+        &ClaimId::from("old"),
+        &Closure::Reject {
+            reason: NonEmptyString::new("previous trial closed").unwrap(),
+            decided_by: DecisionId::from("close-previous-trial"),
+        },
+        now() as i64,
+        0,
+    )
+    .unwrap();
     let old = fixture.freeze.freeze_digest;
     write::supersede_measurement_freeze(&fixture.store, "replace RC").unwrap();
     fixture.freeze.rc_build_id = BuildId(Digest([8; 32]));

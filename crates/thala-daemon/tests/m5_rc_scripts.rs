@@ -649,7 +649,7 @@ fn m5_wp18_e2e_regressions_all_green() {
 
 #[test]
 fn m5_wp18_e2e_evidence_outputs_contain_no_credential_shapes() {
-    use thala_domain::measurement::{freeze_digest, MeasurementFreezeRecord};
+    use thala_domain::measurement::MeasurementFreezeRecord;
     use thala_store::connection::open_path;
     use thala_store::write;
 
@@ -660,7 +660,7 @@ fn m5_wp18_e2e_evidence_outputs_contain_no_credential_shapes() {
             .unwrap(),
     )
     .unwrap();
-    freeze.freeze_digest = freeze_digest(&freeze);
+    thala_testkit::m5_input::attach_basic_claim(&mut freeze);
     let state_db = root.join("state.sqlite");
     let store = open_path(&state_db).unwrap();
     write::install_measurement_freeze(&store, &freeze, 1_700_000_000).unwrap();

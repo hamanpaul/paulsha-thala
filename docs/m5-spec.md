@@ -740,6 +740,8 @@ pub struct MeasurementFreezeRecord {
     pub break_glass_event_gap_secs: u64,         // 暫定 1_800：readiness 的「一次 break-glass 事件」＝occurred_unix 相鄰差 ≤ 此值的列群（§6.5 第 7 點）
     pub child_allowance_cap: Option<ChildClaimAllowanceRecord>, // Q-F1：approve 補 allowance 與 coverage 範本的數值上限；None＝不允許補
     pub judgment_outbound_revision: String,      // "m5-outbound-1"：JudgmentOutboundRecord 欄位白名單版本（m5-owner-24）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_input: Option<MeasurementInputRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -795,6 +797,7 @@ pub enum SignoffSubjectKind {
     BranchProtection,          // finding 2
     // r3：CodexExitWaiver 刪除（歷史：m5-owner-5 將 codex 驗收移 M6）；m5-owner-69 恢復 M5 驗收，不恢復豁免。
     CopilotRouteWaiver,        // Q-D13
+    MeasurementRoutes,        // V8-F10：完整 freeze digest
 }
 
 pub const TAXONOMY_REVISION: &str = "m5-taxonomy-1";
@@ -809,6 +812,21 @@ pub struct Authorization {
     pub measurement_freeze: Option<Digest>, // = active MeasurementFreezeRecord.freeze_digest（m5-owner-17：無此 digest 的授權不得用於 cohort）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_claim_allowance: Option<ChildClaimAllowanceRecord>, // r4（m5-owner-13；§4.3a）
+}
+```
+
+凍結的 optional 第 44 欄（V8-F10）完整納入原 freeze digest；None 序列化省略，不改歷史 43 欄的 canonical bytes。新一輪執行必須有 Some；一般歷史 reader 可讀 None，不回寫歷史列。
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasurementInputRecord {
+    pub schema_version: u32, // 1
+    pub tier_set: CapabilityTierSetRecord,
+    pub planners: Vec<AgentModel>,
+    pub builders: Vec<AgentModel>,
+    pub reviewers: Vec<AgentModel>,
+    pub required_routes: Vec<AgentModel>,
 }
 ```
 
@@ -2128,6 +2146,8 @@ pub enum ReadinessOutcomeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadinessView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_digest: Option<Digest>,
     pub checks: Vec<(ReadinessCheckKind, ReadinessOutcomeKind, String)>, // 說明不含憑證
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3972,7 +3992,7 @@ CREATE TEMP TRIGGER IF NOT EXISTS <t>_mutation_attest_delete AFTER DELETE ON mai
 
 | 後綴 | 型別 |
 |---|---|
-| Record（43） | `MeasurementFreezeRecord`、`MeasurementLaneRecord`、`CohortIssueEventRecord`、`SubmitPlacementRecord`、`InterventionRecord`、`InterventionFollowUpRecord`、`OperatorActionRecord`、`StateWitnessRecord`、`ApprovalWaitRecord`、`PriceRecord`、`PriceTableRecord`、`NormalizedCostRecord`、`ControlSampleRecord`、`ConcurrencyLimitRecord`、`TrialEnvelopeRecord`、`HarnessEnvelopeRecord`、`ProviderThrottleRecord`、`FaultInjectionRecord`、`IsolationProbeRecord`、`EgressSampleRecord`、`ModelCapabilityRecord`、`CapabilityTierSetRecord`、`ShadowInputRecord`、`ShadowResultRecord`、`ReviewQualityRecord`、`HarnessConfigFileRecord`；r2：`OwnerSignoffRecord`、`RegisteredIssueRecord`、`CommandClassRecord`、`MutationAuditRecord`、`WorktreeDigestRecord`、`InterventionRetractionRecord`、`EgressHostEventRecord`；r3：`MutationAuditRetractionRecord`、`MutationAuditRollupRecord`；r4：`ChildClaimAllowanceRecord`、`ChildClaimSpawnRecord`、`JudgmentProviderRecord`、`JudgmentProviderCallRecord`；r5：`FollowUpIssueCheckRecord`、`JudgmentOutboundRecord`、`JudgmentProxyEventRecord`；r6：`ForgeIssueRecord` |
+| Record（44） | `MeasurementInputRecord`、`MeasurementFreezeRecord`、`MeasurementLaneRecord`、`CohortIssueEventRecord`、`SubmitPlacementRecord`、`InterventionRecord`、`InterventionFollowUpRecord`、`OperatorActionRecord`、`StateWitnessRecord`、`ApprovalWaitRecord`、`PriceRecord`、`PriceTableRecord`、`NormalizedCostRecord`、`ControlSampleRecord`、`ConcurrencyLimitRecord`、`TrialEnvelopeRecord`、`HarnessEnvelopeRecord`、`ProviderThrottleRecord`、`FaultInjectionRecord`、`IsolationProbeRecord`、`EgressSampleRecord`、`ModelCapabilityRecord`、`CapabilityTierSetRecord`、`ShadowInputRecord`、`ShadowResultRecord`、`ReviewQualityRecord`、`HarnessConfigFileRecord`；r2：`OwnerSignoffRecord`、`RegisteredIssueRecord`、`CommandClassRecord`、`MutationAuditRecord`、`WorktreeDigestRecord`、`InterventionRetractionRecord`、`EgressHostEventRecord`；r3：`MutationAuditRetractionRecord`、`MutationAuditRollupRecord`；r4：`ChildClaimAllowanceRecord`、`ChildClaimSpawnRecord`、`JudgmentProviderRecord`、`JudgmentProviderCallRecord`；r5：`FollowUpIssueCheckRecord`、`JudgmentOutboundRecord`、`JudgmentProxyEventRecord`；r6：`ForgeIssueRecord` |
 | Kind（32） | `WallClockPolicyKind`、`StatDefinitionKind`、`RouteVersionKind`、`SuspensionClockKind`、`LaneKind`、`CohortIssueEventKind`、`InterventionKind`、`InterventionSourceKind`、`InterventionActionKind`、`OperatorActionClassKind`、`WitnessMismatchKind`、`CohortOutcomeKind`、`ArmKind`、`EnvelopeLimitKind`、`ProviderKind`、`ReadinessCheckKind`、`ReadinessOutcomeKind`、`InjectionKind`、`CapabilityTierKind`、`CapabilityEvidenceKind`、`ReviewerTierRuleKind`、`QualityDimensionKind`、`QualityCaptureKind`；r2：`SignoffSubjectKind`、`MutationAuditKind`、`JobCheckpointKind`、`SuspensionCauseKind`；r3：`MutationOpKind`；r4：`ChildAuthorizationSourceKind`、`JudgmentProviderKind`、`JudgmentCallOutcomeKind`；r5：`FollowUpFetchKind` |
 | View（16） | `CohortMembershipView`、`ClaimClockView`、`CohortItemView`、`StatSummaryView`、`CohortReportView`、`CleanupGateView`、`ParallelWindowView`、`ReservationAuditView`、`QueueTelemetryView`、`EnvelopeUsageView`、`ReadinessView`、`ShadowAuditView`、`ModelEvidenceView`；r2：`BuildCohortView`；r4：`UnattributedBreakGlassView`；實作期修訂，見 §4.15a WP6：`SupersededCohortView` |
 | Verdict（8） | `OperatorAuditVerdict`、`WitnessVerdict`、`MergeBypassVerdict`、`ExitGateVerdict`、`IsolationVerdict`、`EgressVerdict`、`ReviewerTierVerdict`；r4：`FollowUpIssueVerdict` |
@@ -4884,7 +4904,7 @@ owner R47 依 §5.7(a)／J23 授權產品修正，不更動凍結、`.thala/gate
 WP8 追補說明（實作期修訂，見 §4.15a WP8）：IsolationIncidentRecord／EgressResolutionRecord／EgressVerdictRecord 的已合併契約以 §4.3a／§4.8 欄位表為準；下列 117 個為 WP6 回寫後對齊的機械抽取清單，WP8 相關型別仍以各節欄位表為準。EXACT_WHITELIST 的同步缺口見 §14.6 WP8-07，本文件包不變更凍結白名單。
 
 **新 pub 型別（117 個：thala-domain 115、thala-daemon 2；r5 +11、r6 +1、WP6 回寫補列既有 `SupersededCohortView` 1 皆在 thala-domain；WP1 型別範圍，`JudgmentProviderPort` 由 WP14 交付；`EXACT_WHITELIST` 由規格抽取重生）**：
-- `measurement.rs`（35）：`MeasurementFreezeRecord`、`WallClockPolicyKind`、`StatDefinitionKind`、`RouteVersionKind`、`SuspensionClockKind`、`CohortItemKey`、`LaneKind`、`MeasurementLaneRecord`、`CohortMembershipView`、`CohortIssueEventKind`、`CohortIssueEventRecord`、`ApprovalWaitRecord`、`ClaimClockView`、`CohortOutcomeKind`、`CohortItemView`、`StatSummaryView`、`PriceRecord`、`PriceTableRecord`、`NormalizedCostRecord`、`ArmKind`、`ControlSampleRecord`、`MergeBypassVerdict`、`CleanupGateView`、`ExitGateVerdict`、`CohortReportView`、`SupersededCohortView`、`ParallelWindowView`、`ReservationAuditView`、`QueueTelemetryView`；r2：`OwnerSignoffRecord`、`SignoffSubjectKind`、`IssueSkipReason`、`RegisteredIssueRecord`、`BuildCohortView`；r4：`UnattributedBreakGlassView`；`projection.rs`：`SubmitPlacementRecord`；`resource.rs`：`ConcurrencyLimitRecord`（r4：measurement.rs 計 36）
+- `measurement.rs`（35；V8-F10 追加 `MeasurementInputRecord`）：`MeasurementFreezeRecord`、`WallClockPolicyKind`、`StatDefinitionKind`、`RouteVersionKind`、`SuspensionClockKind`、`CohortItemKey`、`LaneKind`、`MeasurementLaneRecord`、`CohortMembershipView`、`CohortIssueEventKind`、`CohortIssueEventRecord`、`ApprovalWaitRecord`、`ClaimClockView`、`CohortOutcomeKind`、`CohortItemView`、`StatSummaryView`、`PriceRecord`、`PriceTableRecord`、`NormalizedCostRecord`、`ArmKind`、`ControlSampleRecord`、`MergeBypassVerdict`、`CleanupGateView`、`ExitGateVerdict`、`CohortReportView`、`SupersededCohortView`、`ParallelWindowView`、`ReservationAuditView`、`QueueTelemetryView`；r2：`OwnerSignoffRecord`、`SignoffSubjectKind`、`IssueSkipReason`、`RegisteredIssueRecord`、`BuildCohortView`；r4：`UnattributedBreakGlassView`；`projection.rs`：`SubmitPlacementRecord`；`resource.rs`：`ConcurrencyLimitRecord`（r4：measurement.rs 計 36）
 - `intervention.rs`（22）：`InterventionKind`、`InterventionSourceKind`、`InterventionActionKind`、`InterventionRecord`、`InterventionFollowUpRecord`、`InterventionError`、`OperatorActionRecord`、`OperatorActionClassKind`、`OperatorAuditVerdict`、`StateWitnessRecord`、`WitnessMismatchKind`、`WitnessVerdict`；r2：`InterventionRetractionRecord`、`CommandClassRecord`、`OpsChainReceipt`、`MutationAuditRecord`、`MutationAuditKind`、`JobCheckpointKind`、`WorktreeDigestRecord`；r3：`MutationOpKind`、`MutationAuditRetractionRecord`、`MutationAuditRollupRecord`；r4：`FollowUpIssueVerdict`；r5：`FollowUpFetchKind`、`FollowUpIssueCheckRecord`；r6：`ForgeIssueRecord`（計 26）
 - `trial.rs`（19）：`TrialEnvelopeRecord`、`HarnessEnvelopeRecord`、`EnvelopeLimitKind`、`EnvelopeCondition`、`EnvelopeUsageView`、`ProviderKind`、`ProviderThrottleRecord`、`ThrottleCondition`、`ReadinessCheckKind`、`ReadinessOutcomeKind`、`ReadinessView`、`InjectionKind`、`FaultInjectionRecord`、`IsolationProbeRecord`、`IsolationVerdict`、`EgressSampleRecord`、`EgressVerdict`；r2：`SuspensionCauseKind`、`EgressHostEventRecord`
 - `capability.rs`（10）：`CapabilityTierKind`、`CapabilityEvidenceKind`、`ModelCapabilityRecord`、`CapabilityTierSetRecord`、`ReviewerTierRuleKind`、`ReviewerTierVerdict`、`TierSelectionTrace`、`ShadowInputRecord`、`ShadowResultRecord`、`ShadowAuditView`
@@ -6840,3 +6860,13 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
 - **已知限制（補列，出關報告揭露）**：shadow 的 sizing 判斷點輸入缺漏（worker 未提供變更量與用量，v7 為 0/29）；`per_request_micros` 每筆用量紀錄只計一次（copilot job 為單次 prompt，與實際相符）；擷取 `stop` 的封存失敗不反映在回傳碼；取樣寫入造成的 tick 立即重跑（見 V8-SMP）。
 - **已知限制（builder 自行跑測試時的無關失敗；列 M6）**：builder 與 reviewer job 的 shell 帶有 `GIT_OBJECT_DIRECTORY`／`GIT_ALTERNATE_OBJECT_DIRECTORIES`（job 的 git 物件寫入各自的目錄）。builder 若自行執行 `cargo test`，會讓自己建立暫存 repo 的測試（thala-git、core_loop、m5_report 等）失敗，這些失敗與題目無關，gate 執行器不受影響（它對測試執行檔移除這兩個變數）。v8 不處理：這會讓 builder 多花輪數判讀，但不影響 gate 判定；出關報告揭露，M6 評估讓測試夾具一律自行隔離 git 環境，或改變注入方式。
 - **F-CHD12 與既有測試（本節修正）**：M1～M4 的 Rust 測試語意未變（`m5_chd12` 守門測試通過，無新增授權登記）。調整的既有測試夾具只有：`docker/tests/wp14_regressions.py` 的假 ctl 新增凍結狀態回覆（預設回覆無法判讀的字樣，rc-subset 照舊必跑，既有斷言不變）；`scripts/tests/p13_batch2.py` 的 `test_upgrade_keeps_drain_until_subset_passes` 與 `docker/tests/m5_rc_regressions.py` 的假 ctl 改為明確區分「凍結狀態為 none」與「必須跑 rc-subset」兩種情況（V8-UPG 的行為變更）；`m5_wp7/core_loop_tests.rs` 只放寬測試輔助函式的可見性。
+
+- **V8-F10（R105-F10，量測名單資料化）**：採 A′，authoring 的 `measurement-input.json` 完整嵌入 `freeze.measurement_input`；原 43 欄仍在頂層，schema_version=1、SQL user_version=6、TABLES／migration／schema_compat 與 release fixture 不變。四個角色／required 向量非空且各自無重複，required 與 tier entries 的鍵集合精確等於三角色 union；每個 builder 具有獨立且更高 tier reviewer，planner 須可用。tier_set_digest 保持 entries digest；角色改動只改完整 freeze digest。
+  - store 同交易重讀 active freeze、重算 digest 並核 input；共同授權寫入涵蓋初次、修訂、spawn／收窄，候選必為 union 子集且綁當前 digest。安裝拒絕未綁本輪的未結案授權；launch 再核 job 模型，local gate 保留既有身分。無 active 時一般派工照舊；active None、壞 shape／digest 在執行／throttle／包絡／draft／finalize 拒絕，歷史 status／report／supersede 可讀。
+  - J13 從 active 或 host 草稿取已驗 input，逐模型驗 discovery、dispatch、唯一 API profile、tier、包絡／Claude 校準。config／input／有效 tier 必須相等；ReadinessView 帶完整 freeze_digest，J14 拒絕舊缺欄或別份 digest 證據。MeasurementRoutes 簽註的 subject_ref 為完整 freeze digest，簽註在 freeze 外。J13 先產內容證據，owner-batch 作者檢查後才 J14；J14 沿 digest 與 owner 簽註，不新增作者認證；T4 照既有作者驗證，作者缺口仍阻擋。
+  - 包絡不得按 NoCopilot 略過列；NoCopilot 僅表示禁 Copilot 候選及需要 waiver。shared profile 可涵蓋同 profile 多模型，不與精確列重複計量；builder provider 只看 input.builders。pi 憑證只檢查實際 profile 的形狀 boolean，Anthropic 使用 `pi/key`，未用 Vertex 不要求它。任何角色含 Codex 都要原 acceptance，不能只看 FullWithCodex。
+  - required_routes 純函式收 MeasurementInputRecord 與 jobs，集合為凍結 required 加所有非 local job（含 Codex）；外名單 job 另列 blocker。draft 同 snapshot 核 active、定稿沿整份 FreezeDrift；六個抽取函式逐字同步契約不變。control 僅支援 Claude，在任何憑證或副作用前拒絕其他 harness，合法模型依 input 角色與 tier 檢查。
+  - 第一應用：pi/claude-haiku-5-5＝Tier1、pi/claude-sonnet-5-5＝Tier3；planners 為 Claude Haiku／Sonnet，builders 為 Claude Haiku、Copilot Flash、pi Haiku，reviewers 為 Claude Sonnet、pi Sonnet，required 為五個複合鍵。s9 第二位 reviewer 使用 pi Sonnet，owner 接受與第一位同為 Sonnet 底層；**出關報告必須揭露只有 harness／額度池與 AgentModel 複合鍵獨立，並非跨模型或跨服務故障獨立**。價格由凍結包提供 Anthropic 官方 API 牌價及來源日期，`PriceRecord` 維持單一費率，不新增分檔欄位；Haiku 一律採 prompt > 100K 的保守上檔，因此低檔用量的成本會高估，快取寫入只有一個費率，採上檔的一小時費率保守涵蓋五分鐘寫入；分檔與快取期限分別計價留到後續 RC。價格值只放凍結包，不在產品寫入常數。
+  - **操作前提，產品沒有新增切換鎖**：首次寫入新鍵前，先備份完整 DB／對應 binary 與證據，停止或更新所有連該 DB 的舊 daemon／Core，包含 JEV judgment provider worker（F-F10-OLD-JEV-WORKER）。舊 worker 可能把解碼錯誤轉 None 並繼續用快取價格，不能宣稱它 fail-closed。凍結期間不得降回 F10 前 binary／image；supersede 不消除含新鍵歷史列的解碼障礙，必須用舊 binary 時封存本輪並還原首次新鍵前備份或新 DB，不能稱同輪接續。
+  - **J23 正例保留**：能讀 F10 且符合原相容／無 migration 契約的不同 source_tree build 可熱升級或相容回滾；freeze／input／digest 與既有 cohort 不變，在新 build 跑原 rc-subset、workload 與定稿。不新增 build 相等鎖、promotion 互斥或格式協商。
+  - 具名驗收：F-F10-INPUT-BINDING、STORE-SNAPSHOT、CONTENT-COMPAT、NO-SCHEMA-CHANGE、OLD-DECODER、OLD-JEV-WORKER、J23-HOT-UPGRADE、REVISE-FREEZE、PREFLIGHT-TIER、DATA-REGEN、OFFLINE-FI、REPORT-ROUTES、ADAPTER-SYNC、HOST-CONTROL、FIXTURE-COVERAGE、NAMING-DEFAULTS。舊 binary、容器／真模型資格、typed regen、完整並行窗及 T4 驗收由編排者執行；本批聚焦測試不能代替它們。

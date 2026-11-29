@@ -3,3 +3,4 @@
 - 隔離探針建立 peer 清單時，root 的 stat 只有 ENOENT（/proc 路徑另含 ESRCH）才視為不存在；其他錯誤拒絕建立探針輸入，不再悄悄縮小比較分母。
 - 包絡用量觀測遇到 SQLite 寫鎖競爭（database is locked）時不再關閉 intake 與派工；改由 launch 授權在同一交易內確認凍結期間最近一次用量觀測不超過 600 秒，過期時暫停 launch、觀測恢復即自動恢復（不需 resume）。
 - 修正 Core 寫入共用物件後若在下一次交付前重啟，daemon 會拒絕啟動：啟動檢查把 Core 擁有、權限只比契約更嚴格（git 依 core.sharedRepository=0640 寫出的 2750 目錄、0440 物件）的節點收斂回 0755／0444；owner 不符或多出寫入位元仍拒絕。走訪中消失的節點略過。
+- M5 R105-F10：量測角色、tier 與必要路由改由完整凍結輸入提供，授權修訂／launch／J13／J14／報表共用資料；支援 pi Anthropic Haiku／Sonnet 首次換模，保留歷史 digest 與 J23 相容熱升級，明訂舊 JEV worker 更新前提。

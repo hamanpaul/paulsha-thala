@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 R105-F10：量測角色、tier 與必要路由改由完整凍結輸入提供，授權修訂／launch／J13／J14／報表共用資料；支援 pi Anthropic Haiku／Sonnet 首次換模，保留歷史 digest 與 J23 相容熱升級，明訂舊 JEV worker 更新前提。
+
 - M5 v8 共用物件權限修正（R105-F8）：Core 寫入物件後重啟時，daemon 啟動檢查把 Core 擁有、權限為契約子集的節點收斂回 0755／0444，不再拒絕啟動；寫入位元與 owner 不符仍拒絕。
 - M5 v8 包絡寫鎖競爭修正：包絡觀測遇到 database is locked 時不關閘；凍結期間 launch 授權要求最近一次用量觀測不超過 600 秒，過期暫停 launch、恢復後自動繼續。
 

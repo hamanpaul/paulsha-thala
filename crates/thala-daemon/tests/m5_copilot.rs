@@ -1112,10 +1112,8 @@ fn s11_12_copilot_production_wrapper_version_collection_without_credentials() {
 
 #[cfg(unix)]
 fn copilot_version_wrapper(root: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let cli = root.join("copilot-cli-stub");
-    fs::write(
+    write_executable_without_write_fd(
         &cli,
         r#"#!/bin/sh
 [ "$#" -eq 2 ] && [ "$1" = "--no-auto-update" ] && [ "$2" = "--version" ] || exit 64
@@ -1126,23 +1124,40 @@ if [ "${VERSION_TEST_EXIT:-0}" != 0 ]; then
 fi
 printf 'copilot version-fixture 1.0.92\n'
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docker/harness/copilot-wrapper.sh");
     // Replace only the external CLI path; credential and argv handling stay real.
     let wrapper = root.join("copilot");
-    fs::write(
+    write_executable_without_write_fd(
         &wrapper,
-        fs::read_to_string(source).unwrap().replace(
+        &fs::read_to_string(source).unwrap().replace(
             "/opt/harness/node_modules/.bin/copilot",
             cli.to_str().unwrap(),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     wrapper
+}
+
+/// 稍後要 exec 的檔案交由子程序 `/bin/sh` 寫入：本程序從不持有它的寫入 fd，其他測試執行緒
+/// fork 的子程序便無從繼承，exec 不會遇到 ETXTBSY（同 `m5_judgment_provider::write_fake_curl`）。
+#[cfg(unix)]
+fn write_executable_without_write_fd(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+            "write-executable",
+        ])
+        .arg(path)
+        .arg(content)
+        .env_clear()
+        .status()
+        .expect("spawn executable writer");
+    assert!(status.success(), "write executable: {status}");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod executable");
 }
 
 #[test]

@@ -58,7 +58,7 @@ PY
         thala_ctl_refused "Vertex 憑證須為有效的 express API key 或 service_account JSON（需含 client_email、private_key、project_id）"
       fi
       ;;
-    pi|jev)
+    jev)
       # F-JPV3／§10.5 第 5 點：離線形狀檢查，不連網、不回顯內容。
       # 單行（容許單一 LF 或 CRLF 結尾）、16～512 字元、僅 [A-Za-z0-9._~+/=-]。
       if ! python3 -I - "$src" <<'PY' >/dev/null 2>&1
@@ -70,7 +70,7 @@ with open(sys.argv[1], "rb") as f:
 sys.exit(0 if re.fullmatch(rb"[A-Za-z0-9._~+/=-]{16,512}(?:\r?\n)?", raw) else 1)
 PY
       then
-        thala_ctl_refused "API 金鑰形狀不合（須為單行、16～512 字元、僅含 [A-Za-z0-9._~+/=-]）"
+        thala_ctl_refused "jev 金鑰形狀不合（須為單行、16～512 字元、僅含 [A-Za-z0-9._~+/=-]）"
       fi
       ;;
   esac

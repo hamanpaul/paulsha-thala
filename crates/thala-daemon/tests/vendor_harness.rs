@@ -492,7 +492,7 @@ fn vendor_sync_creds_delivers_optional_pi_workspace_id_and_removes_it() {
     let source = temp.path().join("source");
     std::fs::create_dir_all(host.join("creds")).unwrap();
     std::fs::create_dir_all(source.join("pi")).unwrap();
-    std::fs::write(source.join("pi/key"), b"fixture-key-00000001").unwrap();
+    std::fs::write(source.join("pi/key"), b"fixture-key").unwrap();
     let ctl = |args: &[&str]| {
         let output = Command::new("bash")
             .arg(repo_root().join("scripts/container/thala-ctl"))
@@ -518,10 +518,7 @@ fn vendor_sync_creds_delivers_optional_pi_workspace_id_and_removes_it() {
     let creds = host.join("creds");
 
     ctl(&["sync-creds", "--harness", "pi"]);
-    assert_eq!(
-        std::fs::read(creds.join("pi/key")).unwrap(),
-        b"fixture-key-00000001"
-    );
+    assert_eq!(std::fs::read(creds.join("pi/key")).unwrap(), b"fixture-key");
     assert!(
         !creds.join("pi/workspace-id").exists(),
         "the workspace ID is optional"

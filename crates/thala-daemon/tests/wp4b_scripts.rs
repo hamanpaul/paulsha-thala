@@ -585,7 +585,7 @@ fn s17c_ctl_sync_creds_updates_visible_without_replacing_mounted_dir() {
     fs::create_dir_all(source.join(".forge")).unwrap();
     fs::write(source.join(".codex/auth.json"), b"codex-1").unwrap();
     fs::write(source.join(".claude/.credentials.json"), b"claude-1").unwrap();
-    fs::write(source.join(".pi/key"), b"fixture-pi-key-0001").unwrap();
+    fs::write(source.join(".pi/key"), b"pi-1").unwrap();
     fs::write(source.join(".forge/token"), b"forge-1").unwrap();
     fs::write(source.join("config.toml"), b"nope").unwrap();
     fs::write(source.join(".claude.json"), b"nope").unwrap();
@@ -609,10 +609,7 @@ fn s17c_ctl_sync_creds_updates_visible_without_replacing_mounted_dir() {
         fs::read(creds.join("claude/.credentials.json")).unwrap(),
         b"claude-1"
     );
-    assert_eq!(
-        fs::read(creds.join("pi/key")).unwrap(),
-        b"fixture-pi-key-0001"
-    );
+    assert_eq!(fs::read(creds.join("pi/key")).unwrap(), b"pi-1");
     assert_eq!(fs::read(creds.join("forge/token")).unwrap(), b"forge-1");
     assert!(!creds.join("config.toml").exists());
     assert!(!creds.join(".claude.json").exists());

@@ -225,15 +225,6 @@
         },
         {
           "agent_model": {
-            "harness": "copilot",
-            "model": "mai-code-1.1-flash"
-          },
-          "tier": "tier1",
-          "evidence_source": "owner_assignment",
-          "evidence_revision": "m5-owner-63"
-        },
-        {
-          "agent_model": {
             "harness": "pi",
             "model": "gemini-4-argon"
           },
@@ -268,10 +259,6 @@
         "model": "claude-haiku-5-5"
       },
       {
-        "harness": "copilot",
-        "model": "mai-code-1.1-flash"
-      },
-      {
         "harness": "pi",
         "model": "gemini-4-argon"
       }
@@ -290,10 +277,6 @@
       {
         "harness": "claude",
         "model": "claude-haiku-5-5"
-      },
-      {
-        "harness": "copilot",
-        "model": "mai-code-1.1-flash"
       },
       {
         "harness": "pi",

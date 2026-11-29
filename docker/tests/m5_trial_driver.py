@@ -3251,6 +3251,7 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
         run.check(result, '讀取測試設定')
         config = json.loads(result.stdout)
         _configure_injection_runtime(config, scenario)
+        helpers.align_capability_tiers(config)
         if scenario in ('INJ-03','INJ-09'):
             config.setdefault('inherited_env',{})['THALA_GIT_BIN'] = '/claim/m5-inj/git'
         config.setdefault('inherited_env',{})['THALA_FAKE_SCENARIO'] = '/claim/m5-inj/discovery.json'

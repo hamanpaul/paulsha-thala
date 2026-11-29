@@ -1080,6 +1080,22 @@ def _fixture(name: str):
         raise _Failure(f"fixture {name} 無法讀取") from None
 
 
+def align_capability_tiers(config: dict) -> None:
+    """R105-F10：J14 要求 daemon 的 capability_tiers 等於凍結名單的 tier 表（與正式 regen 同源）。
+
+    image 預設設定的 tier 表涵蓋一般派工的所有模型；測試容器只保留 fixture 量測名單內的列，
+    revision 與 tier 值沿用 image 預設，不另造資料。"""
+    roles = _fixture("freeze-template.json")["measurement_input"]
+    union = {(m["harness"], m["model"]) for key in ("planners", "builders", "reviewers")
+             for m in roles[key]}
+    tiers = config["capability_tiers"]
+    entries = [e for e in tiers["entries"]
+               if (e["agent_model"]["harness"], e["agent_model"]["model"]) in union]
+    if {(e["agent_model"]["harness"], e["agent_model"]["model"]) for e in entries} != union:
+        raise _Failure("image 預設 tier 表缺少 fixture 量測名單的模型")
+    config["capability_tiers"] = {"revision": tiers["revision"], "entries": entries}
+
+
 def _json_body(body: str):
     """First JSON value after thala-ctl's verdict line (its inner output is indented)."""
     decoder = json.JSONDecoder()
@@ -1324,14 +1340,21 @@ class _Inj12Run(_Run):
                      "signoffs": _fixture("signoffs.json")}
         name = self.name + "-freeze"
         self.containers.append(name)
+        # R105-F10：產生器讀的設定要和測試容器 daemon 實際載入的同一份（tier 表同源）。
+        if (self.config_dir / "daemon.json").is_file():
+            config_mount = ["--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"]
+            config_path = CONFIG
+        else:
+            config_mount, config_path = [], IMAGE_DEFAULT_CONFIG
         result = self.dock("run", "--rm", "-i", "--name", name, "--network", "none", "--read-only",
                            "--user", f"{CORE}:{CORE}", "--cap-drop=ALL",
                            "--security-opt=no-new-privileges",
                            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
                            "--mount", f"type=volume,src={self.name}-git,dst=/git,readonly",
+                           *config_mount,
                            "--env", "HOME=/tmp", "--env", "GIT_CONFIG_NOSYSTEM=1",
                            "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--entrypoint", GENERATOR, test_id,
-                           "--repo-dir", str(REPO), "--config", IMAGE_DEFAULT_CONFIG,
+                           "--repo-dir", str(REPO), "--config", config_path,
                            "--preflight-stamp", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
                            stdin=json.dumps(templates).encode())
         self.check(result, "產生測試凍結包")
@@ -1520,6 +1543,7 @@ class _GcRun(_Inj12Run):
             config["discovery_interval_secs"] = 1
             config["skill_scan_interval_secs"] = 1
             config["credential_poll_secs"] = 1
+            align_capability_tiers(config)
         except (ValueError, KeyError, TypeError):
             raise _Failure("image 預設設定無法改寫") from None
         path = self.config_dir / "daemon.json"

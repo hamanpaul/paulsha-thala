@@ -64,7 +64,8 @@ fn site(name: &str) -> Site {
     let config = root.join("daemon.json");
     std::fs::write(
         &config,
-        json!({"capability_tiers": thala_testkit::m5_input::legacy_trial().tier_set}).to_string(),
+        // R105-F10：daemon 的 tier 表必須與 fixture 量測名單同源（J14 精確比對）。
+        json!({"capability_tiers": fixture_tier_set()}).to_string(),
     )
     .unwrap();
     Site {
@@ -73,6 +74,18 @@ fn site(name: &str) -> Site {
         config,
         tree,
     }
+}
+
+fn fixture_tier_set() -> Value {
+    let template: Value = serde_json::from_slice(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docker/tests/fixtures/m5-fault-gate/freeze-template.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    template["measurement_input"]["tier_set"].clone()
 }
 
 fn templates() -> Vec<u8> {

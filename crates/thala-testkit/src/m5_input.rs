@@ -130,3 +130,74 @@ pub fn anthropic_trial(claude_builder: &str) -> MeasurementInputRecord {
     )
     .unwrap()
 }
+
+/// WP16／ISO 的 ClaimFactsBuilder 角色；使用者模型資料不由此產生。
+pub fn basic_claim() -> MeasurementInputRecord {
+    let mut input = claim_builder();
+    input.builders.retain(|m| m.harness != "pi");
+    input.required_routes.retain(|m| m.harness != "pi");
+    input
+        .tier_set
+        .entries
+        .retain(|e| e.agent_model.harness != "pi");
+    input.tier_set.revision = "basic-claim-fixture".into();
+    input
+}
+
+pub fn attach_basic_claim(freeze: &mut MeasurementFreezeRecord) {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord};
+    let input = basic_claim();
+    freeze.envelope.per_harness = vec![
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Codex,
+            model: Some("gpt-6-luna".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(100_000),
+            share_basis_points: None,
+        },
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: Some("haiku".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::KiloTokens(100_000),
+            share_basis_points: None,
+        },
+    ];
+    freeze
+        .envelope
+        .claude_kilo_tokens_per_basis_point
+        .insert(model("claude", "haiku"), 1000);
+    attach(freeze, input);
+}
+
+/// 既有 fixture 先 seed、後安裝時，明確新增綁定版本；原始／非法資料測試不呼叫此 helper。
+pub fn bind_seeded_claims(connection: &rusqlite::Connection, freeze: &MeasurementFreezeRecord) {
+    let rows=connection.prepare("SELECT a.claim_id,a.version,a.content_json FROM authorization a JOIN claims c ON c.claim_id=a.claim_id WHERE c.closure_kind IS NULL AND a.version=(SELECT max(version) FROM authorization WHERE claim_id=a.claim_id)").unwrap()
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,String>(2)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    for (claim, version, raw) in rows {
+        let mut authorization: thala_domain::authorization::Authorization =
+            serde_json::from_str(&raw).unwrap();
+        if authorization.measurement_freeze == Some(freeze.freeze_digest) {
+            continue;
+        }
+        assert!(
+            authorization.allowed_agent_models.iter().all(|m| freeze
+                .measurement_input
+                .as_ref()
+                .unwrap()
+                .required_routes
+                .contains(m)),
+            "fixture requires explicit role declarations"
+        );
+        authorization.version = version + 1;
+        authorization.measurement_freeze = Some(freeze.freeze_digest);
+        thala_store::write::insert_authorization_version(
+            connection,
+            &claim.into(),
+            version + 1,
+            &authorization,
+        )
+        .unwrap();
+    }
+}

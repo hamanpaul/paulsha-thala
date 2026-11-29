@@ -18,8 +18,8 @@ use thala_domain::judgment_provider::{
     JudgmentCallOutcomeKind, JudgmentProviderCallRecord, JudgmentProxyEventRecord,
 };
 use thala_domain::measurement::{
-    CohortItemKey, MeasurementFreezeRecord, OwnerSignoffRecord, RegisteredIssueRecord,
-    RouteVersionKind, SignoffSubjectKind,
+    measurement_input, CohortItemKey, MeasurementFreezeRecord, MeasurementInputRecord,
+    OwnerSignoffRecord, RegisteredIssueRecord, RouteVersionKind, SignoffSubjectKind,
 };
 use thala_domain::trial::{
     docker_probe_sample, evaluate_readiness, EgressSampleRecord, EnvelopeLimitKind,
@@ -79,7 +79,10 @@ pub(crate) struct HostFacts {
     follow_up_probe_status: Option<u16>,
     /// §1.7 第 16 項：host 以 `sync-creds` 離線形狀檢查判定 Vertex 憑證的結果（m5-owner-31／33／34；
     /// 實作期修訂，WP4 review7）。`None`＝host 找不到憑證檔。不收原值（§2.2：Core 對 Vertex 憑證檔為「—」）。
-    vertex_key_shape_ok: Option<bool>,
+    #[serde(rename = "vertex_key_shape_ok")]
+    _vertex_key_shape_ok: Option<bool>,
+    #[serde(default)]
+    profile_key_shape_ok: BTreeMap<String, bool>,
     /// §1.7 第 18 項：尚未安裝 active 凍結時改驗的凍結草稿（host 採集 `docs/m5-exit/freeze.json` 內容；容器內讀不到 host 檔）。
     #[serde(default)]
     freeze_draft: Option<serde_json::Value>,
@@ -98,6 +101,7 @@ struct StoreFacts {
     judgment_calls: Option<Vec<JudgmentProviderCallRecord>>,
     judgment_proxy_events: Option<Vec<JudgmentProxyEventRecord>>,
     tier_sets: Vec<CapabilityTierSetRecord>,
+    effective_tier: Option<CapabilityTierSetRecord>,
     discovery: Vec<DiscoveryRecord>,
 }
 
@@ -142,6 +146,8 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
         .map_err(|_| CliError::Store)?;
     let facts = if schema_ok {
         StoreFacts {
+            effective_tier: crate::tier_set::active_tier_set(&connection, config)
+                .map_err(|_| CliError::Store)?,
             freeze_draft: freeze_draft_of(&host),
             freeze: thala_store::facts::load_active_measurement_freeze(&connection)
                 .map_err(|_| CliError::Store)?
@@ -352,7 +358,13 @@ fn readiness_with_egress(
     checks.push((TrialBranch, trial_branch_readiness(host, planned)));
     checks.push((
         TierCoverage,
-        tier_coverage_readiness(planned, &facts.tier_sets, &facts.discovery),
+        tier_coverage_readiness(
+            planned,
+            &facts.tier_sets,
+            config,
+            facts.effective_tier.as_ref(),
+            &facts.discovery,
+        ),
     ));
     checks.push((
         FollowUpPolicy,
@@ -372,12 +384,34 @@ fn readiness_with_egress(
     ));
     checks.push((
         CredentialScope,
-        credential_scope_readiness(host, planned, &facts.discovery),
+        credential_scope_readiness(host, planned, &facts.discovery, config),
     ));
+    if let Some(freeze) = planned {
+        let routes = host
+            .branch_protection_signoffs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|s| s.subject == SignoffSubjectKind::MeasurementRoutes)
+            .collect::<Vec<_>>();
+        if routes.iter().any(|s| {
+            s.subject_ref != freeze.freeze_digest.to_string()
+                || s.signoff_id.trim().is_empty()
+                || s.signed_date.len() != 10
+        }) {
+            if let Some((_, result)) = checks.iter_mut().find(|(kind, _)| *kind == TierCoverage) {
+                *result = (
+                    Fail,
+                    "MeasurementRoutes 簽註未綁定本次 freeze 或格式不符".into(),
+                );
+            }
+        }
+    }
     checks.sort_by_key(|(kind, _)| *kind);
     ReadinessView {
         // §5.2、J14（實作期修訂，WP4 review7 #4）：證據帶 HostFacts 的 build-id，供 freeze install 比對 rc_build_id。
         build_id: host.build_id,
+        freeze_digest: planned.map(|f| f.freeze_digest),
         ..evaluate_readiness(
             checks
                 .into_iter()
@@ -591,34 +625,16 @@ fn trial_branch_readiness(
 const TRIAL_REVIEWER_RULE: ReviewerTierRuleKind = ReviewerTierRuleKind::ReviewerAboveBuilder;
 const TRIAL_INDEPENDENCE: IndependenceRequirement = IndependenceRequirement::DifferentAgentModel;
 
-/// §4.10／m5-owner-62、63 正式 roster：(builder 候選, reviewer 候選)。
-/// Sonnet 只當 reviewer；NoCopilot 排除 Copilot，仍由 Sonnet 審 Argon。
-pub(super) fn route_roster(route: RouteVersionKind) -> (Vec<AgentModel>, Vec<AgentModel>) {
-    let model = |harness: &str, model: &str| AgentModel {
-        harness: harness.to_owned(),
-        model: model.to_owned(),
-    };
-    let claude_haiku = model("claude", "claude-haiku-5-5");
-    let pi_argon = model("pi", "gemini-4-argon");
-    let mut builders = vec![claude_haiku, pi_argon.clone()];
-    if matches!(
-        route,
-        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
-    ) {
-        builders.push(model("copilot", "mai-code-1.1-flash"));
-    }
-    if route == RouteVersionKind::FullWithCodex {
-        builders.push(model("codex", "gpt-6-luna"));
-    }
-    (
-        builders,
-        vec![pi_argon, model("claude", "claude-sonnet-5-5")],
-    )
+pub(super) fn route_roster(input: &MeasurementInputRecord) -> (Vec<AgentModel>, Vec<AgentModel>) {
+    (input.builders.clone(), input.reviewers.clone())
 }
 
 /// 包絡數值須合法，且每個凍結路由模型必須能唯一歸屬到一列包絡。
 /// `model=None` 是同 harness 共用額度列，可成為多個模型各自唯一的匹配；若同時有共用列與模型列，則視為歧義。
 pub(super) fn route_envelope_violation(freeze: &MeasurementFreezeRecord) -> Option<String> {
+    if let Err(error) = measurement_input(freeze) {
+        return Some(error);
+    }
     let envelope = &freeze.envelope;
     if envelope.max_consecutive_429 == 0 {
         return Some("envelope max_consecutive_429 必須大於 0".into());
@@ -633,11 +649,6 @@ pub(super) fn route_envelope_violation(freeze: &MeasurementFreezeRecord) -> Opti
         return Some("envelope cooldown_secs 必須大於 0".into());
     }
     for (index, row) in envelope.per_harness.iter().enumerate() {
-        if freeze.route_version == RouteVersionKind::NoCopilot
-            && row.harness == HarnessKind::Copilot
-        {
-            continue;
-        }
         if matches!(
             row.limit,
             EnvelopeLimitKind::WeeklyQuotaBasisPoints(0)
@@ -650,8 +661,18 @@ pub(super) fn route_envelope_violation(freeze: &MeasurementFreezeRecord) -> Opti
             ));
         }
     }
-    let (builders, reviewers) = route_roster(freeze.route_version);
-    let roster: BTreeSet<_> = builders.into_iter().chain(reviewers).collect();
+    let (builders, reviewers) =
+        route_roster(measurement_input(freeze).expect("validated measurement input"));
+    let roster: BTreeSet<_> = builders
+        .into_iter()
+        .chain(reviewers)
+        .chain(
+            measurement_input(freeze)
+                .expect("validated measurement input")
+                .planners
+                .clone(),
+        )
+        .collect();
     for model in roster {
         let matches = freeze
             .envelope
@@ -676,6 +697,79 @@ pub(super) fn route_envelope_violation(freeze: &MeasurementFreezeRecord) -> Opti
                 "envelope per_harness 凍結路由 roster 列不唯一：{}:{}",
                 model.harness, model.model
             ));
+        }
+    }
+    None
+}
+
+/// J13／J14／runtime 共用，profile 由完整配置唯一映射。
+pub(crate) fn input_config_violation(
+    config: &DaemonConfig,
+    freeze: &MeasurementFreezeRecord,
+) -> Option<String> {
+    let input = match measurement_input(freeze) {
+        Ok(input) => input,
+        Err(error) => return Some(error),
+    };
+    if let Some(error) = thala_domain::agent::api_profiles_config_error(&config.api_profiles) {
+        return Some(error);
+    }
+    if let Some(error) = route_envelope_violation(freeze) {
+        return Some(error);
+    }
+    for row in &freeze.envelope.per_harness {
+        if row.share_basis_points.unwrap_or(10_000) == 0 {
+            continue;
+        }
+        let explained = input.required_routes.iter().any(|model| {
+            harness_name(row.harness) == model.harness
+                && row.model.as_ref().map_or(true, |name| name == &model.model)
+                && row.profile.as_deref()
+                    == if model.harness == "pi" {
+                        thala_domain::agent::api_profile_for_model(
+                            &config.api_profiles,
+                            &model.model,
+                        )
+                        .map(|profile| profile.profile.as_str())
+                    } else {
+                        None
+                    }
+        });
+        if !explained {
+            return Some("正份量包絡列無法由凍結名單與 profile 解釋".into());
+        }
+    }
+    for model in &input.required_routes {
+        let profile = if model.harness == "pi" {
+            match thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model) {
+                Some(profile) => Some(profile.profile.as_str()),
+                None => return Some("凍結 pi 模型缺少唯一合法 API profile".into()),
+            }
+        } else {
+            None
+        };
+        let matching = freeze
+            .envelope
+            .per_harness
+            .iter()
+            .filter(|row| {
+                harness_name(row.harness) == model.harness
+                    && row.profile.as_deref() == profile
+                    && row.share_basis_points.unwrap_or(10_000) > 0
+                    && row.model.as_ref().map_or(true, |m| m == &model.model)
+            })
+            .count();
+        if matching != 1 {
+            return Some("凍結模型無法唯一對應正份量 profile 包絡".into());
+        }
+        if model.harness == "claude"
+            && !freeze
+                .envelope
+                .claude_kilo_tokens_per_basis_point
+                .get(model)
+                .is_some_and(|rate| *rate > 0)
+        {
+            return Some("凍結 Claude 模型缺少非零校準".into());
         }
     }
     None
@@ -707,12 +801,12 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 
 /// 缺口清單（空＝覆蓋完整）；可派 builder 或 reviewer 為空時回 None（無法判定，fail-closed）。
 fn tier_gaps(
-    route: RouteVersionKind,
+    input: &MeasurementInputRecord,
     set: &CapabilityTierSetRecord,
     available: &BTreeSet<AgentModel>,
     independence: &IndependenceRequirement,
 ) -> Option<Vec<AgentModel>> {
-    let (builders, reviewers) = route_roster(route);
+    let (builders, reviewers) = route_roster(input);
     let builders: Vec<_> = builders
         .into_iter()
         .filter(|model| available.contains(model))
@@ -737,6 +831,8 @@ fn tier_gaps(
 fn tier_coverage_readiness(
     freeze: Option<&MeasurementFreezeRecord>,
     tier_sets: &[CapabilityTierSetRecord],
+    config: &DaemonConfig,
+    effective: Option<&CapabilityTierSetRecord>,
     discovery: &[DiscoveryRecord],
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
@@ -746,6 +842,15 @@ fn tier_coverage_readiness(
             "tier_coverage 缺少 active 凍結（route_version）".into(),
         );
     };
+    let input = match measurement_input(freeze) {
+        Ok(input) => input,
+        Err(error) => return (Fail, error),
+    };
+    if config.capability_tiers.as_ref() != Some(&input.tier_set)
+        || effective != Some(&input.tier_set)
+    {
+        return (Fail, "config／input／有效 tier 不等".into());
+    }
     let Some(set) = tier_sets
         .iter()
         .find(|set| set.revision == freeze.tier_set_revision)
@@ -759,7 +864,10 @@ fn tier_coverage_readiness(
         return (Fail, "tier 表 digest 與凍結不符".into());
     }
     let available = available_agent_models(discovery);
-    let Some(gaps) = tier_gaps(freeze.route_version, set, &available, &TRIAL_INDEPENDENCE) else {
+    if input.required_routes.iter().any(|m| !available.contains(m)) {
+        return (Fail, "discovery 缺少凍結模型".into());
+    }
+    let Some(gaps) = tier_gaps(input, set, &available, &TRIAL_INDEPENDENCE) else {
         return (
             Fail,
             "可派的 builder 或 reviewer 為空（可用模型清單不足）".into(),
@@ -843,6 +951,18 @@ fn copilot_state_readiness(
         .map(|f| f.route_version == RouteVersionKind::NoCopilot)
         .unwrap_or(false);
 
+    let input = match freeze.and_then(|f| measurement_input(f).ok()) {
+        Some(input) => input,
+        None => return (Fail, "缺少合法 measurement_input".into()),
+    };
+    if !input
+        .required_routes
+        .iter()
+        .any(|model| model.harness == "copilot")
+        && !is_no_copilot
+    {
+        return (Note, "凍結名單未使用 Copilot".into());
+    }
     if let Some(record) = copilot_rec {
         if record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled) {
             if is_no_copilot && has_waiver {
@@ -895,12 +1015,47 @@ fn harness_discovery_readiness(
             host.codex_acceptance.as_ref(),
         );
     }
-    let claude_ok = discovery.iter().any(|r| {
-        r.harness == HarnessKind::Claude
-            && r.cli_present
-            && r.login == LoginState::LoggedIn
-            && !r.available_models.is_empty()
-    });
+    let input = match freeze.and_then(|f| measurement_input(f).ok()) {
+        Some(input) => input,
+        None => return (Fail, "缺少合法 measurement_input".into()),
+    };
+    if let Some(error) = input_config_violation(config, freeze.expect("checked freeze")) {
+        return (Fail, error);
+    }
+    for model in &input.required_routes {
+        if !discovery.iter().any(|r| {
+            harness_name(r.harness) == model.harness
+                && r.cli_present
+                && r.login == LoginState::LoggedIn
+                && r.unavailable_reason.is_none()
+                && r.available_models.contains(&model.model)
+        }) {
+            return (
+                Fail,
+                format!("缺少凍結模型 discovery：{}:{}", model.harness, model.model),
+            );
+        }
+        let table = config
+            .harness_tables
+            .iter()
+            .find(|t| harness_name(t.harness) == model.harness);
+        if !table.is_some_and(|t| t.dispatch_enabled) {
+            return (Fail, "凍結 harness 未啟用派工".into());
+        }
+        if model.harness == "pi"
+            && thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model)
+                .is_none()
+        {
+            return (Fail, "pi 模型缺少唯一合法 API profile".into());
+        }
+    }
+    let claude_ok = !input.required_routes.iter().any(|m| m.harness == "claude")
+        || discovery.iter().any(|r| {
+            r.harness == HarnessKind::Claude
+                && r.cli_present
+                && r.login == LoginState::LoggedIn
+                && !r.available_models.is_empty()
+        });
     if !claude_ok {
         return with_codex_container_dispatch_readiness(
             (Fail, "缺少 claude 可用 discovery".into()),
@@ -909,12 +1064,13 @@ fn harness_discovery_readiness(
             host.codex_acceptance.as_ref(),
         );
     }
-    let pi_ok = discovery.iter().any(|r| {
-        r.harness == HarnessKind::Pi
-            && r.cli_present
-            && r.login == LoginState::LoggedIn
-            && !r.available_models.is_empty()
-    });
+    let pi_ok = !input.required_routes.iter().any(|m| m.harness == "pi")
+        || discovery.iter().any(|r| {
+            r.harness == HarnessKind::Pi
+                && r.cli_present
+                && r.login == LoginState::LoggedIn
+                && !r.available_models.is_empty()
+        });
     if !pi_ok {
         return with_codex_container_dispatch_readiness(
             (Fail, "缺少 pi 可用 discovery".into()),
@@ -934,7 +1090,9 @@ fn harness_discovery_readiness(
         .iter()
         .any(|s| s.subject == SignoffSubjectKind::CopilotRouteWaiver);
 
-    if !is_no_copilot || !has_waiver {
+    if input.required_routes.iter().any(|m| m.harness == "copilot")
+        || (is_no_copilot && !has_waiver)
+    {
         let copilot_ok = discovery.iter().any(|r| {
             r.harness == HarnessKind::Copilot
                 && r.cli_present
@@ -949,18 +1107,6 @@ fn harness_discovery_readiness(
                 host.codex_acceptance.as_ref(),
             );
         }
-    }
-
-    if freeze.is_some_and(|f| f.route_version == RouteVersionKind::FullWithCodex)
-        && !discovery.iter().any(|r| {
-            r.harness == HarnessKind::Codex
-                && r.cli_present
-                && r.login == LoginState::LoggedIn
-                && r.unavailable_reason.is_none()
-                && r.available_models.iter().any(|m| m == "gpt-6-luna")
-        })
-    {
-        return (Fail, "缺少 codex:gpt-6-luna 可用 discovery".into());
     }
 
     with_codex_container_dispatch_readiness(
@@ -996,10 +1142,14 @@ fn credentials_readiness(
     discovery: &[DiscoveryRecord],
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
+    let input = match freeze.and_then(|f| measurement_input(f).ok()) {
+        Some(input) => input,
+        None => return (Fail, "缺少合法 measurement_input".into()),
+    };
     let claude_logged_in = discovery
         .iter()
         .any(|r| r.harness == HarnessKind::Claude && r.login == LoginState::LoggedIn);
-    if !claude_logged_in {
+    if input.required_routes.iter().any(|m| m.harness == "claude") && !claude_logged_in {
         return (
             Fail,
             "FAIL creds claude（提示：thala-ctl sync-creds --harness claude）".into(),
@@ -1009,7 +1159,7 @@ fn credentials_readiness(
     let pi_logged_in = discovery
         .iter()
         .any(|r| r.harness == HarnessKind::Pi && r.login == LoginState::LoggedIn);
-    if !pi_logged_in {
+    if input.required_routes.iter().any(|m| m.harness == "pi") && !pi_logged_in {
         return (
             Fail,
             "FAIL creds pi（提示：thala-ctl sync-creds --harness pi）".into(),
@@ -1026,7 +1176,9 @@ fn credentials_readiness(
         .iter()
         .any(|s| s.subject == SignoffSubjectKind::CopilotRouteWaiver);
 
-    if !is_no_copilot || !has_waiver {
+    if input.required_routes.iter().any(|m| m.harness == "copilot")
+        || (is_no_copilot && !has_waiver)
+    {
         let copilot_logged_in = discovery
             .iter()
             .any(|r| r.harness == HarnessKind::Copilot && r.login == LoginState::LoggedIn);
@@ -1068,6 +1220,7 @@ fn credential_scope_readiness(
     host: &HostFacts,
     freeze: Option<&MeasurementFreezeRecord>,
     discovery: &[DiscoveryRecord],
+    config: &DaemonConfig,
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Pass};
 
@@ -1077,52 +1230,45 @@ fn credential_scope_readiness(
             "FAIL credential_scope（缺少 active 凍結與凍結草稿，無法判定路由）".into(),
         );
     }
-    let has_scope_signoff = host
-        .branch_protection_signoffs
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .any(|s| s.subject == SignoffSubjectKind::CredentialScope);
-
-    let is_no_copilot = freeze
-        .map(|f| f.route_version == RouteVersionKind::NoCopilot)
-        .unwrap_or(false);
-    let has_copilot_waiver = host
-        .branch_protection_signoffs
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .any(|s| s.subject == SignoffSubjectKind::CopilotRouteWaiver);
-
-    if !is_no_copilot || !has_copilot_waiver {
-        let copilot_ok = discovery.iter().any(|r| {
+    let input = match measurement_input(freeze.expect("checked freeze")) {
+        Ok(input) => input,
+        Err(error) => return (Fail, error),
+    };
+    let mut profiles = BTreeSet::new();
+    for model in input.required_routes.iter().filter(|m| m.harness == "pi") {
+        let Some(profile) =
+            thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model)
+        else {
+            return (Fail, "pi 缺少唯一合法 profile".into());
+        };
+        profiles.insert(profile.profile.as_str());
+        if host.profile_key_shape_ok.get(&profile.profile) != Some(&true) {
+            return (
+                Fail,
+                format!(
+                    "FAIL credential_scope（profile {} 憑證不存在或形狀不合法）",
+                    profile.profile
+                ),
+            );
+        }
+    }
+    if input.required_routes.iter().any(|m| m.harness == "copilot")
+        && !discovery.iter().any(|r| {
             r.harness == HarnessKind::Copilot
                 && r.cli_present
                 && r.login == LoginState::LoggedIn
                 && r.signals.contains(&DiscoverySignalKind::RealJobResult)
-        });
-        if !copilot_ok {
-            return (
-                Fail,
-                "FAIL credential_scope（copilot 憑證缺失或最近一次非互動 discovery／最小呼叫未成功）".into(),
-            );
-        }
+        })
+    {
+        return (Fail, "copilot 非互動資格未通過".into());
     }
-
-    match host.vertex_key_shape_ok {
-        Some(true) => {}
-        Some(false) => {
-            return (
-                Fail,
-                "FAIL credential_scope（Vertex 憑證形狀不合法，未通過 sync-creds 離線形狀檢查）"
-                    .into(),
-            );
-        }
-        None => {
-            return (Fail, "FAIL credential_scope（缺少 Vertex 憑證）".into());
-        }
-    }
-
+    let has_scope_signoff = profiles.iter().all(|name| {
+        host.branch_protection_signoffs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|s| s.subject == SignoffSubjectKind::CredentialScope && s.subject_ref == *name)
+    });
     match host.follow_up_probe_status {
         Some(status) if (200..=299).contains(&status) => {}
         Some(status) => {
@@ -1142,13 +1288,13 @@ fn credential_scope_readiness(
     if has_scope_signoff {
         (
             Pass,
-            "owner CredentialScope 簽註存在且 copilot、Vertex 憑證形狀、GitHub token 檢查通過"
+            "owner CredentialScope 簽註存在且所用 profile 憑證形狀、Copilot 資格、GitHub token 檢查通過"
                 .into(),
         )
     } else {
         (
             ReadinessOutcomeKind::Note,
-            "依 F-CRD1 缺紀錄仍開跑（CredentialScope）；copilot、Vertex 憑證形狀、GitHub token 檢查通過"
+            "依 F-CRD1 缺紀錄仍開跑（CredentialScope）；所用 profile 憑證形狀、Copilot 資格、GitHub token 檢查通過"
                 .into(),
         )
     }
@@ -1227,16 +1373,22 @@ fn quota_readiness(
         return (Fail, with_invalid_route_note(violation));
     }
 
-    let (builders, reviewers) = route_roster(freeze.route_version);
-    let roster: BTreeSet<_> = builders.into_iter().chain(reviewers).collect();
+    let (builders, reviewers) =
+        route_roster(measurement_input(freeze).expect("validated measurement input"));
+    let roster: BTreeSet<_> = builders
+        .into_iter()
+        .chain(reviewers)
+        .chain(
+            measurement_input(freeze)
+                .expect("validated measurement input")
+                .planners
+                .clone(),
+        )
+        .collect();
     let outside_roster = freeze
         .envelope
         .per_harness
         .iter()
-        .filter(|row| {
-            freeze.route_version != RouteVersionKind::NoCopilot
-                || row.harness != thala_domain::agent::HarnessKind::Copilot
-        })
         .filter(|row| row.share_basis_points.unwrap_or(10_000) > 0)
         .filter(|row| {
             !roster.iter().any(|model| {
@@ -1295,11 +1447,6 @@ fn quota_readiness(
     let mut row_summaries = Vec::new();
     let mut has_failed_rows = false;
     for envelope in &freeze.envelope.per_harness {
-        if freeze.route_version == RouteVersionKind::NoCopilot
-            && envelope.harness == thala_domain::agent::HarnessKind::Copilot
-        {
-            continue;
-        }
         compared += 1;
         let share = envelope.share_basis_points.unwrap_or(10_000);
         let route_name = format!(
@@ -1374,10 +1521,18 @@ fn quota_readiness(
             ),
             EnvelopeLimitKind::WeeklyQuotaBasisPoints(limit) => {
                 if envelope.model.is_none() {
-                    let (builders, reviewers) = route_roster(freeze.route_version);
+                    let (builders, reviewers) = route_roster(
+                        measurement_input(freeze).expect("validated measurement input"),
+                    );
                     for model in builders
                         .into_iter()
                         .chain(reviewers)
+                        .chain(
+                            measurement_input(freeze)
+                                .expect("validated measurement input")
+                                .planners
+                                .clone(),
+                        )
                         .filter(|m| m.harness == "claude")
                     {
                         let mut model_row = envelope.clone();
@@ -1500,6 +1655,7 @@ fn sanitized(view: ReadinessView) -> ReadinessView {
         .collect();
     ReadinessView {
         build_id: view.build_id,
+        freeze_digest: view.freeze_digest,
         ..evaluate_readiness(checks)
     }
 }
@@ -1953,7 +2109,12 @@ mod tests {
             IndependenceRequirement::DifferentHarness,
         ] {
             assert_eq!(
-                tier_gaps(RouteVersionKind::Full, &set, &available, &independence),
+                tier_gaps(
+                    &thala_testkit::m5_input::legacy_trial(),
+                    &set,
+                    &available,
+                    &independence
+                ),
                 Some(Vec::new())
             );
         }
@@ -1961,7 +2122,7 @@ mod tests {
         // 只剩 claude 時，DifferentAgentModel 允許 sonnet 審 haiku。
         assert_eq!(
             tier_gaps(
-                RouteVersionKind::NoCopilot,
+                &thala_testkit::m5_input::legacy_trial(),
                 &set,
                 &claude_only,
                 &IndependenceRequirement::DifferentAgentModel
@@ -1971,7 +2132,7 @@ mod tests {
         // DifferentHarness 則不允許同 harness 的 sonnet，必須列出 haiku 缺口。
         assert_eq!(
             tier_gaps(
-                RouteVersionKind::NoCopilot,
+                &thala_testkit::m5_input::legacy_trial(),
                 &set,
                 &claude_only,
                 &IndependenceRequirement::DifferentHarness
@@ -1981,7 +2142,7 @@ mod tests {
         // 可派 reviewer 為空 → 無法判定（fail-closed）。
         assert_eq!(
             tier_gaps(
-                RouteVersionKind::NoCopilot,
+                &thala_testkit::m5_input::legacy_trial(),
                 &set,
                 &BTreeSet::new(),
                 &IndependenceRequirement::DifferentAgentModel
@@ -2035,20 +2196,15 @@ mod tests {
     }
 
     #[test]
-    fn m5_cdx5_frozen_route_roster_keeps_full_and_adds_codex_only_to_full_with_codex() {
-        let full = route_roster(RouteVersionKind::Full);
-        assert_eq!(full.0.len(), 3);
-        assert!(!full.0.iter().any(|m| m.harness == "codex"));
-        let route = serde_json::from_str("\"full_with_codex\"").unwrap();
-        let accepted = route_roster(route);
-        assert_eq!(accepted.0.len(), 4);
-        assert_eq!(accepted.1, full.1);
-        assert!(accepted
-            .0
-            .iter()
-            .any(|m| m.harness == "codex" && m.model == "gpt-6-luna"));
-        assert!(!accepted.0.iter().any(|m| m.model == "claude-sonnet-5-5"));
-        assert_eq!(route_roster(RouteVersionKind::NoCopilot).0.len(), 2);
+    fn f_f10_route_roster_uses_data() {
+        let mut input = thala_testkit::m5_input::legacy_trial();
+        assert_eq!(route_roster(&input).0.len(), 3);
+        input.builders.push(AgentModel {
+            harness: "codex".into(),
+            model: "fixture-codex".into(),
+        });
+        assert_eq!(route_roster(&input).0.len(), 4);
+        assert_eq!(route_roster(&input).1, input.reviewers);
     }
 
     #[test]
@@ -2133,7 +2289,7 @@ mod tests {
         assert!(serde_json::from_value::<HostFacts>(raw).is_err());
         let host: HostFacts =
             serde_json::from_value(serde_json::json!({ "vertex_key_shape_ok": false })).unwrap();
-        assert_eq!(host.vertex_key_shape_ok, Some(false));
-        assert_eq!(HostFacts::default().vertex_key_shape_ok, None);
+        assert_eq!(host._vertex_key_shape_ok, Some(false));
+        assert_eq!(HostFacts::default()._vertex_key_shape_ok, None);
     }
 }

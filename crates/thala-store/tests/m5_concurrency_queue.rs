@@ -158,7 +158,7 @@ fn install_scoped_bound(
         }
     }
     write_claim_facts_fixture(conn, &facts).unwrap();
-    if binding.is_some() {
+    if binding.is_some_and(|freeze| facts.claim.repo.as_ref() == freeze.target_repo.as_str()) {
         conn.execute("INSERT INTO claim_clock VALUES (?1, 1)", [name])
             .unwrap();
     }
@@ -1391,6 +1391,7 @@ fn freeze() -> MeasurementFreezeRecord {
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
+    thala_testkit::m5_input::attach_basic_claim(&mut value);
     value.freeze_digest = thala_domain::measurement::freeze_digest(&value);
     value
 }
@@ -1653,15 +1654,7 @@ fn dispatched(conn: &Connection, name: &str, repo: Option<&str>) -> (DispatchRec
             .as_secs();
         write::record_fresh_envelope_observation_for_test(conn, now).unwrap();
     }
-    let (facts, budget) = install_scoped_bound(
-        conn,
-        name,
-        repo,
-        8,
-        8,
-        None,
-        repo.is_none().then_some(&binding),
-    );
+    let (facts, budget) = install_scoped_bound(conn, name, repo, 8, 8, None, Some(&binding));
     let record = record(&facts, &budget, "1");
     assert_eq!(dispatch(conn, &record), DispatchOutcome::Dispatched);
     (record, budget)

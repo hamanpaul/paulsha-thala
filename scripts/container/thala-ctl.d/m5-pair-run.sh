@@ -45,14 +45,21 @@ thala_ctl_m5_pair_run_source_url() {
   fi
 }
 
-# 凍結路由的 builder（同 cli_m5::trial_preflight::route_roster）；pi 只有 Vertex 的 gemini-4-argon。
+# freeze 是產品驗過的 active 快照；依角色、tier 與獨立性檢查兩個模型。
 thala_ctl_m5_pair_run_route_ok() {
-  case "$1:$2" in
-    full:claude/claude-haiku-5-5 | full_with_codex:claude/claude-haiku-5-5 | no_copilot:claude/claude-haiku-5-5) ;;
-    full:pi/gemini-4-argon | full_with_codex:pi/gemini-4-argon | no_copilot:pi/gemini-4-argon) ;;
-    full:copilot/mai-code-1.1-flash) ;;
-    *) return 1 ;;
-  esac
+  python3 -I - "$@" <<'PY_ROUTE'
+import json, sys
+try:
+    freeze, builder, reviewer = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+    data = freeze["measurement_input"]
+    key = lambda m: m["harness"] + "/" + m["model"]
+    tiers = {key(e["agent_model"]): int(e["tier"].removeprefix("tier")) for e in data["tier_set"]["entries"]}
+    assert builder in map(key, data["builders"])
+    assert reviewer in map(key, data["reviewers"])
+    assert builder != reviewer and tiers[reviewer] > tiers[builder]
+except (ValueError, KeyError, TypeError, AssertionError, IndexError):
+    sys.exit(1)
+PY_ROUTE
 }
 
 # claude 長期 token（docs/runbook/m5-claude-long-lived-token.md）：優先於複製 OAuth 登入檔。
@@ -84,7 +91,6 @@ thala_ctl_m5_pair_run_long_lived_token() {
 thala_ctl_m5_pair_run_cred() {
   case "$1" in
     claude) printf '%s %s\n' claude/.credentials.json .claude/.credentials.json ;;
-    pi) printf '%s %s\n' pi/vertex-key pi/vertex-key ;;
     copilot) printf '%s %s\n' copilot/token copilot/token ;;
   esac
 }
@@ -602,10 +608,7 @@ thala_ctl_m5_pair_run() {
   done
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || thala_ctl_usage "pair-run 需要 --issue N（正整數）"
   [[ -z "$pair_of" || "$pair_of" =~ ^[1-9][0-9]{0,9}$ ]] || thala_ctl_usage "pair-run --pair-of 必須是正整數"
-  case "$harness" in
-    claude | pi | copilot) ;;
-    *) thala_ctl_usage "pair-run --harness 只接受 claude、pi、copilot" ;;
-  esac
+  [[ "$harness" == claude && "$reviewer" == claude/* ]] || thala_ctl_usage "本版 control 僅支援 Claude builder 與 Claude reviewer（--harness claude）"
   [[ "$model" =~ ^[A-Za-z0-9._-]+$ ]] || thala_ctl_usage "pair-run 需要 --model"
   case "$strategy" in
     merge_commit | squash | rebase) ;;
@@ -684,8 +687,16 @@ thala_ctl_m5_pair_run() {
   local source_repo="${frozen[0]}" base_commit="${frozen[1]}" route="${frozen[2]}"
   local source_url=""
   source_url="$(thala_ctl_m5_pair_run_source_url "$source_repo")" || return 4
-  thala_ctl_m5_pair_run_route_ok "$route" "$harness/$model" \
-    || thala_ctl_refused "${harness}/${model} 不在凍結路由（${route}）的 builder 內"
+  local active_json=""
+  active_json="$(thala_ctl_exec_raw trial freeze status --format json)" || return 3
+  python3 -I - "$evidence/freeze.json" "$active_json" <<'PY_ACTIVE' || return 3
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    if json.load(handle) != json.loads(sys.argv[2]):
+        sys.exit(3)
+PY_ACTIVE
+  thala_ctl_m5_pair_run_route_ok "$active_json" "$harness/$model" "$reviewer" \
+    || thala_ctl_refused "builder／reviewer 不符合凍結角色或 tier"
 
   [[ "$harness" == claude && "$reviewer" == claude/* && "$reviewer" != "$harness/$model" ]] || thala_ctl_usage "本版需要 Claude builder 與不同模型的 Claude reviewer"
   # RC image：執行中容器的 image id（不是 tag），其 source tree 推得的 build-id 必須等於凍結。
@@ -773,7 +784,6 @@ PY_ENVELOPE
   thala_ctl_m5_pair_run_account_files "$image" "$work/etc" \
     || thala_ctl_failed "無法由 RC image 取得帳號檔"
   local provider=""
-  [[ "$harness" != pi ]] || provider=google-vertex
   local -a run_args=(
     run --rm
     --entrypoint bash

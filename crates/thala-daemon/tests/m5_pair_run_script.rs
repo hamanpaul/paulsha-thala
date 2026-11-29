@@ -41,6 +41,9 @@ if sub == "exec":
         sys.stdin.read()
         print("harness=claude condition=normal active_span=none")
         sys.exit(0)
+    if "trial freeze status" in " ".join(args) and "--format" in args:
+        sys.stdout.write(open(os.environ["FAKE_FREEZE_JSON"]).read())
+        sys.exit(100)
     if "trial freeze status" in " ".join(args):
         sys.stdout.write(os.environ["FAKE_FREEZE_STATUS"] + "\n")
         sys.exit(100)
@@ -309,6 +312,7 @@ esac
             "evidence_branch": "m5-evidence",
             "base_commit": base,
             "route_version": route,
+            "measurement_input": thala_testkit::m5_input::legacy_trial(),
         });
         fs::write(
             evidence.join("freeze.json"),
@@ -369,6 +373,7 @@ thala_ctl_m5_pair_run "$@""#,
                 .env("DOCKER_LOG", path.join("docker.log"))
                 .env("GH_LOG", path.join("gh.log"))
                 .env("FAKE_FREEZE_STATUS", status)
+                .env("FAKE_FREEZE_JSON", self.evidence().join("freeze.json"))
                 .env("FAKE_RUNNING_IMAGE", RC_IMAGE)
                 .env("THALA_M5_FROZEN_IMAGE", RC_IMAGE)
                 .env("THALA_M5_ENVELOPE_REMAINING", "100")
@@ -1032,7 +1037,7 @@ thala_ctl_m5 pair-run "$@""#;
             ],
             &[],
         );
-        assert_eq!(run.code, 3, "{}", run.stdout);
+        assert_eq!(run.code, 2, "{}", run.stdout);
         fixture.assert_clean(&run);
         assert!(fixture.run_calls().is_empty());
     }
@@ -1059,14 +1064,16 @@ thala_ctl_m5 pair-run "$@""#;
             .arg("-c")
             .arg(
                 r#"source "$1/m5-pair-run.sh"
-thala_ctl_m5_pair_run_route_ok full_with_codex pi/gemini-4-argon || exit 1
-if thala_ctl_m5_pair_run_route_ok full_with_codex codex/gpt-6-luna; then exit 1; fi
-if thala_ctl_m5_pair_run_route_ok full_with_codex copilot/mai-code-1.1-flash; then exit 1; fi
+freeze="$(cat "$2")"
+thala_ctl_m5_pair_run_route_ok "$freeze" pi/gemini-4-argon claude/claude-sonnet-5-5 || exit 1
+if thala_ctl_m5_pair_run_route_ok "$freeze" codex/gpt-6-luna claude/claude-sonnet-5-5; then exit 1; fi
+if thala_ctl_m5_pair_run_route_ok "$freeze" claude/claude-sonnet-5-5 claude/claude-haiku-5-5; then exit 1; fi
 exit 0
 "#,
             )
             .arg("route-check")
             .arg(scripts_dir())
+            .arg(fixture.evidence().join("freeze.json"))
             .status()
             .unwrap();
         assert!(

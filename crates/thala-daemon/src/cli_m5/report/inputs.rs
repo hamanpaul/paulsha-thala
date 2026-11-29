@@ -375,6 +375,7 @@ mod tests {
 
     fn freeze_with_price_table_digest(price_table_digest: Digest) -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {
+            measurement_input: None,
             freeze_digest: Digest([0; 32]),
             schema_version: 1,
             source_repo: "owner/repo".into(),

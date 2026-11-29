@@ -819,6 +819,23 @@ fn assert_clean_files(label: &str, files: &[PathBuf]) {
 
 /// review7 #1：Vertex key 只在 host 端以 sync-creds 的離線形狀檢查讀取；HostFacts 只送
 /// `vertex_key_shape_ok`，host 暫存目錄、stdin、argv、證據檔都不得出現原值，也不經 docker exec 讀容器內憑證。
+fn selected_vertex_profile_fixture(dir: &Path) {
+    let freeze_path = dir.join("docs/m5-exit/freeze.json");
+    fs::create_dir_all(freeze_path.parent().unwrap()).unwrap();
+    let mut freeze = fs::read(&freeze_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    freeze["measurement_input"] =
+        serde_json::to_value(thala_testkit::m5_input::legacy_trial()).unwrap();
+    fs::write(freeze_path, freeze.to_string()).unwrap();
+    let config_dir = dir.join("host/config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("daemon.json"),serde_json::json!({"api_profiles":[{
+        "profile":"vertex","endpoint":"google_vertex","models":["gemini-4-argon"],"key_file":"pi/vertex-key"
+    }]}).to_string()).unwrap();
+}
+
 #[test]
 fn m5_pre4_vertex_key_raw_value_stays_in_host_shape_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -842,6 +859,7 @@ fn m5_pre4_vertex_key_raw_value_stays_in_host_shape_check() {
         serde_json::json!([{"signoff_id": "so-leak", "note": SECRET_VERTEX}]).to_string(),
     )
     .unwrap();
+    selected_vertex_profile_fixture(dir.path());
     let snapshot = dir.path().join("work-snapshot");
     fs::create_dir_all(&snapshot).unwrap();
     let run = run_m5_with(
@@ -857,7 +875,7 @@ fn m5_pre4_vertex_key_raw_value_stays_in_host_shape_check() {
     assert_clean("host-facts-stdin", &stdin_body);
     let facts: serde_json::Value = serde_json::from_str(&stdin_body).unwrap();
     assert_eq!(
-        facts.get("vertex_key_shape_ok"),
+        facts["profile_key_shape_ok"].get("vertex"),
         Some(&serde_json::json!(true)),
         "形狀合格的 Vertex key 應只送布林 true: {facts}"
     );
@@ -916,7 +934,7 @@ fn m5_pre4_vertex_key_shape_check_reports_bool_only() {
             Some("bad key with spaces!"),
             Some(serde_json::json!(false)),
         ),
-        ("缺憑證檔", None, None),
+        ("缺憑證檔", None, Some(serde_json::json!(false))),
     ] {
         let dir = tempfile::tempdir().unwrap();
         if let Some(content) = content {
@@ -924,6 +942,7 @@ fn m5_pre4_vertex_key_shape_check_reports_bool_only() {
             fs::create_dir_all(cred.parent().unwrap()).unwrap();
             fs::write(&cred, content).unwrap();
         }
+        selected_vertex_profile_fixture(dir.path());
         let run = run_m5_with(
             dir.path(),
             &["m5", "preflight"],
@@ -938,7 +957,7 @@ fn m5_pre4_vertex_key_shape_check_reports_bool_only() {
         assert_clean(label, &stdin_body);
         let facts: serde_json::Value = serde_json::from_str(&stdin_body).unwrap();
         assert_eq!(
-            facts.get("vertex_key_shape_ok"),
+            facts["profile_key_shape_ok"].get("vertex"),
             expected.as_ref(),
             "{label}: {facts}"
         );
@@ -1984,5 +2003,21 @@ fn m5_ctl_watch_disk_warn_does_not_open_host_disk_gate() {
         !run.stdout.contains("REFUSED host 磁碟低於門檻"),
         "{}",
         run.stdout
+    );
+}
+
+#[test]
+fn f_f10_host_driver_data_contract() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests/r105_f10.py");
+    let output = std::process::Command::new("python3")
+        .arg(script)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

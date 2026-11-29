@@ -31,7 +31,10 @@ fn m5_thr1_committed_event_survives_harvest_crash_and_replays_once() {
         150,
         "event must already be durable when harvest reaches its commit boundary"
     );
-    let freeze = throttle_freeze();
+    let freeze = thala_store::facts::load_active_measurement_freeze(&connection)
+        .unwrap()
+        .unwrap()
+        .0;
     assert_eq!(
         thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
             .unwrap()

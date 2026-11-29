@@ -270,12 +270,27 @@ fn demands(
             ));
         }
     }
-    // F-CRD1：沒有 CredentialScope 紀錄仍開跑；若有紀錄，驗證其 subject_ref 為 vertex。
+    if freeze.measurement_input.is_some() {
+        demands.push((
+            SignoffSubjectKind::MeasurementRoutes,
+            freeze.freeze_digest.to_string(),
+            None,
+        ));
+    }
+    // 缺 scope 紀錄仍為 Note；已有本輪 scope 紀錄則逐實際 profile 核對。
     if usable
         .iter()
         .any(|record| record.subject == SignoffSubjectKind::CredentialScope)
     {
-        demands.push((SignoffSubjectKind::CredentialScope, "vertex".into(), None));
+        for profile in freeze
+            .envelope
+            .per_harness
+            .iter()
+            .filter_map(|row| row.profile.as_ref())
+            .collect::<BTreeSet<_>>()
+        {
+            demands.push((SignoffSubjectKind::CredentialScope, profile.clone(), None));
+        }
     }
     // D-9：target 為專用新切 trial 分支時免簽註，既有分支才要求（與 trial_preflight 共用判定）。
     if !trial_branch_is_fresh(&freeze.trial_branch) {

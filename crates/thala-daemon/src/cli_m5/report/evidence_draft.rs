@@ -177,14 +177,25 @@ pub(super) fn run(
         .unchecked_transaction()
         .map_err(|_| CliError::Store)?;
     let store = |_| CliError::Store;
+    let active = facts::load_active_measurement_freeze(&tx).map_err(store)?;
+    if active.as_ref() != Some(&(freeze.clone(), installed)) {
+        return Err(refused(&["(draft) active freeze 已切換".into()]));
+    }
+    let input = thala_domain::measurement::measurement_input(freeze).map_err(|e| refused(&[e]))?;
     let jobs = trial_jobs(&tx, freeze, installed, now).map_err(store)?;
+    if jobs.iter().any(|j| {
+        j.agent_model.harness != "local" && !input.required_routes.contains(&j.agent_model)
+    }) {
+        return Err(refused(&["(draft) 正式 job 超出凍結名單".into()]));
+    }
+
     let probes = facts::load_isolation_probes(&tx).map_err(store)?;
     let resolutions = facts::load_egress_resolutions(&tx, None).map_err(store)?;
     let proxy_events = facts::load_judgment_proxy_events(&tx).map_err(store)?;
     // P10a（sol 審查 D）：與 finalize 相同的歷史判定，草稿一併列出歷史阻擋與揭露。
     let history = facts::load_egress_verdicts(&tx, None).map_err(store)?;
 
-    let required = required_routes(freeze, &jobs);
+    let required = required_routes(input, &jobs);
     let candidates: Vec<RouteIsolationEvidence> = jobs
         .iter()
         .filter_map(|job| clean_route(job, &probes))

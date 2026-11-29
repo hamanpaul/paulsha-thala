@@ -224,6 +224,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("harness_dir", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("--measurement-input", type=pathlib.Path, help="typed frozen measurement input")
+    parser.add_argument("--measurement-policy", type=pathlib.Path, help="complete non-secret API profiles and budgets")
     parser.add_argument("--codex-acceptance", type=pathlib.Path)
     parser.add_argument("--copilot-enable", action="store_true", help=COPILOT_ENABLE_HELP)
     parser.add_argument("--pi-enable", action="store_true", help=PI_ENABLE_HELP)
@@ -506,6 +508,24 @@ def main() -> int:
         "log_file_max_bytes": 52428800,
         "object_import_timeout_secs": 120,
     }
+    if args.measurement_input is not None:
+        if args.measurement_policy is None:
+            parser.error("--measurement-input requires --measurement-policy")
+        data = json.loads(args.measurement_input.read_text(encoding="utf-8"))
+        policy = json.loads(args.measurement_policy.read_text(encoding="utf-8"))
+        if data.get("schema_version") != 1:
+            parser.error("invalid measurement input schema")
+        config["capability_tiers"] = data["tier_set"]
+        config["api_profiles"] = policy["api_profiles"]
+        config["api_budget_limits"] = policy["api_budget_limits"]
+        for table in config["harness_tables"]:
+            models = [m["model"] for m in data["required_routes"] if m["harness"] == table["harness"]]
+            table["models"] = models
+            table["dispatch_enabled"] = bool(models)
+        if any(m["harness"] == "codex" for m in data["required_routes"]) and not codex_accepted:
+            parser.error("measurement Codex route requires acceptance")
+    elif args.measurement_policy is not None:
+        parser.error("--measurement-policy requires --measurement-input")
     if egress_allowlist is not None:
         config["egress_allowlist"] = egress_allowlist
     if concurrency_limits is not None:

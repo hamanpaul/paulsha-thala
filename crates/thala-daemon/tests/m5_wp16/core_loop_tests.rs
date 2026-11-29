@@ -678,6 +678,7 @@ mod dispatch_tests {
 
         fn install_freeze(connection: &Connection, parent: &ClaimFacts, units: u64) -> Digest {
             let mut freeze = MeasurementFreezeRecord {
+                measurement_input: None,
                 freeze_digest: Digest([0; 32]),
                 schema_version: 1,
                 source_repo: "owner/repo".into(),
@@ -733,6 +734,8 @@ mod dispatch_tests {
                 child_allowance_cap: Some(allowance(units)),
                 judgment_outbound_revision: "m5-outbound-1".into(),
             };
+            thala_testkit::m5_input::attach_basic_claim(&mut freeze);
+            thala_testkit::m5_input::bind_seeded_claims(connection, &freeze);
             freeze.freeze_digest = freeze_digest(&freeze);
             write::install_measurement_freeze(connection, &freeze, 500).unwrap();
             // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。
@@ -947,6 +950,7 @@ mod dispatch_tests {
             seed_parent(connection, "P1", true);
             let (parent, _) = derive(connection, "P1");
             let mut freeze = MeasurementFreezeRecord {
+                measurement_input: None,
                 freeze_digest: Digest([0; 32]),
                 schema_version: 1,
                 source_repo: "owner/repo".into(),
@@ -1002,6 +1006,8 @@ mod dispatch_tests {
                 child_allowance_cap: parent.authorization.child_claim_allowance.clone(),
                 judgment_outbound_revision: "m5-outbound-1".into(),
             };
+            thala_testkit::m5_input::attach_basic_claim(&mut freeze);
+            thala_testkit::m5_input::bind_seeded_claims(connection, &freeze);
             freeze.freeze_digest = freeze_digest(&freeze);
             write::install_measurement_freeze(connection, &freeze, 500).unwrap();
             // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。

@@ -64,13 +64,7 @@ fn site(name: &str) -> Site {
     let config = root.join("daemon.json");
     std::fs::write(
         &config,
-        json!({"capability_tiers": {"revision": "m5-owner-63", "entries": [{
-            "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
-            "tier": "tier1",
-            "evidence_source": "owner_assignment",
-            "evidence_revision": "m5-owner-63"
-        }]}})
-        .to_string(),
+        json!({"capability_tiers": thala_testkit::m5_input::legacy_trial().tier_set}).to_string(),
     )
     .unwrap();
     Site {

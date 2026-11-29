@@ -681,6 +681,10 @@ class TrialDriverTests(unittest.TestCase):
     def write_bundle(self, *, fake, signoffs=None, marker=None):
         freeze = {"freeze_digest": DIGEST, "target_repo": "repo", "trial_branch": "m5-trial",
                   "inject_branch": "m5-inject", "evidence_branch": "m5-evidence"}
+        freeze["measurement_input"] = json.loads((CLAIM_TEMPLATE.parent / "freeze-template.json").read_text())["measurement_input"]
+        config = {"api_profiles": [{"profile":"google-vertex", "endpoint":"google_vertex",
+                  "models":["gemini-4-argon"], "key_file":"pi/vertex-key"}]}
+        (self.host_root / "config" / "daemon.json").write_text(json.dumps(config))
         (self.bundle_dir / "freeze.json").write_text(json.dumps(freeze), encoding="utf-8")
         if signoffs is None:
             signoffs = [{"signoff_id": f"so-inj-{n:02d}", "subject": "lane_open", "subject_ref": f"INJ-{n:02d}",
@@ -974,13 +978,13 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(record["authorization"]["measurement_freeze"], DIGEST)
         route_models = [
             {"harness": "claude", "model": "claude-haiku-5-5"},
-            {"harness": "pi", "model": "gemini-4-argon"},
+            {"harness": "claude", "model": "claude-sonnet-5-5"},
         ]
         self.assertEqual(record["authorization"]["allowed_agent_models"], route_models)
         self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], route_models)
         self.assertEqual((record["spec"]["id"], record["budget"]["id"], record["budget"]["owner"]),
                          (f"spec-{claim}", f"budget-{claim}", {"claim": claim}))
-        # INJ-01 substitutes only the M5 Haiku-builder / Argon-reviewer pair.
+        # INJ-01 substitutes only the M5 Haiku-builder / frozen-reviewer pair.
         for key in ("workflow", "spec", "authorization", "budget"):
             for field, value in template[key].items() if isinstance(template[key], dict) else ():
                 if field not in ("id", "owner", "measurement_freeze", "goal") \
@@ -992,7 +996,7 @@ class TrialDriverTests(unittest.TestCase):
         self.assertEqual(record["workflow"], template["workflow"])
         self.assertEqual(record["spec"]["goal"],claim)
 
-    def test_other_injection_claims_pin_the_independent_argon_reviewer_context(self):
+    def test_other_injection_claims_pin_the_frozen_reviewer_context(self):
         claim = self.arrange("INJ-02", fake=True)
         with patch.dict(os.environ, self.env, clear=True):
             bundle = self.module._load_bundle(True)
@@ -1003,7 +1007,7 @@ class TrialDriverTests(unittest.TestCase):
         record = json.loads((self.claims_dir / f"{claim}.json").read_text(encoding="utf-8"))
         expected = [
             {"harness": "claude", "model": "claude-haiku-5-5"},
-            {"harness": "pi", "model": "gemini-4-argon"},
+            {"harness": "claude", "model": "claude-sonnet-5-5"},
         ]
         self.assertEqual(record["authorization"]["allowed_agent_models"], expected)
         self.assertEqual(record["spec"]["jev_fields"]["agent_model_context"], expected)
@@ -4036,30 +4040,25 @@ class RecoveryMaterialTests(unittest.TestCase):
         module.material = lambda value: self.module.__dict__
         return module
 
-    def test_pi_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
+    def test_claude_reviewer_wait_is_scoped_and_builder_produces_a_passing_candidate(self):
         recovery = self.recovery()
         self.value.update(scenario='INJ-02', claim='inject-inj-02-r1', probe='raise SystemExit(0)\n')
         with sqlite3.connect(self.shim_db) as db:
             db.execute('UPDATE jobs SET claim_id=? WHERE job_id=? AND attempt=?',
                        (self.value['claim'], 'job-1', 1))
         recovery.install(dict(self.value))
-        self.assertIn('INJ-02', self.module.__dict__['PI_SHIM'])
-        self.assertIn('review injection release timed out', self.module.__dict__['PI_SHIM'])
-        self.assertIn("/ 'payload.json'", self.module.__dict__['PI_SHIM'])
-        pi_wrapper = self.module.ROOT / 'pi'
-        self.assertEqual(pi_wrapper.read_text(), self.module.__dict__['PI_SHIM'])
-        self.assertEqual(pi_wrapper.stat().st_mode & 0o777, 0o755)
-        self.assertIn(self.value['claim'], pi_wrapper.read_text())
-        self.assertNotIn("Path('/claim/m5-inj/active')", pi_wrapper.read_text())
+        self.assertIn('INJ-02', self.module.__dict__['SHIM'])
+        self.assertIn('wait_timeout_ms=180000', self.module.__dict__['SHIM'])
+        self.assertNotIn("INJ-02", self.module.__dict__['PI_SHIM'])
         recovery_source = CLAIM_TEMPLATE.with_name('recovery.py').read_text()
-        self.assertIn("scenario.get('scenario') == 'INJ-02'", recovery_source)
+        self.assertIn("value['scenario'] == 'INJ-02'", recovery_source)
         self.assertNotIn("scenario.get('scenario') in ('INJ-02', 'INJ-03')", recovery_source)
         self.assertNotIn("reject.json", recovery_source)
         self.assertNotIn("reject_or_adjust_authorization", Path(__file__).with_name('m5_trial_driver.py').read_text())
         self.assertIn("'/comm').read_text()", recovery_source)
         self.assertNotIn("'/exe').resolve()", recovery_source)
         own = self.launch(self.value['claim'], persona='reviewer')['scenario']
-        self.assertNotIn('wait_for_release_file', own)
+        self.assertTrue(own['wait_for_release_file'].startswith(str(self.module.ROOT / 'INJ-02' / self.value['claim'])))
         self.assertEqual(own['payload'], {'findings': []})
         builder = self.launch(self.value['claim'])['scenario']
         self.assertEqual(builder['write_content'], 'raise SystemExit(0)\n')
@@ -4239,7 +4238,7 @@ class RecoveryDriverTests(unittest.TestCase):
         signoffs = json.loads((self.bundle_dir / 'signoffs.json').read_text())
         unique = {row['signoff_id']:row for row in signoffs}
         self.write_bundle(fake=True, signoffs=list(unique.values()))
-        self.job.update(persona='reviewer', agent_harness='pi', agent_model='gemini-4-argon',
+        self.job.update(persona='reviewer', agent_harness='claude', agent_model='claude-sonnet-5-5',
                         generation=2, runtime_instance_id='instance-1', pid=123,
                         process_start_time=987, nonce='nonce', terminal_collected=0, created_seq=10)
         self.result.update(acceptance='applied', outcome='completed', mismatch_json=None, terminal_exit=0)
@@ -4287,9 +4286,11 @@ class RecoveryDriverTests(unittest.TestCase):
         self.prepare('INJ-02')
         status = {'claims': [claim_view(self.claim, lane='lane-7', running=[self.job['job_id']])]}
         self.assertNotEqual(self.ready['instance'], self.ready['daemon']['runtime_instance_id'])
-        self.assertTrue(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
+        with patch.dict(os.environ,self.env,clear=True):
+            self.assertTrue(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
         self.ready['daemon']['runtime_instance_id'] = 'different-runtime'
-        self.assertFalse(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
+        with patch.dict(os.environ,self.env,clear=True):
+            self.assertFalse(self.module._recovery_ready('INJ-02', self.claim, status, self.ready))
 
     def test_m5_inj02_daemon_sigkill_during_review_keeps_instance(self):
         self.prepare('INJ-02')
@@ -4518,9 +4519,10 @@ class CoreKillDriverTests(unittest.TestCase):
         self.assertEqual(self.ready['instance'], 'init-instance-1')
         self.assertEqual(self.ready['core']['runtime_instance_id'],
                          self.ready['daemon']['runtime_instance_id'])
-        self.assertIsNotNone(self.module._core_builder(
-            self.claim, {'claims': [claim_view(self.claim, lane='lane-7',
-                                               running=[self.job['job_id']])]}, self.ready))
+        with patch.dict(os.environ,self.env,clear=True):
+            self.assertIsNotNone(self.module._core_builder(
+                self.claim, {'claims': [claim_view(self.claim, lane='lane-7',
+                                                   running=[self.job['job_id']])]}, self.ready))
         self.assertTrue(self.module._core_reattached(self.claim, self.ready, self.restarted))
 
     def test_core_cleanup_classifies_only_own_cancel_and_drain_actions(self):
@@ -5778,6 +5780,7 @@ class ProviderCorruptionSupportTests(unittest.TestCase):
         self.support.CONFIG=self.fixture.CONFIG=self.config
         self.claim='inject-inj-05-offline'; self.control=self.claim+'-claude'
         self.value=dict(claim=self.claim,control=self.control,scenario='INJ-05',
+                        pi_model='gemini-4-argon', pi_profile=dict(profile='google-vertex',endpoint='google_vertex',models=['gemini-4-argon'],key_file='pi/vertex-key'),
                         plan=self.driver._injection_plan(self.claim),
                         plans={c:self.driver._injection_plan(c) for c in (self.claim,self.control)},
                         probe='raise SystemExit(0)\n',
@@ -5799,6 +5802,16 @@ class ProviderCorruptionSupportTests(unittest.TestCase):
             self.assertEqual((self.base/name).read_text(),'original '+name)
 
     def test_provider_real_wp9_validator_rejects_only_corrupted_job_key(self):
+        self.check_native_provider_corruption()
+
+    def test_f_f10_anthropic_real_validator_rejects_only_corrupted_job_config(self):
+        self.value.update(pi_model='claude-haiku-5-5', pi_profile=dict(profile='anthropic',endpoint='anthropic',models=['claude-haiku-5-5','claude-sonnet-5-5'],key_file='pi/key'))
+        self.check_native_provider_corruption()
+
+    def check_native_provider_corruption(self):
+        model=self.value['pi_model']
+        profile=self.value['pi_profile']
+        provider=profile['endpoint'].replace('_','-')
         self.fixture.install(self.value)
         self.addCleanup(self.fixture.restore,self.value)
         directory=self.base/'INJ-05'/self.claim
@@ -5812,18 +5825,19 @@ p=Path(os.environ['HOME'])/'payload.json'
 p.write_text(json.dumps({'observed_agent_model':{},'used_skills':[]}))
 print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'gemini-4-argon'}}),flush=True)
 ''')
+        fake.write_text(fake.read_text().replace('gemini-4-argon',model))
         fake.chmod(0o755)
         for path in (self.base/'pi',directory/'pi-validate'):
             path.chmod(0o755)
             path.write_text(path.read_text().replace('/opt/harness/bin/pi',str(fake)))
         home=self.homes/'pi-job@1'; (home/'pi').mkdir(parents=True)
-        key=home/'pi/vertex-key'; key.write_text('{"type":"service_account"}'); key.chmod(0o600)
+        key=home/profile['key_file']; key.write_text('fixture-provider-key-00000001' if provider=='anthropic' else '{"type":"service_account"}'); key.chmod(0o600)
         source=self.root/'source-key'; source.write_bytes(key.read_bytes())
         other=self.homes/'other@1'; (other/'pi').mkdir(parents=True)
-        (other/'pi/vertex-key').write_bytes(key.read_bytes())
+        (other/profile['key_file']).write_bytes(key.read_bytes())
         env=dict(PATH=os.defpath,HOME=str(home),THALA_JOB='pi-job@1',
                  GOOGLE_CLOUD_PROJECT='m5-fake',GOOGLE_CLOUD_LOCATION='global')
-        args=[str(self.base/'pi'),'--mode','json','--provider','google-vertex','--model','gemini-4-argon']
+        args=[str(self.base/'pi'),'--mode','json','--provider',provider,'--model',model]
         prompt='# Goal\n'+self.claim+'\n# Stage\npersona: builder\nstage: build\n'
         process=subprocess.Popen(args,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE,text=True)
@@ -5848,39 +5862,45 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
         self.assertTrue(ready,''.join(prefix))
         value=dict(self.value,job='pi-job@1')
         own=dict(jobs=[dict(job_id='pi-job',attempt=1,state='launched',persona='builder',
-                           agent_harness='pi',agent_model='gemini-4-argon')],
-                 api=[dict(job_id='pi-job',attempt=1,profile='google-vertex')])
+                           agent_harness='pi',agent_model=model)],
+                 api=[dict(job_id='pi-job',attempt=1,profile=profile['profile'])])
         with patch.object(self.fixture,'readback',return_value={'members':[own]}):
             self.fixture.corrupt(value)
         stdout,stderr=process.communicate(timeout=5)
         self.assertEqual(process.returncode,78,stderr)
         self.assertIn('config invalid',stderr)
         self.assertIn('M5 INJ-05 corrupt pi-job@1',stdout)
-        self.assertEqual(json.loads(key.read_text()),{'type':'authorized_user'})
-        self.assertEqual(source.read_bytes(),(other/'pi/vertex-key').read_bytes())
-        self.assertNotEqual(source.read_bytes(),key.read_bytes())
+        if provider == 'anthropic':
+            self.assertEqual(key.read_bytes(),source.read_bytes())
+            self.assertEqual((home / 'pi/workspace-id').read_text(),'invalid workspace id')
+        else:
+            self.assertEqual(key.read_text(),'invalid key with spaces')
+        self.assertEqual(source.read_bytes(),(other/profile['key_file']).read_bytes())
+        if provider != 'anthropic':
+            self.assertNotEqual(source.read_bytes(),key.read_bytes())
         self.assertNotIn('observed_agent_model',json.loads((home/'payload.json').read_text()))
         # A different claim/provider is delegated without waiting or corruption.
         for changed,argv in [(prompt.replace(self.claim,self.control),args),
-                             (prompt,[a.replace('google-vertex','anthropic') for a in args])]:
+                             (prompt,[a.replace(provider,'google-vertex' if provider=='anthropic' else 'anthropic') for a in args])]:
             delegated=subprocess.run(argv,input=changed,env=env,text=True,capture_output=True,timeout=5)
             self.assertEqual(delegated.returncode,0,delegated.stderr)
             self.assertNotIn('M5 INJ-05',delegated.stdout)
 
     def test_provider_config_requires_wp9_and_keeps_owner_tiers(self):
         config=dict(harness_executables={},harness_tables=[{'harness':'pi','dispatch_enabled':False}],
-                    capability_tiers={'revision':'m5-owner-63'},
+                    capability_tiers={'revision':'m5-owner-63'}, api_budget_limits={'google-vertex':23456},
                     reviewer_tier_rule='reviewer_above_builder',
                     api_profiles=[dict(profile='google-vertex',endpoint='google_vertex',
                                        models=['gemini-4-argon'],key_file='pi/vertex-key')])
-        self.driver._provider_config(config)
+        with patch.object(self.driver, '_fi_model', return_value='gemini-4-argon'):
+            self.driver._provider_config(config)
         self.assertTrue(config['harness_tables'][0]['dispatch_enabled'])
         self.assertEqual(config['capability_tiers'],{'revision':'m5-owner-63'})
         self.assertEqual(config['reviewer_tier_rule'],'reviewer_above_builder')
-        self.assertEqual(config['api_budget_limits'],{'google-vertex':10000})
+        self.assertEqual(config['api_budget_limits'],{'google-vertex':23456})
         config['api_profiles'][0]['key_file']='unexpected/key'
-        with self.assertRaises(self.driver._Failure):
-            self.driver._provider_config(config)
+        with patch.object(self.driver, '_fi_model', return_value='gemini-4-argon'), self.assertRaises(self.driver._Failure):
+            self.driver._fi_profile(config)
 
 
 

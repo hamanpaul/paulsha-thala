@@ -292,7 +292,7 @@ if draft_path.is_file() and not draft_path.is_symlink():
 
 # WP10-10：登記載體僅在 host 讀。只傳七個契約欄位；壞檔傳標記，preflight fail-closed。
 # Full／NoCopilot 不讀登記檔；路由以凍結選定，不因檔案出現動態改變。
-if isinstance(facts.get("freeze_draft"), dict) and facts["freeze_draft"].get("route_version") == "full_with_codex":
+if isinstance(facts.get("freeze_draft"), dict) and any(m.get("harness") == "codex" for m in (facts["freeze_draft"].get("measurement_input") or {}).get("required_routes", [])):
     acceptance_path = exit_dir / "codex-acceptance.json"
     if acceptance_path.exists():
         try:
@@ -314,6 +314,13 @@ if re.fullmatch(r"[1-5][0-9]{2}", status):
 flaky = read("flaky_prerequisite_merged")
 if flaky in ("true", "false"):
     facts["flaky_prerequisite_merged"] = flaky == "true"
+
+try:
+    profile_shapes = json.loads(read("profile_key_shape_ok"))
+except ValueError:
+    profile_shapes = {}
+if isinstance(profile_shapes, dict) and all(isinstance(k, str) and isinstance(v, bool) for k, v in profile_shapes.items()):
+    facts["profile_key_shape_ok"] = profile_shapes
 
 vertex_shape = read("vertex_key_shape_ok")
 if vertex_shape in ("true", "false"):
@@ -549,18 +556,44 @@ PY
 # §1.7 第 16 項（實作期修訂，WP4 review7）：只在 host 以 sync-creds 的離線形狀檢查判定 sync-creds 交付的 Vertex 憑證檔，
 # 只印 true／false，找不到憑證檔不印。原值不進 shell 變數、暫存檔或 HostFacts，也不經 docker exec 讀容器內憑證
 # （§2.2：Core 對 Vertex 憑證檔為「—」）；host 環境變數不是交付路徑，不代替憑證檔。
-thala_ctl_m5_check_vertex() {
-  local p
-  for p in ${THALA_HOST_ROOT:+"$THALA_HOST_ROOT/creds/pi/vertex-key"} "/etc/thala/creds/pi/vertex-key"; do
-    [[ -f "$p" ]] || continue
-    # thala_ctl_cred_shape_check 不合格時 REFUSED 並 exit；放進子殼只取結果，不讓它結束 preflight。
-    if (thala_ctl_cred_shape_check pi-vertex "$p") >/dev/null 2>&1; then
-      printf 'true'
-    else
-      printf 'false'
-    fi
-    return 0
-  done
+thala_ctl_m5_check_profiles() {
+  local freeze="${THALA_M5_EVIDENCE_DIR:-docs/m5-exit}/freeze.json" config="${THALA_HOST_ROOT:-}/config/daemon.json"
+  # 設定只含非 secret profile；僅對本輪使用的 profile 執行既有形狀檢查，回傳 booleans。
+  local rows profile key endpoint value first=true
+  rows="$(python3 -I - "$freeze" "$config" <<'PY_PROFILES'
+import json, sys
+try:
+    freeze, config = [json.load(open(p, encoding="utf-8")) for p in sys.argv[1:]]
+    required = freeze["measurement_input"]["required_routes"]
+    profiles = config["api_profiles"]
+    selected = {}
+    for model in required:
+        if model["harness"] != "pi": continue
+        matches = [p for p in profiles if model["model"] in p["models"]]
+        if len(matches) != 1: raise ValueError("profile")
+        p = matches[0]
+        if p["endpoint"] not in ("anthropic", "google_vertex"): raise ValueError("endpoint")
+        if p["key_file"] != ("pi/key" if p["endpoint"] == "anthropic" else "pi/vertex-key"): raise ValueError("key")
+        selected[p["profile"]] = p
+    for name, p in selected.items():
+        if not name or not all(c.isalnum() or c in "-_." for c in name): raise ValueError("name")
+        print(name, p["key_file"], p["endpoint"], sep="\t")
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(3)
+PY_PROFILES
+)" || { printf '{}'; return 0; }
+  printf '{'
+  while IFS=$'\t' read -r profile key endpoint; do
+    [[ -n "$profile" ]] || continue
+    value=false
+    local kind=pi
+    [[ "$endpoint" != google_vertex ]] || kind=pi-vertex
+    if (thala_ctl_cred_shape_check "$kind" "${THALA_HOST_ROOT:-}/creds/$key") >/dev/null 2>&1; then value=true; fi
+    $first || printf ','
+    first=false
+    printf '"%s":%s' "$profile" "$value"
+  done <<< "$rows"
+  printf '}'
 }
 
 # WP18 G7: collect only raw, non-secret JEV host facts. Provider URL validation mirrors
@@ -961,7 +994,7 @@ for row in rows:
   thala_ctl_m5_check_flaky > "$work/in/flaky_prerequisite_merged" || true
   thala_ctl_m5_check_judgment > "$work/in/judgment" || true
   thala_ctl_m5_collect_judgment_host_facts "$work"
-  thala_ctl_m5_check_vertex > "$work/in/vertex_key_shape_ok" || true
+  thala_ctl_m5_check_profiles > "$work/in/profile_key_shape_ok" || true
 }
 
 thala_ctl_m5_preflight() {

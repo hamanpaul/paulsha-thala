@@ -238,6 +238,7 @@ fn install_claim(
 /// generate/select 與 pairwise 都沒有子 claim，凍結不帶 child allowance cap。
 fn install_freeze(connection: &Connection, claim: &ClaimFacts, rc_fixture: &str) {
     let mut freeze = MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),
@@ -293,6 +294,8 @@ fn install_freeze(connection: &Connection, claim: &ClaimFacts, rc_fixture: &str)
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
+    thala_testkit::m5_input::attach_basic_claim(&mut freeze);
+    thala_testkit::m5_input::bind_seeded_claims(connection, &freeze);
     freeze.freeze_digest = freeze_digest(&freeze);
     write::install_measurement_freeze(connection, &freeze, 500).unwrap();
     // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；本 fixture 不跑包絡 tick，補一列現在的觀測。
@@ -1746,6 +1749,7 @@ mod wf5_r12_migration {
 
     fn wf5_install_freeze(connection: &Connection, parent: &ClaimFacts) -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {
+            measurement_input: None,
             freeze_digest: Digest([0; 32]),
             schema_version: 1,
             source_repo: "owner/repo".into(),
@@ -1801,6 +1805,8 @@ mod wf5_r12_migration {
             child_allowance_cap: parent.authorization.child_claim_allowance.clone(),
             judgment_outbound_revision: "m5-outbound-1".into(),
         };
+        thala_testkit::m5_input::attach_basic_claim(&mut freeze);
+        thala_testkit::m5_input::bind_seeded_claims(connection, &freeze);
         freeze.freeze_digest = freeze_digest(&freeze);
         write::install_measurement_freeze(connection, &freeze, 500).unwrap();
         // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。

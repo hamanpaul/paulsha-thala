@@ -57,7 +57,6 @@ pub fn codex_container_dispatch_readiness(
     freeze: Option<&thala_domain::measurement::MeasurementFreezeRecord>,
     acceptance: Option<&serde_json::Value>,
 ) -> (ReadinessOutcomeKind, String) {
-    use thala_domain::measurement::RouteVersionKind;
     use ReadinessOutcomeKind::{Fail, Note, Pass};
 
     if config.deployment != DeploymentKind::Container {
@@ -67,7 +66,11 @@ pub fn codex_container_dispatch_readiness(
         .harness_tables
         .iter()
         .any(|table| table.harness == HarnessKind::Codex && table.dispatch_enabled);
-    if let Some(freeze) = freeze.filter(|f| f.route_version == RouteVersionKind::FullWithCodex) {
+    if let Some(freeze) = freeze.filter(|f| {
+        f.measurement_input
+            .as_ref()
+            .is_some_and(|i| i.required_routes.iter().any(|m| m.harness == "codex"))
+    }) {
         if !codex_acceptance_matches(acceptance, freeze.rc_build_id) {
             return (
                 Fail,

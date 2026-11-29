@@ -192,6 +192,7 @@ mod tests {
 
     fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {
+            measurement_input: None,
             freeze_digest: Digest([0; 32]),
             schema_version: 1,
             source_repo: "owner/repo".into(),
@@ -253,6 +254,7 @@ mod tests {
             child_allowance_cap: None,
             judgment_outbound_revision: "m5-outbound-1".into(),
         };
+        thala_testkit::m5_input::attach(&mut freeze, thala_testkit::m5_input::claim_builder());
         freeze.freeze_digest = freeze_digest(&freeze);
         freeze
     }

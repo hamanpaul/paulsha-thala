@@ -36,6 +36,7 @@ use thala_testkit::builders::ClaimFactsBuilder;
 
 fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
     let mut freeze = MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),
@@ -97,6 +98,17 @@ fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
+    let mut input = thala_testkit::m5_input::legacy_trial();
+    let extra = thala_testkit::m5_input::claim_builder();
+    for entry in extra.tier_set.entries {
+        if !input.required_routes.contains(&entry.agent_model) {
+            input.planners.push(entry.agent_model.clone());
+            input.required_routes.push(entry.agent_model.clone());
+            input.tier_set.entries.push(entry);
+        }
+    }
+    input.tier_set.revision = "report-fixture".into();
+    thala_testkit::m5_input::attach(&mut freeze, input);
     freeze.freeze_digest = freeze_digest(&freeze);
     freeze
 }
@@ -164,6 +176,18 @@ impl Fixture {
         let store = open_path(&root.path().join("state.sqlite")).unwrap();
         let mut freeze = sample_freeze("owner/repo");
         edit(&mut freeze);
+        if freeze.route_version == RouteVersionKind::NoCopilot {
+            let mut input = freeze.measurement_input.take().unwrap();
+            input.planners.retain(|m| m.harness != "copilot");
+            input.builders.retain(|m| m.harness != "copilot");
+            input.reviewers.retain(|m| m.harness != "copilot");
+            input.required_routes.retain(|m| m.harness != "copilot");
+            input
+                .tier_set
+                .entries
+                .retain(|e| e.agent_model.harness != "copilot");
+            thala_testkit::m5_input::attach(&mut freeze, input);
+        }
         let table = PriceTableRecord {
             revision: "m5-price-1".into(),
             effective_date: "2026-10-26".into(),
@@ -4734,9 +4758,10 @@ mod signoff_fixture_tests {
         assert_eq!(
             report.signoff_gaps,
             [
-                "author_unverified:so-1",
-                "author_unverified:so-2",
-                "author_unverified:so-3"
+                "author_unverified:so-1".to_string(),
+                "author_unverified:so-2".to_string(),
+                "author_unverified:so-3".to_string(),
+                format!("measurement_routes:{}", fixture.freeze.freeze_digest)
             ]
         );
         assert_eq!(withdrawal_blocker(&report), None);
@@ -4775,6 +4800,11 @@ mod signoff_fixture_tests {
             signoff("so-withdrawal", "withdrawal", "owner/repo#12"),
             signoff("so-branch", "branch_protection", "m5-trial"),
             signoff("so-credential", "credential_scope", "vertex"),
+            signoff(
+                "so-routes",
+                "measurement_routes",
+                &fixture.freeze.freeze_digest.to_string()
+            ),
         ]);
         fs::write(fixture.root.path().join("empty-gitconfig"), b"").unwrap();
         git(fixture.root.path(), fixture.root.path(), OWNER, &["init"]);
@@ -4818,6 +4848,7 @@ mod signoff_fixture_tests {
             [
                 "author_unverified:so-branch",
                 "author_unverified:so-credential",
+                "author_unverified:so-routes",
                 "author_unverified:so-withdrawal"
             ]
         );
@@ -4988,6 +5019,7 @@ mod signoff_fixture_tests {
             format!("manual_suspension:{dangling_span}"),
             format!("manual_suspension:{unsigned_span}"),
             "not_counted_classification:op-7".to_owned(),
+            format!("measurement_routes:{}", fixture.freeze.freeze_digest),
         ]);
         expected.sort();
         assert_eq!(report.signoff_gaps, expected);
@@ -5352,19 +5384,29 @@ mod finalize_fixture_tests {
             .unwrap(),
         )
         .unwrap();
-        let mut routes = vec![("pi", "gemini-4-argon"), ("claude", "claude-haiku-5-5")];
-        if matches!(
-            fixture.freeze.route_version,
-            RouteVersionKind::Full | RouteVersionKind::FullWithCodex
-        ) {
-            routes.push(("copilot", "mai-code-1.1-flash"));
+        let input = fixture.freeze.measurement_input.as_ref().unwrap();
+        let mut routes = vec![
+            ("pi", "gemini-4-argon"),
+            ("claude", "claude-haiku-5-5"),
+            ("copilot", "mai-code-1.1-flash"),
+        ];
+        routes.retain(|(harness, model)| {
+            input
+                .required_routes
+                .iter()
+                .any(|m| m.harness == *harness && m.model == *model)
+        });
+        for model in &input.required_routes {
+            let route = (model.harness.as_str(), model.model.as_str());
+            if !routes.contains(&route) {
+                routes.push(route);
+            }
         }
-        if fixture.freeze.route_version == RouteVersionKind::FullWithCodex && !faults.without_codex
-        {
-            routes.push(("codex", "gpt-6-luna"));
-        }
-        if faults.reviewer {
+        if faults.reviewer && !routes.contains(&("claude", "claude-sonnet-5-5")) {
             routes.push(("claude", "claude-sonnet-5-5"));
+        }
+        if faults.without_codex {
+            routes.retain(|(harness, _)| *harness != "codex");
         }
         let base_routes = routes.len();
         if faults.stale_overlap {
@@ -5723,10 +5765,9 @@ mod finalize_fixture_tests {
                 ..Default::default()
             },
         );
-        assert_eq!(
-            acceptance_lock(&fixture, &evidence, &base),
-            Vec::<String>::new(),
-            "Full does not require codex evidence"
+        assert!(
+            has(&acceptance_lock(&fixture, &evidence, &base), 'q'),
+            "Full 標籤不能略過凍結 required 中的 Codex"
         );
     }
 
@@ -8547,6 +8588,11 @@ mod finalize_fixture_tests {
         let signoffs_json = serde_json::json!([
             formal_signoff("so-branch", "branch_protection", "m5-trial"),
             formal_signoff("so-credential", "credential_scope", "vertex"),
+            formal_signoff(
+                "so-routes",
+                "measurement_routes",
+                &fixture.freeze.freeze_digest.to_string()
+            ),
         ]);
         let signoffs_path = signoffs_repo.join("signoffs.json");
         fs::write(
@@ -9789,7 +9835,18 @@ case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
         let uid: serde_json::Value =
             serde_json::from_slice(&fs::read(draft.join("uid-recheck.json")).unwrap()).unwrap();
         let routes = uid["routes"].as_array().unwrap();
-        assert!(routes.len() <= 4, "只收最小的重疊配對集合：{routes:?}");
+        assert!(
+            routes.len()
+                <= fixture
+                    .freeze
+                    .measurement_input
+                    .as_ref()
+                    .unwrap()
+                    .required_routes
+                    .len()
+                    + 1,
+            "只收最小的重疊配對集合：{routes:?}"
+        );
         // R63：每條路由都要和另一個不同 UID 的 job 時間重疊（不再要求同一瞬間全部路由 active）。
         assert!(
             routes.iter().all(|route| routes.iter().any(|other| {

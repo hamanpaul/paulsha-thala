@@ -161,6 +161,11 @@ impl Iso7 {
         let suffix = claim.trim_start_matches("claim-iso7-");
         let mut facts = ClaimFactsBuilder::new(claim).build();
         facts.plan = None;
+        if let Some((freeze, _)) =
+            thala_store::facts::load_active_measurement_freeze(&self.connection).unwrap()
+        {
+            facts.authorization.measurement_freeze = Some(freeze.freeze_digest);
+        }
         if claim == CLAIM_W {
             facts.authorization.measurement_freeze = Some(window_freeze().freeze_digest);
             facts.claim.target_branch = window_freeze().trial_branch.into();
@@ -473,12 +478,10 @@ impl Iso7 {
     /// 同 repo 的旁觀 claim：一個以 store API launch 的 job，兩個 checkpoint 的乾淨探針與相同 worktree 摘要，
     /// 形成一個 0 違規、已認證的並行視窗；之後落在視窗 seq 範圍內的同 repo 事故即令其失效。
     fn open_bystander_window(&self) -> JobRef {
-        thala_store::write::install_measurement_freeze(
-            &self.connection,
-            &window_freeze(),
-            now() - 1000,
-        )
-        .unwrap();
+        let freeze = window_freeze();
+        thala_testkit::m5_input::bind_seeded_claims(&self.connection, &freeze);
+        thala_store::write::install_measurement_freeze(&self.connection, &freeze, now() - 1000)
+            .unwrap();
         // R105-F6：凍結期間 launch 授權要求近期的包絡觀測；補一列現在的觀測。
         thala_store::write::record_fresh_envelope_observation_for_test(&self.connection, now())
             .unwrap();
@@ -681,6 +684,7 @@ impl Iso7 {
     fn install_incident_test_freeze(&self) -> thala_domain::digest::Digest {
         let mut freeze = window_freeze();
         freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+        thala_testkit::m5_input::bind_seeded_claims(&self.connection, &freeze);
         thala_store::write::install_measurement_freeze(&self.connection, &freeze, now()).unwrap();
         freeze.freeze_digest
     }
@@ -831,6 +835,7 @@ fn window_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
     use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 
     let mut value = MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),
@@ -892,6 +897,10 @@ fn window_freeze() -> thala_domain::measurement::MeasurementFreezeRecord {
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
+    let pi_rows = value.envelope.per_harness.clone();
+    thala_testkit::m5_input::attach_basic_claim(&mut value);
+    value.envelope.per_harness.extend(pi_rows);
+    thala_testkit::m5_input::attach(&mut value, thala_testkit::m5_input::claim_builder());
     value.freeze_digest = thala_domain::measurement::freeze_digest(&value);
     value
 }

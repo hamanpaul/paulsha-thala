@@ -29,6 +29,16 @@ pub(crate) fn freeze_status(config: &DaemonConfig) -> Result<String, CliError> {
     Ok(freeze_status_line(&freeze, installed_unix))
 }
 
+/// Host control 使用產品驗證後的 DB 快照，不在 shell 重作 canonical hash。
+pub(crate) fn freeze_input(config: &DaemonConfig) -> Result<String, CliError> {
+    let connection = open_read(config)?;
+    let (freeze, _) = thala_store::facts::load_active_measurement_freeze(&connection)
+        .map_err(map_store)?
+        .ok_or_else(|| super::trial::refuse("沒有 active 凍結"))?;
+    thala_domain::measurement::measurement_input(&freeze).map_err(|e| super::trial::refuse(&e))?;
+    serde_json::to_string(&freeze).map_err(|_| CliError::Store)
+}
+
 /// 空白分隔的 key=value；`rc_subset_fixtures` 以逗號分隔，放最後一欄。
 fn freeze_status_line(freeze: &MeasurementFreezeRecord, installed_unix: u64) -> String {
     format!(

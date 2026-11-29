@@ -5,7 +5,7 @@ use std::io;
 #[cfg(all(test, unix))]
 use std::path::Path;
 
-use thala_domain::agent::{FailureMarker, HarnessKind};
+use thala_domain::agent::FailureMarker;
 use thala_domain::authorization::AgentModel;
 use thala_domain::job::{FailureClass, JobOutcome, JobResultBinding, LaunchKind, LaunchRecord};
 use thala_domain::release::DispatchGateReason;
@@ -124,6 +124,9 @@ fn provider_throttle_deadlines_in(
     // A freeze supplies the trial's thresholds. Outside a trial the spec defaults
     // still protect dispatch, while suspend_after_throttle remains trial-only.
     let freeze = thala_store::facts::load_active_measurement_freeze(connection)?;
+    if let Some((freeze, _)) = &freeze {
+        thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
+    }
     let (envelope, installed) = freeze.map_or_else(
         || {
             (
@@ -213,76 +216,18 @@ pub(crate) fn classified_provider(
     }
 }
 
-/// §10.2 第 5 點：只審不建的組合。其餘凍結包絡內的 harness＋model 都是 builder 候選。
-fn reviewer_only(
-    kind: HarnessKind,
-    model: &str,
-    route: thala_domain::measurement::RouteVersionKind,
-) -> bool {
-    use thala_domain::measurement::RouteVersionKind::{Full, FullWithCodex, NoCopilot};
-    match (kind, route) {
-        (HarnessKind::Claude, _) => model == "claude-sonnet-5-5",
-        (HarnessKind::Pi, NoCopilot) => model == "gemini-4-argon",
-        (HarnessKind::Copilot, NoCopilot) => true,
-        (HarnessKind::Pi | HarnessKind::Copilot, Full | FullWithCodex) => false,
-        (HarnessKind::Codex, FullWithCodex) => false,
-        // codex 僅在 FullWithCodex 當 builder；agy 不在 M5 試跑路由內。
-        (HarnessKind::Codex | HarnessKind::Agy, _) => true,
-    }
-}
-
-fn harness_name(kind: HarnessKind) -> &'static str {
-    match kind {
-        HarnessKind::Codex => "codex",
-        HarnessKind::Claude => "claude",
-        HarnessKind::Agy => "agy",
-        HarnessKind::Pi => "pi",
-        HarnessKind::Copilot => "copilot",
-    }
-}
-
-/// 沒寫 model 的包絡列代表該 harness 的預設 builder。
-fn default_builder_model(
-    kind: HarnessKind,
-    route: thala_domain::measurement::RouteVersionKind,
-) -> Option<&'static str> {
-    use thala_domain::measurement::RouteVersionKind::{Full, FullWithCodex, NoCopilot};
-    match (kind, route) {
-        (HarnessKind::Claude, _) | (HarnessKind::Pi, NoCopilot) => Some("claude-haiku-5-5"),
-        (HarnessKind::Pi, Full | FullWithCodex) => Some("gemini-4-argon"),
-        (HarnessKind::Copilot, Full | FullWithCodex) => Some("mai-code-1.1-flash"),
-        (HarnessKind::Codex, FullWithCodex) => Some("gpt-6-luna"),
-        _ => None,
-    }
-}
-
-/// builder 名單由凍結包絡（試跑實際參與的 harness＋model）推導，不再比對寫死的 model 字串。
+/// builder provider 只由已驗凍結角色及實際 API profile 決定。
 fn builder_providers(
     config: &DaemonConfig,
     freeze: &thala_domain::measurement::MeasurementFreezeRecord,
-) -> BTreeSet<ProviderKind> {
-    let route = freeze.route_version;
-    freeze
-        .envelope
-        .per_harness
+) -> Result<BTreeSet<ProviderKind>, StoreError> {
+    let input =
+        thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
+    Ok(input
+        .builders
         .iter()
-        .filter_map(|entry| {
-            let model = match entry.model.as_deref() {
-                Some(model) => model,
-                None => default_builder_model(entry.harness, route)?,
-            };
-            if reviewer_only(entry.harness, model, route) {
-                return None;
-            }
-            classified_provider(
-                &AgentModel {
-                    harness: harness_name(entry.harness).into(),
-                    model: model.into(),
-                },
-                config,
-            )
-        })
-        .collect()
+        .filter_map(|m| classified_provider(m, config))
+        .collect())
 }
 
 /// 凍結包絡推不出任何可分類的 builder provider 時，暫停規則無從判定（不得靜默放行）。
@@ -290,7 +235,7 @@ fn builder_roster_gap(
     config: &DaemonConfig,
     freeze: &thala_domain::measurement::MeasurementFreezeRecord,
 ) -> Option<String> {
-    builder_providers(config, freeze).is_empty().then(|| {
+    builder_providers(config, freeze).is_ok_and(|p| p.is_empty()).then(|| {
         format!(
             "凍結 {} 的包絡找不到可分類 provider 的 builder 候選；provider 限流暫停規則無法判定，請檢查 per_harness 與 api profile",
             freeze.freeze_digest
@@ -308,6 +253,7 @@ pub(crate) fn suspend_after_throttle(
         // 非試跑期仍記 429 事件，但不判定試跑暫停，也不記錯誤。
         return Ok(());
     };
+    thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
     // rv6 #1 裁決 (a)：同一時間至多一筆未結束暫停。任何 cause 已開都視為已暫停，不另開；
     // 原暫停結束後若仍在限流，下一 tick 再開 provider_throttle。
     if has_open_suspension(connection, &freeze)? {
@@ -318,7 +264,7 @@ pub(crate) fn suspend_after_throttle(
         .filter(|event| event.observed_unix >= installed)
         .collect();
     let successes = provider_successes(connection, config, installed, now)?;
-    let providers = builder_providers(config, &freeze);
+    let providers = builder_providers(config, &freeze)?;
     if providers.is_empty() {
         // 診斷只印一次，避免每個 tick 洗版；規則仍無法判定，不暫停。
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -514,6 +460,7 @@ pub(super) fn record_throttle_with_fence(
 pub(super) mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+    use thala_domain::agent::HarnessKind;
     use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
     use thala_domain::authorization::AgentModel;
     use thala_domain::budget::{BudgetUnitKind, Units};
@@ -1231,7 +1178,37 @@ pub(super) mod tests {
     fn seed_throttle_threshold(
         connection: &Connection,
     ) -> thala_domain::measurement::MeasurementFreezeRecord {
-        let freeze = throttle_freeze();
+        let mut freeze = throttle_freeze();
+        let extra = thala_testkit::m5_input::claim_builder();
+        let mut input = freeze.measurement_input.clone().unwrap();
+        for model in &extra.required_routes {
+            if !input.required_routes.contains(model) {
+                input.planners.push(model.clone());
+                input.required_routes.push(model.clone());
+                input.tier_set.entries.push(
+                    extra
+                        .tier_set
+                        .entries
+                        .iter()
+                        .find(|e| e.agent_model == *model)
+                        .unwrap()
+                        .clone(),
+                );
+            }
+        }
+        thala_testkit::m5_input::attach(&mut freeze, input);
+        let claim = thala_domain::ids::ClaimId::from("claim-thr1");
+        let facts = thala_store::facts::load_claim_facts(connection, &claim).unwrap();
+        let mut authorization = facts.authorization.clone();
+        authorization.version += 1;
+        authorization.measurement_freeze = Some(freeze.freeze_digest);
+        thala_store::write::insert_authorization_version(
+            connection,
+            &claim,
+            authorization.version,
+            &authorization,
+        )
+        .unwrap();
         thala_store::write::install_measurement_freeze(connection, &freeze, 1_000).unwrap();
         // 24 disjoint/adjacent intervals have fully elapsed before harvest at
         // 10000; that harvest's 150th event starts a new, active cooldown.
@@ -1668,6 +1645,7 @@ pub(super) mod tests {
         use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord, TrialEnvelopeRecord};
 
         let mut freeze = MeasurementFreezeRecord {
+            measurement_input: None,
             freeze_digest: Digest([0; 32]),
             schema_version: 1,
             source_repo: "owner/repo".into(),
@@ -1729,6 +1707,35 @@ pub(super) mod tests {
             child_allowance_cap: None,
             judgment_outbound_revision: "m5-outbound-1".into(),
         };
+        let mut input = thala_testkit::m5_input::legacy_trial();
+        input.planners = vec![thala_testkit::m5_input::model("pi", "gemini-4-argon")];
+        input.builders = input.planners.clone();
+        input.reviewers = vec![thala_testkit::m5_input::model(
+            "claude",
+            "claude-sonnet-5-5",
+        )];
+        input.required_routes = input
+            .builders
+            .iter()
+            .chain(&input.reviewers)
+            .cloned()
+            .collect();
+        input
+            .tier_set
+            .entries
+            .retain(|e| input.required_routes.contains(&e.agent_model));
+        freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: Some("claude-sonnet-5-5".into()),
+            profile: None,
+            limit: EnvelopeLimitKind::KiloTokens(10_000),
+            share_basis_points: None,
+        });
+        freeze.envelope.claude_kilo_tokens_per_basis_point.insert(
+            thala_testkit::m5_input::model("claude", "claude-sonnet-5-5"),
+            1000,
+        );
+        thala_testkit::m5_input::attach(&mut freeze, input);
         freeze.freeze_digest = freeze_digest(&freeze);
         freeze
     }
@@ -2005,6 +2012,26 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn add_fixture_builder(
+        freeze: &mut thala_domain::measurement::MeasurementFreezeRecord,
+        model: AgentModel,
+    ) {
+        use thala_domain::capability::{
+            CapabilityEvidenceKind, CapabilityTierKind, ModelCapabilityRecord,
+        };
+        let mut input = freeze.measurement_input.clone().unwrap();
+        input.builders.push(model.clone());
+        input.required_routes.push(model.clone());
+        input.tier_set.entries.push(ModelCapabilityRecord {
+            agent_model: model,
+            tier: CapabilityTierKind::Tier1,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "fixture".into(),
+        });
+        thala_testkit::m5_input::attach(freeze, input);
+    }
+
     #[test]
     #[cfg(unix)]
     fn m5_thr4_single_cooling_provider_does_not_suspend() {
@@ -2029,6 +2056,20 @@ pub(super) mod tests {
                     limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
                     share_basis_points: None,
                 });
+            if expected == 0 {
+                add_fixture_builder(
+                    &mut freeze,
+                    AgentModel {
+                        harness: if harness == HarnessKind::Claude {
+                            "claude"
+                        } else {
+                            "copilot"
+                        }
+                        .into(),
+                        model: model.into(),
+                    },
+                );
+            }
             freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
             for n in 1..=149 {
@@ -2090,6 +2131,14 @@ pub(super) mod tests {
                 share_basis_points: None,
             },
         ]);
+        let mut input = thala_testkit::m5_input::legacy_trial();
+        input.builders.retain(|m| m.harness == "claude");
+        input.required_routes.retain(|m| m.harness != "copilot");
+        input
+            .tier_set
+            .entries
+            .retain(|e| e.agent_model.harness != "copilot");
+        thala_testkit::m5_input::attach(&mut freeze, input);
         freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
         thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
         for n in 1..=149 {
@@ -2132,43 +2181,27 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn m5_thr4_builder_roster_derives_from_frozen_envelope_and_reports_gap() {
-        use thala_domain::trial::{EnvelopeLimitKind, HarnessEnvelopeRecord};
+    fn m5_thr4_builder_roster_derives_from_frozen_input() {
         let temp = tempfile::tempdir().unwrap();
         let (_connection, config, _launch) = throttle_fixture(temp.path());
-        let entry = |harness, model: Option<&str>| HarnessEnvelopeRecord {
-            harness,
-            model: model.map(Into::into),
-            profile: None,
-            limit: EnvelopeLimitKind::KiloTokens(10_000),
-            share_basis_points: None,
-        };
         let mut freeze = throttle_freeze();
-        freeze.envelope.per_harness = vec![
-            // 非寫死名單的 model 名仍算 builder；reviewer-only 的 sonnet 不算。
-            entry(HarnessKind::Claude, Some("claude-haiku-9-9")),
-            entry(HarnessKind::Claude, Some("claude-sonnet-5-5")),
-        ];
-        assert_eq!(
-            builder_providers(&config, &freeze),
-            BTreeSet::from([ProviderKind::Anthropic])
+        add_fixture_builder(
+            &mut freeze,
+            thala_testkit::m5_input::model("claude", "claude-fixture-next"),
         );
-        assert!(builder_roster_gap(&config, &freeze).is_none());
-        // 只剩 reviewer-only／不在路由內的列：集合為空必須有診斷，不得無聲。
-        freeze.envelope.per_harness = vec![
-            entry(HarnessKind::Claude, Some("claude-sonnet-5-5")),
-            entry(HarnessKind::Codex, Some("gpt-6-luna")),
-        ];
-        assert!(builder_providers(&config, &freeze).is_empty());
-        assert!(builder_roster_gap(&config, &freeze)
-            .unwrap()
-            .contains("builder 候選"));
-        // model 省略＝該 harness 的預設 builder。
-        freeze.envelope.per_harness = vec![entry(HarnessKind::Claude, None)];
         assert_eq!(
-            builder_providers(&config, &freeze),
-            BTreeSet::from([ProviderKind::Anthropic])
+            builder_providers(&config, &freeze).unwrap(),
+            BTreeSet::from([ProviderKind::Anthropic, ProviderKind::GoogleVertex])
         );
+        freeze.envelope.per_harness.clear();
+        freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+        assert_eq!(
+            builder_providers(&config, &freeze).unwrap(),
+            BTreeSet::from([ProviderKind::Anthropic, ProviderKind::GoogleVertex])
+        );
+        freeze.measurement_input = None;
+        freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+        assert!(builder_providers(&config, &freeze).is_err());
     }
 
     #[test]
@@ -2195,6 +2228,10 @@ pub(super) mod tests {
                     limit: thala_domain::trial::EnvelopeLimitKind::KiloTokens(10_000),
                     share_basis_points: None,
                 }]);
+            add_fixture_builder(
+                &mut freeze,
+                thala_testkit::m5_input::model("claude", "claude-haiku-5-5"),
+            );
             freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
             for n in 1..=vertex_events {
@@ -2343,7 +2380,14 @@ pub(super) mod tests {
     fn completed_job_fixture(connection: &Connection, model: AgentModel, id: &str, now: u64) {
         use thala_domain::ids::ReservationId;
         use thala_domain::job::{InputManifest, Job, JobResultBinding, JobState};
-        let facts = thala_testkit::builders::ClaimFactsBuilder::new("success-fixture").build();
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("success-fixture").build();
+        if let Some((freeze, _)) =
+            thala_store::facts::load_active_measurement_freeze(connection).unwrap()
+        {
+            facts.authorization.measurement_freeze = Some(freeze.freeze_digest);
+            facts.authorization.allowed_agent_models =
+                freeze.measurement_input.unwrap().required_routes;
+        }
         let seeded: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1)",

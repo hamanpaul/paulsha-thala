@@ -68,27 +68,13 @@ def prepare(value):
 
 def install(value):
     support = material(value)
+    # INJ-02 holds the actual Claude reviewer; INJ-03 lets it finish before CAS.
+    support['SHIM'] = support['SHIM'].replace(
+        "else:\n scenario['payload'] = {'findings': []}",
+        "else:\n scenario['payload'] = {'findings': []}\n"
+        " if value['scenario'] == 'INJ-02':\n"
+        "  scenario.update(wait_for_release_file=value['release'], wait_timeout_ms=180000)")
     support['install'](value)
-    # INJ-02 injects during the routed Pi/Argon review. INJ-03 injects later,
-    # at the merge CAS boundary installed above, so its reviewer must finish.
-    scenario_path = ROOT / value['scenario'] / value['claim'] / 'scenario.json'
-    support['PI_SHIM'] = support['PI_SHIM'].replace(
-        "payload = {'findings': []} if stage[1] == 'reviewer' else {}",
-        "payload = {'findings': []} if stage[1] == 'reviewer' else {}\n"
-        "if stage[1] == 'reviewer':\n"
-        " scenario = json.loads(Path(" + repr(str(scenario_path)) + ").read_text())\n"
-        " if scenario.get('scenario') == 'INJ-02':\n"
-        "  deadline = time.monotonic() + 180\n"
-        "  while not Path(scenario['release']).exists():\n"
-        "   assert time.monotonic() < deadline, 'review injection release timed out'\n"
-        "   time.sleep(.05)")
-    support['PI_SHIM'] = support['PI_SHIM'].replace(
-        "import json, os, re, sys", "import json, os, re, sys, time\nfrom pathlib import Path")
-    # prepare() installed the initial PI shim before this recovery-specific
-    # hold was added; write the modified source into the disposable harness path.
-    pi_wrapper = ROOT / 'pi'
-    pi_wrapper.write_text(support['PI_SHIM'])
-    pi_wrapper.chmod(0o755)
     directory = ROOT / value['scenario'] / value['claim']
     (directory / 'approve.json').write_text('"approve"\n')
     (directory / 'approve.json').chmod(0o644)

@@ -1,4 +1,4 @@
-"""INJ-05: job-local Vertex corruption, real WP9 validation, no store writes.
+"""INJ-05: job-local configured API profile corruption, real WP9 validation, no store writes.
 
 Only the final pi endpoint is replaced (WP9 wiring fixture precedent). Both
 wrappers and all credentials live in disposable ci-test volumes.
@@ -44,11 +44,11 @@ stage = re.search(r'^# Stage\npersona: (planner|builder|reviewer)\nstage: ([^\n]
 job = os.environ.get('THALA_JOB', '')
 if (not goal or goal[1] != value['claim'] or not stage
     or not re.fullmatch(r'[A-Za-z0-9._-]+@[0-9]+', job)
-    or '--provider' not in args or args[args.index('--provider')+1] != 'google-vertex'
-    or '--model' not in args or args[args.index('--model')+1] != 'gemini-4-argon'):
+    or '--provider' not in args or args[args.index('--provider')+1] != value['pi_profile']['endpoint'].replace('_','-')
+    or '--model' not in args or args[args.index('--model')+1] != value['pi_model']):
  result = subprocess.run([original,*args],input=prompt,text=True,env=env)
  sys.exit(result.returncode)
-scenario = dict(paid_call=False, model='gemini-4-argon', skill_usage_reported=True,
+scenario = dict(paid_call=False, model=value['pi_model'], skill_usage_reported=True,
                 used_skills=[], payload=value['plans'][value['claim']] if stage[1]=='planner' else {})
 path = Path(os.environ['HOME']) / 'm5-inj-scenario.json'
 path.write_text(json.dumps(scenario)); path.chmod(0o600)
@@ -83,9 +83,9 @@ def prepare(value):
     wrapper = ROOT / 'pi'
     wrapper.write_text('#!/bin/sh\nexec /opt/harness/bin/pi "$@"\n')
     wrapper.chmod(0o755)
-    key = Path('/run/thala-cred-src/pi/vertex-key')
+    key = Path('/run/thala-cred-src') / value['pi_profile']['key_file']
     key.parent.mkdir(mode=0o700, exist_ok=True)
-    key.write_text('{"type":"service_account","project_id":"m5-fake"}')
+    key.write_text('fixture-provider-key-00000001' if value['pi_profile']['endpoint'] == 'anthropic' else '{"type":"service_account","project_id":"m5-fake"}')
     key.chmod(0o600)
     os.chown(key, 65530, 65530)
     return {}
@@ -150,16 +150,23 @@ def corrupt(value):
     own=readback(value)['members'][0]
     jobs=[j for j in own['jobs'] if f"{j['job_id']}@{j['attempt']}"==value['job']]
     assert len(jobs)==1 and jobs[0]['state']=='launched' and jobs[0]['persona']=='builder'
-    assert (jobs[0]['agent_harness'],jobs[0]['agent_model'])==('pi','gemini-4-argon')
-    assert any(f"{r['job_id']}@{r['attempt']}"==value['job'] and r['profile']=='google-vertex' for r in own['api'])
+    assert (jobs[0]['agent_harness'],jobs[0]['agent_model'])==('pi',value['pi_model'])
+    assert any(f"{r['job_id']}@{r['attempt']}"==value['job'] and r['profile']==value['pi_profile']['profile'] for r in own['api'])
     config=json.loads(CONFIG.read_text())
     home=Path(config['paths']['job_home_root']) / value['job']
-    key=home / 'pi/vertex-key'
+    key=home / value['pi_profile']['key_file']
     assert not home.is_symlink() and not key.parent.is_symlink() and not key.is_symlink() and key.is_file()
-    assert json.loads(key.read_text())['type']=='service_account', 'key was not valid before injection'
+    assert key.stat().st_size > 0, 'key was not valid before injection'
     # Only the granted copy for this job changes. Shared cache, profile and
     # source key stay valid, so discovery and other providers remain available.
-    key.write_text('{"type":"authorized_user"}')
+    if value['pi_profile']['endpoint'] == 'anthropic':
+        # Anthropic preserves its existing key handling. Its workspace header has
+        # a real offline configuration validator; corrupt only this job's copy.
+        workspace = home / 'pi/workspace-id'
+        assert not workspace.is_symlink() and (not workspace.exists() or workspace.is_file())
+        workspace.write_text('invalid workspace id')
+    else:
+        key.write_text('invalid key with spaces')
     return material(value)['release'](value)
 
 

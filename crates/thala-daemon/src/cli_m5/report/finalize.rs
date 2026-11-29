@@ -17,7 +17,7 @@ use thala_domain::intervention::{JobCheckpointKind, WitnessVerdict};
 use thala_domain::job::JobRef;
 use thala_domain::measurement::{
     finalize_blockers, freeze_digest, CohortReportView, MeasurementFreezeRecord,
-    ParallelWindowView, PriceTableRecord, RegisteredIssueRecord, RouteVersionKind,
+    MeasurementInputRecord, ParallelWindowView, PriceTableRecord, RegisteredIssueRecord,
 };
 use thala_domain::trial::{
     disclosed_egress, docker_api_target, egress_history_blocks, egress_verdict_blocks,
@@ -368,7 +368,16 @@ fn trial_evidence_blockers(
     let proxy_events = facts::load_judgment_proxy_events(connection)?;
     let history = facts::load_egress_verdicts(connection, None)?;
     let mut blockers = Vec::new();
-    let required = required_routes(freeze, &jobs);
+    let input = match thala_domain::measurement::measurement_input(&active) {
+        Ok(input) => input,
+        Err(error) => return Ok(vec![format!("(q) {error}")]),
+    };
+    if jobs.iter().any(|j| {
+        j.agent_model.harness != "local" && !input.required_routes.contains(&j.agent_model)
+    }) {
+        blockers.push("(q) 正式 job 超出凍結名單".into());
+    }
+    let required = required_routes(input, &jobs);
     let uid = read_json::<UidRecheck>(&out.join("uid-recheck.json"));
     let isolation_ok = uid.as_ref().is_some_and(|uid| {
         uid.freeze == freeze.freeze_digest
@@ -634,26 +643,12 @@ impl CertifiedWindows {
 
 /// finalize (q) 與 evidence-draft 共用的必要路由集合。
 pub(super) fn required_routes(
-    freeze: &MeasurementFreezeRecord,
+    input: &MeasurementInputRecord,
     jobs: &[TrialJob],
 ) -> BTreeSet<(String, String)> {
-    let mut required = BTreeSet::from([
-        ("pi".to_owned(), "gemini-4-argon".to_owned()),
-        ("claude".to_owned(), "claude-haiku-5-5".to_owned()),
-    ]);
-    if matches!(
-        freeze.route_version,
-        RouteVersionKind::Full | RouteVersionKind::FullWithCodex
-    ) {
-        required.insert(("copilot".into(), "mai-code-1.1-flash".into()));
-    }
-    // m5-owner-69／I-CX3：FullWithCodex 的 builder 含 codex:gpt-6-luna，必須有其組合證據。
-    if freeze.route_version == RouteVersionKind::FullWithCodex {
-        required.insert(("codex".into(), "gpt-6-luna".into()));
-    }
-    // owner 10-27: reviewer-only Sonnet also requires acceptance when dispatched.
+    let mut required: BTreeSet<_> = input.required_routes.iter().map(route_key).collect();
     for job in jobs {
-        if !matches!(job.agent_model.harness.as_str(), "codex" | "local") {
+        if job.agent_model.harness != "local" {
             required.insert(route_key(&job.agent_model));
         }
     }
@@ -861,6 +856,33 @@ pub(super) fn regular_event_directory(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f_f10_report_routes_include_unused_frozen_models_and_actual_codex() {
+        let input = thala_testkit::m5_input::anthropic_trial("claude-haiku-5-5");
+        let no_jobs = required_routes(&input, &[]);
+        assert_eq!(no_jobs.len(), 5);
+        let job = TrialJob {
+            job: JobRef {
+                job: "f10-codex".into(),
+                attempt: 1,
+            },
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "fixture-extra".into(),
+            },
+            window_ms: None,
+            root_claim: "f10-root".into(),
+        };
+        let required = required_routes(&input, std::slice::from_ref(&job));
+        assert_eq!(required.len(), 6);
+        assert!(required.contains(&route_key(&job.agent_model)));
+        assert!(!input.required_routes.contains(&job.agent_model));
+        let mut changed = input;
+        let old = changed.required_routes[0].clone();
+        changed.required_routes[0].model = "next-data-model".into();
+        assert!(!required_routes(&changed, &[]).contains(&route_key(&old)));
+    }
 
     fn route(harness: &str, job: &str, uid: u32, window_s: [u64; 2]) -> RouteIsolationEvidence {
         let job = JobRef {

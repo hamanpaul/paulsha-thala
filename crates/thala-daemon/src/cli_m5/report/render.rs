@@ -21,6 +21,7 @@ pub(super) fn render_markdown(
 ) -> String {
     let mut lines = vec!["# M5 試跑報表".to_owned()];
     freeze_and_builds(&mut lines, report);
+    lines.extend(reviewer_disclosures(freeze));
     item_details(&mut lines, report);
     statistics(&mut lines, report);
     x7_section(&mut lines, x7, freeze);
@@ -30,6 +31,39 @@ pub(super) fn render_markdown(
     x3_section(&mut lines, report);
     appendix(&mut lines, report, retracted_lines);
     lines.join("\n")
+}
+
+fn reviewer_disclosures(freeze: &MeasurementFreezeRecord) -> Vec<String> {
+    let Some(input) = &freeze.measurement_input else {
+        return Vec::new();
+    };
+    let mut models = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+    for reviewer in &input.reviewers {
+        models
+            .entry(&reviewer.model)
+            .or_default()
+            .insert(&reviewer.harness);
+    }
+    models.into_iter().filter(|(_,harnesses)|harnesses.len()>1).map(|(model,harnesses)|format!("reviewer 揭露：{} 使用同一底層模型 {model}；只有 harness／AgentModel 複合鍵不同，不代表跨模型或跨服務故障獨立。",harnesses.into_iter().collect::<Vec<_>>().join("、"))).collect()
+}
+
+#[cfg(test)]
+mod f10_tests {
+    #[test]
+    fn f_f10_report_discloses_shared_reviewer_model() {
+        let mut freeze: thala_domain::measurement::MeasurementFreezeRecord = serde_json::from_str(
+            include_str!("../../../../thala-domain/tests/fixtures/m5/f10-legacy-freeze.json"),
+        )
+        .unwrap();
+        thala_testkit::m5_input::attach(
+            &mut freeze,
+            thala_testkit::m5_input::anthropic_trial("claude-haiku-5-5"),
+        );
+        let lines = super::reviewer_disclosures(&freeze);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("claude-sonnet-5-5"));
+        assert!(lines[0].contains("不代表跨模型或跨服務故障獨立"));
+    }
 }
 
 fn heading(lines: &mut Vec<String>, title: &str) {

@@ -113,25 +113,43 @@ fn f_f10_old_decoder_rejects_some_and_explicit_null() {
 
 #[test]
 fn f_f10_input_shape_and_all_roles_bind_digest() {
-    let mut freeze:MeasurementFreezeRecord=serde_json::from_str(include_str!("fixtures/m5/f10-legacy-freeze.json")).unwrap();
-    thala_testkit::m5_input::attach(&mut freeze,thala_testkit::m5_input::anthropic_trial("claude-haiku-5-5"));
-    let original=freeze.clone();
-    for field in ["planners","builders","reviewers","required_routes","tier_set"] {
-        let mut raw=serde_json::to_value(&original).unwrap();
-        if field=="tier_set" {raw["measurement_input"][field]["entries"][0]["evidence_revision"]=serde_json::json!("changed");}
-        else {raw["measurement_input"][field][0]["model"]=serde_json::json!("changed");}
-        let changed:MeasurementFreezeRecord=serde_json::from_value(raw).unwrap();
-        assert!(measurement_input(&changed).is_err(),"{field}");
-        assert_ne!(freeze_digest(&changed),original.freeze_digest);
+    let mut freeze: MeasurementFreezeRecord =
+        serde_json::from_str(include_str!("fixtures/m5/f10-legacy-freeze.json")).unwrap();
+    thala_testkit::m5_input::attach(
+        &mut freeze,
+        thala_testkit::m5_input::anthropic_trial("claude-haiku-5-5"),
+    );
+    let original = freeze.clone();
+    for field in [
+        "planners",
+        "builders",
+        "reviewers",
+        "required_routes",
+        "tier_set",
+    ] {
+        let mut raw = serde_json::to_value(&original).unwrap();
+        if field == "tier_set" {
+            raw["measurement_input"][field]["entries"][0]["evidence_revision"] =
+                serde_json::json!("changed");
+        } else {
+            raw["measurement_input"][field][0]["model"] = serde_json::json!("changed");
+        }
+        let changed: MeasurementFreezeRecord = serde_json::from_value(raw).unwrap();
+        assert!(measurement_input(&changed).is_err(), "{field}");
+        assert_ne!(freeze_digest(&changed), original.freeze_digest);
     }
-    let mut duplicate=original.measurement_input.clone().unwrap();
+    let mut duplicate = original.measurement_input.clone().unwrap();
     duplicate.builders.push(duplicate.builders[0].clone());
     assert!(duplicate.validate().is_err());
-    let mut missing_tier=original.measurement_input.clone().unwrap();missing_tier.tier_set.entries.pop();
+    let mut missing_tier = original.measurement_input.clone().unwrap();
+    missing_tier.tier_set.entries.pop();
     assert!(missing_tier.validate().is_err());
-    let mut missing_required=original.measurement_input.clone().unwrap();missing_required.required_routes.pop();
+    let mut missing_required = original.measurement_input.clone().unwrap();
+    missing_required.required_routes.pop();
     assert!(missing_required.validate().is_err());
-    let mut no_headroom=original.measurement_input.unwrap();
-    for entry in &mut no_headroom.tier_set.entries {entry.tier=thala_domain::capability::CapabilityTierKind::Tier1;}
+    let mut no_headroom = original.measurement_input.unwrap();
+    for entry in &mut no_headroom.tier_set.entries {
+        entry.tier = thala_domain::capability::CapabilityTierKind::Tier1;
+    }
     assert!(no_headroom.validate().is_err());
 }

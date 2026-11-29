@@ -658,6 +658,16 @@ fn calculate_rows(
     let estimated = estimate_control_samples(conn, freeze, control_samples)?;
     let control_samples = estimated.as_slice();
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
+    let input =
+        thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
+    if usage.values().flatten().any(|record| {
+        record.agent_model != AgentModel::local_gate()
+            && !input.required_routes.contains(&record.agent_model)
+    }) {
+        return Err(StoreError::InvalidData(
+            "REFUSED：量測 job 超出凍結名單".into(),
+        ));
+    }
     if freeze.route_version == RouteVersionKind::NoCopilot
         && usage
             .iter()
@@ -671,12 +681,6 @@ fn calculate_rows(
 
     let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
     for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
-        // 已確認沒有 Copilot job 用量時，NoCopilot 路由略過不適用的 Copilot 列；Full 路由上限 0 仍由 basis_points 判錯。
-        if freeze.route_version == RouteVersionKind::NoCopilot
-            && row.harness == HarnessKind::Copilot
-        {
-            continue;
-        }
         let records = usage_records_for(&usage, row, &freeze.envelope.per_harness)?;
         let measured: Vec<_> = records
             .iter()
@@ -786,7 +790,9 @@ fn all_frozen_builders_exhausted(
     freeze: &MeasurementFreezeRecord,
     exhausted: &[(HarnessKind, Option<String>)],
 ) -> Result<bool, StoreError> {
-    let (builders, _) = super::trial_preflight::route_roster(freeze.route_version);
+    let (builders, _) = super::trial_preflight::route_roster(
+        thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?,
+    );
     for builder in &builders {
         let mut covered = false;
         for row in &freeze.envelope.per_harness {

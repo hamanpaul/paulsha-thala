@@ -340,6 +340,30 @@ impl Site {
         let tree = git_output(&runtime, &["rev-parse", "--verify", "HEAD^{tree}"]);
         git_output(&runtime, &["update-ref", "refs/heads/m5-trial", &base]);
         git_output(&runtime, &["update-ref", "refs/heads/m5-inject", &base]);
+        config.capability_tiers = Some(thala_testkit::m5_input::legacy_trial().tier_set);
+        for table in &mut config.harness_tables {
+            if matches!(
+                table.harness,
+                HarnessKind::Claude | HarnessKind::Pi | HarnessKind::Copilot
+            ) {
+                table.dispatch_enabled = true;
+            }
+        }
+
+        config.api_profiles = vec![thala_domain::agent::ApiProfileRecord {
+            profile: "vertex".into(),
+            endpoint: thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            base_url: "https://aiplatform.googleapis.com".into(),
+            models: vec!["gemini-4-argon".into()],
+            key_file: "pi/vertex-key".into(),
+            unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(1),
+            budget_version: 1,
+            provider_env: BTreeMap::from([
+                ("GOOGLE_CLOUD_PROJECT".into(), "fixture".into()),
+                ("GOOGLE_CLOUD_LOCATION".into(), "global".into()),
+            ]),
+        }];
         config
             .inherited_env
             .insert("THALA_BUILD_SOURCE_TREE".into(), tree.clone());
@@ -442,14 +466,17 @@ impl FreezeBundle {
         )
         .expect("issues JSON");
         let mut freeze = freeze_fields(site.rc_build, base);
+        thala_testkit::m5_input::attach(&mut freeze, thala_testkit::m5_input::legacy_trial());
         freeze.price_table_digest = Digest::of(&price);
         freeze.issue_registry_digest = Digest::of(&issues);
         freeze.freeze_digest = freeze_digest(&freeze);
         Self {
-            freeze,
+            freeze: freeze.clone(),
             price,
             issues,
-            signoffs: None,
+            signoffs: Some(
+                serde_json::json!([{ "signoff_id": "so-f10", "subject": "measurement_routes", "subject_ref": freeze.freeze_digest, "note": "fixture", "signed_date": "2026-11-29" }]),
+            ),
             preflight: None,
         }
     }
@@ -457,6 +484,20 @@ impl FreezeBundle {
     /// 重算凍結 digest（內容改動後呼叫，使 digest 檢查通過、讓其他檢查獨立被測）。
     fn reseal(&mut self) {
         self.freeze.freeze_digest = freeze_digest(&self.freeze);
+        let record = json!({"signoff_id":"so-f10","subject":"measurement_routes","subject_ref":self.freeze.freeze_digest,"note":"fixture approval","signed_date":"2026-11-29"});
+        let rows = self
+            .signoffs
+            .get_or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap();
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| row["subject"] == "measurement_routes")
+        {
+            *row = record;
+        } else {
+            rows.push(record);
+        }
     }
 
     /// 重算 issues 登記 digest 並重算凍結 digest。
@@ -503,10 +544,11 @@ impl FreezeBundle {
             }
         }
         let preflight = self.preflight.clone().unwrap_or_else(|| {
-            vec![(
-                PREFLIGHT_EVIDENCE.into(),
-                ready_preflight_evidence(self.freeze.rc_build_id),
-            )]
+            vec![(PREFLIGHT_EVIDENCE.into(), {
+                let mut view = ready_preflight_evidence(self.freeze.rc_build_id);
+                view["freeze_digest"] = serde_json::json!(self.freeze.freeze_digest);
+                view
+            })]
         });
         for (name, view) in preflight {
             fs::write(
@@ -567,6 +609,7 @@ fn ready_preflight_evidence(build: BuildId) -> Value {
 /// 與 domain 測試夾具同型的合法凍結欄位；digest 欄位由 [`FreezeBundle::valid_at`] 重算。
 fn freeze_fields(rc_build: BuildId, base: &str) -> MeasurementFreezeRecord {
     MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: TARGET_REPO.into(),
@@ -675,8 +718,43 @@ fn pi_only_freeze(site: &Site) -> MeasurementFreezeRecord {
         .envelope
         .per_harness
         .retain(|row| row.harness == HarnessKind::Pi);
+    let mut input = thala_testkit::m5_input::legacy_trial();
+    input.builders.retain(|m| m.harness == "pi");
+    input.required_routes.retain(|m| m.harness != "copilot");
+    input
+        .tier_set
+        .entries
+        .retain(|e| e.agent_model.harness != "copilot");
+    thala_testkit::m5_input::attach(&mut freeze, input);
     freeze.freeze_digest = freeze_digest(&freeze);
     freeze
+}
+
+/// 測試資料明示路由政策與角色；不在產品或 reseal 自動補名單。
+fn fixture_route(site: &mut Site, freeze: &mut MeasurementFreezeRecord, route: RouteVersionKind) {
+    freeze.route_version = route;
+    let mut input = thala_testkit::m5_input::legacy_trial();
+    if route == RouteVersionKind::NoCopilot {
+        input.builders.retain(|m| m.harness != "copilot");
+        input.required_routes.retain(|m| m.harness != "copilot");
+        input
+            .tier_set
+            .entries
+            .retain(|e| e.agent_model.harness != "copilot");
+        input.tier_set.revision = "fixture-no-copilot".into();
+        freeze
+            .envelope
+            .per_harness
+            .retain(|r| r.harness != HarnessKind::Copilot);
+    }
+    thala_testkit::m5_input::attach(freeze, input.clone());
+    site.config.capability_tiers = Some(input.tier_set.clone());
+    thala_store::write::record_capability_tier_set(
+        &site_connection(site),
+        &input.tier_set,
+        unix_now(),
+    )
+    .unwrap();
 }
 
 fn registered_issue(number: u32, base: &str) -> RegisteredIssueRecord {
@@ -694,6 +772,10 @@ fn registered_issue(number: u32, base: &str) -> RegisteredIssueRecord {
 }
 
 /// `CopilotRouteWaiver` 簽註列（signoffs.json 的一筆）。
+fn routes_signoff(freeze: &MeasurementFreezeRecord) -> Value {
+    json!({"signoff_id":"so-f10", "subject":"measurement_routes", "subject_ref":freeze.freeze_digest, "note":"fixture routes", "signed_date":"2026-11-29"})
+}
+
 fn copilot_route_waiver() -> Value {
     serde_json::to_value(OwnerSignoffRecord {
         signoff_id: "so-1".into(),
@@ -856,17 +938,17 @@ fn s18_1_freeze_install_checks_digest_taxonomy_price_issues_rc_route() {
     assert_refused_without_row(&output, rows, "rc_build_id 與目前 release 不符");
 
     // 路由：Full 改為 NoCopilot 但沒有 CopilotRouteWaiver 簽註。
-    let site = Site::new(true);
+    let mut site = Site::new(true);
     let mut bundle = FreezeBundle::valid(&site);
-    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut bundle.freeze, RouteVersionKind::NoCopilot);
     bundle.reseal();
     let (output, rows) = attempt(&site, &bundle);
     assert_refused_without_row(&output, rows, "NoCopilot 缺 owner 豁免簽註");
 
     // 路由：NoCopilot 的簽註列主題不是 CopilotRouteWaiver。
-    let site = Site::new(true);
+    let mut site = Site::new(true);
     let mut bundle = FreezeBundle::valid(&site);
-    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut bundle.freeze, RouteVersionKind::NoCopilot);
     bundle.reseal();
     let mut wrong = copilot_route_waiver();
     wrong["subject"] = json!("lane_open");
@@ -880,11 +962,14 @@ fn s18_1_freeze_install_checks_digest_taxonomy_price_issues_rc_route() {
     assert_refused_without_row(&output, rows, "Full 但 copilot 無 F-COP8 紀錄");
 
     // 路由：NoCopilot 有 owner 豁免簽註時可安裝（copilot 紀錄不影響此路由）。
-    let site = Site::new(false);
+    let mut site = Site::new(false);
     let mut bundle = FreezeBundle::valid(&site);
-    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut bundle.freeze, RouteVersionKind::NoCopilot);
     bundle.reseal();
-    bundle.signoffs = Some(json!([copilot_route_waiver()]));
+    bundle.signoffs = Some(json!([
+        copilot_route_waiver(),
+        routes_signoff(&bundle.freeze)
+    ]));
     let (output, rows) = attempt(&site, &bundle);
     assert_installed(&output, rows, "NoCopilot 含 owner 豁免簽註");
 }
@@ -1169,13 +1254,16 @@ fn s18_1_freeze_install_refuses_second_active_and_bad_caps() {
 fn s18_1_freeze_install_refuses_invalid_envelope_parameters() {
     // F-FRZ1：移除任一包絡數值檢查，就會接受相應反例並寫入凍結列。
     for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
-        let site = Site::new(true);
+        let mut site = Site::new(true);
         let template = FreezeBundle::valid(&site);
         for (case, envelope) in invalid_envelope_parameters(&template.freeze.envelope, route) {
             let mut bundle = FreezeBundle::valid(&site);
-            bundle.freeze.route_version = route;
+            fixture_route(&mut site, &mut bundle.freeze, route);
             bundle.freeze.envelope = envelope;
-            bundle.signoffs = Some(json!([copilot_route_waiver()]));
+            bundle.signoffs = Some(json!([
+                copilot_route_waiver(),
+                routes_signoff(&bundle.freeze)
+            ]));
             bundle.reseal();
             let (output, rows) = attempt(&site, &bundle);
             assert_refused_without_row(&output, rows, &format!("{route:?}: {case}"));
@@ -1228,9 +1316,9 @@ fn m5_pre3_invalid_envelope_parameters_fail_for_draft_and_active_freeze() {
         let template_site = Site::new(true);
         let template = FreezeBundle::valid(&template_site);
         for (case, envelope) in invalid_envelope_parameters(&template.freeze.envelope, route) {
-            let site = Site::new(true);
+            let mut site = Site::new(true);
             let mut bundle = FreezeBundle::valid(&site);
-            bundle.freeze.route_version = route;
+            fixture_route(&mut site, &mut bundle.freeze, route);
             bundle.freeze.envelope = envelope;
             bundle.reseal();
             record_egress_sample(&site, unix_ms());
@@ -1265,9 +1353,9 @@ fn m5_pre3_invalid_envelope_parameters_fail_for_draft_and_active_freeze() {
 #[test]
 fn s18_1_freeze_install_accepts_envelope_boundaries_and_no_copilot_zero_limit() {
     for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
-        let site = Site::new(true);
+        let mut site = Site::new(true);
         let mut bundle = FreezeBundle::valid(&site);
-        bundle.freeze.route_version = route;
+        fixture_route(&mut site, &mut bundle.freeze, route);
         bundle.freeze.envelope.max_consecutive_429 = 1;
         bundle.freeze.envelope.cooldown_secs = 1;
         bundle.freeze.envelope.warn_basis_points = 0;
@@ -1280,7 +1368,10 @@ fn s18_1_freeze_install_accepts_envelope_boundaries_and_no_copilot_zero_limit() 
                 }
             }
         }
-        bundle.signoffs = Some(json!([copilot_route_waiver()]));
+        bundle.signoffs = Some(json!([
+            copilot_route_waiver(),
+            routes_signoff(&bundle.freeze)
+        ]));
         bundle.reseal();
         let (output, rows) = attempt(&site, &bundle);
         assert_installed(&output, rows, &format!("{route:?} 合法邊界"));
@@ -1415,6 +1506,7 @@ fn lane_freeze(
     repo: &str,
 ) -> thala_domain::measurement::MeasurementFreezeRecord {
     let mut freeze = thala_domain::measurement::MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: thala_domain::digest::Digest([0; 32]),
         schema_version: 1,
         source_repo: repo.into(),
@@ -1477,6 +1569,7 @@ fn lane_freeze(
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
     freeze.freeze_digest = freeze_digest(&freeze);
+    thala_testkit::m5_input::attach(&mut freeze, thala_testkit::m5_input::claim_builder());
     thala_store::write::install_measurement_freeze(conn, &freeze, 500).unwrap();
     freeze
 }
@@ -1691,6 +1784,9 @@ fn coverage_authorization(
 ) -> Authorization {
     let mut authorization = base.clone();
     authorization.measurement_freeze = Some(freeze.freeze_digest);
+    if let Some(input) = &freeze.measurement_input {
+        authorization.allowed_agent_models = input.required_routes.clone();
+    }
     if allowance.is_some() {
         authorization.allowed_git_operations = [
             GitOperationKind::FormShipCandidate,
@@ -1883,6 +1979,9 @@ fn submit_cohort_at(
     .expect("budget");
     let mut authorization = facts.authorization.clone();
     authorization.measurement_freeze = Some(freeze.freeze_digest);
+    if let Some(input) = &freeze.measurement_input {
+        authorization.allowed_agent_models = input.required_routes.clone();
+    }
     let record = SubmitRecord {
         claim: facts.claim.id.clone(),
         issue: Some(number.to_string()),
@@ -2313,7 +2412,7 @@ fn preflight_host_facts(site: &Site) -> Value {
         "github_trial_tip": site.base,
         "branch_protection_signoffs": [branch_protection_signoff(), credential_scope_signoff()],
         "follow_up_probe_status": 200,
-        "vertex_key_shape_ok": true
+        "profile_key_shape_ok": {"vertex": true}
     })
 }
 
@@ -2335,7 +2434,7 @@ fn credential_scope_signoff() -> Value {
     serde_json::to_value(OwnerSignoffRecord {
         signoff_id: "so-cs".into(),
         subject: SignoffSubjectKind::CredentialScope,
-        subject_ref: "copilot,vertex".into(),
+        subject_ref: "vertex".into(),
         note: NonEmptyString::new("owner 已簽署 copilot 與 Vertex 憑證範圍離線形狀檢查")
             .expect("非空說明"),
         signed_date: "2026-10-20".into(),
@@ -2533,7 +2632,11 @@ thala_ctl_m5_write_facts "$work" > "$work/facts.json"
             {"repo": source_repo, "issue": "44"}
         ])
     );
-    assert_eq!(facts["vertex_key_shape_ok"], json!(true), "{facts}");
+    assert_eq!(
+        facts["profile_key_shape_ok"],
+        json!({}),
+        "沒有 typed 凍結輸入時不得要求 Vertex：{facts}"
+    );
     assert!(facts.get("vertex_api_key").is_none(), "{facts}");
     let calls = fs::read_to_string(&call_log).unwrap();
     assert!(calls.contains(&format!(
@@ -2660,7 +2763,7 @@ fn m5_pre2_copilot_owner_disabled_fails_unless_waived_route() {
     assert!(detail.contains("owner_disabled"), "{detail}");
 
     // 2. NoCopilot 路由 ＋ 豁免簽註 → Note（停用仍 Pass，ready 為 true）
-    let site = Site::new(false);
+    let mut site = Site::new(false);
     let conn = site_connection(&site);
     let mut disabled_copilot = copilot_discovery();
     disabled_copilot.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
@@ -2677,7 +2780,7 @@ fn m5_pre2_copilot_owner_disabled_fails_unless_waived_route() {
     drop(conn);
 
     let mut bundle = FreezeBundle::valid(&site);
-    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut bundle.freeze, RouteVersionKind::NoCopilot);
     for row in &mut bundle.freeze.envelope.per_harness {
         if row.harness == HarnessKind::Copilot {
             row.share_basis_points = Some(0);
@@ -2725,16 +2828,19 @@ fn m5_pre6_tier_coverage_every_builder_has_eligible_reviewer() {
     let view = preflight_view(&site, &preflight_host(&site));
     assert_eq!(
         preflight_check(&view, "tier_coverage").0,
-        "pass",
-        "Full 去掉 copilot、sonnet 可用仍應 Pass：{view}"
+        "fail",
+        "F10 必須逐一驗名單模型，缺 Copilot discovery 應 Fail：{view}"
     );
 
     // NoCopilot 仍可由 sonnet 審 argon；需 owner 豁免簽註才能安裝。
-    let site = Site::new(false);
+    let mut site = Site::new(false);
     let mut bundle = FreezeBundle::valid(&site);
-    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut bundle.freeze, RouteVersionKind::NoCopilot);
     bundle.reseal();
-    bundle.signoffs = Some(json!([copilot_route_waiver()]));
+    bundle.signoffs = Some(json!([
+        copilot_route_waiver(),
+        routes_signoff(&bundle.freeze)
+    ]));
     let (installed, rows) = attempt(&site, &bundle);
     assert_installed(&installed, rows, "NoCopilot 含豁免簽註");
     let view = preflight_view(&site, &preflight_host(&site));
@@ -2748,7 +2854,7 @@ fn m5_pre6_tier_coverage_every_builder_has_eligible_reviewer() {
 #[test]
 fn m5_pre6_missing_sonnet_reports_argon_builder_gap() {
     for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
-        let site = Site::new(true);
+        let mut site = Site::new(true);
         let conn = site_connection(&site);
         thala_store::write::persist_discovery_batch(
             &conn,
@@ -2762,50 +2868,46 @@ fn m5_pre6_missing_sonnet_reports_argon_builder_gap() {
         .expect("persist roster without sonnet");
         drop(conn);
         let mut bundle = FreezeBundle::valid(&site);
-        bundle.freeze.route_version = route;
+        fixture_route(&mut site, &mut bundle.freeze, route);
         bundle.reseal();
         install_freeze_direct(&site, &bundle.freeze);
 
         let view = preflight_view(&site, &preflight_host(&site));
         let (outcome, detail) = preflight_check(&view, "tier_coverage");
         assert_eq!(outcome, "fail", "{route:?} 缺 sonnet 應 FAIL：{view}");
-        assert_eq!(detail, "tier 覆蓋缺口：pi:gemini-4-argon");
+        assert_eq!(detail, "discovery 缺少凍結模型");
     }
 }
 
 #[test]
 fn m5_pre6_copilot_builder_requires_frozen_tier_except_waived_route() {
-    // discovery 有 mai-code、凍結 tier 表卻漏列：Full 必須列出 Copilot builder 缺口；
-    // NoCopilot 不派 Copilot，即使 discovery 有它也不能算進 builder。
-    for (route, expected) in [
-        (RouteVersionKind::Full, "fail"),
-        (RouteVersionKind::NoCopilot, "pass"),
-    ] {
-        let site = Site::new(true);
-        let set = CapabilityTierSetRecord {
-            revision: "missing-copilot-tier".into(),
-            entries: trial_tier_entries()
-                .into_iter()
-                .filter(|entry| entry.agent_model.harness != "copilot")
-                .collect(),
-        };
-        let conn = site_connection(&site);
-        thala_store::write::record_capability_tier_set(&conn, &set, 2)
-            .expect("record incomplete frozen tier set");
-        drop(conn);
+    for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
+        let mut site = Site::new(true);
         let mut bundle = FreezeBundle::valid(&site);
-        bundle.freeze.route_version = route;
-        bundle.freeze.tier_set_revision = set.revision;
-        bundle.freeze.tier_set_digest = Digest::of(&set.entries);
-        bundle.reseal();
-        install_freeze_direct(&site, &bundle.freeze);
-
-        let view = preflight_view(&site, &preflight_host(&site));
-        let (outcome, detail) = preflight_check(&view, "tier_coverage");
-        assert_eq!(outcome, expected, "{route:?}：{view}");
+        fixture_route(&mut site, &mut bundle.freeze, route);
         if route == RouteVersionKind::Full {
-            assert_eq!(detail, "tier 覆蓋缺口：copilot:mai-code-1.1-flash");
+            bundle
+                .freeze
+                .measurement_input
+                .as_mut()
+                .unwrap()
+                .tier_set
+                .entries
+                .retain(|e| e.agent_model.harness != "copilot");
         }
+        bundle.reseal();
+        let mut host = preflight_host(&site);
+        host["freeze_draft"] = serde_json::to_value(&bundle.freeze).unwrap();
+        let view = preflight_view(&site, &host);
+        assert_eq!(
+            preflight_check(&view, "tier_coverage").0,
+            if route == RouteVersionKind::Full {
+                "fail"
+            } else {
+                "pass"
+            },
+            "{view}"
+        );
     }
 }
 
@@ -3019,8 +3121,30 @@ fn m5_cdx5_preflight_full_with_codex_requires_matching_registration() {
         .find(|t| t.harness == HarnessKind::Codex)
         .unwrap();
     table.dispatch_enabled = true;
-    let mut draft = serde_json::to_value(FreezeBundle::valid(&site).freeze).unwrap();
-    draft["route_version"] = json!("full_with_codex");
+    let mut freeze = FreezeBundle::valid(&site).freeze;
+    let mut input = thala_testkit::m5_input::legacy_trial();
+    let codex = thala_testkit::m5_input::model("codex", "gpt-6-luna");
+    input.builders.push(codex.clone());
+    input.required_routes.push(codex.clone());
+    input.tier_set.revision = "fixture-codex".into();
+    input.tier_set.entries.push(ModelCapabilityRecord {
+        agent_model: codex,
+        tier: CapabilityTierKind::Tier2,
+        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "fixture-codex".into(),
+    });
+    site.config.capability_tiers = Some(input.tier_set.clone());
+    thala_store::write::record_capability_tier_set(&site_connection(&site), &input.tier_set, 2)
+        .unwrap();
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Codex,
+        model: Some("gpt-6-luna".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::Requests(100_000),
+        share_basis_points: None,
+    });
+    thala_testkit::m5_input::attach(&mut freeze, input);
+    let draft = serde_json::to_value(&freeze).unwrap();
     let mut host = preflight_host(&site);
     host["freeze_draft"] = draft;
     let valid = json!({
@@ -3073,34 +3197,6 @@ fn m5_cdx5_preflight_full_with_codex_requires_matching_registration() {
         "pass",
         "{view}"
     );
-    // 補齊新路由的 tier 與包絡後，真 CLI 的整份 ReadinessView 也必須 ready。
-    let mut set = CapabilityTierSetRecord {
-        revision: "m5-owner-69".into(),
-        entries: trial_tier_entries(),
-    };
-    set.entries.push(ModelCapabilityRecord {
-        agent_model: AgentModel {
-            harness: "codex".into(),
-            model: "gpt-6-luna".into(),
-        },
-        tier: CapabilityTierKind::Tier2,
-        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
-        evidence_revision: "m5-owner-69".into(),
-    });
-    thala_store::write::record_capability_tier_set(&conn, &set, 3).unwrap();
-    let mut freeze: MeasurementFreezeRecord =
-        serde_json::from_value(host["freeze_draft"].clone()).unwrap();
-    freeze.tier_set_revision = set.revision;
-    freeze.tier_set_digest = Digest::of(&set.entries);
-    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
-        harness: HarnessKind::Codex,
-        model: Some("gpt-6-luna".into()),
-        profile: None,
-        limit: EnvelopeLimitKind::Requests(100_000),
-        share_basis_points: None,
-    });
-    freeze.freeze_digest = freeze_digest(&freeze);
-    host["freeze_draft"] = serde_json::to_value(&freeze).unwrap();
     record_egress_sample(&site, unix_ms());
     let view = preflight_view(&site, &host);
     assert_eq!(view["ready"], true, "{view}");
@@ -3116,17 +3212,18 @@ fn m5_cdx5_preflight_full_with_codex_requires_matching_registration() {
         preflight_check(&preflight_view(&site, &host), "harness_discovery").0,
         "fail"
     );
+    // Full 標籤不能繞過名單中的 Codex admission。
     host["freeze_draft"]["route_version"] = json!("full");
     host["codex_acceptance"] = json!("invalid");
     let view = preflight_view(&site, &host);
     assert_eq!(
         preflight_check(&view, "harness_discovery").0,
-        "pass",
+        "fail",
         "{view}"
     );
     assert!(preflight_check(&view, "harness_discovery")
         .1
-        .contains("停派"));
+        .contains("未啟用派工"));
 }
 
 #[test]
@@ -3150,9 +3247,9 @@ fn m5_pre7_freeze_draft_alone_passes_route_checks_without_active_freeze() {
 #[test]
 fn m5_pre7_no_copilot_draft_does_not_require_copilot_credentials() {
     // J13 發生在 J14 freeze install 前；Credentials 必須依 NoCopilot 草稿略過 Copilot login。
-    let site = Site::new(false);
+    let mut site = Site::new(false);
     let mut bundle = FreezeBundle::valid(&site);
-    bundle.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut bundle.freeze, RouteVersionKind::NoCopilot);
     bundle.reseal();
 
     let mut host = preflight_host(&site);
@@ -3207,23 +3304,23 @@ fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credential
 
     // 反例 1：簽註存在但 host 找不到 Vertex 憑證檔 → Fail
     let mut invalid = host.clone();
-    invalid["vertex_key_shape_ok"] = Value::Null;
+    invalid["profile_key_shape_ok"] = json!({});
     let view = preflight_view(&site, &invalid);
     let (outcome, detail) = preflight_check(&view, "credential_scope");
     assert_eq!(outcome, "fail", "Vertex 缺失應 FAIL：{view}");
     assert!(
-        detail.contains("Vertex") && detail.contains("缺少"),
+        detail.contains("vertex") && detail.contains("不存在"),
         "{detail}"
     );
 
     // 反例 2：簽註存在但 Vertex 憑證未通過 host 的 sync-creds 離線形狀檢查 → Fail
     let mut invalid = host.clone();
-    invalid["vertex_key_shape_ok"] = json!(false);
+    invalid["profile_key_shape_ok"] = json!({"vertex":false});
     let view = preflight_view(&site, &invalid);
     let (outcome, detail) = preflight_check(&view, "credential_scope");
     assert_eq!(outcome, "fail", "Vertex 形狀不符應 FAIL：{view}");
     assert!(
-        detail.contains("Vertex") && detail.contains("形狀"),
+        detail.contains("vertex") && detail.contains("形狀"),
         "{detail}"
     );
 
@@ -3280,9 +3377,13 @@ fn m5_pre6_credential_scope_rejects_false_green_on_missing_or_invalid_credential
     assert!(detail.contains("copilot"), "{detail}");
 
     // 補充：NoCopilot 路由且含 owner 豁免簽註時，免除 copilot 檢查 → Pass
-    let site_waived = Site::new(false);
+    let mut site_waived = Site::new(false);
     let mut bundle_waived = FreezeBundle::valid(&site_waived);
-    bundle_waived.freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(
+        &mut site_waived,
+        &mut bundle_waived.freeze,
+        RouteVersionKind::NoCopilot,
+    );
     bundle_waived.reseal();
     install_freeze_direct(&site_waived, &bundle_waived.freeze);
     let mut host_waived = preflight_host(&site_waived);
@@ -4106,12 +4207,17 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
         route_version: RouteVersionKind,
         signoffs: Option<Value>,
     ) -> (String, String) {
-        let site = Site::new(true);
+        let mut site = Site::new(true);
         let mut bundle = FreezeBundle::valid(&site);
         bundle.freeze.envelope.per_harness =
             complete_route_envelope_rows(route_version, per_harness);
-        bundle.freeze.route_version = route_version;
-        bundle.signoffs = signoffs;
+        fixture_route(&mut site, &mut bundle.freeze, route_version);
+        if let Some(mut rows) = signoffs {
+            rows.as_array_mut()
+                .unwrap()
+                .push(routes_signoff(&bundle.freeze));
+            bundle.signoffs = Some(rows);
+        }
         bundle.reseal();
         let (installed, rows) = attempt(&site, &bundle);
         assert_installed(&installed, rows, "quota fixture freeze");
@@ -4206,23 +4312,24 @@ fn m5_pre3_quota_feasibility_gate_fails_when_envelope_short() {
 }
 
 #[test]
-fn m5_pre3_no_copilot_ignores_default_share_on_copilot_envelope_row() {
-    let site = Site::new(true);
+fn m5_pre3_no_copilot_rejects_default_share_on_copilot_envelope_row() {
+    let mut site = Site::new(true);
     let mut freeze = FreezeBundle::valid(&site).freeze;
-    freeze.route_version = RouteVersionKind::NoCopilot;
-    assert!(freeze
-        .envelope
-        .per_harness
-        .iter()
-        .any(|row| row.harness == HarnessKind::Copilot && row.share_basis_points.is_none()));
-
+    fixture_route(&mut site, &mut freeze, RouteVersionKind::NoCopilot);
+    freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
+        harness: HarnessKind::Copilot,
+        model: Some("mai-code-1.1-flash".into()),
+        profile: None,
+        limit: EnvelopeLimitKind::Requests(100),
+        share_basis_points: None,
+    });
     let (outcome, detail) = quota_readiness_for_freeze(
         freeze,
         json!({"branch_protection_signoffs": [copilot_route_waiver()]}),
     );
     assert_eq!(
-        outcome, "pass",
-        "NoCopilot 不應把預設份量的 copilot 列判為 roster 外：{detail}"
+        outcome, "fail",
+        "NoCopilot 不可隱藏正份量外名單列：{detail}"
     );
 }
 
@@ -4243,9 +4350,9 @@ fn quota_readiness_for_freeze(
 }
 
 fn no_copilot_two_share_freeze(pi_share: u16, claude_share: u16) -> MeasurementFreezeRecord {
-    let site = Site::new(true);
+    let mut site = Site::new(true);
     let mut freeze = FreezeBundle::valid(&site).freeze;
-    freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut freeze, RouteVersionKind::NoCopilot);
     freeze.envelope.per_harness.retain(|row| {
         row.harness != HarnessKind::Copilot
             && !(row.harness == HarnessKind::Claude
@@ -4537,7 +4644,12 @@ fn envelope_site() -> (Connection, MeasurementFreezeRecord, ClaimId) {
         .claim
         .repo
         .to_string();
-    let freeze = lane_freeze(&conn, &repo);
+    let template = open_in_memory().unwrap();
+    let mut freeze = lane_freeze(&template, &repo);
+    let mut input = thala_testkit::m5_input::claim_builder();
+    input.builders.retain(|m| m.harness == "pi");
+    thala_testkit::m5_input::attach(&mut freeze, input);
+    thala_store::write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
     let workflow =
         include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json");
     let workflow: Workflow =
@@ -5244,9 +5356,9 @@ fn m5_env_copilot_requests_count_frozen_jobs_including_unharvested() {
 #[test]
 fn m5_env7_all_route_builders_exhausted_honors_no_copilot() {
     for route in [RouteVersionKind::Full, RouteVersionKind::NoCopilot] {
-        let site = Site::new(true);
+        let mut site = Site::new(true);
         let mut freeze = FreezeBundle::valid(&site).freeze;
-        freeze.route_version = route;
+        fixture_route(&mut site, &mut freeze, route);
         freeze.envelope.per_harness = account_envelope_rows();
         freeze.freeze_digest = freeze_digest(&freeze);
         install_freeze_direct(&site, &freeze);
@@ -5268,10 +5380,16 @@ fn m5_env7_all_route_builders_exhausted_honors_no_copilot() {
 
 /// 審查 #3b：NoCopilot 凍結（builder 只有 claude 與 pi/argon），daemon tick 與 CLI resume 走正式入口。
 fn no_copilot_exhaustion_site() -> Site {
-    let site = Site::new(true);
+    let mut site = Site::new(true);
     let mut freeze = FreezeBundle::valid(&site).freeze;
-    freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut freeze, RouteVersionKind::NoCopilot);
     freeze.envelope.per_harness = copilot_zero_limit_rows();
+    if freeze.route_version == RouteVersionKind::NoCopilot {
+        freeze
+            .envelope
+            .per_harness
+            .retain(|r| r.harness != HarnessKind::Copilot);
+    }
     freeze.freeze_digest = freeze_digest(&freeze);
     install_freeze_direct(&site, &freeze);
     site
@@ -5590,10 +5708,10 @@ fn m5_env6_claude_untimed_recovered_snapshot_keeps_marker_exhausting() {
 /// 審查 #1a：NoCopilot 路由下 copilot 列（上限 0）視為不適用——略過，不呼叫 `basis_points(used, 0)`
 ///（上限 0 會 fail-closed 錯誤）、也不關閘。Full 路由上限 0 仍為錯誤（另由本檔 / 審查處理）。
 #[test]
-fn m5_env_copilot_zero_limit_skipped_under_no_copilot() {
-    let site = Site::new(true);
+fn m5_env_copilot_zero_limit_rejected_under_no_copilot() {
+    let mut site = Site::new(true);
     let mut freeze = FreezeBundle::valid(&site).freeze;
-    freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut freeze, RouteVersionKind::NoCopilot);
     // copilot 列上限 0（不適用）；加一列正常 pi 列以免整張凍結無可用觀測列。
     freeze.envelope.per_harness = vec![
         HarnessEnvelopeRecord {
@@ -5615,13 +5733,8 @@ fn m5_env_copilot_zero_limit_skipped_under_no_copilot() {
     install_freeze_direct(&site, &freeze);
     let conn = site_connection(&site);
     // 未觸計帳號耗盡；copilot 上限 0 在 NoCopilot 下須被略過，observe 不得崩潰或關閘。
-    let views = envelope_observe_tick(&conn, unix_now(), &[], 0, &[]).unwrap();
-    assert!(
-        views.iter().all(|view| !view.account_exhausted),
-        "{views:?}"
-    );
-    assert!(!intake_closed(&conn));
-    assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+    assert!(envelope_observe_tick(&conn, unix_now(), &[], 0, &[]).is_err());
+    assert!(intake_closed(&conn));
 }
 
 /// 凍結包絡列：與 `account_envelope_rows` 相同，但 copilot 列上限為 0。
@@ -5639,10 +5752,16 @@ fn copilot_zero_limit_rows() -> Vec<HarnessEnvelopeRecord> {
 #[test]
 fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
     use thala_daemon::cli_m5::trial_envelope::daemon_envelope_tick;
-    let site = Site::new(true);
+    let mut site = Site::new(true);
     let mut freeze = FreezeBundle::valid(&site).freeze;
-    freeze.route_version = RouteVersionKind::NoCopilot;
+    fixture_route(&mut site, &mut freeze, RouteVersionKind::NoCopilot);
     freeze.envelope.per_harness = copilot_zero_limit_rows();
+    if freeze.route_version == RouteVersionKind::NoCopilot {
+        freeze
+            .envelope
+            .per_harness
+            .retain(|r| r.harness != HarnessKind::Copilot);
+    }
     freeze.freeze_digest = freeze_digest(&freeze);
     install_freeze_direct(&site, &freeze);
     let conn = site_connection(&site);
@@ -5706,9 +5825,15 @@ fn m5_env_no_copilot_zero_copilot_limit_keeps_gates_open_end_to_end() {
 #[test]
 fn m5_env_no_copilot_job_usage_refuses_and_closes_gates_with_or_without_row() {
     for has_copilot_row in [true, false] {
-        let (conn, mut freeze, claim) = envelope_site();
-        thala_store::write::supersede_measurement_freeze(&conn, "NoCopilot fixture").unwrap();
+        let template = open_in_memory().unwrap();
+        let repo = ClaimFactsBuilder::new("cov-root")
+            .build()
+            .claim
+            .repo
+            .to_string();
+        let mut freeze = lane_freeze(&template, &repo);
         freeze.route_version = RouteVersionKind::NoCopilot;
+        let conn = open_in_memory().unwrap();
         if has_copilot_row {
             freeze.envelope.per_harness.push(HarnessEnvelopeRecord {
                 harness: HarnessKind::Copilot,
@@ -5720,6 +5845,17 @@ fn m5_env_no_copilot_job_usage_refuses_and_closes_gates_with_or_without_row() {
         }
         freeze.freeze_digest = freeze_digest(&freeze);
         thala_store::write::install_measurement_freeze(&conn, &freeze, 2_000).unwrap();
+        let workflow = research_workflow();
+        let lane = thala_store::write::open_measurement_lane(
+            &conn,
+            LaneKind::Coverage,
+            "outside usage",
+            None,
+            "so-fixture",
+            2001,
+        )
+        .unwrap();
+        let claim = submit_coverage(&conn, &freeze, &workflow, &lane.lane_id, 1).unwrap();
         // 即使沒有 token，已記錄的 Copilot job 用量也不能因路由略過而消失。
         trial_job(
             &conn,
@@ -5749,6 +5885,12 @@ fn m5_env_full_route_zero_copilot_limit_still_closes_gates() {
     let mut freeze = FreezeBundle::valid(&site).freeze;
     freeze.route_version = RouteVersionKind::Full;
     freeze.envelope.per_harness = copilot_zero_limit_rows();
+    if freeze.route_version == RouteVersionKind::NoCopilot {
+        freeze
+            .envelope
+            .per_harness
+            .retain(|r| r.harness != HarnessKind::Copilot);
+    }
     freeze.freeze_digest = freeze_digest(&freeze);
     install_freeze_direct(&site, &freeze);
     let conn = site_connection(&site);
@@ -8630,6 +8772,7 @@ fn m5_wp4_throttle_only_applied_success_resets_its_provider() {
 fn m5_wp4_throttle_success_follows_core_for_pi_profile_and_forge_response() {
     let now = unix_now();
     let (mut site, conn, claim) = throttle_site(now - 1_000);
+    site.config.api_profiles.clear();
     site.config
         .api_profiles
         .push(thala_domain::agent::ApiProfileRecord {
@@ -8690,6 +8833,7 @@ fn m5_env3_open_suspension_absorbs_provider_throttle_until_resume() {
         let mut site = Site::new(true);
         site.config.core_uid = None;
         site.config.tick_interval_ms = 20;
+        site.config.api_profiles.clear();
         site.config
             .api_profiles
             .push(thala_domain::agent::ApiProfileRecord {
@@ -8893,6 +9037,28 @@ fn m5_env7_claude_weekly_usage_uses_job_tokens_and_account_only_hard_stops() {
             share_basis_points: None,
         },
     ]);
+    let mut input = thala_testkit::m5_input::claim_builder();
+    input.builders.retain(|m| m.harness == "pi");
+    for (harness, name, builder) in [
+        ("claude", "claude-haiku-5-5", true),
+        ("claude", "reviewer-model", false),
+        ("pi", "claude-haiku-5-5", false),
+    ] {
+        let model = thala_testkit::m5_input::model(harness, name);
+        if builder {
+            input.builders.push(model.clone());
+        } else {
+            input.planners.push(model.clone());
+        }
+        input.required_routes.push(model.clone());
+        input.tier_set.entries.push(ModelCapabilityRecord {
+            agent_model: model,
+            tier: CapabilityTierKind::Tier1,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "fixture".into(),
+        });
+    }
+    thala_testkit::m5_input::attach(&mut freeze, input);
     freeze.freeze_digest = freeze_digest(&freeze);
     let conn = open_in_memory().unwrap();
     thala_store::write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
@@ -9357,6 +9523,9 @@ fn cli_record(
     spec.id = SpecId::from(format!("spec-{name}"));
     let mut authorization = facts.authorization.clone();
     authorization.measurement_freeze = freeze.map(|freeze| freeze.freeze_digest);
+    if let Some(input) = freeze.and_then(|f| f.measurement_input.as_ref()) {
+        authorization.allowed_agent_models = input.required_routes.clone();
+    }
     let (repo, target_branch) = match freeze {
         Some(freeze) => (freeze.target_repo.clone(), freeze.trial_branch.clone()),
         None => (
@@ -10755,4 +10924,308 @@ fn m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open() {
 
     daemon_envelope_tick(&conn, &site.config, t0 + 302).expect("鎖釋放後恢復");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
+}
+
+// R105-F10：只用隔離 fixture，A/B 共用相同候選 binary 與 base。
+fn f10_bundle(site: &mut Site, builder: &str) -> FreezeBundle {
+    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord};
+    use thala_domain::budget::BudgetUnitKind;
+    let input = thala_testkit::m5_input::anthropic_trial(builder);
+    site.config.capability_tiers = Some(input.tier_set.clone());
+    site.config.api_profiles = vec![ApiProfileRecord {
+        profile: "anthropic".into(),
+        endpoint: ApiEndpointKind::Anthropic,
+        base_url: "https://api.anthropic.com".into(),
+        models: vec!["claude-haiku-5-5".into(), "claude-sonnet-5-5".into()],
+        key_file: "pi/key".into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(1),
+        budget_version: 1,
+        provider_env: BTreeMap::new(),
+    }];
+    site.config
+        .api_budget_limits
+        .insert("anthropic".into(), Units(100_000));
+    for table in &mut site.config.harness_tables {
+        table.models = input
+            .required_routes
+            .iter()
+            .filter(|m| {
+                m.harness
+                    == match table.harness {
+                        HarnessKind::Claude => "claude",
+                        HarnessKind::Pi => "pi",
+                        HarnessKind::Copilot => "copilot",
+                        HarnessKind::Codex => "codex",
+                        HarnessKind::Agy => "agy",
+                    }
+            })
+            .map(|m| m.model.clone())
+            .collect();
+        table.dispatch_enabled = !table.models.is_empty();
+    }
+    let conn = site_connection(site);
+    thala_store::write::record_capability_tier_set(&conn, &input.tier_set, unix_now()).unwrap();
+    thala_store::write::persist_discovery_batch(
+        &conn,
+        &SnapshotBody::AgentCapability {
+            available: input.required_routes.clone(),
+            discovered: vec![
+                discovery(HarnessKind::Claude, &[builder, "claude-sonnet-5-5"]),
+                discovery(HarnessKind::Pi, &["claude-haiku-5-5", "claude-sonnet-5-5"]),
+                copilot_discovery(),
+            ]
+            .into_iter()
+            .map(|mut d| {
+                d.observed_unix = unix_now();
+                d
+            })
+            .collect(),
+        },
+        None,
+        unix_now(),
+    )
+    .unwrap();
+    let mut bundle = FreezeBundle::valid(site);
+    bundle.freeze.envelope.per_harness = vec![
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Claude,
+            model: None,
+            profile: None,
+            limit: EnvelopeLimitKind::WeeklyQuotaBasisPoints(10_000),
+            share_basis_points: Some(5000),
+        },
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Pi,
+            model: None,
+            profile: Some("anthropic".into()),
+            limit: EnvelopeLimitKind::KiloTokens(100_000),
+            share_basis_points: Some(3000),
+        },
+        HarnessEnvelopeRecord {
+            harness: HarnessKind::Copilot,
+            model: None,
+            profile: None,
+            limit: EnvelopeLimitKind::Requests(100_000),
+            share_basis_points: Some(2000),
+        },
+    ];
+    bundle
+        .freeze
+        .envelope
+        .claude_kilo_tokens_per_basis_point
+        .insert(thala_testkit::m5_input::model("claude", builder), 1000);
+    thala_testkit::m5_input::attach(&mut bundle.freeze, input);
+    bundle.reseal();
+    bundle
+}
+
+fn f10_host(site: &Site, freeze: &MeasurementFreezeRecord) -> Value {
+    let mut host = preflight_host(site);
+    host["freeze_draft"] = serde_json::to_value(freeze).unwrap();
+    host["profile_key_shape_ok"] = json!({"anthropic":true});
+    host
+}
+
+#[test]
+fn f_f10_input_binding_preflight_tier_and_legacy_execution() {
+    let mut site = Site::new(true);
+    let bundle = f10_bundle(&mut site, "claude-haiku-5-5");
+    record_egress_sample(&site, unix_ms());
+    let host = f10_host(&site, &bundle.freeze);
+    let view = preflight_view(&site, &host);
+    assert_eq!(preflight_check(&view, "tier_coverage").0, "pass", "{view}");
+    assert_eq!(view["freeze_digest"], json!(bundle.freeze.freeze_digest));
+    for change in ["builders", "reviewers", "planners", "required_routes"] {
+        let mut altered = host.clone();
+        altered["freeze_draft"]["measurement_input"][change][0]["model"] = json!("altered-model");
+        assert_eq!(
+            preflight_check(&preflight_view(&site, &altered), "tier_coverage").0,
+            "fail"
+        );
+    }
+    let mut no_key = host.clone();
+    no_key["profile_key_shape_ok"] = json!({});
+    assert_eq!(
+        preflight_check(&preflight_view(&site, &no_key), "credential_scope").0,
+        "fail"
+    );
+    let mut legacy = bundle.freeze.clone();
+    legacy.measurement_input = None;
+    legacy.freeze_digest = freeze_digest(&legacy);
+    let conn = site_connection(&site);
+    thala_store::write::install_measurement_freeze(&conn, &legacy, unix_now()).unwrap();
+    assert!(thala_store::facts::load_active_measurement_freeze(&conn)
+        .unwrap()
+        .is_some());
+    assert!(thala_store::facts::launch_permitted(&conn, unix_now()).is_err());
+    thala_store::write::supersede_measurement_freeze(&conn, "legacy readable").unwrap();
+    let rows = thala_store::facts::load_measurement_freezes(&conn).unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn f_f10_data_regen_same_binary_two_frozen_rosters() {
+    use std::time::{Duration, Instant};
+    use thala_domain::job::LaunchRecord;
+    let mut bases = Vec::new();
+    for builder in ["claude-haiku-5-5", "claude-fixture-next"] {
+        let mut site = Site::new(true);
+        let commit = git_command(
+            &site.runtime,
+            &["commit-tree", &site.tree, "-m", "F10 common base"],
+        )
+        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+        .output()
+        .unwrap();
+        assert!(commit.status.success());
+        site.base = String::from_utf8(commit.stdout).unwrap().trim().into();
+        git_output(
+            &site.runtime,
+            &["update-ref", "refs/heads/m5-trial", &site.base],
+        );
+        git_output(
+            &site.runtime,
+            &["update-ref", "refs/heads/m5-inject", &site.base],
+        );
+        bases.push(site.base.clone());
+        let mut bundle = f10_bundle(&mut site, builder);
+        record_egress_sample(&site, unix_ms());
+        let view = preflight_view(&site, &f10_host(&site, &bundle.freeze));
+        assert_eq!(view["ready"], true, "J13: {view}");
+        bundle.preflight = Some(vec![(PREFLIGHT_EVIDENCE.into(), view)]);
+        let (out, count) = attempt(&site, &bundle);
+        assert_installed(&out, count, "F10 J14");
+        let workflow = research_workflow();
+        let conn = site_connection(&site);
+        let lane = thala_store::write::open_measurement_lane(
+            &conn,
+            LaneKind::Coverage,
+            "F10 A/B",
+            None,
+            "so-fixture",
+            unix_now(),
+        )
+        .unwrap();
+        let mut record = cli_record("f10-data", &workflow, Some(&bundle.freeze), None);
+        record.authorization.allowed_agent_models = vec![
+            thala_testkit::m5_input::model("claude", builder),
+            thala_testkit::m5_input::model("claude", "claude-sonnet-5-5"),
+        ];
+        record.authorization.same_uid_opt_in = true;
+        let outside = {
+            let mut r = record.clone();
+            r.authorization
+                .allowed_agent_models
+                .push(thala_testkit::m5_input::model("claude", "outside"));
+            r
+        };
+        assert!(thala_store::write::submit_claim_m5(
+            &conn,
+            &outside,
+            &workflow,
+            &SubmitPlacementRecord {
+                lane: Some(lane.lane_id.clone()),
+                spec_inputs: vec![]
+            },
+            &[],
+            unix_now()
+        )
+        .is_err());
+        thala_store::write::submit_claim_m5(
+            &conn,
+            &record,
+            &workflow,
+            &SubmitPlacementRecord {
+                lane: Some(lane.lane_id),
+                spec_inputs: vec![],
+            },
+            &[],
+            unix_now(),
+        )
+        .unwrap();
+        let scenario = json!({"paid_call":false,"model_by_harness":{"claude":builder},"claude_assistant_identity":true,"payload":{},"stdout":"{\"type\":\"result\",\"usage\":{\"input_tokens\":17,\"output_tokens\":13}}"});
+        common::cli::configure_fake_discovery(&site.runtime, &mut site.config, &scenario).unwrap();
+        site.config.inherited_env.remove("THALA_BUILD_SOURCE_TREE");
+        site.config.inherited_env.remove(M5_EXIT_DIR_ENV);
+        site.config
+            .inherited_env
+            .insert("THALA_FAKE_AS".into(), "claude".into());
+        let mut core =
+            common::core_loop::spawn_core(&site.runtime, &site.config, "f10-core").unwrap();
+        core.wait_for_runtime_identity().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut launched = false;
+        let result = loop {
+            if !launched {
+                let jobs = thala_store::facts::load_claim_facts(&conn, &record.claim)
+                    .map(|facts| facts.jobs)
+                    .unwrap_or_default();
+                if let Some(job) = jobs.first() {
+                    let mut wrappers = common::core_loop::launch_fake_ready_job(
+                        &site.config,
+                        &conn,
+                        "f10-core",
+                        job,
+                    )
+                    .unwrap();
+                    if !wrappers.is_empty() {
+                        assert!(wrappers.remove(0).wait().unwrap().success());
+                        let dir = Path::new(&site.config.paths.runtime_root)
+                            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+                        assert!(
+                            dir.join("runtime.json").is_file(),
+                            "wrapper stdout={:?}; stderr={:?}",
+                            fs::read_to_string(dir.join("wrapper.stdout.log")),
+                            fs::read_to_string(dir.join("wrapper.stderr.log"))
+                        );
+                        launched = true;
+                    }
+                }
+            }
+            let results = thala_store::facts::load_job_results(&conn, &record.claim).unwrap();
+            if let Some(result) = results.first() {
+                break result.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}; view={:?}; facts={:?}",
+                core.stderr_diagnostics(),
+                thala_store::facts::load_derived_view(&conn, &record.claim),
+                thala_store::facts::load_launch_refusals(&conn, &record.claim)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        core.request_stop().unwrap();
+        core.wait().unwrap();
+        let job = thala_store::facts::load_claim_facts(&conn, &record.claim)
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.r#ref == result.binding.job)
+            .unwrap();
+        assert_eq!(job.agent_model.model, builder);
+        assert_eq!(result.binding.resolved_agent_model.model, builder);
+        let runtime_dir = Path::new(&site.config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch: LaunchRecord =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+        assert!(launch
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--model", builder]));
+        let terminal: thala_domain::job::TerminalRecord =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+        assert_eq!(terminal.observed_agent_model.unwrap().model, builder);
+        let usage: String = conn
+            .query_row(
+                "SELECT agent_model FROM job_usage WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(usage, builder);
+    }
+    assert_eq!(bases[0], bases[1], "A/B 同 base");
 }

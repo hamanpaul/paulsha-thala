@@ -62,7 +62,10 @@ enum FreezeCommand {
         file: PathBuf,
     },
     #[command(about = "顯示凍結狀態")]
-    Status,
+    Status {
+        #[arg(long, value_parser = ["json"], help = "輸出已驗證的完整凍結（執行邊界）")]
+        format: Option<String>,
+    },
     #[command(about = "作廢有效的凍結")]
     Supersede {
         #[arg(long, value_name = "R", help = "作廢原因")]
@@ -217,7 +220,10 @@ pub(crate) fn run(
         TrialCommand::Preflight { format } => preflight(config, format.as_deref()),
         TrialCommand::Freeze(freeze) => match &freeze.command {
             FreezeCommand::Install { file } => freeze_install(config, file, environment),
-            FreezeCommand::Status => freeze_status(config),
+            FreezeCommand::Status { format } => match format {
+                Some(_) => super::trial_report_views::freeze_input(config),
+                None => freeze_status(config),
+            },
             FreezeCommand::Supersede { reason } => freeze_supersede(config, reason),
         },
         TrialCommand::Lane(lane) => match &lane.command {

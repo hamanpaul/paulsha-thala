@@ -401,6 +401,7 @@ mod tests {
 
     fn sample_freeze() -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {
+            measurement_input: None,
             freeze_digest: Digest([0; 32]),
             schema_version: 1,
             source_repo: "owner/repo".into(),

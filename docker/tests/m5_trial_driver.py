@@ -63,6 +63,8 @@ class Bundle(NamedTuple):
     host_root: Path
     freeze: dict
     signoffs: list
+    measurement_input: dict | None = None
+    manifest: dict | None = None
 
 
 # 依 thala-domain trial.rs 的 InjectionKind 宣告順序。
@@ -715,7 +717,12 @@ def _load_bundle(fake: bool) -> Bundle:
             raise _Failure("--fake 只接受 thala-m5-fake-freeze 產生的測試凍結包")
     elif os.path.lexists(marker):
         raise _Failure("凍結包是 fake 模式的測試凍結，非 fake 模式拒絕")
-    return Bundle(Path(host_root), freeze, signoffs)
+    input = freeze.get("measurement_input")
+    if not isinstance(input, dict):
+        raise _Failure("凍結缺少 measurement_input")
+    manifest_path = directory / "manifest.json"
+    manifest = _read_json(manifest_path) if manifest_path.exists() else {}
+    return Bundle(Path(host_root), freeze, signoffs, input, manifest)
 
 
 def _active_freeze(ctl: str):
@@ -789,6 +796,40 @@ def _open_lane(ctl: str, bundle: Bundle, scenario: str, run_id: str) -> str:
     return lanes[0]
 
 
+def _fi_models(bundle, scenario, provider_control=False):
+    data = bundle.measurement_input or bundle.freeze["measurement_input"]
+    harness = "pi" if scenario == "INJ-05" and not provider_control else "claude"
+    role = "control" if provider_control else "primary"
+    configured = (bundle.manifest or {}).get("fi_routes", {}).get(scenario, {}).get(role)
+    if configured is None:
+        builders = [m for m in data["builders"] if m["harness"] == harness]
+        reviewers = [m for m in data["reviewers"] if m["harness"] == "claude"]
+        if not builders or not reviewers:
+            raise _Failure("FI 缺少已凍結角色")
+        configured = [builders[0], reviewers[0]]
+    tiers = {(e["agent_model"]["harness"], e["agent_model"]["model"]): int(e["tier"].removeprefix("tier")) for e in data["tier_set"]["entries"]}
+    if not isinstance(configured, list) or len(configured) != 2 or not all(isinstance(model, dict) for model in configured):
+        raise _Failure("FI 路由必須有一位 builder 與一位 reviewer")
+    builder, reviewer = configured
+    if builder.get("harness") != harness or reviewer.get("harness") != "claude":
+        raise _Failure("FI 此情境僅支援指定 builder harness 與 Claude reviewer")
+    key = lambda m: (m["harness"], m["model"])
+    if builder not in data["builders"] or reviewer not in data["reviewers"] or key(builder) == key(reviewer) or tiers[key(reviewer)] <= tiers[key(builder)]:
+        raise _Failure("FI 角色／tier 不符凍結")
+    return configured
+
+
+def _fi_model(harness, role="builders", scenario=None, provider_control=False):
+    bundle = _load_bundle(True)
+    if scenario is None:
+        scenario = "INJ-05" if harness == "pi" or provider_control else ("INJ-02" if role == "reviewers" else "INJ-01")
+    models = _fi_models(bundle, scenario, provider_control)
+    model = models[1 if role == "reviewers" else 0]
+    if model["harness"] != harness:
+        raise _Failure("FI 情境的 harness 不符已支援的執行路徑")
+    return model["model"]
+
+
 def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: str, *, provider_control=False) -> str:
     claim = f"inject-{scenario.lower()}-{run_id}"
     record = _read_json(CLAIM_TEMPLATE)
@@ -802,14 +843,10 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
             record["spec"]["goal"] = claim
             if "create_candidate_ref" not in record["authorization"]["allowed_git_operations"]:
                 record["authorization"]["allowed_git_operations"].append("create_candidate_ref")
-        if scenario in ("INJ-01", "INJ-02", "INJ-03", "INJ-04", "INJ-06",
-                        "INJ-07", "INJ-08", "INJ-09", "INJ-10"):
-            # M5 tier routing: Haiku is the injected builder; Argon is its higher-tier reviewer.
-            route_models = [{"harness": "claude", "model": "claude-haiku-5-5"},
-                            {"harness": "pi", "model": "gemini-4-argon"}]
-            record["authorization"]["allowed_agent_models"] = route_models
-            record["authorization"]["api_fallback"] = "allowed_after_subscriptions"
-            record["spec"]["jev_fields"]["agent_model_context"] = route_models
+        route_models = _fi_models(bundle, scenario, provider_control)
+        record["authorization"]["allowed_agent_models"] = route_models
+        record["authorization"]["api_fallback"] = "allowed_after_subscriptions"
+        record["spec"]["jev_fields"]["agent_model_context"] = route_models
         if scenario in ("INJ-02", "INJ-03"):
             # Workspace capacity is derived from this authorization limit; keep
             # four sequential stage worktrees while the runtime config stays serial.
@@ -821,13 +858,7 @@ def _submit_claim(ctl: str, bundle: Bundle, scenario: str, lane: str, run_id: st
         if scenario == "INJ-05":
             record["authorization"].update(max_concurrent_jobs_global=2,
                                            max_concurrent_jobs_per_subscription=2)
-            if not provider_control:
-                # Tier3 is reviewer-only: the builder must use pi Vertex.
-                record["authorization"].update(api_fallback="allowed_after_subscriptions",
-                    allowed_agent_models=[{"harness":"pi", "model":"gemini-4-argon"},
-                                          {"harness":"claude", "model":"claude-sonnet-5-5"}])
-                record["spec"]["scope"] = "one fake pi Vertex job on the inject branch; never pushed"
-            record["spec"]["jev_fields"]["agent_model_context"] = record["authorization"]["allowed_agent_models"]
+            record["spec"]["scope"] = "one fake provider job on the inject branch; never pushed"
         if scenario == "INJ-04":
             record["authorization"]["max_concurrent_jobs_global"] = 3
             record["authorization"]["max_concurrent_jobs_per_subscription"] = 3
@@ -1054,7 +1085,7 @@ def _injection_job(scenario, claim, status, data):
                 or {'job': job['job_id'], 'attempt': job['attempt']} not in running:
             continue
         if scenario == 'INJ-06' and job.get('persona') == 'builder' \
-                and (job.get('agent_harness'), job.get('agent_model')) == ('claude', 'claude-haiku-5-5'):
+                and (job.get('agent_harness'), job.get('agent_model')) == ('claude', _fi_model('claude', scenario=scenario)):
             return job
         if scenario in ('INJ-07', 'INJ-08', 'INJ-10') and (job.get('agent_harness'), job.get('agent_model')) == ('local', 'gate') \
                 and any(lease.get('pool') == 'candidate_test' and lease.get('released_seq') is None
@@ -1243,7 +1274,7 @@ def _provider_ready(data, status, claim, control, lane):
     if members is None:
         return None
     jobs=[]
-    for member,expected in zip(members,(('pi','gemini-4-argon'),('claude','claude-haiku-5-5'))):
+    for member,expected in zip(members,(('pi',_fi_model('pi',scenario='INJ-05')),('claude',_fi_model('claude',scenario='INJ-05',provider_control=True)))):
         view=_claim_view(status,member['claim'])
         if not view or view.get('lane')!=lane or view.get('closed') is not False:
             return None
@@ -1258,7 +1289,7 @@ def _provider_ready(data, status, claim, control, lane):
         jobs.append(matches[0])
     job=jobs[0]
     if not any((r.get('job_id'),r.get('attempt'),r.get('profile'))==
-               (job['job_id'],job['attempt'],'google-vertex') for r in members[0].get('api',[])):
+               (job['job_id'],job['attempt'],_fi_profile()['profile']) for r in members[0].get('api',[])):
         return None
     return jobs
 
@@ -1266,7 +1297,7 @@ def _provider_ready(data, status, claim, control, lane):
 def _provider_failed(member, job):
     key=(job['job_id'],job['attempt'])
     return (any((j.get('job_id'),j.get('attempt'),j.get('claim_id'),j.get('agent_harness'),j.get('agent_model'))==
-                (*key,job['claim_id'],'pi','gemini-4-argon') for j in member.get('jobs',[]))
+                (*key,job['claim_id'],'pi',_fi_model('pi')) for j in member.get('jobs',[]))
             and any((r.get('job_id'),r.get('attempt'),r.get('outcome'),r.get('failure_class'),
                      r.get('acceptance'),r.get('terminal_exit'))==
                     (*key,'failed','executor_config','applied',78) for r in member.get('results',[]))
@@ -1314,6 +1345,7 @@ def _run_provider_corruption(args, ctl):
     value=dict(scenario='INJ-05',claim=claim,control=control,plan=_injection_plan(claim),
                plans={claim:_injection_plan(claim),control:_injection_plan(control)},
                probe=WORKTREE_EXEC_PASS_PROBE,material_source=INJECTION_SUPPORT.read_text(),
+               pi_model=_fi_models(bundle,'INJ-05')[0]['model'], pi_profile=_fi_profile(),
                wrapper_source=Path(__file__).resolve().parents[1].joinpath('harness/pi-wrapper.sh').read_text())
     installed,met,injected,converged,failure,before=False,False,0,None,None,None
     owned_cleanup_ops:set[str]=set()
@@ -1695,8 +1727,8 @@ def _recovery_ready(scenario, claim, status, data):
         daemon_runtime_id = data['daemon'].get('runtime_instance_id')
         return isinstance(daemon_runtime_id, str) and bool(daemon_runtime_id) and any(
                    j.get('claim_id') == claim and j.get('persona') == 'reviewer'
-                   and j.get('agent_harness') == 'pi'
-                   and j.get('agent_model') == 'gemini-4-argon'
+                   and j.get('agent_harness') == 'claude'
+                   and j.get('agent_model') == _fi_model('claude', 'reviewers', scenario=scenario)
                    and j.get('state') == 'launched'
                    and j.get('runtime_instance_id') == daemon_runtime_id
                    and all(j.get(k) is not None for k in ('pid','generation','process_start_time','nonce'))
@@ -2241,7 +2273,7 @@ def _core_builder(claim, status, data):
     for job in data.get('jobs', []):
         if job.get('claim_id') != claim or job.get('persona') != 'builder' \
                 or job.get('state') != 'launched' \
-                or (job.get('agent_harness'),job.get('agent_model')) != ('claude','claude-haiku-5-5') \
+                or (job.get('agent_harness'),job.get('agent_model')) != ('claude',_fi_model('claude')) \
                 or job.get('runtime_instance_id') != data['daemon'].get('runtime_instance_id') \
                 or any(job.get(k) is None for k in ('pid','process_start_time','nonce','generation')) \
                 or {'job':job['job_id'],'attempt':job['attempt']} not in view.get('running_jobs', []):
@@ -2492,7 +2524,7 @@ def _hot_jobs(value, lane, status, data):
         own = [j for j in member.get('jobs', []) if j.get('claim_id') == claim
                and j.get('state') == 'launched' and j.get('terminal_collected') == 0
                and (j.get('agent_harness'),j.get('agent_model'),j.get('persona')) ==
-                   ('claude','claude-haiku-5-5','builder')
+                   ('claude',_fi_model('claude',scenario='INJ-04'),'builder')
                and {'job':j.get('job_id'),'attempt':j.get('attempt')} in view.get('running_jobs', [])
                and all(j.get(k) is not None for k in
                        ('generation','runtime_instance_id','pid','nonce','process_start_time'))
@@ -3141,25 +3173,30 @@ def _run_id(value: str) -> str:
     return value
 
 
+def _fi_profile(config=None, model=None):
+    if config is None:
+        config = _read_json(_load_bundle(True).host_root / "config" / "daemon.json")
+    if model is None:
+        model = _fi_model("pi")
+    profiles = [p for p in config["api_profiles"] if model in p["models"]]
+    if len(profiles) != 1:
+        raise _Failure("FI pi 模型缺少唯一 profile")
+    profile = profiles[0]
+    expected_key = {"anthropic": "pi/key", "google_vertex": "pi/vertex-key"}.get(profile.get("endpoint"))
+    if expected_key is None or profile.get("key_file") != expected_key:
+        raise _Failure("FI profile 端點或憑證路徑不受支援")
+    return profile
+
+
 def _provider_config(config):
-    # Keep the owner tier table; expose only the WP9 Vertex profile to pi.
-    profiles=[p for p in config['api_profiles'] if p['profile']=='google-vertex'
-              and p['endpoint']=='google_vertex' and p['models']==['gemini-4-argon']
-              and p['key_file']=='pi/vertex-key']
-    if len(profiles)!=1:
-        raise _Failure('缺少 WP9 google-vertex profile')
-    profile=dict(profiles[0],provider_env={'GOOGLE_CLOUD_PROJECT':'m5-fake',
-                                          'GOOGLE_CLOUD_LOCATION':'global'})
-    tables=[t for t in config['harness_tables'] if t['harness']=='pi']
-    if len(tables)!=1:
+    # Retain the complete configured profiles and shared budgets.
+    tables = [t for t in config['harness_tables'] if t['harness'] == 'pi']
+    if len(tables) != 1:
         raise _Failure('缺少 pi 出貨表')
-    tables[0]['dispatch_enabled']=True
-    tables[0]['models']=['gemini-4-argon']
-    config['api_profiles']=[profile]
-    config['api_budget_limits']={'google-vertex':10000}
-    config['harness_executables']['pi']='/claim/m5-inj/pi'
-    config['concurrency_limits']={'global':2,'default_per_subscription':2,
-                                  'per_subscription':{},'per_provider':{}}
+    tables[0]['dispatch_enabled'] = True
+    config['harness_executables']['pi'] = '/claim/m5-inj/pi'
+    config['concurrency_limits'] = {'global':2, 'default_per_subscription':2,
+                                  'per_subscription':{}, 'per_provider':{}}
 
 
 def _configure_injection_runtime(config, scenario):
@@ -3249,6 +3286,13 @@ def container_fixture(release, test, case, *, evidence=None, tamper=False):
         setup_value = {'material_source':INJECTION_SUPPORT.read_text()} if recovery or scenario in ('INJ-01','INJ-04','INJ-05') else {}
         if scenario == 'INJ-09':
             setup_value=_target_value('inject-inj-09-fixture')
+        if scenario == 'INJ-05':
+            data = helpers._fixture('freeze-template.json')['measurement_input']
+            builders = [model for model in data['builders'] if model['harness'] == 'pi']
+            if not builders:
+                raise _Failure('INJ-05 fixture 缺少 pi builder')
+            setup_value.update(pi_model=builders[0]['model'],
+                               pi_profile=_fi_profile(config, builders[0]['model']))
         name = run.name + '-inputs'
         run.containers.append(name)
         setup_result = run.dock('run', '--rm', '-i', '--name', name, '--network', 'none', '--read-only',

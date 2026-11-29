@@ -234,5 +234,84 @@
   "follow_up_check_max_age_secs": 86400,
   "break_glass_event_gap_secs": 1800,
   "child_allowance_cap": null,
-  "judgment_outbound_revision": "m5-outbound-1"
+  "judgment_outbound_revision": "m5-outbound-1",
+  "measurement_input": {
+    "schema_version": 1,
+    "tier_set": {
+      "revision": "m5-owner-63",
+      "entries": [
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-haiku-5-5"
+          },
+          "tier": "tier1",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-owner-63"
+        },
+        {
+          "agent_model": {
+            "harness": "pi",
+            "model": "gemini-4-argon"
+          },
+          "tier": "tier2",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-owner-63"
+        },
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-sonnet-5-5"
+          },
+          "tier": "tier3",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-owner-63"
+        }
+      ]
+    },
+    "planners": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "builders": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      }
+    ],
+    "reviewers": [
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "required_routes": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ]
+  }
 }

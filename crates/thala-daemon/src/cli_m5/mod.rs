@@ -15,7 +15,7 @@ mod trial;
 mod trial_freeze;
 mod trial_issue;
 mod trial_lane;
-mod trial_preflight;
+pub(crate) mod trial_preflight;
 mod trial_report_views;
 
 /// WP5-12：mutation audit 壓縮（doctor compact-audit；整合測試需從 crate 外呼叫）。

@@ -93,6 +93,10 @@ pub(crate) fn install(
         .unwrap_or_else(|| Path::new("."));
 
     check_digest(&freeze)?;
+    thala_domain::measurement::measurement_input(&freeze).map_err(|e| refuse(&e))?;
+    if let Some(error) = super::trial_preflight::input_config_violation(config, &freeze) {
+        return Err(refuse(&error));
+    }
     check_counted_kinds(&freeze)?;
     check_taxonomy(&freeze)?;
     let price: PriceTableRecord = read_sibling(dir, PRICE_TABLE_FILE)?;
@@ -118,12 +122,24 @@ pub(crate) fn install(
     }
     check_rc_build(&freeze, current_core_build(config, &connection)?)?;
     check_route(&freeze, dir, &connection)?;
+    let acceptance = fs::read(dir.join("codex-acceptance.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let (outcome, detail) = crate::harness_config::codex_container_dispatch_readiness(
+        config,
+        Some(&freeze),
+        acceptance.as_ref(),
+    );
+    if outcome == thala_domain::trial::ReadinessOutcomeKind::Fail {
+        return Err(refuse(&detail));
+    }
     check_target_branches(
         config,
         &freeze,
         environment.get(IMAGE_SOURCE_TREE_ENV).map(String::as_str),
     )?;
-    check_tier_binding(&freeze, &connection)?;
+    check_tier_binding(&freeze, &connection, config)?;
+    check_measurement_routes(&freeze, dir)?;
     thala_store::write::install_measurement_freeze(&connection, &freeze, now_unix())
         .map_err(map_install_error)?;
     Ok(format!(
@@ -204,6 +220,11 @@ fn check_preflight(freeze: &MeasurementFreezeRecord, dir: &Path) -> Result<(), C
     if !view.ready || !evaluate_readiness(view.checks).ready {
         return Err(refuse(&format!(
             "最新 preflight 證據 {latest} 未就緒；{PREFLIGHT_REMEDY}"
+        )));
+    }
+    if view.freeze_digest != Some(freeze.freeze_digest) {
+        return Err(refuse(&format!(
+            "preflight freeze_digest 與凍結不符；{PREFLIGHT_REMEDY}"
         )));
     }
     if build_id != Some(freeze.rc_build_id) {
@@ -375,26 +396,29 @@ fn check_route(
     dir: &Path,
     connection: &Connection,
 ) -> Result<(), CliError> {
-    match freeze.route_version {
-        RouteVersionKind::Full | RouteVersionKind::FullWithCodex => {
-            let (observations, _) = thala_store::facts::load_runtime_agent_observations(connection)
-                .map_err(|_| CliError::Store)?;
-            if !copilot_ready(&observations) {
-                return Err(refuse(
-                    "route_version=full 但 copilot 尚無非互動且 F-COP8 的紀錄",
-                ));
-            }
+    let input = thala_domain::measurement::measurement_input(freeze).map_err(|e| refuse(&e))?;
+    if input
+        .required_routes
+        .iter()
+        .any(|model| model.harness == "copilot")
+    {
+        let (observations, _) = thala_store::facts::load_runtime_agent_observations(connection)
+            .map_err(|_| CliError::Store)?;
+        if !copilot_ready(&observations) {
+            return Err(refuse(
+                "route_version=full 但 copilot 尚無非互動且 F-COP8 的紀錄",
+            ));
         }
-        RouteVersionKind::NoCopilot => {
-            let signoffs: Vec<OwnerSignoffRecord> = read_sibling(dir, SIGNOFF_FILE)?;
-            if !signoffs
-                .iter()
-                .any(|signoff| signoff.subject == SignoffSubjectKind::CopilotRouteWaiver)
-            {
-                return Err(refuse(
-                    "route_version=no_copilot 需要 owner 的 CopilotRouteWaiver 簽註",
-                ));
-            }
+    }
+    if freeze.route_version == RouteVersionKind::NoCopilot {
+        let signoffs: Vec<OwnerSignoffRecord> = read_sibling(dir, SIGNOFF_FILE)?;
+        if !signoffs
+            .iter()
+            .any(|signoff| signoff.subject == SignoffSubjectKind::CopilotRouteWaiver)
+        {
+            return Err(refuse(
+                "route_version=no_copilot 需要 owner 的 CopilotRouteWaiver 簽註",
+            ));
         }
     }
     Ok(())
@@ -468,16 +492,29 @@ fn is_full_commit_id(text: &str) -> bool {
 fn check_tier_binding(
     freeze: &MeasurementFreezeRecord,
     connection: &Connection,
+    config: &DaemonConfig,
 ) -> Result<(), CliError> {
-    let loaded =
-        thala_store::facts::load_capability_tier_sets(connection).map_err(|_| CliError::Store)?;
-    let bound = loaded.iter().any(|set| {
-        set.revision == freeze.tier_set_revision
-            && Digest::of(&set.entries) == freeze.tier_set_digest
-    });
-    if !bound {
+    let input = thala_domain::measurement::measurement_input(freeze).map_err(|e| refuse(&e))?;
+    if config.capability_tiers.as_ref() != Some(&input.tier_set)
+        || crate::tier_set::active_tier_set(connection, config)
+            .map_err(|_| CliError::Store)?
+            .as_ref()
+            != Some(&input.tier_set)
+    {
+        return Err(refuse("config／input／有效 tier 不等"));
+    }
+    Ok(())
+}
+
+fn check_measurement_routes(freeze: &MeasurementFreezeRecord, dir: &Path) -> Result<(), CliError> {
+    let signoffs: Vec<OwnerSignoffRecord> = read_sibling(dir, "signoffs.json")?;
+    if !signoffs.iter().any(|s| {
+        s.subject == thala_domain::measurement::SignoffSubjectKind::MeasurementRoutes
+            && s.subject_ref == freeze.freeze_digest.to_string()
+            && !s.signed_date.trim().is_empty()
+    }) {
         return Err(refuse(
-            "tier 表 revision 或 digest 與已載入的 capability_tier_sets 不符",
+            "缺少本次完整 freeze digest 的 MeasurementRoutes 簽註",
         ));
     }
     Ok(())

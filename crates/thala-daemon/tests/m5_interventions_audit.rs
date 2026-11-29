@@ -3362,6 +3362,7 @@ fn install_frozen_command_map(
     config: &thala_daemon::config::DaemonConfig,
 ) -> MeasurementFreezeRecord {
     let mut freeze = MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),

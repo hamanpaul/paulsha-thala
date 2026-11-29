@@ -773,7 +773,7 @@ fn m5_cdx1_job_config_written_root_owned_readonly_before_launch() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn m5_cdx5_host_collector_reads_registration_only_for_full_with_codex() {
+fn m5_cdx5_host_collector_reads_registration_from_frozen_union() {
     use serde_json::json;
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -810,7 +810,7 @@ fn m5_cdx5_host_collector_reads_registration_only_for_full_with_codex() {
     let acceptance = exit.join("codex-acceptance.json");
     std::fs::write(
         &freeze,
-        json!({"route_version": "full_with_codex"}).to_string(),
+        json!({"route_version": "full", "measurement_input":{"required_routes":[{"harness":"codex","model":"fixture-codex"}]}}).to_string(),
     )
     .unwrap();
     assert!(collect().get("codex_acceptance").is_none());
@@ -820,8 +820,10 @@ fn m5_cdx5_host_collector_reads_registration_only_for_full_with_codex() {
         "evidence_digest": "cd".repeat(32), "registered_by": "orchestrator", "registered_at": "2026-11-06T06:45:00+08:00"});
     std::fs::write(&acceptance, valid.to_string()).unwrap();
     assert_eq!(collect()["codex_acceptance"], valid);
-    for route in ["full", "no_copilot"] {
+    for route in ["full", "no_copilot", "full_with_codex"] {
         std::fs::write(&freeze, json!({"route_version": route}).to_string()).unwrap();
         assert!(collect().get("codex_acceptance").is_none());
+        std::fs::write(&freeze, json!({"route_version":route,"measurement_input":{"required_routes":[{"harness":"codex","model":"fixture-codex"}]}}).to_string()).unwrap();
+        assert_eq!(collect()["codex_acceptance"], valid);
     }
 }

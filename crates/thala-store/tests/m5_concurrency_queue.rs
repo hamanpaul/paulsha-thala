@@ -1329,6 +1329,7 @@ fn m5_rsv2_settle_idempotent_under_concurrent_harvest() {
 
 fn freeze() -> MeasurementFreezeRecord {
     let mut value = MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),

@@ -91,6 +91,7 @@ fn is_refused<T: std::fmt::Debug>(result: Result<T, StoreError>) -> bool {
 
 fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
     let mut freeze = MeasurementFreezeRecord {
+        measurement_input: None,
         freeze_digest: Digest([0; 32]),
         schema_version: 1,
         source_repo: "owner/repo".into(),
@@ -152,6 +153,7 @@ fn sample_freeze(repo: &str) -> MeasurementFreezeRecord {
         child_allowance_cap: None,
         judgment_outbound_revision: "m5-outbound-1".into(),
     };
+    thala_testkit::m5_input::attach(&mut freeze, thala_testkit::m5_input::claim_builder());
     freeze.freeze_digest = freeze_digest(&freeze);
     freeze
 }
@@ -1360,7 +1362,10 @@ fn m5_mut8_attest_helper_covers_every_writable_open_path() {
 #[test]
 fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
     let (_directory, store, direct) = store_and_direct();
-    let freeze = sample_freeze("org/repo");
+    // 只測 audit 封存；既有非執行資料刻意保留歷史 None。
+    let mut freeze = sample_freeze("org/repo");
+    freeze.measurement_input = None;
+    freeze.freeze_digest = freeze_digest(&freeze);
     write::install_measurement_freeze(&store, &freeze, 10).unwrap();
     // active 凍結期間 → REFUSED；直接 INSERT rollup → 觸發器拒。
     assert!(is_refused(write::compact_mutation_audit(&store, 0, 20)));
@@ -6471,4 +6476,126 @@ fn coverage_cap_spans_multiple_lanes() {
         &lane_placement(&second.lane_id),
         &[]
     )));
+}
+
+#[test]
+fn f_f10_revise_freeze_is_atomic_and_uses_active_snapshot() {
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let submission = frozen(
+        submission(
+            "f10-revise",
+            workflow_fixture("satisfy_until_done"),
+            Some("1"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let id = submit(
+        &conn,
+        &submission,
+        &SubmitPlacementRecord::default(),
+        &registry(&[1]),
+    )
+    .unwrap();
+    let original = latest_authorization(&conn, &id).1;
+    let before = || {
+        (
+            count(&conn, "SELECT next FROM sequence WHERE name='facts'"),
+            count(&conn, "SELECT count(*) FROM authorization"),
+            count(&conn, "SELECT count(*) FROM notifications"),
+        )
+    };
+    for invalid in 0..3 {
+        let mut auth = original.clone();
+        auth.version = 2;
+        match invalid {
+            0 => auth
+                .allowed_agent_models
+                .push(thala_testkit::m5_input::model("claude", "outside")),
+            1 => auth.measurement_freeze = None,
+            _ => auth.measurement_freeze = Some(Digest([7; 32])),
+        }
+        let baseline = before();
+        assert!(is_refused(write::insert_authorization_version(
+            &conn, &id, 2, &auth
+        )));
+        assert_eq!(before(), baseline, "拒絕不得提交 seq／授權／通知");
+    }
+    let mut narrowed = original.clone();
+    narrowed.version = 2;
+    narrowed.allowed_agent_models.truncate(1);
+    write::insert_authorization_version(&conn, &id, 2, &narrowed).unwrap();
+    let mut expanded = original;
+    expanded.version = 3;
+    write::insert_authorization_version(&conn, &id, 3, &expanded).unwrap();
+    write::supersede_measurement_freeze(&conn, "switch").unwrap();
+    let mut other = freeze.clone();
+    other.base_commit = "b".repeat(40);
+    other.freeze_digest = freeze_digest(&other);
+    // Unfinished claims are bound to the previous snapshot: installing another round is refused.
+    let baseline = before();
+    assert!(is_refused(write::install_measurement_freeze(
+        &conn, &other, 1_001
+    )));
+    assert_eq!(before(), baseline);
+    assert!(facts::load_active_measurement_freeze(&conn)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn f_f10_store_snapshot_shape_digest_and_rollback() {
+    let conn = open_in_memory().unwrap();
+    let valid = sample_freeze(&repo());
+    let baseline = count(&conn, "SELECT next FROM sequence WHERE name='facts'");
+    for fault in 0..5 {
+        let mut invalid = valid.clone();
+        let input = invalid.measurement_input.as_mut().unwrap();
+        match fault {
+            0 => input.builders.push(input.builders[0].clone()),
+            1 => {
+                input.required_routes.pop();
+            }
+            2 => {
+                input.tier_set.entries.pop();
+            }
+            3 => {
+                input.reviewers.clear();
+            }
+            _ => {
+                input.planners[0].model = "tampered".into();
+            }
+        }
+        if fault != 4 {
+            invalid.freeze_digest = freeze_digest(&invalid);
+        }
+        assert!(write::install_measurement_freeze(&conn, &invalid, 500).is_err());
+        assert_eq!(count(&conn, "SELECT count(*) FROM measurement_freezes"), 0);
+        assert_eq!(
+            count(&conn, "SELECT next FROM sequence WHERE name='facts'"),
+            baseline
+        );
+    }
+    write::install_measurement_freeze(&conn, &valid, 500).unwrap();
+    assert_eq!(
+        facts::load_active_measurement_freeze(&conn)
+            .unwrap()
+            .unwrap()
+            .0,
+        valid
+    );
+    let content: String = conn
+        .query_row("SELECT content_json FROM measurement_freezes", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    write::supersede_measurement_freeze(&conn, "read historical").unwrap();
+    let after: String = conn
+        .query_row("SELECT content_json FROM measurement_freezes", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(after, content);
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
 }

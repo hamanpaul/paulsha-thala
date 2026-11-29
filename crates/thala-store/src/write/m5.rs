@@ -7,7 +7,6 @@
 use super::*;
 use crate::facts::m5 as m5_facts;
 use crate::facts::m5::tag;
-use thala_domain::agent::HarnessKind;
 use thala_domain::budget::{
     hold_reservation_id, hold_settlement_for, hold_settlement_key, HoldSettlementOutcome,
     HoldSettlementRefusalReason, LedgerKind, SettlementKey, Units,
@@ -30,7 +29,7 @@ use thala_domain::intervention::{
 use thala_domain::measurement::{
     cohort_item_key, freeze_digest, validate_submit_m5, CohortIssueEventKind,
     CohortIssueEventRecord, CohortItemKey, LaneKind, MeasurementFreezeRecord,
-    MeasurementLaneRecord, RegisteredIssueRecord, RouteVersionKind,
+    MeasurementLaneRecord, RegisteredIssueRecord,
 };
 use thala_domain::projection::SubmitPlacementRecord;
 use thala_domain::trial::{
@@ -241,6 +240,17 @@ pub fn submit_claim_m5(
 // ---- 量測凍結、lane、issue 事件（§5.1、§5.3、§5.4）----
 
 /// 安裝凍結（I-FZ1）：digest 必須等於重算值；同時最多一列 active（唯一索引）。其餘檢查由 CLI 先做。
+pub(super) fn require_measurement_authorization(
+    connection: &rusqlite::Connection,
+    authorization: &thala_domain::authorization::Authorization,
+) -> Result<(), StoreError> {
+    if let Some((freeze, _)) = m5_facts::load_active_measurement_freeze(connection)? {
+        thala_domain::measurement::validate_measurement_authorization(&freeze, authorization)
+            .map_err(|e| refused(&e))?;
+    }
+    Ok(())
+}
+
 pub fn install_measurement_freeze(
     connection: &rusqlite::Connection,
     record: &MeasurementFreezeRecord,
@@ -253,6 +263,38 @@ pub fn install_measurement_freeze(
     immediate(connection, |tx| {
         if m5_facts::load_active_measurement_freeze(tx)?.is_some() {
             return Err(refused("已有 active 凍結"));
+        }
+        if record.measurement_input.is_some() {
+            thala_domain::measurement::measurement_input(record).map_err(|e| refused(&e))?;
+            let mut statement = tx.prepare("SELECT a.content_json FROM claims c JOIN authorization a ON a.claim_id=c.claim_id WHERE c.closure_kind IS NULL AND a.version=(SELECT max(version) FROM authorization WHERE claim_id=c.claim_id)")?;
+            let authorizations = statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for content in authorizations {
+                let authorization = serde_json::from_str(&content)?;
+                thala_domain::measurement::validate_measurement_authorization(
+                    record,
+                    &authorization,
+                )
+                .map_err(|e| refused(&e))?;
+            }
+            let input =
+                thala_domain::measurement::measurement_input(record).map_err(|e| refused(&e))?;
+            let mut statement = tx.prepare("SELECT j.agent_harness, j.agent_model FROM jobs j JOIN claims c ON c.claim_id=j.claim_id WHERE c.closure_kind IS NULL AND j.is_current=1 AND j.terminal_collected=0")?;
+            let jobs = statement
+                .query_map([], |r| {
+                    Ok(thala_domain::authorization::AgentModel {
+                        harness: r.get(0)?,
+                        model: r.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if jobs.iter().any(|model| {
+                *model != thala_domain::authorization::AgentModel::local_gate()
+                    && !input.required_routes.contains(model)
+            }) {
+                return Err(refused("pending job 超出量測名單"));
+            }
         }
         let seq = allocate_seq(tx)?;
         let inserted = tx.execute(
@@ -585,15 +627,7 @@ pub fn resume_suspension(
 
         let views = measure(tx, &freeze)?;
         // NoCopilot 路由不含 copilot 列（與 daemon calculate_rows 一致），覆核只比對適用列。
-        let applicable: Vec<_> = freeze
-            .envelope
-            .per_harness
-            .iter()
-            .filter(|row| {
-                freeze.route_version != RouteVersionKind::NoCopilot
-                    || row.harness != HarnessKind::Copilot
-            })
-            .collect();
+        let applicable: Vec<_> = freeze.envelope.per_harness.iter().collect();
         if views.len() != applicable.len()
             || views.iter().zip(&applicable).any(|(view, row)| {
                 view.harness != row.harness

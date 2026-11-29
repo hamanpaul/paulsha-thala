@@ -4,6 +4,7 @@
 
 use crate::agent::HarnessKind;
 use crate::authorization::AgentModel;
+use crate::digest::Digest;
 use crate::ids::{BuildId, ClaimId, Seq};
 use crate::intervention::JobCheckpointKind;
 use crate::job::JobRef;
@@ -176,6 +177,8 @@ pub enum ReadinessOutcomeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadinessView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_digest: Option<Digest>,
     pub checks: Vec<(ReadinessCheckKind, ReadinessOutcomeKind, String)>, // 說明不含憑證
     pub ready: bool,
     /// preflight 當下 HostFacts 的 build-id；J14 install 要求等於凍結的 `rc_build_id`（§5.2；實作期修訂，
@@ -370,6 +373,7 @@ pub fn evaluate_readiness(
             .iter()
             .all(|(_, outcome, _)| *outcome != ReadinessOutcomeKind::Fail);
     ReadinessView {
+        freeze_digest: None,
         checks,
         ready,
         build_id: None,

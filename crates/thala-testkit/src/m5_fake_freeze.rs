@@ -79,7 +79,7 @@ pub fn fake_freeze_bundle(
         serde_json::from_value(template(templates, "freeze")?).map_err(invalid("freeze"))?;
     let price: PriceTableRecord = serde_json::from_value(template(templates, "price_table")?)
         .map_err(invalid("price_table"))?;
-    let signoffs: Vec<OwnerSignoffRecord> =
+    let mut signoffs: Vec<OwnerSignoffRecord> =
         serde_json::from_value(template(templates, "signoffs")?).map_err(invalid("signoffs"))?;
     let base = managed_repo_base(
         repo_dir,
@@ -113,7 +113,21 @@ pub fn fake_freeze_bundle(
     freeze.price_table_digest = Digest::of(&price);
     freeze.tier_set_revision = tiers.revision.clone();
     freeze.tier_set_digest = Digest::of(&tiers.entries);
+    let mut input = freeze
+        .measurement_input
+        .clone()
+        .ok_or("fake template requires explicit measurement roles")?;
+    input.tier_set = tiers.clone();
+    input.validate()?;
+    crate::m5_input::attach(&mut freeze, input);
     freeze.freeze_digest = freeze_digest(&freeze);
+    signoffs.push(OwnerSignoffRecord {
+        signoff_id: "so-f10-routes".into(),
+        subject: thala_domain::measurement::SignoffSubjectKind::MeasurementRoutes,
+        subject_ref: freeze.freeze_digest.to_string(),
+        note: NonEmptyString::new("fake measurement routes").unwrap(),
+        signed_date: "2026-11-29".into(),
+    });
 
     let mut preflight = evaluate_readiness(
         READINESS_ITEMS
@@ -125,6 +139,7 @@ pub fn fake_freeze_bundle(
         return Err("fake preflight evidence is not ready".into());
     }
     preflight.build_id = Some(freeze.rc_build_id);
+    preflight.freeze_digest = Some(freeze.freeze_digest);
 
     let encoded = |value: serde_json::Result<Value>| value.map_err(|error| error.to_string());
     Ok(BTreeMap::from([

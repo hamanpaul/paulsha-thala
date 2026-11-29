@@ -2158,6 +2158,7 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    m5::require_measurement_authorization(tx, authorization)?;
     // §11.2 第 5a 點（D7）：有 spawn 列的子 claim 新版本不得比父授權重推結果寬。
     m5::require_spawned_child_authorization_within_tx(tx, claim, authorization)?;
     let seq = allocate_seq(tx)?;
@@ -4433,6 +4434,32 @@ fn begin_launch_tx(
     }
     let claim = ClaimId::from(claim_text);
     let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+    m5::require_measurement_authorization(
+        tx,
+        facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization),
+    )?;
+    if let Some((freeze, _)) = crate::facts::load_active_measurement_freeze(tx)? {
+        let input = thala_domain::measurement::measurement_input(&freeze)
+            .map_err(StoreError::InvalidData)?;
+        let selected: (String, String) = tx.query_row(
+            "SELECT agent_harness, agent_model FROM jobs WHERE job_id=?1 AND attempt=?2",
+            params![job.job.as_ref(), job.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let model = thala_domain::authorization::AgentModel {
+            harness: selected.0,
+            model: selected.1,
+        };
+        if model != thala_domain::authorization::AgentModel::local_gate()
+            && !input.required_routes.contains(&model)
+        {
+            return Err(StoreError::InvalidData("REFUSED：job 超出量測名單".into()));
+        }
+    }
+
     if facts.claim.closure.is_some()
         || (isolation == JobIsolation::SameUidOptIn
             && !facts
@@ -4522,6 +4549,32 @@ fn begin_launch_with_uid_pool_tx(
     }
     let claim = ClaimId::from(claim_text);
     let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+    m5::require_measurement_authorization(
+        tx,
+        facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization),
+    )?;
+    if let Some((freeze, _)) = crate::facts::load_active_measurement_freeze(tx)? {
+        let input = thala_domain::measurement::measurement_input(&freeze)
+            .map_err(StoreError::InvalidData)?;
+        let selected: (String, String) = tx.query_row(
+            "SELECT agent_harness, agent_model FROM jobs WHERE job_id=?1 AND attempt=?2",
+            params![job.job.as_ref(), job.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let model = thala_domain::authorization::AgentModel {
+            harness: selected.0,
+            model: selected.1,
+        };
+        if model != thala_domain::authorization::AgentModel::local_gate()
+            && !input.required_routes.contains(&model)
+        {
+            return Err(StoreError::InvalidData("REFUSED：job 超出量測名單".into()));
+        }
+    }
+
     if facts.claim.closure.is_some()
         || (isolation == JobIsolation::SameUidOptIn
             && !facts

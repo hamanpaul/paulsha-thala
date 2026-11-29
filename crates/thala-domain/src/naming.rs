@@ -7,6 +7,7 @@
 
 /// 統一名稱 → Rust 識別字 → SQLite 位置（規格 §3 表）。
 pub const UNIFIED_NAMES: &[(&str, &str, &str)] = &[
+    ("量測輸入", "MeasurementInputRecord", "measurement_freezes.content_json.measurement_input"),
     ("issue", "Claim.issue", "claims.issue_ref"),
     ("claim", "Claim", "claims"),
     ("claim", "ClaimId", "claims"),
@@ -857,6 +858,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "LoginState",
     "MaterializationReceipt",
     "MeasurementFreezeRecord",
+    "MeasurementInputRecord",
     "MeasurementLaneRecord",
     "MergeBypassVerdict",
     "MergeIntentRecord",

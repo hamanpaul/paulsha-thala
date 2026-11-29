@@ -5,7 +5,9 @@
 use crate::agent::{api_profile_for_model, ApiEndpointKind, ApiProfileRecord};
 use crate::authorization::{AgentModel, Authorization};
 use crate::budget::{HoldSettlementRefusalReason, Units, UsageRecord, UsageSourceKind};
-use crate::capability::ShadowAuditView;
+use crate::capability::{
+    tier_coverage_gaps, CapabilityTierSetRecord, ReviewerTierRuleKind, ShadowAuditView,
+};
 use crate::child_claim::ChildClaimAllowanceRecord;
 use crate::claim::Claim;
 use crate::digest::Digest;
@@ -74,6 +76,140 @@ pub struct MeasurementFreezeRecord {
     pub break_glass_event_gap_secs: u64, // 暫定 1_800
     pub child_allowance_cap: Option<ChildClaimAllowanceRecord>, // Q-F1：None＝不允許補
     pub judgment_outbound_revision: String, // "m5-outbound-1"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_input: Option<MeasurementInputRecord>,
+}
+
+/// 凍結量測的角色、tier 與必要路由；資料完整納入 freeze digest。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasurementInputRecord {
+    pub schema_version: u32,
+    pub tier_set: CapabilityTierSetRecord,
+    pub planners: Vec<AgentModel>,
+    pub builders: Vec<AgentModel>,
+    pub reviewers: Vec<AgentModel>,
+    pub required_routes: Vec<AgentModel>,
+}
+
+impl MeasurementInputRecord {
+    pub fn new(
+        tier_set: CapabilityTierSetRecord,
+        planners: Vec<AgentModel>,
+        builders: Vec<AgentModel>,
+        reviewers: Vec<AgentModel>,
+    ) -> Result<Self, String> {
+        let required_routes = planners
+            .iter()
+            .chain(&builders)
+            .chain(&reviewers)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let input = Self {
+            schema_version: 1,
+            tier_set,
+            planners,
+            builders,
+            reviewers,
+            required_routes,
+        };
+        input.validate()?;
+        Ok(input)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let invalid = || "量測輸入 schema、角色、tier 或必要路由不合法".to_owned();
+        if self.schema_version != 1 || self.tier_set.revision.trim().is_empty() {
+            return Err(invalid());
+        }
+        let legal = |m: &AgentModel| {
+            matches!(
+                m.harness.as_str(),
+                "claude" | "pi" | "copilot" | "codex" | "agy"
+            ) && !m.model.is_empty()
+                && m.model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b))
+        };
+        for role in [
+            &self.planners,
+            &self.builders,
+            &self.reviewers,
+            &self.required_routes,
+        ] {
+            if role.is_empty()
+                || role.iter().collect::<BTreeSet<_>>().len() != role.len()
+                || !role.iter().all(legal)
+            {
+                return Err(invalid());
+            }
+        }
+        let union: BTreeSet<_> = self
+            .planners
+            .iter()
+            .chain(&self.builders)
+            .chain(&self.reviewers)
+            .collect();
+        let entries = &self.tier_set.entries;
+        if union != self.required_routes.iter().collect()
+            || union != entries.iter().map(|e| &e.agent_model).collect()
+            || entries.len() != union.len()
+            || entries
+                .iter()
+                .any(|e| e.evidence_revision.trim().is_empty())
+            || !tier_coverage_gaps(
+                ReviewerTierRuleKind::ReviewerAboveBuilder,
+                &self.tier_set,
+                &self.builders,
+                &self.reviewers,
+                &crate::authorization::IndependenceRequirement::DifferentAgentModel,
+            )
+            .is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// 執行邊界使用；歷史 reader 仍可解碼缺欄或 null，絕不回退到模型常數。
+pub fn measurement_input(
+    freeze: &MeasurementFreezeRecord,
+) -> Result<&MeasurementInputRecord, String> {
+    if freeze_digest(freeze) != freeze.freeze_digest {
+        return Err("量測凍結 digest 不符".into());
+    }
+    let input = freeze
+        .measurement_input
+        .as_ref()
+        .ok_or("量測凍結缺少 measurement_input")?;
+    input.validate()?;
+    if freeze.tier_set_revision != input.tier_set.revision
+        || freeze.tier_set_digest != Digest::of(&input.tier_set.entries)
+        || (freeze.route_version == RouteVersionKind::NoCopilot
+            && input.required_routes.iter().any(|m| m.harness == "copilot"))
+    {
+        return Err("量測輸入 tier 綁定或 NoCopilot 政策不符".into());
+    }
+    Ok(input)
+}
+
+pub fn validate_measurement_authorization(
+    freeze: &MeasurementFreezeRecord,
+    authorization: &Authorization,
+) -> Result<(), String> {
+    let input = measurement_input(freeze)?;
+    if authorization.measurement_freeze != Some(freeze.freeze_digest)
+        || authorization
+            .allowed_agent_models
+            .iter()
+            .any(|m| !input.required_routes.contains(m))
+    {
+        return Err("授權未綁定當前凍結或候選超出量測名單".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -127,6 +263,7 @@ pub enum SignoffSubjectKind {
     CredentialScope,
     BranchProtection,
     CopilotRouteWaiver,
+    MeasurementRoutes,
 }
 
 pub const TAXONOMY_REVISION: &str = "m5-taxonomy-1";
@@ -1334,6 +1471,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_freeze() -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {
+            measurement_input: None,
             freeze_digest: Digest([0; 32]),
             schema_version: 1,
             source_repo: "owner/repo".into(),

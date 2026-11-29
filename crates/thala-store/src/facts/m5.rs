@@ -265,6 +265,9 @@ pub fn envelope_observation_fresh(
 /// launch 授權的單一判定（R105-F6）：dispatch gate 允許 launch，且凍結期間包絡觀測新鮮。
 /// launcher 每輪入口（N-17）與 store 的兩個 launch 授權交易共用。
 pub fn launch_permitted(connection: &Connection, now_unix: u64) -> Result<bool, StoreError> {
+    if let Some((freeze, _)) = load_active_measurement_freeze(connection)? {
+        thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
+    }
     Ok(
         thala_domain::release::launch_allowed(&crate::facts::load_dispatch_gates(connection)?)
             && envelope_observation_fresh(connection, now_unix)?,

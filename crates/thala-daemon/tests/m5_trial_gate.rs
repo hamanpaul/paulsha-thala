@@ -11058,7 +11058,8 @@ fn f_f10_input_binding_preflight_tier_and_legacy_execution() {
     assert!(thala_store::facts::load_active_measurement_freeze(&conn)
         .unwrap()
         .is_some());
-    assert!(thala_store::facts::launch_permitted(&conn, unix_now()).is_err());
+    // R105-F11：舊格式生效凍結讓 launch gate 關閉（fail-closed），但不回錯，Core／daemon 照常運作。
+    assert!(!thala_store::facts::launch_permitted(&conn, unix_now()).unwrap());
     thala_store::write::supersede_measurement_freeze(&conn, "legacy readable").unwrap();
     let rows = thala_store::facts::load_measurement_freezes(&conn).unwrap();
     assert_eq!(rows.len(), 1);

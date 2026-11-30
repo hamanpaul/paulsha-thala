@@ -125,7 +125,11 @@ fn provider_throttle_deadlines_in(
     // still protect dispatch, while suspend_after_throttle remains trial-only.
     let freeze = thala_store::facts::load_active_measurement_freeze(connection)?;
     if let Some((freeze, _)) = &freeze {
-        thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
+        // R105-F11：舊格式生效凍結仍提供包絡門檻；它沒有量測名單可驗，略過驗證而不讓 Core tick 失敗。
+        if !thala_domain::measurement::is_legacy_freeze_without_input(freeze) {
+            thala_domain::measurement::measurement_input(freeze)
+                .map_err(StoreError::InvalidData)?;
+        }
     }
     let (envelope, installed) = freeze.map_or_else(
         || {
@@ -253,6 +257,10 @@ pub(crate) fn suspend_after_throttle(
         // 非試跑期仍記 429 事件，但不判定試跑暫停，也不記錯誤。
         return Ok(());
     };
+    // R105-F11：舊格式生效凍結沒有 builder 名單，試跑暫停無從判定；launch gate 已關閉，不另開暫停。
+    if thala_domain::measurement::is_legacy_freeze_without_input(&freeze) {
+        return Ok(());
+    }
     thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
     // rv6 #1 裁決 (a)：同一時間至多一筆未結束暫停。任何 cause 已開都視為已暫停，不另開；
     // 原暫停結束後若仍在限流，下一 tick 再開 provider_throttle。
@@ -2203,6 +2211,51 @@ pub(super) mod tests {
         freeze.measurement_input = None;
         freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
         assert!(builder_providers(&config, &freeze).is_err());
+    }
+
+    /// R105-F11：F10 之前的舊格式生效凍結（v7 生效中 upgrade-image 的 rc-subset 期間）不得讓
+    /// Core tick 或 daemon 迴圈失敗；量測路徑逐項關閉（launch gate 關、不開試跑暫停）。
+    #[test]
+    #[cfg(unix)]
+    fn r105_f11_legacy_freeze_without_input_keeps_core_and_daemon_paths_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let (connection, config, _launch) = throttle_fixture(temp.path());
+        let mut freeze = throttle_freeze();
+        freeze.measurement_input = None;
+        freeze.freeze_digest = thala_domain::measurement::freeze_digest(&freeze);
+        assert!(thala_domain::measurement::is_legacy_freeze_without_input(
+            &freeze
+        ));
+        thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
+        for n in 0..10 {
+            thala_store::write::record_provider_throttle(
+                &connection,
+                &ProviderThrottleRecord {
+                    id: String::new(),
+                    provider: ProviderKind::GoogleVertex,
+                    observed_unix: 2_000 + n,
+                    retry_after_secs: None,
+                    job: None,
+                },
+            )
+            .unwrap();
+        }
+        // Core tick 開頭的試跑暫停判定：不回錯，也不開暫停。
+        suspend_after_throttle(&connection, &config, 2_100).unwrap();
+        assert!(
+            thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                .unwrap()
+                .is_empty()
+        );
+        // 派工與 launch 用的限流期限仍以舊凍結的包絡門檻計算，不回錯。
+        provider_throttle_deadlines(&connection, &config, 2_100).unwrap();
+        // launch gate 關閉（fail-closed），但不回錯。
+        assert!(!thala_store::facts::launch_permitted(&connection, 2_100).unwrap());
+        // 內嵌量測輸入的凍結不受影響：仍要通過完整的輸入驗證。
+        let current = throttle_freeze();
+        assert!(!thala_domain::measurement::is_legacy_freeze_without_input(
+            &current
+        ));
     }
 
     #[test]

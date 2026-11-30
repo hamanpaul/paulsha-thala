@@ -174,6 +174,13 @@ impl MeasurementInputRecord {
     }
 }
 
+/// R105-F11：F10 之前安裝、沒有內嵌量測輸入的舊格式凍結。F10 binary 不接續它的量測派工：
+/// 各量測執行路徑逐項拒絕（launch gate 關閉、不判定試跑暫停），但不讓 Core tick 或 daemon
+/// 迴圈整體失敗，使 v7 生效中的 upgrade-image 仍能完成 rc-subset 與後續 supersede（R101-F2）。
+pub fn is_legacy_freeze_without_input(freeze: &MeasurementFreezeRecord) -> bool {
+    freeze.measurement_input.is_none()
+}
+
 /// 執行邊界使用；歷史 reader 仍可解碼缺欄或 null，絕不回退到模型常數。
 pub fn measurement_input(
     freeze: &MeasurementFreezeRecord,

@@ -266,6 +266,11 @@ pub fn envelope_observation_fresh(
 /// launcher 每輪入口（N-17）與 store 的兩個 launch 授權交易共用。
 pub fn launch_permitted(connection: &Connection, now_unix: u64) -> Result<bool, StoreError> {
     if let Some((freeze, _)) = load_active_measurement_freeze(connection)? {
+        // R105-F11：舊格式生效凍結沒有量測名單，launch 一律不准（fail-closed），但不回錯，
+        // 讓 launcher 與 daemon 迴圈照常運作。
+        if thala_domain::measurement::is_legacy_freeze_without_input(&freeze) {
+            return Ok(false);
+        }
         thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
     }
     Ok(

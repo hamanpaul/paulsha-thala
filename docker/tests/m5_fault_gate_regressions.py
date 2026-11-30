@@ -1413,10 +1413,12 @@ class FaultGateHostTests(unittest.TestCase):
 
 
 INJ12 = "F-INJ-12 m5_inj12_precondition_not_met_means_not_counted_as_pass"
+INJ12_DIGEST = "f" * 64
 GENERATOR_PATH = "/usr/local/libexec/thala-m5-fake-freeze"
 FLOW12 = (["image inspect"] * 2 + ["volume create"] * 4
-          + ["boot", "init-ready", "stop", "rm", "prepare", "generate", "boot", "core-ready"]
-          + ["runtime-pids"] * 4 + ["rm -f"] * 3 + ["volume rm"] * 4)
+          # R105-F10：prepare 後讀 image 預設設定並寫入 tier 同源的 daemon.json（多一個拋棄式容器）。
+          + ["boot", "init-ready", "stop", "rm", "prepare", "config", "generate", "boot", "core-ready"]
+          + ["runtime-pids"] * 4 + ["rm -f"] * 4 + ["volume rm"] * 4)
 COHORT = "m5-inj12-cohort"
 INJECT01 = "inject-inj-01-inj12-not-counted"
 # Fake trial driver for the F-INJ-12 host: logs argv, environment and the bundle it
@@ -1522,9 +1524,13 @@ class FaultGateInj12HostTests(unittest.TestCase):
             "core-ready": {"stdout": "OK F-INJ-12 core-ready\n"},
             "runtime-pids": {"stdout": "F-INJ-12 runtime thala-core=101 thala-daemon=102\n"
                                        "OK F-INJ-12 runtime-pids\n"},
-            "generate": {"stdout": json.dumps({name: {"generated": name} for name in (
-                "freeze.json", "price-table.json", "issues.json", "signoffs.json",
-                "preflight-20261030T000000Z.json", "fake-bundle.json")})}})
+            # R105-F10：F-INJ-12 先安裝凍結，cohort claim 綁定其 digest 並對應第一個登記 issue。
+            "generate": {"stdout": json.dumps({
+                **{name: {"generated": name} for name in (
+                    "price-table.json", "signoffs.json",
+                    "preflight-20261030T000000Z.json", "fake-bundle.json")},
+                "freeze.json": {"generated": "freeze.json", "freeze_digest": INJ12_DIGEST},
+                "issues.json": [{"issue": {"repo": "repo", "issue": "1"}}]})}})
         self.driver = self.root / "fake-driver.py"
         self.driver.write_text(FAKE_DRIVER.replace("@STATE@", repr(str(self.root))), encoding="utf-8")
         self.ctl = self.root / "fake-thala-ctl"
@@ -1541,6 +1547,8 @@ class FaultGateInj12HostTests(unittest.TestCase):
                   "runtime": {"gates": []}}
         self.ctl_spec = {
             "exec intake open": {"rc": 0, "stdout": "OK thala 命令完成\nintake 已開放\n"},
+            "exec trial freeze install --file /etc/thala/m5-exit/freeze.json": {
+                "rc": 0, "stdout": f"OK thala 命令完成\n  OK freeze={INJ12_DIGEST} installed\n"},
             f"exec submit --file /etc/thala/m5-inject/{COHORT}.json": {
                 "rc": 0, "stdout": "OK thala 命令完成\n  {\n    \"claim\": \"m5-inj12-cohort\"\n  }\n"},
             "exec status --json": {"rc": 0, "stdout": "OK thala 命令完成\n" + "".join(
@@ -1629,14 +1637,16 @@ class FaultGateInj12HostTests(unittest.TestCase):
             "freeze": json.loads((fixtures / "freeze-template.json").read_text(encoding="utf-8")),
             "price_table": json.loads((fixtures / "price-table.json").read_text(encoding="utf-8")),
             "signoffs": json.loads((fixtures / "signoffs.json").read_text(encoding="utf-8"))})
-        # Cohort claim first (it must be active), then INJ-02 queues, then INJ-01.
+        # R105-F10：先以正式命令安裝本次測試凍結（安裝會拒絕未綁定的 open claim），再提交
+        # 綁定該凍結、對應第一個登記 issue 的 cohort claim；之後 INJ-02 排隊，INJ-01 不計入。
         ctl_calls = self.logged("ctl-calls.jsonl")
-        self.assertEqual([call["argv"] for call in ctl_calls[:3]], [
+        self.assertEqual([call["argv"] for call in ctl_calls[:4]], [
             ["exec", "intake", "open"], ["exec", "status", "--json"],
+            ["exec", "trial", "freeze", "install", "--file", "/etc/thala/m5-exit/freeze.json"],
             ["exec", "submit", "--file", f"/etc/thala/m5-inject/{COHORT}.json"]])
-        self.assertEqual(ctl_calls[2]["cohort"]["claim"], COHORT)
-        self.assertIsNone(ctl_calls[2]["cohort"]["issue"])
-        self.assertNotIn("measurement_freeze", ctl_calls[2]["cohort"]["authorization"])
+        self.assertEqual(ctl_calls[3]["cohort"]["claim"], COHORT)
+        self.assertEqual(ctl_calls[3]["cohort"]["issue"], "1")
+        self.assertEqual(ctl_calls[3]["cohort"]["authorization"]["measurement_freeze"], INJ12_DIGEST)
         self.assertTrue(all(call["container"] == name for call in ctl_calls))
         drivers = self.logged("driver-calls.jsonl")
         self.assertEqual([call["argv"][call["argv"].index("--scenario") + 1] for call in drivers],
@@ -1647,7 +1657,7 @@ class FaultGateInj12HostTests(unittest.TestCase):
             self.assertEqual(call["container"], name)
             self.assertIn("fake-bundle.json", call["bundle"])
             self.assertIn("freeze.json", call["bundle"])
-        self.assertEqual(len(self.calls_for("rm -f")), 3)
+        self.assertEqual(len(self.calls_for("rm -f")), 4)
         self.assertEqual(self.docker.live(), {})
         self.assertEqual(self.docker.volumes(), [])
         self.assertFalse(Path(drivers[0]["root"]).exists())

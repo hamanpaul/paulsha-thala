@@ -3197,6 +3197,19 @@ def _provider_config(config):
     config['harness_executables']['pi'] = '/claim/m5-inj/pi'
     config['concurrency_limits'] = {'global':2, 'default_per_subscription':2,
                                   'per_subscription':{}, 'per_provider':{}}
+    # R105-F10：pi profile 的共享預算與 Vertex 假環境改由 fixture 包絡推導（F10 前寫死
+    # google-vertex 10000）。image 預設只帶 anthropic 預算，缺額的 profile 在派工交易回
+    # BudgetExhausted 而被靜默略過。
+    template = json.loads((Path(__file__).with_name('fixtures') / 'm5-fault-gate'
+                           / 'freeze-template.json').read_text(encoding='utf-8'))
+    limits = config.setdefault('api_budget_limits', {})
+    for row in template['envelope']['per_harness']:
+        if row['harness'] == 'pi' and row.get('profile'):
+            limits.setdefault(row['profile'], row['limit']['value'])
+    for profile in config['api_profiles']:
+        if profile.get('endpoint') == 'google_vertex' and not profile.get('provider_env'):
+            profile['provider_env'] = {'GOOGLE_CLOUD_PROJECT': 'm5-fake',
+                                       'GOOGLE_CLOUD_LOCATION': 'global'}
 
 
 def _configure_injection_runtime(config, scenario):

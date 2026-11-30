@@ -1317,6 +1317,27 @@ class _Inj12Run(_Run):
         self.binds = ["--mount", f"type=bind,src={self.config_dir},dst=/etc/thala,readonly"]
         self.ctl_env = dict(env, THALA_CONTAINER=self.name, THALA_HOST_ROOT=str(self.host_root))
 
+    def write_default_daemon(self, image_id: str) -> None:
+        """R105-F10：沿用 image 預設設定，只讓 capability_tiers 與 fixture 量測名單同源（J14 精確比對）。
+
+        原本沒有 daemon.json 時 thala-init／thala-ctl 回退 image 預設；寫入的內容除 tier 表外完全相同。"""
+        name = self.name + "-default-config"
+        self.containers.append(name)
+        result = self.dock("run", "--rm", "--name", name, "--network", "none", "--cap-drop=ALL",
+                           "--entrypoint", "cat", image_id, IMAGE_DEFAULT_CONFIG)
+        self.check(result, "讀取 image 預設設定")
+        try:
+            config = json.loads(result.stdout)
+        except ValueError:
+            return  # 單元測試的 docker 替身不回設定內容：沿用原本「無 daemon.json 回退 image 預設」。
+        try:
+            align_capability_tiers(config)
+        except (KeyError, TypeError):
+            raise _Failure("image 預設設定無法改寫") from None
+        path = self.config_dir / "daemon.json"
+        path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o644)
+
     def drive(self, release_id: str, test_id: str, tree: str, pack: bytes) -> str:
         self.initialize(release_id)
         prepare_name = self.name + "-prepare"
@@ -1328,6 +1349,7 @@ class _Inj12Run(_Run):
                               "--entrypoint", "python3", release_id, "-I", "-c", self.source,
                               "prepare", "--case", self.case, "--tree", tree, stdin=pack),
                     "prepare", "準備受管 repo")
+        self.write_default_daemon(release_id)
         self.write_bundle(self.generate(test_id))
         self.boot(release_id)
         self.wait("core-ready")
@@ -1377,6 +1399,11 @@ class _Inj12Run(_Run):
             path = target / name
             path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             path.chmod(0o644)
+        # 只有 F-INJ-12 的 cohort 提交用到；單元測試的替身凍結包可能沒有這兩項。
+        freeze = bundle.get("freeze.json") if isinstance(bundle.get("freeze.json"), dict) else {}
+        issues = bundle.get("issues.json") if isinstance(bundle.get("issues.json"), list) else []
+        self.bundle_freeze_digest = freeze.get("freeze_digest")
+        self.bundle_first_issue = (issues[0].get("issue") or {}).get("issue") if issues else None
 
     def ctl(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([str(THALA_CTL), *args], env=self.ctl_env, text=True, capture_output=True,
@@ -1458,8 +1485,20 @@ class _Inj12Run(_Run):
         directory = self.config_dir / "m5-inject"
         directory.mkdir()
         directory.chmod(0o755)
+        # R105-F10：凍結安裝會拒絕最新授權未綁定新凍結的 open claim。先以正式命令安裝本次測試
+        # 凍結，再提交綁定它的 cohort claim；driver 看到相同 digest 的 active 凍結就不再安裝。
+        result = self.ctl("exec", "trial", "freeze", "install", "--file", "/etc/thala/m5-exit/freeze.json")
+        if result.returncode or not result.stdout.startswith(OK_HEADING + "\n"):
+            print(result.stdout + result.stderr, end="", file=sys.stderr, flush=True)
+            raise _Failure("測試凍結安裝失敗")
+        claim = _fixture("cohort-claim.json")
+        if not self.bundle_freeze_digest or not self.bundle_first_issue:
+            raise _Failure("測試凍結包缺少 freeze_digest 或登記 issue")
+        claim["authorization"]["measurement_freeze"] = self.bundle_freeze_digest
+        # 凍結生效後，cohort 提交要依登記順序對應第一個登記 issue（validate_submit_m5）。
+        claim["issue"] = self.bundle_first_issue
         path = directory / f"{COHORT_CLAIM}.json"
-        path.write_text(json.dumps(_fixture("cohort-claim.json"), ensure_ascii=False, indent=2) + "\n",
+        path.write_text(json.dumps(claim, ensure_ascii=False, indent=2) + "\n",
                         encoding="utf-8")
         path.chmod(0o644)
         result = self.ctl("exec", "submit", "--file", f"/etc/thala/m5-inject/{COHORT_CLAIM}.json")

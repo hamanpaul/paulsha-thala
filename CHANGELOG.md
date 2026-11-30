@@ -8,6 +8,7 @@
 
 - M5 R105-F10 夾具補齊合法量測輸入、tier 與授權凍結綁定，保留歷史授權／負例語意；修正 Linux／Windows 測試 clippy；撤回範圍外的 sync-creds pi 金鑰形狀檢查（M4 測試維持原樣，符合 F-CHD12）；s11_12 copilot wrapper 測試改由子程序寫入執行檔，消除多執行緒 fork 造成的 ETXTBSY 偶發。
 - M5 R105-F10 docker 測試的量測名單與 daemon 設定同源：fault-gate 夾具（route_version=no_copilot）的量測名單移除誤加的 copilot；注入與 fault gate 測試容器的 capability_tiers 只保留夾具名單內的模型；fake 凍結產生器改讀測試容器實際載入的 daemon.json。
+- M5 R105-F10 docker 注入測試配合凍結規則：注入 driver 依 fixture 包絡補回 pi profile 共享預算與 Vertex 假環境（缺額會在派工交易回 BudgetExhausted 而被靜默略過）；F-INJ-12 改為先以正式命令安裝測試凍結，再提交綁定該凍結、對應第一個登記 issue 的 cohort claim，並以 tier 同源的 daemon.json 開機。
 
 - M5 R105-F10：量測角色、tier 與必要路由改由完整凍結輸入提供，授權修訂／launch／J13／J14／報表共用資料；支援 pi Anthropic Haiku／Sonnet 首次換模，保留歷史 digest 與 J23 相容熱升級，明訂舊 JEV worker 更新前提。
 

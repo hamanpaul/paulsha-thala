@@ -1892,6 +1892,21 @@
         "source": "ruling",
         "locator": "authorized_by=編排者 2026-11-21 P13 完整 gate 回歸修正；docs/m5-spec.md P13 完整 gate 回歸修正與 F-CHD12 登記；WP14d 正常 image rollback 保留最新 DB、不需 --accept-loss，保留 doctor／首行／不開派斷言；P13 G6 introducing commit fc6611d1060db85968b1339697536d68abd7b6a2；collection=[[[[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]],[[[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/wp14d_r9_scripts.rs\",\"inner\",\"\",[\"#![cfg(unix)]\"]]]]]"
       }
+    },
+    {
+      "path": "crates/thala-daemon/tests/release.rs",
+      "unit": "host::s17c_9_restore_backup_host_refuses_running_container_before_run",
+      "candidate_path": "crates/thala-daemon/tests/release.rs",
+      "candidate_unit": "host::s17c_9_restore_backup_host_refuses_running_container_before_run",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=m5-owner-R51 2026-11-16 cohort issue #7；WP11；introducing_commit=c5e3531b9dd58cd043a6029e792ca06c5767fa7f；restore-backup 結論與提示改寫到 stdout，s17c_9 host 測試改查 stdout 首行 REFUSED，其他斷言（退出碼 3、未執行 docker run）不變；collection=[[[[\"crates/thala-daemon/tests/release.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/release.rs\",\"mod\",\"host\",[\"#[cfg(unix)]\"]]]],[[[\"crates/thala-daemon/tests/release.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/release.rs\",\"mod\",\"host\",[\"#[cfg(unix)]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17c_9_restore_backup_host_refuses_running_container_before_run ( ) { let dir = tempfile : : tempdir ( ) . unwrap ( ) ; let docker = dir . path ( ) . join ( \"docker\" ) ; fs : : write ( & docker , \"#!/bin/sh\\ncase \\\"$1\\\" in inspect) echo true;; *) exit 99;; esac\\n\" , ) . unwrap ( ) ; fs : : set_permissions ( & docker , fs : : Permissions : : from_mode ( 0o755 ) ) . unwrap ( ) ; let output = Command : : new ( \"/bin/bash\" ) . arg ( concat ! ( env ! ( \"CARGO_MANIFEST_DIR\" ) , \"/../../scripts/container/thala-ctl.d/restore-backup.sh\" ) ) . args ( [ \"fixture.sqlite\" , \"--accept-loss\" ] ) . env ( \"PATH\" , dir . path ( ) ) . env_remove ( \"THALA_HOST_ENV\" ) . output ( ) . unwrap ( ) ; assert_eq ! ( output . status . code ( ) , Some ( 3 ) ) ; assert ! ( String : : from_utf8_lossy ( & output . stderr ) . starts_with ( \"REFUSED\" ) ) ; }",
+      "after_tokens": "# [ test ] fn s17c_9_restore_backup_host_refuses_running_container_before_run ( ) { let dir = tempfile : : tempdir ( ) . unwrap ( ) ; let docker = dir . path ( ) . join ( \"docker\" ) ; fs : : write ( & docker , \"#!/bin/sh\\ncase \\\"$1\\\" in inspect) echo true;; *) exit 99;; esac\\n\" , ) . unwrap ( ) ; fs : : set_permissions ( & docker , fs : : Permissions : : from_mode ( 0o755 ) ) . unwrap ( ) ; let output = Command : : new ( \"/bin/bash\" ) . arg ( concat ! ( env ! ( \"CARGO_MANIFEST_DIR\" ) , \"/../../scripts/container/thala-ctl.d/restore-backup.sh\" ) ) . args ( [ \"fixture.sqlite\" , \"--accept-loss\" ] ) . env ( \"PATH\" , dir . path ( ) ) . env_remove ( \"THALA_HOST_ENV\" ) . output ( ) . unwrap ( ) ; assert_eq ! ( output . status . code ( ) , Some ( 3 ) ) ; assert ! ( String : : from_utf8_lossy ( & output . stdout ) . starts_with ( \"REFUSED\" ) ) ; }"
     }
   ],
   "pending_owner_review": [

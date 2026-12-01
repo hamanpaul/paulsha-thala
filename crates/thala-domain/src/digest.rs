@@ -99,6 +99,35 @@ mod tests {
     }
 
     #[test]
+    fn canonical_json_sorts_nested_keys_and_preserves_array_order() {
+        // Same logical content, object keys written in a different order at every level.
+        let keys_reordered: serde_json::Value =
+            serde_json::from_str(r#"{"b":{"y":{"d":4,"c":3},"x":1},"a":[{"n":2,"m":1},{"p":3}]}"#)
+                .unwrap();
+        let keys_sorted: serde_json::Value =
+            serde_json::from_str(r#"{"a":[{"m":1,"n":2},{"p":3}],"b":{"x":1,"y":{"c":3,"d":4}}}"#)
+                .unwrap();
+        // Same content as above with the two array elements swapped.
+        let elements_swapped: serde_json::Value =
+            serde_json::from_str(r#"{"a":[{"p":3},{"m":1,"n":2}],"b":{"x":1,"y":{"c":3,"d":4}}}"#)
+                .unwrap();
+
+        let expected = br#"{"a":[{"m":1,"n":2},{"p":3}],"b":{"x":1,"y":{"c":3,"d":4}}}"#;
+        let swapped_expected = br#"{"a":[{"p":3},{"m":1,"n":2}],"b":{"x":1,"y":{"c":3,"d":4}}}"#;
+
+        assert_eq!(canonical_json(&keys_reordered), expected);
+        assert_eq!(canonical_json(&keys_sorted), expected);
+        assert_eq!(canonical_json(&elements_swapped), swapped_expected);
+
+        let expected_digest = Digest(Sha256::digest(expected).into());
+        let swapped_digest = Digest(Sha256::digest(swapped_expected).into());
+        assert_eq!(Digest::of(&keys_reordered), expected_digest);
+        assert_eq!(Digest::of(&keys_sorted), expected_digest);
+        assert_eq!(Digest::of(&elements_swapped), swapped_digest);
+        assert_ne!(expected_digest, swapped_digest);
+    }
+
+    #[test]
     fn canonical_json_preserves_newline_bytes_in_string_values() {
         let lf = "first\nsecond";
         let crlf = "first\r\nsecond";

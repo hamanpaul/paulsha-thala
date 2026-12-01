@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- `thala-ctl restore-backup` 首行結論保留具體原因：結論與提示改寫到 stdout，非法備份檔名為 `FAILED`（退出碼 2）、容器執行中與缺少 `THALA_IMAGE` 為 `REFUSED`（退出碼 3）、還原失敗為 `FAILED` 並附 docker run 退出碼（退出碼 4）。
 - M5 R105-F11 F10 binary 遇到 F10 之前的舊格式生效凍結（沒有內嵌量測輸入）時，launch gate 關閉、不判定試跑暫停、限流期限仍依舊凍結的包絡門檻計算，不再讓 Core tick 與 daemon 迴圈整體失敗；v7 生效中 upgrade-image 的 rc-subset 因此可以通過（維持 R101-F2 的切換順序）。
 - M5 R105-F10 夾具補齊合法量測輸入、tier 與授權凍結綁定，保留歷史授權／負例語意；修正 Linux／Windows 測試 clippy；撤回範圍外的 sync-creds pi 金鑰形狀檢查（M4 測試維持原樣，符合 F-CHD12）；s11_12 copilot wrapper 測試改由子程序寫入執行檔，消除多執行緒 fork 造成的 ETXTBSY 偶發。
 - M5 R105-F10 docker 測試的量測名單與 daemon 設定同源：fault-gate 夾具（route_version=no_copilot）的量測名單移除誤加的 copilot；注入與 fault gate 測試容器的 capability_tiers 只保留夾具名單內的模型；fake 凍結產生器改讀測試容器實際載入的 daemon.json。

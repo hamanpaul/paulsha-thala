@@ -1,0 +1,1 @@
+SQLite 寫鎖等待逾時改回可辨識的 `StoreError::WriteLockTimeout { waited_ms, stalled }`（無進度期限或總上限先到，`stalled` 區分兩者）；CLI 對此變體顯示「資料庫忙碌（等待寫鎖逾時），請稍後重試」並退出 4，供使用者稍後重試。其他 busy／locked 錯誤維持原樣，既有 busy 重試分類（`is_busy_or_locked`）對此變體仍視為暫時性競爭。

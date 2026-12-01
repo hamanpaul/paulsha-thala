@@ -217,6 +217,8 @@ pub(crate) enum CliError {
         pending_git_operations: Vec<String>,
     },
     Store,
+    /// 等待 SQLite 寫鎖逾時；暫時性競爭，請稍後重試。
+    StoreBusy,
     Io,
     /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
     /// printed on stderr so a failing run can be diagnosed from its output alone.
@@ -242,7 +244,11 @@ impl CliError {
             Self::Input(_) => 2,
             Self::Rejected(_) => 3,
             Self::DrainTimeout { .. } => 5,
-            Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
+            Self::Store
+            | Self::StoreBusy
+            | Self::Io
+            | Self::IoAt { .. }
+            | Self::DiscoveryUnavailable { .. } => 4,
             Self::Health { code, .. } => *code,
         }
     }
@@ -253,6 +259,7 @@ impl CliError {
             Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
+            Self::StoreBusy => "資料庫忙碌（等待寫鎖逾時），請稍後重試",
             Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
             Self::DiscoveryUnavailable { .. } => "盤點環境不可用",
         }
@@ -2409,6 +2416,7 @@ fn map_business_write_error(error: thala_store::connection::StoreError) -> CliEr
             CliError::Rejected("維護中")
         }
         thala_store::connection::StoreError::IntakeClosed => CliError::Rejected("目前不收新 claim"),
+        thala_store::connection::StoreError::WriteLockTimeout { .. } => CliError::StoreBusy,
         _ => CliError::Store,
     }
 }
@@ -2576,6 +2584,17 @@ mod wp13_render_tests {
             "invalid fixture".into(),
         ));
         assert_eq!(invalid.exit_code(), 4);
+    }
+
+    #[test]
+    fn write_lock_timeout_is_reported_as_retryable_busy_with_exit_four() {
+        let timeout =
+            map_business_write_error(thala_store::connection::StoreError::WriteLockTimeout {
+                waited_ms: 50,
+                stalled: true,
+            });
+        assert_eq!(timeout.exit_code(), 4);
+        assert_eq!(timeout.message(), "資料庫忙碌（等待寫鎖逾時），請稍後重試");
     }
 
     #[test]

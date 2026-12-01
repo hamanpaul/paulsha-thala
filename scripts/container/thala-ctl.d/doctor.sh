@@ -6,8 +6,19 @@ thala_ctl_doctor() {
   if (($# > 0)); then
     thala_ctl_usage "doctor 不接受參數"
   fi
-  thala_ctl_disk_guard_check
-  local doctor_out="" status=0 df_out="" path free lines=""
+  local doctor_out="" status=0 df_out="" path free lines="" guard_out="" guard_status=0
+  guard_out="$(thala_ctl_disk_guard_check)" || guard_status=$?
+  if (( guard_status != 0 )); then
+    printf '%s\n' "$guard_out"
+    if [[ "$guard_out" == "FAILED 無法取得路徑可用空間："* ]]; then
+      while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        free="$(thala_ctl_disk_free_or_unknown "$path")"
+        printf 'path=%s avail=%s\n' "$path" "$free"
+      done < <(thala_ctl_disk_paths)
+    fi
+    exit "$guard_status"
+  fi
   doctor_out="$(thala_ctl_exec_mapped doctor)" || status=$?
   if (( status != 0 )); then
     printf '%s\n' "$doctor_out"

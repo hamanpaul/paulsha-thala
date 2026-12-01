@@ -1,15 +1,30 @@
+# 量不到的路徑回傳 unknown。thala_disk_free_bytes 失敗時會在子 shell 內 exit 4，
+# 若直接 command substitution 會被外層 set -e 吞掉，因此這裡先轉成判定值。
+thala_ctl_disk_free_or_unknown() {
+  local free=""
+  if free="$(thala_disk_free_bytes "$1")" && [[ "$free" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$free"
+  else
+    printf 'unknown\n'
+  fi
+}
+
 thala_ctl_disk_guard_check() {
-  local critical hysteresis path free low=0 recovered=1
+  local critical hysteresis path free unknown="" low=0 recovered=1
   critical="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_CRITICAL_GIB:-100}")" || thala_ctl_usage "磁碟門檻無效"
   hysteresis="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_HYSTERESIS_GIB:-20}")" || thala_ctl_usage "磁碟滯後無效"
   local -a paths=()
   while IFS= read -r path; do
     [[ -n "$path" ]] && paths+=("$path")
   done < <(thala_ctl_disk_paths)
-  local -a frees=()
   for path in "${paths[@]+"${paths[@]}"}"; do
-    free="$(thala_disk_free_bytes "$path")"
-    frees+=("$free")
+    free="$(thala_ctl_disk_free_or_unknown "$path")"
+    if [[ "$free" == unknown ]]; then
+      [[ -n "$unknown" ]] || unknown="$path"
+      low=1
+      recovered=0
+      continue
+    fi
     if (( free < critical )); then
       low=1
       recovered=0
@@ -18,6 +33,12 @@ thala_ctl_disk_guard_check() {
       recovered=0
     fi
   done
+  if [[ -n "$unknown" ]]; then
+    if thala_ctl_container_running; then
+      thala_ctl_exec_raw drain --reason host-disk >/dev/null || true
+    fi
+    thala_ctl_failed "無法取得路徑可用空間：$unknown"
+  fi
   if (( low )); then
     if thala_ctl_container_running; then
       thala_ctl_exec_raw drain --reason host-disk >/dev/null || true

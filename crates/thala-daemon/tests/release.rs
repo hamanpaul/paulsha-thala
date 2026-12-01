@@ -2880,7 +2880,7 @@ mod host {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(3));
-        assert!(String::from_utf8_lossy(&output.stderr).starts_with("REFUSED"));
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("REFUSED"));
     }
 }
 

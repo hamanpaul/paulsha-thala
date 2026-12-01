@@ -986,20 +986,14 @@ mod immediate_retry_tests {
             },
         );
 
-        let error = result.expect_err("writer deadline should return the SQLite busy error");
+        let error = result.expect_err("writer deadline should return the write-lock timeout");
         assert!(
             !operation_ran.get(),
             "transaction body must not run without a lock"
         );
         assert!(matches!(
             error,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
-                    ..
-                },
-                _
-            ))
+            StoreError::WriteLockTimeout { stalled: true, .. }
         ));
         holder
             .execute_batch("ROLLBACK")
@@ -1208,13 +1202,7 @@ mod immediate_retry_tests {
             result.expect_err("the total wait is capped even while other connections commit");
         assert!(matches!(
             error,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
-                    ..
-                },
-                _
-            ))
+            StoreError::WriteLockTimeout { stalled: false, .. }
         ));
         assert!(
             elapsed < Duration::from_secs(10),

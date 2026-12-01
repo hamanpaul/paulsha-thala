@@ -110,5 +110,19 @@
     "subject_ref": "hamanpaul/paulsha-thala#44",
     "note": "T1 v7 cohort #44（t1-cohort-44-v7）撤回：已通過 unit／integration／hygiene gate 與 review，但 merge queue 隊首被已撤回的 #14 永久佔住（Thala 對已結案 claim 不送 ClaimClosed、無整理指令），無法合併。依 owner 2026-11-25 裁決撤回，X7 計為失敗；Thala 缺陷列出關報告與 M6。",
     "signed_date": "2026-11-25"
+  },
+  {
+    "signoff_id": "so-17",
+    "subject": "lane_open",
+    "subject_ref": "coverage-s9-v8",
+    "note": "T1 v8 coverage lane 核准；RC 與完整 freeze_digest 依本次 owner 親簽 commit。根 claim：t1-coverage-s9-review-v8、t1-coverage-copilot-v8、t1-coverage-argon-v8；上限 8，不計入 cohort。copilot flash 僅供 F-ISO8／F-EGR9 路由證據。so-1～so-16 原列保留。",
+    "signed_date": "2026-11-26"
+  },
+  {
+    "signoff_id": "so-18",
+    "subject": "measurement_routes",
+    "subject_ref": "69f849ed7054a5d2c3c5dfaf4b8ea78b70743d79ea17e9ae632a263c952ea710",
+    "note": "DRAFT F10：owner 批准角色、tier、必要路由及共同底層 Sonnet 限制；先同 digest J13，後本人作者核對，再 J14；本列尚未親簽。",
+    "signed_date": "2026-11-29"
   }
 ]

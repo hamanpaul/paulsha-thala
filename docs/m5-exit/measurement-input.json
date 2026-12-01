@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "tier_set": {
+    "revision": "m5-f10-owner-20261129-draft",
+    "entries": [
+      {
+        "agent_model": {
+          "harness": "claude",
+          "model": "claude-haiku-5-5"
+        },
+        "evidence_revision": "m5-f10-owner-20261129-draft",
+        "evidence_source": "owner_assignment",
+        "tier": "tier1"
+      },
+      {
+        "agent_model": {
+          "harness": "copilot",
+          "model": "mai-code-1.1-flash"
+        },
+        "evidence_revision": "m5-f10-owner-20261129-draft",
+        "evidence_source": "owner_assignment",
+        "tier": "tier1"
+      },
+      {
+        "agent_model": {
+          "harness": "pi",
+          "model": "claude-haiku-5-5"
+        },
+        "evidence_revision": "m5-f10-owner-20261129-draft",
+        "evidence_source": "owner_assignment",
+        "tier": "tier1"
+      },
+      {
+        "agent_model": {
+          "harness": "claude",
+          "model": "claude-sonnet-5-5"
+        },
+        "evidence_revision": "m5-f10-owner-20261129-draft",
+        "evidence_source": "owner_assignment",
+        "tier": "tier3"
+      },
+      {
+        "agent_model": {
+          "harness": "pi",
+          "model": "claude-sonnet-5-5"
+        },
+        "evidence_revision": "m5-f10-owner-20261129-draft",
+        "evidence_source": "owner_assignment",
+        "tier": "tier3"
+      }
+    ]
+  },
+  "planners": [
+    {
+      "harness": "claude",
+      "model": "claude-haiku-5-5"
+    },
+    {
+      "harness": "claude",
+      "model": "claude-sonnet-5-5"
+    }
+  ],
+  "builders": [
+    {
+      "harness": "claude",
+      "model": "claude-haiku-5-5"
+    },
+    {
+      "harness": "copilot",
+      "model": "mai-code-1.1-flash"
+    },
+    {
+      "harness": "pi",
+      "model": "claude-haiku-5-5"
+    }
+  ],
+  "reviewers": [
+    {
+      "harness": "claude",
+      "model": "claude-sonnet-5-5"
+    },
+    {
+      "harness": "pi",
+      "model": "claude-sonnet-5-5"
+    }
+  ],
+  "required_routes": [
+    {
+      "harness": "claude",
+      "model": "claude-haiku-5-5"
+    },
+    {
+      "harness": "claude",
+      "model": "claude-sonnet-5-5"
+    },
+    {
+      "harness": "copilot",
+      "model": "mai-code-1.1-flash"
+    },
+    {
+      "harness": "pi",
+      "model": "claude-haiku-5-5"
+    },
+    {
+      "harness": "pi",
+      "model": "claude-sonnet-5-5"
+    }
+  ]
+}

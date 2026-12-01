@@ -1,6 +1,6 @@
 {
-  "revision": "m5-price-1",
-  "effective_date": "2026-11-16",
+  "revision": "m5-price-f10-20261129",
+  "effective_date": "2026-11-29",
   "currency": "USD",
   "entries": [
     {
@@ -8,10 +8,10 @@
         "harness": "claude",
         "model": "claude-haiku-5-5"
       },
-      "input_micros_per_mtok": 100000,
-      "output_micros_per_mtok": 500000,
-      "cache_read_micros_per_mtok": 10000,
-      "cache_write_micros_per_mtok": 125000,
+      "input_micros_per_mtok": 500000,
+      "output_micros_per_mtok": 2500000,
+      "cache_read_micros_per_mtok": 50000,
+      "cache_write_micros_per_mtok": 1000000,
       "per_request_micros": null
     },
     {
@@ -21,19 +21,8 @@
       },
       "input_micros_per_mtok": 2000000,
       "output_micros_per_mtok": 10000000,
-      "cache_read_micros_per_mtok": 200000,
-      "cache_write_micros_per_mtok": 2500000,
-      "per_request_micros": null
-    },
-    {
-      "agent_model": {
-        "harness": "pi",
-        "model": "gemini-4-argon"
-      },
-      "input_micros_per_mtok": 2000000,
-      "output_micros_per_mtok": 10000000,
       "cache_read_micros_per_mtok": 100000,
-      "cache_write_micros_per_mtok": 2000000,
+      "cache_write_micros_per_mtok": 4000000,
       "per_request_micros": null
     },
     {
@@ -67,6 +56,28 @@
       "output_micros_per_mtok": 0,
       "cache_read_micros_per_mtok": 0,
       "cache_write_micros_per_mtok": 0,
+      "per_request_micros": null
+    },
+    {
+      "agent_model": {
+        "harness": "pi",
+        "model": "claude-haiku-5-5"
+      },
+      "input_micros_per_mtok": 500000,
+      "output_micros_per_mtok": 2500000,
+      "cache_read_micros_per_mtok": 50000,
+      "cache_write_micros_per_mtok": 1000000,
+      "per_request_micros": null
+    },
+    {
+      "agent_model": {
+        "harness": "pi",
+        "model": "claude-sonnet-5-5"
+      },
+      "input_micros_per_mtok": 2000000,
+      "output_micros_per_mtok": 10000000,
+      "cache_read_micros_per_mtok": 100000,
+      "cache_write_micros_per_mtok": 4000000,
       "per_request_micros": null
     }
   ]

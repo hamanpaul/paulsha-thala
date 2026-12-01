@@ -1,14 +1,14 @@
 {
-  "freeze_digest": "3f9b111ecc094af9cdc854463624280a703753d8525cfb330d2326596b3beacd",
+  "freeze_digest": "69f849ed7054a5d2c3c5dfaf4b8ea78b70743d79ea17e9ae632a263c952ea710",
   "schema_version": 1,
   "source_repo": "hamanpaul/paulsha-thala",
-  "rc_build_id": "c989ee6411bbc6eb6afc2e859887b7697de689da2b9451fe75a0eafe054d93ad",
+  "rc_build_id": "078aa66d2471c55e0ab8294ffe86e91d7b20f2881c0428956ac8c3ee0421b323",
   "target_repo": "hamanpaul/paulsha-thala",
   "trial_branch": "m5-trial",
   "inject_branch": "m5-inject",
   "evidence_branch": "m5-evidence",
-  "base_commit": "3f074cedf59f43f958c06974676523bca9f94df1",
-  "issue_registry_digest": "caa5f5e2722a55c6b9aebb78488507cbcdb6f1c7af823393828781a70238c46e",
+  "base_commit": "5481002c2770248dd7ac4e76caca37b4d5222903",
+  "issue_registry_digest": "3e4dda804fbe44dae86632313d3066399a43acdad7aa3126b47c64412d8b1e00",
   "taxonomy_revision": "m5-taxonomy-1",
   "counted_kinds": [
     "manual_retry",
@@ -35,12 +35,12 @@
   "parallel_window_secs": 1800,
   "parallel_min_active_claims": 3,
   "parallel_gap_tolerance_secs": 300,
-  "price_table_digest": "f10be46f3a7d5e7a68c149d54dceba87888dec839e5d0f824fa3a3dfd2a651ea",
+  "price_table_digest": "17a6d9c42aac297a1cd9f8cf8b509f71f8dfea5b67c8359b350a1a64d26ee527",
   "control_group_schema_revision": "m5-control-1",
   "size_rule_revision": "m5-size-1",
   "route_version": "full",
-  "tier_set_revision": "m5-owner-63",
-  "tier_set_digest": "71503b2a807bfc4e1a453ee2e0490581ee6d914fa7c7191f8bc9c1fd55302ee7",
+  "tier_set_revision": "m5-f10-owner-20261129-draft",
+  "tier_set_digest": "48285cf6d54d88cbdb399466a9e6e57f66143aa177ba9e25d0a173450aed255e",
   "command_map": [
     {
       "command": "exec submit",
@@ -367,6 +367,15 @@
       "command": "m5 egress-capture chain-resume",
       "flag_names": [],
       "kinds": []
+    },
+    {
+      "command": "exec submit",
+      "flag_names": [
+        "--revise-authorization"
+      ],
+      "kinds": [
+        "manual_retry"
+      ]
     }
   ],
   "envelope": {
@@ -379,17 +388,17 @@
           "unit": "weekly_quota_basis_points",
           "value": 16000
         },
-        "share_basis_points": 9489
+        "share_basis_points": 8772
       },
       {
         "harness": "pi",
-        "model": "gemini-4-argon",
-        "profile": "google-vertex",
+        "model": null,
+        "profile": "anthropic",
         "limit": {
           "unit": "kilo_tokens",
           "value": 163168
         },
-        "share_basis_points": 455
+        "share_basis_points": 702
       },
       {
         "harness": "copilot",
@@ -399,15 +408,15 @@
           "unit": "requests",
           "value": 1500
         },
-        "share_basis_points": 57
+        "share_basis_points": 527
       }
     ],
     "tokens_per_job_p90": 12509516,
     "tokens_per_job_p90_by_route": {
       "claude:claude-haiku-5-5": 12509516,
       "claude:claude-sonnet-5-5": 6996817,
-      "codex:gpt-6-luna": 36706185,
-      "pi:gemini-4-argon": 6516195
+      "pi:claude-haiku-5-5": 12509516,
+      "pi:claude-sonnet-5-5": 12509516
     },
     "claude_kilo_tokens_per_basis_point": [
       [
@@ -453,5 +462,114 @@
     "total_budget_units": 90,
     "max_children": 4
   },
-  "judgment_outbound_revision": "m5-outbound-1"
+  "judgment_outbound_revision": "m5-outbound-1",
+  "measurement_input": {
+    "schema_version": 1,
+    "tier_set": {
+      "revision": "m5-f10-owner-20261129-draft",
+      "entries": [
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-haiku-5-5"
+          },
+          "tier": "tier1",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-f10-owner-20261129-draft"
+        },
+        {
+          "agent_model": {
+            "harness": "copilot",
+            "model": "mai-code-1.1-flash"
+          },
+          "tier": "tier1",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-f10-owner-20261129-draft"
+        },
+        {
+          "agent_model": {
+            "harness": "pi",
+            "model": "claude-haiku-5-5"
+          },
+          "tier": "tier1",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-f10-owner-20261129-draft"
+        },
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-sonnet-5-5"
+          },
+          "tier": "tier3",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-f10-owner-20261129-draft"
+        },
+        {
+          "agent_model": {
+            "harness": "pi",
+            "model": "claude-sonnet-5-5"
+          },
+          "tier": "tier3",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-f10-owner-20261129-draft"
+        }
+      ]
+    },
+    "planners": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "builders": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "copilot",
+        "model": "mai-code-1.1-flash"
+      },
+      {
+        "harness": "pi",
+        "model": "claude-haiku-5-5"
+      }
+    ],
+    "reviewers": [
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      },
+      {
+        "harness": "pi",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "required_routes": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      },
+      {
+        "harness": "copilot",
+        "model": "mai-code-1.1-flash"
+      },
+      {
+        "harness": "pi",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "pi",
+        "model": "claude-sonnet-5-5"
+      }
+    ]
+  }
 }

@@ -124,5 +124,12 @@
     "subject_ref": "69f849ed7054a5d2c3c5dfaf4b8ea78b70743d79ea17e9ae632a263c952ea710",
     "note": "DRAFT F10：owner 批准角色、tier、必要路由及共同底層 Sonnet 限制；先同 digest J13，後本人作者核對，再 J14；本列尚未親簽。",
     "signed_date": "2026-11-29"
+  },
+  {
+    "signoff_id": "so-19",
+    "subject": "withdrawal",
+    "subject_ref": "hamanpaul/paulsha-thala#13",
+    "note": "T1 v8 cohort #13（t1-cohort-13-v8）撤回：RC 基線缺陷——docker/tests/fixtures/m5-fault-gate/recovery.py 的 git() 繼承 job 環境的 GIT_OBJECT_DIRECTORY／GIT_ALTERNATE_OBJECT_DIRECTORIES，使範圍外的 m5_fault_gate_regressions_pass 間歇失敗；builder 越界修 fixture 被 review 退回、revert 後樹回到已失敗的 candidate，不再產生新 candidate；owner 破例 D3（授權 v2，retry 4→8）後仍耗盡，owner 12-01 裁決撤回（cancel op 1796134267041-0，takeover）。v7 的 so-15／so-16 不抵此列。",
+    "signed_date": "2026-12-02"
   }
 ]

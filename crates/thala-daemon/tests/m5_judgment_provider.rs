@@ -615,7 +615,11 @@ fn m5_jpv5_provider_contract_suite_jev_and_fake() {
                 Behavior::ProxyRefused => "printf '\\n127.0.0.1:43210 403 000'",
                 Behavior::NotQualified => unreachable!(),
             };
-            let curl_path = write_fake_curl(&case_dir, script_body);
+            // 真的 curl 會先從 stdin 讀完設定（金鑰標頭）。fake 若不讀就結束，port 寫標頭時
+            // 可能已經沒有讀端而得到 EPIPE，呼叫被記成 TransportError——在 CPU 少的機器上
+            // 子程序常先跑完。所以每個 fake 先把 stdin 讀到 EOF，再輸出它要模擬的回應。
+            let script_body = format!("cat >/dev/null\n{script_body}");
+            let curl_path = write_fake_curl(&case_dir, &script_body);
             let mut record = jev_record(25);
             record.provider_id = "jev-contract".to_owned();
             Arc::new(JevJudgmentPort::for_test(

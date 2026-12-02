@@ -132,7 +132,10 @@ jobs:
           cat root-uid.list
           uid_expected=$(grep -Ec ': test$' root-uid.list || true)
           uid_daemon_list_status=0
-          "$uid_daemon_exe" --ignored --list > root-uid-daemon.list 2>&1 || uid_daemon_list_status=$?
+          # m5_iso4_daemon_loop_* 需要容器 fixture（/state、/claim 空白卷與容器的六項 capability），
+          # 由 WP14 容器驗收執行；runner 主機的 root 環境不符，列出與執行都排除它，計數仍相符。
+          uid_daemon_container_only=m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds
+          "$uid_daemon_exe" --ignored --skip "$uid_daemon_container_only" --list > root-uid-daemon.list 2>&1 || uid_daemon_list_status=$?
           cat root-uid-daemon.list
           uid_daemon_expected=$(grep -Ec ': test$' root-uid-daemon.list || true)
           trust_list_status=0
@@ -167,7 +170,7 @@ jobs:
           uid_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
           uid_daemon_status=0
-          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --skip "$uid_daemon_container_only" --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
           trust_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty --test-threads=1 > root-trust.log 2>&1 || trust_status=$?
           worktree_status=0

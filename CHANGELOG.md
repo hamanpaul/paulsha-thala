@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - CI：fault-gate 回歸夾具啟動替身行程後先等 argv[0] 就緒（`/proc/<pid>/cmdline` 在 exec 完成前短暫為空，身分檢查會間歇誤判，`m5_fault_gate_regressions_pass` 因此偶發失敗）；linux 工作加上清理 runner 磁碟的步驟（test-support 建置時連結器 SIGBUS）；出關報告 E3 補上根因更正。
+- CI 第四輪（linux test-support 與 root-mode 步驟，皆為測試夾具與 workflow，產品程式不變）：JEV 契約測試的假 curl 先讀完 stdin 再輸出（原本不讀就結束，`JevJudgmentPort` 寫金鑰標頭時偶發 EPIPE，呼叫被記成 TransportError，CPU 少的 runner 才常見）；F-JPX2 第三輪診斷的失敗訊息補上事件寫入時間、呼叫與 proxy 事件紀錄；`cred_grant` 測試夾具先建立空的 state database（store 不讓 root 建立不存在的 DB，F-COP6 root-mode 測試因此必定失敗）；root-mode 步驟的 `uid_daemon` 排除只能在 WP14 容器 fixture 執行的 `m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds`。
 - CI container：WP4a-1 F-IMG7 在主機執行 `thala-ctl preflight` 時補上拋棄式 `THALA_HOST_ROOT`（M5 起 preflight 是記入 ops 的 host 命令，ops hook 缺 host root 回 exit 4）；「Docker TCP 可連時拒絕並回 exit 3」的斷言不變，產品不變。
 - M5 CI 第二輪：image 驗收依 helper 無 build-info／marker 的協定檢查標記缺席；benign stderr fixture 避開 1 秒期限並等待完整狀態；Windows 明列 Linux 效能、UID proxy 與 bash collector 的測試限制；live Core 投影比對改在同一 SQLite snapshot 載入 runtime slot／quota／exit 事實，保留原斷言。
 

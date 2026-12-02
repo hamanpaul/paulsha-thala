@@ -4265,6 +4265,8 @@ mod tests {
             database: PathBuf,
             pending: Vec<u8>,
             errors: Arc<Mutex<Vec<String>>>,
+            // 診斷用：每筆事件實際寫進 DB 的時間，失敗訊息用它對照呼叫結束時間。
+            commits_unix_ms: Arc<Mutex<Vec<u64>>>,
         }
 
         impl StoreEventSink {
@@ -4285,8 +4287,9 @@ mod tests {
                             .map_err(|error| error.to_string())?;
                         Ok(())
                     })();
-                    if let Err(error) = result {
-                        self.errors.lock().unwrap().push(error);
+                    match result {
+                        Ok(()) => self.commits_unix_ms.lock().unwrap().push(now_unix_ms()),
+                        Err(error) => self.errors.lock().unwrap().push(error),
                     }
                 }
             }
@@ -4347,10 +4350,12 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
         let proxy_errors = Arc::new(Mutex::new(Vec::new()));
+        let event_commits = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(StoreEventSink {
             database: database.clone(),
             pending: Vec::new(),
             errors: Arc::clone(&proxy_errors),
+            commits_unix_ms: Arc::clone(&event_commits),
         }));
         let proxy_thread = std::thread::spawn(move || {
             serve_for_test(
@@ -4384,10 +4389,12 @@ mod tests {
         let mut env = worker_env(now, priced_models(), scan_context());
         env.call_clock = Arc::new(now_unix_ms);
         let mut state = WorkerState::default();
+        let mut tick_done_unix_ms = Vec::new();
 
         for attempt in 1_u32..=3 {
             env.now_unix_ms = now.saturating_add(u64::from(attempt - 1) * 60_000);
             let doctors = worker_tick(&connection, &table, &[], &mut state, &env);
+            tick_done_unix_ms.push(now_unix_ms());
             let event_deadline = std::time::Instant::now() + Duration::from_secs(2);
             while thala_store::facts::load_judgment_proxy_events(&connection)
                 .unwrap()
@@ -4415,7 +4422,11 @@ mod tests {
                             && entry.detail.contains("PeerUnresolved")
                             && entry.detail.contains("3 refusals")
                     }),
-                    "第三次 PeerUnresolved 應產生一小時診斷：{doctors:?}"
+                    "第三次 PeerUnresolved 應產生一小時診斷：{doctors:?}; tick_done_unix_ms={tick_done_unix_ms:?}; event_commits_unix_ms={:?}; provider calls={:?}; proxy events={:?}; errors={:?}",
+                    *event_commits.lock().unwrap(),
+                    thala_store::facts::load_judgment_provider_calls(&connection).unwrap(),
+                    thala_store::facts::load_judgment_proxy_events(&connection).unwrap(),
+                    *proxy_errors.lock().unwrap()
                 );
             }
         }

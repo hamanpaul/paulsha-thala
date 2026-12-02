@@ -763,6 +763,9 @@ mod tests {
         }))
         .unwrap();
         config.paths.state_db = root.join("state.db").display().to_string();
+        // store 不讓 root 建立不存在的 state database；root-mode 的 F-COP6 測試也用這個夾具，
+        // 所以比照 tests/common/monitor.rs 先建立空檔，再由 open_path 初始化。
+        fs::File::create_new(&config.paths.state_db).unwrap();
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
         connection

@@ -3356,7 +3356,8 @@ mod tests {
             head_commit: Some("builder-output".into()),
             head_descends_from_launch: true,
             registered_branch: None,
-            worktrees_after: BTreeSet::from([path.into()]),
+            // Match harvest's normalization of wrapper observations on Windows.
+            worktrees_after: BTreeSet::from([comparable_worktree_path(path)]),
             seed_digests_after: BTreeMap::new(),
         };
         thala_domain::agent::workspace_violation(launch, Some(&check), &registered)

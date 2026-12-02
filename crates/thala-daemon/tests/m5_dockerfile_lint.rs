@@ -568,6 +568,8 @@ fn m5_iso11_binary_no_args_exit_code_2() {
     verify_isolation_probe_binary_behavior();
 }
 
+// The generator executes a POSIX shell fixture for Linux container images.
+#[cfg_attr(windows, ignore = "requires POSIX shell executables for Linux images")]
 #[test]
 fn m5_iso11_builtin_release_includes_isolation_probe_digest() {
     verify_builtin_release_includes_isolation_probe();
@@ -578,6 +580,8 @@ fn m5_iso11_dockerfile_stages_copy_and_protect_isolation_probe() {
     verify_dockerfile_stages_for_isolation_probe();
 }
 
+// The generator executes a POSIX shell fixture for Linux container images.
+#[cfg_attr(windows, ignore = "requires POSIX shell executables for Linux images")]
 #[test]
 fn m5_iso11_image_acceptance_is_ignored_and_requires_all_images() {
     let name = "m5_iso11_image_contains_isolation_probe_0555";

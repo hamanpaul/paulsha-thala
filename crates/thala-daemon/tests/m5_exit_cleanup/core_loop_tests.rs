@@ -651,6 +651,13 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
         },
     );
     let (path, branch) = builder.unwrap();
+    // The production adapter converts Windows verbatim paths before invoking git.
+    #[cfg(windows)]
+    site.repo
+        .cli
+        .worktree_add(&path, &claim.free.commit, Some(&branch.clone().into()))
+        .unwrap();
+    #[cfg(not(windows))]
     site.repo
         .cli
         .run_with_timeout(

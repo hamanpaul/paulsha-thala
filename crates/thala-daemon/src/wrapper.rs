@@ -2037,7 +2037,7 @@ mod launch_validation_tests {
             .unwrap();
             let path = Path::new(&launch.job_home).join(".cargo/config.toml");
             let config = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(config, format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(vendor.to_str().unwrap()).unwrap()));
+            assert_eq!(config, format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(&super::path_for_environment(&vendor).unwrap()).unwrap()));
             // Repeated runner command setup keeps the same config.
             super::configure_cargo_vendor(
                 &launch,

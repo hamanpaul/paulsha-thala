@@ -174,6 +174,11 @@ fn read_json(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
+// Database access is guarded by Linux /proc/self/mountinfo and container mounts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux mountinfo for T0 database access"
+)]
 #[test]
 fn m5_t0_raw_observations_use_store_api_without_freeze_or_success_results() {
     let site = Site::new();
@@ -199,6 +204,11 @@ fn m5_t0_raw_observations_use_store_api_without_freeze_or_success_results() {
                 .contains(&json!("real_job_result"))));
 }
 
+// Database access is guarded by Linux /proc/self/mountinfo and container mounts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux mountinfo for T0 database access"
+)]
 #[test]
 fn m5_t0_seed_refuses_decisions_job_evidence_and_invalid_input_before_writes() {
     let site = Site::new();
@@ -218,6 +228,11 @@ fn m5_t0_seed_refuses_decisions_job_evidence_and_invalid_input_before_writes() {
     assert_eq!(site.read(), original);
 }
 
+// Database access is guarded by Linux /proc/self/mountinfo and container mounts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux mountinfo for T0 database access"
+)]
 #[test]
 fn m5_t0_fixture_requires_explicit_paths_and_refuses_unscoped_database() {
     let site = Site::new();
@@ -246,6 +261,11 @@ fn m5_t0_fixture_requires_explicit_paths_and_refuses_unscoped_database() {
     std::fs::remove_file(protected).unwrap();
 }
 
+// Database access is guarded by Linux /proc/self/mountinfo and container mounts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux mountinfo for T0 database access"
+)]
 #[test]
 fn m5_t0_fixture_requires_container_path_and_exact_mount_from_raw_inspect_json_via_real_argv() {
     let site = Site::new();
@@ -287,6 +307,11 @@ fn m5_t0_fixture_requires_container_path_and_exact_mount_from_raw_inspect_json_v
     }
 }
 
+// Database access is guarded by Linux /proc/self/mountinfo and container mounts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux mountinfo for T0 database access"
+)]
 #[test]
 fn m5_t0_fixture_refuses_formal_host_roots_and_nested_t0_lookalikes() {
     let site = Site::new();
@@ -314,6 +339,11 @@ fn m5_t0_fixture_refuses_formal_host_roots_and_nested_t0_lookalikes() {
     }
 }
 
+// Database access is guarded by Linux /proc/self/mountinfo and container mounts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux mountinfo for T0 database access"
+)]
 #[test]
 fn m5_t0_fixture_refuses_t0_lookalike_paths_without_explicit_safe_run_root() {
     let site = Site::new();

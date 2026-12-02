@@ -295,6 +295,8 @@ mod tests {
 
     const T0_MOUNTS: &str = "31 20 0:28 /var/lib/docker/volumes/thala-m5-t0-run-01-state/_data /state rw - ext4 /dev/mock rw\n32 20 0:29 /var/lib/docker/volumes/thala-m5-t0-run-01-git/_data /git rw - ext4 /dev/mock rw\n33 20 0:30 /var/lib/docker/volumes/thala-m5-t0-run-01-claim/_data /claim rw - ext4 /dev/mock rw\n34 20 0:31 /var/lib/docker/volumes/thala-m5-t0-run-01-releases/_data /releases rw - ext4 /dev/mock rw";
 
+    // These paths describe Linux Docker mountinfo, not native host paths.
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux Docker mount paths")]
     #[test]
     fn t0_state_mapping_requires_the_exact_inspected_mountpoint() {
         let expected = "/var/lib/docker/volumes/thala-m5-t0-run-01-state/_data";
@@ -356,6 +358,8 @@ mod tests {
         ));
     }
 
+    // These paths describe Linux Docker mountinfo, not native host paths.
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux Docker mount paths")]
     #[test]
     fn t0_container_path_aliases_and_mount_roots_cannot_take_host_io_branch() {
         let inspected = "/var/lib/docker/volumes/thala-m5-t0-run-01-state/_data";

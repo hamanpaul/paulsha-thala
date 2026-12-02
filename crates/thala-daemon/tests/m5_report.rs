@@ -4626,6 +4626,11 @@ mod signoff_fixture_tests {
                 .env_clear()
                 .env("HOME", self.root.path())
                 .env("USERPROFILE", self.root.path());
+            // Windows has no Unix default executable search path after env_clear.
+            #[cfg(windows)]
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
             #[cfg(windows)]
             if let Some(system_root) = std::env::var_os("SystemRoot") {
                 command.env("SystemRoot", system_root);

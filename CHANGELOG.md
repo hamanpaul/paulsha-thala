@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 Windows CI：worktree／harvest／Cargo vendor 測試沿用既有路徑正規化，簽註報表 fixture 在 Windows 保留 git 搜尋路徑；Linux Docker mountinfo 與 POSIX 腳本測試標示平台需求，Linux 斷言與執行條件不變。
+
 - CI：linux／windows checkout 改抓完整歷史（F-CHD12 固定基準 commit）、linux 補 /usr/bin/node 供 SP2 複核、container 工作逾時 45→90 分、policy 引擎 ref 對齊 v1.0.19（原釘 1.0.17 致 configuration error）。
 - M5 出關報告定稿（`docs/m5-exit-report.md`）：最終 RC 5481002c、凍結 69f849ed，T1 v8 八張 cohort（merged 7、withdrawn 1）、X1～X8 對照表、owner 例外接受 E1～E5（X7 成本 2.907× 等）、揭露 L1～L10 與交給 M6 的事項；owner 2026-12-02 簽核 M5 出關 PASS。
 - M5 R105-F11 F10 binary 遇到 F10 之前的舊格式生效凍結（沒有內嵌量測輸入）時，launch gate 關閉、不判定試跑暫停、限流期限仍依舊凍結的包絡門檻計算，不再讓 Core tick 與 daemon 迴圈整體失敗；v7 生效中 upgrade-image 的 rc-subset 因此可以通過（維持 R101-F2 的切換順序）。

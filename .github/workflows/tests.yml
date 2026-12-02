@@ -31,6 +31,13 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0  # F-CHD12 需要讀固定基準 commit（淺層 checkout 會缺）
+      - name: Free runner disk space
+        # workspace 測試之後還要再建一套 test-support 產物；M5 的測試執行檔數量讓 stock runner 的磁碟不夠，
+        # 連結器在 test-support 建置時以 SIGBUS 結束（PR #71 第三輪）。移除本工作用不到的預裝工具鏈。
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - name: Git version (>= 2.38)
         shell: bash
         run: |
@@ -73,6 +80,8 @@ jobs:
         run: cargo clippy -p thala-daemon --features test-support --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace --no-fail-fast
+      - name: Disk space before the test-support build
+        run: df -h /
       - name: daemon test-support and Linux test execution count
         shell: bash
         run: |

@@ -2257,6 +2257,16 @@ class FaultGateContainerTests(unittest.TestCase):
             self.addCleanup(process.wait)
             self.addCleanup(process.kill)
             self.processes[name] = process.pid
+        for name, pid in self.processes.items():
+            # Popen returns before the kernel has installed the new argv (the vfork parent is
+            # released at exec_mmap, the ELF loader sets arg_start/arg_end later), so
+            # /proc/<pid>/cmdline is briefly empty. Wait for the stand-in's argv[0] before any
+            # identity check can read it.
+            deadline = time.monotonic() + 10
+            while os.path.basename(os.fsdecode(
+                    Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0])) != name:
+                self.assertLess(time.monotonic(), deadline, (name, pid))
+                time.sleep(0.001)
         core_stat = Path(f"/proc/{self.processes['thala-core']}/stat").read_text(encoding="ascii")
         core_start = int(core_stat[core_stat.rfind(")") + 1:].split()[19])
         self.write_json(self.state / "core-runtime.json",

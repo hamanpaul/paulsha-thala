@@ -29,6 +29,7 @@
 - **E1 — X7 不通過**：成本比 2.907×（>1.5×）、重工較差、介入未達「更低」。D6 只涵蓋成本面（不重跑、不改門檻）；重工與介入由 owner 一併例外接受，列已知限制，M6 目標成本 <1.0×。
 - **E2 — D7 停止點變更（11→8 張）**：依原始計畫 v0.3.10 §18.1「連續至少 8 張到 done／reject 即可出關」收 T1，偏離 v8 凍結的 D7（維持 11 張）。裁決時 #18～#20 尚未結案；8 張為連續前綴、未挑題；#33、#34、#44 未送出（未用 skip）。
 - **E3 — #13 破例 D3 與撤回**：偏離「範圍外測試失敗視為 RC 基線缺陷、不走 D3」。根因：`docker/tests/fixtures/m5-fault-gate/recovery.py` 的 `git()` 繼承 job 的 `GIT_OBJECT_DIRECTORY`／`GIT_ALTERNATE_OBJECT_DIRECTORIES`（規格已列 M6 已知限制，未修復），造成 builder 越界修 fixture → review 退回 → revert 回到已失敗 candidate 的死結；D3（授權 v2、retry 4→8）後仍耗盡，撤回（Withdrawal so-19）。兩筆介入計入 X2。
+  - **更正（2026-12-03）**：上面的根因取自 builder 在自己的 shell 重現的結果（規格已列的已知限制）；T1 當時 gate 的原始輸出沒有保留，無法確認 gate 的間歇失敗是不是同一個成因。PR #71 的 CI 另外取得證據：同一個測試目標 `m5_fault_gate_regressions_pass` 在沒有 job 環境變數的 runner 上也會間歇失敗，成因是回歸夾具以符號連結啟動替身行程後，在 argv 尚未就緒時就檢查行程身分（`/proc/<pid>/cmdline` 短暫為空；本機重現 131／3000），已在本 PR 修正夾具。所以 #13 的 gate 失敗可能有兩個各自獨立的成因；E3 的處置與介入計數不變。
 - **E4 — copilot coverage 破例加倍與撤回**：偏離「D3 僅限同一 Haiku builder」與「範圍外測試不走 D3」；copilot mai-code-1.1-flash 的 gen 反覆 output_invalid，加倍後仍耗盡，撤回。X4 認證窗早於破例；coverage 不計入 X2。
 - **E5 — restart_check health rc=3**：T4 保持 operator Drain，health 必然回「Drain gate 未關閉」；其餘核心證據皆通過。up 補 `--resume-fresh --installer-run`（PLAN 漏參數）。
 

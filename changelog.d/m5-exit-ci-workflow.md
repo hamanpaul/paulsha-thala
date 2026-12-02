@@ -1,0 +1,1 @@
+- CI：linux／windows checkout 改抓完整歷史（F-CHD12 固定基準 commit）、linux 補 /usr/bin/node 供 SP2 複核、container 工作逾時 45→90 分、policy 引擎 ref 對齊 v1.0.19（原釘 1.0.17 致 configuration error）。

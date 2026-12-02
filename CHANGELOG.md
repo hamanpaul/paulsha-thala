@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- M5 出關報告定稿（`docs/m5-exit-report.md`）：最終 RC 5481002c、凍結 69f849ed，T1 v8 八張 cohort（merged 7、withdrawn 1）、X1～X8 對照表、owner 例外接受 E1～E5（X7 成本 2.907× 等）、揭露 L1～L10 與交給 M6 的事項；owner 2026-12-02 簽核 M5 出關 PASS。
 - M5 R105-F11 F10 binary 遇到 F10 之前的舊格式生效凍結（沒有內嵌量測輸入）時，launch gate 關閉、不判定試跑暫停、限流期限仍依舊凍結的包絡門檻計算，不再讓 Core tick 與 daemon 迴圈整體失敗；v7 生效中 upgrade-image 的 rc-subset 因此可以通過（維持 R101-F2 的切換順序）。
 - M5 R105-F10 夾具補齊合法量測輸入、tier 與授權凍結綁定，保留歷史授權／負例語意；修正 Linux／Windows 測試 clippy；撤回範圍外的 sync-creds pi 金鑰形狀檢查（M4 測試維持原樣，符合 F-CHD12）；s11_12 copilot wrapper 測試改由子程序寫入執行檔，消除多執行緒 fork 造成的 ETXTBSY 偶發。
 - M5 R105-F10 docker 測試的量測名單與 daemon 設定同源：fault-gate 夾具（route_version=no_copilot）的量測名單移除誤加的 copilot；注入與 fault gate 測試容器的 capability_tiers 只保留夾具名單內的模型；fake 凍結產生器改讀測試容器實際載入的 daemon.json。

@@ -1,9 +1,64 @@
-# M5 出關報告（草稿）
+# M5 出關報告
 
-> 狀態：草稿。三態判定、安全備註、X1～X8 判定與附錄由 WP19 在定稿（`thala report --finalize`）後補齊。
-> 本檔目前只收錄「T1 試跑問題回顧」一章（2026-11-17，owner 要求先行整理）。
+## 0. 判定與摘要
 
-## T1 試跑問題回顧（截至 2026-11-17）
+**狀態：M5 出關 PASS（owner 2026-12-02 簽核）。** 生效前提為 `feature/m5-exit` 回 `main` 的 PR 之 GitHub CI 全綠。
+
+- **最終 RC**：commit `5481002c2770248dd7ac4e76caca37b4d5222903`（tree `10eb7c34`），build `078aa66d2471c55e0ab8294ffe86e91d7b20f2881c0428956ac8c3ee0421b323`，image `thala-rc:5481002`（`sha256:5b4c3e30…`）。涵蓋 R105-F8（V8-OBJMODE）、R105-F10（量測名單由凍結提供）、R105-F11（舊格式生效凍結只關 launch）。
+- **量測凍結**：`69f849ed7054a5d2c3c5dfaf4b8ea78b70743d79ea17e9ae632a263c952ea710`（J14：2026-12-01 10:20 +08:00；J13 18 checks ready）。
+- **T1 v8**：2026-12-01 10:20～12-02 14:51。cohort 依登記序連續送出 8 張（#7、#8、#9、#13、#14、#18、#19、#20）：merged 7、withdrawn 1（#13）。coverage lane 3 張（s9、argon done；copilot withdrawn）。pair-run 5 組有效配對。
+- **T4**：drain、exit-gate、GC 讀回、預留對帳、restart_check、trial tip 推回 GitHub `m5-trial`（`c61b2b04`）、bypass audit、shadow audit、外連擷取收據、`m5 finalize`：`OK finalize manifest verified`（65 檔；manifest sha256 `310eb7de…af32d3`，report.json sha256 `d1f9c283…63262b`）；定稿 blockers 無、簽註缺口無、witness 全部 Consistent。
+- **對抗審查（PLAN T4 第 11 步，不同 harness：agy gemini-4-neon）**：r1 changes_requested（2 high、2 medium、1 low，全部採納）→ r2 approve。
+- **owner 簽核**：E1（X7 不通過）例外接受、列已知限制；E2～E5 全部例外接受；M5 出關 PASS。
+
+## 1. 出關條件 X1～X8 對照表
+
+| 項 | 門檻（最終 RC 規格／v8 PLAN） | 實際 | 判定 |
+|---|---|---|---|
+| X1 | 最終 RC 全部正式批次與 fixture | 完整 gates ALL_GATES_OK、gateenv 3267/0、prodchk 12/12；正式鏈 wp14 29/29、wp14b、GHR1、INT14、B-3 27/27；B-5 只 F-EGR8 非 PASS（環境，G03 排除）；wp14c 列已知限制；rc-subset 在 upgrade 與 J14 後兩次 PASS（F-SEC2、probe sampler smoke） | PASS（附 wp14c、F-EGR8 已知限制） |
+| X2 | 非 Open item ≥8、平均介入 ≤1、零介入 ≥75%（另報中位數、p90、最差 10%） | 分母 8（merged 7、withdrawn 1）；介入平均 0.250、中位數 0、p90 2、最差 10% [2]；零介入率 0.875（7/8） | 數值 PASS；分母依 D7 變更，見 E2 |
+| X3 | 直接 DB／state／workspace 救援 0、繞過 Thala merge 0、#1302 0、restart 丟 job 0 | 救援 0；bypass audit Clean（9 commit＝7 cohort＋2 coverage）；#1302 0；restart 丟 job 0；witness 全 Consistent；break-glass 0；follow-up 無；未分類 op 0 | PASS |
+| X4 | 認證並行窗／實際預留對帳 | parallel-window certify：4096 秒（≥1800）、4 claims、min 3、隔離違規 0、certified；uid-recheck：5 條 required route 與 local gate 窗內跨 UID 重疊、探針 0 洩漏／0 殘留；reservation audit 無缺口 | PASS（揭露 L1） |
+| X5 | exit-gate 四數 0、GC 非空；restart_check | exit-gate pass；GC 讀回非空、missing 0（15 筆 reject 類；child_closed、squash_merge 為空）；restart_check：down／up、layout 0、物件 0、重啟後 exit-gate pass；health rc=3（Drain gate 未關閉） | 核心 PASS；health 見 E5 |
+| X6 | 量測規則事前凍結、授權綁 digest 與 target/base、lane 事先登記簽註、全部 cohort 進分母 | J14 早於第一張送件；授權含 measurement_freeze；lane 以 so-17 開啟；8 張為登記序連續前綴、全部進分母（含撤回）；外連與隔離無 blocker | 凍結／綁定／分母 PASS；停止點見 E2 |
+| X7 | quality／merge success ≥ direct-subagent baseline；介入負擔更低；normalized cost ≤ 1.5×；撤回一律當失敗 | 5 組配對（#7↔#12、#8↔#10、#9↔#15、#14↔#17、#18↔#16）；完成度較佳、首審持平、回歸持平、重工較差、介入 0 對 0、速度較差、成本比 2.907× | **不通過**（成本、重工、介入）；E1 例外接受 |
+| X8 | shadow pending 0、JEV 當期 answer、輸入缺漏揭露 | 本凍結四點 pending 0、unavailable 0；J14 後 watch 取樣 3434／3434 current_jev_answer=true；missing_inputs：sizing 11/11、agent_model_selection 109/111、cost_control 0/12、capability 4/19 | PASS（揭露 L4） |
+
+## 2. owner 例外接受
+
+- **E1 — X7 不通過**：成本比 2.907×（>1.5×）、重工較差、介入未達「更低」。D6 只涵蓋成本面（不重跑、不改門檻）；重工與介入由 owner 一併例外接受，列已知限制，M6 目標成本 <1.0×。
+- **E2 — D7 停止點變更（11→8 張）**：依原始計畫 v0.3.10 §18.1「連續至少 8 張到 done／reject 即可出關」收 T1，偏離 v8 凍結的 D7（維持 11 張）。裁決時 #18～#20 尚未結案；8 張為連續前綴、未挑題；#33、#34、#44 未送出（未用 skip）。
+- **E3 — #13 破例 D3 與撤回**：偏離「範圍外測試失敗視為 RC 基線缺陷、不走 D3」。根因：`docker/tests/fixtures/m5-fault-gate/recovery.py` 的 `git()` 繼承 job 的 `GIT_OBJECT_DIRECTORY`／`GIT_ALTERNATE_OBJECT_DIRECTORIES`（規格已列 M6 已知限制，未修復），造成 builder 越界修 fixture → review 退回 → revert 回到已失敗 candidate 的死結；D3（授權 v2、retry 4→8）後仍耗盡，撤回（Withdrawal so-19）。兩筆介入計入 X2。
+- **E4 — copilot coverage 破例加倍與撤回**：偏離「D3 僅限同一 Haiku builder」與「範圍外測試不走 D3」；copilot mai-code-1.1-flash 的 gen 反覆 output_invalid，加倍後仍耗盡，撤回。X4 認證窗早於破例；coverage 不計入 X2。
+- **E5 — restart_check health rc=3**：T4 保持 operator Drain，health 必然回「Drain gate 未關閉」；其餘核心證據皆通過。up 補 `--resume-fresh --installer-run`（PLAN 漏參數）。
+
+## 3. 揭露（不擋出關）
+
+- **L1**：reservation audit 的 limit 取全庫各 claim 最新授權 `max_concurrent_jobs_global` 最小值、未限量測窗（slots_peak 4、limit 1）；CLI／finalize 不檢查「peak ≤ limit」。
+- **L2 — X7 配對偏誤**：(#13,#11) 因 Thala 臂撤回被跳過，排除了 Thala 唯一撤回、成本最高、有介入的題目，與「撤回在 X7 一律當失敗」口徑有張力，對 Thala 有利。
+- **L3 — 對照臂 gate 失敗**：#9↔#15、#18↔#16 兩組對照臂 integration gate 失敗、未合併（照實保留）；#18↔#16 的 wrapper 在 7200 秒逾時，pair-run 本體 7441 秒寫完樣本並通過 finalize raw 核對。
+- **L4 — X8 輸入缺漏**：sizing 100%、agent_model_selection 98.2% 缺輸入（worker 未提供變更量與用量）。
+- **L5 — finalize 前封存 pre-v8 舊產物**：secret_scan R08（個人家目錄絕對路徑）命中 2026-11-13～11-20 舊 build 的 rc-subset 明細與 rc-subset-test（未追蹤、非 v8 證據）；原封搬至 host 私有封存（21 檔，sha256 前後一致）；v8 build 明細完整保留。
+- **L6 — so-18 文字**：note 仍為凍結包草稿字樣；實際已由 owner commit 親簽並通過 finalize 作者核對。
+- **L7 — 正式切換偏差（切換時 owner 已裁決）**：GitHub `m5-trial` 先快轉到 v7 tip 再以其為 lease 強推成 RC；受管 repo 主工作樹 index 自 2026-11-14 初次 clone 即停在 `2fd9b465`（既有狀態）；PLAN 變數漏 `THALA_IMAGE`（第 8a 步 restart）；envelope resume 移到 J14 之後。
+- **L8 — 正式 T1 期間現象**：範圍外 RC 測試間歇失敗（m5_fault_gate_regressions_pass、m5_egr_capture、copilot ETXTBSY、isolation iso4、copilot 429 marker）；換串接時兩個 driver 重疊約 16 秒（無影響）；他專案 S24 A/B 未依約通知（期間 Thala 無 job，無影響）。
+- **L9 — r105 彩排觀察**：Core `supersede_ready_job` TOCTOU 一次自恢復；pi 用量超出預留；`status` view 在 merge 後 stale。
+- **L10**：owner 2026-11-30 確認的限制沿用（s9 兩位 reviewer 同為 Sonnet 底層、不得降回 F10 前 binary、首次寫新鍵前停舊行程、舊格式凍結只關 launch、Haiku 成本高估、wp14c、F-EGR8、gemini-4-argon 下架）。
+
+## 4. 證據位置
+
+- 量測證據分支：`m5-evidence`（`docs/m5-exit/`：freeze、issues、price-table、signoffs so-1～so-19、measurement-input、preflight、control-group）。
+- 定稿交付包（host 私有，含 manifest 65 檔與私有 raw digest）：manifest sha256 `310eb7ded7c964362d5a6aad5922e2f49f5c6c74e3f73acf9e00e90c29af32d3`。
+- `m5-trial`（GitHub）：T1 v8 合併後 tip `c61b2b04`；v7 舊 tip 備份 `backup/m5-trial-v7`、`backup/m5-inject-v7`。
+
+## 5. 交給 M6 的事項
+
+- RC 基線缺陷：m5-fault-gate fixture 的 git 環境變數繼承（E3）；其餘範圍外間歇失敗的測試（L8）。
+- X7 成本、重工與介入（E1）；量測名單資料化的後續（codex、agy 等路由經凍結資料加入）。
+- 量測與測試工具相對原始需求的逐項精簡評估（owner 2026-12-02 提出：測試工具互卡、可能過度設計）。
+- D3 規則：範圍外失敗與非 Haiku builder 的處置；restart_check 在 Drain 下的 health 判定。
+
+## 附錄 A：T1 試跑問題回顧（截至 2026-11-17，歷史草稿原文）
 
 ### 範圍與數字
 
@@ -52,7 +107,7 @@
 - **測試隔離**：host 上的 gates 在沒有 docker 權限的身分下執行；元凶測試改用假 docker；ops hook 簽收前先核對容器掛載的 host root。
 - **v5 安裝時輪替外連擷取 session**：避免舊 session 的容器違規被蓋上 v5 的時間戳。
 
-## v5 凍結前的裁決與已知限制（2026-11-18，草稿）
+## 附錄 B：v5 凍結前的裁決與已知限制（2026-11-18，歷史草稿原文）
 
 ### 這一輪找到的問題與處置
 | 來源 | 問題 | 處置 |

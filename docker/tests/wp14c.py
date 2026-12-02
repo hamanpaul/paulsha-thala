@@ -34,6 +34,9 @@ CREDENTIALS = {'codex': '.codex/auth.json', 'claude': '.claude/.credentials.json
 # Same primary/alternate source layouts as thala-ctl sync-creds (primary first).
 CREDENTIAL_ALTERNATES = {'codex': ('codex/auth.json',), 'claude': ('claude/.credentials.json',), 'pi': ()}
 MODEL = {'codex': 'gpt-6-luna', 'claude': 'claude-haiku-5-5', 'pi': 'claude-haiku-5-5'}
+# Upper bound on the host-captured bytes sent to the scan-final container on stdin.
+# The probe reads at most this many bytes plus one; more is an incomplete scan.
+SCAN_FINAL_STDIN_MAX = 16 * 1024 * 1024
 # Code <-> TOKEN branch table (codes T01..T10 are the only scan labels that leave
 # the container; their names would match TOKEN, so the table lives only here):
 #   T01 sk-ant-          T02 sk-proj-        T03 sk-<16+ chars>   T04 bearer
@@ -486,12 +489,12 @@ class Driver:
         self.observed_jobs, self.observed_records = [], {}
         self.evidence = {'prod': {}, 'fixtures': [], 'errors': []}
 
-    def run(self, args, *, env=None, timeout=120, check=True, step=None):
+    def run(self, args, *, env=None, timeout=120, check=True, step=None, stdin=None):
         step_name = step or getattr(self, 'step', 'driver')
         subcmd = extract_subcommand(args)
         try:
             result = subprocess.run([str(a) for a in args], env=env or self.env,
-                                    capture_output=True, timeout=timeout)
+                                    capture_output=True, timeout=timeout, input=stdin)
         except subprocess.TimeoutExpired as error:
             for raw in (error.stdout, error.stderr):
                 if raw:
@@ -510,7 +513,7 @@ class Driver:
     def dock(self, *args, **kwargs):
         return self.run(['docker', *args], **kwargs)
 
-    def once_argv(self, *args, mounts=()):
+    def once_argv(self, *args, mounts=(), interactive=False):
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
         mounts_list = list(mounts)
@@ -526,11 +529,13 @@ class Driver:
         return ['docker', 'run', '--rm', '--name', name, '--network', 'none',
                 *self.security(), '--env', 'PYTHONDONTWRITEBYTECODE=1',
                 '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
-                *all_mounts, '--entrypoint', args[0], self.image, *args[1:]]
+                *all_mounts, *(['-i'] if interactive else []),
+                '--entrypoint', args[0], self.image, *args[1:]]
 
-    def once(self, *args, mounts=(), **kwargs):
-        argv = self.once_argv(*args, mounts=mounts)
-        return self.run(argv, **kwargs)
+    def once(self, *args, mounts=(), stdin=None, **kwargs):
+        # stdin=None keeps the container without -i; bytes (even b'') are delivered on stdin.
+        argv = self.once_argv(*args, mounts=mounts, interactive=stdin is not None)
+        return self.run(argv, stdin=stdin, **kwargs)
 
     @staticmethod
     def security():
@@ -819,7 +824,10 @@ class Driver:
             self.running = False
         if self.volumes:
             try:
-                scanned = json.loads(self.once('python3', PROBE, 'scan-final', mounts=self.mounts).stdout)
+                # Host-captured bytes go to the container; seen-values never come back.
+                captured = b''.join(raw for raw in self.outputs if raw)
+                scanned = json.loads(self.once('python3', PROBE, 'scan-final', mounts=self.mounts,
+                                               stdin=captured).stdout)
                 self.note_scan(scanned)
                 self.scan_complete = True
             except Exception as e:

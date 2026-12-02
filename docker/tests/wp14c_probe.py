@@ -476,6 +476,54 @@ def scan(final=False):
     return data
 
 
+HOST_OUTPUT = '<host-output>'
+
+
+class HostOutputLimit(Exception):
+    """stdin exceeded contract.SCAN_FINAL_STDIN_MAX; the message is never shown."""
+    error_class = 'stdin_limit'
+
+
+def read_host_output(stream):
+    """Read host-captured bytes from a binary stream, failing past the limit."""
+    chunks, total = [], 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return b''.join(chunks)
+        total += len(chunk)
+        if total > contract.SCAN_FINAL_STDIN_MAX:
+            raise HostOutputLimit()
+        chunks.append(chunk)
+
+
+def host_output_hits(raw, values):
+    """One fixed value hit when any known value occurs in the host bytes."""
+    if any(value in raw for value in values):
+        return [{'path': HOST_OUTPUT, 'kind': 'value', 'labels': []}]
+    return []
+
+
+def scan_host_output(stream):
+    """Compare stdin host bytes (text wrapper) with credential, seen and job HOME values.
+
+    Returns hits (empty when clean). Any failure is incomplete with an error
+    class only, never the exception text or a value.
+    """
+    try:
+        raw = read_host_output(stream.buffer)
+        values = set(credential_values())
+        values.update(load_seen_values(SEEN_VALUES))
+        values.update(job_home_values(('/state', '/claim')))
+        return host_output_hits(raw, sorted(values))
+    except Exception as error:
+        if isinstance(error, SeenValuesError):
+            code = str(error)
+        else:
+            code = 'read:' + (getattr(error, 'error_class', None) or _error_class(error))
+        return [{'path': HOST_OUTPUT, 'kind': 'incomplete', 'labels': [], 'error': code}]
+
+
 def events(path):
     result = []
     if path.is_file():
@@ -749,6 +797,10 @@ def main(argv=None):
                 data = observe()
             elif action == 'scan-final':
                 data = scan(final=True)
+                host_hits = scan_host_output(sys.stdin)
+                if host_hits:
+                    data['scan_clean'] = False
+                    data.setdefault('scan_hits', []).extend(host_hits)
             else:
                 data = scan()
             rendered = json.dumps(data, sort_keys=True)

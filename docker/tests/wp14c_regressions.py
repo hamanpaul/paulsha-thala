@@ -1813,5 +1813,171 @@ class RealHarnessTests(unittest.TestCase):
                 m._HOST_VALUES[:] = []
 
 
+    def _closing_driver(self, m, directory, host_value):
+        """Driver with one synthetic volume, ready for close() to run scan-final."""
+        driver = m.Driver('prod', Path(__file__).resolve().parents[2], self._source_with(directory, host_value))
+        driver.image = 'sha256:synthetic'
+        driver.volumes = [driver.prefix + '-state']
+        driver.mounts = ['--mount', f'type=volume,src={driver.volumes[0]},dst=/state']
+        driver.running = False
+        return driver
+
+    def _final_scan_boundary(self, m, seen, credentials, homes=()):
+        """docker boundary: the scan-final argv runs the real probe main on the delivered stdin."""
+        import wp14c_probe
+        calls = []
+
+        def boundary(argv, **kwargs):
+            if argv[1] == 'run' and argv[-2:] == [m.PROBE, 'scan-final']:
+                calls.append((argv, kwargs.get('input')))
+                out = io.StringIO()
+                with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(kwargs.get('input') or b''))), \
+                        patch.object(wp14c_probe, 'SEEN_VALUES', seen), \
+                        patch.object(wp14c_probe, 'scan', return_value={'scan_clean': True}), \
+                        patch.object(wp14c_probe, 'credential_values', return_value=list(credentials)), \
+                        patch.object(wp14c_probe, 'job_home_values', return_value=list(homes)), \
+                        contextlib.redirect_stdout(out):
+                    wp14c_probe.main(['scan-final'])
+                return subprocess.CompletedProcess(argv, 0, out.getvalue().encode(), b'')
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        return boundary, calls
+
+    def _assert_scan_final_argv(self, m, calls):
+        self.assertEqual(len(calls), 1)
+        argv = calls[0][0]
+        self.assertLess(argv.index('-i'), argv.index('--entrypoint'))
+        self.assertEqual(argv[-2:], [m.PROBE, 'scan-final'])
+
+    def _assert_no_value_disclosed(self, m, driver, values):
+        out = io.StringIO()
+        evidence = {'result': 'FAIL', 'fixtures': [], 'errors': [],
+                    'output_scan_hits': driver.scan_hits}
+        with contextlib.redirect_stdout(out):
+            m.emit(evidence)
+        for text in (out.getvalue(), json.dumps(driver.scan_hits), json.dumps(driver.evidence)):
+            for value in values:
+                self.assertNotIn(value, text)
+                self.assertNotIn(value[:8], text)
+
+    def test_close_scan_final_flags_refreshed_value_known_only_from_seen_file(self):
+        m = self.driver()
+        import wp14c_probe
+        host_value = 'opaque-original-host-synthetic-a1'
+        refreshed = 'opaque-refreshed-seen-synthetic-a2'
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            seen.write_bytes(refreshed.encode().hex().encode() + b'\n')
+            driver = self._closing_driver(m, directory, host_value)
+            try:
+                driver.outputs.extend([b'stdout line', b'', b'refreshed ' + refreshed.encode()])
+                captured = b''.join(raw for raw in driver.outputs if raw)
+                boundary, calls = self._final_scan_boundary(m, seen, [host_value.encode()])
+                with patch.object(m.subprocess, 'run', side_effect=boundary):
+                    driver.close()
+                self._assert_scan_final_argv(m, calls)
+                self.assertEqual(calls[0][1], captured)
+                self.assertTrue(driver.scan_complete)
+                self.assertTrue(driver.leaked)
+                self.assertEqual(driver.scan_hits, [{'path': '<host-output>', 'kind': 'value', 'labels': []}])
+                self._assert_no_value_disclosed(m, driver, [refreshed])
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+                m._HOST_VALUES[:] = []
+
+    def test_close_scan_final_clean_when_host_bytes_hold_no_known_value(self):
+        m = self.driver()
+        host_value = 'opaque-original-host-synthetic-b1'
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            seen.write_bytes(b'opaque-unrelated-seen-synthetic-b2'.hex().encode() + b'\n')
+            driver = self._closing_driver(m, directory, host_value)
+            try:
+                driver.outputs.extend([b'clean stdout', b'clean stderr'])
+                captured = b''.join(driver.outputs)
+                boundary, calls = self._final_scan_boundary(m, seen, [host_value.encode()])
+                with patch.object(m.subprocess, 'run', side_effect=boundary):
+                    driver.close()
+                self._assert_scan_final_argv(m, calls)
+                self.assertEqual(calls[0][1], captured)
+                self.assertTrue(driver.scan_complete)
+                self.assertFalse(driver.leaked)
+                self.assertEqual(driver.scan_hits, [])
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+                m._HOST_VALUES[:] = []
+
+    def test_close_scan_final_host_bytes_over_limit_fail_closed_with_error_class_only(self):
+        m = self.driver()
+        import wp14c_probe
+        host_value = 'opaque-original-host-synthetic-c1'
+        self.assertEqual(wp14c_probe.contract.SCAN_FINAL_STDIN_MAX, m.SCAN_FINAL_STDIN_MAX)
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            driver = self._closing_driver(m, directory, host_value)
+            try:
+                driver.outputs.append(b'x' * (m.SCAN_FINAL_STDIN_MAX + 1))
+                boundary, calls = self._final_scan_boundary(m, seen, [host_value.encode()])
+                with patch.object(m.subprocess, 'run', side_effect=boundary):
+                    driver.close()
+                self._assert_scan_final_argv(m, calls)
+                self.assertTrue(driver.scan_complete)
+                self.assertTrue(driver.leaked)
+                self.assertEqual(driver.scan_hits, [{'path': '<host-output>', 'kind': 'incomplete',
+                                                     'labels': [], 'error': 'read:stdin_limit'}])
+                self._assert_no_value_disclosed(m, driver, [host_value])
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+                m._HOST_VALUES[:] = []
+
+    def test_close_scan_final_comparison_exception_is_incomplete_without_its_text(self):
+        m = self.driver()
+        import wp14c_probe
+        host_value = 'opaque-original-host-synthetic-d1'
+        detail = 'synthetic-compare-failure-' + host_value
+        with tempfile.TemporaryDirectory() as directory:
+            seen = Path(directory) / 'state/.wp14c-seen-values'
+            seen.parent.mkdir()
+            driver = self._closing_driver(m, directory, host_value)
+            try:
+                driver.outputs.append(b'some host output')
+                boundary, calls = self._final_scan_boundary(m, seen, [host_value.encode()])
+                with patch.object(wp14c_probe, 'host_output_hits', side_effect=RuntimeError(detail)), \
+                        patch.object(m.subprocess, 'run', side_effect=boundary):
+                    driver.close()
+                self._assert_scan_final_argv(m, calls)
+                self.assertTrue(driver.scan_complete)
+                self.assertTrue(driver.leaked)
+                self.assertEqual(driver.scan_hits, [{'path': '<host-output>', 'kind': 'incomplete',
+                                                     'labels': [], 'error': 'read:RuntimeError'}])
+                self.assertNotIn('synthetic-compare', json.dumps(driver.evidence))
+                self._assert_no_value_disclosed(m, driver, [host_value, detail])
+            finally:
+                if driver.work.exists():
+                    __import__('shutil').rmtree(driver.work)
+                m._HOST_VALUES[:] = []
+
+    def test_scan_final_stdin_reader_stops_at_limit_and_ignores_empty_stdin(self):
+        m = self.driver()
+        import io as _io
+        import wp14c_probe
+        self.assertEqual(wp14c_probe.read_host_output(_io.BytesIO(b'')), b'')
+        self.assertEqual(wp14c_probe.read_host_output(_io.BytesIO(b'a' * m.SCAN_FINAL_STDIN_MAX)),
+                         b'a' * m.SCAN_FINAL_STDIN_MAX)
+        with self.assertRaises(wp14c_probe.HostOutputLimit):
+            wp14c_probe.read_host_output(_io.BytesIO(b'a' * (m.SCAN_FINAL_STDIN_MAX + 1)))
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(wp14c_probe, 'SEEN_VALUES', Path(directory) / 'seen'), \
+                    patch.object(wp14c_probe, 'credential_values', return_value=[]), \
+                    patch.object(wp14c_probe, 'job_home_values', return_value=[]):
+                self.assertEqual(wp14c_probe.scan_host_output(io.TextIOWrapper(io.BytesIO(b''))), [])
+
+
 if __name__ == '__main__':
     unittest.main()

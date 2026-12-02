@@ -1,1 +1,2 @@
 - CI：linux／windows checkout 改抓完整歷史（F-CHD12 固定基準 commit）、linux 補 /usr/bin/node 供 SP2 複核、container 工作逾時 45→90 分、policy 引擎 ref 對齊 v1.0.19（原釘 1.0.17 致 configuration error）。
+- CI container：WP4a-1 F-IMG7 在主機執行 `thala-ctl preflight` 時補上拋棄式 `THALA_HOST_ROOT`（M5 起 preflight 是記入 ops 的 host 命令，ops hook 缺 host root 回 exit 4）；「Docker TCP 可連時拒絕並回 exit 3」的斷言不變，產品不變。

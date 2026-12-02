@@ -2235,8 +2235,12 @@ if [[ "${WP4B_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   start_docker_api_listener "$bridge_gateway" wp4a1-img7-api
 
   # Case 1: Preflight check on host refuses with exit 3
+  # M5: preflight is an ops-recorded host command (command map kinds=[]), so the ops hook
+  # requires THALA_HOST_ROOT. Give it a throwaway host root; the refusal assertion is unchanged.
+  img7_host_root="$work_dir/wp4a1-img7-host-root"
+  mkdir -p "$img7_host_root"
   preflight_code=0
-  THALA_IMAGE="$release_image" THALA_DOCKER_NETWORK=bridge \
+  THALA_HOST_ROOT="$img7_host_root" THALA_IMAGE="$release_image" THALA_DOCKER_NETWORK=bridge \
     bash "$repo_root/scripts/container/thala-ctl" preflight >/dev/null 2>&1 || preflight_code=$?
   [[ "$preflight_code" == 3 ]] || { echo "F-IMG7 preflight expected exit 3, got $preflight_code" >&2; exit 1; }
 

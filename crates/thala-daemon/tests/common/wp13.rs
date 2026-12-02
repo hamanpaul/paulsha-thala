@@ -244,11 +244,31 @@ fn assert_status_actions_admitted_with_pending_rewrite(
     }
     let database = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .expect("open Core output read-only");
+    // The live daemon may be between begin_launch and launch_job. A plain facts
+    // load omits that pending hold (and live slot/quota/exit facts), so it can
+    // predict ReadyJob while Core correctly persisted Waiting with no attempt.
+    let live_runtime = (!owns_core).then(|| {
+        let identity: serde_json::Value = serde_json::from_slice(
+            &fs::read(Path::new(&config.paths.state_dir).join("core-runtime.json")).unwrap(),
+        )
+        .unwrap();
+        identity["runtime_instance_id"]
+            .as_str()
+            .expect("live Core runtime instance")
+            .to_owned()
+    });
+    let runtime_context = live_runtime
+        .as_deref()
+        .map(|instance| (instance, config.weekly_quota_ttl_secs));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let (view, facts) = loop {
         let (watermark, view, facts) =
-            thala_store::facts::load_claim_facts_with_derived_view_for_fixture(&database, claim)
-                .unwrap();
+            thala_store::facts::load_claim_facts_with_derived_view_for_fixture(
+                &database,
+                claim,
+                runtime_context,
+            )
+            .unwrap();
         let current_seq = watermark.0;
         if let Some(view) = view {
             if view.facts_seq.0 >= current_seq {
@@ -349,7 +369,8 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         };
         assert_eq!(
             persisted_attempts[index], expected_attempt,
-            "persisted action attempt at index {index} must match its structured action"
+            "persisted action attempt at index {index} must match its structured action for {claim}: persisted={:?}, effective={:?}",
+            view.rendered.actions, effective.actions()
         );
         assert!(
             thala_domain::projection::admit(&effective, &Ok(Box::new(action.clone()))).is_ok(),

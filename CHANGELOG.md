@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- M5 CI 第二輪：image 驗收依 helper 無 build-info／marker 的協定檢查標記缺席；benign stderr fixture 避開 1 秒期限並等待完整狀態；Windows 明列 Linux 效能、UID proxy 與 bash collector 的測試限制；live Core 投影比對改在同一 SQLite snapshot 載入 runtime slot／quota／exit 事實，保留原斷言。
+
 - M5 Windows CI：worktree／harvest／Cargo vendor 測試沿用既有路徑正規化，簽註報表 fixture 在 Windows 保留 git 搜尋路徑；Linux Docker mountinfo 與 POSIX 腳本測試標示平台需求，Linux 斷言與執行條件不變。
 
 - CI：linux／windows checkout 改抓完整歷史（F-CHD12 固定基準 commit）、linux 補 /usr/bin/node 供 SP2 複核、container 工作逾時 45→90 分、policy 引擎 ref 對齊 v1.0.19（原釘 1.0.17 致 configuration error）。

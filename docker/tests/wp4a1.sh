@@ -109,7 +109,12 @@ for binary in executables:
         assert info['source_tree'] == expected_source_tree, (name, info, expected_source_tree)
     raw = binary.read_bytes()
     marker = b'THALA_TEST_SUPPORT_BUILD'
-    test_support_expected = expected_flavor == 'ci-test' and name != 'thala-init'
+    # Helpers have no --build-info entry point or test-support marker of their own.
+    # ci-test copies them from test-builder, but enabling a Cargo feature does not
+    # inject the CLI marker into these protocol-only executables. Check absence
+    # in both flavors, just as thala-init stays a release executable.
+    test_support_expected = (expected_flavor == 'ci-test'
+                             and name not in helper_bins | {'thala-init'})
     assert (marker in raw) == test_support_expected, name
 print('F-IMG9 build-info table covered: ' + ', '.join(
     path.name for path in executables if path.name not in helper_bins))

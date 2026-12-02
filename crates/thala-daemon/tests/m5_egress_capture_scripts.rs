@@ -169,6 +169,9 @@ fi
 if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_HEX:-}" ]]; then
   python3 -c 'import os,sys; sys.stderr.buffer.write(bytes.fromhex(os.environ["THALA_EGRESS_STUB_TSHARK_STDERR_HEX"]) + b"\n")'
 elif [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX:-}" ]]; then
+  if [[ -n "${THALA_EGRESS_STUB_TSHARK_STDERR_READY:-}" ]]; then
+    while [[ ! -e "$THALA_EGRESS_STUB_TSHARK_STDERR_READY" ]]; do sleep 0.01; done
+  fi
   printf '%s' "$THALA_EGRESS_STUB_TSHARK_STDERR_PREFIX" >&2
   sleep "${THALA_EGRESS_STUB_TSHARK_STDERR_DELAY:-0.2}"
   printf '%s\n' "${THALA_EGRESS_STUB_TSHARK_STDERR_SUFFIX:-}" >&2
@@ -858,6 +861,8 @@ fn m5_egr_capture_unterminated_benign_prefix_expires_into_stderr() {
 #[test]
 fn m5_egr_capture_benign_line_prefix_waits_for_newline_without_failing() {
     let env = StubEnv::new();
+    let ready = env._root_dir.path().join("emit-benign-prefix");
+    let ready_text = ready.to_str().unwrap();
     let out = env.run_ctl_env(
         &["m5", "egress-capture", "start"],
         &[
@@ -866,7 +871,10 @@ fn m5_egr_capture_benign_line_prefix_waits_for_newline_without_failing() {
                 "Capturing on 'docker",
             ),
             ("THALA_EGRESS_STUB_TSHARK_STDERR_SUFFIX", "0'"),
-            ("THALA_EGRESS_STUB_TSHARK_STDERR_DELAY", "1"),
+            // Stay below the filter's 1 s incomplete-line deadline. The old
+            // 1 s sleep raced that deadline and correctly flushed the prefix.
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_DELAY", "0.5"),
+            ("THALA_EGRESS_STUB_TSHARK_STDERR_READY", ready_text),
         ],
     );
     assert!(out.status.success(), "{out:?}");
@@ -878,7 +886,8 @@ fn m5_egr_capture_benign_line_prefix_waits_for_newline_without_failing() {
         .unwrap();
     let pending = dir.join(format!("{session}.jsonl.docker0.stderr.pending"));
     let stderr = dir.join(format!("{session}.jsonl.docker0.stderr"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    fs::write(&ready, b"capture startup complete").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !pending.exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -899,7 +908,20 @@ fn m5_egr_capture_benign_line_prefix_waits_for_newline_without_failing() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let final_status = env.run_ctl(&["m5", "egress-capture", "status"]);
+    // Other pipeline startup/observation can lag pending removal on a busy host.
+    // Wait for completeness, but any emitted stderr still fails immediately.
+    let final_status = loop {
+        assert_eq!(fs::read(&stderr).unwrap(), b"");
+        let status = env.run_ctl(&["m5", "egress-capture", "status"]);
+        if String::from_utf8_lossy(&status.stdout).contains("running=true") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "completed benign line did not reach completeness: {status:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     assert!(
         String::from_utf8_lossy(&final_status.stdout).contains("running=true"),
         "completed exact benign line should remain benign: {:?}",

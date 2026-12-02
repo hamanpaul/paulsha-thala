@@ -1335,6 +1335,10 @@ fn jpv8_core_half() {
 }
 
 #[test]
+#[cfg_attr(
+    all(windows, feature = "test-support"),
+    ignore = "Linux 校準的 dispatch p99 與每秒 50 筆牆鐘門檻；Windows 保留無 test-support 的決定論測試"
+)]
 fn m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch() {
     if delegated_to_isolated_child(
         "m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch",

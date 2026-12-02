@@ -1208,11 +1208,14 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
 }
 
 /// Read the Core projection, its watermark and the comparison facts in one fixture snapshot.
+/// A live Core comparison also supplies its runtime id and quota TTL. Its persisted
+/// derivation time is reused so expiration cannot change the oracle between reads.
 /// Production dependencies do not enable `fixtures`.
 #[cfg(feature = "fixtures")]
 pub fn load_claim_facts_with_derived_view_for_fixture(
     connection: &Connection,
     id: &ClaimId,
+    runtime: Option<(&str, u64)>,
 ) -> Result<(Seq, Option<DerivedViewRecord>, ClaimFacts), StoreError> {
     let transaction = connection.unchecked_transaction()?;
     let watermark: u64 = transaction.query_row(
@@ -1221,7 +1224,23 @@ pub fn load_claim_facts_with_derived_view_for_fixture(
         |row| row.get(0),
     )?;
     let view = load_derived_view(&transaction, id)?;
-    let facts = load_claim_facts_in_transaction(&transaction, id)?;
+    let facts = match runtime {
+        Some((instance, quota_ttl)) => {
+            if instance.is_empty() {
+                return Err(StoreError::InvalidData(
+                    "current runtime instance 不可為空".into(),
+                ));
+            }
+            load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
+                &transaction,
+                id,
+                instance,
+                view.as_ref().map_or(0, |view| view.derived_unix),
+                quota_ttl,
+            )?
+        }
+        None => load_claim_facts_in_transaction(&transaction, id)?,
+    };
     transaction.commit()?;
     Ok((Seq(watermark), view, facts))
 }

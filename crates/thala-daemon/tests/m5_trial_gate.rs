@@ -2503,12 +2503,20 @@ fn preflight_check(view: &Value, kind: &str) -> (String, String) {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux host collector 使用 bash 與 POSIX 執行檔；Windows bash 可能指向 WSL"
+)]
 fn m5_pre1_host_collector_uses_frozen_repo_and_branch_names() {
     collector_frozen_names_case("/git/repo");
 }
 
 /// 反例：fake docker 只認 `/git`（錯路徑）時，採集器用 `/git/repo`，分支 tip 必須採集失敗（檔案為空）。
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux host collector 使用 bash 與 POSIX 執行檔；Windows bash 可能指向 WSL"
+)]
 fn m5_pre1_host_collector_wrong_repo_path_fails_branch_tip_capture() {
     let root = collector_frozen_names_run("/git");
     let work = root.path().join("work");
@@ -3770,6 +3778,10 @@ fn m5_pre1_judgment_provider_rejects_proxy_bypass_sample() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux host collector 使用 bash 與 POSIX 執行檔；Windows bash 可能指向 WSL"
+)]
 fn m5_pre1_collector_to_real_cli_success_and_failure() {
     let site = Site::new(true);
     let bundle = FreezeBundle::valid(&site);
@@ -10121,6 +10133,10 @@ fn m5_frz_install_requires_ready_preflight_matching_build() {
 /// WP-F merge 在 HEAD 之前超過 500 個 commit 時，flaky 採集仍須判 true（不得設固定深度）；
 /// 反例：歷史中沒有 WP-F merge 時判 false。
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux host collector 使用 bash 與 POSIX 執行檔；Windows bash 可能指向 WSL"
+)]
 fn m5_pre1_flaky_collector_has_no_fixed_history_depth() {
     let ctl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
     let run = |with_wpf: bool| -> String {

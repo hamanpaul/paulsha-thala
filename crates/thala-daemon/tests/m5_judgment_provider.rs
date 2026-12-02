@@ -717,6 +717,10 @@ fn m5_wp14_panic_hook_never_prints_key() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "judgment proxy 依賴 Linux UID 隔離；非 Unix 會刻意停用 provider"
+)]
 fn m5_wp14_proxy_not_started_without_registered_provider() {
     use thala_daemon::judgment_provider::JudgmentRuntimeReceipt;
     let root = tempfile::tempdir().expect("tempdir");

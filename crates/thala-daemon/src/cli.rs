@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2382,9 +2382,51 @@ mod cc1d_claim_id_tests {
     }
 }
 
+/// 讀取 `--file`／`--answer` 指定的 JSON：解析後的目標必須是一般檔且不超過 `MAX_ENVELOPE_BYTES`。
+/// 型別與大小在開檔前判定，因此 FIFO 與裝置檔不會讓 open 或 read 阻塞。
 fn read_json_file(path: &Path) -> Result<serde_json::Value, CliError> {
-    let bytes = fs::read(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    let bytes = read_regular_input_bytes(path)?;
     serde_json::from_slice(&bytes).map_err(|_| CliError::Input("輸入 JSON 格式錯誤"))
+}
+
+fn read_regular_input_bytes(path: &Path) -> Result<Vec<u8>, CliError> {
+    const LIMIT: u64 = crate::envelope_io::MAX_ENVELOPE_BYTES as u64;
+    // fs::metadata 會跟隨 symlink，判定的是解析後的目標；FIFO 與裝置檔在這裡就被拒絕，不會進入 open。
+    let metadata = fs::metadata(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err(CliError::Input("輸入檔案過大或不是一般檔"));
+    }
+    let file = open_regular_input(path)?;
+    let mut bytes = Vec::new();
+    // 讀取上限比檢查時多 1 位元組，讓讀取期間變大的檔案也能被判為超量。
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(CliError::Input("輸入檔案過大或不是一般檔"));
+    }
+    Ok(bytes)
+}
+
+fn open_regular_input(path: &Path) -> Result<fs::File, CliError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 檢查與 open 之間路徑可能被換成 FIFO；O_NONBLOCK 讓 open 不會卡住，型別由下方 fstat 再確認。
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    if !opened.is_file() {
+        return Err(CliError::Input("輸入檔案過大或不是一般檔"));
+    }
+    Ok(file)
 }
 
 fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
@@ -3046,5 +3088,283 @@ mod config_load_diagnosis_tests {
         fs::write(&path, serde_json::to_vec_pretty(&value).expect("json")).expect("write config");
         let detail = diagnosis_line(&path);
         assert_eq!(detail, "驗證設定：repo_dir must not be empty");
+    }
+}
+
+#[cfg(test)]
+mod json_input_limit_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use thala_store::connection::open_path;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    const MAX_BYTES: usize = crate::envelope_io::MAX_ENVELOPE_BYTES;
+    const TOO_LARGE_OR_NOT_REGULAR: &str = "輸入檔案過大或不是一般檔";
+    const UNREADABLE: &str = "輸入檔案無法讀取";
+
+    struct Setup {
+        directory: tempfile::TempDir,
+        config: PathBuf,
+        database: PathBuf,
+        claim: String,
+        record: SubmitRecord,
+    }
+
+    fn setup(seed: bool) -> Setup {
+        let directory = tempfile::tempdir().expect("temporary input runtime");
+        let database = directory.path().join("state.sqlite");
+        let facts = ClaimFactsBuilder::development_m3().build();
+        let connection = open_path(&database).expect("create fixture database");
+        if seed {
+            write_claim_facts_fixture(&connection, &facts).expect("seed claim facts");
+        }
+        drop(connection);
+
+        let claim = facts.claim.id.as_ref().to_owned();
+        let record = SubmitRecord {
+            claim: facts.claim.id.clone(),
+            issue: None,
+            repo: facts.claim.repo.to_string(),
+            target_branch: facts.claim.target_branch.to_string(),
+            spec: facts.spec,
+            authorization: facts.authorization,
+            budget: Budget::new(
+                BudgetId::from("input-limit-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("fixture budget"),
+            workflow: facts.workflow.kind,
+        };
+
+        let root = directory.path().to_string_lossy();
+        let config = serde_json::json!({
+            "paths": {
+                "state_dir": root,
+                "state_db": database,
+                "runtime_root": root,
+                "worktree_root": root,
+                "isolation_root": root,
+                "job_home_root": root,
+                "skill_mount_root": root,
+                "skills_root": root,
+                "skill_cache_root": root,
+                "credential_source_home": root,
+                "monitor_endpoint": root
+            },
+            "repo_dir": root,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Input Test", "input-test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        });
+        let config_path = directory.path().join("config.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        Setup {
+            directory,
+            config: config_path,
+            database,
+            claim,
+            record,
+        }
+    }
+
+    fn run_cli(config: &Path, arguments: Vec<OsString>) -> (u8, String) {
+        let mut command = vec![OsString::from("--config"), config.as_os_str().to_owned()];
+        command.extend(arguments);
+        let mut stdout = Cursor::new(Vec::new());
+        let mut stderr = Cursor::new(Vec::new());
+        let code = run_with_output(command, None, BTreeMap::new(), &mut stdout, &mut stderr);
+        (code, String::from_utf8(stderr.into_inner()).unwrap())
+    }
+
+    /// 在背景執行緒跑 CLI；若實作仍會阻塞（FIFO、裝置檔），測試會在 1 秒後失敗而不是掛住。
+    fn run_cli_within_one_second(config: &Path, arguments: Vec<OsString>) -> (u8, String) {
+        let (sender, receiver) = mpsc::channel();
+        let config = config.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = sender.send(run_cli(&config, arguments));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("input must be handled within 1 second instead of blocking")
+    }
+
+    /// 四個共用 `read_json_file` 的呼叫點：submit --file、--revise-spec、--revise-authorization、decide --answer。
+    fn call_sites(claim: &str, input: &Path) -> Vec<(&'static str, Vec<OsString>)> {
+        let input = input.as_os_str().to_owned();
+        vec![
+            (
+                "submit --file",
+                vec!["submit".into(), "--file".into(), input.clone()],
+            ),
+            (
+                "submit --revise-spec",
+                vec![
+                    "submit".into(),
+                    "--revise-spec".into(),
+                    claim.into(),
+                    "--file".into(),
+                    input.clone(),
+                ],
+            ),
+            (
+                "submit --revise-authorization",
+                vec![
+                    "submit".into(),
+                    "--revise-authorization".into(),
+                    claim.into(),
+                    "--file".into(),
+                    input.clone(),
+                ],
+            ),
+            (
+                "decide --answer",
+                vec![
+                    "decide".into(),
+                    "--claim".into(),
+                    claim.into(),
+                    "--question".into(),
+                    "0".into(),
+                    "--answer".into(),
+                    input,
+                ],
+            ),
+        ]
+    }
+
+    fn store_counts(database: &Path) -> (i64, i64) {
+        let connection = open_path(database).expect("open fixture database");
+        let claims: i64 = connection
+            .query_row("SELECT count(*) FROM claims", [], |row| row.get(0))
+            .expect("count claims");
+        let decisions: i64 = connection
+            .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
+            .expect("count decisions");
+        (claims, decisions)
+    }
+
+    fn assert_every_call_site_rejects(setup: &Setup, input: &Path, message: &str) {
+        for (site, arguments) in call_sites(&setup.claim, input) {
+            let before = store_counts(&setup.database);
+            let (code, stderr) = run_cli_within_one_second(&setup.config, arguments);
+            assert_eq!(code, 2, "{site}: {stderr}");
+            assert!(stderr.contains(message), "{site}: {stderr}");
+            assert_eq!(
+                store_counts(&setup.database),
+                before,
+                "{site} must not write rows"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_regular_file_is_rejected_at_every_json_input_call_site() {
+        let setup = setup(true);
+        let input = setup.directory.path().join("oversized.json");
+        fs::write(&input, vec![b' '; MAX_BYTES + 1]).unwrap();
+        assert_every_call_site_rejects(&setup, &input, TOO_LARGE_OR_NOT_REGULAR);
+    }
+
+    #[test]
+    fn regular_file_at_the_size_limit_is_read_and_fails_only_as_json() {
+        let setup = setup(true);
+        let input = setup.directory.path().join("at-limit.json");
+        fs::write(&input, vec![b' '; MAX_BYTES]).unwrap();
+        let (code, stderr) = run_cli_within_one_second(
+            &setup.config,
+            vec!["submit".into(), "--file".into(), input.into_os_string()],
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("輸入 JSON 格式錯誤"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_input_is_rejected_without_blocking_at_every_json_input_call_site() {
+        let setup = setup(true);
+        let input = setup.directory.path().join("input.fifo");
+        make_fifo(&input);
+        assert_every_call_site_rejects(&setup, &input, TOO_LARGE_OR_NOT_REGULAR);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn character_device_input_is_rejected_without_blocking_at_every_json_input_call_site() {
+        let setup = setup(true);
+        assert_every_call_site_rejects(&setup, Path::new("/dev/null"), TOO_LARGE_OR_NOT_REGULAR);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_fifo_is_rejected_without_blocking_at_every_json_input_call_site() {
+        let setup = setup(true);
+        let fifo = setup.directory.path().join("target.fifo");
+        make_fifo(&fifo);
+        let link = setup.directory.path().join("link-to-fifo.json");
+        std::os::unix::fs::symlink(&fifo, &link).expect("create symlink");
+        assert_every_call_site_rejects(&setup, &link, TOO_LARGE_OR_NOT_REGULAR);
+    }
+
+    #[test]
+    fn missing_input_path_keeps_unreadable_message_at_every_json_input_call_site() {
+        let setup = setup(true);
+        let input = setup.directory.path().join("missing.json");
+        assert_every_call_site_rejects(&setup, &input, UNREADABLE);
+    }
+
+    #[test]
+    fn regular_submit_record_file_is_submitted() {
+        let setup = setup(false);
+        let input = setup.directory.path().join("submit.json");
+        fs::write(&input, serde_json::to_vec(&setup.record).unwrap()).unwrap();
+        let (code, stderr) = run_cli_within_one_second(
+            &setup.config,
+            vec!["submit".into(), "--file".into(), input.into_os_string()],
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(store_counts(&setup.database).0, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_submit_record_file_is_followed_and_submitted() {
+        let setup = setup(false);
+        let target = setup.directory.path().join("submit.json");
+        fs::write(&target, serde_json::to_vec(&setup.record).unwrap()).unwrap();
+        let link = setup.directory.path().join("submit-link.json");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        let (code, stderr) = run_cli_within_one_second(
+            &setup.config,
+            vec!["submit".into(), "--file".into(), link.into_os_string()],
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(store_counts(&setup.database).0, 1);
     }
 }

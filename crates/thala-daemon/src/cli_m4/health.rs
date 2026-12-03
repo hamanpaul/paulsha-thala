@@ -520,6 +520,97 @@ mod tests {
         assert!(refresh_overdue(&config, &records, 1302, 1));
     }
 
+    #[test]
+    fn health_uses_freshness_written_by_forge_service_and_detects_stoppage() {
+        use crate::github::{ForgeError, ForgeFetchRecord, ForgePort};
+        use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
+        use thala_domain::ids::Seq;
+
+        struct FailedForge;
+        impl ForgePort for FailedForge {
+            fn fetch(
+                &self,
+                _key: &ForgeObjectKey,
+                _etag: Option<&str>,
+            ) -> Result<ForgeFetchRecord, ForgeError> {
+                Err(ForgeError::Timeout)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        thala_store::write::request_forge_refresh(
+            &connection,
+            &ForgeRefreshIntent {
+                key: ForgeObjectKey("provider:github".into()),
+                reason: ForgeRefreshReason::Periodic,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        let access = crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 100,
+        };
+        crate::github::service_pending(&connection, &access, 1302, &FailedForge).unwrap();
+        let records = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, RefreshKind::ForgeRefresh);
+        assert_eq!(records[0].last_ok_unix, None);
+        assert_eq!(
+            records[0].last_error.as_deref(),
+            Some("forge refresh failed")
+        );
+
+        let mut config = config(directory.path());
+        config.paths.state_db = database.to_string_lossy().into_owned();
+        config.forge = Some(access);
+        assert!(refresh_overdue(&config, &records, 1302, 1));
+
+        struct SuccessfulForge;
+        impl ForgePort for SuccessfulForge {
+            fn fetch(
+                &self,
+                _key: &ForgeObjectKey,
+                _etag: Option<&str>,
+            ) -> Result<ForgeFetchRecord, ForgeError> {
+                Ok(ForgeFetchRecord {
+                    response: thala_domain::forge::ForgeResponseKind::NotFound,
+                    etag: None,
+                    body: None,
+                    issue: None,
+                    rate_limited: false,
+                })
+            }
+        }
+        let success_db = directory.path().join("successful.db");
+        let success_connection = thala_store::connection::open_path(&success_db).unwrap();
+        thala_store::write::request_forge_refresh(
+            &success_connection,
+            &ForgeRefreshIntent {
+                key: ForgeObjectKey("provider:github".into()),
+                reason: ForgeRefreshReason::Periodic,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        crate::github::service_pending(
+            &success_connection,
+            config.forge.as_ref().unwrap(),
+            1303,
+            &SuccessfulForge,
+        )
+        .unwrap();
+        let successful = thala_store::facts::load_refresh_freshness(&success_connection).unwrap();
+        assert_eq!(successful[0].last_ok_unix, Some(1303));
+        assert_eq!(successful[0].last_error, None);
+    }
+
     fn config(root: &Path) -> DaemonConfig {
         let root = root.to_string_lossy().into_owned();
         serde_json::from_value(serde_json::json!({

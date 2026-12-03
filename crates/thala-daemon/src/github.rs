@@ -310,6 +310,13 @@ where
         // A missing or invalid credential must not take the daemon down. The daemon's doctor
         // owner turns this condition into ForgeDegraded; until then, dependency requests remain
         // pending and unrelated work can continue.
+        thala_store::write::record_refresh_freshness(
+            connection,
+            thala_domain::release::RefreshKind::ForgeRefresh,
+            now_unix(),
+            Some("forge refresh failed"),
+        )
+        .map_err(store_error)?;
         return Ok(());
     };
     service_pending_with_clock(connection, access, &port, now_unix)
@@ -779,6 +786,19 @@ where
         preserve_cached_snapshot,
     )
     .map_err(store_error)?;
+    let freshness_error = match response {
+        ForgeResponseKind::Fresh | ForgeResponseKind::NotModified | ForgeResponseKind::NotFound => {
+            None
+        }
+        _ => Some("forge refresh failed"),
+    };
+    thala_store::write::record_refresh_freshness(
+        connection,
+        thala_domain::release::RefreshKind::ForgeRefresh,
+        completed_unix,
+        freshness_error,
+    )
+    .map_err(store_error)?;
     record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);
     Ok(if needs_unconditional_retry {
         RequestDisposition::NeedsUnconditionalRetry
@@ -890,6 +910,19 @@ where
         &response,
         etag.as_deref(),
         issue.as_ref(),
+    )
+    .map_err(store_error)?;
+    let freshness_error = match response {
+        ForgeResponseKind::Fresh | ForgeResponseKind::NotModified | ForgeResponseKind::NotFound => {
+            None
+        }
+        _ => Some("forge refresh failed"),
+    };
+    thala_store::write::record_refresh_freshness(
+        connection,
+        thala_domain::release::RefreshKind::ForgeRefresh,
+        completed_unix,
+        freshness_error,
     )
     .map_err(store_error)?;
     record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);

@@ -62,6 +62,7 @@
 - **CI 與測試環境**（2026-12-03 追加，合併前五輪 CI 的發現，見第 6 節）：
   - GitHub runner 已是 Ubuntu 26.04（curl 8.18.0），產品映像檔是 Ubuntu 24.04（curl 8.5.0）。JEV proxy 拒絕的歸屬依賴 curl 在 CONNECT 被中止時仍回報本機位址；curl 8.18.0 不再回報（write-out 為 `:-1`），拒絕會被記成 TransportError，PeerUnresolved 診斷不會出現。升級產品映像檔的 curl 之前要先改對應方式。CI 的 linux 工作已釘在 ubuntu-24.04。
   - Windows runner 上 M4 的 `s11_12` discovery／periodic 時序測試，每輪有不同成員逾時。先量 discovery 一輪的耗時（M5 增加了 harness 數量），再決定放寬等待或改善 discovery；修改這些測試需要 F-CHD12 登記。
+  - **共用 object store 在 git 自動 gc 或 repack 之後的權限**（2026-12-03 對抗審查發現，未修）：git 經鎖檔寫出的 `objects/info/packs`（repack 與 gc 都會寫）與 `pack/multi-pack-index` 帶擁有者寫入位元（0644）。`m5 gc-readback` 會在自己執行的 gc 之後把權限還原成 0444，但 git 自己觸發的自動 gc（pack 超過 50 個或 loose object 超過 6700 個）不會；Thala 目前沒有關閉自動 gc。自動 gc 發生後，下一次 daemon 啟動的共用 object 檢查會拒絕這個檔案，要先還原權限才能啟動。需要決定做法：關閉受管 repo 的自動 gc 與自動維護、或在啟動時還原這類 Core 擁有檔案的權限。
   - egress 擷取的 stop 路徑：CPU 吃緊時，擷取包裝程序在 TERM trap 裡收回子行程偶爾得到 -1，把已排空的擷取記成「capture drain unproven」。方向是 fail-closed；T1 v8 的正式擷取沒有遇到。
   - 測試建立可執行檔後立刻執行造成的 ETXTBSY；效能門檻測試（每秒 50 筆寫入）在少核且磁碟忙碌時達不到；root-mode 步驟以 `--ignored` 全跑，會把只能在容器 fixture 執行的測試帶進主機步驟。
 
@@ -79,6 +80,18 @@ PR 的 head 是 `38e22293`。RC `5481002c` 之後只有測試夾具、CI workflo
 owner 2026-12-03 裁決：不再追到全綠，上表未綠的項目列入 M6，以 merge commit 合併。
 
 五輪中修掉的問題都在測試夾具與 workflow：policy 引擎版本、checkout 深度、runner 磁碟空間、Windows 與 Linux 的平台假設、fault-gate 回歸夾具的行程身分競態、JEV 契約測試的假 curl 不讀 stdin、root-mode 步驟的兩個測試（夾具以 root 開不存在的 state database、容器專用測試被主機步驟帶入）。
+
+### 6.1 合併後第一個 PR 的 CI 與處置（2026-12-03）
+
+合併後的第一個 PR 把 linux 工作釘在 ubuntu-24.04。在那個 runner 上 `m5_jpx2_peer_unresolved_curl_failure_is_recorded_by_worker` 通過，curl 版本的根因得到驗證。同一個 PR 的 CI 另外出現三個失敗；owner 的處置原則是：CI 或測試問題加註後合併，產品問題修正後再合併。
+
+| 失敗的測試 | 判定 | 依據與處置 |
+|---|---|---|
+| windows：`s11_12_pi_discover_six_fields_no_network` | 測試問題 | 等 pi 的第一次 discovery 只給 10 秒；同一個測試檔有 53 個測試同時各啟動一個 daemon，在 Windows runner 上不夠。daemon 的 stderr 正常。列入 M6。 |
+| linux：`lifecycle::c8_d3_automatic_restore_with_periodic_workers_resumes_refresh` | 測試問題 | 60 秒到期時 promotion 仍是 Switched，候選 Core 才 crash 三次，還沒進到還原；那份 runner 特別慢（`release` 測試檔 1907 秒，其他 runner 是 1145、1249 秒）。本機同一測試 28 秒，綁單核 53 秒。列入 M6。 |
+| linux：`layout::tests::r105_f8_commit_under_shared_repository_0640_passes_startup_layout` | 產品問題，已修正 | 啟動時的共用 object 檢查把 git 自動維護的鎖檔 `objects/maintenance.lock`（0640）當成違規。runner 的 git 2.56.1 把自動維護放到背景，鎖檔留得較久；產品映像檔的 git 2.43.0 在 commit 進行中也看得到這個鎖檔（RC image 內連續 300 次 commit 的掃描中出現一次），所以 daemon 在 Core 執行 git 時重啟，有很低的機率啟動失敗一次，由 thala-init 重啟後恢復。修正：檢查略過 Core 擁有、檔名以 `.lock` 結尾、權限不超出 0644 的一般檔案，其餘照舊拒絕；規則寫回 `docs/m4-spec.md` 的共用 store 條文。 |
+
+linux 的 root-mode 與其後的步驟，到這個 PR 為止仍沒有在 runner 上執行過（前面的 test-support 步驟每次都有一個測試失敗）。
 
 ## 附錄 A：T1 試跑問題回顧（截至 2026-11-17，歷史草稿原文）
 

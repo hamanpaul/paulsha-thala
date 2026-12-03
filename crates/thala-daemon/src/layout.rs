@@ -285,6 +285,7 @@ fn ensure_shared_objects(git_dir: &Path, core: (u32, u32)) -> io::Result<()> {
 // Entries may vanish while a live Core keeps writing (thala-init restarts only the
 // daemon): Git renames temporary objects into place. A vanished entry is skipped.
 fn validate_objects_tree(root: &Path, core: (u32, u32), reconciled: &mut usize) -> io::Result<()> {
+    let mut git_locks = 0_usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let entries = match fs::read_dir(&directory) {
@@ -303,13 +304,46 @@ fn validate_objects_tree(root: &Path, core: (u32, u32), reconciled: &mut usize) 
             else {
                 continue;
             };
+            if is_core_git_lock_file(&path, &metadata, core) {
+                git_locks += 1;
+                continue;
+            }
             reject_shared_object_node(&path, &metadata, core)?;
             if metadata.file_type().is_dir() {
                 stack.push(path);
             }
         }
     }
+    if git_locks > 0 {
+        eprintln!("[thala] shared objects: skipped {git_locks} git lock file(s)");
+    }
     Ok(())
+}
+
+/// Git 的鎖檔（`*.lock`）在 git 指令進行中會短暫出現在共用 store，例如自動維護的
+/// `objects/maintenance.lock`；權限帶擁有者寫入位元（0644，`core.sharedRepository` 下是 0640），
+/// 而 daemon 可能在 Core 仍在執行 git 時重新啟動。鎖檔不是 object：它由 Core 擁有、權限不超出
+/// 0644 時，Core 以外的身分寫不到，檢查略過它，也不改動它。其他情形（目錄、symlink、不是 Core
+/// 擁有、群組或其他人可寫、帶執行或特殊位元）不在此列，仍交給 `reject_shared_object_node`。
+/// 只涵蓋進行中的鎖檔：git 把鎖檔 rename 成正式檔之後（`info/packs`、`pack/multi-pack-index`）
+/// 留下的寫入位元不在此列，那由 `m5 gc-readback` 在 gc 後還原權限。
+fn is_core_git_lock_file(path: &Path, metadata: &fs::Metadata, core: (u32, u32)) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        metadata.file_type().is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "lock")
+            && metadata.uid() == core.0
+            && metadata.gid() == core.1
+            && metadata.permissions().mode() & 0o7777 & !0o644 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, metadata, core);
+        false
+    }
 }
 
 /// R105-F8: Core's own Git writes follow the repository's `core.sharedRepository=0640`
@@ -725,6 +759,104 @@ mod tests {
         fs::write(objects.join("object"), b"object").unwrap();
         fs::set_permissions(objects.join("object"), fs::Permissions::from_mode(0o440)).unwrap();
         std::os::unix::fs::symlink(objects.join("object"), objects.join("link")).unwrap();
+        assert!(super::ensure_shared_objects(root.path(), owner())
+            .unwrap_err()
+            .to_string()
+            .contains("is a symlink"));
+    }
+
+    /// Git 指令進行中會在共用 store 留下短暫的鎖檔（例如自動維護的 `maintenance.lock`），
+    /// 權限帶擁有者寫入位元。它不是 object，Core 以外的身分也寫不到，啟動檢查不得因此失敗，
+    /// 也不得改動它。
+    #[test]
+    fn m5_layout_shared_objects_skip_core_owned_git_lock_files() {
+        for (relative, mode) in [
+            ("maintenance.lock", 0o640),
+            ("maintenance.lock", 0o644),
+            ("maintenance.lock", 0o600),
+            ("pack/multi-pack-index.lock", 0o640),
+            ("info/commit-graphs/commit-graph-chain.lock", 0o644),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let objects = root.path().join("objects");
+            let lock = objects.join(relative);
+            fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            fs::write(objects.join("object"), b"object").unwrap();
+            fs::set_permissions(objects.join("object"), fs::Permissions::from_mode(0o444)).unwrap();
+            fs::write(&lock, b"").unwrap();
+            fs::set_permissions(&lock, fs::Permissions::from_mode(mode)).unwrap();
+            super::ensure_shared_objects(root.path(), owner())
+                .unwrap_or_else(|error| panic!("{relative} {mode:o}: {error}"));
+            assert_eq!(
+                mode_of(&lock),
+                mode,
+                "{relative}: lock file must stay untouched"
+            );
+        }
+    }
+
+    /// 略過只限於「檔名以 .lock 結尾、Core 擁有、群組與其他人不可寫的一般檔案」。
+    #[test]
+    fn m5_layout_shared_objects_lock_skip_is_narrow() {
+        // 群組或其他人可寫的鎖檔：照舊拒絕。
+        for mode in [0o660, 0o646, 0o666] {
+            let root = tempfile::tempdir().unwrap();
+            let objects = root.path().join("objects");
+            fs::create_dir(&objects).unwrap();
+            let lock = objects.join("maintenance.lock");
+            fs::write(&lock, b"").unwrap();
+            fs::set_permissions(&lock, fs::Permissions::from_mode(mode)).unwrap();
+            let error = super::ensure_shared_objects(root.path(), owner()).unwrap_err();
+            assert!(
+                error.to_string().contains("object mode is"),
+                "{mode:o}: {error}"
+            );
+            assert_eq!(mode_of(&lock), mode, "rejected node must stay untouched");
+        }
+        // 名稱只是包含 lock、或不是以 .lock 結尾的可寫檔：照舊拒絕。
+        for name in ["maintenance.lock.bak", "lock", "object.locked"] {
+            let root = tempfile::tempdir().unwrap();
+            let objects = root.path().join("objects");
+            fs::create_dir(&objects).unwrap();
+            fs::write(objects.join(name), b"").unwrap();
+            fs::set_permissions(objects.join(name), fs::Permissions::from_mode(0o640)).unwrap();
+            let error = super::ensure_shared_objects(root.path(), owner()).unwrap_err();
+            assert!(
+                error.to_string().contains("object mode is"),
+                "{name}: {error}"
+            );
+        }
+        // 鎖檔 rename 成正式檔之後不再適用：git 經鎖檔寫出的 `info/packs`、
+        // `pack/multi-pack-index` 會保留寫入位元，仍然拒絕（由 gc-readback 的權限還原處理）。
+        for (relative, mode) in [("info/packs", 0o644), ("pack/multi-pack-index", 0o640)] {
+            let root = tempfile::tempdir().unwrap();
+            let objects = root.path().join("objects");
+            let node = objects.join(relative);
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            fs::write(&node, b"").unwrap();
+            fs::set_permissions(&node, fs::Permissions::from_mode(mode)).unwrap();
+            let error = super::ensure_shared_objects(root.path(), owner()).unwrap_err();
+            assert!(
+                error.to_string().contains("object mode is"),
+                "{relative}: {error}"
+            );
+        }
+        // 以 .lock 結尾的目錄與 symlink：照舊拒絕。
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        fs::create_dir(objects.join("dir.lock")).unwrap();
+        fs::set_permissions(objects.join("dir.lock"), fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(super::ensure_shared_objects(root.path(), owner())
+            .unwrap_err()
+            .to_string()
+            .contains("object mode is"));
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        fs::write(objects.join("target"), b"object").unwrap();
+        fs::set_permissions(objects.join("target"), fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(objects.join("target"), objects.join("link.lock")).unwrap();
         assert!(super::ensure_shared_objects(root.path(), owner())
             .unwrap_err()
             .to_string()

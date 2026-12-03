@@ -532,3 +532,15 @@ fn planner_owned_field_conflicts_are_invalid() {
         assert!(!outcome.contains("private-sentinel"));
     }
 }
+
+#[test]
+fn planner_complete_output_remains_adopted_across_ticks() {
+    let fixture = Planner::new();
+    for _ in 0..3 {
+        fixture.assert_adopted();
+    }
+    let facts =
+        thala_store::facts::load_claim_facts(&fixture.connection, &fixture.plan.claim).unwrap();
+    let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
+    assert_eq!(plan, fixture.plan);
+}

@@ -609,6 +609,7 @@ mod tests {
         let successful = thala_store::facts::load_refresh_freshness(&success_connection).unwrap();
         assert_eq!(successful[0].last_ok_unix, Some(1303));
         assert_eq!(successful[0].last_error, None);
+        assert!(refresh_overdue(&config, &successful, 1604, 1));
     }
 
     fn config(root: &Path) -> DaemonConfig {

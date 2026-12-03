@@ -812,7 +812,14 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         None
     );
 
-    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    let mut daemon = spawn_daemon_with_core_stderr(&runtime, &config)
+        .expect("start real daemon with Core stderr log");
+    let core_log = Path::new(&runtime.paths.state_dir).join("core.log");
+    let log_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !core_log.is_file() && std::time::Instant::now() < log_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(core_log.is_file(), "Core stderr log was not created");
     let (job_ref, trace) = tier_trace_for_claim_stage(
         &connection,
         &runtime,
@@ -1338,6 +1345,48 @@ fn job_debug_report(
             &runtime.repo_dir,
         ],
     )
+}
+
+/// 啟動此測試專用 daemon 時安裝 stderr tee，Core 才會把實際 stderr 寫入 state_dir/core.log。
+#[cfg(target_os = "linux")]
+fn spawn_daemon_with_core_stderr(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+) -> std::io::Result<common::daemon::DaemonProcess> {
+    use std::process::{Command, Stdio};
+
+    common::initialize_test_store(config)?;
+    let config_path = runtime.root.path().join("tier-trace-daemon-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(config)?)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+    command
+        .args(["--config", &config_path.to_string_lossy()])
+        .args([
+            "--log-file",
+            &Path::new(&config.paths.state_dir)
+                .join("daemon.log")
+                .to_string_lossy(),
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("THALA_RUNTIME_INSTANCE_ID", "ri-wp7-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    common::add_git_to_command_path(&mut command);
+    for table in &config.harness_tables {
+        let executable = config
+            .harness_executables
+            .get(&table.harness)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "fake harness is unresolved")
+            })?;
+        command.env(&table.executable_env, executable);
+    }
+    let child = common::daemon::spawn_with_stderr_log(&mut command, runtime)?;
+    Ok(common::daemon::DaemonProcess::new(
+        child,
+        Path::new(&config.paths.state_dir),
+    ))
 }
 
 #[cfg(target_os = "linux")]

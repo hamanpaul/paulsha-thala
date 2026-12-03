@@ -2,7 +2,7 @@
 
 ## 0. 判定與摘要
 
-**狀態：M5 出關 PASS（owner 2026-12-02 簽核）。** 生效前提為 `feature/m5-exit` 回 `main` 的 PR 之 GitHub CI 全綠。
+**狀態：M5 出關 PASS（owner 2026-12-02 簽核）；2026-12-03 以 merge commit `da1e1316` 併入 `main`。** 原訂的生效前提是 `feature/m5-exit` 回 `main` 的 PR 之 GitHub CI 全綠；owner 於 2026-12-03 裁決不再追到全綠，未綠的項目列入 M6 後合併，見第 6 節。
 
 - **最終 RC**：commit `5481002c2770248dd7ac4e76caca37b4d5222903`（tree `10eb7c34`），build `078aa66d2471c55e0ab8294ffe86e91d7b20f2881c0428956ac8c3ee0421b323`，image `thala-rc:5481002`（`sha256:5b4c3e30…`）。涵蓋 R105-F8（V8-OBJMODE）、R105-F10（量測名單由凍結提供）、R105-F11（舊格式生效凍結只關 launch）。
 - **量測凍結**：`69f849ed7054a5d2c3c5dfaf4b8ea78b70743d79ea17e9ae632a263c952ea710`（J14：2026-12-01 10:20 +08:00；J13 18 checks ready）。
@@ -58,6 +58,27 @@
 - X7 成本、重工與介入（E1）；量測名單資料化的後續（codex、agy 等路由經凍結資料加入）。
 - 量測與測試工具相對原始需求的逐項精簡評估（owner 2026-12-02 提出：測試工具互卡、可能過度設計）。
 - D3 規則：範圍外失敗與非 Haiku builder 的處置；restart_check 在 Drain 下的 health 判定。
+- **實作後才發現 plan 或根因不完善時的退回機制**（owner 2026-12-02 追加，T1 v8 第 13 張死結的教訓）：builder 可回報 plan 或 spec 有問題；偵測原地打轉（同一 finding 反覆 repair、tree 回到已失敗的 candidate）並升級成問題；修 bug 類的 plan 加上根因與證據欄位；`--revise-spec` 補進量測命令映射表並銜接 ApproveSpecChange。
+- **CI 與測試環境**（2026-12-03 追加，合併前五輪 CI 的發現，見第 6 節）：
+  - GitHub runner 已是 Ubuntu 26.04（curl 8.18.0），產品映像檔是 Ubuntu 24.04（curl 8.5.0）。JEV proxy 拒絕的歸屬依賴 curl 在 CONNECT 被中止時仍回報本機位址；curl 8.18.0 不再回報（write-out 為 `:-1`），拒絕會被記成 TransportError，PeerUnresolved 診斷不會出現。升級產品映像檔的 curl 之前要先改對應方式。CI 的 linux 工作已釘在 ubuntu-24.04。
+  - Windows runner 上 M4 的 `s11_12` discovery／periodic 時序測試，每輪有不同成員逾時。先量 discovery 一輪的耗時（M5 增加了 harness 數量），再決定放寬等待或改善 discovery；修改這些測試需要 F-CHD12 登記。
+  - egress 擷取的 stop 路徑：CPU 吃緊時，擷取包裝程序在 TERM trap 裡收回子行程偶爾得到 -1，把已排空的擷取記成「capture drain unproven」。方向是 fail-closed；T1 v8 的正式擷取沒有遇到。
+  - 測試建立可執行檔後立刻執行造成的 ETXTBSY；效能門檻測試（每秒 50 筆寫入）在少核且磁碟忙碌時達不到；root-mode 步驟以 `--ignored` 全跑，會把只能在容器 fixture 執行的測試帶進主機步驟。
+
+## 6. 合併時的 CI 狀態與 owner 2026-12-03 裁決
+
+PR 的 head 是 `38e22293`。RC `5481002c` 之後只有測試夾具、CI workflow 與文件的變更，沒有產品程式變更。這條分支在 M5 期間沒有跑過 GitHub CI，開 PR 後共跑五輪。
+
+| 工作 | 第五輪結果 | 說明 |
+|---|---|---|
+| policy | 通過 | — |
+| container | 通過 | image 建置與容器驗收。 |
+| linux | fmt、clippy、`test` 通過；test-support 步驟有 1 個測試失敗 | `m5_jpx2_peer_unresolved_curl_failure_is_recorded_by_worker`：runner 的 curl 8.18.0 不回報本機位址（見第 5 節）；以 curl 8.5.0 與 8.18.0 各實測 30 次確認。這一步失敗後，root-mode 與其後的步驟沒有在 runner 上執行；root-mode 步驟另以拋棄式容器預跑，52 項通過。 |
+| windows | test-support 步驟有 `s11_12` 時序測試逾時 | 第四輪全數通過；第三、五輪各有不同成員逾時。 |
+
+owner 2026-12-03 裁決：不再追到全綠，上表未綠的項目列入 M6，以 merge commit 合併。
+
+五輪中修掉的問題都在測試夾具與 workflow：policy 引擎版本、checkout 深度、runner 磁碟空間、Windows 與 Linux 的平台假設、fault-gate 回歸夾具的行程身分競態、JEV 契約測試的假 curl 不讀 stdin、root-mode 步驟的兩個測試（夾具以 root 開不存在的 state database、容器專用測試被主機步驟帶入）。
 
 ## 附錄 A：T1 試跑問題回顧（截至 2026-11-17，歷史草稿原文）
 

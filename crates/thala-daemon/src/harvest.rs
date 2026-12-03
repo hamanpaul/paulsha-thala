@@ -2605,7 +2605,7 @@ fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
             return;
         }
         let time = event_time(&value).unwrap_or(fallback_time);
-        for harness in ["codex", "claude", "pi"] {
+        for harness in ["codex", "claude", "pi", "agy"] {
             let job = thala_domain::job::JobRef {
                 job: thala_domain::ids::JobId::from("observation"),
                 attempt: 1,

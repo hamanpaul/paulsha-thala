@@ -118,7 +118,7 @@ thala_ctl_sync_creds() {
   chmod 0700 "$dest_root"
   local -a names=(codex claude pi pi-vertex forge copilot agy)
   declare -A primary=(
-    [agy]=".gemini/antigravity-cli/antigravity-oauth-token"
+    [agy]="gemini/antigravity-cli/antigravity-oauth-token"
     [codex]="codex/auth.json"
     [claude]="claude/.credentials.json"
     [pi]="pi/key"
@@ -128,7 +128,7 @@ thala_ctl_sync_creds() {
     [jev]="jev/key"
   )
   declare -A alternate=(
-    [agy]="gemini/antigravity-cli/antigravity-oauth-token"
+    [agy]=".gemini/antigravity-cli/antigravity-oauth-token"
     [codex]=".codex/auth.json"
     [claude]=".claude/.credentials.json"
     [pi]=".pi/key"

@@ -6,6 +6,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::Path,
+    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thala_domain::{
@@ -78,20 +79,40 @@ fn agy_launch_and_harvest_persist_result_and_usage() {
     config
         .harness_tables
         .retain(|table| table.harness == HarnessKind::Agy);
-    let relative = ".gemini/antigravity-cli/antigravity-oauth-token";
-    for dir in [
-        &config.paths.credential_source_home,
-        &config.paths.credential_cache_dir,
-    ] {
-        let file = Path::new(dir).join(relative);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, "synthetic-token").unwrap();
-    }
+    let root = runtime.root.path();
+    let source = root.join("synthetic-source/.gemini/antigravity-cli/antigravity-oauth-token");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, "synthetic-token").unwrap();
+    let ctl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container/thala-ctl");
+    let output = Command::new("bash")
+        .arg(ctl)
+        .args(["sync-creds", "--harness", "agy"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .env("THALA_HOST_ROOT", root.join("host"))
+        .env("THALA_CREDENTIAL_SOURCE", root.join("synthetic-source"))
+        .env("THALA_CONTAINER", "thala-ci-vendor-none")
+        .env("THALA_HOST_DISK_PATHS", root)
+        .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+        .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    config.deployment = thala_daemon::config::DeploymentKind::Container;
+    config.paths.credential_source_dir = root.join("host/creds").display().to_string();
+    assert!(thala_daemon::cred::missing_config_source_files(
+        &config,
+        &config.harness_tables[0].credential_files
+    )
+    .is_empty());
+    thala_daemon::cred::sync_config(&config).unwrap();
     let fake = runtime.root.path().join("agy-real");
     fs::write(&fake, r##"#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
 if args == ['--version']:
+ assert pathlib.Path(os.environ['HOME'], '.gemini/antigravity-cli/antigravity-oauth-token').read_text() == 'synthetic-token'
  print('1.5.23'); sys.exit(0)
 pathlib.Path(os.environ['HOME'], 'payload.json').write_text('{}')
 model = args[args.index('--model')+1]
@@ -121,6 +142,12 @@ print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'ok',
     .unwrap()
     .recv_timeout(Duration::from_secs(5))
     .unwrap();
+    assert!(record.cli_present);
+    assert_ne!(record.login, thala_domain::agent::LoginState::LoggedOut);
+    // 測試環境沒有切換 UID 的權限；容器來源檢查與 discovery 已完成，
+    // 後續派工採本機隔離，並沿用同一份同步後的快取。
+    config.deployment = thala_daemon::config::DeploymentKind::Local;
+    config.paths.credential_source_dir = root.join("synthetic-source").display().to_string();
     thala_store::write::persist_discovery_batch(
         &connection,
         &thala_domain::snapshot::SnapshotBody::AgentCapability {

@@ -46,12 +46,26 @@ fn sync_agy_uses_only_synthetic_nonempty_file_without_disclosure() {
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
-    let dest = root.join("host/creds").join(relative);
+    let dest = root.join("host/creds/gemini/antigravity-cli/antigravity-oauth-token");
     assert_eq!(fs::read(&dest).unwrap(), secret.as_bytes());
     assert_eq!(
         fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let removed = Command::new("bash")
+        .arg(&ctl)
+        .args(["sync-creds", "--remove", "agy"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .env("THALA_HOST_ROOT", root.join("host"))
+        .env("THALA_HOST_DISK_PATHS", root)
+        .env("THALA_HOST_DISK_CRITICAL_GIB", "0")
+        .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+        .output()
+        .unwrap();
+    assert!(removed.status.success());
+    assert!(!dest.exists());
     fs::write(source, "").unwrap();
     assert!(!run().status.success());
 }

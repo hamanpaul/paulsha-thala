@@ -885,9 +885,13 @@ mod tests {
         let repo = root.path().join("repo");
         fs::create_dir(&repo).unwrap();
         let git = |args: &[&str]| {
+            // 關掉 git 的自動維護：git 2.47 起它在背景執行，commit 返回後 `objects/maintenance.lock`
+            // 還會存在一小段時間再消失，本測試走訪 objects 的輔助函式會撞到。鎖檔的處理另有
+            // `m5_layout_shared_objects_*` 兩個測試；這裡只驗 sharedRepository 造成的 object 權限。
             let output = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
+                .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
                 .args(args)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

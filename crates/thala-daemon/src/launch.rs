@@ -1345,6 +1345,15 @@ fn launch_one_inner(
         {
             prompt.push_str(CONTAINER_BUILDER_REPACK_HINT);
         }
+        if stage.persona == thala_domain::persona::Persona::Planner {
+            let skeleton = serde_json::to_vec(&prompt_contract::planner_skeleton(initial_facts))
+                .map_err(|_| invalid_data("planner skeleton serialization failed"))?;
+            write_private_file(
+                &runtime_dir.join("planner-skeleton.json"),
+                &skeleton,
+                runtime_owner,
+            )?;
+        }
         write_private_file(&prompt_path, prompt.as_bytes(), runtime_owner)?;
     }
     let shell_program = shell_program(config, job.shell)?;

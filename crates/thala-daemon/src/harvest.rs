@@ -364,6 +364,28 @@ fn harvest_job_with_throttle_fence(
         }
     }
 
+    // 啟動時保存的骨架與該 job 實際收到的相同；收取後的 facts 已包含輸出，不能重新產生。
+    if job.persona == thala_domain::persona::Persona::Planner
+        && matches!(
+            thala_domain::agent::harvest_acceptance(job, &result),
+            thala_domain::job::ResultAcceptance::Applied
+        )
+    {
+        if let JobOutcome::Completed { payload } = &mut result.outcome {
+            if payload.is_object() {
+                let skeleton = read_limited_nofollow(
+                    &runtime_dir.join("planner-skeleton.json"),
+                    TERMINAL_LIMIT,
+                )?;
+                let skeleton: serde_json::Value = serde_json::from_slice(&skeleton)
+                    .map_err(|_| invalid_data("planner skeleton invalid"))?;
+                if complete_planner_owned_fields(payload, &skeleton).is_err() {
+                    result.outcome =
+                        JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid);
+                }
+            }
+        }
+    }
     invalidate_selection_output(&facts, job, &launch, &mut result);
     invalidate_unauthorized_closing_operations(&facts, job, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
@@ -1087,6 +1109,41 @@ where
         }
     }
     Ok(registered)
+}
+
+fn complete_planner_owned_fields(
+    payload: &mut serde_json::Value,
+    skeleton: &serde_json::Value,
+) -> io::Result<()> {
+    let payload = payload
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("planner payload invalid"))?;
+    let skeleton = skeleton
+        .as_object()
+        .ok_or_else(|| invalid_data("planner skeleton invalid"))?;
+    for field in [
+        "skill_list_digest",
+        "id",
+        "claim",
+        "revision",
+        "spec_version",
+        "workflow",
+        "gate_pins",
+    ] {
+        let expected = skeleton
+            .get(field)
+            .ok_or_else(|| invalid_data("planner skeleton field missing"))?;
+        match payload.get(field) {
+            Some(value) if value != expected => {
+                return Err(invalid_data("planner owned field mismatch"))
+            }
+            Some(_) => {}
+            None => {
+                payload.insert(field.to_owned(), expected.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn planner_plan_output(
@@ -7902,3 +7959,7 @@ pub(crate) use throttle::tests::{harvest_fixture, run_and_harvest_job, throttle_
 #[cfg(test)]
 #[path = "../tests/m5_r103_fix_lineage/harvest_lineage_tests.rs"]
 mod r103_lineage_tests;
+
+#[cfg(test)]
+#[path = "planner_skeleton_tests.rs"]
+mod planner_skeleton_tests;

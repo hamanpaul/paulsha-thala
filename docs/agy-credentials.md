@@ -5,4 +5,5 @@
 `0600`。同步只檢查檔案可讀且非空，不輸出內容；`--remove agy` 可移除快取來源。
 
 正式 image 在建置時複製主機上的 agy。已實測版本為 1.5.23；建置前可用
-`agy --version` 與 `agy models` 確認版本及所需模型識別字。agy 派工仍未啟用。
+`agy --version` 與 `agy models` 確認版本及所需模型識別字。目前實測可用版本為 1.5.23；最低版本以 image 建置時的主機版本為準。
+派工使用 `gemini-4-neon-high` 與 `gemini-4-hydrogen-high`，job HOME 必須可寫。

@@ -22,3 +22,18 @@ fn planner_owned_fields_are_completed_and_conflicts_rejected() {
         assert!(!error.to_string().contains("秘密值"));
     }
 }
+
+#[test]
+fn legacy_launch_prompt_recovers_original_skeleton() {
+    let dir = tempfile::tempdir().unwrap();
+    let skeleton = json!({"id":"original", "revision":1});
+    std::fs::write(
+        dir.path().join("prompt.md"),
+        format!(
+            "前文\n<!-- plan-json -->\n{}\n<!-- /plan-json -->\n後文",
+            skeleton
+        ),
+    )
+    .unwrap();
+    assert_eq!(super::read_planner_skeleton(dir.path()).unwrap(), skeleton);
+}

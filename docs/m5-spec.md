@@ -6874,4 +6874,4 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
 
 ### planner 輸出的 daemon 欄位
 
-planner 啟動時在 runtime 目錄的 `planner-skeleton.json` 保存與 prompt 相同的 Plan 骨架。收取時以其中的骨架補齊缺少的 `skill_list_digest`、`id`、`claim`、`revision`、`spec_version`、`workflow` 與 `gate_pins`；已有欄位與骨架不同則判為輸出無效，診斷不包含欄位值。補齊發生在持久化前，採納及 plan review 使用同一份結果。不得用目前 facts 重建骨架：已收取的結果會成為 prior，使 revision 遞增。
+planner 啟動時在 runtime 目錄的 `planner-skeleton.json` 保存與 prompt 相同的 Plan 骨架。舊版 launch 沒有此檔時，從該 job 保存的 `prompt.md` 的 `plan-json` 區段還原原始骨架。收取時以該骨架補齊缺少的 `skill_list_digest`、`id`、`claim`、`revision`、`spec_version`、`workflow` 與 `gate_pins`；已有欄位與骨架不同則判為輸出無效，診斷不包含欄位值。補齊發生在持久化前，採納及 plan review 使用同一份結果。不得用目前 facts 重建骨架：已收取的結果會成為 prior，使 revision 遞增。

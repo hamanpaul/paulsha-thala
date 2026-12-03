@@ -373,12 +373,7 @@ fn harvest_job_with_throttle_fence(
     {
         if let JobOutcome::Completed { payload } = &mut result.outcome {
             if payload.is_object() {
-                let skeleton = read_limited_nofollow(
-                    &runtime_dir.join("planner-skeleton.json"),
-                    TERMINAL_LIMIT,
-                )?;
-                let skeleton: serde_json::Value = serde_json::from_slice(&skeleton)
-                    .map_err(|_| invalid_data("planner skeleton invalid"))?;
+                let skeleton = read_planner_skeleton(&runtime_dir)?;
                 if complete_planner_owned_fields(payload, &skeleton).is_err() {
                     result.outcome =
                         JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid);
@@ -1109,6 +1104,27 @@ where
         }
     }
     Ok(registered)
+}
+
+fn read_planner_skeleton(runtime_dir: &Path) -> io::Result<serde_json::Value> {
+    let bytes =
+        match read_limited_nofollow(&runtime_dir.join("planner-skeleton.json"), TERMINAL_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let prompt = read_limited_nofollow(&runtime_dir.join("prompt.md"), TERMINAL_LIMIT)?;
+                let prompt = std::str::from_utf8(&prompt)
+                    .map_err(|_| invalid_data("planner prompt invalid"))?;
+                let (_, tail) = prompt
+                    .split_once("<!-- plan-json -->")
+                    .ok_or_else(|| invalid_data("planner prompt skeleton missing"))?;
+                let (skeleton, _) = tail
+                    .split_once("<!-- /plan-json -->")
+                    .ok_or_else(|| invalid_data("planner prompt skeleton missing"))?;
+                skeleton.as_bytes().to_vec()
+            }
+            Err(error) => return Err(error),
+        };
+    serde_json::from_slice(&bytes).map_err(|_| invalid_data("planner skeleton invalid"))
 }
 
 fn complete_planner_owned_fields(

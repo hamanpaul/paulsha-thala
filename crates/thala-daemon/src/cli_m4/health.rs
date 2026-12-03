@@ -309,7 +309,11 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
     match kind {
         RefreshKind::AgentDiscovery => Some(config.discovery_interval_secs),
         RefreshKind::CredentialPoll => Some(config.credential_poll_secs),
-        RefreshKind::ForgeRefresh => config.forge.as_ref().map(|forge| forge.periodic_secs),
+        RefreshKind::ForgeRefresh => config
+            .forge
+            .as_ref()
+            .map(|forge| forge.periodic_secs)
+            .filter(|period| *period > 0),
         RefreshKind::DiskSample => Some(DISK_SAMPLE_PERIOD_SECS),
         RefreshKind::DockerApiProbe
             if config.deployment == crate::config::DeploymentKind::Container =>
@@ -514,6 +518,37 @@ mod tests {
 
         // daemon 已啟動 3 小時以上，但尚無 forge 刷新紀錄不代表刷新停擺。
         assert!(!refresh_overdue(&config, &records, 10_900, 100));
+    }
+
+    #[test]
+    fn health_ignores_forge_freshness_when_periodic_refresh_is_disabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 0,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1302),
+            last_error: None,
+        })
+        .chain([RefreshFreshnessRecord {
+            kind: RefreshKind::ForgeRefresh,
+            last_ok_unix: None,
+            last_error: Some("refresh failed".into()),
+        }])
+        .collect();
+
+        assert!(!refresh_overdue(&config, &records, 1302, 1));
     }
 
     #[test]

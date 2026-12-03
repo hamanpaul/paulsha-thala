@@ -540,7 +540,9 @@ fn vendor_dockerfile_and_versions_env_lock_copilot() {
         .contains("COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot"));
 
     let versions_env = std::fs::read_to_string(repo_root().join("docker/versions.env")).unwrap();
-    assert!(versions_env.contains("COPILOT_VERSION=1.0.92"));
+    assert!(versions_env.lines().any(|line| line
+        .strip_prefix("COPILOT_VERSION=")
+        .is_some_and(|version| !version.is_empty())));
 
     let build_sh = std::fs::read_to_string(repo_root().join("docker/build.sh")).unwrap();
     assert!(build_sh.contains("--build-arg \"COPILOT_VERSION=$COPILOT_VERSION\""));
@@ -551,10 +553,24 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
     let temp = tempfile::tempdir().unwrap();
     let bin_dir = temp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
+    let env_path = temp.path().join("versions.env");
+    let env = std::fs::read_to_string(repo_root().join("docker/versions.env")).unwrap();
+    let env = env
+        .lines()
+        .map(|line| {
+            if line.starts_with("COPILOT_VERSION=") {
+                "COPILOT_VERSION=9.8.7"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&env_path, env).unwrap();
     let status = Command::new("python3")
         .arg(repo_root().join("docker/generate-ci-harness-wrappers.py"))
         .arg("--versions-env")
-        .arg(repo_root().join("docker/versions.env"))
+        .arg(&env_path)
         .arg("--bin-dir")
         .arg(&bin_dir)
         .status()
@@ -567,16 +583,13 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "copilot 1.0.92\n"
-    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "copilot 9.8.7\n");
 
     let versions_json = temp.path().join("harness-versions.json");
     let status = Command::new("python3")
         .arg(repo_root().join("docker/generate-harness-versions.py"))
         .arg("--versions-env")
-        .arg(repo_root().join("docker/versions.env"))
+        .arg(&env_path)
         .arg("--bin-dir")
         .arg(&bin_dir)
         .arg("--output")
@@ -586,7 +599,7 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
     assert!(status.success());
     let versions: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&versions_json).unwrap()).unwrap();
-    assert_eq!(versions["copilot"], "copilot 1.0.92");
+    assert_eq!(versions["copilot"], "copilot 9.8.7");
 }
 
 #[test]

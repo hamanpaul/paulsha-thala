@@ -20,3 +20,5 @@ owner 於 2026-12-03 核定做法 A：production 建置時取得最新版，agy 
 `docker/tests/wp14b.py:103-116` 仍把 production 實際版本比對 CI lockfile 和固定 copilot 版本；`docker/tests/wp14b_cases.py:146-163` 將它用於 production F-IMG4。`crates/thala-daemon/tests/vendor_harness.rs:143-334` 仍要求預期 agy 雜湊、允許 URL 或缺席，與 `docker/build.sh:53-62` 的必填本機檔案政策衝突。`docker/tests/wp14b_regressions.py:564-590` 同樣保留舊輸入斷言。
 
 `docker/tests/test_agent_cli_unpin.py:28-45` 的入口早於 `ProductionWiring`，直接執行只跑一項測試；cargo integration gate 沒有呼叫此檔。`crates/thala-daemon/tests/build_info.rs:110-113,259-262` 與 `m5_copilot.rs:1189-1229` 重複寫死 CI 版本，導致更新權威輸入時驗收錯誤失敗。
+
+`crates/thala-daemon/tests/vendor_harness.rs` 的 Copilot 建置與 wrapper 測試仍直接斷言 `1.0.92`；更新 CI 權威版本時，即使 wrapper 與版本紀錄正確，測試仍會失敗。這兩項測試不存在於 F-CHD12 基準 `e5a90d9`，因此不需新增既有測試的登記。

@@ -219,7 +219,10 @@ fn vendor_dockerfile_verifies_agy_file_and_installs_pi_from_lock() {
     let dockerfile = std::fs::read_to_string(repo_root().join("docker/Dockerfile")).unwrap();
     assert!(dockerfile.contains("COPY --from=thala-vendor / /tmp/thala-vendor/"));
     assert!(dockerfile.contains("install -m 0555 /tmp/thala-vendor/agy"));
-    assert!(dockerfile.contains("sha256sum /opt/harness/bin/agy > /opt/thala/agy.sha256"));
+    assert!(dockerfile
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| line.contains("sha256sum /opt/harness/bin/agy-real > /opt/thala/agy.sha256")));
     assert!(dockerfile.contains("@earendil-works/pi-coding-agent@latest"));
     assert!(dockerfile.contains("--production"));
 }

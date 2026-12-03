@@ -401,6 +401,19 @@ class ProdRerunTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             driver.check_results(changed)
 
+    def test_img4_hashes_actual_agy_executable(self):
+        import hashlib
+        import wp14b_cases
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = pathlib.Path(directory)
+            (bin_dir / 'agy').write_bytes(b'wrapper')
+            (bin_dir / 'agy-real').write_bytes(b'executable')
+            self.assertEqual(wp14b_cases.agy_executable_sha256(bin_dir),
+                             hashlib.sha256(b'executable').hexdigest())
+            (bin_dir / 'agy-real').unlink()
+            with self.assertRaises(FileNotFoundError):
+                wp14b_cases.agy_executable_sha256(bin_dir)
+
     def test_prod_versions_accept_new_release_and_verify_agy_digest(self):
         driver = self.driver()
         manifest = {name: name + ' 9.8.7' for name in ('codex', 'claude', 'agy', 'pi', 'copilot')}

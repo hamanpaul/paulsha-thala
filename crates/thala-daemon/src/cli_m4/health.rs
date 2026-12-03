@@ -490,6 +490,33 @@ mod tests {
     }
 
     #[test]
+    fn health_does_not_use_daemon_start_as_forge_freshness_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 3600,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(10_900),
+            last_error: None,
+        })
+        .collect();
+
+        // daemon 已啟動 3 小時以上，但尚無 forge 刷新紀錄不代表刷新停擺。
+        assert!(!refresh_overdue(&config, &records, 10_900, 100));
+    }
+
+    #[test]
     fn health_expires_forge_with_stale_freshness_record() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = config(directory.path());

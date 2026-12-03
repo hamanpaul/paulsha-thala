@@ -282,11 +282,16 @@ fn refresh_overdue(
     [
         RefreshKind::AgentDiscovery,
         RefreshKind::CredentialPoll,
-        RefreshKind::ForgeRefresh,
         RefreshKind::DiskSample,
         RefreshKind::DockerApiProbe,
     ]
     .into_iter()
+    .chain(
+        records
+            .iter()
+            .any(|record| record.kind == RefreshKind::ForgeRefresh)
+            .then_some(RefreshKind::ForgeRefresh),
+    )
     .any(|kind| {
         let Some(period) = period_secs(config, kind) else {
             return false;
@@ -456,6 +461,63 @@ mod tests {
         assert!(!refresh_overdue(&config, &records, 1000, 1));
         config.deployment = crate::config::DeploymentKind::Container;
         assert!(refresh_overdue(&config, &records, 1000, 1));
+    }
+
+    #[test]
+    fn health_does_not_expire_forge_without_freshness_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 100,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1302),
+            last_error: None,
+        })
+        .collect();
+
+        assert!(!refresh_overdue(&config, &records, 1302, 1));
+    }
+
+    #[test]
+    fn health_expires_forge_with_stale_freshness_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 100,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1302),
+            last_error: None,
+        })
+        .chain([RefreshFreshnessRecord {
+            kind: RefreshKind::ForgeRefresh,
+            last_ok_unix: Some(1),
+            last_error: None,
+        }])
+        .collect();
+
+        assert!(refresh_overdue(&config, &records, 1302, 1));
     }
 
     fn config(root: &Path) -> DaemonConfig {

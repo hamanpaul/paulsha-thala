@@ -1,3 +1,5 @@
+> owner 2026-12-03 裁決：production 建置時安裝五種 agent CLI 當下最新版；agy 複製建置主機當下執行檔，記錄實際版本及 SHA256。容器內不更新；升版以重建並替換 image，回復使用前一 image。CI image 維持固定版本以確保測試可重現。本裁決取代下文歷史鎖版規定。
+
 # paulsha-thala M4 實作規格（v0.3.10 計畫 · M4 Single-container Docker Self-host Runtime）
 
 > **版本**：M4 規格 v0.3-r4 修訂稿（r3 經 astra 第 3 輪對抗審查 3 條逐條處置後的版本；r3 是 r2 經 astra 第 2 輪 5 條處置的版本，r2 是 v0.3 定稿草案經 astra 第 1 輪 16 條處置、併入 SP3 本機實測的版本；未經 owner 裁決）。**日期**：2026-10-15。**來源計畫版本**：`docs/refactor-plan-v0.3.10.txt`（v0.3.10；M4 列 L2137～L2182，M5 列 L2183～L2230，及 §17C、§17D、§17F、§19 等展開章節）。

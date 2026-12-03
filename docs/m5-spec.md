@@ -1,3 +1,5 @@
+> owner 2026-12-03 裁決：production 建置時安裝五種 agent CLI 當下最新版；agy 複製建置主機當下執行檔，記錄實際版本及 SHA256。容器內不更新；升版以重建並替換 image，回復使用前一 image。CI image 維持固定版本以確保測試可重現。本裁決取代下文歷史鎖版規定。
+
 # paulsha-thala M5 實作規格（v0.3.10 計畫 · M5 Bootstrap MVP Qualification / Same-repo Parallelism）— r6 修訂稿
 
 > **r7（2026-10-26）**：owner 裁決 m5-owner-33～63 寫入（§14.3e）；受影響各列以「r7」標註。**r7b（同日）**：補錄 m5-owner-27～32；依 m5-owner-32／34 改寫 S-34、I-CP2、§9.5 第 2／7 點、F-COP3、F-COP9 與 WP11 列。**r7c（2026-10-29）**：owner 裁決 m5-owner-64（WP16 子 claim 結案 (c′)、integrator 多子輸入 (i)、子授權寫入守衛 (d7)）寫入 §0.4 C-17、§1.3、§4.3a、§4.15a WP16、§4.16、§4.17、§11.2、§12.2、§12.3、§13.1～§13.5、§14.3e、§14.6、§16；受影響各處以「r7c」或「m5-owner-64」標註。

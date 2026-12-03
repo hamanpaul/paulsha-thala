@@ -28,3 +28,18 @@ class AgentCliVersions(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class ProductionWiring(unittest.TestCase):
+    def test_production_build_uses_latest_and_records_agy_digest(self):
+        dockerfile = (ROOT / 'docker/Dockerfile').read_text()
+        stage = dockerfile.split('FROM runtime-base AS real-harness', 1)[1].split('FROM runtime-base AS real-tools', 1)[0]
+        self.assertNotIn('npm ci', stage)
+        self.assertIn('@latest', stage)
+        prod = dockerfile.split('FROM runtime-base AS prod', 1)[1].split('FROM runtime-base AS ci-release', 1)[0]
+        self.assertIn('--production', prod)
+        self.assertIn('sha256sum', prod)
+
+    def test_production_requires_host_agy_without_expected_digest(self):
+        build = (ROOT / 'docker/build.sh').read_text()
+        self.assertNotIn('requires THALA_AGY_SHA256', build)
+        self.assertIn('THALA_AGY_FILE is required', build)
